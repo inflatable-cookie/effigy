@@ -1,4 +1,5 @@
 use crate::renderer::Renderer;
+use crate::HumanError;
 use crate::PlainRenderer;
 use effigy_core::widgets::{MessageBlock, SummaryCounts};
 
@@ -38,4 +39,23 @@ fn renders_section_and_summary_without_color_when_disabled() {
         rendered,
         "Task Catalogs\n─────────────\nsummary  ok:4  warn:1  err:0\n"
     );
+}
+
+#[test]
+fn human_error_renderer_obeys_its_color_setting() {
+    let error = HumanError::new("failed `effigy`").next_action("run `effigy check`");
+
+    let mut plain = PlainRenderer::new(Vec::<u8>::new(), false);
+    plain.human_error(&error).expect("plain human error");
+    let plain = String::from_utf8(plain.into_inner()).expect("utf8");
+    assert_eq!(plain, format!("{}\n", error.render_text()));
+    assert!(!plain.contains('\u{1b}'));
+
+    let mut colored = PlainRenderer::new(Vec::<u8>::new(), true);
+    colored.human_error(&error).expect("colored human error");
+    let colored = String::from_utf8(colored.into_inner()).expect("utf8");
+    assert!(colored.contains('\u{1b}'));
+    assert!(colored.contains("failed "));
+    assert!(colored.contains('`'));
+    assert!(colored.contains("effigy"));
 }

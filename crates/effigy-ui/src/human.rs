@@ -19,6 +19,8 @@
 
 use std::fmt::Write as _;
 
+use crate::{style_text, theme::Theme};
+
 /// Longest evidence line kept, before redaction: a terminal line, not a log.
 pub const MAX_EVIDENCE_BYTES: usize = 512;
 /// Most evidence lines kept; the rest are summarised, never silently dropped.
@@ -225,6 +227,95 @@ impl HumanError {
         format!("[warning] {}", self.render_text_body())
     }
 
+    /// Render this error with the active palette while preserving the plain
+    /// text layout and wording.
+    pub fn render_styled(&self, theme: &Theme, color_enabled: bool) -> String {
+        self.render_styled_with_badge(theme, color_enabled, "[error]", theme.error)
+    }
+
+    /// Render this warning with the active palette while preserving the plain
+    /// text layout and wording.
+    pub fn render_warning_styled(&self, theme: &Theme, color_enabled: bool) -> String {
+        self.render_styled_with_badge(theme, color_enabled, "[warning]", theme.warning)
+    }
+
+    fn render_styled_with_badge(
+        &self,
+        theme: &Theme,
+        color_enabled: bool,
+        badge: &str,
+        badge_style: anstyle::Style,
+    ) -> String {
+        if !color_enabled {
+            return if badge == "[warning]" {
+                self.render_warning_text()
+            } else {
+                self.render_text()
+            };
+        }
+
+        let headline_style = theme.task_name;
+        let mut rendered = format!(
+            "{} {}",
+            style_text(color_enabled, badge_style, badge),
+            style_inline_code_with_base(
+                &self.what_failed,
+                theme.inline_code.bold(),
+                Some(headline_style),
+                color_enabled,
+            )
+        );
+        let body = self.render_text_body();
+        let Some((_, remainder)) = body.split_once('\n') else {
+            return rendered;
+        };
+        for line in remainder.split('\n') {
+            rendered.push('\n');
+            if self.is_structured() {
+                if let Some(action) = line.strip_prefix("  Next: ") {
+                    rendered.push_str(&style_text(color_enabled, theme.accent, "  Next:"));
+                    rendered.push(' ');
+                    rendered.push_str(&style_inline_code(action, theme.inline_code, color_enabled));
+                } else if line == "  Details:" {
+                    rendered.push_str(&style_text(color_enabled, theme.muted, line));
+                } else if let Some((indent, detail)) = line.split_at_checked(4) {
+                    if indent == "    " {
+                        if let Some((key, value)) = detail.split_once(':') {
+                            rendered.push_str(indent);
+                            rendered.push_str(&style_text(
+                                color_enabled,
+                                theme.label,
+                                &format!("{key}:"),
+                            ));
+                            rendered.push_str(&style_text(color_enabled, theme.muted, value));
+                        } else {
+                            rendered.push_str(&style_inline_code(line, theme.muted, color_enabled));
+                        }
+                    } else {
+                        rendered.push_str(&style_inline_code(
+                            line,
+                            theme.inline_code,
+                            color_enabled,
+                        ));
+                    }
+                } else {
+                    rendered.push_str(&style_inline_code(line, theme.inline_code, color_enabled));
+                }
+            } else if let Some(rest) = line.strip_prefix("  cause: ") {
+                rendered.push_str(&style_text(color_enabled, theme.label, "  cause:"));
+                rendered.push(' ');
+                rendered.push_str(&style_inline_code(rest, theme.inline_code, color_enabled));
+            } else if let Some(rest) = line.strip_prefix("  next: ") {
+                rendered.push_str(&style_text(color_enabled, theme.accent, "  next:"));
+                rendered.push(' ');
+                rendered.push_str(&style_inline_code(rest, theme.inline_code, color_enabled));
+            } else {
+                rendered.push_str(&style_inline_code(line, theme.inline_code, color_enabled));
+            }
+        }
+        rendered
+    }
+
     /// The same text without the title prefix: for a refusal that is already
     /// the body of a larger message, such as a `Display` sentence a wrapper
     /// quotes.
@@ -346,6 +437,53 @@ impl HumanError {
         }
         value
     }
+}
+
+/// Style single-backtick spans on this line only. Unmatched delimiters and
+/// multi-line spans remain literal text.
+pub(crate) fn style_inline_code(text: &str, style: anstyle::Style, enabled: bool) -> String {
+    style_inline_code_with_base(text, style, None, enabled)
+}
+
+pub(crate) fn style_inline_code_with_base(
+    text: &str,
+    code_style: anstyle::Style,
+    base_style: Option<anstyle::Style>,
+    enabled: bool,
+) -> String {
+    if !enabled || !text.contains('`') {
+        return base_style.map_or_else(|| text.to_owned(), |base| style_text(enabled, base, text));
+    }
+    let mut rendered = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        let plain = &rest[..open];
+        rendered.push_str(
+            &base_style.map_or_else(|| plain.to_owned(), |base| style_text(enabled, base, plain)),
+        );
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('`') else {
+            let unmatched = &rest[open..];
+            rendered.push_str(&base_style.map_or_else(
+                || unmatched.to_owned(),
+                |base| style_text(enabled, base, unmatched),
+            ));
+            rest = "";
+            break;
+        };
+        let delimiter =
+            base_style.map_or_else(|| "`".to_owned(), |base| style_text(enabled, base, "`"));
+        rendered.push_str(&delimiter);
+        rendered.push_str(&style_text(enabled, code_style, &after_open[..close]));
+        rendered.push_str(&delimiter);
+        rest = &after_open[close + 1..];
+    }
+    if !rest.is_empty() {
+        rendered.push_str(
+            &base_style.map_or_else(|| rest.to_owned(), |base| style_text(enabled, base, rest)),
+        );
+    }
+    rendered
 }
 
 /// A list of lines at one indent, each wrapped part on its own line.
@@ -814,6 +952,75 @@ mod tests {
         let details = rendered.find("Details:").expect("details block");
         assert!(next < details, "Next: stays above Details: {rendered}");
         assert!(details < rendered.find("exit code 2").unwrap());
+    }
+
+    #[test]
+    fn styled_text_without_color_is_byte_identical_to_plain_text() {
+        let error = HumanError::new("failed `effigy`")
+            .explain("because `config` is invalid")
+            .next_action("run `effigy check`");
+        let theme = Theme::default();
+        assert_eq!(error.render_styled(&theme, false), error.render_text());
+        assert_eq!(
+            error.render_warning_styled(&theme, false),
+            error.render_warning_text()
+        );
+    }
+
+    #[test]
+    fn styled_compact_and_structured_errors_color_semantic_parts() {
+        let theme = Theme::default();
+        let compact = HumanError::new("failed `effigy`")
+            .evidence("cause from `manifest`")
+            .next_action("run `effigy check`");
+        let compact_styled = compact.render_styled(&theme, true);
+        assert!(compact_styled.contains(&theme.error.render().to_string()));
+        assert!(compact_styled.contains(&theme.task_name.render().to_string()));
+        assert!(compact_styled.contains(&theme.inline_code.bold().render().to_string()));
+        assert!(compact_styled.contains(&theme.label.render().to_string()));
+        assert!(compact_styled.contains(&theme.accent.render().to_string()));
+        assert_eq!(strip_ansi(&compact_styled), compact.render_text());
+
+        let structured = HumanError::new("Invalid `effigy.toml`")
+            .explain("The `tasks` section is malformed")
+            .next_action("run `effigy check`")
+            .detail("manifest", "/repo/effigy.toml");
+        let structured_styled = structured.render_styled(&theme, true);
+        assert!(structured_styled.contains(&theme.muted.render().to_string()));
+        assert!(structured_styled.contains(&theme.label.render().to_string()));
+        assert!(structured_styled.contains(&theme.accent.render().to_string()));
+        assert_eq!(strip_ansi(&structured_styled), structured.render_text());
+    }
+
+    #[test]
+    fn inline_code_styling_leaves_unmatched_and_multiline_backticks_safe() {
+        let theme = Theme::default();
+        let error = HumanError::new("unmatched `marker")
+            .explain("line with `open\nthen `close` on another line")
+            .next_action("leave `unfinished");
+        let styled = error.render_styled(&theme, true);
+        assert_eq!(strip_ansi(&styled), error.render_text());
+        assert!(styled.contains("`marker"));
+        assert!(styled.contains("`open"));
+        assert!(styled.contains("`unfinished"));
+    }
+
+    fn strip_ansi(text: &str) -> String {
+        let mut plain = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+                chars.next();
+                for code in chars.by_ref() {
+                    if code == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                plain.push(ch);
+            }
+        }
+        plain
     }
 
     #[test]

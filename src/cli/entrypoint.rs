@@ -11,13 +11,22 @@ use effigy_cli::{
 };
 use effigy_context::EffigyRuntimeContext;
 use effigy_core::widgets::MessageBlock;
-use effigy_ui::{OutputMode, PlainRenderer, Renderer};
+use effigy_ui::{OutputMode, PlainRenderer, Renderer, UiResult};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 fn exit_process(code: i32) -> ! {
     let _ = effigy_core::output_cap::finish();
     std::process::exit(code)
+}
+
+fn render_error_with_spacing<R: Renderer>(
+    renderer: &mut R,
+    render: impl FnOnce(&mut R) -> UiResult<()>,
+) -> UiResult<()> {
+    renderer.text("")?;
+    render(renderer)?;
+    renderer.text("")
 }
 
 pub fn run_cli(raw_args: Vec<String>) {
@@ -62,12 +71,14 @@ pub fn run_cli(raw_args: Vec<String>) {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let resolved_root = effigy_core::resolver::resolve_target_root(cwd.clone(), None)
                 .map_or(cwd, |r| r.resolved_root);
-            let _ = render_parse_error(
-                &mut renderer,
-                &resolved_root,
-                &err.to_string(),
-                &usage_hint_for(&hint_argv),
-            );
+            let _ = render_error_with_spacing(&mut renderer, |renderer| {
+                render_parse_error(
+                    renderer,
+                    &resolved_root,
+                    &err.to_string(),
+                    &usage_hint_for(&hint_argv),
+                )
+            });
             exit_process(2);
         }
     };
@@ -103,21 +114,25 @@ pub fn run_cli(raw_args: Vec<String>) {
             let mut renderer = PlainRenderer::stderr(output_mode);
             let resolved_root = effigy_core::resolver::resolve_target_root(cwd.clone(), None)
                 .map_or(cwd, |r| r.resolved_root);
-            let _ = render_parse_error(
-                &mut renderer,
-                &resolved_root,
-                &err.to_string(),
-                &usage_hint_for(&hint_argv),
-            );
+            let _ = render_error_with_spacing(&mut renderer, |renderer| {
+                render_parse_error(
+                    renderer,
+                    &resolved_root,
+                    &err.to_string(),
+                    &usage_hint_for(&hint_argv),
+                )
+            });
             exit_process(2);
         }
     };
     if global_json_mode && matches!(&parsed, Command::Skill(args) if args.stdio_passthrough()) {
         let mut renderer = PlainRenderer::stderr(output_mode);
-        let _ = renderer.error_block(&MessageBlock::new(
-            "Task failed",
-            "`--json` and `--stdio passthrough` are incompatible: JSON mode lets Effigy own a versioned envelope while passthrough lets the task own raw stdio; choose one".to_owned(),
-        ));
+        let _ = render_error_with_spacing(&mut renderer, |renderer| {
+            renderer.error_block(&MessageBlock::new(
+                "Task failed",
+                "`--json` and `--stdio passthrough` are incompatible: JSON mode lets Effigy own a versioned envelope while passthrough lets the task own raw stdio; choose one".to_owned(),
+            ))
+        });
         exit_process(2);
     }
     let cmd = match apply_global_cli_flags(parsed, &global_options) {
@@ -137,12 +152,14 @@ pub fn run_cli(raw_args: Vec<String>) {
             let mut renderer = PlainRenderer::stderr(output_mode);
             let resolved_root = effigy_core::resolver::resolve_target_root(cwd.clone(), None)
                 .map_or(cwd, |r| r.resolved_root);
-            let _ = render_parse_error(
-                &mut renderer,
-                &resolved_root,
-                &err.to_string(),
-                &usage_hint_for(&hint_argv),
-            );
+            let _ = render_error_with_spacing(&mut renderer, |renderer| {
+                render_parse_error(
+                    renderer,
+                    &resolved_root,
+                    &err.to_string(),
+                    &usage_hint_for(&hint_argv),
+                )
+            });
             exit_process(2);
         }
     };
@@ -202,7 +219,9 @@ pub fn run_cli(raw_args: Vec<String>) {
                 );
             }
             let mut renderer = PlainRenderer::stderr(output_mode);
-            let _ = renderer.error_block(&MessageBlock::new("Task failed", message));
+            let _ = render_error_with_spacing(&mut renderer, |renderer| {
+                renderer.error_block(&MessageBlock::new("Task failed", message))
+            });
             exit_process(1);
         }
     };
@@ -229,8 +248,9 @@ pub fn run_cli(raw_args: Vec<String>) {
                     exit_process(status);
                 }
                 let mut err_renderer = PlainRenderer::stderr(output_mode);
-                let _ =
-                    err_renderer.error_block(&MessageBlock::new("Task failed", error.to_string()));
+                let _ = render_error_with_spacing(&mut err_renderer, |renderer| {
+                    renderer.error_block(&MessageBlock::new("Task failed", error.to_string()))
+                });
                 exit_process(1);
             }
         }
@@ -356,7 +376,9 @@ fn run_and_render_command_in(
                 }
             }
             let mut err_renderer = PlainRenderer::stderr(context.output_mode);
-            let _ = err_renderer.text(&human.render_text());
+            let _ = render_error_with_spacing(&mut err_renderer, |renderer| {
+                renderer.human_error(&human)
+            });
             exit_process(exit_code);
         }
     }
