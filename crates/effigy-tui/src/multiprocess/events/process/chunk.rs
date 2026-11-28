@@ -17,6 +17,7 @@ pub(super) fn handle_chunk_event_impl(
         return;
     }
     if !had_output {
+        state.vt_history_cache.remove(&event_item.process);
         state.vt_parsers.insert(
             event_item.process.clone(),
             vt100::Parser::new(VT_PARSER_ROWS, VT_PARSER_COLS, VT_PARSER_SCROLLBACK),
@@ -27,6 +28,7 @@ pub(super) fn handle_chunk_event_impl(
     let Some(chunk) = event_item.chunk.as_ref() else {
         return;
     };
+    state.vt_history_cache.remove(&event_item.process);
     let Some(parser) = state.vt_parser_mut_for(&event_item.process) else {
         return;
     };

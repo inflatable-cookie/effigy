@@ -82,6 +82,7 @@ fn render_frame_with_names(
                     process_names: &names,
                     active_index,
                     active_logs: &[],
+                    active_output_lines: None,
                     scroll_offset: 0,
                     max_offset: 0,
                     render_scroll_offset: 0,

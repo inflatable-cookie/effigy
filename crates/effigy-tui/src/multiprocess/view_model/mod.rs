@@ -1,3 +1,4 @@
+use ratatui::text::Line;
 use std::time::{Duration, Instant};
 
 use super::state::SessionState;
@@ -8,12 +9,13 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use scroll::{build_scroll_view, shell_cursor};
+use scroll::build_scroll_view;
 use snapshot::active_snapshot;
 
 pub struct ActiveViewModel {
     pub active_process: String,
     pub active_logs: Vec<LogEntry>,
+    pub active_output_lines: Option<Vec<Line<'static>>>,
     pub active_vt: bool,
     pub scroll_offset: usize,
     pub max_offset: usize,
@@ -48,11 +50,19 @@ pub fn build_active_view_model(
         active_elapsed,
         active_restart_count,
     );
-    let shell_cursor = shell_cursor(state, &snapshot.name, vt_emulator_enabled);
-
+    let shell_cursor = if scroll.shell_cursor.is_some() || snapshot.vt_has_chunks {
+        scroll.shell_cursor
+    } else if snapshot.name == "shell" && vt_emulator_enabled {
+        state
+            .vt_parser_for(&snapshot.name)
+            .map(|parser| parser.screen().cursor_position())
+    } else {
+        None
+    };
     ActiveViewModel {
         active_process: snapshot.name,
         active_logs: scroll.logs,
+        active_output_lines: scroll.output_lines,
         active_vt: vt_emulator_enabled && snapshot.vt_has_chunks,
         scroll_offset: scroll.scroll_offset,
         max_offset: scroll.max_offset,

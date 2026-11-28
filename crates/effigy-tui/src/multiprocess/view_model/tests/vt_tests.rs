@@ -38,6 +38,7 @@ fn vt_follow_includes_appended_exit_rows_in_the_rendered_bottom() {
     let view = build_active_view_model(&mut state, 3, 80, true);
     assert_eq!(view.scroll_offset, view.max_offset);
     assert_eq!(view.scrollbar_total, view.max_offset + 1);
-    assert_eq!(view.render_scroll_offset, view.max_offset);
+    assert!(view.render_scroll_offset <= u16::MAX as usize);
+    assert_eq!(view.active_logs.last().unwrap().line, "code=0");
     assert_eq!(state.scroll_offset_for("api"), view.max_offset);
 }

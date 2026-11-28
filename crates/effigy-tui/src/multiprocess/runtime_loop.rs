@@ -69,6 +69,7 @@ pub(super) fn run_event_loop_with_control(
                     process_names: &runtime.state.process_names,
                     active_index: runtime.state.active_index,
                     active_logs: &active_view.active_logs,
+                    active_output_lines: active_view.active_output_lines.as_deref(),
                     scroll_offset: active_view.scroll_offset,
                     max_offset: active_view.max_offset,
                     render_scroll_offset: active_view.render_scroll_offset,

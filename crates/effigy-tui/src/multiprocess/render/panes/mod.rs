@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 use ratatui::Frame;
 
@@ -20,39 +21,41 @@ use input::render_input_pane_impl;
 use output::{output_lines, waiting_for_output_lines};
 use shell_cursor::{shell_cursor_position, should_show_output_scrollbar, should_show_shell_caret};
 
-pub(super) struct OutputPaneRenderArgs<'a> {
-    pub(super) active_logs: &'a [LogEntry],
-    pub(super) scroll_offset: usize,
-    pub(super) max_offset: usize,
-    pub(super) render_scroll_offset: usize,
-    pub(super) scrollbar_total: usize,
-    pub(super) active_process: &'a str,
-    pub(super) active_startup_state: ProcessStartupState,
+pub(crate) struct OutputPaneRenderArgs<'a> {
+    pub(crate) active_logs: &'a [LogEntry],
+    pub(crate) active_output_lines: Option<&'a [Line<'static>]>,
+    pub(crate) scroll_offset: usize,
+    pub(crate) max_offset: usize,
+    pub(crate) render_scroll_offset: usize,
+    pub(crate) scrollbar_total: usize,
+    pub(crate) active_process: &'a str,
+    pub(crate) active_startup_state: ProcessStartupState,
     // Forwarded by callers; the previous render branched on this but the
     // two branches converged to identical output. Kept on the struct so
     // call sites compile unchanged; reintroduce a real consumer if the
     // branches need to diverge again.
     #[allow(dead_code)]
-    pub(super) active_vt: bool,
-    pub(super) process_name: &'a str,
-    pub(super) shell_capture_mode: bool,
-    pub(super) active_output_seen: bool,
-    pub(super) spinner_tick: usize,
-    pub(super) active_elapsed: Duration,
-    pub(super) active_restart_count: usize,
-    pub(super) exit_states: &'a HashMap<String, ProcessExitState>,
-    pub(super) shell_cursor: Option<(u16, u16)>,
+    pub(crate) active_vt: bool,
+    pub(crate) process_name: &'a str,
+    pub(crate) shell_capture_mode: bool,
+    pub(crate) active_output_seen: bool,
+    pub(crate) spinner_tick: usize,
+    pub(crate) active_elapsed: Duration,
+    pub(crate) active_restart_count: usize,
+    pub(crate) exit_states: &'a HashMap<String, ProcessExitState>,
+    pub(crate) shell_cursor: Option<(u16, u16)>,
     /// The active entry's own wait, when the session publishes one.
-    pub(super) active_entry_wait: Option<&'a EntryState>,
+    pub(crate) active_entry_wait: Option<&'a EntryState>,
 }
 
-pub(super) fn render_output_pane(
+pub(crate) fn render_output_pane(
     frame: &mut Frame<'_>,
     area: Rect,
     args: OutputPaneRenderArgs<'_>,
 ) {
     let OutputPaneRenderArgs {
         active_logs,
+        active_output_lines,
         scroll_offset,
         max_offset,
         render_scroll_offset,
@@ -81,11 +84,16 @@ pub(super) fn render_output_pane(
         ..area
     };
     let output_height = content_area.height as usize;
-    let lines = output_lines(
-        active_logs,
-        active_is_shell,
-        active_elapsed,
-        active_restart_count,
+    let lines = active_output_lines.map_or_else(
+        || {
+            output_lines(
+                active_logs,
+                active_is_shell,
+                active_elapsed,
+                active_restart_count,
+            )
+        },
+        <[Line<'static>]>::to_vec,
     );
 
     let shell_inactive_style = if active_is_shell && !shell_capture_mode {

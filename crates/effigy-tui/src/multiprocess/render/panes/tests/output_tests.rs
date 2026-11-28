@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use ratatui::backend::TestBackend;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::Terminal;
 
 use crate::core::{LogEntry, LogEntryKind};
@@ -24,6 +24,7 @@ fn render_view(view: &ActiveViewModel, active_process: &str) -> (Vec<String>, Ve
                 Rect::new(0, 0, 11, 5),
                 OutputPaneRenderArgs {
                     active_logs: &view.active_logs,
+                    active_output_lines: view.active_output_lines.as_deref(),
                     scroll_offset: view.scroll_offset,
                     max_offset: view.max_offset,
                     render_scroll_offset: view.render_scroll_offset,
@@ -32,13 +33,13 @@ fn render_view(view: &ActiveViewModel, active_process: &str) -> (Vec<String>, Ve
                     active_startup_state: ProcessStartupState::Running,
                     active_vt: false,
                     process_name: active_process,
-                    shell_capture_mode: false,
+                    shell_capture_mode: active_process == "shell",
                     active_output_seen: view.active_output_seen,
                     spinner_tick: 0,
                     active_elapsed: view.active_elapsed,
                     active_restart_count: view.active_restart_count,
                     exit_states: &exits,
-                    shell_cursor: None,
+                    shell_cursor: view.shell_cursor,
                     active_entry_wait: None,
                 },
             );
@@ -58,6 +59,43 @@ fn render_view(view: &ActiveViewModel, active_process: &str) -> (Vec<String>, Ve
     (output, scrollbar)
 }
 
+fn rendered_cursor_position(view: &ActiveViewModel, active_process: &str) -> Position {
+    use crate::core::ProcessExitState;
+    use crate::multiprocess::render::panes::{render_output_pane, OutputPaneRenderArgs};
+
+    let exits = HashMap::<String, ProcessExitState>::new();
+    let mut terminal = Terminal::new(TestBackend::new(11, 5)).expect("test terminal");
+    terminal
+        .draw(|frame| {
+            render_output_pane(
+                frame,
+                Rect::new(0, 0, 11, 5),
+                OutputPaneRenderArgs {
+                    active_logs: &view.active_logs,
+                    active_output_lines: view.active_output_lines.as_deref(),
+                    scroll_offset: view.scroll_offset,
+                    max_offset: view.max_offset,
+                    render_scroll_offset: view.render_scroll_offset,
+                    scrollbar_total: view.scrollbar_total,
+                    active_process,
+                    active_startup_state: ProcessStartupState::Running,
+                    active_vt: true,
+                    process_name: active_process,
+                    shell_capture_mode: true,
+                    active_output_seen: view.active_output_seen,
+                    spinner_tick: 0,
+                    active_elapsed: view.active_elapsed,
+                    active_restart_count: view.active_restart_count,
+                    exit_states: &exits,
+                    shell_cursor: view.shell_cursor,
+                    active_entry_wait: None,
+                },
+            );
+        })
+        .expect("render shell output pane");
+    terminal.backend().cursor_position()
+}
+
 #[test]
 fn plain_and_vt_view_models_drive_the_scrollbar_to_both_endpoints() {
     fn assert_endpoints(state: &mut SessionState, vt: bool, process: &str, bottom_marker: &str) {
@@ -66,6 +104,18 @@ fn plain_and_vt_view_models_drive_the_scrollbar_to_both_endpoints() {
         let top_view = build_active_view_model(state, 5, 10, vt);
         let (_, top_bar) = render_view(&top_view, process);
         assert_eq!(top_bar[1], "█", "top track: {top_bar:?}");
+
+        state.set_scroll_offset_for(process, top_view.max_offset / 2);
+        let middle_view = build_active_view_model(state, 5, 10, vt);
+        let (_, middle_bar) = render_view(&middle_view, process);
+        let middle_thumb = middle_bar
+            .iter()
+            .position(|cell| cell == "█")
+            .expect("middle scrollbar thumb");
+        assert!(
+            (1..3).contains(&middle_thumb),
+            "middle track: {middle_bar:?}"
+        );
 
         state.set_follow_for(process, true);
         let bottom_view = build_active_view_model(state, 5, 10, vt);
@@ -126,6 +176,15 @@ fn fitting_content_renders_a_full_track_thumb() {
     assert_eq!(view.max_offset, 0);
     let (_, bar) = render_view(&view, "plain");
     assert_eq!(&bar[1..4], &["█", "█", "█"]);
+
+    let mut vt = SessionState::new(vec!["vt".to_owned()], 3, 40, 500);
+    vt.output_seen.insert("vt".to_owned(), true);
+    vt.vt_saw_chunk.insert("vt".to_owned(), true);
+    vt.vt_parsers.get_mut("vt").unwrap().process(b"short");
+    let vt_view = build_active_view_model(&mut vt, 5, 10, true);
+    assert_eq!(vt_view.max_offset, 0);
+    let (_, vt_bar) = render_view(&vt_view, "vt");
+    assert_eq!(&vt_bar[1..4], &["█", "█", "█"]);
 }
 
 #[test]
@@ -162,6 +221,82 @@ fn wrapped_vt_history_remains_reachable_across_visual_scroll_rows() {
             "missing {marker}: {all_frames}"
         );
     }
+}
+
+#[test]
+fn vt_follow_renders_history_above_u16_range_from_a_cached_window() {
+    let mut state = SessionState::new(vec!["vt".to_owned()], 40, 240, 8000);
+    state.output_seen.insert("vt".to_owned(), true);
+    state.vt_saw_chunk.insert("vt".to_owned(), true);
+    let mut output = String::with_capacity(8_001 * 242);
+    let filled_row = "x".repeat(233);
+    for index in 0..8_000 {
+        output.push_str(&format!("{index:04}-{filled_row}"));
+        output.push_str("\r\n");
+    }
+    output.push_str("LATEST");
+    state
+        .vt_parsers
+        .get_mut("vt")
+        .unwrap()
+        .process(output.as_bytes());
+
+    let view = build_active_view_model(&mut state, 5, 10, true);
+    assert!(view.max_offset > u16::MAX as usize);
+    assert!(view.render_scroll_offset <= u16::MAX as usize);
+    assert_eq!(view.scroll_offset, view.max_offset);
+    let (rows, scrollbar) = render_view(&view, "vt");
+    assert!(rows[4].contains("LATEST"), "bottom row: {rows:?}");
+    assert_eq!(scrollbar[3], "█", "scrollbar: {scrollbar:?}");
+
+    let cache = state.vt_history_cache.get("vt").expect("VT history cache");
+    assert_eq!(cache.history_build_count(), 1);
+    let next_frame = build_active_view_model(&mut state, 5, 10, true);
+    assert_eq!(next_frame.max_offset, view.max_offset);
+    assert_eq!(
+        state
+            .vt_history_cache
+            .get("vt")
+            .expect("cached history")
+            .history_build_count(),
+        1,
+        "a redraw reuses the VT history rows"
+    );
+}
+
+#[test]
+fn shell_capture_cursor_tracks_the_visible_prompt_after_scrollback() {
+    let mut state = SessionState::new(vec!["shell".to_owned()], 40, 40, 500);
+    state.output_seen.insert("shell".to_owned(), true);
+    state.vt_saw_chunk.insert("shell".to_owned(), true);
+    let parser = state.vt_parsers.get_mut("shell").unwrap();
+    let mut shell_output = String::new();
+    for index in 0..60 {
+        shell_output.push_str(&format!("old-{index}\r\n"));
+    }
+    shell_output.push_str("PROMPT> ");
+    parser.process(shell_output.as_bytes());
+
+    let view = build_active_view_model(&mut state, 5, 10, true);
+    let (rows, _) = render_view(&view, "shell");
+    let cursor = rendered_cursor_position(&view, "shell");
+    let local_cursor = view.shell_cursor.expect("visible shell cursor");
+    assert_eq!(cursor, Position::new(local_cursor.1, local_cursor.0));
+    assert!(
+        rows[usize::from(local_cursor.0)].contains("PROMPT>"),
+        "rows: {rows:?}; cursor: {local_cursor:?}; logs: {:?}",
+        view.active_logs
+            .iter()
+            .map(|entry| entry.line.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(view.max_offset > 0, "fixture includes VT scrollback");
+
+    state.set_follow_for("shell", false);
+    state.set_scroll_offset_for("shell", 0);
+    let scrolled_view = build_active_view_model(&mut state, 5, 10, true);
+    assert_eq!(scrolled_view.scroll_offset, 0);
+    assert_eq!(scrolled_view.shell_cursor, None);
 }
 
 #[test]

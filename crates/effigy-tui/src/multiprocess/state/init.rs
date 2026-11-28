@@ -57,6 +57,7 @@ impl SessionState {
             vt_enabled_processes: HashSet::new(),
             vt_parsers,
             vt_saw_chunk,
+            vt_history_cache: HashMap::new(),
         }
     }
 }
