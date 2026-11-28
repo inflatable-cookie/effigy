@@ -4,7 +4,7 @@ use vt100::Parser as VtParser;
 use super::super::state::SessionState;
 use super::snapshot::ActiveSnapshot;
 use crate::multiprocess::render::panes::output::output_lines;
-use crate::terminal_text::vt_logs;
+use crate::terminal_text::vt_history_logs;
 use ratatui::widgets::{Paragraph, Wrap};
 use std::time::Duration;
 
@@ -71,13 +71,7 @@ fn build_vt_scroll_view(
         .vt_parsers
         .get_mut(&snapshot.name)
         .expect("active vt parser missing unexpectedly");
-    let (mut rendered, _, max_vt) = vt_logs(
-        parser,
-        output_height.saturating_sub(1).max(1),
-        output_width.max(1),
-        snapshot.stored_offset,
-        snapshot.is_follow,
-    );
+    let mut rendered = vt_history_logs(parser, output_height.saturating_sub(1).max(1));
     if let Some(buffer) = state.logs_for(&snapshot.name) {
         rendered.extend(
             buffer
@@ -95,8 +89,7 @@ fn build_vt_scroll_view(
     let visual_line_count = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .line_count(output_width.max(1).min(u16::MAX as usize) as u16);
-    let trailing_offset = visual_line_count.saturating_sub(output_height.max(1));
-    let max_offset = max_vt.saturating_add(trailing_offset);
+    let max_offset = visual_line_count.saturating_sub(output_height);
     let clamped = if snapshot.is_follow {
         max_offset
     } else {
@@ -107,11 +100,7 @@ fn build_vt_scroll_view(
         logs: rendered,
         scroll_offset: clamped,
         max_offset,
-        render_scroll_offset: if snapshot.is_follow {
-            trailing_offset
-        } else {
-            clamped.saturating_sub(max_vt)
-        },
+        render_scroll_offset: clamped,
         scrollbar_total: max_offset.saturating_add(1),
     }
 }

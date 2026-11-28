@@ -6,43 +6,37 @@ use ratatui::layout::Rect;
 use ratatui::Terminal;
 
 use crate::core::{LogEntry, LogEntryKind};
-use crate::multiprocess::state::ProcessStartupState;
+use crate::multiprocess::state::{ProcessStartupState, SessionState};
+use crate::multiprocess::view_model::{build_active_view_model, ActiveViewModel};
 
 use super::super::output::{output_lines, waiting_for_output_lines};
 
-fn scrollbar_thumb_at(offset: usize) -> String {
+fn render_view(view: &ActiveViewModel, active_process: &str) -> (Vec<String>, Vec<String>) {
     use crate::core::ProcessExitState;
     use crate::multiprocess::render::panes::{render_output_pane, OutputPaneRenderArgs};
 
-    let logs = (0..20)
-        .map(|idx| LogEntry {
-            styles: None,
-            kind: LogEntryKind::Stdout,
-            line: format!("line-{idx}"),
-        })
-        .collect::<Vec<_>>();
     let exits = HashMap::<String, ProcessExitState>::new();
-    let mut terminal = Terminal::new(TestBackend::new(10, 5)).expect("test terminal");
+    let mut terminal = Terminal::new(TestBackend::new(11, 5)).expect("test terminal");
     terminal
         .draw(|frame| {
             render_output_pane(
                 frame,
-                Rect::new(0, 0, 10, 5),
+                Rect::new(0, 0, 11, 5),
                 OutputPaneRenderArgs {
-                    active_logs: &logs,
-                    scroll_offset: offset,
-                    max_offset: 15,
-                    render_scroll_offset: offset,
-                    scrollbar_total: 16,
-                    active_process: "api",
+                    active_logs: &view.active_logs,
+                    scroll_offset: view.scroll_offset,
+                    max_offset: view.max_offset,
+                    render_scroll_offset: view.render_scroll_offset,
+                    scrollbar_total: view.scrollbar_total,
+                    active_process,
                     active_startup_state: ProcessStartupState::Running,
                     active_vt: false,
-                    process_name: "api",
+                    process_name: active_process,
                     shell_capture_mode: false,
-                    active_output_seen: true,
+                    active_output_seen: view.active_output_seen,
                     spinner_tick: 0,
-                    active_elapsed: Duration::ZERO,
-                    active_restart_count: 0,
+                    active_elapsed: view.active_elapsed,
+                    active_restart_count: view.active_restart_count,
                     exit_states: &exits,
                     shell_cursor: None,
                     active_entry_wait: None,
@@ -51,23 +45,123 @@ fn scrollbar_thumb_at(offset: usize) -> String {
         })
         .expect("render output pane");
     let buffer = terminal.backend().buffer();
-    (0..5)
-        .map(|row| buffer[(9, row)].symbol())
-        .collect::<Vec<_>>()
-        .join("")
+    let output = (0..5)
+        .map(|row| {
+            (0..10)
+                .map(|col| buffer[(col, row)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    let scrollbar = (0..5)
+        .map(|row| buffer[(10, row)].symbol().to_owned())
+        .collect();
+    (output, scrollbar)
 }
 
 #[test]
-fn output_scrollbar_thumb_reaches_both_track_endpoints() {
-    let top = scrollbar_thumb_at(0);
-    let middle = scrollbar_thumb_at(7);
-    let bottom = scrollbar_thumb_at(15);
-    let top = top.chars().collect::<Vec<_>>();
-    let middle = middle.chars().collect::<Vec<_>>();
-    let bottom = bottom.chars().collect::<Vec<_>>();
-    assert_eq!(top[1], '█', "top track: {top:?}");
-    assert_eq!(middle[2], '█', "middle track: {middle:?}");
-    assert_eq!(bottom[3], '█', "bottom track: {bottom:?}");
+fn plain_and_vt_view_models_drive_the_scrollbar_to_both_endpoints() {
+    fn assert_endpoints(state: &mut SessionState, vt: bool, process: &str, bottom_marker: &str) {
+        state.set_follow_for(process, false);
+        state.set_scroll_offset_for(process, 0);
+        let top_view = build_active_view_model(state, 5, 10, vt);
+        let (_, top_bar) = render_view(&top_view, process);
+        assert_eq!(top_bar[1], "█", "top track: {top_bar:?}");
+
+        state.set_follow_for(process, true);
+        let bottom_view = build_active_view_model(state, 5, 10, vt);
+        let (bottom_output, bottom_bar) = render_view(&bottom_view, process);
+        assert!(bottom_view.max_offset > 0);
+        assert_eq!(bottom_bar[3], "█", "bottom track: {bottom_bar:?}");
+        assert!(
+            bottom_output.join("\n").contains("NEWEST"),
+            "output: {bottom_output:?}"
+        );
+        assert!(
+            bottom_output[4].contains(bottom_marker),
+            "bottom row: {bottom_output:?}"
+        );
+    }
+
+    let mut plain = SessionState::new(vec!["plain".to_owned()], 40, 40, 500);
+    plain.output_seen.insert("plain".to_owned(), true);
+    plain.logs.get_mut("plain").unwrap().extend([
+        LogEntry {
+            styles: None,
+            kind: LogEntryKind::Stdout,
+            line: "historical output that wraps in this pane".to_owned(),
+        },
+        LogEntry {
+            styles: None,
+            kind: LogEntryKind::Stdout,
+            line: "NEWEST".to_owned(),
+        },
+    ]);
+    assert_endpoints(&mut plain, false, "plain", "NEWEST");
+
+    let mut vt = SessionState::new(vec!["vt".to_owned()], 3, 40, 500);
+    vt.output_seen.insert("vt".to_owned(), true);
+    vt.vt_saw_chunk.insert("vt".to_owned(), true);
+    vt.vt_parsers
+        .get_mut("vt")
+        .unwrap()
+        .process(b"BEGIN--1234567890--MIDDLE--abcdefghij--END\r\nNEWEST\r\n");
+    vt.logs.get_mut("vt").unwrap().push_back(LogEntry {
+        styles: None,
+        kind: LogEntryKind::Exit,
+        line: "final exit".to_owned(),
+    });
+    assert_endpoints(&mut vt, true, "vt", "final exit");
+}
+
+#[test]
+fn fitting_content_renders_a_full_track_thumb() {
+    let mut state = SessionState::new(vec!["plain".to_owned()], 40, 40, 500);
+    state.output_seen.insert("plain".to_owned(), true);
+    state.logs.get_mut("plain").unwrap().push_back(LogEntry {
+        styles: None,
+        kind: LogEntryKind::Stdout,
+        line: "short".to_owned(),
+    });
+    let view = build_active_view_model(&mut state, 5, 10, false);
+    assert_eq!(view.max_offset, 0);
+    let (_, bar) = render_view(&view, "plain");
+    assert_eq!(&bar[1..4], &["█", "█", "█"]);
+}
+
+#[test]
+fn wrapped_vt_history_remains_reachable_across_visual_scroll_rows() {
+    let mut state = SessionState::new(vec!["vt".to_owned()], 3, 40, 500);
+    state.output_seen.insert("vt".to_owned(), true);
+    state.vt_saw_chunk.insert("vt".to_owned(), true);
+    state
+        .vt_parsers
+        .get_mut("vt")
+        .unwrap()
+        .process(b"BEGIN--1234567890--MIDDLE--abcdefghij--END\r\nNEWEST\r\n");
+
+    let max_offset = build_active_view_model(&mut state, 5, 10, true).max_offset;
+    let mut all_frames = String::new();
+    for offset in 0..=max_offset {
+        state.set_follow_for("vt", false);
+        state.set_scroll_offset_for("vt", offset);
+        let view = build_active_view_model(&mut state, 5, 10, true);
+        let (rows, _) = render_view(&view, "vt");
+        all_frames.push_str(&rows.join(""));
+    }
+
+    for marker in [
+        "BEGIN",
+        "1234567890",
+        "MIDDLE",
+        "abcdefghij",
+        "END",
+        "NEWEST",
+    ] {
+        assert!(
+            all_frames.contains(marker),
+            "missing {marker}: {all_frames}"
+        );
+    }
 }
 
 #[test]

@@ -14,7 +14,7 @@ pub use ingest::{ingest_log_payload, push_entry};
 pub use live::take_complete_terminal_bytes;
 pub use live::{render_vt_lines, LiveTerminalBuffer};
 pub use sanitize::sanitize_log_text;
-pub use vt::vt_logs;
+pub use vt::{vt_history_logs, vt_logs};
 
 #[cfg(test)]
 mod tests;

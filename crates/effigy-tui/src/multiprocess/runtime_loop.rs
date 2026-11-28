@@ -134,6 +134,7 @@ pub(super) fn run_event_loop_with_control(
             if key.kind != KeyEventKind::Press {
                 continue;
             }
+            let active_index_before_key = runtime.state.active_index;
             match handle_key_event(
                 &key,
                 KeyEventContext {
@@ -147,9 +148,18 @@ pub(super) fn run_event_loop_with_control(
                 LoopControl::Continue => {}
                 LoopControl::Quit => return Ok(true),
             }
+            if active_tab_changed(active_index_before_key, runtime.state.active_index) {
+                // Leave queued keys for the next frame, which will recompute
+                // the newly selected tab's scroll range before handling them.
+                break;
+            }
         }
     }
     Ok(false)
+}
+
+fn active_tab_changed(previous: usize, current: usize) -> bool {
+    previous != current
 }
 
 enum TerminalInput {
@@ -307,5 +317,74 @@ mod shutdown_tests {
             !may_stop_before_drawing(&session, false),
             "the failure frame must still be drawn"
         );
+    }
+}
+
+#[cfg(test)]
+mod tab_switch_tests {
+    use std::path::PathBuf;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use effigy_process::ProcessSupervisor;
+
+    use super::*;
+    use crate::core::{LogEntry, LogEntryKind};
+    use crate::multiprocess::diagnostics::RuntimeDiagnostics;
+    use crate::multiprocess::events::{handle_key_event, KeyEventContext};
+    use crate::multiprocess::state::SessionState;
+    use crate::multiprocess::view_model::build_active_view_model;
+
+    #[test]
+    fn a_queued_scroll_key_uses_the_new_tabs_range_after_switching_tabs() {
+        let supervisor =
+            ProcessSupervisor::spawn(PathBuf::from("."), Vec::new()).expect("empty supervisor");
+        let mut state =
+            SessionState::new(vec!["short".to_owned(), "history".to_owned()], 40, 120, 500);
+        state.follow_mode.insert("history".to_owned(), false);
+        state.scroll_offsets.insert("history".to_owned(), 3);
+        state
+            .logs
+            .get_mut("history")
+            .unwrap()
+            .extend((0..30).map(|idx| LogEntry {
+                styles: None,
+                kind: LogEntryKind::Stdout,
+                line: format!("history-{idx}"),
+            }));
+        let short_view = build_active_view_model(&mut state, 5, 20, false);
+        assert_eq!(short_view.max_offset, 0);
+
+        let previous = state.active_index;
+        handle_key_event(
+            &KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            KeyEventContext {
+                supervisor: &supervisor,
+                state: &mut state,
+                diagnostics: &mut RuntimeDiagnostics::from_env(),
+                options: Default::default(),
+                max_offset: short_view.max_offset,
+            },
+        )
+        .expect("switch tab");
+        assert!(active_tab_changed(previous, state.active_index));
+
+        // The runtime yields the key batch here, rebuilds the selected view,
+        // then handles the still-queued Down key with its fresh range.
+        let history_view = build_active_view_model(&mut state, 5, 20, false);
+        assert!(history_view.max_offset > 3);
+        handle_key_event(
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            KeyEventContext {
+                supervisor: &supervisor,
+                state: &mut state,
+                diagnostics: &mut RuntimeDiagnostics::from_env(),
+                options: Default::default(),
+                max_offset: history_view.max_offset,
+            },
+        )
+        .expect("scroll selected tab");
+
+        assert_eq!(state.scroll_offset_for("history"), 4);
+        assert!(!state.follow_for("history"));
     }
 }

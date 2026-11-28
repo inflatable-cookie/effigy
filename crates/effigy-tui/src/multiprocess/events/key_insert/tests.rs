@@ -82,4 +82,49 @@ fn insert_mode_scroll_down_to_bottom_reenables_follow() {
 
     assert_eq!(state.scroll_offset_for("api"), 10);
     assert!(state.follow_for("api"));
+
+    state
+        .logs
+        .get_mut("api")
+        .unwrap()
+        .push_back(crate::core::LogEntry {
+            styles: None,
+            kind: crate::core::LogEntryKind::Stdout,
+            line: "incoming output".to_owned(),
+        });
+    let view = crate::multiprocess::view_model::build_active_view_model(&mut state, 5, 80, false);
+    assert_eq!(view.scroll_offset, view.max_offset);
+    assert_eq!(view.active_logs.last().unwrap().line, "incoming output");
+}
+
+#[test]
+fn insert_mode_down_to_bottom_reenables_follow_for_incoming_output() {
+    let supervisor = empty_supervisor();
+    let mut state = SessionState::new(vec!["api".to_owned()], 2000, 240, 8000);
+    state.input_mode = InputMode::Insert;
+    state.set_follow_for("api", false);
+    state.set_scroll_offset_for("api", 9);
+
+    handle_insert_key(
+        &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &supervisor,
+        &mut state,
+        10,
+    )
+    .expect("down");
+    assert_eq!(state.scroll_offset_for("api"), 10);
+    assert!(state.follow_for("api"));
+
+    state
+        .logs
+        .get_mut("api")
+        .unwrap()
+        .push_back(crate::core::LogEntry {
+            styles: None,
+            kind: crate::core::LogEntryKind::Stdout,
+            line: "incoming output".to_owned(),
+        });
+    let view = crate::multiprocess::view_model::build_active_view_model(&mut state, 5, 80, false);
+    assert_eq!(view.scroll_offset, view.max_offset);
+    assert_eq!(view.active_logs.last().unwrap().line, "incoming output");
 }
