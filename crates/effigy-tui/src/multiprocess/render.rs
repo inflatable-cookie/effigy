@@ -13,7 +13,7 @@ use crate::waits::EntryState;
 mod footer;
 mod header;
 mod help_overlay;
-mod panes;
+pub(crate) mod panes;
 
 use footer::render_footer;
 use header::{render_tabs, TabBar};

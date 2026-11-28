@@ -21,6 +21,7 @@ fn insert_mode_char_backspace_and_escape_update_input_state() {
         &KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
         &supervisor,
         &mut state,
+        0,
     )
     .expect("insert char");
     assert_eq!(state.input_line, "x");
@@ -29,6 +30,7 @@ fn insert_mode_char_backspace_and_escape_update_input_state() {
         &KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
         &supervisor,
         &mut state,
+        0,
     )
     .expect("backspace");
     assert!(state.input_line.is_empty());
@@ -38,6 +40,7 @@ fn insert_mode_char_backspace_and_escape_update_input_state() {
         &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         &supervisor,
         &mut state,
+        0,
     )
     .expect("escape to command");
     assert_eq!(state.input_mode, InputMode::Command);
@@ -54,8 +57,29 @@ fn insert_mode_enter_with_non_empty_line_clears_buffer_after_send() {
         &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
         &supervisor,
         &mut state,
+        0,
     )
     .expect("enter send");
 
     assert!(state.input_line.is_empty());
+}
+
+#[test]
+fn insert_mode_scroll_down_to_bottom_reenables_follow() {
+    let supervisor = empty_supervisor();
+    let mut state = SessionState::new(vec!["api".to_owned()], 2000, 240, 8000);
+    state.input_mode = InputMode::Insert;
+    state.set_follow_for("api", false);
+    state.set_scroll_offset_for("api", 8);
+
+    handle_insert_key(
+        &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        &supervisor,
+        &mut state,
+        10,
+    )
+    .expect("page down");
+
+    assert_eq!(state.scroll_offset_for("api"), 10);
+    assert!(state.follow_for("api"));
 }

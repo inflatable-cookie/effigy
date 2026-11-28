@@ -11,7 +11,7 @@ use crate::core::{InputMode, LogEntry, ProcessExitState};
 use crate::waits::EntryState;
 
 mod input;
-mod output;
+pub(crate) mod output;
 mod shell_cursor;
 #[cfg(test)]
 mod tests;

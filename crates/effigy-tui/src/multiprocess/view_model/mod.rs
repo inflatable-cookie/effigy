@@ -33,20 +33,22 @@ pub fn build_active_view_model(
     vt_emulator_enabled: bool,
 ) -> ActiveViewModel {
     let snapshot = active_snapshot(state);
+    let now = Instant::now();
+    let active_elapsed = state
+        .process_started_at_for(&snapshot.name)
+        .map(|started| now.saturating_duration_since(started))
+        .unwrap_or_default();
+    let active_restart_count = snapshot.restart_count;
     let scroll = build_scroll_view(
         state,
         &snapshot,
         output_height,
         output_width,
         vt_emulator_enabled,
+        active_elapsed,
+        active_restart_count,
     );
     let shell_cursor = shell_cursor(state, &snapshot.name, vt_emulator_enabled);
-
-    let now = Instant::now();
-    let active_elapsed = state
-        .process_started_at_for(&snapshot.name)
-        .map(|started| now.saturating_duration_since(started))
-        .unwrap_or_default();
 
     ActiveViewModel {
         active_process: snapshot.name,
@@ -59,7 +61,7 @@ pub fn build_active_view_model(
         is_follow: snapshot.is_follow,
         shell_cursor,
         active_elapsed,
-        active_restart_count: snapshot.restart_count,
+        active_restart_count,
         active_output_seen: snapshot.output_seen,
     }
 }

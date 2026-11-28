@@ -1,9 +1,74 @@
+use std::collections::HashMap;
 use std::time::Duration;
+
+use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
+use ratatui::Terminal;
 
 use crate::core::{LogEntry, LogEntryKind};
 use crate::multiprocess::state::ProcessStartupState;
 
 use super::super::output::{output_lines, waiting_for_output_lines};
+
+fn scrollbar_thumb_at(offset: usize) -> String {
+    use crate::core::ProcessExitState;
+    use crate::multiprocess::render::panes::{render_output_pane, OutputPaneRenderArgs};
+
+    let logs = (0..20)
+        .map(|idx| LogEntry {
+            styles: None,
+            kind: LogEntryKind::Stdout,
+            line: format!("line-{idx}"),
+        })
+        .collect::<Vec<_>>();
+    let exits = HashMap::<String, ProcessExitState>::new();
+    let mut terminal = Terminal::new(TestBackend::new(10, 5)).expect("test terminal");
+    terminal
+        .draw(|frame| {
+            render_output_pane(
+                frame,
+                Rect::new(0, 0, 10, 5),
+                OutputPaneRenderArgs {
+                    active_logs: &logs,
+                    scroll_offset: offset,
+                    max_offset: 15,
+                    render_scroll_offset: offset,
+                    scrollbar_total: 16,
+                    active_process: "api",
+                    active_startup_state: ProcessStartupState::Running,
+                    active_vt: false,
+                    process_name: "api",
+                    shell_capture_mode: false,
+                    active_output_seen: true,
+                    spinner_tick: 0,
+                    active_elapsed: Duration::ZERO,
+                    active_restart_count: 0,
+                    exit_states: &exits,
+                    shell_cursor: None,
+                    active_entry_wait: None,
+                },
+            );
+        })
+        .expect("render output pane");
+    let buffer = terminal.backend().buffer();
+    (0..5)
+        .map(|row| buffer[(9, row)].symbol())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[test]
+fn output_scrollbar_thumb_reaches_both_track_endpoints() {
+    let top = scrollbar_thumb_at(0);
+    let middle = scrollbar_thumb_at(7);
+    let bottom = scrollbar_thumb_at(15);
+    let top = top.chars().collect::<Vec<_>>();
+    let middle = middle.chars().collect::<Vec<_>>();
+    let bottom = bottom.chars().collect::<Vec<_>>();
+    assert_eq!(top[1], '█', "top track: {top:?}");
+    assert_eq!(middle[2], '█', "middle track: {middle:?}");
+    assert_eq!(bottom[3], '█', "bottom track: {bottom:?}");
+}
 
 #[test]
 fn output_lines_include_runtime_meta_for_non_shell_processes() {

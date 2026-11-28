@@ -9,7 +9,7 @@ use crate::waits::{EntryPhase, EntryState};
 
 use super::super::super::terminal_text::{ansi_line, format_elapsed, runtime_meta_line};
 
-pub(super) fn output_lines(
+pub(crate) fn output_lines(
     active_logs: &[LogEntry],
     active_is_shell: bool,
     active_elapsed: Duration,

@@ -54,13 +54,12 @@ pub(super) fn handle_command_key(
         }
         KeyCode::Down => {
             let active = state.active_process().to_owned();
-            state.set_scroll_offset_for(
-                &active,
-                state
-                    .scroll_offset_for(&active)
-                    .saturating_add(1)
-                    .min(max_offset),
-            );
+            let next = state
+                .scroll_offset_for(&active)
+                .saturating_add(1)
+                .min(max_offset);
+            state.set_scroll_offset_for(&active, next);
+            state.set_follow_for(&active, next >= max_offset);
         }
         KeyCode::PageUp => {
             let active = state.active_process().to_owned();
@@ -72,13 +71,12 @@ pub(super) fn handle_command_key(
         }
         KeyCode::PageDown => {
             let active = state.active_process().to_owned();
-            state.set_scroll_offset_for(
-                &active,
-                state
-                    .scroll_offset_for(&active)
-                    .saturating_add(10)
-                    .min(max_offset),
-            );
+            let next = state
+                .scroll_offset_for(&active)
+                .saturating_add(10)
+                .min(max_offset);
+            state.set_scroll_offset_for(&active, next);
+            state.set_follow_for(&active, next >= max_offset);
         }
         KeyCode::Home => {
             let active = state.active_process().to_owned();
