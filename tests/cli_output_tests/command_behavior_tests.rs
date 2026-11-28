@@ -872,7 +872,7 @@ fn cli_contracts_contract_body_refusal_keeps_its_bytes() {
     );
     assert_eq!(
         normalize(&text.stderr),
-        "[error] failed to read <repo>/missing.json: No such file or directory (os error 2)\n"
+        "\n[error] failed to read <repo>/missing.json: No such file or directory (os error 2)\n\n"
     );
 
     assert_eq!(normalize(&json.stderr), "");
@@ -1542,7 +1542,7 @@ fn cli_changelog_extract_fails_for_missing_version() {
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
     assert_eq!(
         stderr,
-        "[error] version `9.9.9` not found or has no entries in CHANGELOG.md\n"
+        "\n[error] version `9.9.9` not found or has no entries in CHANGELOG.md\n\n"
     );
 }
 
@@ -2307,7 +2307,7 @@ fn cli_release_plan_replaces_the_retired_simulate_command() {
         .1;
     assert_eq!(
         refusal,
-        "  `effigy release simulate` is retired in v0.15: use `effigy release --plan`, which shows the whole pipeline (next versions, files, gates by stage, artifacts, targets and approval checkpoints) and still mutates nothing. See the v0.15.0 Removed entry in CHANGELOG.md\n  hint: Run `effigy release --help` for every form\n\neffigy release accepts here: abort, approve, decide, gates, receipt, resume, run, settle, status\n"
+        "  `effigy release simulate` is retired in v0.15: use `effigy release --plan`, which shows the whole pipeline (next versions, files, gates by stage, artifacts, targets and approval checkpoints) and still mutates nothing. See the v0.15.0 Removed entry in CHANGELOG.md\n  hint: Run `effigy release --help` for every form\n\neffigy release accepts here: abort, approve, decide, gates, receipt, resume, run, settle, status\n\n"
     );
 }
 

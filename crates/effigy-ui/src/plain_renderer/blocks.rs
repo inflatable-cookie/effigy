@@ -2,6 +2,7 @@ use std::io::Write;
 
 use anstyle::Style;
 
+use crate::human::{style_inline_code, style_inline_code_with_base};
 use crate::renderer::UiResult;
 use effigy_core::widgets::{KeyValue, MessageBlock, NoticeLevel, StepState, SummaryCounts};
 
@@ -36,10 +37,18 @@ impl<W: Write> PlainRenderer<W> {
         block: &MessageBlock,
     ) -> UiResult<()> {
         let marker = self.style_text(style, label);
-        writeln!(self.writer, "{marker} {}", block.title)?;
-        writeln!(self.writer, "  {}", block.body)?;
+        let title = style_inline_code_with_base(
+            &block.title,
+            self.theme.inline_code.bold(),
+            Some(self.theme.task_name),
+            self.color_enabled,
+        );
+        let body = style_inline_code(&block.body, self.theme.inline_code, self.color_enabled);
+        writeln!(self.writer, "{marker} {title}")?;
+        writeln!(self.writer, "  {body}")?;
         if let Some(hint) = &block.hint {
-            let hint_label = self.style_text(self.theme.muted, "hint");
+            let hint_label = self.style_text(self.theme.accent, "hint");
+            let hint = style_inline_code(hint, self.theme.inline_code, self.color_enabled);
             writeln!(self.writer, "  {hint_label}: {hint}")?;
         }
         Ok(())

@@ -41,6 +41,37 @@ fn cli_parse_error_includes_usage_in_stderr() {
 }
 
 #[test]
+fn cli_parse_error_has_spacing_and_honors_color_environment() {
+    let colored = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .arg("tasks")
+        .arg("--repo")
+        .env("EFFIGY_COLOR", "always")
+        .env_remove("NO_COLOR")
+        .output_owned()
+        .expect("run colored effigy");
+    let colored_stderr = String::from_utf8(colored.stderr).expect("utf8 stderr");
+    assert!(!colored.status.success());
+    assert!(colored_stderr.starts_with('\n'), "{colored_stderr:?}");
+    assert!(colored_stderr.ends_with("\n\n"), "{colored_stderr:?}");
+    assert!(colored_stderr.contains('\u{1b}'), "{colored_stderr:?}");
+    assert!(colored_stderr.contains("Invalid command arguments"));
+
+    let plain = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .arg("tasks")
+        .arg("--repo")
+        .env("EFFIGY_COLOR", "always")
+        .env("NO_COLOR", "1")
+        .output_owned()
+        .expect("run no-color effigy");
+    let plain_stderr = String::from_utf8(plain.stderr).expect("utf8 stderr");
+    assert!(!plain.status.success());
+    assert!(plain_stderr.starts_with('\n'), "{plain_stderr:?}");
+    assert!(plain_stderr.ends_with("\n\n"), "{plain_stderr:?}");
+    assert!(plain_stderr.contains("Invalid command arguments"));
+    assert!(!plain_stderr.contains('\u{1b}'), "{plain_stderr:?}");
+}
+
+#[test]
 fn cli_parse_error_json_mode_emits_machine_readable_payload() {
     let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
         .arg("--json")

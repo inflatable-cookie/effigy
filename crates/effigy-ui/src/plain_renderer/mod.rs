@@ -1,6 +1,7 @@
 use anstyle::Style;
 use std::io::{IsTerminal, Write};
 
+use crate::human::HumanError;
 use crate::renderer::{Renderer, UiResult};
 use crate::theme::{resolve_color_enabled, OutputMode, Theme};
 use effigy_core::widgets::{
@@ -32,6 +33,16 @@ impl<W: Write> PlainRenderer<W> {
 
     pub fn into_inner(self) -> W {
         self.writer
+    }
+
+    /// Render a human error using this renderer's colour policy and theme.
+    pub fn human_error(&mut self, error: &HumanError) -> UiResult<()> {
+        self.render_text(&error.render_styled(&self.theme, self.color_enabled))
+    }
+
+    /// Render a human warning using this renderer's colour policy and theme.
+    pub fn human_warning(&mut self, error: &HumanError) -> UiResult<()> {
+        self.render_text(&error.render_warning_styled(&self.theme, self.color_enabled))
     }
 
     pub(super) fn style_text(&self, style: Style, text: &str) -> String {
