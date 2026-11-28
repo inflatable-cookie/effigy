@@ -59,3 +59,41 @@ fn human_error_renderer_obeys_its_color_setting() {
     assert!(colored.contains('`'));
     assert!(colored.contains("effigy"));
 }
+
+#[test]
+fn multiline_message_block_only_styles_backticks_paired_on_one_line() {
+    let theme = crate::theme::Theme::default();
+    let mut renderer = PlainRenderer::new(Vec::<u8>::new(), true);
+    renderer
+        .error_block(&MessageBlock::new(
+            "Task failed",
+            "unmatched `opening\nthen closing`\nvalid `effigy check`",
+        ))
+        .expect("render multiline message block");
+    let rendered = String::from_utf8(renderer.into_inner()).expect("utf8");
+    let inline_code_style = theme.inline_code.render().to_string();
+    assert!(rendered.contains(&format!("{inline_code_style}effigy check")));
+    assert!(!rendered.contains(&format!("{inline_code_style}opening\nthen closing")));
+    assert_eq!(
+        strip_ansi(&rendered),
+        "[error] Task failed\n  unmatched `opening\nthen closing`\nvalid `effigy check`\n"
+    );
+}
+
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for code in chars.by_ref() {
+                if code == 'm' {
+                    break;
+                }
+            }
+        } else {
+            plain.push(ch);
+        }
+    }
+    plain
+}
