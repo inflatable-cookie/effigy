@@ -7,9 +7,11 @@ use crate::ident::{self, ProcessIdentity};
 use crate::run::{Effect, EffectState};
 use std::os::fd::{FromRawFd, OwnedFd};
 
-use std::process::ChildStdout;
+use std::process::{ChildStderr, ChildStdout};
+use std::sync::{Arc, Condvar, Mutex};
 
 const GATE_MAX: usize = 64;
+const STDERR_TAIL_MAX: usize = 4 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct MemoryGuard {
@@ -22,6 +24,7 @@ pub(crate) struct MemoryGuard {
     pending_finish: Option<u64>,
     input: Option<ChildStdin>,
     output: Option<ChildStdout>,
+    stderr: StderrCapture,
     pub(crate) identity: Option<ProcessIdentity>,
     cx: EffectContext,
     close_deadline: Option<Instant>,
@@ -217,7 +220,7 @@ impl MemoryGuard {
                 deadline_nanos,
             };
             let mut command = helper(executable, SENTINEL)?;
-            command.stdout(Stdio::piped());
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
             let raw: Vec<_> = copies.iter().map(AsRawFd::as_raw_fd).collect();
             // SAFETY: only async-signal-safe fcntl runs after fork. Each fd is
             // already allocated and held by `copies` through spawn, so it cannot
@@ -247,6 +250,15 @@ impl MemoryGuard {
         .map_err(|error| (error, None))?;
         #[cfg(all(test, feature = "fault-injection"))]
         crate::fault::note_backup(child.id());
+        let stderr = child.stderr.take();
+        let stderr = match stderr_capture(stderr) {
+            Ok(capture) => capture,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err((error.into(), None));
+            }
+        };
         let input = child.stdin.take();
         let output = child.stdout.take();
         let identity = ident::process_identity(child.id()).verified().cloned();
@@ -262,6 +274,7 @@ impl MemoryGuard {
             pending_finish: None,
             input,
             output,
+            stderr,
             identity: identity.clone(),
             cx: cx.clone(),
             close_deadline: None,
@@ -284,11 +297,16 @@ impl MemoryGuard {
                 .ok_or_else(|| io::Error::other("foreground guard output missing"))?;
             nonblocking(input.as_raw_fd())?;
             nonblocking(output.as_raw_fd())?;
-            memory_frame(
-                guard.input.as_mut().expect("input checked"),
-                &config,
-                guard.cx.child(Duration::from_secs(30)).operation(),
-            )?;
+            let startup_frame = {
+                let input = guard.input.as_mut().expect("input checked");
+                memory_frame(
+                    input,
+                    &config,
+                    guard.cx.child(Duration::from_secs(30)).operation(),
+                )
+            };
+            startup_frame
+                .map_err(|error| guard.with_stderr(guard_frame_error(error, "startup frame")))?;
             if purpose == MemoryPurpose::CheckoutLease {
                 crate::fault_point!(WorkspaceBackupAfterConfig)?;
             }
@@ -312,10 +330,11 @@ impl MemoryGuard {
     /// A guard around a helper this test spawned itself, for driving the
     /// owner-side frame and acknowledgement path without a real custodian. It
     /// grants no custody: the recorded identity is only that process's own.
-    #[cfg(all(test, feature = "fault-injection"))]
+    #[cfg(test)]
     pub(super) fn testing(mut child: Child, cx: EffectContext, ack_budget: Duration) -> Self {
         let input = child.stdin.take().expect("piped guard stdin");
         let output = child.stdout.take().expect("piped guard stdout");
+        let stderr = stderr_capture(child.stderr.take()).expect("stderr drainer");
         // The owner always writes and reads these pipes nonblocking, so its
         // deadline check is reached between polls. Keep the fixture identical.
         nonblocking(input.as_raw_fd()).expect("nonblocking guard stdin");
@@ -331,6 +350,7 @@ impl MemoryGuard {
             pending_finish: None,
             input: Some(input),
             output: Some(output),
+            stderr,
             identity,
             cx,
             close_deadline: None,
@@ -339,6 +359,11 @@ impl MemoryGuard {
             ack_budget,
             abandoned: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn testing_ready(&mut self) -> Result<(), RunError> {
+        self.ready()
     }
 
     #[cfg(all(test, feature = "fault-injection"))]
@@ -472,9 +497,9 @@ impl MemoryGuard {
     /// owner started and that its pipe is still ours.
     pub(crate) fn verify_retained(&mut self) -> Result<(), RunError> {
         if self.child.try_wait()?.is_some() {
-            return Err(RunError::unavailable(
+            return Err(self.with_stderr(RunError::unavailable(
                 "foreground guard exited before workload go",
-            ));
+            )));
         }
         let identity = self
             .identity
@@ -501,17 +526,22 @@ impl MemoryGuard {
     fn ready(&mut self) -> Result<(), RunError> {
         let mut byte = [0];
         let cx = self.cx.child(self.ack_budget);
-        let output = self
-            .output
-            .as_mut()
-            .ok_or_else(|| io::Error::other("foreground guard output missing"))?;
-        frame::read_exact(output, &mut byte, cx.operation()).map_err(|_| {
-            RunError::from(io::Error::other(
+        let read_result = {
+            let output = self
+                .output
+                .as_mut()
+                .ok_or_else(|| io::Error::other("foreground guard output missing"))?;
+            frame::read_exact(output, &mut byte, cx.operation())
+        };
+        if read_result.is_err() {
+            return Err(self.with_stderr(RunError::unavailable(
                 "foreground guard closed acknowledgement pipe",
-            ))
-        })?;
+            )));
+        }
         if byte != [1] {
-            return Err(RunError::broken("invalid foreground guard acknowledgement"));
+            return Err(
+                self.with_stderr(RunError::broken("invalid foreground guard acknowledgement"))
+            );
         }
         Ok(())
     }
@@ -532,6 +562,37 @@ impl MemoryGuard {
     pub(crate) fn abandon(&mut self) {
         self.abandoned = true;
     }
+    fn with_stderr(&mut self, error: RunError) -> RunError {
+        self.stderr.wait_for_eof(Duration::from_millis(50));
+        let tail = self.stderr.tail.lock().unwrap_or_else(|e| e.into_inner());
+        let text = String::from_utf8_lossy(&tail)
+            .chars()
+            .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
+            .collect::<String>();
+        let text = text.trim();
+        if text.is_empty() {
+            error
+        } else {
+            match error {
+                RunError::Unavailable(detail) => {
+                    RunError::unavailable(format!("{detail}; foreground guard stderr: {text}"))
+                }
+                RunError::Broken(detail) => {
+                    RunError::broken(format!("{detail}; foreground guard stderr: {text}"))
+                }
+                RunError::Refused(detail) => {
+                    RunError::refused(format!("{detail}; foreground guard stderr: {text}"))
+                }
+                RunError::Reported { category, message } => RunError::reported(
+                    category,
+                    format!("{message}; foreground guard stderr: {text}"),
+                ),
+                // These structured variants are not produced by guard pipe
+                // reads or closure observations.
+                other => other,
+            }
+        }
+    }
     pub(crate) fn close(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
         if self.has_unconfirmed_files() {
             return Err(RunError::unavailable(
@@ -548,19 +609,29 @@ impl MemoryGuard {
                     request
                 }
             };
-            memory_frame(
-                self.input.as_mut().expect("input checked"),
-                &Message::Finish { request },
-                cx.operation(),
-            )?;
-            let output = self
-                .output
-                .as_mut()
-                .ok_or_else(|| RunError::unavailable("custody output closed"))?;
-            read_acknowledgement(output, request, cx.operation())?;
+            let finish = {
+                let input = self.input.as_mut().expect("input checked");
+                memory_frame(input, &Message::Finish { request }, cx.operation())
+            };
+            finish.map_err(|error| self.with_stderr(guard_frame_error(error, "finish frame")))?;
+            let acknowledgement = {
+                let output = self
+                    .output
+                    .as_mut()
+                    .ok_or_else(|| RunError::unavailable("custody output closed"))?;
+                read_acknowledgement(output, request, cx.operation())
+            };
+            acknowledgement.map_err(|error| self.with_stderr(error))?;
             let mut answer = [0];
-            frame::read_exact(output, &mut answer, cx.operation())
-                .map_err(|_| RunError::unavailable("interpolation cleanup answer unavailable"))?;
+            let answer_result = {
+                let output = self.output.as_mut().expect("output checked");
+                frame::read_exact(output, &mut answer, cx.operation())
+            };
+            answer_result.map_err(|_| {
+                self.with_stderr(RunError::unavailable(
+                    "interpolation cleanup answer unavailable",
+                ))
+            })?;
             crate::fault_point!(InterpolationFinishReply)?;
             self.pending_finish = None;
             if answer != [1] {
@@ -577,7 +648,7 @@ impl MemoryGuard {
                 return if exit.success() {
                     Ok(())
                 } else {
-                    Err(RunError::broken("foreground guard left residue"))
+                    Err(self.with_stderr(RunError::broken("foreground guard left residue")))
                 };
             }
             cx.operation().check("foreground guard closure")?;
@@ -613,6 +684,58 @@ impl Drop for MemoryGuard {
     }
 }
 
+#[derive(Debug)]
+struct StderrCapture {
+    tail: Arc<Mutex<Vec<u8>>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl StderrCapture {
+    fn wait_for_eof(&self, timeout: Duration) {
+        let (lock, changed) = &*self.done;
+        let done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !*done {
+            let _ = changed
+                .wait_timeout_while(done, timeout, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Drain stderr for the full helper lifetime. Keeping only the last few KiB
+/// both bounds memory and prevents a chatty guard from blocking on a full pipe.
+fn stderr_capture(stderr: Option<ChildStderr>) -> io::Result<StderrCapture> {
+    let tail = Arc::new(Mutex::new(Vec::with_capacity(STDERR_TAIL_MAX)));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let Some(mut stderr) = stderr else {
+        return Ok(StderrCapture { tail, done });
+    };
+    let shared = Arc::clone(&tail);
+    let reader_done = Arc::clone(&done);
+    std::thread::Builder::new()
+        .name("effigy-guard-stderr".into())
+        .spawn(move || {
+            let mut chunk = [0; 1024];
+            loop {
+                match stderr.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        let mut bytes = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        bytes.extend_from_slice(&chunk[..count]);
+                        if bytes.len() > STDERR_TAIL_MAX {
+                            let excess = bytes.len() - STDERR_TAIL_MAX;
+                            bytes.drain(..excess);
+                        }
+                    }
+                }
+            }
+            let (lock, changed) = &*reader_done;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            changed.notify_all();
+        })?;
+    Ok(StderrCapture { tail, done })
+}
+
 /// How long one receipt frame waits for its own acknowledgement.
 const ACK_BUDGET: Duration = Duration::from_secs(30);
 
@@ -642,11 +765,8 @@ fn read_acknowledgement(
     cx: &crate::ctx::OperationContext,
 ) -> Result<(), RunError> {
     let mut bytes = [0u8; 8];
-    frame::read_exact(reader, &mut bytes, cx).map_err(|_| {
-        RunError::from(io::Error::other(
-            "foreground guard closed acknowledgement pipe",
-        ))
-    })?;
+    frame::read_exact(reader, &mut bytes, cx)
+        .map_err(|_| RunError::unavailable("foreground guard closed acknowledgement pipe"))?;
     if u64::from_be_bytes(bytes) != request {
         return Err(RunError::broken(
             "foreground guard acknowledged another request",
@@ -678,6 +798,13 @@ fn memory_frame(
         frame::FrameError::Encode(error) => RunError::from(error),
         other => RunError::from(io::Error::other(other.to_string())),
     })
+}
+
+fn guard_frame_error(error: RunError, operation: &str) -> RunError {
+    match error {
+        RunError::Store(_) => RunError::unavailable(format!("foreground guard {operation} failed")),
+        other => other,
+    }
 }
 
 /// The startup frame a foreground guard accepts, built from the same fields
@@ -1348,6 +1475,154 @@ fn inherited_pipe(fd: RawFd, access: i32) -> io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ctx::{CancelToken, Deadline, EffectClass, Limits, OperationContext};
+
+    fn test_context() -> EffectContext {
+        OperationContext::new(
+            Deadline::At(Instant::now() + Duration::from_secs(30)),
+            CancelToken::default(),
+            Limits {
+                capture_tail: 4096,
+                log_rotate: 4096,
+                log_keep: 2,
+                line_max: 512,
+                queue_bytes: 4096,
+                probe_concurrency: 1,
+            },
+            EffectClass::Mutate,
+            crate::ctx::Placement::Host,
+        )
+        .effects()
+        .unwrap()
+    }
+
+    #[test]
+    fn startup_error_includes_bounded_stderr() {
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "printf '%05000d' 0 >&2; printf 'guard startup diagnostic' >&2; exit 7",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut guard = MemoryGuard::testing(child, test_context(), Duration::from_secs(1));
+        let error = guard
+            .testing_ready()
+            .expect_err("guard exits before readiness");
+        let detail = error.to_string();
+        assert!(detail.contains("foreground guard closed acknowledgement pipe"));
+        assert!(detail.contains("guard startup diagnostic"), "{detail:?}");
+        assert!(detail.len() < 5 * 1024, "stderr remains bounded");
+        assert_eq!(
+            detail.matches("the run could not proceed:").count(),
+            1,
+            "{detail:?}"
+        );
+        assert!(
+            !detail.contains("Effigy is broken: Effigy is broken"),
+            "{detail:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_readiness_frame_includes_stderr() {
+        let child = Command::new("sh")
+            .args(["-c", "printf 'bad readiness frame' >&2; printf '\\000'"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut guard = MemoryGuard::testing(child, test_context(), Duration::from_secs(1));
+        let error = guard.testing_ready().expect_err("invalid readiness byte");
+        let detail = error.to_string();
+        assert!(detail.contains("invalid foreground guard acknowledgement"));
+        assert!(detail.contains("bad readiness frame"), "{detail:?}");
+        assert_eq!(detail.matches("Effigy is broken:").count(), 1, "{detail:?}");
+    }
+
+    #[test]
+    fn startup_frame_write_error_includes_stderr() {
+        let child = Command::new("sh")
+            .args(["-c", "printf 'guard startup write diagnostic' >&2; exit 7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut guard = MemoryGuard::testing(child, test_context(), Duration::from_secs(1));
+        guard.child.wait().expect("wait for the failed guard");
+        let context = test_context();
+        let write_result = {
+            let input = guard.input.as_mut().expect("piped guard stdin");
+            memory_frame(input, &"startup config", context.operation())
+        };
+        let error = write_result.expect_err("writing to exited guard fails");
+        let error = guard.with_stderr(guard_frame_error(error, "startup frame"));
+        let detail = error.to_string();
+        assert!(detail.contains("foreground guard startup frame failed"));
+        assert!(
+            detail.contains("guard startup write diagnostic"),
+            "{detail:?}"
+        );
+        assert_eq!(
+            detail.matches("the run could not proceed:").count(),
+            1,
+            "{detail:?}"
+        );
+    }
+
+    #[test]
+    fn healthy_guard_reaches_ready_and_closes_cleanly() {
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "head -c 131072 /dev/zero >&2; printf '\\001'; cat >/dev/null",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut guard = MemoryGuard::testing(child, test_context(), Duration::from_secs(1));
+        guard.testing_ready().expect("readiness byte");
+        let context = test_context();
+        let cleanup = context.operation().cleanup(Duration::from_secs(5)).unwrap();
+        guard.close(&cleanup).expect("clean retirement");
+        let (done, _) = &*guard.stderr.done;
+        assert!(
+            *done.lock().unwrap_or_else(|e| e.into_inner()),
+            "stderr drainer closes its pipe on healthy retirement"
+        );
+    }
+
+    #[test]
+    fn close_error_includes_guard_stderr() {
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "printf '\\001'; cat >/dev/null; printf 'guard close diagnostic' >&2; exit 9",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut guard = MemoryGuard::testing(child, test_context(), Duration::from_secs(1));
+        guard.testing_ready().expect("readiness byte");
+        let context = test_context();
+        let cleanup = context.operation().cleanup(Duration::from_secs(5)).unwrap();
+        let error = guard
+            .close(&cleanup)
+            .expect_err("guard exits unsuccessfully");
+        let detail = error.to_string();
+        assert!(detail.contains("foreground guard left residue"));
+        assert!(detail.contains("guard close diagnostic"), "{detail:?}");
+        assert_eq!(detail.matches("Effigy is broken:").count(), 1, "{detail:?}");
+    }
 
     /// An owner this process cannot verify is never proof of death: a guard
     /// that released custody on an unverified observation could abandon a live
