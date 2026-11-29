@@ -92,7 +92,7 @@ workspace = true
 fault-injection = ["effigy-kernel/fault-injection"]
 
 [dependencies]
-barge = { git = "https://github.com/inflatable-cookie/barge", rev = "e11833629fa3fc63c27a25dde7f0326d55754ba3" }
+barge = { git = "https://github.com/inflatable-cookie/barge", rev = "8aa691ed6bd06735c1027ed2ff0aa408cd100a0a" }
 base64 = "0.22"
 effigy-bootstrap = { path = "crates/effigy-bootstrap" }
 effigy-builtin = { path = "crates/effigy-builtin" }
