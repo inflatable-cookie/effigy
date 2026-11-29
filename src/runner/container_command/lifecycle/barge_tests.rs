@@ -343,14 +343,61 @@ fn attached_session_returns_its_lease_on_stop_and_keeps_it_for_a_stack_left_runn
     }
     let fixture =
         LeaseFixture::managed("\n[containers.dev.lifecycle]\non_task_exit = \"leave-running\"");
+    let _ci = EnvGuard::set_many(&[("CI", Some("true".to_owned()))]);
     fixture
         .up(true, Retention::Persistent)
         .expect("attached up");
     let lease = fixture.only_lease();
+    assert_eq!(lease.class, ContainerClass::Worker);
     assert!(!fixture.recorded_hold(&lease.id));
     assert_eq!(lease.ended, None);
+    fixture
+        .up(true, Retention::Persistent)
+        .expect("reuse persistent lease");
+    assert_eq!(fixture.only_lease().id, lease.id);
+    assert_eq!(fixture.only_lease().ended, None);
     fixture.down();
     assert_eq!(fixture.leases(), Vec::new());
+}
+
+#[test]
+fn leave_running_session_promotes_a_live_held_task_lease() {
+    let _stream = EnvGuard::set_many(&[("EFFIGY_CONTAINER_STREAM", Some("1".to_owned()))]);
+    let fixture =
+        LeaseFixture::managed("\n[containers.dev.lifecycle]\non_task_exit = \"leave-running\"");
+    let _ci = EnvGuard::set_many(&[("CI", Some("true".to_owned()))]);
+    fixture.up(false, Retention::Held).expect("held task stack");
+    let lease = fixture.only_lease();
+    assert!(fixture.recorded_hold(&lease.id));
+    fixture
+        .up(true, Retention::Persistent)
+        .expect("promote the live held lease");
+    assert_eq!(fixture.only_lease().id, lease.id);
+    assert_eq!(fixture.only_lease().ended, None);
+    assert!(!fixture.recorded_hold(&lease.id));
+    assert!(fixture.state.join("running").exists());
+    assert_eq!(
+        fixture.applies(),
+        [
+            format!("barge.lease: {}", lease.id),
+            format!("barge.lease: {}", lease.id)
+        ]
+    );
+    barge_lifecycle::release_hold(&fixture.policy());
+    assert_eq!(
+        fixture.only_lease().ended,
+        None,
+        "the promoted lease survives the task hold"
+    );
+    assert!(fixture.state.join("running").exists());
+    let calls = fs::read_to_string(fixture.state.join("args.log")).expect("runtime calls");
+    assert!(
+        !calls
+            .lines()
+            .any(|line| line.split_whitespace().any(|arg| arg == "down")),
+        "promotion must not tear down the stack: {calls}"
+    );
+    fixture.down();
 }
 
 /// A long-lived process that held a lease another teardown returned reserves

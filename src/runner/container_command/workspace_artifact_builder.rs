@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -851,7 +852,7 @@ pub(in crate::runner) fn build(repo_root: &Path, command: &[String]) -> Result<(
         }
     };
     check_interruption()?;
-    let mut policy = load_container_policy(repo_root, Some("linux-release"))?;
+    let policy = load_container_policy(repo_root, Some("linux-release"))?;
     if command.is_empty()
         || policy.primary_service != "builder"
         || policy.profile != "effigy-release"
@@ -865,6 +866,45 @@ pub(in crate::runner) fn build(repo_root: &Path, command: &[String]) -> Result<(
             "workspace artifact build requires the private no-route Linux builder declaration",
         ));
     }
+    let triple = release_triple()?;
+    let previous_lease =
+        effigy_containers::recorded_barge_lease(repo_root, &policy.profile, &policy.project_name);
+    let placement = barge_lifecycle::resolve_builder(&policy, &triple, command)?;
+    match placement {
+        Some(barge_lifecycle::BuilderPlacement::Native) => {
+            eprintln!("[info] Linux workspace artifact placement: local native");
+            build_native(repo_root, command, &triple, &check_interruption)
+        }
+        Some(barge_lifecycle::BuilderPlacement::Container(reservation)) => {
+            eprintln!(
+                "[info] Linux workspace artifact placement: local container `effigy-release`"
+            );
+            let result = build_container(
+                repo_root,
+                command,
+                policy.clone(),
+                &check_interruption,
+                Some(previous_lease),
+            );
+            if result.is_err() {
+                // An adopted reservation belongs to the retained stack. A
+                // fresh one is returned only if inventory proves it stopped.
+                reservation.settle_resolved_failure(&policy);
+            }
+            barge_lifecycle::release_hold(&policy);
+            result
+        }
+        None => build_container(repo_root, command, policy, &check_interruption, None),
+    }
+}
+
+fn build_container(
+    repo_root: &Path,
+    command: &[String],
+    mut policy: EffectiveContainerPolicy,
+    check_interruption: &dyn Fn() -> Result<(), RunnerError>,
+    previous_placement_lease: Option<Option<String>>,
+) -> Result<(), RunnerError> {
     verify_workspace_artifact_builder_declaration(&policy)?;
     effigy_containers::validate_container_policy(repo_root, &policy)?;
     let host_binary = std::env::current_exe().map_err(RunnerError::Cwd)?;
@@ -948,7 +988,7 @@ pub(in crate::runner) fn build(repo_root: &Path, command: &[String]) -> Result<(
     let recorded = |policy: &EffectiveContainerPolicy| {
         effigy_containers::recorded_barge_lease(repo_root, &policy.profile, &policy.project_name)
     };
-    let previous_lease = recorded(&policy);
+    let previous_lease = previous_placement_lease.unwrap_or_else(|| recorded(&policy));
     // A lease already returned means Effigy tore that builder down (a sweep,
     // `down` or `retire`), so finding no builder is then expected.
     let torn_down = match &previous_lease {
@@ -1075,11 +1115,7 @@ pub(in crate::runner) fn build(repo_root: &Path, command: &[String]) -> Result<(
     // host path, another source, a changed file or an unaccounted extra file all
     // fail by name), the cargo tree is the builder's private layer with headroom,
     // and nothing is mounted below `/workspace`.
-    let triple = std::env::var("EFFIGY_LINUX_RELEASE_TRIPLE")
-        .ok()
-        .map(|triple| triple.trim().to_owned())
-        .filter(|triple| !triple.is_empty())
-        .unwrap_or_else(|| "x86_64-unknown-linux-gnu".to_owned());
+    let triple = release_triple()?;
     let export_name = format!("effigy-{triple}");
     let staged_source = staged.as_ref().map(|(_, staged)| staged);
     let source_digest = match staged_source {
@@ -1186,6 +1222,125 @@ pub(in crate::runner) fn build(repo_root: &Path, command: &[String]) -> Result<(
             &after,
         )
     );
+    Ok(())
+}
+
+fn release_triple() -> Result<String, RunnerError> {
+    let triple = std::env::var("EFFIGY_LINUX_RELEASE_TRIPLE")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "x86_64-unknown-linux-gnu".to_owned());
+    if ![
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+    ]
+    .contains(&triple.as_str())
+    {
+        return Err(RunnerError::task_invocation(format!(
+            "unsupported Linux workspace artifact target: {triple}"
+        )));
+    }
+    Ok(triple)
+}
+
+/// Native builds keep compiler output in this invocation's private scratch and
+/// publish only the same authenticated, capped roles as container builds.
+pub(in crate::runner) fn build_native(
+    repo_root: &Path,
+    command: &[String],
+    triple: &str,
+    check_interruption: &dyn Fn() -> Result<(), RunnerError>,
+) -> Result<(), RunnerError> {
+    let host_binary = std::env::current_exe().map_err(RunnerError::Cwd)?;
+    let identity = crate::runner::workspace_command::provisioning::local_artifact_identity(
+        &host_binary,
+        repo_root,
+    )?;
+    let source_digest = workspace_artifact_source::workspace_source_digest(repo_root)?;
+    let scratch_root = crate::runner::scratch::current_dir().unwrap_or_else(std::env::temp_dir);
+    let scratch = tempfile::Builder::new()
+        .prefix("effigy-native-artifact-")
+        .tempdir_in(scratch_root)
+        .map_err(|error| {
+            RunnerError::task_invocation(format!("cannot create native builder scratch: {error}"))
+        })?;
+    let status = Command::new(&command[0])
+        .args(&command[1..])
+        .current_dir(repo_root)
+        .env("EFFIGY_ARTIFACT_SOURCE", repo_root)
+        .env("EFFIGY_ARTIFACT_BUILD_TREE", scratch.path())
+        .status()
+        .map_err(|error| {
+            RunnerError::task_invocation(format!("cannot start native artifact build: {error}"))
+        })?;
+    if !status.success() {
+        return Err(RunnerError::task_invocation(format!(
+            "native Linux workspace artifact build failed with status {status}"
+        )));
+    }
+    check_interruption()?;
+    if workspace_artifact_source::workspace_source_digest(repo_root)? != source_digest {
+        return Err(RunnerError::task_invocation(
+            "workspace artifact source changed during the build; no artifact published",
+        ));
+    }
+    if crate::runner::workspace_command::provisioning::local_artifact_identity(
+        &host_binary,
+        repo_root,
+    )? != identity
+    {
+        return Err(RunnerError::task_invocation(
+            "workspace artifact host identity changed during the build; no artifact published",
+        ));
+    }
+    let release = scratch.path().join("target").join(triple).join("release");
+    let read = |name: &str, cap: u64| -> Result<Vec<u8>, RunnerError> {
+        let path = release.join(name);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            RunnerError::task_invocation(format!(
+                "cannot inspect native artifact `{name}`: {error}"
+            ))
+        })?;
+        if !metadata.file_type().is_file() || metadata.len() > cap {
+            return Err(RunnerError::task_invocation(format!(
+                "native artifact `{name}` is not a regular file within its {cap}-byte cap"
+            )));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(&path)
+            .and_then(|file| file.take(cap + 1).read_to_end(&mut bytes))
+            .map_err(|error| {
+                RunnerError::task_invocation(format!(
+                    "cannot read native artifact `{name}`: {error}"
+                ))
+            })?;
+        if bytes.len() as u64 > cap {
+            return Err(RunnerError::task_invocation(format!(
+                "native artifact `{name}` exceeds its cap"
+            )));
+        }
+        Ok(bytes)
+    };
+    let binary = read("effigy", ARTIFACT_BINARY_CAP_BYTES)?;
+    let receipt = read("effigy.receipt", ARTIFACT_RECEIPT_CAP_BYTES)?;
+    let mut receipt = String::from_utf8(receipt).map_err(|error| {
+        RunnerError::task_invocation(format!("producer receipt is not UTF-8: {error}"))
+    })?;
+    receipt.push_str(&format!("source_closure_sha256={source_digest}\n"));
+    let sidecar = read("effigy.active-version", ARTIFACT_SIDECAR_CAP_BYTES)?;
+    check_interruption()?;
+    workspace_artifact_source::publish_produced_artifact(
+        repo_root,
+        triple,
+        &effigy_core::build_info::active_version(),
+        &identity,
+        binary,
+        receipt.into_bytes(),
+        sidecar,
+    )?;
     Ok(())
 }
 

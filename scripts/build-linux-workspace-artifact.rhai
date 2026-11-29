@@ -17,36 +17,34 @@ fn workspace_artifact_build_script(release_triple, active_version) {
          "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"].contains(release_triple) {
         throw "unsupported Linux workspace artifact target: " + release_triple;
     }
-    let target_dir = build_tree + "/target";
-    let release_dir = target_dir + "/" + release_triple + "/release";
-    let built_binary = release_dir + "/effigy";
-    let built_sidecar = release_dir + "/effigy.active-version";
-    let built_receipt = release_dir + "/effigy.receipt";
     let build_script = "set -eu\n";
-    build_script += "mkdir -p " + str::shell_quote(target_dir) + "\n";
-    build_script += "chmod 700 " + str::shell_quote(build_tree) + " " + str::shell_quote(target_dir) + "\n";
-    build_script += "export CARGO_TARGET_DIR=" + str::shell_quote(target_dir) + "\n";
+    build_script += "build_tree=\"${EFFIGY_ARTIFACT_BUILD_TREE:-" + build_tree + "}\"\n";
+    build_script += "target_dir=\"$build_tree/target\"\n";
+    build_script += "release_dir=\"$target_dir/" + release_triple + "/release\"\n";
+    build_script += "mkdir -p \"$target_dir\"\n";
+    build_script += "chmod 700 \"$build_tree\" \"$target_dir\"\n";
+    build_script += "export CARGO_TARGET_DIR=\"$target_dir\"\n";
     // One rustc process keeps the cold release compile within the release
     // builder's managed memory budget, including its final link.
     build_script += "export CARGO_BUILD_JOBS=1\n";
     build_script += "export EFFIGY_INTERNAL_SUPPRESS_HEADER=1\n";
     build_script += "export EFFIGY_ACTIVE_VERSION=" + str::shell_quote(active_version) + "\n";
-    build_script += "cd /workspace\n";
+    build_script += "cd \"${EFFIGY_ARTIFACT_SOURCE:-/workspace}\"\n";
     build_script += "cargo build --release --bin effigy --target " + str::shell_quote(release_triple) + "\n";
-    build_script += "printf '%s\\n' \"$EFFIGY_ACTIVE_VERSION\" > " + str::shell_quote(built_sidecar) + "\n";
-    build_script += "binary_bytes=$(wc -c < " + str::shell_quote(built_binary) + " | tr -d ' ')\n";
+    build_script += "printf '%s\\n' \"$EFFIGY_ACTIVE_VERSION\" > \"$release_dir/effigy.active-version\"\n";
+    build_script += "binary_bytes=$(wc -c < \"$release_dir/effigy\" | tr -d ' ')\n";
     build_script += "if [ \"$binary_bytes\" -gt " + caps["binary"].to_string() + " ]; then echo \"artifact-over-cap $binary_bytes\"; exit 61; fi\n";
-    build_script += "sidecar_bytes=$(wc -c < " + str::shell_quote(built_sidecar) + " | tr -d ' ')\n";
+    build_script += "sidecar_bytes=$(wc -c < \"$release_dir/effigy.active-version\" | tr -d ' ')\n";
     build_script += "if [ \"$sidecar_bytes\" -gt " + caps["sidecar"].to_string() + " ]; then echo \"sidecar-over-cap $sidecar_bytes\"; exit 61; fi\n";
-    build_script += "artifact_sha256=$(sha256sum " + str::shell_quote(built_binary) + " | cut -d' ' -f1)\n";
+    build_script += "artifact_sha256=$(sha256sum \"$release_dir/effigy\" | cut -d' ' -f1)\n";
     build_script += "{\n";
-    build_script += "  echo \"binary=" + built_binary + "\"\n";
+    build_script += "  echo \"binary=$release_dir/effigy\"\n";
     build_script += "  echo \"release_triple=" + release_triple + "\"\n";
     build_script += "  echo \"sha256=$artifact_sha256\"\n";
     build_script += "  echo \"build_kind=workspace-artifact\"\n";
     build_script += "  echo \"completed_at=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)\"\n";
-    build_script += "} > " + str::shell_quote(built_receipt) + "\n";
-    build_script += "receipt_bytes=$(wc -c < " + str::shell_quote(built_receipt) + " | tr -d ' ')\n";
+    build_script += "} > \"$release_dir/effigy.receipt\"\n";
+    build_script += "receipt_bytes=$(wc -c < \"$release_dir/effigy.receipt\" | tr -d ' ')\n";
     build_script += "if [ \"$receipt_bytes\" -gt " + caps["receipt"].to_string() + " ]; then echo \"receipt-over-cap $receipt_bytes\"; exit 61; fi\n";
     return build_script;
 }

@@ -2829,6 +2829,16 @@ waits, sweeps, then refuses before any apply, naming the active worker leases
 (project, resolved worktree or checkout owner, and ended reason when retained)
 in both the wait notice and the refusal.
 
+When Barge run targets are configured, the Linux workspace artifact builder
+resolves its target with `local_only` and the checkout-scoped Compose project.
+A matching Linux host builds natively in private scratch; otherwise the
+supported local container is the managed `effigy-release` Colima profile.
+Other selected profiles are refused by name. Remote targets are not used. The
+builder reserves a persistent worker slot before resolution, which adopts and
+holds it for the build; the retained stack keeps that reservation until it is
+stopped. An ended prior builder lease requires stopping that retained stack
+before retrying. Without run targets, the existing builder path remains in use.
+
 **Label.** The ID is recorded in
 `.effigy/runtime/barge-lease/<profile>.<project>`, and every render of that
 environment adds `barge.lease=<id>` to each generated service. Only generated
@@ -2839,7 +2849,9 @@ not.
 their process. A managed run holds it until it settles; the idle reaper takes
 the hold from the exiting command before that command ends. A persistent stack's
 lease is unheld, and a task's ensure never demotes it. An attached session that
-leaves its stack running converts its lease to unheld.
+leaves its stack running promotes its lease to persistent before releasing its
+own hold; a borrowed task hold remains with the task. Barge keeps the same ID
+and the running stack needs no teardown.
 
 **Immediate return.** Each teardown Effigy performs returns the lease in the
 same step, only after it succeeds: every environment stop transition (`down`,

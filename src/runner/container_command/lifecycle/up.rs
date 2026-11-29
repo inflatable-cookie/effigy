@@ -420,7 +420,7 @@ fn run_container_up_inner(
             && plan.policy.on_task_exit != ManifestContainerOnTaskExit::Stop
         {
             if let Some(reservation) = &reservation {
-                reservation.keep_after_session(&plan.policy);
+                reservation.keep_after_session(&plan.policy)?;
             }
         }
         Ok(rendered)
