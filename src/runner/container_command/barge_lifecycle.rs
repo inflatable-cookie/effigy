@@ -196,6 +196,14 @@ fn resolve_builder_with_runtime(
     let preview = barge.run_preview(&request).map_err(|error| {
         RunnerError::task_invocation(format!("Barge builder preview failed: {error}"))
     })?;
+    if matches!(
+        &preview,
+        RunPreview::Denied {
+            reason: DenyReason::NoMatchingPlatform
+        }
+    ) {
+        return Ok(None);
+    }
     if matches!(&preview, RunPreview::LocalContainer { profile } if profile == "effigy-release")
         && before.iter().any(|lease| {
             lease.profile == policy.profile
@@ -304,6 +312,9 @@ fn resolve_builder_with_runtime(
             Ok(Some(BuilderPlacement::Container(reservation)))
         }
         Resolution::Denied { reason } => {
+            if reason == DenyReason::NoMatchingPlatform {
+                return Ok(None);
+            }
             let detail = match reason {
                 DenyReason::NoMatchingPlatform => "no matching local platform".to_owned(),
                 DenyReason::UnmetCapability => {

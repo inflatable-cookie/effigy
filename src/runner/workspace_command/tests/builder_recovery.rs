@@ -3308,6 +3308,44 @@ fn workspace_command_barge_local_placement_adopts_checkout_and_skips_remote() {
 }
 
 #[test]
+fn workspace_command_barge_remote_only_targets_fall_back_to_the_local_builder() {
+    use crate::runner::container_command::barge_lifecycle;
+    let _lock = crate::contract_test_support::lock_test();
+    let fixture = Fixture::new(false, false, "docker");
+    let (_env, account) = builder_barge(&fixture, 1);
+    std::fs::write(
+        account.state_dir().join("run-targets.json"),
+        json!({
+            "remote": [{"machine": "bazzite", "platform": "linux-x86_64", "max": 2}],
+            "host": {"display": true}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert!(
+        barge_lifecycle::resolve_builder(
+            &fixture.policy,
+            non_native_linux_triple(),
+            &["sh".into()],
+        )
+        .unwrap()
+        .is_none(),
+        "remote-only targets have no local builder override"
+    );
+    fixture
+        .task()
+        .expect("the standard local builder handles remote-only targets");
+
+    assert_eq!(account.container_status().unwrap().len(), 1);
+    assert_eq!(
+        account.container_status().unwrap()[0].profile,
+        "effigy-release"
+    );
+    assert_builder_effects(&fixture, 1, 1, "the standard local builder ran");
+}
+
+#[test]
 fn workspace_command_barge_resolved_builder_builds_and_reuses_its_lease() {
     let _lock = crate::contract_test_support::lock_test();
     let fixture = Fixture::new(false, false, "docker");
