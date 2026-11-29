@@ -3271,22 +3271,26 @@ fn non_native_linux_triple() -> &'static str {
 
 #[test]
 fn workspace_command_barge_local_placement_adopts_checkout_and_skips_remote() {
+    // The declared remote target is linux-x86_64, so this request must name a
+    // platform it does not match: a matching remote would now take the build.
     use crate::runner::container_command::barge_lifecycle::{self, BuilderPlacement};
     let _lock = crate::contract_test_support::lock_test();
     let fixture = Fixture::new(false, false, "docker");
     let (_env, account) = builder_barge(&fixture, 1);
     let command = vec!["sh".to_owned()];
-    assert!(
-        barge_lifecycle::resolve_builder(&fixture.policy, non_native_linux_triple(), &command)
-            .unwrap()
-            .is_none()
-    );
+    assert!(barge_lifecycle::resolve_builder(
+        &fixture.policy,
+        "aarch64-unknown-linux-gnu",
+        &command
+    )
+    .unwrap()
+    .is_none());
     std::fs::write(account.state_dir().join("run-targets.json"), json!({
         "local_container": [{"profile": "effigy-release", "platforms": ["linux-x86_64", "linux-arm64"]}],
         "remote": [{"machine": "remote-builder", "platform": "linux-x86_64", "max": 1}]
     }).to_string()).unwrap();
     let first =
-        barge_lifecycle::resolve_builder(&fixture.policy, non_native_linux_triple(), &command)
+        barge_lifecycle::resolve_builder(&fixture.policy, "aarch64-unknown-linux-gnu", &command)
             .unwrap();
     assert!(matches!(first, Some(BuilderPlacement::Container(_))));
     let lease = account.container_status().unwrap().pop().unwrap();
@@ -3296,7 +3300,7 @@ fn workspace_command_barge_local_placement_adopts_checkout_and_skips_remote() {
     // completed build does. The next resolve must adopt the same slot.
     barge_lifecycle::release_hold(&fixture.policy);
     let second =
-        barge_lifecycle::resolve_builder(&fixture.policy, non_native_linux_triple(), &command)
+        barge_lifecycle::resolve_builder(&fixture.policy, "aarch64-unknown-linux-gnu", &command)
             .unwrap();
     assert!(matches!(second, Some(BuilderPlacement::Container(_))));
     let leases = account.container_status().unwrap();
@@ -3309,13 +3313,15 @@ fn workspace_command_barge_local_placement_adopts_checkout_and_skips_remote() {
 
 #[test]
 fn workspace_command_barge_remote_only_targets_fall_back_to_the_local_builder() {
+    // The declared remote target is linux-x86_64, so this request must name a
+    // platform it does not match: a matching remote would now take the build.
     use crate::runner::container_command::barge_lifecycle;
     let _lock = crate::contract_test_support::lock_test();
     let fixture = Fixture::new(false, false, "docker");
     let (_env, account) = builder_barge(&fixture, 1);
     let _target = EnvGuard::set_many(&[(
         "EFFIGY_LINUX_RELEASE_TRIPLE",
-        Some(non_native_linux_triple().to_owned()),
+        Some("aarch64-unknown-linux-gnu".to_owned()),
     )]);
     std::fs::write(
         account.state_dir().join("run-targets.json"),
@@ -3330,7 +3336,7 @@ fn workspace_command_barge_remote_only_targets_fall_back_to_the_local_builder() 
     assert!(
         barge_lifecycle::resolve_builder(
             &fixture.policy,
-            non_native_linux_triple(),
+            "aarch64-unknown-linux-gnu",
             &["sh".into()],
         )
         .unwrap()

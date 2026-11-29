@@ -2830,16 +2830,20 @@ waits, sweeps, then refuses before any apply, naming the active worker leases
 in both the wait notice and the refusal.
 
 When Barge run targets are configured, the Linux workspace artifact builder
-resolves its target with `local_only` and the checkout-scoped Compose project.
-A matching Linux host builds natively in private scratch; otherwise the
-supported local container is the managed `effigy-release` Colima profile.
-Other selected profiles are refused by name. Remote targets are not used. The
-builder reserves a persistent worker slot before resolution, which adopts and
-holds it for the build; the retained stack keeps that reservation until it is
-stopped. An ended prior builder lease requires stopping that retained stack
-before retrying. Without run targets, the existing builder path remains in use.
-When run targets declare no matching local placement for the requested target,
-the standard local builder path remains in use.
+resolves its target with the checkout-scoped Compose project. With no declared
+remote machine, or with no Git identity to reproduce (no `origin` or no HEAD),
+it resolves `local_only`. A matching Linux host builds natively in private
+scratch; otherwise the supported local container is the managed
+`effigy-release` Colima profile. Other selected profiles are refused by name.
+With a declared remote machine and a Git identity, it resolves `local_allowed`
+and a matching remote machine with a free slot builds the artifact; see
+[contract 012](012-container-manager-contract.md#remote-linux-workspace-artifact-placement).
+A local resolution reserves a persistent worker slot before resolution, which
+adopts and holds it for the build; the retained stack keeps that reservation
+until it is stopped. An ended prior builder lease requires stopping that
+retained stack before retrying. Without run targets, the existing builder path
+remains in use. When run targets declare no matching platform for the requested
+target, local or remote, the standard local builder path remains in use.
 
 **Label.** The ID is recorded in
 `.effigy/runtime/barge-lease/<profile>.<project>`, and every render of that

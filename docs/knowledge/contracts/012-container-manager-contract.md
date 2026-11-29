@@ -209,3 +209,27 @@ digest, completion time and source closure digest. Acquisition accepts
 unchanged bytes after a version bump only when that receipt proves the producer
 completed after the current build began; version-sidecar writes alone never
 make a refused artifact current.
+
+### Remote Linux workspace artifact placement
+
+When `run-targets.json` declares a remote machine and the checkout has an
+`origin` and a HEAD, the Linux workspace artifact builder resolves
+`local_allowed`. A matching remote machine with a free slot builds the artifact.
+The request names the checkout's `origin`, base commit and expected working-tree
+tree. A dirty working tree also sends a binary patch that reproduces that tree.
+The machine runs the same builder script in a private `.effigy-remote-build`
+tree inside its work tree. The three roles (`effigy`, `effigy.receipt`,
+`effigy.active-version`) are declared outputs with the same caps as the local
+producer. The host verifies each one against the size and SHA-256 the machine
+recorded, and checks the checkout is unchanged, before it publishes through the
+same atomic publish as the native and container builds. A mismatched, missing,
+over-cap or unverifiable output leaves the prior artifact untouched.
+
+Only a confirmed infrastructure failure before the command starts, such as an
+unreachable machine after its wake timeout, a refused daemon or a machine that
+was full, falls back to local placement. A non-zero exit, a signal, a
+cancellation, a budget expiry, or any failure after start fails closed. Its
+diagnosis names the machine, stage and log reference, and the command is not
+retried. Every path returns the machine lease. A platform that no declared
+target covers still falls back to the standard local builder without contacting
+a machine.

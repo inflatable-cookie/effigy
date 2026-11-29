@@ -2,6 +2,7 @@ use effigy_ui::steps::ProgressFrame;
 mod artifact_acquisition;
 mod builder_recovery;
 mod provisioning_guest;
+mod remote_builder;
 
 use super::*;
 use crate::contract_test_support::EnvGuard;

@@ -1,0 +1,512 @@
+//! Remote Linux workspace artifact builds, driven through a scripted transport.
+//! No machine, Barge account or Colima VM is touched: the transport answers
+//! each call from the test, and the host side is the real verification and
+//! publish path.
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
+
+use barge::run::{
+    Fallback, LogRef, OutputRecord, OutputSpec, OutputStatus, Platform, RunOutcome, RunOwner,
+    RunRequest, RunResult, RunStage,
+};
+use barge_machine::{FetchedOutput, OutputSelector, RunEvent};
+use effigy_core::git_source::sha256_hex;
+
+use crate::runner::container_command::barge_remote_build::{
+    declared_outputs, execute, git_source, outputs_cap, run_request, write_patch, GitSource,
+    LeaseGuard, RemoteTransport, Settled, Site,
+};
+use crate::runner::error::RunnerError;
+
+const TRIPLE: &str = "x86_64-unknown-linux-gnu";
+const MACHINE: &str = "bazzite";
+const LEASE: &str = "lease-1";
+const BASE: &str = "2222222222222222222222222222222222222222";
+const TREE: &str = "3333333333333333333333333333333333333333";
+const VERSION: &str = "0.0.0-remote-test";
+const IDENTITY: &str = "host-identity-test";
+const SOURCE_DIGEST: &str = "closure-digest-test";
+
+fn published_dir(checkout: &Path) -> PathBuf {
+    checkout.join(".effigy/linux-release/artifacts")
+}
+
+fn published_binary(checkout: &Path) -> PathBuf {
+    published_dir(checkout).join(format!("effigy-{TRIPLE}"))
+}
+
+fn binary() -> Vec<u8> {
+    b"\x7fELF remote binary".to_vec()
+}
+
+/// The three role contents a successful remote build produces, in the order
+/// `declared_outputs` names them: binary, receipt, sidecar.
+fn produced() -> [Vec<u8>; 3] {
+    let binary = binary();
+    let receipt = format!(
+        "release_triple={TRIPLE}\nsha256={}\nbuild_kind=workspace-artifact\n",
+        sha256_hex(&binary)
+    )
+    .into_bytes();
+    [binary, receipt, format!("{VERSION}\n").into_bytes()]
+}
+
+fn collected(spec: &OutputSpec, contents: &[u8]) -> OutputRecord {
+    OutputRecord {
+        path: spec.path.clone(),
+        status: OutputStatus::Collected,
+        bytes: Some(contents.len() as u64),
+        sha256: Some(format!("sha256:{}", sha256_hex(contents))),
+    }
+}
+
+fn run_result(outcome: RunOutcome, outputs: Vec<OutputRecord>) -> RunResult {
+    RunResult {
+        machine: MACHINE.into(),
+        platform: Platform {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+        },
+        repo: "https://example.invalid/effigy.git".into(),
+        base: BASE.into(),
+        patch_digest: None,
+        tree: TREE.into(),
+        toolchain: None,
+        command: Vec::new(),
+        started_ms: 1,
+        finished_ms: 2,
+        waking_ms: None,
+        outcome,
+        log: LogRef {
+            digest: "sha256:log".into(),
+            location: "/v1/runs/logs/run-1".into(),
+        },
+        area: None,
+        outputs,
+    }
+}
+
+fn source() -> GitSource {
+    GitSource {
+        repo: "https://example.invalid/effigy.git".into(),
+        base: BASE.into(),
+        tree: TREE.into(),
+        dirty: true,
+    }
+}
+
+fn request() -> RunRequest {
+    run_request(
+        &source(),
+        RunOwner::Checkout(PathBuf::from("/unused/checkout")),
+        "effigy",
+        TRIPLE,
+        &["sh".to_owned(), "-c".to_owned(), "build".to_owned()],
+        Fallback::LocalAllowed,
+    )
+}
+
+/// A transport whose answers the test scripts. `served` is what a fetch writes
+/// for each declared index, which a test may make disagree with its record.
+#[derive(Default)]
+struct FakeRemote {
+    outcome: RefCell<Option<Result<RunResult, String>>>,
+    served: Vec<Vec<u8>>,
+    requests: RefCell<Vec<RunRequest>>,
+    returned: RefCell<Vec<String>>,
+    fetches: Cell<usize>,
+}
+
+impl RemoteTransport for FakeRemote {
+    type Lease = String;
+
+    fn run(
+        &self,
+        lease: &String,
+        request: &RunRequest,
+        _cancel: &AtomicBool,
+        events: &mut dyn FnMut(RunEvent),
+    ) -> Result<RunResult, String> {
+        assert_eq!(lease, LEASE, "the run uses the lease it was given");
+        self.requests.borrow_mut().push(request.clone());
+        events(RunEvent::Stage(RunStage::Running));
+        self.outcome
+            .borrow_mut()
+            .take()
+            .expect("the test scripts one outcome")
+    }
+
+    fn fetch(
+        &self,
+        _log: &LogRef,
+        output: OutputSelector<'_>,
+        dest: &Path,
+    ) -> Result<FetchedOutput, String> {
+        let OutputSelector::Index(index) = output else {
+            panic!("declared outputs are fetched by index");
+        };
+        self.fetches.set(self.fetches.get() + 1);
+        let bytes = self.served[index].clone();
+        std::fs::write(dest, &bytes).map_err(|error| error.to_string())?;
+        Ok(FetchedOutput {
+            index,
+            bytes: bytes.len() as u64,
+            sha256: format!("sha256:{}", sha256_hex(&bytes)),
+        })
+    }
+
+    fn return_lease(&self, lease: String) -> Result<(), String> {
+        self.returned.borrow_mut().push(lease);
+        Ok(())
+    }
+}
+
+fn drive(
+    fake: &FakeRemote,
+    checkout: &Path,
+    staging: &Path,
+    request: &RunRequest,
+) -> Result<Settled, RunnerError> {
+    let cancel = AtomicBool::new(false);
+    let unchanged = || -> Result<(), RunnerError> { Ok(()) };
+    let site = Site {
+        checkout,
+        triple: TRIPLE,
+        active_version: VERSION,
+        install_identity: IDENTITY,
+        source_digest: SOURCE_DIGEST,
+    };
+    execute(
+        fake,
+        LeaseGuard::hold(fake, LEASE.to_owned()),
+        MACHINE,
+        request,
+        &cancel,
+        &unchanged,
+        &site,
+        staging,
+    )
+}
+
+#[test]
+fn workspace_command_remote_build_publishes_verified_outputs_and_returns_the_lease() {
+    let contents = produced();
+    let specs = declared_outputs(TRIPLE);
+    let outputs = specs
+        .iter()
+        .zip(&contents)
+        .map(|(spec, contents)| collected(spec, contents))
+        .collect();
+    let fake = FakeRemote {
+        outcome: RefCell::new(Some(Ok(run_result(
+            RunOutcome::Exited { code: 0 },
+            outputs,
+        )))),
+        served: contents.to_vec(),
+        ..Default::default()
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+
+    let settled = drive(&fake, checkout.path(), staging.path(), &request()).unwrap();
+
+    assert_eq!(settled, Settled::Published);
+    let sent = fake.requests.borrow();
+    assert_eq!(sent[0].outputs, specs, "the run declares the three roles");
+    assert_eq!(sent[0].outputs_max_bytes, Some(outputs_cap()));
+    assert_eq!(
+        fake.fetches.get(),
+        3,
+        "each declared output is fetched once"
+    );
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+    assert_eq!(
+        std::fs::read(published_binary(checkout.path())).unwrap(),
+        contents[0]
+    );
+    let receipt = std::fs::read_to_string(
+        published_dir(checkout.path()).join(format!("effigy-{TRIPLE}.receipt")),
+    )
+    .unwrap();
+    assert!(receipt.contains(&format!("source_closure_sha256={SOURCE_DIGEST}")));
+    assert!(receipt.contains(&format!("remote_machine={MACHINE}")));
+    assert_eq!(
+        std::fs::read_to_string(
+            published_dir(checkout.path()).join(format!("effigy-{TRIPLE}.active-version"))
+        )
+        .unwrap()
+        .trim(),
+        VERSION
+    );
+}
+
+#[test]
+fn workspace_command_remote_build_digest_mismatch_fails_closed_and_keeps_the_prior_artifact() {
+    let contents = produced();
+    let specs = declared_outputs(TRIPLE);
+    let outputs = specs
+        .iter()
+        .zip(&contents)
+        .map(|(spec, contents)| collected(spec, contents))
+        .collect();
+    // The record names the real bytes; the fetch serves different ones.
+    let mut served = contents.to_vec();
+    served[0] = b"tampered binary".to_vec();
+    let fake = FakeRemote {
+        outcome: RefCell::new(Some(Ok(run_result(
+            RunOutcome::Exited { code: 0 },
+            outputs,
+        )))),
+        served,
+        ..Default::default()
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(published_dir(checkout.path())).unwrap();
+    std::fs::write(published_binary(checkout.path()), b"the prior valid build").unwrap();
+
+    let error = drive(&fake, checkout.path(), staging.path(), &request()).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("did not match its recorded size and digest"),
+        "{error}"
+    );
+    assert!(error.to_string().contains(MACHINE), "{error}");
+    assert_eq!(
+        std::fs::read(published_binary(checkout.path())).unwrap(),
+        b"the prior valid build",
+        "a mismatched output never replaces the prior artifact"
+    );
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+}
+
+#[test]
+fn workspace_command_remote_build_missing_declared_output_fails_closed_before_any_fetch() {
+    let contents = produced();
+    let specs = declared_outputs(TRIPLE);
+    let mut outputs: Vec<OutputRecord> = specs
+        .iter()
+        .zip(&contents)
+        .map(|(spec, contents)| collected(spec, contents))
+        .collect();
+    outputs[2] = OutputRecord {
+        path: specs[2].path.clone(),
+        status: OutputStatus::Missing,
+        bytes: None,
+        sha256: None,
+    };
+    let fake = FakeRemote {
+        outcome: RefCell::new(Some(Ok(run_result(
+            RunOutcome::Exited { code: 0 },
+            outputs,
+        )))),
+        served: contents.to_vec(),
+        ..Default::default()
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+
+    let error = drive(&fake, checkout.path(), staging.path(), &request()).unwrap_err();
+
+    assert!(error.to_string().contains("was not collected"), "{error}");
+    assert_eq!(
+        fake.fetches.get(),
+        0,
+        "nothing is fetched once a record is missing"
+    );
+    assert!(!published_binary(checkout.path()).exists());
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+}
+
+#[test]
+fn workspace_command_remote_infrastructure_failure_before_start_falls_back_and_returns_the_lease() {
+    let fake = FakeRemote {
+        outcome: RefCell::new(Some(Ok(run_result(
+            RunOutcome::Infrastructure {
+                stage: RunStage::Waking,
+                reason: "wake timed out".into(),
+            },
+            Vec::new(),
+        )))),
+        ..Default::default()
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+
+    let settled = drive(&fake, checkout.path(), staging.path(), &request()).unwrap();
+
+    let Settled::FallBackLocal { reason } = settled else {
+        panic!("a confirmed pre-start infrastructure failure falls back");
+    };
+    assert!(
+        reason.contains(MACHINE) && reason.contains("waking"),
+        "{reason}"
+    );
+    assert_eq!(fake.fetches.get(), 0);
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+    assert!(!published_binary(checkout.path()).exists());
+}
+
+#[test]
+fn workspace_command_remote_build_failure_after_start_fails_closed_without_fallback() {
+    let fake = FakeRemote {
+        outcome: RefCell::new(Some(Ok(run_result(
+            RunOutcome::Infrastructure {
+                stage: RunStage::Running,
+                reason: "daemon lost the run".into(),
+            },
+            Vec::new(),
+        )))),
+        ..Default::default()
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+
+    let error = drive(&fake, checkout.path(), staging.path(), &request()).unwrap_err();
+
+    assert!(
+        error.to_string().contains("log: /v1/runs/logs/run-1"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("not retried"), "{error}");
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+}
+
+#[test]
+fn workspace_command_remote_build_nonzero_exit_fails_closed_and_names_the_machine_and_log() {
+    let fake = FakeRemote {
+        outcome: RefCell::new(Some(Ok(run_result(
+            RunOutcome::Exited { code: 101 },
+            Vec::new(),
+        )))),
+        ..Default::default()
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+
+    let error = drive(&fake, checkout.path(), staging.path(), &request()).unwrap_err();
+
+    let text = error.to_string();
+    assert!(text.contains("exited with status 101"), "{text}");
+    assert!(
+        text.contains(MACHINE) && text.contains("/v1/runs/logs/run-1"),
+        "{text}"
+    );
+    assert_eq!(fake.fetches.get(), 0);
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+    assert!(!published_binary(checkout.path()).exists());
+}
+
+#[test]
+fn workspace_command_remote_build_unknown_post_start_error_fails_closed_without_retry() {
+    let fake = FakeRemote {
+        outcome: RefCell::new(Some(Err(
+            "connection reset after the run started".to_owned()
+        ))),
+        ..Default::default()
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+
+    let error = drive(&fake, checkout.path(), staging.path(), &request()).unwrap_err();
+
+    let text = error.to_string();
+    assert!(text.contains("no confirmed outcome"), "{text}");
+    assert!(text.contains(MACHINE), "{text}");
+    assert!(text.contains("not retried"), "{text}");
+    assert_eq!(
+        fake.requests.borrow().len(),
+        1,
+        "an unknown outcome is never repeated"
+    );
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+}
+
+#[test]
+fn workspace_command_remote_lease_is_returned_when_the_build_is_dropped_early() {
+    let fake = FakeRemote::default();
+    {
+        let _held = LeaseGuard::hold(&fake, LEASE.to_owned());
+    }
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "effigy test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "effigy test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn workspace_command_remote_source_reproduces_a_dirty_tree_as_a_patch() {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "--quiet"]);
+    git(
+        repo.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/effigy.git",
+        ],
+    );
+    std::fs::write(repo.path().join("kept.txt"), "one\n").unwrap();
+    git(repo.path(), &["add", "kept.txt"]);
+    git(repo.path(), &["commit", "--quiet", "-m", "base"]);
+
+    let clean = git_source(repo.path())
+        .unwrap()
+        .expect("a checkout with origin and HEAD");
+    assert!(!clean.dirty, "a clean checkout's tree is its HEAD's tree");
+    assert_eq!(clean.repo, "https://example.invalid/effigy.git");
+
+    std::fs::write(repo.path().join("kept.txt"), "two\n").unwrap();
+    std::fs::write(repo.path().join("added.txt"), "new\n").unwrap();
+    let dirty = git_source(repo.path()).unwrap().expect("still a checkout");
+    assert!(dirty.dirty);
+    assert_eq!(dirty.base, clean.base);
+    assert_ne!(dirty.tree, clean.tree);
+
+    let patch = repo.path().join("source.patch");
+    write_patch(repo.path(), &dirty, &patch).unwrap();
+    let text = std::fs::read_to_string(&patch).unwrap();
+    assert!(
+        text.contains("+two") && text.contains("added.txt"),
+        "{text}"
+    );
+    // The checkout's own index is untouched by the staging of the tree.
+    let status = Command::new("git")
+        .current_dir(repo.path())
+        .args(["diff", "--cached", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).trim().is_empty());
+}
+
+#[test]
+fn workspace_command_remote_source_without_origin_is_not_remotely_placeable() {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "--quiet"]);
+    std::fs::write(repo.path().join("kept.txt"), "one\n").unwrap();
+    git(repo.path(), &["add", "kept.txt"]);
+    git(repo.path(), &["commit", "--quiet", "-m", "base"]);
+
+    assert!(git_source(repo.path()).unwrap().is_none());
+}

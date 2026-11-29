@@ -20,6 +20,7 @@ use effigy_containers::{EffectiveComposeSource, EffectiveContainerPolicy};
 use effigy_core::worktree_scope::ScopeKind;
 
 use super::barge_leases::{self, ContainerClassContext, LeaseAcquireOutcome};
+use super::barge_remote_build::{self as remote_build, RemotePlacement};
 use super::RunnerError;
 
 const INVENTORY_BUDGET: Duration = Duration::from_secs(15);
@@ -130,16 +131,32 @@ fn open_wired_barge() -> Result<Option<Barge>, RunnerError> {
 pub(in crate::runner) enum BuilderPlacement {
     Native,
     Container(Reservation),
+    /// A declared remote machine holds the build. Its lease is returned once
+    /// the remote build settles, on every path.
+    Remote(RemotePlacement),
 }
 
-/// Resolve only local placement. The returned reservation joins the normal
-/// stack lifecycle so the retained builder and its label keep the same lease.
+/// Resolve placement. When run targets declare a remote machine and the
+/// checkout has a Git identity to reproduce, a remote machine is preferred and
+/// local placement is the fallback; otherwise only local placement is resolved.
+/// The returned reservation joins the normal stack lifecycle so the retained
+/// builder and its label keep the same lease.
 pub(in crate::runner) fn resolve_builder(
     policy: &EffectiveContainerPolicy,
     triple: &str,
     command: &[String],
 ) -> Result<Option<BuilderPlacement>, RunnerError> {
-    resolve_builder_with_runtime(policy, triple, command, &lease_runtime())
+    resolve_builder_with_runtime(policy, triple, command, &lease_runtime(), true)
+}
+
+/// Resolve local placement only. A remote build that fell back to local uses
+/// this so the local placement cannot itself choose a remote machine.
+pub(in crate::runner) fn resolve_builder_local(
+    policy: &EffectiveContainerPolicy,
+    triple: &str,
+    command: &[String],
+) -> Result<Option<BuilderPlacement>, RunnerError> {
+    resolve_builder_with_runtime(policy, triple, command, &lease_runtime(), false)
 }
 
 fn resolve_builder_with_runtime(
@@ -147,11 +164,9 @@ fn resolve_builder_with_runtime(
     triple: &str,
     command: &[String],
     runtime: &dyn barge_leases::LeaseRuntime,
+    allow_remote: bool,
 ) -> Result<Option<BuilderPlacement>, RunnerError> {
-    use barge::run::{
-        Capabilities, DenyReason, Fallback, PlatformConstraint, Resolution, RunPreview, RunRequest,
-        RunSource,
-    };
+    use barge::run::{DenyReason, Fallback, Resolution, RunPreview, RunRequest, RunSource};
 
     let Some(barge) = open_wired_barge()? else {
         return Ok(None);
@@ -162,28 +177,49 @@ fn resolve_builder_with_runtime(
     })? {
         return Ok(None);
     }
-    let arch = triple.split('-').next().unwrap_or_default();
     let checkout = effigy_core::worktree_scope::checkout_root(&policy.repo_root);
+    // Git work is only worth doing when a remote machine could take the build.
+    let remote = if allow_remote && remote_build::remote_targets_declared(&targets)? {
+        remote_build::git_source(&checkout)?
+    } else {
+        None
+    };
+    let remote_offered = remote.is_some();
     let owner = barge_leases::resolve_container_owner(&barge, &checkout)?;
-    let request = RunRequest {
-        platform: PlatformConstraint::Exact {
-            os: "linux".into(),
-            arch: arch.into(),
-        },
-        needs: Capabilities::default(),
-        source: RunSource {
-            repo: String::new(),
-            base: String::new(),
-            tree: String::new(),
-            bundle: None,
-            patch: None,
-        },
-        command: command.to_vec(),
-        env: Default::default(),
-        budget: Duration::from_secs(3600),
-        fallback: Fallback::LocalOnly,
-        container_project: Some(policy.project_name.clone()),
-        owner: owner.clone(),
+    let request = match &remote {
+        Some(source) => remote_build::run_request(
+            source,
+            owner.clone(),
+            &policy.project_name,
+            triple,
+            command,
+            Fallback::LocalAllowed,
+        ),
+        None => {
+            let arch = triple.split('-').next().unwrap_or_default();
+            RunRequest {
+                platform: barge::run::PlatformConstraint::Exact {
+                    os: "linux".into(),
+                    arch: arch.into(),
+                },
+                needs: barge::run::Capabilities::default(),
+                source: RunSource {
+                    repo: String::new(),
+                    base: String::new(),
+                    tree: String::new(),
+                    bundle: None,
+                    patch: None,
+                },
+                command: command.to_vec(),
+                env: Default::default(),
+                budget: Duration::from_secs(3600),
+                fallback: Fallback::LocalOnly,
+                container_project: Some(policy.project_name.clone()),
+                owner: owner.clone(),
+                outputs: Vec::new(),
+                outputs_max_bytes: None,
+            }
+        }
     };
     let before = barge
         .container_status()
@@ -313,8 +349,27 @@ fn resolve_builder_with_runtime(
             }
             Ok(Some(BuilderPlacement::Container(reservation)))
         }
+        Resolution::Remote { lease } => {
+            let Some(source) = remote else {
+                return Err(RunnerError::task_invocation(
+                    "Barge placed the Linux builder remotely without a Git source to reproduce",
+                ));
+            };
+            Ok(Some(BuilderPlacement::Remote(RemotePlacement {
+                barge: barge.clone(),
+                machine: lease.machine().to_owned(),
+                lease,
+                request,
+                source,
+            })))
+        }
         Resolution::Denied { reason } => {
-            if reason == DenyReason::NoMatchingPlatform {
+            // A declared remote that is full or held is a confirmed refusal of
+            // remote placement; the standard local builder takes the build, as
+            // it does when no target matches the platform.
+            let remote_refused = remote_offered
+                && matches!(reason, DenyReason::MachinesFull | DenyReason::MachinesHeld);
+            if reason == DenyReason::NoMatchingPlatform || remote_refused {
                 return Ok(None);
             }
             let detail = match reason {
@@ -333,7 +388,7 @@ fn resolve_builder_with_runtime(
                 DenyReason::MachinesHeld => "machines are held".to_owned(),
             };
             Err(RunnerError::task_invocation(format!(
-                "Barge local builder placement denied: {detail}"
+                "Barge builder placement denied: {detail}"
             )))
         }
         _ => Err(RunnerError::task_invocation(
@@ -724,7 +779,8 @@ pub(in crate::runner) mod tests {
         command: &[String],
     ) -> Result<(Option<super::BuilderPlacement>, Vec<String>), RunnerError> {
         let runtime = SweepFake::default();
-        let placement = super::resolve_builder_with_runtime(policy, triple, command, &runtime)?;
+        let placement =
+            super::resolve_builder_with_runtime(policy, triple, command, &runtime, true)?;
         let torn_down = runtime.torn_down.into_inner().expect("sweep test lock");
         Ok((placement, torn_down))
     }
