@@ -421,11 +421,10 @@ enum GatewayReloadOutcome {
     ReloadFailed,
 }
 
-/// Whether this process may ask a person to reload the gateway. It never
-/// prompts in a JSON or CI run, without a terminal on both input and output, or
-/// from a test harness or fixture (`#382`: a test never replaces the machine
-/// gateway).
-fn gateway_reload_may_prompt(
+/// Process and terminal facts used to decide whether a gateway reload prompt
+/// is appropriate.
+#[derive(Debug, Clone, Copy, Default)]
+struct GatewayReloadPromptFacts {
     output_json: bool,
     stdin_is_terminal: bool,
     stderr_is_terminal: bool,
@@ -433,28 +432,35 @@ fn gateway_reload_may_prompt(
     test_harness: bool,
     fixture: bool,
     in_managed_pane: bool,
-    prompt_allowed: bool,
-) -> bool {
+}
+
+/// Whether this process may ask a person to reload the gateway. It never
+/// prompts in a JSON or CI run, without a terminal on both input and output, or
+/// from a test harness or fixture (`#382`: a test never replaces the machine
+/// gateway).
+fn gateway_reload_may_prompt(facts: GatewayReloadPromptFacts, prompt_allowed: bool) -> bool {
     prompt_allowed
-        && !output_json
-        && !ci
-        && !in_managed_pane
-        && stdin_is_terminal
-        && stderr_is_terminal
-        && may_drive_the_operator_gateway(false, test_harness, fixture)
+        && !facts.output_json
+        && !facts.ci
+        && !facts.in_managed_pane
+        && facts.stdin_is_terminal
+        && facts.stderr_is_terminal
+        && may_drive_the_operator_gateway(false, facts.test_harness, facts.fixture)
 }
 
 /// [`gateway_reload_may_prompt`] for this process, given the caller's output
 /// mode: whether this run may ask a person to reload the gateway.
 fn gateway_reload_interactive(output_json: bool) -> bool {
     gateway_reload_may_prompt(
-        output_json,
-        std::io::stdin().is_terminal(),
-        std::io::stderr().is_terminal(),
-        is_ci_environment(),
-        gateway_process_is_test_harness(),
-        gateway_process_is_fixture(),
-        effigy_ui::steps::in_managed_pane(),
+        GatewayReloadPromptFacts {
+            output_json,
+            stdin_is_terminal: std::io::stdin().is_terminal(),
+            stderr_is_terminal: std::io::stderr().is_terminal(),
+            ci: is_ci_environment(),
+            test_harness: gateway_process_is_test_harness(),
+            fixture: gateway_process_is_fixture(),
+            in_managed_pane: effigy_ui::steps::in_managed_pane(),
+        },
         effigy_ui::steps::interactive_prompt_allowed(),
     )
 }
@@ -466,13 +472,15 @@ fn gateway_reload_interactive(output_json: bool) -> bool {
 /// evidence either way.
 fn managed_gateway_reload_interactive() -> bool {
     managed_gateway_reload_interactive_with(
-        effigy_ui::steps::json_output(),
-        std::io::stdin().is_terminal(),
-        std::io::stderr().is_terminal(),
-        is_ci_environment(),
-        gateway_process_is_test_harness(),
-        gateway_process_is_fixture(),
-        effigy_ui::steps::in_managed_pane(),
+        GatewayReloadPromptFacts {
+            output_json: effigy_ui::steps::json_output(),
+            stdin_is_terminal: std::io::stdin().is_terminal(),
+            stderr_is_terminal: std::io::stderr().is_terminal(),
+            ci: is_ci_environment(),
+            test_harness: gateway_process_is_test_harness(),
+            fixture: gateway_process_is_fixture(),
+            in_managed_pane: effigy_ui::steps::in_managed_pane(),
+        },
         |name| std::env::var_os(name),
     )
 }
@@ -480,23 +488,11 @@ fn managed_gateway_reload_interactive() -> bool {
 /// [`managed_gateway_reload_interactive`] over explicit facts, so a test drives
 /// every managed-start answer without writing the process-wide step state.
 fn managed_gateway_reload_interactive_with(
-    json_output: bool,
-    stdin_is_terminal: bool,
-    stderr_is_terminal: bool,
-    ci: bool,
-    test_harness: bool,
-    fixture: bool,
-    in_managed_pane: bool,
+    facts: GatewayReloadPromptFacts,
     read_env: impl FnMut(&str) -> Option<std::ffi::OsString>,
 ) -> bool {
     gateway_reload_may_prompt(
-        json_output,
-        stdin_is_terminal,
-        stderr_is_terminal,
-        ci,
-        test_harness,
-        fixture,
-        in_managed_pane,
+        facts,
         effigy_ui::steps::interactive_prompt_allowed_with(read_env),
     )
 }

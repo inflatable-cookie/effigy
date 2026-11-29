@@ -2814,9 +2814,12 @@ fn gateway_reload_answers_default_to_reloading_and_keep_everything_else() {
 /// without a terminal on both streams, and never from a fixture or test build.
 #[test]
 fn only_an_interactive_person_is_asked_to_reload_the_gateway() {
-    assert!(gateway_reload_may_prompt(
-        false, true, true, false, false, false, false, true
-    ));
+    let human_terminal = GatewayReloadPromptFacts {
+        stdin_is_terminal: true,
+        stderr_is_terminal: true,
+        ..GatewayReloadPromptFacts::default()
+    };
+    assert!(gateway_reload_may_prompt(human_terminal, true));
     for (output_json, stdin_tty, stderr_tty, ci, test_harness, fixture, managed_pane) in [
         (true, true, true, false, false, false, false),
         (false, false, true, false, false, false, false),
@@ -2826,17 +2829,17 @@ fn only_an_interactive_person_is_asked_to_reload_the_gateway() {
         (false, true, true, false, false, true, false),
         (false, true, true, false, false, false, true),
     ] {
+        let facts = GatewayReloadPromptFacts {
+            output_json,
+            stdin_is_terminal: stdin_tty,
+            stderr_is_terminal: stderr_tty,
+            ci,
+            test_harness,
+            fixture,
+            in_managed_pane: managed_pane,
+        };
         assert!(
-            !gateway_reload_may_prompt(
-                output_json,
-                stdin_tty,
-                stderr_tty,
-                ci,
-                test_harness,
-                fixture,
-                managed_pane,
-                true,
-            ),
+            !gateway_reload_may_prompt(facts, true),
             "json={output_json} stdin={stdin_tty} stderr={stderr_tty} ci={ci} test={test_harness} fixture={fixture} managed_pane={managed_pane}"
         );
     }
@@ -2847,30 +2850,25 @@ fn only_an_interactive_person_is_asked_to_reload_the_gateway() {
 /// answer, never a stream's terminal state. A plain terminal run is asked.
 #[test]
 fn a_managed_start_never_prompts_in_a_json_run_on_a_terminal() {
+    let human_terminal = GatewayReloadPromptFacts {
+        stdin_is_terminal: true,
+        stderr_is_terminal: true,
+        ..GatewayReloadPromptFacts::default()
+    };
     assert!(
         !managed_gateway_reload_interactive_with(
-            true,
-            true,
-            true,
-            false,
-            false,
-            false,
-            false,
+            GatewayReloadPromptFacts {
+                output_json: true,
+                stdin_is_terminal: true,
+                stderr_is_terminal: true,
+                ..GatewayReloadPromptFacts::default()
+            },
             |_| None
         ),
         "a terminal `--json` run must never be asked"
     );
     assert!(
-        managed_gateway_reload_interactive_with(
-            false,
-            true,
-            true,
-            false,
-            false,
-            false,
-            false,
-            |_| None
-        ),
+        managed_gateway_reload_interactive_with(human_terminal, |_| None),
         "a person at a plain terminal is asked"
     );
     for (output_json, stdin_tty, stderr_tty, ci, test_harness, fixture, managed_pane) in [
@@ -2881,17 +2879,17 @@ fn a_managed_start_never_prompts_in_a_json_run_on_a_terminal() {
         (false, true, true, false, false, true, false),
         (false, true, true, false, false, false, true),
     ] {
+        let facts = GatewayReloadPromptFacts {
+            output_json,
+            stdin_is_terminal: stdin_tty,
+            stderr_is_terminal: stderr_tty,
+            ci,
+            test_harness,
+            fixture,
+            in_managed_pane: managed_pane,
+        };
         assert!(
-            !managed_gateway_reload_interactive_with(
-                output_json,
-                stdin_tty,
-                stderr_tty,
-                ci,
-                test_harness,
-                fixture,
-                managed_pane,
-                |_| None
-            ),
+            !managed_gateway_reload_interactive_with(facts, |_| None),
             "json={output_json} stdin={stdin_tty} stderr={stderr_tty} ci={ci} test={test_harness} fixture={fixture} managed_pane={managed_pane}"
         );
     }
@@ -2904,6 +2902,11 @@ fn managed_gateway_reload_suppresses_prompts_when_shared_policy_denies_them() {
         ("EFFIGY_NON_INTERACTIVE", "1"),
         ("EFFIGY_ADMISSION_HOOK", "agent"),
     ] {
+        let human_terminal = GatewayReloadPromptFacts {
+            stdin_is_terminal: true,
+            stderr_is_terminal: true,
+            ..GatewayReloadPromptFacts::default()
+        };
         let warning =
             gateway_build_mismatch_warning(Some("running-build")).expect("mismatched builds warn");
         assert!(
@@ -2911,16 +2914,9 @@ fn managed_gateway_reload_suppresses_prompts_when_shared_policy_denies_them() {
             "the warning names the manual restart action: {warning}"
         );
         assert!(
-            !managed_gateway_reload_interactive_with(
-                false,
-                true,
-                true,
-                false,
-                false,
-                false,
-                false,
-                |key| (key == name).then(|| std::ffi::OsString::from(value)),
-            ),
+            !managed_gateway_reload_interactive_with(human_terminal, |key| {
+                (key == name).then(|| std::ffi::OsString::from(value))
+            }),
             "{name}={value} must suppress prompts despite a PTY"
         );
         assert_eq!(
@@ -2928,16 +2924,9 @@ fn managed_gateway_reload_suppresses_prompts_when_shared_policy_denies_them() {
                 "running-build",
                 "current-build",
                 warning,
-                managed_gateway_reload_interactive_with(
-                    false,
-                    true,
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    |key| (key == name).then(|| std::ffi::OsString::from(value)),
-                ),
+                managed_gateway_reload_interactive_with(human_terminal, |key| {
+                    (key == name).then(|| std::ffi::OsString::from(value))
+                }),
                 |_, _| panic!("automated callers must never prompt"),
                 || panic!("automated callers must never reload"),
             ),
