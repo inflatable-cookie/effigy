@@ -146,6 +146,41 @@ impl CursorEstimate {
         scrolled
     }
 
+    fn write_wide_cell(&mut self, history_is_full: bool) -> bool {
+        let mut scrolled = self.advance_wrap(history_is_full);
+        if usize::from(self.col).saturating_add(2) > usize::from(self.cols) {
+            if self.row.saturating_add(1) >= self.rows {
+                scrolled |= history_is_full;
+            } else {
+                self.row += 1;
+            }
+            self.col = 0;
+        }
+
+        if usize::from(self.col).saturating_add(2) >= usize::from(self.cols) {
+            self.col = self.cols.saturating_sub(1);
+            self.pending_wrap = true;
+        } else {
+            self.col += 2;
+        }
+        scrolled
+    }
+
+    fn advance_wrap(&mut self, history_is_full: bool) -> bool {
+        if !self.pending_wrap {
+            return false;
+        }
+        self.pending_wrap = false;
+        if self.row.saturating_add(1) >= self.rows {
+            self.col = 0;
+            history_is_full
+        } else {
+            self.row += 1;
+            self.col = 0;
+            false
+        }
+    }
+
     fn apply_csi(&mut self, final_byte: u8, parameters: &[u8]) {
         let mut values = parameters
             .split(|byte| *byte == b';')
@@ -282,7 +317,8 @@ impl VtHistoryCache {
                     }
                     0x7f..=0xbf => {}
                     0xc0..=0xff => {
-                        should_reconcile |= cursor.write_cell(history_is_full);
+                        // Non-ASCII glyphs may use two cells; a false positive only refreshes history.
+                        should_reconcile |= cursor.write_wide_cell(history_is_full);
                     }
                     _ => {}
                 },

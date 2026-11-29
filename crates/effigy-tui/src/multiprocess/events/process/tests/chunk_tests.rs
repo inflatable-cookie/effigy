@@ -171,6 +171,28 @@ fn bottom_row_wrap_reconciles_full_vt_history_without_a_newline() {
         "cursor positioning and a wrapping write in one chunk reconcile full history"
     );
 
+    let wide_write = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some("\x1b[2000;240H界".as_bytes().to_vec()),
+    );
+    handle_chunk_event(&wide_write, &mut state, &mut diagnostics, true);
+    state.set_scroll_offset_for("api", 0);
+    view = build_active_view_model(&mut state, 5, 80, true);
+    assert!(view
+        .active_logs
+        .iter()
+        .all(|entry| !entry.line.contains("line-00000")));
+    state.set_scroll_offset_for("api", VT_PARSER_SCROLLBACK - 1);
+    view = build_active_view_model(&mut state, 5, 80, true);
+    assert!(
+        view.active_logs
+            .iter()
+            .any(|entry| entry.line.contains("line-08002")),
+        "a two-cell character at the last column reconciles full history"
+    );
+
     let scroll_up = process_event(
         "api",
         ProcessEventKind::StdoutChunk,
@@ -190,7 +212,7 @@ fn bottom_row_wrap_reconciles_full_vt_history_without_a_newline() {
     assert!(
         view.active_logs
             .iter()
-            .any(|entry| entry.line.contains("line-08002")),
+            .any(|entry| entry.line.contains("line-08003")),
         "CSI S scrolls screen rows into retained history"
     );
     assert!(view.max_offset >= initial_max_offset);
