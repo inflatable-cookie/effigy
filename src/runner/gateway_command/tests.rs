@@ -2849,13 +2849,27 @@ fn only_an_interactive_person_is_asked_to_reload_the_gateway() {
 fn a_managed_start_never_prompts_in_a_json_run_on_a_terminal() {
     assert!(
         !managed_gateway_reload_interactive_with(
-            true, true, true, false, false, false, false, true
+            true,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            |_| None
         ),
         "a terminal `--json` run must never be asked"
     );
     assert!(
         managed_gateway_reload_interactive_with(
-            false, true, true, false, false, false, false, true
+            false,
+            true,
+            true,
+            false,
+            false,
+            false,
+            false,
+            |_| None
         ),
         "a person at a plain terminal is asked"
     );
@@ -2876,7 +2890,7 @@ fn a_managed_start_never_prompts_in_a_json_run_on_a_terminal() {
                 test_harness,
                 fixture,
                 managed_pane,
-                true
+                |_| None
             ),
             "json={output_json} stdin={stdin_tty} stderr={stderr_tty} ci={ci} test={test_harness} fixture={fixture} managed_pane={managed_pane}"
         );
@@ -2885,10 +2899,10 @@ fn a_managed_start_never_prompts_in_a_json_run_on_a_terminal() {
 
 #[test]
 fn managed_gateway_reload_suppresses_prompts_when_shared_policy_denies_them() {
-    for policy_reason in [
-        "EFFIGY_NO_PROMPT=1",
-        "EFFIGY_NON_INTERACTIVE=1",
-        "EFFIGY_ADMISSION_HOOK is set",
+    for (name, value) in [
+        ("EFFIGY_NO_PROMPT", "1"),
+        ("EFFIGY_NON_INTERACTIVE", "1"),
+        ("EFFIGY_ADMISSION_HOOK", "agent"),
     ] {
         let warning =
             gateway_build_mismatch_warning(Some("running-build")).expect("mismatched builds warn");
@@ -2898,9 +2912,16 @@ fn managed_gateway_reload_suppresses_prompts_when_shared_policy_denies_them() {
         );
         assert!(
             !managed_gateway_reload_interactive_with(
-                false, true, true, false, false, false, false, false
+                false,
+                true,
+                true,
+                false,
+                false,
+                false,
+                false,
+                |key| (key == name).then(|| std::ffi::OsString::from(value)),
             ),
-            "{policy_reason} must suppress prompts despite a PTY"
+            "{name}={value} must suppress prompts despite a PTY"
         );
         assert_eq!(
             settle_outdated_gateway(
@@ -2908,7 +2929,14 @@ fn managed_gateway_reload_suppresses_prompts_when_shared_policy_denies_them() {
                 "current-build",
                 warning,
                 managed_gateway_reload_interactive_with(
-                    false, true, true, false, false, false, false, false
+                    false,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    false,
+                    |key| (key == name).then(|| std::ffi::OsString::from(value)),
                 ),
                 |_, _| panic!("automated callers must never prompt"),
                 || panic!("automated callers must never reload"),

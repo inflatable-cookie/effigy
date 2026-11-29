@@ -6,23 +6,23 @@ use std::path::Path;
 
 #[test]
 fn interactive_prompt_policy_suppresses_opt_out_and_admission_environments() {
-    assert!(interactive_prompt_allowed_from_env(None, None, false));
-    for (no_prompt, non_interactive, admission_hook_set) in [
-        (Some("1"), None, false),
-        (None, Some("1"), false),
-        (None, None, true),
+    assert!(interactive_prompt_allowed_with(|_| None));
+    for (name, value) in [
+        ("EFFIGY_NO_PROMPT", "1"),
+        ("EFFIGY_NON_INTERACTIVE", "1"),
+        ("EFFIGY_ADMISSION_HOOK", "agent"),
     ] {
-        assert!(!interactive_prompt_allowed_from_env(
-            no_prompt,
-            non_interactive,
-            admission_hook_set,
-        ));
+        assert!(
+            !interactive_prompt_allowed_with(|key| {
+                (key == name).then(|| value.to_owned().into())
+            }),
+            "{name}={value} suppresses prompts"
+        );
     }
-    assert!(interactive_prompt_allowed_from_env(
-        Some("0"),
-        Some("false"),
-        false
-    ));
+    assert!(interactive_prompt_allowed_with(|key| {
+        matches!(key, "EFFIGY_NO_PROMPT" | "EFFIGY_NON_INTERACTIVE")
+            .then(|| "false".to_owned().into())
+    }));
 }
 
 #[derive(Clone, Default)]

@@ -65,17 +65,15 @@ pub const MANAGED_PANE_ENV: &str = "EFFIGY_MANAGED_PANE";
 /// Explicit prompt opt-outs and orchestrator admission hooks suppress prompts
 /// even when the process inherits a terminal.
 pub fn interactive_prompt_allowed() -> bool {
-    interactive_prompt_allowed_from_env(
-        std::env::var("EFFIGY_NO_PROMPT").ok().as_deref(),
-        std::env::var("EFFIGY_NON_INTERACTIVE").ok().as_deref(),
-        std::env::var_os("EFFIGY_ADMISSION_HOOK").is_some(),
-    )
+    interactive_prompt_allowed_with(|name| std::env::var_os(name))
 }
 
-fn interactive_prompt_allowed_from_env(
-    no_prompt: Option<&str>,
-    non_interactive: Option<&str>,
-    admission_hook_set: bool,
+/// [`interactive_prompt_allowed`] with an injected environment reader.
+///
+/// This lets callers test automated and human execution without changing the
+/// process environment shared by parallel tests.
+pub fn interactive_prompt_allowed_with(
+    mut read_env: impl FnMut(&str) -> Option<std::ffi::OsString>,
 ) -> bool {
     let is_truthy = |value: Option<&str>| {
         value.is_some_and(|value| {
@@ -84,7 +82,13 @@ fn interactive_prompt_allowed_from_env(
         })
     };
 
-    !is_truthy(no_prompt) && !is_truthy(non_interactive) && !admission_hook_set
+    let env_is_truthy = |value: Option<std::ffi::OsString>| {
+        is_truthy(value.as_deref().and_then(std::ffi::OsStr::to_str))
+    };
+
+    !env_is_truthy(read_env("EFFIGY_NO_PROMPT"))
+        && !env_is_truthy(read_env("EFFIGY_NON_INTERACTIVE"))
+        && read_env("EFFIGY_ADMISSION_HOOK").is_none()
 }
 
 /// The first spelling of [`MANAGED_PANE_ENV`]. No longer written, still

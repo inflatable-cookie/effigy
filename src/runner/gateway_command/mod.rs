@@ -473,7 +473,7 @@ fn managed_gateway_reload_interactive() -> bool {
         gateway_process_is_test_harness(),
         gateway_process_is_fixture(),
         effigy_ui::steps::in_managed_pane(),
-        effigy_ui::steps::interactive_prompt_allowed(),
+        |name| std::env::var_os(name),
     )
 }
 
@@ -487,7 +487,7 @@ fn managed_gateway_reload_interactive_with(
     test_harness: bool,
     fixture: bool,
     in_managed_pane: bool,
-    prompt_allowed: bool,
+    read_env: impl FnMut(&str) -> Option<std::ffi::OsString>,
 ) -> bool {
     gateway_reload_may_prompt(
         json_output,
@@ -497,7 +497,7 @@ fn managed_gateway_reload_interactive_with(
         test_harness,
         fixture,
         in_managed_pane,
-        prompt_allowed,
+        effigy_ui::steps::interactive_prompt_allowed_with(read_env),
     )
 }
 
