@@ -99,6 +99,7 @@ fn live_chunks_update_cached_filled_vt_history_without_rebuilding_it() {
 #[test]
 fn bottom_row_wrap_reconciles_full_vt_history_without_a_newline() {
     use crate::multiprocess::view_model::build_active_view_model;
+    use crate::terminal_text::config::VT_PARSER_SCROLLBACK;
 
     let mut state = state_with_vt_process("api");
     let mut diagnostics = diagnostics();
@@ -106,6 +107,7 @@ fn bottom_row_wrap_reconciles_full_vt_history_without_a_newline() {
     for index in 0..9_999 {
         output.push_str(&format!("line-{index:05}\r\n"));
     }
+    output.push_str("\x1b[100;1H\x1b[");
     let initial = process_event(
         "api",
         ProcessEventKind::StdoutChunk,
@@ -125,37 +127,48 @@ fn bottom_row_wrap_reconciles_full_vt_history_without_a_newline() {
         .iter()
         .any(|entry| entry.line.contains("line-00000")));
 
-    let position = process_event(
+    let split_csi_final = process_event(
         "api",
         ProcessEventKind::StdoutChunk,
         "",
-        Some(b"\x1b[2000;240H".to_vec()),
+        Some(b"1S".to_vec()),
     );
-    handle_chunk_event(&position, &mut state, &mut diagnostics, true);
-    let wrap = process_event(
-        "api",
-        ProcessEventKind::StdoutChunk,
-        "",
-        Some(b"XY".to_vec()),
-    );
-    handle_chunk_event(&wrap, &mut state, &mut diagnostics, true);
+    handle_chunk_event(&split_csi_final, &mut state, &mut diagnostics, true);
 
     view = build_active_view_model(&mut state, 5, 80, true);
-    assert!(view.max_offset >= initial_max_offset);
-    assert!(
-        view.active_logs
-            .iter()
-            .all(|entry| !entry.line.contains("line-00000")),
-        "full scrollback evicts the oldest row after a wrapped write"
-    );
-
-    state.set_scroll_offset_for("api", view.max_offset - 2_000);
+    assert!(view
+        .active_logs
+        .iter()
+        .all(|entry| !entry.line.contains("line-00000")));
+    state.set_scroll_offset_for("api", VT_PARSER_SCROLLBACK - 1);
     view = build_active_view_model(&mut state, 5, 80, true);
     assert!(
         view.active_logs
             .iter()
             .any(|entry| entry.line.contains("line-08000")),
-        "the row moved into scrollback by wrapping remains reachable"
+        "a CSI prefix received before the first view remains tracked and its final byte scrolls history"
+    );
+
+    let wrapped_write = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some(b"\x1b[2000;240HXY".to_vec()),
+    );
+    handle_chunk_event(&wrapped_write, &mut state, &mut diagnostics, true);
+    state.set_scroll_offset_for("api", 0);
+    view = build_active_view_model(&mut state, 5, 80, true);
+    assert!(view
+        .active_logs
+        .iter()
+        .all(|entry| !entry.line.contains("line-00000")));
+    state.set_scroll_offset_for("api", VT_PARSER_SCROLLBACK - 1);
+    view = build_active_view_model(&mut state, 5, 80, true);
+    assert!(
+        view.active_logs
+            .iter()
+            .any(|entry| entry.line.contains("line-08001")),
+        "cursor positioning and a wrapping write in one chunk reconcile full history"
     );
 
     let scroll_up = process_event(
@@ -165,45 +178,22 @@ fn bottom_row_wrap_reconciles_full_vt_history_without_a_newline() {
         Some(b"\x1b[1S".to_vec()),
     );
     handle_chunk_event(&scroll_up, &mut state, &mut diagnostics, true);
-    state.set_scroll_offset_for("api", view.max_offset - 2_000);
+    state.set_scroll_offset_for("api", 0);
     view = build_active_view_model(&mut state, 5, 80, true);
-    assert!(
-        view.active_logs
-            .iter()
-            .any(|entry| entry.line.contains("line-08001")),
-        "CSI S scrolls the screen row into the cached scrollback"
-    );
+    assert!(view
+        .active_logs
+        .iter()
+        .all(|entry| !entry.line.contains("line-00000")));
 
-    let move_cursor = process_event(
-        "api",
-        ProcessEventKind::StdoutChunk,
-        "",
-        Some(b"\x1b[100;1H".to_vec()),
-    );
-    handle_chunk_event(&move_cursor, &mut state, &mut diagnostics, true);
-    let csi_prefix = process_event(
-        "api",
-        ProcessEventKind::StdoutChunk,
-        "",
-        Some(b"\x1b[".to_vec()),
-    );
-    handle_chunk_event(&csi_prefix, &mut state, &mut diagnostics, true);
-    let csi_final = process_event(
-        "api",
-        ProcessEventKind::StdoutChunk,
-        "",
-        Some(b"1S".to_vec()),
-    );
-    handle_chunk_event(&csi_final, &mut state, &mut diagnostics, true);
-
-    state.set_scroll_offset_for("api", view.max_offset - 2_000);
+    state.set_scroll_offset_for("api", VT_PARSER_SCROLLBACK - 1);
     view = build_active_view_model(&mut state, 5, 80, true);
     assert!(
         view.active_logs
             .iter()
             .any(|entry| entry.line.contains("line-08002")),
-        "CSI S split across chunks remains synchronized with parser history"
+        "CSI S scrolls screen rows into retained history"
     );
+    assert!(view.max_offset >= initial_max_offset);
 }
 
 #[test]

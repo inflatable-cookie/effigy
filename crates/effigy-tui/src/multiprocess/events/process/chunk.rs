@@ -31,11 +31,11 @@ pub(super) fn handle_chunk_event_impl(
     let Some(parser) = state.vt_parsers.get_mut(&event_item.process) else {
         return;
     };
-    if let Some(cache) = state.vt_history_cache.get_mut(&event_item.process) {
-        cache.process_chunk(parser, chunk);
-    } else {
-        parser.process(chunk);
-    }
+    state
+        .vt_history_cache
+        .entry(event_item.process.clone())
+        .or_default()
+        .process_chunk(parser, chunk);
     state.set_vt_saw_chunk_for(&event_item.process, true);
     record_chunk_diagnostics(event_item, diagnostics);
 }

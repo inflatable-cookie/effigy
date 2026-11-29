@@ -46,6 +46,8 @@ pub(crate) struct VtHistoryCache {
     pending_scroll_rows: usize,
     reconcile_after_chunk: bool,
     input_state: VtInputState,
+    csi_parameters: Vec<u8>,
+    pending_wrap: bool,
     rows: Vec<VtRow>,
     layout_width: Option<u16>,
     layout: Option<VtVisualLayout>,
@@ -88,6 +90,139 @@ enum VtInputState {
     StringEscape,
 }
 
+struct CursorEstimate {
+    row: u16,
+    col: u16,
+    rows: u16,
+    cols: u16,
+    pending_wrap: bool,
+}
+
+impl CursorEstimate {
+    fn new(cursor_position: (u16, u16), screen_size: (u16, u16), pending_wrap: bool) -> Self {
+        let (rows, cols) = screen_size;
+        Self {
+            row: cursor_position.0.min(rows.saturating_sub(1)),
+            col: cursor_position.1.min(cols.saturating_sub(1)),
+            rows: rows.max(1),
+            cols: cols.max(1),
+            pending_wrap,
+        }
+    }
+
+    fn carriage_return(&mut self) {
+        self.col = 0;
+        self.pending_wrap = false;
+    }
+
+    fn line_feed(&mut self) {
+        self.pending_wrap = false;
+        self.row = self.row.saturating_add(1).min(self.rows.saturating_sub(1));
+    }
+
+    fn line_feed_at_bottom(&mut self, history_is_full: bool) -> bool {
+        let at_bottom = self.row.saturating_add(1) >= self.rows;
+        self.line_feed();
+        history_is_full && at_bottom
+    }
+
+    fn write_cell(&mut self, history_is_full: bool) -> bool {
+        let mut scrolled = false;
+        if self.pending_wrap {
+            self.pending_wrap = false;
+            if self.row.saturating_add(1) >= self.rows {
+                scrolled = history_is_full;
+            } else {
+                self.row += 1;
+            }
+            self.col = 0;
+        }
+
+        if self.col.saturating_add(1) >= self.cols {
+            self.pending_wrap = true;
+        } else {
+            self.col += 1;
+        }
+        scrolled
+    }
+
+    fn apply_csi(&mut self, final_byte: u8, parameters: &[u8]) {
+        let mut values = parameters
+            .split(|byte| *byte == b';')
+            .map(|value| parse_csi_parameter(value).unwrap_or(1));
+        let first = values.next().unwrap_or(1).max(1);
+        let second = values.next().unwrap_or(1).max(1);
+        match final_byte {
+            b'H' | b'f' => {
+                self.row = first
+                    .saturating_sub(1)
+                    .min(usize::from(self.rows.saturating_sub(1)))
+                    as u16;
+                self.col = second
+                    .saturating_sub(1)
+                    .min(usize::from(self.cols.saturating_sub(1)))
+                    as u16;
+                self.pending_wrap = false;
+            }
+            b'G' | b'`' => {
+                self.col = first
+                    .saturating_sub(1)
+                    .min(usize::from(self.cols.saturating_sub(1)))
+                    as u16;
+                self.pending_wrap = false;
+            }
+            b'C' | b'a' => {
+                self.col = usize::from(self.col)
+                    .saturating_add(first)
+                    .min(usize::from(self.cols.saturating_sub(1)))
+                    as u16;
+                self.pending_wrap = false;
+            }
+            b'D' => {
+                self.col = usize::from(self.col)
+                    .saturating_sub(first)
+                    .min(usize::from(self.cols.saturating_sub(1)))
+                    as u16;
+                self.pending_wrap = false;
+            }
+            b'A' => {
+                self.row = usize::from(self.row)
+                    .saturating_sub(first)
+                    .min(usize::from(self.rows.saturating_sub(1)))
+                    as u16;
+                self.pending_wrap = false;
+            }
+            b'B' | b'e' => {
+                self.row = usize::from(self.row)
+                    .saturating_add(first)
+                    .min(usize::from(self.rows.saturating_sub(1)))
+                    as u16;
+                self.pending_wrap = false;
+            }
+            b'd' => {
+                self.row = first
+                    .saturating_sub(1)
+                    .min(usize::from(self.rows.saturating_sub(1)))
+                    as u16;
+                self.pending_wrap = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_csi_parameter(parameter: &[u8]) -> Option<usize> {
+    let mut value = 0usize;
+    let mut found_digit = false;
+    for byte in parameter.iter().filter(|byte| byte.is_ascii_digit()) {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(usize::from(*byte - b'0'));
+        found_digit = true;
+    }
+    found_digit.then_some(value)
+}
+
 impl VtHistoryCache {
     pub(crate) fn process_chunk(&mut self, parser: &mut VtParser, chunk: &[u8]) {
         let screen_rows = usize::from(parser.screen().size().0);
@@ -121,8 +256,8 @@ impl VtHistoryCache {
         let command_scrolls = self.scan_scroll_commands(
             bytes,
             history_is_full,
-            parser.screen().cursor_position().0,
-            parser.screen().size().0,
+            parser.screen().cursor_position(),
+            parser.screen().size(),
         );
         wraps_or_controls_scroll || command_scrolls
     }
@@ -131,44 +266,77 @@ impl VtHistoryCache {
         &mut self,
         bytes: &[u8],
         history_is_full: bool,
-        cursor_row: u16,
-        screen_rows: u16,
+        cursor_position: (u16, u16),
+        screen_size: (u16, u16),
     ) -> bool {
         let mut should_reconcile = false;
+        let mut cursor = CursorEstimate::new(cursor_position, screen_size, self.pending_wrap);
         for byte in bytes {
-            self.input_state = match (self.input_state, *byte) {
-                (VtInputState::Ground, 0x1b) => VtInputState::Escape,
-                (VtInputState::Ground, _) => VtInputState::Ground,
-                (VtInputState::Escape, b'[') => VtInputState::Csi,
-                (VtInputState::Escape, b']') => VtInputState::Osc,
-                (VtInputState::Escape, b'P' | b'^' | b'_') => VtInputState::String,
-                (VtInputState::Escape, b'D' | b'E') => {
-                    should_reconcile |=
-                        history_is_full && cursor_row.saturating_add(1) >= screen_rows;
-                    VtInputState::Ground
-                }
-                (VtInputState::Escape, 0x1b) => VtInputState::Escape,
-                (VtInputState::Escape, _) => VtInputState::Ground,
-                (VtInputState::Csi, byte) if (0x40..=0x7e).contains(&byte) => {
-                    if byte == b'S' {
-                        should_reconcile |= history_is_full;
+            match self.input_state {
+                VtInputState::Ground => match *byte {
+                    0x1b => self.input_state = VtInputState::Escape,
+                    b'\r' => cursor.carriage_return(),
+                    b'\n' | 0x0b | 0x0c => cursor.line_feed(),
+                    0x20..=0x7e => {
+                        should_reconcile |= cursor.write_cell(history_is_full);
                     }
-                    VtInputState::Ground
+                    0x7f..=0xbf => {}
+                    0xc0..=0xff => {
+                        should_reconcile |= cursor.write_cell(history_is_full);
+                    }
+                    _ => {}
+                },
+                VtInputState::Escape => {
+                    self.input_state = match *byte {
+                        b'[' => {
+                            self.csi_parameters.clear();
+                            VtInputState::Csi
+                        }
+                        b']' => VtInputState::Osc,
+                        b'P' | b'^' | b'_' => VtInputState::String,
+                        b'D' | b'E' => {
+                            should_reconcile |= cursor.line_feed_at_bottom(history_is_full);
+                            VtInputState::Ground
+                        }
+                        0x1b => VtInputState::Escape,
+                        _ => VtInputState::Ground,
+                    };
                 }
-                (VtInputState::Csi, _) => VtInputState::Csi,
-                (VtInputState::Osc, 0x07) => VtInputState::Ground,
-                (VtInputState::Osc, 0x1b) => VtInputState::OscEscape,
-                (VtInputState::Osc, _) => VtInputState::Osc,
-                (VtInputState::OscEscape, b'\\') => VtInputState::Ground,
-                (VtInputState::OscEscape, 0x1b) => VtInputState::OscEscape,
-                (VtInputState::OscEscape, _) => VtInputState::Osc,
-                (VtInputState::String, 0x1b) => VtInputState::StringEscape,
-                (VtInputState::String, _) => VtInputState::String,
-                (VtInputState::StringEscape, b'\\') => VtInputState::Ground,
-                (VtInputState::StringEscape, 0x1b) => VtInputState::StringEscape,
-                (VtInputState::StringEscape, _) => VtInputState::String,
-            };
+                VtInputState::Csi => {
+                    if (0x40..=0x7e).contains(byte) {
+                        if *byte == b'S' {
+                            should_reconcile |= history_is_full;
+                        }
+                        cursor.apply_csi(*byte, &self.csi_parameters);
+                        self.csi_parameters.clear();
+                        self.input_state = VtInputState::Ground;
+                    } else if self.csi_parameters.len() < 32 {
+                        self.csi_parameters.push(*byte);
+                    }
+                }
+                VtInputState::Osc => match *byte {
+                    0x07 => self.input_state = VtInputState::Ground,
+                    0x1b => self.input_state = VtInputState::OscEscape,
+                    _ => {}
+                },
+                VtInputState::OscEscape => match *byte {
+                    b'\\' => self.input_state = VtInputState::Ground,
+                    0x1b => {}
+                    _ => self.input_state = VtInputState::Osc,
+                },
+                VtInputState::String => {
+                    if *byte == 0x1b {
+                        self.input_state = VtInputState::StringEscape;
+                    }
+                }
+                VtInputState::StringEscape => match *byte {
+                    b'\\' => self.input_state = VtInputState::Ground,
+                    0x1b => {}
+                    _ => self.input_state = VtInputState::String,
+                },
+            }
         }
+        self.pending_wrap = cursor.pending_wrap;
         should_reconcile
     }
 
@@ -181,6 +349,9 @@ impl VtHistoryCache {
             self.screen_rows = screen_rows;
             self.parser_cols = parser_cols;
             self.scrollback_rows = vt_max_scrollback(parser);
+            // This snapshot includes all input processed before the cache was laid out.
+            self.pending_scroll_rows = 0;
+            self.reconcile_after_chunk = false;
             self.layout_width = None;
             self.layout = None;
             #[cfg(test)]
