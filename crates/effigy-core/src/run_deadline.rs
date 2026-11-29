@@ -520,6 +520,15 @@ pub fn clear_injected_for_tests() {
 /// Advances the deterministic clock owned tests share. Test-only.
 #[doc(hidden)]
 pub fn advance_clock_for_tests(by: Duration) {
+    if CLOCK_HELD.load(Ordering::Acquire) {
+        let held_at = CLOCK_HELD_AT
+            .get_or_init(|| Mutex::new(None));
+        let mut held_at = held_at.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = *held_at {
+            *held_at = at.checked_add(by);
+            return;
+        }
+    }
     let ms = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
     CLOCK_OFFSET_MS.fetch_add(ms, Ordering::SeqCst);
 }
@@ -655,6 +664,7 @@ mod tests {
     #[test]
     fn the_evidence_records_the_observable_origin_and_each_phase() {
         let deadline = injected(30_000);
+        freeze_clock_for_tests();
         let _scope = begin_run();
         advance_clock_for_tests(Duration::from_secs(2));
         note_phase(Phase::Admission);
