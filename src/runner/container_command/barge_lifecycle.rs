@@ -204,7 +204,7 @@ fn resolve_builder_with_runtime(
         })
     {
         return Err(RunnerError::task_invocation(
-            "the existing Barge builder lease has ended; stop its retained stack with `effigy container down linux-release` before retrying placement",
+            "the existing Barge builder lease has ended; stop its retained stack with `effigy container linux-release down` before retrying placement",
         ));
     }
     let mut created = None;

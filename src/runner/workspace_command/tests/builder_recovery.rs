@@ -3431,7 +3431,7 @@ fn workspace_command_barge_keeps_ended_retained_lease_until_stack_stops() {
         Err(error) => error.to_string(),
         Ok(_) => panic!("ended lease requires teardown"),
     };
-    assert!(error.contains("container down linux-release"), "{error}");
+    assert!(error.contains("container linux-release down"), "{error}");
     assert_eq!(account.container_status().unwrap()[0].id, id);
     assert_no_builder_effects(&fixture, "ended lease");
     account.container_return(&id).unwrap();
