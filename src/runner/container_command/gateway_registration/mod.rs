@@ -1108,7 +1108,7 @@ fn reconcile_gateway_routes_with_tls(
                 project: project_path.clone(),
                 tls: route.tls,
                 managed_listener: None,
-                registered: chrono::Utc::now(),
+                registered: time::OffsetDateTime::now_utc(),
             });
         }
         Ok(())

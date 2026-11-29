@@ -1,8 +1,8 @@
 use super::*;
-use chrono::Utc;
 use effigy_gateway::linux_operator::{BindOutcome, BindProbe, BindProbeReport, BIND_PROBE_SCHEMA};
 use effigy_gateway::routes::{Route, RouteSource};
 use effigy_ui::steps::ProgressFrame;
+use time::OffsetDateTime;
 
 /// A fixture child this test started, stopped by its own recorded PID.
 #[cfg(unix)]
@@ -144,7 +144,7 @@ fn render_gateway_status_json_includes_routes_when_stopped() {
                 project: "/tmp/demo".to_owned(),
                 tls: false,
                 managed_listener: None,
-                registered: Utc::now(),
+                registered: OffsetDateTime::now_utc(),
             },
         )]
         .into_iter()
@@ -291,7 +291,7 @@ fn gateway_tcp_bind_conflicts_lists_only_divergent_targets() {
                 project: "/tmp/app".to_owned(),
                 tls: false,
                 managed_listener: None,
-                registered: Utc::now(),
+                registered: OffsetDateTime::now_utc(),
             },
         )
     };
@@ -334,7 +334,7 @@ fn tcp_alias_route(domain: &str, tcp_target: Option<&str>) -> (String, Route) {
             project: "/tmp/owner".to_owned(),
             tls: false,
             managed_listener: None,
-            registered: Utc::now(),
+            registered: OffsetDateTime::now_utc(),
         },
     )
 }
@@ -359,7 +359,7 @@ fn gateway_tcp_alias_unbound_routes_flags_missing_and_invalid_fallbacks() {
                     project: "/tmp/owner".to_owned(),
                     tls: false,
                     managed_listener: None,
-                    registered: Utc::now(),
+                    registered: OffsetDateTime::now_utc(),
                 },
             ),
         ]
@@ -1886,7 +1886,7 @@ fn reusing_a_running_private_gateway_reads_the_route_table_as_its_own_step() {
                     project: root.display().to_string(),
                     tls: false,
                     managed_listener: None,
-                    registered: Utc::now(),
+                    registered: OffsetDateTime::now_utc(),
                 });
             }
             Ok(())
@@ -2463,7 +2463,7 @@ fn route_frames_name_each_route_as_it_is_read() {
                 project: "/tmp/demo".to_owned(),
                 tls: true,
                 managed_listener: None,
-                registered: Utc::now(),
+                registered: OffsetDateTime::now_utc(),
             },
         );
     }
@@ -2504,7 +2504,7 @@ fn route_frames_name_each_route_before_its_certificate_lookup() {
                 project: "/tmp/demo".to_owned(),
                 tls: true,
                 managed_listener: None,
-                registered: Utc::now(),
+                registered: OffsetDateTime::now_utc(),
             },
         );
     }

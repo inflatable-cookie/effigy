@@ -11,7 +11,7 @@ use effigy_gateway::proxy::{run_proxy_server, ProxyConfig};
 use effigy_gateway::routes::{Route, RouteSource, RouteTable};
 use effigy_gateway::stats::GatewayStats;
 
-use chrono::Utc;
+use time::OffsetDateTime;
 use tokio::sync::watch;
 
 /// Find an available port by binding to 0 and reading what the OS assigned.
@@ -37,7 +37,7 @@ fn test_route(domain: &str, target: &str) -> Route {
         project: "/tmp/test".to_string(),
         managed_listener: None,
         tls: false,
-        registered: Utc::now(),
+        registered: OffsetDateTime::now_utc(),
     }
 }
 
@@ -52,7 +52,7 @@ fn test_route_with_dns_ip(domain: &str, target: &str, dns_ip: Ipv4Addr) -> Route
         project: "/tmp/test".to_string(),
         managed_listener: None,
         tls: false,
-        registered: Utc::now(),
+        registered: OffsetDateTime::now_utc(),
     }
 }
 

@@ -158,7 +158,7 @@ fn publish_alias_route_with_endpoint(
                 project: checkout.display().to_string(),
                 managed_listener: None,
                 tls: false,
-                registered: chrono::Utc::now(),
+                registered: time::OffsetDateTime::now_utc(),
             });
             Ok(())
         })

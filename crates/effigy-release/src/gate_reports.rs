@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
+use time::{macros::format_description, OffsetDateTime};
 
 use crate::GateResult;
 
@@ -24,7 +24,11 @@ pub(crate) fn persist_gate_result_log(
 }
 
 pub(crate) fn capture_started_at() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    OffsetDateTime::now_utc()
+        .format(format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+        ))
+        .expect("UTC RFC 3339 timestamp formats")
 }
 
 pub(crate) fn resolved_shell() -> String {

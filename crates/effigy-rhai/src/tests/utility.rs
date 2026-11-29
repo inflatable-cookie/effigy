@@ -864,6 +864,7 @@ fs::remove(scratch);
 
     let stamp = fs::read_to_string(root.join("stamp.txt")).expect("read stamp");
     assert!(stamp.ends_with('Z'), "expected UTC timestamp: {stamp}");
+    assert_eq!(stamp.len(), 20, "expected YYYY-MM-DDTHH:MM:SSZ: {stamp}");
     assert_eq!(
         fs::read_to_string(root.join("arg.txt")).unwrap(),
         "helper-ok"

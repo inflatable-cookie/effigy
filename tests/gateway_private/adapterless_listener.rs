@@ -1504,7 +1504,7 @@ fn an_endpoint_store_unknown_never_settles_a_route_wait() {
                 project: project_root.display().to_string(),
                 managed_listener: None,
                 tls: true,
-                registered: Utc::now(),
+                registered: OffsetDateTime::now_utc(),
             });
             table.save(&routes_path).expect("republish the route");
         })

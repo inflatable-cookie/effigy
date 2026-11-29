@@ -59,7 +59,7 @@ fn route(target: SocketAddr) -> Route {
         project: "/fixture".into(),
         managed_listener: None,
         tls: false,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     }
 }
 async fn proxy(

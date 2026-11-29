@@ -384,9 +384,16 @@ fn text_of(renderer: effigy_ui::PlainRenderer<Vec<u8>>) -> String {
 }
 
 fn epoch_text(epoch_ms: i64) -> String {
-    chrono::DateTime::from_timestamp_millis(epoch_ms)
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .unwrap_or_else(|| epoch_ms.to_string())
+    let Ok(timestamp) =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(epoch_ms) * 1_000_000)
+    else {
+        return epoch_ms.to_string();
+    };
+    timestamp
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+        ))
+        .unwrap_or_else(|_| epoch_ms.to_string())
 }
 
 fn relative_or_absolute(repo_root: &Path, path: &Path) -> String {
@@ -482,5 +489,12 @@ run = "true"
         assert!(text.contains("No runs recorded yet."), "{text}");
         assert!(text.contains("fixture evidence"), "{text}");
         assert!(!text.contains("warning"), "{text}");
+    }
+
+    #[test]
+    fn epoch_text_formats_whole_second_utc_rfc3339() {
+        assert_eq!(super::epoch_text(0), "1970-01-01T00:00:00Z");
+        assert_eq!(super::epoch_text(1_700_000_000_123), "2023-11-14T22:13:20Z");
+        assert_eq!(super::epoch_text(-1), "1969-12-31T23:59:59Z");
     }
 }

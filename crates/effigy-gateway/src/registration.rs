@@ -17,7 +17,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use time::OffsetDateTime;
 
 use crate::endpoint_store::EndpointStore;
 use crate::error::GatewayError;
@@ -124,7 +124,7 @@ pub fn register_route(
             project: registration.project_path.clone(),
             tls: registration.tls,
             managed_listener: None,
-            registered: Utc::now(),
+            registered: OffsetDateTime::now_utc(),
         });
 
         Ok(())
@@ -203,7 +203,7 @@ pub fn register_managed_listener_route(
             project: project_path.to_owned(),
             tls,
             managed_listener: Some(owner),
-            registered: Utc::now(),
+            registered: OffsetDateTime::now_utc(),
         });
         Ok(())
     })

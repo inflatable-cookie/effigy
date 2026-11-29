@@ -241,8 +241,10 @@ pub(super) fn linux_workspace_artifact_producer_receipt_is_fresh(
     }
     let Some(completed_at) = receipt
         .get("completed_at")
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .and_then(|value| value.timestamp_nanos_opt())
+        .and_then(|value| {
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .and_then(|value| i64::try_from(value.unix_timestamp_nanos()).ok())
     else {
         return false;
     };

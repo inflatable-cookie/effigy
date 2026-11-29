@@ -20,7 +20,7 @@ fn route(domain: &str, checkout: &std::path::Path) -> Route {
         project: checkout.display().to_string(),
         tls: false,
         managed_listener: None,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     }
 }
 

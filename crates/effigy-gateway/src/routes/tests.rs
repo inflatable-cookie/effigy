@@ -14,7 +14,7 @@ fn test_route(domain: &str, target: &str) -> Route {
         project: "/tmp/test".to_string(),
         tls: false,
         managed_listener: None,
-        registered: Utc::now(),
+        registered: OffsetDateTime::now_utc(),
     }
 }
 
@@ -92,15 +92,14 @@ fn old_route_rows_decode_with_the_pinned_shape() {
         project: "/tmp/proj".to_string(),
         managed_listener: None,
         tls: false,
-        registered: DateTime::parse_from_rfc3339("2026-04-16T10:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc),
+        registered: OffsetDateTime::parse("2026-04-16T10:00:00Z", &Rfc3339).unwrap(),
     };
     let round_trip = serde_json::to_string_pretty(&written).unwrap();
     for needle in [
         "\"source\": \"container\"",
         "\"tls\": false",
         "\"dns_ip\": \"127.1.0.7\"",
+        "\"registered\": \"2026-04-16T10:00:00Z\"",
     ] {
         assert!(round_trip.contains(needle), "written row names {needle}");
     }

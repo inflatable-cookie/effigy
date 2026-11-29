@@ -1,0 +1,1 @@
+Replaced `chrono` with `time` across Effigy's workspace crates (`effigy`, `effigy-manifest`, `effigy-release`, `effigy-gateway`, `effigy-runtime`, and `effigy-rhai`), removing `chrono` from `Cargo.lock` and clearing the `RUSTSEC-2026-0543` exception in `deny.toml` while preserving RFC 3339 timestamps, `YYYY-MM-DD` lifecycle dates, and Rhai `time::now_utc()` behavior.

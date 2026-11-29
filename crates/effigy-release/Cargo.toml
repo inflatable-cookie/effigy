@@ -11,7 +11,7 @@ effigy-changelog = { path = "../effigy-changelog" }
 effigy-core = { path = "../effigy-core" }
 effigy-kernel = { path = "../effigy-kernel" }
 effigy-manifest = { path = "../effigy-manifest" }
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+time = { version = "0.3", default-features = false, features = ["formatting", "macros", "std"] }
 getrandom = "0.4"
 globset = "0.4"
 semver = "1"

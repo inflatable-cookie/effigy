@@ -14,13 +14,13 @@
 use std::path::Path;
 use std::time::Instant;
 
-use chrono::Utc;
 use effigy_execution::{
     ExecutionEnvironmentPlan, QaGroupBackend, QaGroupBudgetState, QaGroupGapSnapshot,
     QaGroupMemberRecord, QaGroupMemberState, QaGroupOutcome, QaGroupRunGroupSnapshot,
     QaGroupRunHead, QaGroupRunRecord, QaGroupRunState, QaGroupRunTiming, QA_GROUP_RUN_SCHEMA,
 };
 use effigy_tasks::{budget_state, QaGroupPlan, QaGroupPlanMember};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 use super::super::error::RunnerError;
 use super::super::execute::api::run_manifest_task_request;
@@ -119,17 +119,17 @@ fn run_members(
     plan: &QaGroupPlan,
     record: &mut QaGroupRunRecord,
 ) -> Result<(), RunnerError> {
-    record.timing.queued_at = Some(Utc::now().to_rfc3339());
+    record.timing.queued_at = Some(now_rfc3339());
 
     record.state = QaGroupRunState::Running;
-    record.timing.started_at = Some(Utc::now().to_rfc3339());
+    record.timing.started_at = Some(now_rfc3339());
     touch(record);
     let _ = update_qa_group_run_record(root, record);
 
     let started = Instant::now();
     let result = execute_member_loop(root, plan, record);
     record.timing.execution_wall_ms = Some(elapsed_ms(started));
-    record.timing.ended_at = Some(Utc::now().to_rfc3339());
+    record.timing.ended_at = Some(now_rfc3339());
     record.budget_state = match budget_state(
         record.timing.expected_wall_ms,
         record.timing.execution_wall_ms,
@@ -155,7 +155,7 @@ fn execute_member_loop(
     record: &mut QaGroupRunRecord,
 ) -> Result<(), RunnerError> {
     for (index, member) in plan.members.iter().enumerate() {
-        let started_at = Utc::now().to_rfc3339();
+        let started_at = now_rfc3339();
         {
             let entry =
                 member_record_mut(record, &member.id).expect("plan members seed the ledger");
@@ -167,7 +167,7 @@ fn execute_member_loop(
         let member_started = Instant::now();
         let attempt: MemberAttempt = run_single_member(root, member);
         let wall = elapsed_ms(member_started);
-        let ended_at = Utc::now().to_rfc3339();
+        let ended_at = now_rfc3339();
         let log_ref = member_log_ref(&record.run_id, &member.id);
 
         match &attempt {
@@ -531,7 +531,7 @@ fn initial_record(run_id: &str, plan: &QaGroupPlan) -> QaGroupRunRecord {
         owner_pid: std::process::id(),
         owner_start_identity: effigy_process::process_start_identity(std::process::id()),
         boot_identity: effigy_process::boot_identity(),
-        updated_at: Some(Utc::now().to_rfc3339()),
+        updated_at: Some(now_rfc3339()),
         members: plan
             .members
             .iter()
@@ -568,7 +568,13 @@ fn member_record_mut<'a>(
 }
 
 fn touch(record: &mut QaGroupRunRecord) {
-    record.updated_at = Some(Utc::now().to_rfc3339());
+    record.updated_at = Some(now_rfc3339());
+}
+
+fn now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&Rfc3339)
+        .expect("UTC RFC 3339 timestamp formats")
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

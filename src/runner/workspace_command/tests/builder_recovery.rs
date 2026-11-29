@@ -1971,10 +1971,15 @@ fn staged_source_is_bound_compiled_and_copied_back_to_the_caller() {
             Some(9),
             "receipt completion has nanosecond precision: {completed_at}"
         );
-        let completed_ns = chrono::DateTime::parse_from_rfc3339(completed_at)
+        let completed_ns = i64::try_from(
+            time::OffsetDateTime::parse(
+                completed_at,
+                &time::format_description::well_known::Rfc3339,
+            )
             .expect("receipt time is RFC3339")
-            .timestamp_nanos_opt()
-            .expect("receipt time fits nanosecond precision");
+            .unix_timestamp_nanos(),
+        )
+        .expect("receipt time fits nanosecond precision");
         assert!(
             completed_ns >= started_ns,
             "producer completion {completed_ns} precedes attempt start {started_ns}"

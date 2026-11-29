@@ -29,9 +29,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use effigy_gateway::routes::{Route, RouteSource, RouteTable};
 use serde_json::Value;
+use time::{macros::format_description, OffsetDateTime};
 
 const EFFIGY: &str = env!("CARGO_BIN_EXE_effigy");
 
@@ -557,7 +557,7 @@ fn private_gateway_keeps_a_route_whose_target_is_down() {
     // Cross the retired sweep's age threshold without spending wall time.
     edit_live_fixture_routes(&root.join("routes.json"), |routes| {
         routes.routes.get_mut("localhost").unwrap().registered =
-            Utc::now() - chrono::Duration::days(1);
+            OffsetDateTime::now_utc() - time::Duration::days(1);
     });
 
     let mut child = spawn_private_gateway_daemon(&root, false);
@@ -1925,7 +1925,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         project: foreign_checkout.display().to_string(),
         managed_listener: None,
         tls: true,
-        registered: Utc::now(),
+        registered: OffsetDateTime::now_utc(),
     };
     edit_live_fixture_routes(&route_path, |routes| routes.upsert(foreign_claim.clone()));
     write_listener_fixture_manifest(ListenerFixtureManifest {
@@ -5453,7 +5453,7 @@ fn save_localhost_route(root: &Path, target: SocketAddr) {
         project: root.display().to_string(),
         managed_listener: None,
         tls: true,
-        registered: Utc::now(),
+        registered: OffsetDateTime::now_utc(),
     });
     routes
         .save(&root.join("routes.json"))
@@ -5474,7 +5474,7 @@ fn save_private_routes(root: &Path, routes: &[(&str, SocketAddr, bool)]) {
             project: root.display().to_string(),
             managed_listener: None,
             tls: *tls,
-            registered: Utc::now(),
+            registered: OffsetDateTime::now_utc(),
         });
     }
     table
@@ -5547,7 +5547,7 @@ fn save_plain_localhost_route(root: &Path, target: SocketAddr) {
         project: root.display().to_string(),
         managed_listener: None,
         tls: false,
-        registered: Utc::now(),
+        registered: OffsetDateTime::now_utc(),
     });
     routes
         .save(&root.join("routes.json"))
@@ -9227,7 +9227,11 @@ fn seed_local_effigy_host(fixture: &Path) -> LocalEffigyHost {
     // (`scripts/build-linux-workspace-artifact.rhai`): the two paths, the
     // target, the digest, `build_kind=workspace-artifact` and its completion
     // time. A receipt with invented fields or kinds would not be the producer's.
-    let completed_at = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let completed_at = OffsetDateTime::now_utc()
+        .format(format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+        ))
+        .expect("UTC RFC 3339 timestamp formats");
     fs::write(
         artifact.with_extension("receipt"),
         format!(

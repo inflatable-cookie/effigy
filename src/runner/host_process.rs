@@ -2056,7 +2056,7 @@ while True:
             project: "fixture".to_owned(),
             managed_listener: None,
             tls: false,
-            registered: chrono::Utc::now(),
+            registered: time::OffsetDateTime::now_utc(),
         }
     }
 

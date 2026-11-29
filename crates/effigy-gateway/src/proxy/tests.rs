@@ -1,6 +1,6 @@
 use super::*;
 use crate::routes::{Route, RouteSource};
-use chrono::Utc;
+use time::OffsetDateTime;
 
 /// The route key a request names: its `Host` header without the port, folded
 /// to lower case, and nothing when the request carries no usable header.
@@ -154,7 +154,7 @@ fn http_to_https_redirect_depends_on_request_scheme() {
         project: "/tmp/project".to_owned(),
         tls: true,
         managed_listener: None,
-        registered: Utc::now(),
+        registered: OffsetDateTime::now_utc(),
     };
     let config = ProxyConfig {
         tls_bind_addr: Some("127.0.0.1:443".parse().unwrap()),
@@ -248,7 +248,7 @@ async fn handle_request_routes_websocket_upgrade_by_header() {
         project: "/fixture".into(),
         managed_listener: None,
         tls: false,
-        registered: Utc::now(),
+        registered: OffsetDateTime::now_utc(),
     });
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = proxy_listener.local_addr().unwrap();
