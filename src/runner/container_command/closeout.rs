@@ -30,7 +30,12 @@ pub(super) fn maybe_confirm_container_reset_wipe_data(
 pub(in crate::runner) fn maybe_confirm_container_shell_exit_cleanup(
     container_name: &str,
 ) -> Result<Option<bool>, RunnerError> {
-    if !shell_exit_cleanup_prompt_supported(io::stdin().is_terminal(), io::stdout().is_terminal()) {
+    if !crate::runner::interactive_prompt_allowed(false)
+        || !shell_exit_cleanup_prompt_supported(
+            io::stdin().is_terminal(),
+            io::stdout().is_terminal(),
+        )
+    {
         return Ok(None);
     }
 

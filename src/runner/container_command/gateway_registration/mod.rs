@@ -833,7 +833,8 @@ fn list_running_rows_with_colima_repair_and_advice_mode(
             );
             run_colima_restart_if_confirmed(
                 &detail,
-                advice_mode == effigy_containers::exec::ColimaAdviceMode::Interactive,
+                advice_mode == effigy_containers::exec::ColimaAdviceMode::Interactive
+                    && crate::runner::interactive_prompt_allowed(false),
                 advice_mode == effigy_containers::exec::ColimaAdviceMode::Interactive,
                 advice_mode == effigy_containers::exec::ColimaAdviceMode::Automated,
                 advice_mode == effigy_containers::exec::ColimaAdviceMode::Automated,

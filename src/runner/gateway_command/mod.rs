@@ -434,7 +434,8 @@ fn gateway_reload_may_prompt(
     fixture: bool,
     in_managed_pane: bool,
 ) -> bool {
-    !output_json
+    super::interactive_prompt_allowed(false)
+        && !output_json
         && !ci
         && !in_managed_pane
         && stdin_is_terminal

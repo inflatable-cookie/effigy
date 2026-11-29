@@ -14,8 +14,8 @@ pub(super) fn maybe_confirm_container_data_pull_production(
         container_name,
         output_json,
         yes,
-        io::stdin().is_terminal(),
-        io::stdout().is_terminal(),
+        io::stdin().is_terminal() && crate::runner::interactive_prompt_allowed(false),
+        io::stdout().is_terminal() && crate::runner::interactive_prompt_allowed(false),
     )? {
         return Ok(());
     }
@@ -29,14 +29,15 @@ pub(super) fn maybe_confirm_container_data_seed(
     container_name: &str,
     staged_db_seeds: &[crate::runner::db_seed::StagedDbSeed],
     output_json: bool,
+    no_prompt: bool,
     yes: bool,
 ) -> Result<(), RunnerError> {
     if !container_data_seed_prompt_required(
         container_name,
         output_json,
         yes,
-        io::stdin().is_terminal(),
-        io::stdout().is_terminal(),
+        io::stdin().is_terminal() && crate::runner::interactive_prompt_allowed(no_prompt),
+        io::stdout().is_terminal() && crate::runner::interactive_prompt_allowed(no_prompt),
     )? {
         return Ok(());
     }

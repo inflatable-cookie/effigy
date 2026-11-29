@@ -2877,6 +2877,40 @@ fn a_managed_start_never_prompts_in_a_json_run_on_a_terminal() {
     }
 }
 
+#[test]
+fn managed_gateway_reload_suppresses_prompts_for_automation_environment() {
+    let _lock = crate::contract_test_support::lock_test();
+    for (no_prompt, non_interactive, admission_hook) in [
+        (Some("1"), None, None),
+        (None, Some("1"), None),
+        (None, None, Some("agent")),
+    ] {
+        let _env = crate::contract_test_support::EnvGuard::set_many(&[
+            ("EFFIGY_NO_PROMPT", no_prompt.map(str::to_owned)),
+            ("EFFIGY_NON_INTERACTIVE", non_interactive.map(str::to_owned)),
+            ("EFFIGY_ADMISSION_HOOK", admission_hook.map(str::to_owned)),
+        ]);
+        assert!(
+            !managed_gateway_reload_interactive_with(false, true, true, false, false, false, false),
+            "automated callers with a PTY must not be prompted"
+        );
+        assert_eq!(
+            settle_outdated_gateway(
+                "running-build",
+                "current-build",
+                "[gateway] another build is available; run `effigy gateway restart` when ready"
+                    .to_owned(),
+                managed_gateway_reload_interactive_with(
+                    false, true, true, false, false, false, false
+                ),
+                |_, _| panic!("automated callers must never prompt"),
+                || panic!("automated callers must never reload"),
+            ),
+            GatewayReloadOutcome::Kept
+        );
+    }
+}
+
 /// Yes, Enter and `y` all reload the outdated gateway exactly once.
 #[test]
 fn a_person_agreeing_reloads_the_outdated_gateway_once() {

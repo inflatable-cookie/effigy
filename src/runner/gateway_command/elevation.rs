@@ -51,7 +51,11 @@ pub(super) fn read_gateway_identity_elevated(
     target_digest: &str,
     owner_uid: u32,
 ) -> Option<GatewayIdentityProbe> {
-    if !identity_reader_invocation_allowed(std::io::stdin().is_terminal(), digest, target_digest) {
+    if !identity_reader_invocation_allowed(
+        std::io::stdin().is_terminal() && crate::runner::interactive_prompt_allowed(false),
+        digest,
+        target_digest,
+    ) {
         return None;
     }
     eprintln!(
