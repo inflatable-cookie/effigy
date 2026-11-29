@@ -3453,7 +3453,7 @@ fn workspace_command_barge_rejects_unknown_profile_and_returns_fresh_lease() {
 }
 
 #[test]
-fn workspace_command_barge_keeps_ended_retained_lease_until_stack_stops() {
+fn workspace_command_barge_lifecycle_reclaims_ended_builder_lease_automatically() {
     use crate::runner::container_command::barge_lifecycle;
     use barge::container::{
         ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerOwner,
@@ -3477,22 +3477,82 @@ fn workspace_command_barge_keeps_ended_retained_lease_until_stack_stops() {
     };
     let id = lease.id().to_owned();
     drop(lease);
-    let error = match barge_lifecycle::resolve_builder(
+    let (placement, torn_down) = barge_lifecycle::tests::resolve_with_fake_sweep(
+        &fixture.policy,
+        non_native_linux_triple(),
+        &["sh".into()],
+    )
+    .expect("ended builder lease is swept before placement");
+    assert!(matches!(
+        placement,
+        Some(barge_lifecycle::BuilderPlacement::Container(_))
+    ));
+    assert_eq!(torn_down, [fixture.policy.project_name.as_str()]);
+    let leases = account.container_status().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_ne!(leases[0].id, id);
+    assert_eq!(leases[0].project, fixture.policy.project_name);
+    barge_lifecycle::release_hold(&fixture.policy);
+    account.container_return(&leases[0].id).unwrap();
+}
+
+#[test]
+fn workspace_command_barge_stopped_profile_has_working_recovery_hint() {
+    use crate::runner::container_command::barge_lifecycle;
+    use barge::container::{
+        ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerOwner,
+    };
+    let _lock = crate::contract_test_support::lock_test();
+    let fixture = Fixture::new(false, false, "docker");
+    let (_env, account) = builder_barge(&fixture, 1);
+    std::fs::write(account.state_dir().join("run-targets.json"), json!({"local_container": [{"profile": "effigy-release", "platforms": ["linux-x86_64", "linux-arm64"]}]}).to_string()).unwrap();
+    let outcome = account
+        .container_lease(&ContainerLeaseRequest {
+            profile: "effigy-release".into(),
+            project: fixture.policy.project_name.clone(),
+            owner: ContainerOwner::Checkout(fixture.root.clone()),
+            class: ContainerClass::Worker,
+            hold: true,
+            wait: None,
+        })
+        .unwrap();
+    let ContainerLeaseOutcome::Leased(lease) = outcome else {
+        panic!("fixture lease")
+    };
+    let id = lease.id().to_owned();
+    drop(lease);
+
+    let error = match barge_lifecycle::tests::resolve_with_stopped_profile(
         &fixture.policy,
         non_native_linux_triple(),
         &["sh".into()],
     ) {
         Err(error) => error.to_string(),
-        Ok(_) => panic!("ended lease requires teardown"),
+        Ok(_) => panic!("stopped ended lease must fail closed"),
     };
-    assert!(error.contains("container linux-release down"), "{error}");
-    assert_eq!(account.container_status().unwrap()[0].id, id);
-    assert_no_builder_effects(&fixture, "ended lease");
+
+    assert!(
+        error.contains("effigy container prune --profile effigy-release"),
+        "{error}"
+    );
+    assert!(
+        error.contains("colima start --profile effigy-release"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("effigy container linux-release down"),
+        "{error}"
+    );
+    let leases = account.container_status().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].id, id);
+    assert!(leases[0].ended.is_some());
+    assert_no_builder_effects(&fixture, "stopped ended lease");
     account.container_return(&id).unwrap();
 }
 
 #[test]
-fn workspace_command_barge_remote_only_targets_keep_ended_builder_lease_refusal() {
+fn workspace_command_barge_remote_only_targets_fall_back_with_ended_builder_lease() {
     use crate::runner::container_command::barge_lifecycle;
     use barge::container::{
         ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerOwner,
@@ -3525,25 +3585,19 @@ fn workspace_command_barge_remote_only_targets_keep_ended_builder_lease_refusal(
     let id = lease.id().to_owned();
     drop(lease);
 
-    let error = match barge_lifecycle::resolve_builder(
+    assert!(barge_lifecycle::resolve_builder(
         &fixture.policy,
         non_native_linux_triple(),
         &["sh".into()],
-    ) {
-        Err(error) => error.to_string(),
-        Ok(_) => panic!("an ended builder lease requires an explicit stop"),
-    };
-
-    assert!(
-        error.contains("the existing Barge builder lease has ended")
-            && error.contains("container linux-release down"),
-        "{error}"
-    );
+    )
+    .unwrap()
+    .is_none());
+    fixture
+        .task()
+        .expect("standard local builder sweeps ended lease");
     let leases = account.container_status().unwrap();
-    assert_eq!(leases.len(), 1, "the retained builder lease stays in place");
-    assert_eq!(leases[0].id, id);
-    assert!(leases[0].ended.is_some());
-    assert_no_builder_effects(&fixture, "remote-only ended lease");
+    assert!(leases.iter().all(|lease| lease.id != id));
+    assert_builder_effects(&fixture, 1, 1, "remote-only ended lease fallback");
 }
 
 #[test]

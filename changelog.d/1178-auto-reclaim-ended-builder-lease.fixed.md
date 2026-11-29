@@ -1,0 +1,1 @@
+Ended Barge builder leases are swept before direct `effigy-release` placement, and failed recovery now points to the working profile prune command while remote-only placement falls back to the local builder lifecycle.
