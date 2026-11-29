@@ -234,8 +234,8 @@ fn workspace_app_bundle_renders_defaults_overrides_and_bootstraps() {
                 ManifestManagedRunStep::Step(step) => {
                     step.task.as_deref().expect("health step task")
                 }
-                ManifestManagedRunStep::Command(_) => {
-                    panic!("health should not use bare command steps")
+                ManifestManagedRunStep::Command(_) | ManifestManagedRunStep::Parallel(_) => {
+                    panic!("health should only use step tables")
                 }
             })
             .collect();
@@ -262,8 +262,8 @@ fn workspace_app_bundle_renders_defaults_overrides_and_bootstraps() {
                 ManifestManagedRunStep::Step(step) => {
                     step.task.as_deref().expect("validate step task")
                 }
-                ManifestManagedRunStep::Command(_) => {
-                    panic!("validate should not use bare command steps")
+                ManifestManagedRunStep::Command(_) | ManifestManagedRunStep::Parallel(_) => {
+                    panic!("validate should only use step tables")
                 }
             })
             .collect();
@@ -287,8 +287,8 @@ fn workspace_app_bundle_renders_defaults_overrides_and_bootstraps() {
             .iter()
             .map(|step| match step {
                 ManifestManagedRunStep::Step(step) => step.task.as_deref().expect("qa step task"),
-                ManifestManagedRunStep::Command(_) => {
-                    panic!("qa should not use bare command steps")
+                ManifestManagedRunStep::Command(_) | ManifestManagedRunStep::Parallel(_) => {
+                    panic!("qa should only use step tables")
                 }
             })
             .collect();

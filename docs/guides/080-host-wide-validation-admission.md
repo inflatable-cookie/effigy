@@ -58,6 +58,11 @@ Nested heavy invocations inside an admitted run do not call the hook again:
 children inherit `EFFIGY_ADMITTED`, and QA-group members run inside the
 group's one admission.
 
+A task with a [`parallel` step](020-dag-lock-policy-baseline.md#parallel-steps)
+whose members include a heavy task is admitted once, as heavy, before its first
+step. To bound how many members run inside that admission, set
+`EFFIGY_TASK_CONCURRENCY`.
+
 ## Resolve the admitted image against the request's cwd
 
 The request's `cwd` and `root` are the paths Effigy ran in. A hook that reads

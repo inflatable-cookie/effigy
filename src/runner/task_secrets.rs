@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use effigy_cli::{SecretsArgs, SecretsSubcommand};
 use effigy_env::secret::SecretString;
 use effigy_manifest::{
-    secret_env_name, ManifestManagedRun, ManifestManagedRunStep, ManifestSecretTarget,
-    ManifestSecretsBackend, ManifestTaskSecretsMode, TaskSelection,
+    secret_env_name, ManifestManagedRun, ManifestManagedRunStep, ManifestRunStepLeaf,
+    ManifestSecretTarget, ManifestSecretsBackend, ManifestTaskSecretsMode, TaskSelection,
 };
 use effigy_secrets::{SecretValue, VaultPlaintextPayload};
 
@@ -58,15 +58,18 @@ fn direct_shell(command: &str) -> bool {
 fn task_uses_direct_shell(run: Option<&ManifestManagedRun>) -> bool {
     match run {
         Some(ManifestManagedRun::Command(command)) => direct_shell(command),
-        Some(ManifestManagedRun::Sequence(steps)) => steps.iter().any(step_uses_direct_shell),
+        Some(ManifestManagedRun::Sequence(steps)) => steps
+            .iter()
+            .flat_map(ManifestManagedRunStep::leaves)
+            .any(leaf_uses_direct_shell),
         None => false,
     }
 }
 
-fn step_uses_direct_shell(step: &ManifestManagedRunStep) -> bool {
-    match step {
-        ManifestManagedRunStep::Command(command) => direct_shell(command),
-        ManifestManagedRunStep::Step(table) => table.run.is_some(),
+fn leaf_uses_direct_shell(leaf: ManifestRunStepLeaf<'_>) -> bool {
+    match leaf {
+        ManifestRunStepLeaf::Command(command) => direct_shell(command),
+        ManifestRunStepLeaf::Step(table) => table.run.is_some(),
     }
 }
 
@@ -85,23 +88,34 @@ fn collect_task_secret_env_names_from_run(run: &ManifestManagedRun, names: &mut 
         }
         ManifestManagedRun::Sequence(steps) => {
             for step in steps {
-                match step {
-                    ManifestManagedRunStep::Command(command) => {
-                        collect_task_secret_env_names_from_shell(command, names);
-                    }
-                    ManifestManagedRunStep::Step(table) => {
-                        if let Some(run) = table.run.as_deref() {
-                            collect_task_secret_env_names_from_shell(run, names);
+                // A group's own environment sits beside its members'.
+                if let ManifestManagedRunStep::Parallel(group) = step {
+                    collect_task_secret_env_names_from_step_env(group.env.as_ref(), names);
+                }
+                for leaf in step.leaves() {
+                    match leaf {
+                        ManifestRunStepLeaf::Command(command) => {
+                            collect_task_secret_env_names_from_shell(command, names);
                         }
-                        if let Some(effigy_manifest::ManifestRunStepEnv::Inline(env)) =
-                            table.env.as_ref()
-                        {
-                            names.extend(env.keys().cloned());
+                        ManifestRunStepLeaf::Step(table) => {
+                            if let Some(run) = table.run.as_deref() {
+                                collect_task_secret_env_names_from_shell(run, names);
+                            }
+                            collect_task_secret_env_names_from_step_env(table.env.as_ref(), names);
                         }
                     }
                 }
             }
         }
+    }
+}
+
+fn collect_task_secret_env_names_from_step_env(
+    env: Option<&effigy_manifest::ManifestRunStepEnv>,
+    names: &mut BTreeSet<String>,
+) {
+    if let Some(effigy_manifest::ManifestRunStepEnv::Inline(env)) = env {
+        names.extend(env.keys().cloned());
     }
 }
 

@@ -1396,6 +1396,9 @@
         },
         {
           "$ref": "#/$defs/ManifestManagedRunStepTable"
+        },
+        {
+          "$ref": "#/$defs/ManifestParallelStep"
         }
       ]
     },
@@ -1406,6 +1409,9 @@
         },
         {
           "$ref": "#/$defs/ManifestManagedRunStepTable"
+        },
+        {
+          "$ref": "#/$defs/ManifestParallelStep"
         }
       ]
     },
@@ -1497,6 +1503,51 @@
           "x-effigy-alias-of": "js"
         }
       },
+      "type": "object"
+    },
+    "ManifestParallelStep": {
+      "additionalProperties": false,
+      "description": "An opt-in group of independent steps that run concurrently. The group is one\nstep of its `run` sequence: steps before it finish first, and steps after it\nstart only when every member has passed.",
+      "properties": {
+        "concurrency": {
+          "description": "The most members in flight at once, at least 1. Required.\n`EFFIGY_TASK_CONCURRENCY` can lower it for one invocation.",
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "env": {
+          "$ref": "#/$defs/ManifestRunStepEnv",
+          "description": "Environment for every member and for the steps after the group."
+        },
+        "env_file": {
+          "$ref": "#/$defs/ManifestEnvFileDirective"
+        },
+        "fail_fast": {
+          "default": false,
+          "description": "`true` stops the other members as soon as one fails. The default runs\nevery member and reports all failures together.",
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "parallel": {
+          "description": "The member steps. Each is a command string or a `run`, `task` or `rhai`\nstep; a nested `parallel` group is refused.",
+          "items": {
+            "$ref": "#/$defs/ManifestManagedRunStep"
+          },
+          "type": "array"
+        },
+        "timeout_ms": {
+          "description": "A time limit for the whole group.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "parallel",
+        "concurrency"
+      ],
       "type": "object"
     },
     "ManifestPinnedSourceConfig": {

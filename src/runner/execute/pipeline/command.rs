@@ -66,16 +66,7 @@ pub(in crate::runner) fn build_task_command(
                 steps.len(),
                 steps
                     .iter()
-                    .map(|step| match step {
-                        effigy_manifest::ManifestManagedRunStep::Command(command) =>
-                            command.clone(),
-                        effigy_manifest::ManifestManagedRunStep::Step(table) => table
-                            .run
-                            .clone()
-                            .or_else(|| table.task.as_ref().map(|task| format!("task {task}")))
-                            .or_else(|| table.rhai.as_ref().map(|path| format!("rhai {path}")))
-                            .unwrap_or_else(|| "environment directive".to_owned()),
-                    })
+                    .map(describe_step)
                     .collect::<Vec<_>>()
                     .join("; ")
             ),
@@ -189,6 +180,27 @@ fn merge_env_schema_plain(
         merged.insert(key.clone(), value.clone());
     }
     merged
+}
+
+fn describe_step(step: &effigy_manifest::ManifestManagedRunStep) -> String {
+    match step {
+        effigy_manifest::ManifestManagedRunStep::Command(command) => command.clone(),
+        effigy_manifest::ManifestManagedRunStep::Step(table) => table
+            .run
+            .clone()
+            .or_else(|| table.task.as_ref().map(|task| format!("task {task}")))
+            .or_else(|| table.rhai.as_ref().map(|path| format!("rhai {path}")))
+            .unwrap_or_else(|| "environment directive".to_owned()),
+        effigy_manifest::ManifestManagedRunStep::Parallel(group) => format!(
+            "parallel [{}]",
+            group
+                .parallel
+                .iter()
+                .map(describe_step)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 #[cfg(test)]

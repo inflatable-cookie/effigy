@@ -2,7 +2,8 @@
 
 Run arrays execute in declaration order. A failed, timed-out or stopped step
 prevents later steps from starting. The same engine runs host sequences in text
-and JSON modes; JSON only captures output and reports each step.
+and JSON modes; JSON only captures output and reports each step. Nothing runs
+concurrently unless a step opts in with [`parallel`](#parallel-steps).
 
 ```toml
 [tasks.validate]
@@ -28,13 +29,92 @@ resumes mutation steps silently.
 
 Sequence `depends_on`, `retry`, `retry_delay_ms` and `fail_fast` were removed in
 v0.15. Remove these keys and place steps in their required order. Use the invoked
-tool's retry policy when needed. Container steps run in the same engine: the
+tool's retry policy when needed. The one exception is `fail_fast` on a
+`parallel` step. Container steps run in the same engine: the
 workload runs in its service container under the step's remote custody, and a
 stop, signal or timeout reaches the container session, not only the local
 client. Guest re-entry remains unchanged. Container setup embedded in a
 lifecycle-managed process command retains its existing readiness and startup
 order and reports only its process exit until the run supervisor takes custody
 of managed processes.
+
+## Parallel Steps
+
+A `parallel` step runs independent members concurrently, up to `concurrency`
+at a time. It is one step of its sequence, so setup finishes before the first
+member starts, and later steps run only after every member passed.
+
+```toml
+[tasks."qa:stage"]
+run = [
+  { task = "qa:setup" },
+  { parallel = [
+      { task = "proof:api" },
+      { task = "proof:web" },
+      { id = "lint", run = "bun run lint", timeout_ms = 120000 },
+    ], concurrency = 4 },
+  { task = "qa:report" },
+]
+```
+
+| Key | Meaning |
+| --- | --- |
+| `parallel` | Members: command strings, or `run`, `task` or `rhai` steps. Members start in this order. |
+| `concurrency` | Required, at least 1. The most members in flight at once. |
+| `fail_fast` | Default `false`: every member runs. `true`: the first failure stops the running members and starts no more. |
+| `env`, `env_file` | Apply to every member and to later steps. A member's own `env` or `env_file` applies to that member only. |
+| `id`, `timeout_ms` | The step's label, and a time limit for the whole group. |
+
+### Bounding workers from the host
+
+Set `EFFIGY_TASK_CONCURRENCY=<N>` to cap every `parallel` step without editing
+the manifest. The effective bound is the lowest of `concurrency`, `N` and the
+member count. It only lowers a declared bound: sequences stay sequential. Each
+member inherits an equal share of `N` (at least 1), so nested groups stay inside
+the cap. Anything but a positive integer refuses the run before any step starts.
+
+### Output and failures
+
+Each member's output is held until it ends, then printed as one block under
+`==> <task> [<n>/<total>] <member>: <result>`, in completion order. Both of its
+streams go to stdout. A member is named by its `id`, else by what it runs. A
+failed member's block is held for the end summary, which lists every failure
+with its exit code and output, then the members that were cancelled or never
+started. Effigy keeps the newest 8 MiB of each member's output. With `--json`,
+the step's `parallel` record keeps `stdout` and `stderr` apart for each member.
+
+A failed group exits with the code of its first failed member as declared, or,
+with `fail_fast`, of the member that failed first. A group that was interrupted
+exits 128 + signal, and one that outran `timeout_ms` exits 124.
+
+### How members run
+
+- Every member is its own process under custody with its own child run. A
+  `task` member runs as a separate `effigy` process. Ctrl-C, TERM, `fail_fast`,
+  a time limit and an owner SIGKILL stop each member and its descendants.
+- Members read no stdin.
+- The composed task is admitted once. If any member task is
+  `admission = "heavy"`, the whole run is admitted as heavy before its first
+  step ([guide 080](080-host-wide-validation-admission.md)). Effigy cannot see
+  inside a `run` command: if one starts a heavy `effigy` run, declare the
+  composed task `admission = "heavy"` so it does not ask the hook itself.
+- `effigy <task> --plan` lists each group, its effective bound and its members.
+
+### What is refused
+
+These are refused before any step runs:
+
+- Two members that would run the same task, or take the same `lock`, including
+  through tasks they compose. Neither can run twice at once. `test:focused`
+  with different arguments is allowed.
+- A member needing a `lock` the composed task holds.
+- A nested `parallel` group (reference a task that declares one instead).
+- A shell command member in a container-bound task (give it its own task).
+- A `task` member in an external skill task.
+
+`parallel` works in a task's `run`. It is refused in managed `setup` and in test
+suites, and a task that declares it cannot be flattened into a managed process
+command; use `run = "effigy <task>"` there.
 
 ## Lock Scopes
 

@@ -46,10 +46,7 @@ pub fn project_run_sequence(
             &step_env,
             context.repo_root,
         ));
-        timeouts.push(match step {
-            ManifestManagedRunStep::Command(_) => None,
-            ManifestManagedRunStep::Step(table) => table.timeout_ms,
-        });
+        timeouts.push(step.timeout_ms());
     }
 
     Ok(ProjectedRunSequence {

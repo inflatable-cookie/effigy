@@ -20,10 +20,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use effigy_kernel::ctx::{OpenReason, StopCause};
-use effigy_kernel::custody::{EnvValue, Lifetime, ProcessSpec, SecretValue, Terminal};
+use effigy_kernel::custody::{
+    EnvValue, Exit, Lifetime, OwnedProcess, ProcessSpec, SecretValue, Terminal,
+};
 use effigy_kernel::observe::Observed;
 use effigy_kernel::outcome::WorkloadOutcome;
 use effigy_kernel::run::{Request, RequestAction};
+use effigy_kernel::signal::RoutedSignal;
 
 use super::kernel::{self, CustodyWait};
 use super::run::TaskRun;
@@ -35,7 +38,7 @@ const GRACE: Duration = Duration::from_secs(3);
 const SIGNAL_EXIT_BUDGET: Duration = Duration::from_secs(10);
 use super::tail::Tail;
 /// Exit, signal and capture polling interval for a waiting owner.
-const POLL: Duration = Duration::from_millis(20);
+pub(super) const POLL: Duration = Duration::from_millis(20);
 /// The journal label of an env-schema `exec()` command: part of the run,
 /// never its workload output.
 pub(super) const ENV_EXEC_LABEL: &str = "env-schema exec";
@@ -102,15 +105,6 @@ fn run_plain_inner(
     stream: bool,
 ) -> Result<PlainExit, RunnerError> {
     let _waiting = CustodyWait::enter();
-    if let Some((code, workload)) = super::pending_stop(&run.target().label) {
-        return Ok(PlainExit {
-            code,
-            workload,
-            stopped: true,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        });
-    }
     // A step of a sequence keeps a record of what it relays, so a failure has
     // the output the operator watched (effigy#937). A host command whose
     // output is not a terminal passes through the runner for that record, with
@@ -123,79 +117,23 @@ fn run_plain_inner(
     let recorded =
         !interactive && !command.capture && crate::runner::scratch::record_relay_active();
     let relay = stream || recorded || (!command.capture && run.keyed() && !interactive);
-    let mut env = environment(command.cwd, command.env)?;
-    effigy_core::run_deadline::note_phase(effigy_core::run_deadline::Phase::Workload);
-    let grant = if effigy_child {
-        crate::runner::secret_session::take_child_grant()
-    } else {
-        None
+    let capture = command.capture;
+    let terminal = Terminal::Inherit {
+        capture: capture || relay,
     };
-    if let Some(grant) = &grant {
-        let (key, value) = grant.env_entry();
-        env.insert(OsString::from(key), EnvValue::Plain(OsString::from(value)));
-    }
-    let spec = ProcessSpec {
-        argv: argv.unwrap_or_else(|| {
-            vec![
-                OsString::from("/bin/sh"),
-                OsString::from("-c"),
-                OsString::from(command.command),
-            ]
-        }),
-        cwd: command.cwd.to_path_buf(),
-        env,
-        grace: GRACE,
-        lifetime: match (
-            command.timeout_ms.map(Duration::from_millis),
-            super::spawn_env::remaining(),
-        ) {
-            (Some(local), Some(parent)) => Lifetime::Finite(local.min(parent)),
-            (Some(limit), None) | (None, Some(limit)) => Lifetime::Finite(limit),
-            (None, None) => Lifetime::Open(OpenReason::Shell),
-        },
-        terminal: Terminal::Inherit {
-            capture: command.capture || relay,
-        },
-        label: run.target().label.clone(),
-    };
-    let spawned = run.spawn_with_handoff(spec, false, grant.map(|grant| grant.into_reader()));
-    let mut process = match spawned {
-        Ok(process) => process,
-        // An admission refusal keeps its own error shape: the workload was
-        // stopped before `go` because its report was not acknowledged (or the
-        // run deadline expired while it waited), and the caller must see
-        // `effigy.admission.v1`. It is never reclassified as a workload
-        // timeout just because the same deadline also spent the budget.
-        Err(refusal @ RunnerError::AdmissionRefused { .. }) => return Err(refusal),
-        Err(error) => {
-            // Cancellation can win after the spawn barrier releases workload,
-            // before spawn returns. Settlement still owns that recorded effect.
-            if let Some((code, workload)) = super::pending_stop(&run.target().label) {
-                return Ok(PlainExit {
-                    code,
-                    workload,
-                    stopped: true,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                });
-            }
-            return Err(RunnerError::TaskCommandLaunch {
-                command: command.command.to_owned(),
-                error: std::io::Error::other(format!("{error:?}")),
-            });
-        }
+    let mut process = match Running::start(run, command, argv, effigy_child, terminal)? {
+        Started::Running(process) => process,
+        Started::Stopped(exit) => return Ok(exit),
     };
     let mut stdout = Tail::default();
     let mut stderr = Tail::default();
-    let mut drain = |process: &effigy_kernel::custody::OwnedProcess| {
-        let (out, err) = process.take_stream_output();
-        let moved = !out.is_empty() || !err.is_empty();
+    let mut sink = |out: Vec<u8>, err: Vec<u8>| {
         if relay {
             // Observability only: a closed reader never changes the run (K10).
             let _ = effigy_core::output_cap::write(effigy_core::output_cap::Stream::Stdout, &out);
             let _ = effigy_core::output_cap::write(effigy_core::output_cap::Stream::Stderr, &err);
         }
-        if command.capture {
+        if capture {
             stdout.push(&out);
             stderr.push(&err);
         } else if relay {
@@ -204,113 +142,285 @@ fn run_plain_inner(
             // (effigy#937). A captured stream is already the caller's.
             crate::runner::scratch::record_relayed(&out, &err);
         }
-        moved
     };
-    let mut signalled: Option<(i32, Instant)> = None;
-    let mut timed_out = false;
-    let mut requested = false;
-    // A `run stop` addressed to this run outside any parent scope: TERM to
-    // the group, then the run records `cancelled` by request, exactly as the
-    // parent-scope path above does.
-    let mut own_request: Option<(Request, Instant)> = None;
-    let mut requests_read = Instant::now();
     let exit = loop {
-        if let Err(error) = run.verify_admission() {
-            if let Ok(cleanup) = kernel::cleanup() {
-                process.stop(&cleanup);
-            }
-            return Err(error);
+        let routed = kernel::poll_router();
+        match process.poll(run, &routed, super::run::stop_requested())? {
+            Waiting::Done(exit) => break exit,
+            Waiting::Pending => {}
         }
-        if process.expired() {
-            timed_out = true;
-            break None;
-        }
-        if super::run::stop_requested() {
-            requested = true;
-            break None;
-        }
-        for routed in kernel::poll_router() {
-            let _ = process.forward(routed.forward);
-            if signalled.is_none() {
-                signalled = Some((routed.received, Instant::now()));
-            }
-        }
-        if own_request.is_none() && requests_read.elapsed() >= REQUEST_POLL {
-            requests_read = Instant::now();
-            if let Some(request) = stop_request(run) {
-                let _ = process.forward(libc::SIGTERM);
-                own_request = Some((request, Instant::now()));
-            }
-        }
-        match process.poll() {
-            Observed::Verified(exit, _) => break Some(exit),
-            _ if signalled
-                .map(|(_, at)| at)
-                .or(own_request.as_ref().map(|(_, at)| *at))
-                .is_some_and(|at| at.elapsed() >= SIGNAL_EXIT_BUDGET) =>
-            {
-                // Settle escalates TERM to KILL and verifies the group.
-                break None;
-            }
-            _ => {}
-        }
-        if !drain(&process) {
+        if !process.drain(&mut sink) {
             std::thread::sleep(POLL);
         }
     };
-    drain(&process);
-    let code = exit.map(|exit| exit.code);
-    if let Some(exit) = exit {
-        // Natural completion is recorded only from the verified exit (R5).
-        let _ = run.complete(&process, exit);
-    }
-    let workload = if timed_out {
-        WorkloadOutcome::TimedOut {
-            phase: run.target().label.clone(),
+    let finished = process.finish(run, exit, &mut sink)?;
+    Ok(PlainExit {
+        stdout: stdout.bytes,
+        stderr: stderr.bytes,
+        ..finished
+    })
+}
+
+/// A command under custody that its owner has not finished waiting for. One
+/// owner may hold several and poll them in turn, so nothing here blocks.
+pub(super) struct Running {
+    process: OwnedProcess,
+    label: String,
+    signalled: Option<(i32, Instant)>,
+    timed_out: bool,
+    requested: bool,
+    /// A `run stop` addressed to this run outside any parent scope: TERM to
+    /// the group, then the run records `cancelled` by request, exactly as the
+    /// parent-scope path does.
+    own_request: Option<(Request, Instant)>,
+    requests_read: Instant,
+    /// When the owner asked this command to stop because a sibling failed.
+    abandoned: Option<Instant>,
+}
+
+pub(super) enum Started {
+    Running(Box<Running>),
+    /// A stop was already pending, so nothing ran.
+    Stopped(PlainExit),
+}
+
+pub(super) enum Waiting {
+    Pending,
+    /// The wait is over; `None` means settlement still has to stop the group.
+    Done(Option<Exit>),
+}
+
+impl Running {
+    pub(super) fn start(
+        run: &mut TaskRun,
+        command: PlainCommand<'_>,
+        argv: Option<Vec<OsString>>,
+        effigy_child: bool,
+        terminal: Terminal,
+    ) -> Result<Started, RunnerError> {
+        let stopped = |(code, workload)| {
+            Started::Stopped(PlainExit {
+                code,
+                workload,
+                stopped: true,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        };
+        if let Some(pending) = super::pending_stop(&run.target().label) {
+            return Ok(stopped(pending));
         }
-    } else if requested {
-        WorkloadOutcome::Cancelled {
-            cause: StopCause::Requested,
-            signal: None,
+        let mut env = environment(command.cwd, command.env)?;
+        effigy_core::run_deadline::note_phase(effigy_core::run_deadline::Phase::Workload);
+        let grant = if effigy_child {
+            crate::runner::secret_session::take_child_grant()
+        } else {
+            None
+        };
+        if let Some(grant) = &grant {
+            let (key, value) = grant.env_entry();
+            env.insert(OsString::from(key), EnvValue::Plain(OsString::from(value)));
         }
-    } else if let Some((request, _)) = own_request.as_ref().filter(|_| signalled.is_none()) {
-        let _ = run.run_mut()?.resolve_request(request);
-        WorkloadOutcome::Cancelled {
-            cause: StopCause::Requested,
-            signal: None,
-        }
-    } else {
-        workload(code, signalled.map(|(signal, _)| signal))
-    };
-    let code = match (&workload, code) {
-        (
-            WorkloadOutcome::Cancelled {
-                signal: Some(signal),
-                ..
+        let spec = ProcessSpec {
+            argv: argv.unwrap_or_else(|| {
+                vec![
+                    OsString::from("/bin/sh"),
+                    OsString::from("-c"),
+                    OsString::from(command.command),
+                ]
+            }),
+            cwd: command.cwd.to_path_buf(),
+            env,
+            grace: GRACE,
+            lifetime: match (
+                command.timeout_ms.map(Duration::from_millis),
+                super::spawn_env::remaining(),
+            ) {
+                (Some(local), Some(parent)) => Lifetime::Finite(local.min(parent)),
+                (Some(limit), None) | (None, Some(limit)) => Lifetime::Finite(limit),
+                (None, None) => Lifetime::Open(OpenReason::Shell),
             },
-            _,
-        ) => 128 + signal,
-        (WorkloadOutcome::TimedOut { .. }, _) => 124,
-        // Cancelled by request: the group's own exit (often 143) is not the
-        // run's result.
-        (
+            terminal,
+            label: run.target().label.clone(),
+        };
+        let spawned = run.spawn_with_handoff(spec, false, grant.map(|grant| grant.into_reader()));
+        let process = match spawned {
+            Ok(process) => process,
+            // An admission refusal keeps its own error shape: the workload was
+            // stopped before `go` because its report was not acknowledged (or the
+            // run deadline expired while it waited), and the caller must see
+            // `effigy.admission.v1`. It is never reclassified as a workload
+            // timeout just because the same deadline also spent the budget.
+            Err(refusal @ RunnerError::AdmissionRefused { .. }) => return Err(refusal),
+            Err(error) => {
+                // Cancellation can win after the spawn barrier releases workload,
+                // before spawn returns. Settlement still owns that recorded effect.
+                if let Some(pending) = super::pending_stop(&run.target().label) {
+                    return Ok(stopped(pending));
+                }
+                return Err(RunnerError::TaskCommandLaunch {
+                    command: command.command.to_owned(),
+                    error: std::io::Error::other(format!("{error:?}")),
+                });
+            }
+        };
+        Ok(Started::Running(Box::new(Running {
+            process,
+            label: run.target().label.clone(),
+            signalled: None,
+            timed_out: false,
+            requested: false,
+            own_request: None,
+            requests_read: Instant::now(),
+            abandoned: None,
+        })))
+    }
+
+    /// Hands any new output to `sink`, reporting whether there was some.
+    pub(super) fn drain(&self, sink: &mut impl FnMut(Vec<u8>, Vec<u8>)) -> bool {
+        let (out, err) = self.process.take_stream_output();
+        let moved = !out.is_empty() || !err.is_empty();
+        sink(out, err);
+        moved
+    }
+
+    /// Forwards `signal` unless this command already received one.
+    pub(super) fn interrupt(&mut self, signal: i32) {
+        if self.signalled.is_none() {
+            let _ = self.process.forward(signal);
+            self.signalled = Some((signal, Instant::now()));
+        }
+    }
+
+    /// Asks the command to stop because the owner no longer wants its result.
+    /// A command that already exited keeps the result it reported.
+    pub(super) fn abandon(&mut self) {
+        if self.abandoned.is_none() && !matches!(self.process.poll(), Observed::Verified(..)) {
+            let _ = self.process.forward(libc::SIGTERM);
+            self.abandoned = Some(Instant::now());
+        }
+    }
+
+    /// One non-blocking look at the command, forwarding what the router
+    /// received since the owner's last poll. `parent_stop` is a `run stop`
+    /// on an enclosing run, which the owner reads once for all its commands.
+    pub(super) fn poll(
+        &mut self,
+        run: &mut TaskRun,
+        routed: &[RoutedSignal],
+        parent_stop: bool,
+    ) -> Result<Waiting, RunnerError> {
+        if let Err(error) = run.verify_admission() {
+            if let Ok(cleanup) = kernel::cleanup() {
+                self.process.stop(&cleanup);
+            }
+            return Err(error);
+        }
+        if self.process.expired() {
+            self.timed_out = true;
+            return Ok(Waiting::Done(None));
+        }
+        if parent_stop {
+            self.requested = true;
+            return Ok(Waiting::Done(None));
+        }
+        for routed in routed {
+            let _ = self.process.forward(routed.forward);
+            if self.signalled.is_none() {
+                self.signalled = Some((routed.received, Instant::now()));
+            }
+        }
+        if self.own_request.is_none() && self.requests_read.elapsed() >= REQUEST_POLL {
+            self.requests_read = Instant::now();
+            if let Some(request) = stop_request(run) {
+                let _ = self.process.forward(libc::SIGTERM);
+                self.own_request = Some((request, Instant::now()));
+            }
+        }
+        Ok(match self.process.poll() {
+            Observed::Verified(exit, _) => Waiting::Done(Some(exit)),
+            _ if self
+                .signalled
+                .map(|(_, at)| at)
+                .or(self.own_request.as_ref().map(|(_, at)| *at))
+                .or(self.abandoned)
+                .is_some_and(|at| at.elapsed() >= SIGNAL_EXIT_BUDGET) =>
+            {
+                // Settle escalates TERM to KILL and verifies the group.
+                Waiting::Done(None)
+            }
+            _ => Waiting::Pending,
+        })
+    }
+
+    /// The recorded result of a finished wait, after one last drain. The
+    /// captured streams are the sink's, so the exit carries none.
+    pub(super) fn finish(
+        self,
+        run: &mut TaskRun,
+        exit: Option<Exit>,
+        sink: &mut impl FnMut(Vec<u8>, Vec<u8>),
+    ) -> Result<PlainExit, RunnerError> {
+        self.drain(sink);
+        let code = exit.map(|exit| exit.code);
+        if let Some(exit) = exit {
+            // Natural completion is recorded only from the verified exit (R5).
+            let _ = run.complete(&self.process, exit);
+        }
+        let signalled = self.signalled.map(|(signal, _)| signal);
+        let workload = if self.timed_out {
+            WorkloadOutcome::TimedOut {
+                phase: self.label.clone(),
+            }
+        } else if self.requested || self.abandoned.is_some() {
+            // Whatever a stopped command exits with, even 0, is not a result.
             WorkloadOutcome::Cancelled {
                 cause: StopCause::Requested,
                 signal: None,
-            },
-            _,
-        ) => 1,
-        (_, Some(code)) => code,
-        (_, None) => 1,
-    };
-    effigy_core::run_deadline::note_phase(effigy_core::run_deadline::Phase::Workload);
-    Ok(PlainExit {
-        workload,
-        code,
-        stopped: requested || own_request.is_some() || signalled.is_some(),
-        stdout: stdout.bytes,
-        stderr: stderr.bytes,
-    })
+            }
+        } else if let Some((request, _)) = self.own_request.as_ref().filter(|_| signalled.is_none())
+        {
+            let _ = run.run_mut()?.resolve_request(request);
+            WorkloadOutcome::Cancelled {
+                cause: StopCause::Requested,
+                signal: None,
+            }
+        } else {
+            workload(code, signalled)
+        };
+        let code = match (&workload, code) {
+            (
+                WorkloadOutcome::Cancelled {
+                    signal: Some(signal),
+                    ..
+                },
+                _,
+            ) => 128 + signal,
+            (WorkloadOutcome::TimedOut { .. }, _) => 124,
+            // Cancelled by request: the group's own exit (often 143) is not the
+            // run's result.
+            (
+                WorkloadOutcome::Cancelled {
+                    cause: StopCause::Requested,
+                    signal: None,
+                },
+                _,
+            ) => 1,
+            (_, Some(code)) => code,
+            (_, None) => 1,
+        };
+        effigy_core::run_deadline::note_phase(effigy_core::run_deadline::Phase::Workload);
+        Ok(PlainExit {
+            workload,
+            code,
+            stopped: self.requested
+                || self.abandoned.is_some()
+                || self.own_request.is_some()
+                || signalled.is_some(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
 }
 
 /// Runs env-schema `exec()` values as effects of the task's own run: each

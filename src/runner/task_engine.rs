@@ -19,6 +19,7 @@ mod identity;
 pub(in crate::runner) use kernel::TaskSettlement;
 mod kernel;
 mod legacy;
+mod pool;
 mod process;
 mod remote;
 mod run;
@@ -32,11 +33,14 @@ pub(in crate::runner) use control::{
     StopStarted, POLL as RUN_POLL,
 };
 pub(in crate::runner) use holders::{live_holders, HolderKind};
-pub(in crate::runner) use identity::TaskTarget;
+pub(in crate::runner) use identity::{TaskTarget, ARGUMENT_SCOPED_TASK};
 pub(in crate::runner) use kernel::bounded_effect_context;
 pub(in crate::runner) use kernel::shared_service_gate;
 pub use kernel::{adopt_signal_router, capture_startup_executable, run_internal_kernel_entry};
 pub(in crate::runner) use legacy::legacy_families;
+pub(in crate::runner) use pool::{
+    run_pool, MemberResult, MemberState, OnFailure, PoolMember, PoolResult, Stream as MemberStream,
+};
 pub(in crate::runner) use process::environment as process_environment;
 pub(in crate::runner) use process::{
     run_effigy_child, run_plain, EnvOverride, PlainCommand, PlainExit, RunExec,

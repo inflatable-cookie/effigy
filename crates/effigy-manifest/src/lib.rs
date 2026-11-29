@@ -105,10 +105,10 @@ use task_defs::deserialize_tasks;
 pub use task_runtime::{
     ManifestEnvEntry, ManifestEnvFileDirective, ManifestInlineTaskDefinition,
     ManifestManagedConcurrentEntry, ManifestManagedProfile, ManifestManagedRun,
-    ManifestManagedRunStep, ManifestManagedRunStepTable, ManifestRunStepEnv, ManifestTask,
-    ManifestTaskAdmission, ManifestTaskCache, ManifestTaskLikeDefinition,
-    ManifestTaskOrReferenceDefinition, ManifestTaskRunIn, ManifestTaskSecretsMode,
-    ManifestTaskVisibility,
+    ManifestManagedRunStep, ManifestManagedRunStepTable, ManifestParallelStep, ManifestRunStepEnv,
+    ManifestRunStepLeaf, ManifestTask, ManifestTaskAdmission, ManifestTaskCache,
+    ManifestTaskLikeDefinition, ManifestTaskOrReferenceDefinition, ManifestTaskRunIn,
+    ManifestTaskSecretsMode, ManifestTaskVisibility,
 };
 use test_config::ManifestTestConfig;
 pub use test_config::{

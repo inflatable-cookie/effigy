@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -264,6 +265,7 @@ enum ManifestManagedRunDef {
     Command(String),
     Sequence(Vec<ManifestManagedRunStep>),
     Step(Box<ManifestManagedRunStepTable>),
+    Parallel(Box<ManifestParallelStep>),
 }
 
 crate::schema::schema_from_shape!(ManifestManagedRun, ManifestManagedRunDef);
@@ -279,6 +281,11 @@ impl<'de> serde::Deserialize<'de> for ManifestManagedRun {
             ManifestManagedRunDef::Step(step) => {
                 Ok(Self::Sequence(vec![ManifestManagedRunStep::Step(step)]))
             }
+            ManifestManagedRunDef::Parallel(group) => {
+                Ok(Self::Sequence(vec![ManifestManagedRunStep::Parallel(
+                    group,
+                )]))
+            }
         }
     }
 }
@@ -288,6 +295,128 @@ impl<'de> serde::Deserialize<'de> for ManifestManagedRun {
 pub enum ManifestManagedRunStep {
     Command(String),
     Step(Box<ManifestManagedRunStepTable>),
+    Parallel(Box<ManifestParallelStep>),
+}
+
+/// An opt-in group of independent steps that run concurrently. The group is one
+/// step of its `run` sequence: steps before it finish first, and steps after it
+/// start only when every member has passed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestParallelStep {
+    /// The member steps. Each is a command string or a `run`, `task` or `rhai`
+    /// step; a nested `parallel` group is refused.
+    pub parallel: Vec<ManifestManagedRunStep>,
+    /// The most members in flight at once, at least 1. Required.
+    /// `EFFIGY_TASK_CONCURRENCY` can lower it for one invocation.
+    #[schemars(required, range(min = 1))]
+    pub concurrency: Option<usize>,
+    /// `true` stops the other members as soon as one fails. The default runs
+    /// every member and reports all failures together.
+    #[serde(default)]
+    pub fail_fast: bool,
+    /// Environment for every member and for the steps after the group.
+    #[serde(default)]
+    pub env: Option<ManifestRunStepEnv>,
+    #[serde(default)]
+    pub env_file: Option<ManifestEnvFileDirective>,
+    #[serde(default)]
+    pub id: Option<String>,
+    /// A time limit for the whole group.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl ManifestParallelStep {
+    /// The declared worker bound of a well-formed group. The error says what
+    /// is wrong in words that follow "parallel step ".
+    pub fn validate(&self) -> Result<NonZeroUsize, String> {
+        let bound = self
+            .concurrency
+            .and_then(NonZeroUsize::new)
+            .ok_or_else(|| "needs `concurrency = <N>` with N of at least 1".to_owned())?;
+        if self.parallel.is_empty() {
+            return Err("needs at least one member in `parallel`".to_owned());
+        }
+        let mut ids = BTreeSet::new();
+        for (index, member) in self.parallel.iter().enumerate() {
+            let position = index + 1;
+            match member {
+                ManifestManagedRunStep::Command(_) => {}
+                ManifestManagedRunStep::Parallel(_) => {
+                    return Err(format!(
+                        "member {position} is a nested `parallel` group; move it into its own task and reference it with `task = ...`"
+                    ));
+                }
+                ManifestManagedRunStep::Step(table) => {
+                    if table.run.is_none() && table.task.is_none() && table.rhai.is_none() {
+                        return Err(format!(
+                            "member {position} defines no `run`, `task` or `rhai`; put shared `env` or `env_file` on the group"
+                        ));
+                    }
+                    if let Some(id) = &table.id {
+                        if id.trim().is_empty() || !ids.insert(id.as_str()) {
+                            return Err(format!(
+                                "member {position} has an empty or duplicate id `{id}`"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(bound)
+    }
+}
+
+/// One command or step table a run sequence declares, wherever it sits.
+#[derive(Debug, Clone, Copy)]
+pub enum ManifestRunStepLeaf<'a> {
+    Command(&'a str),
+    Step(&'a ManifestManagedRunStepTable),
+}
+
+impl ManifestManagedRunStep {
+    /// This step itself, or every member of its `parallel` group in
+    /// declaration order. Use it to inspect what a sequence declares; use the
+    /// variants to decide how it runs.
+    pub fn leaves(&self) -> Vec<ManifestRunStepLeaf<'_>> {
+        match self {
+            Self::Command(command) => vec![ManifestRunStepLeaf::Command(command)],
+            Self::Step(table) => vec![ManifestRunStepLeaf::Step(table)],
+            Self::Parallel(group) => group.parallel.iter().flat_map(Self::leaves).collect(),
+        }
+    }
+
+    /// The `env` and `env_file` this step declares for itself and, through the
+    /// sequence's environment chain, for later steps.
+    pub fn env_directives(
+        &self,
+    ) -> (
+        Option<&ManifestRunStepEnv>,
+        Option<&ManifestEnvFileDirective>,
+    ) {
+        match self {
+            Self::Command(_) => (None, None),
+            Self::Step(table) => (table.env.as_ref(), table.env_file.as_ref()),
+            Self::Parallel(group) => (group.env.as_ref(), group.env_file.as_ref()),
+        }
+    }
+
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Command(_) => None,
+            Self::Step(table) => table.id.as_deref(),
+            Self::Parallel(group) => group.id.as_deref(),
+        }
+    }
+
+    pub fn timeout_ms(&self) -> Option<u64> {
+        match self {
+            Self::Command(_) => None,
+            Self::Step(table) => table.timeout_ms,
+            Self::Parallel(group) => group.timeout_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
@@ -398,7 +527,110 @@ impl ManifestManagedProfile {
 
 #[cfg(test)]
 mod tests {
-    use super::{ManifestManagedRun, ManifestManagedRunStep, ManifestTask};
+    use super::{
+        ManifestManagedRun, ManifestManagedRunStep, ManifestParallelStep, ManifestRunStepLeaf,
+        ManifestTask,
+    };
+
+    fn parallel_group(run: &str) -> ManifestParallelStep {
+        let task: ManifestTask = toml::from_str(run).expect("parse task");
+        let Some(ManifestManagedRun::Sequence(steps)) = task.run else {
+            panic!("expected a sequence");
+        };
+        steps
+            .into_iter()
+            .find_map(|step| match step {
+                ManifestManagedRunStep::Parallel(group) => Some(*group),
+                _ => None,
+            })
+            .expect("a parallel step")
+    }
+
+    #[test]
+    fn a_parallel_step_sits_between_sequential_steps_and_defaults_to_run_to_completion() {
+        let task: ManifestTask = toml::from_str(
+            r#"
+run = [
+  "echo setup",
+  { parallel = [
+      "echo a",
+      { task = "proof:b", id = "b" },
+    ], concurrency = 4 },
+  { task = "verify" },
+]
+"#,
+        )
+        .expect("parse task");
+        let Some(ManifestManagedRun::Sequence(steps)) = task.run else {
+            panic!("expected a sequence");
+        };
+        let [ManifestManagedRunStep::Command(_), ManifestManagedRunStep::Parallel(group), ManifestManagedRunStep::Step(_)] =
+            steps.as_slice()
+        else {
+            panic!("unexpected steps: {steps:?}");
+        };
+        assert!(!group.fail_fast);
+        assert_eq!(group.validate().map(|bound| bound.get()), Ok(4));
+        let leaves = steps
+            .iter()
+            .flat_map(ManifestManagedRunStep::leaves)
+            .map(|leaf| match leaf {
+                ManifestRunStepLeaf::Command(command) => command.to_owned(),
+                ManifestRunStepLeaf::Step(table) => table.task.clone().unwrap_or_default(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(leaves, ["echo setup", "echo a", "proof:b", "verify"]);
+    }
+
+    #[test]
+    fn a_single_parallel_table_is_a_one_step_sequence() {
+        let group =
+            parallel_group("run = { parallel = ['true'], concurrency = 1, fail_fast = true }");
+        assert!(group.fail_fast);
+        assert_eq!(group.parallel.len(), 1);
+    }
+
+    #[test]
+    fn a_malformed_parallel_group_names_what_is_wrong() {
+        for (run, expected) in [
+            ("run = [{ parallel = ['true'] }]", "needs `concurrency = <N>`"),
+            (
+                "run = [{ parallel = ['true'], concurrency = 0 }]",
+                "needs `concurrency = <N>`",
+            ),
+            (
+                "run = [{ parallel = [], concurrency = 2 }]",
+                "at least one member",
+            ),
+            (
+                "run = [{ parallel = [{ parallel = ['true'], concurrency = 1 }], concurrency = 2 }]",
+                "member 1 is a nested `parallel` group",
+            ),
+            (
+                "run = [{ parallel = ['true', { env = { A = '1' } }], concurrency = 2 }]",
+                "member 2 defines no `run`, `task` or `rhai`",
+            ),
+            (
+                "run = [{ parallel = [{ id = 'a', run = 'true' }, { id = 'a', run = 'true' }], concurrency = 2 }]",
+                "duplicate id `a`",
+            ),
+        ] {
+            let error = parallel_group(run).validate().expect_err(run);
+            assert!(error.contains(expected), "{run}: {error}");
+        }
+    }
+
+    #[test]
+    fn concurrency_without_a_parallel_group_is_not_a_run_step() {
+        for run in [
+            "run = [{ run = 'true', concurrency = 2 }]",
+            "run = [{ task = 'a', fail_fast = true }]",
+            "run = [{ parallel = ['true'], run = 'true', concurrency = 2 }]",
+            "concurrency = 2\nrun = 'true'",
+        ] {
+            assert!(toml::from_str::<ManifestTask>(run).is_err(), "{run}");
+        }
+    }
 
     #[test]
     fn run_accepts_single_task_object_without_array_wrapper() {

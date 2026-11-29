@@ -165,6 +165,7 @@ fn closed_tables_accept_exactly_the_keys_the_parser_accepts() {
         "ManifestManagedProfile" => ManifestManagedProfile,
         "ManifestManagedRunStepTable" => ManifestManagedRunStepTable,
         "ManifestPackageManagerConfig" => ManifestPackageManagerConfig,
+        "ManifestParallelStep" => ManifestParallelStep,
         "ManifestPinnedSourceConfig" => ManifestPinnedSourceConfig,
         "ManifestQaCoverageGapTable" => ManifestQaCoverageGapTable,
         "ManifestQaGroupTable" => ManifestQaGroupTable,

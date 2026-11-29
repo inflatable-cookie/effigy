@@ -13,6 +13,7 @@ use super::sources::{
     resolve_manifest_env_entry, resolve_process_env_entry, unknown_env_entry_error,
 };
 
+#[derive(Clone)]
 pub struct StepEnvAccumulator {
     chained_env: BTreeMap<String, String>,
     current_env_files: Option<Vec<String>>,
@@ -66,18 +67,8 @@ impl StepEnvAccumulator {
         repo_root: &Path,
         catalogs: &[LoadedCatalog],
     ) -> Result<(), ManagedError> {
-        let ManifestManagedRunStep::Step(table) = step else {
-            return Ok(());
-        };
-        let table = table.as_ref();
-        self.apply_run_step_env(
-            task_name,
-            table.env.as_ref(),
-            table.env_file.as_ref(),
-            env_profiles,
-            repo_root,
-            catalogs,
-        )
+        let (env, env_file) = step.env_directives();
+        self.apply_run_step_env(task_name, env, env_file, env_profiles, repo_root, catalogs)
     }
 
     pub fn chained_env(&self) -> &BTreeMap<String, String> {

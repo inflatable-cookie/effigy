@@ -104,7 +104,10 @@ pub(in crate::runner) fn run_standard_task(
         managed_run_token: inherited_managed_run.as_deref(),
         args: &preflight.runtime_args_exec.passthrough,
         key: run_key,
-        admission: selection.task.admission,
+        admission: selection
+            .task
+            .admission
+            .or_else(|| tree.parallel_admission()),
         cwd: Some(&preflight.invocation_cwd),
     })?;
     let mut workload = None;

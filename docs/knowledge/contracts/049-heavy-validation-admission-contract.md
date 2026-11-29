@@ -31,6 +31,10 @@ never task history or a central run index.
   `--plan --json` carries it at the top level. Unclassified rows and plans
   keep their shape; the field is absent.
 - No name implies a class. `qa`, `ci` and `ci:fresh` are ordinary tasks.
+- A task with a `parallel` step whose member tree declares a heavy task is
+  admitted once as heavy, before its first step. Its member processes inherit
+  the marker, so none of them calls the hook. Its plan carries the effective
+  class.
 - A QA group with a heavy member is admitted once, for the whole group run.
   Group execution remains checkout-durable regardless of admission class,
   preserving contract [051](051-bounded-qa-groups-contract.md)'s retained ledger

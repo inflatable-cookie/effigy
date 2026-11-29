@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use effigy_manifest::{
     LoadedCatalog, ManifestManagedConcurrentEntry, ManifestManagedRun, ManifestManagedRunStep,
-    ManifestTask, ManifestTaskVisibility,
+    ManifestRunStepLeaf, ManifestTask, ManifestTaskVisibility,
 };
 
 /// References are resolved using the ordinary selector resolver in the
@@ -78,14 +78,14 @@ fn task_references(task: &ManifestTask) -> Vec<&str> {
 }
 
 fn step_references<'a>(steps: &'a [ManifestManagedRunStep], references: &mut Vec<&'a str>) {
-    for step in steps {
-        match step {
-            ManifestManagedRunStep::Command(command) => {
+    for leaf in steps.iter().flat_map(ManifestManagedRunStep::leaves) {
+        match leaf {
+            ManifestRunStepLeaf::Command(command) => {
                 if let Some(reference) = command.strip_prefix("task:") {
                     references.push(reference.trim());
                 }
             }
-            ManifestManagedRunStep::Step(step) => {
+            ManifestRunStepLeaf::Step(step) => {
                 if let Some(reference) = step.task.as_deref() {
                     references.push(reference);
                 }
