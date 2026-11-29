@@ -194,7 +194,7 @@ Smallest useful release config:
 ```toml
 [release]
 changelog = "CHANGELOG.md"
-tag-format = "v{version}"
+tag_format = "v{version}"
 ```
 
 With that in place, Effigy will auto-detect the version file from the repo
@@ -205,16 +205,18 @@ root in this order:
 3. `pyproject.toml`
 4. `VERSION`
 
-Use explicit `version-file` when the repo should not rely on autodetection.
+Use explicit `version_file` when the repo should not rely on autodetection.
 
 ## 3) Config Reference
 
-Supported `[release]` fields:
+Supported `[release]` fields (the hyphenated kebab-case spellings `version-file`,
+`version-path`, `pre-1-0`, `initial-tag-current-version`, `sync-files` and
+`tag-format` remain accepted as deprecated aliases in v0.16):
 
-- `version-file`
+- `version_file`
   - optional explicit path to the version source
   - supported formats: `Cargo.toml`, `package.json`, `pyproject.toml`, `VERSION`
-- `version-path`
+- `version_path`
   - optional field path for structured files
   - examples:
     - `package.version` for TOML
@@ -223,20 +225,20 @@ Supported `[release]` fields:
 - `changelog`
   - optional path to the changelog file
   - defaults to `CHANGELOG.md`
-- `pre-1-0`
+- `pre_1_0`
   - optional boolean
   - when `true`, breaking unreleased changes in `0.x` releases produce a minor
     bump policy instead of forcing a major bump
   - `Breaking` and `Removed` entries both count as breaking; `Removed` names a
     deleted public API, so it is not routed to PATCH
-- `initial-tag-current-version`
+- `initial_tag_current_version`
   - optional boolean; defaults to `false`
   - permits the first changelog release to tag the version already declared in
     the version file
   - applies only while the changelog has no released versions and the matching
     local tag does not exist
   - does not permit a lower version or a repeated release
-- `sync-files`
+- `sync_files`
   - optional list of extra files Effigy should keep in sync during prepare
   - supported:
     - `Cargo.lock`
@@ -246,7 +248,7 @@ Supported `[release]` fields:
         version. Mixed-version workspaces retain each member's own
         metadata-reported package version
       - may name a nested lockfile, such as
-        `sync-files = ["Cargo.lock", "prototypes/fixture/Cargo.lock"]`, to
+        `sync_files = ["Cargo.lock", "prototypes/fixture/Cargo.lock"]`, to
         refresh a workspace-excluded Cargo consumer. The nested lockfile must
         sit beside its own `Cargo.toml`; Effigy runs `cargo update -p <package>`
         in that directory and refuses a lockfile whose owning workspace is
@@ -259,7 +261,7 @@ Supported `[release]` fields:
         preserving file layout
       - may be used when another file, such as `Cargo.toml`, is the primary
         version source
-- `tag-format`
+- `tag_format`
   - optional tag template
   - supports `{version}` placeholder
 - `[release.gates]`
@@ -334,10 +336,10 @@ opt in explicitly:
 
 ```toml
 [release]
-version-file = "Cargo.toml"
+version_file = "Cargo.toml"
 changelog = "CHANGELOG.md"
-tag-format = "v{version}"
-initial-tag-current-version = true
+tag_format = "v{version}"
+initial_tag_current_version = true
 ```
 
 In this mode, `release status`, `release --plan`, and the Run's `prepare` stage
@@ -351,10 +353,10 @@ released version or the matching local tag exists.
 
 ```toml
 [release]
-version-file = "Cargo.toml"
+version_file = "Cargo.toml"
 changelog = "CHANGELOG.md"
-sync-files = ["Cargo.lock"]
-tag-format = "v{version}"
+sync_files = ["Cargo.lock"]
+tag_format = "v{version}"
 ```
 
 Default version path:
@@ -364,17 +366,17 @@ Mixed Rust/Node packages can keep both manifests aligned:
 
 ```toml
 [release]
-version-file = "Cargo.toml"
-sync-files = ["Cargo.lock", "package.json"]
+version_file = "Cargo.toml"
+sync_files = ["Cargo.lock", "package.json"]
 ```
 
 ### Node.js (`package.json`)
 
 ```toml
 [release]
-version-file = "package.json"
+version_file = "package.json"
 changelog = "CHANGELOG.md"
-tag-format = "v{version}"
+tag_format = "v{version}"
 
 [release.gates]
 test = "npm test"
@@ -387,9 +389,9 @@ Default version path:
 
 ```toml
 [release]
-version-file = "pyproject.toml"
+version_file = "pyproject.toml"
 changelog = "CHANGELOG.md"
-tag-format = "v{version}"
+tag_format = "v{version}"
 
 [release.gates]
 test = "pytest -q"
@@ -403,9 +405,9 @@ Autodetected version paths:
 
 ```toml
 [release]
-version-file = "VERSION"
+version_file = "VERSION"
 changelog = "CHANGELOG.md"
-tag-format = "release-{version}"
+tag_format = "release-{version}"
 
 [release.gates]
 validate = "sh -lc './scripts/validate-all.sh'"
@@ -424,17 +426,17 @@ Today's single-identity keys stay the shorthand for a one-identity release:
 
 ```toml
 [release]
-version-file = "Cargo.toml"
-version-path = "workspace.package.version"
+version_file = "Cargo.toml"
+version_path = "workspace.package.version"
 changelog = "CHANGELOG.md"
-sync-files = ["Cargo.lock"]
-tag-format = "v{version}"
+sync_files = ["Cargo.lock"]
+tag_format = "v{version}"
 gates = { test = "qa", build = "build:release" }
 ```
 
 That means one identity named after the repository, gates in `certify`, one
-`tag` target and no artifacts. The 11 projects already declaring `[release]`
-keep working unchanged.
+`tag` target and no artifacts. Existing projects declaring `[release]` (including
+those still using the deprecated kebab-case aliases) keep working unchanged.
 
 A release with several things that get a version names them:
 
@@ -444,12 +446,12 @@ changelog = "CHANGELOG.md"
 approve = ["publish"]
 
 [release.identities.core]
-version-file = "packages/core/package.json"
-tag-format = "core-v{version}"
+version_file = "packages/core/package.json"
+tag_format = "core-v{version}"
 
 [release.identities.react]
-version-file = "packages/react/package.json"
-tag-format = "react-v{version}"
+version_file = "packages/react/package.json"
+tag_format = "react-v{version}"
 follows = "core"
 
 [release.gates]
@@ -476,7 +478,7 @@ verify = "release:verify:npm"
   may be absent, and `release --plan` and `release status` report
   `changelog.used: false` rather than failing.
 - `follows` releases the follower at its leader's version under its own
-  `tag-format`; omit it for an independent bump.
+  `tag_format`; omit it for an independent bump.
 - A gate runs `command` or a project `task` in `stage = "pre"` or
   `stage = "certify"`; the shorthand's gates run in `certify`.
 - A target is `kind = "tag"` or `kind = "task"`; a task target declares the
@@ -497,7 +499,7 @@ replacement.
 The single-identity shorthand and a release with named identities both run
 through `release run`. A release with several identities gets one version file
 per identity, a `follows` link where they must move together, and its own
-`tag-format` per identity; the Run's `publish` stage pushes one annotated tag
+`tag_format` per identity; the Run's `publish` stage pushes one annotated tag
 per identity.
 
 ## 5) Workflow Walkthrough

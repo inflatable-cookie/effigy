@@ -323,7 +323,7 @@ and resolve the failure before continuing.
    - Prefer the Run's own prepare stage:
      - `effigy release run --to certify` prepares, commits, gates and certifies
        in one admitted operation
-   - For repos using `[release].sync-files`, the `prepare` stage updates the
+   - For repos using `[release].sync_files`, the `prepare` stage updates the
      primary version file, moves `[Unreleased]` entries into a dated release
      heading, and syncs the configured `Cargo.lock` and secondary
      `package.json` files. The Run keeps its record and checkpoint in

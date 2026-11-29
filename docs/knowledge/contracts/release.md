@@ -107,7 +107,7 @@ place.
 2. Run `effigy release status --check-gates` and `effigy release --plan`, then
    confirm the target version with the operator. During `v0.x`, PATCH is for
    compatible fixes; MINOR may break behavior with explicit migration notes. A
-   removed public API is a break, so it proposes MINOR under `pre-1-0`. CI
+   removed public API is a break, so it proposes MINOR under `pre_1_0`. CI
    installs pin exact versions.
 3. Run `effigy release:run -- --to certify` (heavy admission). It runs the
    Run's `validate`, `pre-gates`, `prepare` and `certify` stages in place: it

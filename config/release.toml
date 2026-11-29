@@ -13,13 +13,13 @@
 # `effigy release approve <run>`.
 [release]
 changelog = "CHANGELOG.md"
-sync-files = ["Cargo.lock"]
+sync_files = ["Cargo.lock"]
 
 [release.identities.effigy]
 kind = "semver"
-version-file = "Cargo.toml"
-version-path = "workspace.package.version"
-tag-format = "v{version}"
+version_file = "Cargo.toml"
+version_path = "workspace.package.version"
+tag_format = "v{version}"
 
 # The preflight runs before `prepare` writes a version: metadata and docs must
 # hold on the source tree. Its smoke slice is the `smoke` certify gate, which

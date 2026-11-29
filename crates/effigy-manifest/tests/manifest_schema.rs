@@ -90,10 +90,10 @@ setup = ["true", { run = "true" }]
 teardown_policy = "always"
 
 [package_manager]
-typescript = "pnpm"
+js = "pnpm"
 
 [scan.god_files]
-threshold = 500
+warn = 500
 format = "markdown"
 
 [scan.duplicate_blocks]
@@ -133,7 +133,7 @@ allowlist_file = "docs/allow.txt"
 [docs_policy.sources]
 share = true
 front_doors = ["README.md"]
-skill-roots = [".agents/skills"]
+skill_roots = [".agents/skills"]
 
 [task_defaults]
 run_in = "either"
@@ -210,11 +210,11 @@ container = { image = "alpine", user = "root" }
 mounts = [{ source = "../x", target = "/x", options = ["ro"], catalog = true }]
 
 [release]
-version-file = "Cargo.toml"
-pre-1-0 = true
+version_file = "Cargo.toml"
+pre_1_0 = true
 approve = ["publish"]
 gates = { fmt = "cargo fmt", qa = { task = "qa", stage = "pre" } }
-identities = { core = { kind = "semver", tag-format = "v{version}" } }
+identities = { core = { kind = "semver", tag_format = "v{version}" } }
 artifacts = { site = { task = "build", path = "dist" } }
 targets = { tags = { kind = "tag" } }
 
@@ -289,6 +289,14 @@ fn the_schema_refuses_what_the_loader_refuses() {
         "[secrets.vault]\nidentity = \"x\"",
         "[release]\nsync-catalog-pack-support-policy = true",
         "[package_manager]\njs = \"yarn\"",
+        "[package_manager]\njs_ts = \"bun\"",
+        "[package_manager]\ntypescript = \"pnpm\"",
+        "[scan.god_files]\nthreshold = 500",
+        "[scan.duplicate_blocks]\nthreshold = 20",
+        "[docs_policy.next-actions.a]\nindex = \"docs/README.md\"\nheading = \"Next\"\nallowlist_file = \"docs/allow.txt\"",
+        "[docs_policy.sources]\nfront-doors = [\"README.md\"]",
+        "[docs_policy.sources]\nskill-roots = [\".agents/skills\"]",
+        "[docs_policy.next_actions.a]\nindex = \"docs/README.md\"\nheading = \"Next\"\nallowlist-file = \"docs/allow.txt\"",
         "[containers.web]\nunknown = 1",
         "[systems.dev]\nmounts = [{ source = \"x\", unknown = 1 }]",
         "[test.suites.a]\ndefault = true",
@@ -304,6 +312,30 @@ fn the_schema_refuses_what_the_loader_refuses() {
             "schema accepted:\n{text}"
         );
     }
+}
+
+#[test]
+fn deprecated_release_kebab_aliases_still_load_and_validate() {
+    let schema = published();
+    let doc = document(
+        r#"
+[release]
+version-file = "Cargo.toml"
+version-path = "workspace.package.version"
+pre-1-0 = true
+initial-tag-current-version = true
+sync-files = ["Cargo.lock"]
+tag-format = "v{version}"
+
+[release.identities.core]
+version-file = "packages/core/package.json"
+version-path = "version"
+tag-format = "core-v{version}"
+"#,
+    );
+    loader_result(&doc).expect("the loader accepts deprecated release kebab aliases");
+    let errors = schema_errors(&schema, &doc);
+    assert!(errors.is_empty(), "schema refused: {errors:#?}");
 }
 
 /// This repository's own manifests are the largest real documents to hand.

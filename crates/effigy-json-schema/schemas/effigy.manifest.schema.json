@@ -834,18 +834,11 @@
           },
           "type": "object"
         },
-        "next-actions": {
-          "additionalProperties": {
-            "$ref": "#/$defs/ManifestDocsPolicyNextActionConfig"
-          },
-          "type": "object"
-        },
         "next_actions": {
           "additionalProperties": {
             "$ref": "#/$defs/ManifestDocsPolicyNextActionConfig"
           },
-          "type": "object",
-          "x-effigy-alias-of": "next-actions"
+          "type": "object"
         },
         "sources": {
           "$ref": "#/$defs/ManifestDocsPolicySourcesConfig"
@@ -881,29 +874,9 @@
     },
     "ManifestDocsPolicyNextActionConfig": {
       "additionalProperties": false,
-      "allOf": [
-        {
-          "anyOf": [
-            {
-              "required": [
-                "allowlist-file"
-              ]
-            },
-            {
-              "required": [
-                "allowlist_file"
-              ]
-            }
-          ]
-        }
-      ],
       "properties": {
-        "allowlist-file": {
-          "type": "string"
-        },
         "allowlist_file": {
-          "type": "string",
-          "x-effigy-alias-of": "allowlist-file"
+          "type": "string"
         },
         "heading": {
           "type": "string"
@@ -914,7 +887,8 @@
       },
       "required": [
         "index",
-        "heading"
+        "heading",
+        "allowlist_file"
       ],
       "type": "object"
     },
@@ -922,35 +896,18 @@
       "additionalProperties": false,
       "description": "Repository-owned cross-repository sharing declaration (`[docs_policy.sources]`).\n\nThis is the repository's own half of two-sided membership: a portfolio file\nnames where to look, and this table says the repository wants to be found.\nAbsent table means the repository is never searched from another checkout.",
       "properties": {
-        "front-doors": {
-          "default": [],
-          "description": "Repository-relative files an agent should read first.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
         "front_doors": {
           "default": [],
           "description": "Repository-relative files an agent should read first.",
           "items": {
             "type": "string"
           },
-          "type": "array",
-          "x-effigy-alias-of": "front-doors"
+          "type": "array"
         },
         "share": {
           "default": false,
           "description": "Opt in to cross-repository routing. Absent or `false` is `not-shared`.",
           "type": "boolean"
-        },
-        "skill-roots": {
-          "default": [],
-          "description": "Repository-relative directories holding agent skills.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
         },
         "skill_roots": {
           "default": [],
@@ -958,8 +915,7 @@
           "items": {
             "type": "string"
           },
-          "type": "array",
-          "x-effigy-alias-of": "skill-roots"
+          "type": "array"
         }
       },
       "type": "object"
@@ -1010,12 +966,6 @@
         },
         "respect_gitignore": {
           "type": "boolean"
-        },
-        "threshold": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer",
-          "x-effigy-alias-of": "warn"
         },
         "warn": {
           "format": "uint",
@@ -1112,12 +1062,6 @@
         },
         "respect_gitignore": {
           "type": "boolean"
-        },
-        "threshold": {
-          "format": "uint",
-          "minimum": 0,
-          "type": "integer",
-          "x-effigy-alias-of": "warn"
         },
         "warn": {
           "format": "uint",
@@ -1487,14 +1431,6 @@
       "properties": {
         "js": {
           "$ref": "#/$defs/ManifestJsPackageManager"
-        },
-        "js_ts": {
-          "$ref": "#/$defs/ManifestJsPackageManager",
-          "x-effigy-alias-of": "js"
-        },
-        "typescript": {
-          "$ref": "#/$defs/ManifestJsPackageManager",
-          "x-effigy-alias-of": "js"
         }
       },
       "type": "object"
@@ -1734,9 +1670,17 @@
           "type": "object"
         },
         "initial-tag-current-version": {
+          "type": "boolean",
+          "x-effigy-alias-of": "initial_tag_current_version"
+        },
+        "initial_tag_current_version": {
           "type": "boolean"
         },
         "pre-1-0": {
+          "type": "boolean",
+          "x-effigy-alias-of": "pre_1_0"
+        },
+        "pre_1_0": {
           "type": "boolean"
         },
         "sync-files": {
@@ -1744,9 +1688,21 @@
           "items": {
             "type": "string"
           },
+          "type": "array",
+          "x-effigy-alias-of": "sync_files"
+        },
+        "sync_files": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
           "type": "array"
         },
         "tag-format": {
+          "type": "string",
+          "x-effigy-alias-of": "tag_format"
+        },
+        "tag_format": {
           "type": "string"
         },
         "targets": {
@@ -1757,9 +1713,17 @@
           "type": "object"
         },
         "version-file": {
-          "type": "string"
+          "type": "string",
+          "x-effigy-alias-of": "version_file"
         },
         "version-path": {
+          "type": "string",
+          "x-effigy-alias-of": "version_path"
+        },
+        "version_file": {
+          "type": "string"
+        },
+        "version_path": {
           "type": "string"
         }
       },
@@ -1812,6 +1776,10 @@
           "$ref": "#/$defs/ManifestReleaseIdentityKind"
         },
         "tag-format": {
+          "type": "string",
+          "x-effigy-alias-of": "tag_format"
+        },
+        "tag_format": {
           "type": "string"
         },
         "task": {
@@ -1819,9 +1787,17 @@
           "type": "string"
         },
         "version-file": {
-          "type": "string"
+          "type": "string",
+          "x-effigy-alias-of": "version_file"
         },
         "version-path": {
+          "type": "string",
+          "x-effigy-alias-of": "version_path"
+        },
+        "version_file": {
+          "type": "string"
+        },
+        "version_path": {
           "type": "string"
         }
       },
