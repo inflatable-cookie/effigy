@@ -9,6 +9,43 @@
     "schema_version": {"const": 1},
     "ok": {"type": "boolean"},
     "runtime": {"type": "object"},
+    "admission": {"const": "heavy"},
+    "parallel": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "index",
+          "step",
+          "concurrency",
+          "host_concurrency",
+          "effective_concurrency",
+          "fail_fast",
+          "members"
+        ],
+        "properties": {
+          "index": {"type": "integer"},
+          "step": {"type": "string"},
+          "concurrency": {"type": "integer", "minimum": 1},
+          "host_concurrency": {"type": ["integer", "null"], "minimum": 1},
+          "effective_concurrency": {"type": "integer", "minimum": 1},
+          "fail_fast": {"type": "boolean"},
+          "members": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["index", "member", "kind", "target"],
+              "properties": {
+                "index": {"type": "integer"},
+                "member": {"type": "string"},
+                "kind": {"enum": ["run", "task", "rhai"]},
+                "target": {"type": "string"}
+              }
+            }
+          }
+        }
+      }
+    },
     "catalog": {"type": "object"},
     "command": {"type": "string"},
     "cwd": {"type": "string"},

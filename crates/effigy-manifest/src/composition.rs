@@ -737,9 +737,16 @@ fn reject_retired_sequence_keys(
             // confuse container host-process dependencies with sequence policy.
             let last = location.rsplit('.').next().unwrap_or_default();
             if last == "run"
-                || ((last.starts_with("run[") || last.starts_with("setup[")) && last.ends_with(']'))
+                || (["run[", "setup[", "parallel["]
+                    .iter()
+                    .any(|list| last.starts_with(list))
+                    && last.ends_with(']'))
             {
                 for key in ["depends_on", "retry", "retry_delay_ms", "fail_fast"] {
+                    // A `parallel` group declares its own failure behaviour.
+                    if key == "fail_fast" && table.contains_key("parallel") {
+                        continue;
+                    }
                     if table.contains_key(key) {
                         return Err(ManifestError::Compose { path: path.to_path_buf(), detail: format!(
                             "`{location}.{key}` was removed in v0.15: sequences run in declaration order and stop on the first failed step. Delete `{key}`; use separate tasks or the tool's own retry policy when needed") });
@@ -765,6 +772,28 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, body).expect("write manifest");
         path
+    }
+
+    #[test]
+    fn fail_fast_belongs_to_a_parallel_group_and_stays_retired_on_other_steps() {
+        let check = |body: &str| {
+            let value: Value = toml::from_str(body).expect("fixture");
+            reject_retired_sequence_keys(&value, Path::new("effigy.toml"), "manifest")
+        };
+        for body in [
+            "tasks.qa.run = [{ parallel = ['true'], concurrency = 1, fail_fast = true }]",
+            "tasks.qa.run = { parallel = ['true'], concurrency = 1, fail_fast = false }",
+        ] {
+            check(body).expect(body);
+        }
+        for body in [
+            "tasks.qa.run = [{ run = 'true', fail_fast = true }]",
+            "tasks.qa.run = [{ parallel = ['true'], concurrency = 1, retry = 1 }]",
+            "tasks.qa.run = [{ parallel = [{ run = 'true', fail_fast = true }], concurrency = 1 }]",
+        ] {
+            let error = check(body).expect_err(body);
+            assert!(error.to_string().contains("removed in v0.15"), "{error}");
+        }
     }
 
     fn array_strings(value: &Value, path: &str) -> Vec<String> {

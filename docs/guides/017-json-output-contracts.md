@@ -213,7 +213,8 @@ Operator workflow and recovery: [`077-local-dependency-linking.md`](077-local-de
 - `effigy.task.run.v1`
 - `effigy.task.plan.v1` (adds `shadowed_builtin: {name, escape}` when a
   repository task owns a built-in's word, so a plan can name the built-in's
-  explicit spelling)
+  explicit spelling, and `parallel` for a task with
+  [`parallel` steps](020-dag-lock-policy-baseline.md#parallel-steps))
 - `effigy.service.list.v2` (`sources` in precedence order; each fragment has `name`, `qualified`, `source`, `layer`, `path` and `shadows`)
 - `effigy.service.extract.v1`
 - `effigy.artifact.inspect.v1` (`state artifact inspect --json`)
@@ -500,3 +501,16 @@ for cancellation. A failed command envelope carries the task payload in
 Task status v2 adds nested `steps` to run views. Container steps run the same
 way under remote custody and report the workload's own exit code, including a
 built-in `exec` step, whose `stdout` and `stderr` are the command's streams.
+
+A [`parallel` step](020-dag-lock-policy-baseline.md#parallel-steps) is one entry
+in `steps` with labelled `stdout` and `stderr` and an added `parallel` object:
+`concurrency`, `host_concurrency` (or null), `effective_concurrency`,
+`fail_fast` and `members`. Each member has `index`, `member`, `state` (`passed`,
+`failed`, `cancelled` or `not_started`), `run_id`, `exit_code`, `outcome`,
+`elapsed_ms`, `stdout`, `stderr` and `omitted_bytes`; `run_id` and `exit_code`
+are null for a member that never started.
+
+The task's plan carries `parallel` only when it has such a step: one entry per
+group with `index`, `step`, the same four bound fields and `members` (`index`,
+`member`, `kind`, `target`). `admission` is `heavy` when the task or a group
+member declares it.

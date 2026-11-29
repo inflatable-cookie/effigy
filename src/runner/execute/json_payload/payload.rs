@@ -80,7 +80,7 @@ pub(super) fn task_plan_payload(
     cwd: &std::path::Path,
     command: &str,
     selection: &TaskSelection<'_>,
-    runtime: Option<&PlannedRuntimeTarget>,
+    planned: &super::PlannedExecution,
 ) -> serde_json::Value {
     let mut payload = json!({
         "schema": "effigy.task.plan.v1",
@@ -98,7 +98,7 @@ pub(super) fn task_plan_payload(
         },
     });
 
-    if let Some(runtime) = runtime {
+    if let Some(runtime) = &planned.runtime {
         if let Some(object) = payload.as_object_mut() {
             object.insert("runtime".to_owned(), runtime.to_json());
         }
@@ -106,9 +106,41 @@ pub(super) fn task_plan_payload(
 
     // Admission metadata (Q-006): present only for a classified task, so an
     // unclassified plan stays byte-compatible. It changes nothing by itself.
-    if let Some(admission) = selection.task.admission {
+    if let Some(admission) = planned.admission {
         if let Some(object) = payload.as_object_mut() {
             object.insert("admission".to_owned(), json!(admission.as_str()));
+        }
+    }
+
+    // Present only for a task with a `parallel` step.
+    if !planned.parallel.is_empty() {
+        if let Some(object) = payload.as_object_mut() {
+            let groups = planned
+                .parallel
+                .iter()
+                .map(|group| {
+                    json!({
+                        "index": group.index,
+                        "step": group.step,
+                        "concurrency": group.concurrency,
+                        "host_concurrency": group.host_concurrency,
+                        "effective_concurrency": group.effective_concurrency,
+                        "fail_fast": group.fail_fast,
+                        "members": group
+                            .members
+                            .iter()
+                            .enumerate()
+                            .map(|(index, member)| json!({
+                                "index": index,
+                                "member": member.label,
+                                "kind": member.kind,
+                                "target": member.target,
+                            }))
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            object.insert("parallel".to_owned(), serde_json::Value::Array(groups));
         }
     }
 

@@ -1,5 +1,6 @@
 use effigy_manifest::task_runtime::{
-    ManifestManagedConcurrentEntry, ManifestManagedRun, ManifestManagedRunStep, ManifestTask,
+    ManifestManagedConcurrentEntry, ManifestManagedRun, ManifestManagedRunStep,
+    ManifestRunStepLeaf, ManifestTask,
 };
 use effigy_manifest::TaskManifest;
 
@@ -29,11 +30,10 @@ where
         match run {
             ManifestManagedRun::Command(command) => visit(command),
             ManifestManagedRun::Sequence(steps) => {
-                for step in steps {
-                    match step {
-                        ManifestManagedRunStep::Command(command) => visit(command),
-                        ManifestManagedRunStep::Step(table) => {
-                            let table = table.as_ref();
+                for leaf in steps.iter().flat_map(ManifestManagedRunStep::leaves) {
+                    match leaf {
+                        ManifestRunStepLeaf::Command(command) => visit(command),
+                        ManifestRunStepLeaf::Step(table) => {
                             if let Some(run) = table.run.as_ref() {
                                 visit(run);
                             }
@@ -58,9 +58,8 @@ where
         match run {
             ManifestManagedRun::Command(_) => {}
             ManifestManagedRun::Sequence(steps) => {
-                for step in steps {
-                    if let ManifestManagedRunStep::Step(table) = step {
-                        let table = table.as_ref();
+                for leaf in steps.iter().flat_map(ManifestManagedRunStep::leaves) {
+                    if let ManifestRunStepLeaf::Step(table) = leaf {
                         if let Some(reference) = table.task.as_deref() {
                             visit(reference);
                         }
@@ -83,11 +82,10 @@ where
         if let Some(run) = entry.run.as_ref() {
             visit(run);
         }
-        for step in &entry.setup {
-            match step {
-                ManifestManagedRunStep::Command(command) => visit(command),
-                ManifestManagedRunStep::Step(table) => {
-                    let table = table.as_ref();
+        for leaf in entry.setup.iter().flat_map(ManifestManagedRunStep::leaves) {
+            match leaf {
+                ManifestRunStepLeaf::Command(command) => visit(command),
+                ManifestRunStepLeaf::Step(table) => {
                     if let Some(run) = table.run.as_ref() {
                         visit(run);
                     }
@@ -108,9 +106,9 @@ where
             }
             visit(reference);
         }
-        for step in &entry.setup {
-            match step {
-                ManifestManagedRunStep::Command(command) => {
+        for leaf in entry.setup.iter().flat_map(ManifestManagedRunStep::leaves) {
+            match leaf {
+                ManifestRunStepLeaf::Command(command) => {
                     if let Some(reference) = command
                         .strip_prefix("task:")
                         .map(str::trim)
@@ -119,8 +117,7 @@ where
                         visit(reference);
                     }
                 }
-                ManifestManagedRunStep::Step(table) => {
-                    let table = table.as_ref();
+                ManifestRunStepLeaf::Step(table) => {
                     if let Some(reference) = table.task.as_deref() {
                         visit(reference);
                     }

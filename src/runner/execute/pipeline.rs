@@ -6,13 +6,13 @@ pub(super) mod managed;
 pub(super) mod standard;
 
 use effigy_cli::TaskInvocation;
-use effigy_manifest::ManifestTaskRunIn;
+use effigy_manifest::{ManifestManagedRun, ManifestManagedRunStep, ManifestTaskRunIn};
 
 use super::binding::{
     ensure_inline_workspace_supported, resolve_execution_binding_resolution, ExecutionBindingKind,
     InlineWorkspaceCapabilitySurface,
 };
-use super::json_payload::PlannedRuntimeTarget;
+use super::json_payload::{PlannedExecution, PlannedRuntimeTarget};
 use super::planning::ExecutionPreflight;
 use super::render::render_task_plan;
 use super::routing::planned_container_target;
@@ -77,14 +77,35 @@ pub(super) fn render_resolved_selector_plan(
     } else {
         plan_command_shape(preflight, selection)?
     };
+    // Only a task with a `parallel` step resolves its tree for a plan: its
+    // worker bounds and effective admission come from the resolved members.
+    let (parallel, admission) = if declares_parallel_step(selection.task) {
+        let tree = super::sequence_run::resolve_tree(preflight, selection)?;
+        let admission = selection
+            .task
+            .admission
+            .or_else(|| tree.parallel_admission());
+        (tree.parallel_plan(), admission)
+    } else {
+        (Vec::new(), selection.task.admission)
+    };
     render_task_plan(
         preflight.output_json,
         &preflight.selector,
         preflight.task_execution_root(&selection.catalog.catalog_root),
         &command,
         selection,
-        runtime.as_ref(),
+        &PlannedExecution {
+            runtime,
+            admission,
+            parallel,
+        },
     )
+}
+
+fn declares_parallel_step(task: &effigy_manifest::ManifestTask) -> bool {
+    matches!(&task.run, Some(ManifestManagedRun::Sequence(steps))
+        if steps.iter().any(|step| matches!(step, ManifestManagedRunStep::Parallel(_))))
 }
 
 /// Resolve the runtime target a selector plan exposes.

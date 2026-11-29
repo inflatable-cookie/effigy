@@ -40,7 +40,7 @@ choose and `[]` for a list item.
 | `sources` | table of table ([PinnedSourceConfig](#pinnedsourceconfig)) | Pinned extra sources acquired beside this checkout (contract 020). Declared as `[sources.<name>]`; replaces the removed `[bootstrap].children`. |
 | `systems` | table ([SystemsConfig](#systemsconfig)) | Systems and the workspaces tasks run in. |
 | `task_defaults` | table ([TaskDefaultsConfig](#taskdefaultsconfig)) | Defaults applied to every task. |
-| `tasks` | table of (string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) or table ([Task](#task)) or table ([InlineTaskDefinitionShorthand](#inlinetaskdefinitionshorthand)) or table ([ManagedRunStepTableShorthand](#managedrunsteptableshorthand))) | Tasks by selector name. |
+| `tasks` | table of (string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) or table ([Task](#task)) or table ([InlineTaskDefinitionShorthand](#inlinetaskdefinitionshorthand)) or table ([ManagedRunStepTableShorthand](#managedrunsteptableshorthand))) | Tasks by selector name. |
 | `test` | table ([TestConfig](#testconfig)) | Suites and settings for the built-in `effigy test`. |
 
 ## BootstrapConfig
@@ -249,7 +249,7 @@ At `task_defaults`.
 
 ## ManagedRunStepTable
 
-At `tasks.<name>.concurrent[].setup[]`, `tasks.<name>.run`, `tasks.<name>.run[]`, `tasks.<name>[]`, `test.suites.<name>.run`, `test.suites.<name>.run[]`, `test.suites.<name>.setup[]`, `test.suites.<name>.teardown[]`.
+At `tasks.<name>.concurrent[].setup[]`, `tasks.<name>.run`, `tasks.<name>.run[]`, `tasks.<name>[]`, `tasks.<name>[].parallel[]`, `test.suites.<name>.run`, `test.suites.<name>.run[]`, `test.suites.<name>.setup[]`, `test.suites.<name>.teardown[]`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
@@ -260,6 +260,22 @@ At `tasks.<name>.concurrent[].setup[]`, `tasks.<name>.run`, `tasks.<name>.run[]`
 | `run` | string |  |
 | `task` | string |  |
 | `timeout_ms` | integer |  |
+
+## ParallelStep
+
+At `tasks.<name>.concurrent[].setup[]`, `tasks.<name>.run`, `tasks.<name>.run[]`, `tasks.<name>[]`, `tasks.<name>[].parallel[]`, `test.suites.<name>.run`, `test.suites.<name>.run[]`, `test.suites.<name>.setup[]`, `test.suites.<name>.teardown[]`.
+
+An opt-in group of independent steps that run concurrently. The group is one step of its `run` sequence: steps before it finish first, and steps after it start only when every member has passed.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `concurrency` (required) | integer | The most members in flight at once, at least 1. Required. `EFFIGY_TASK_CONCURRENCY` can lower it for one invocation. |
+| `env` | table of string or string | Environment for every member and for the steps after the group. |
+| `env_file` | string or list of string |  |
+| `fail_fast` | boolean | `true` stops the other members as soon as one fails. The default runs every member and reports all failures together. Default `false`. |
+| `id` | string |  |
+| `parallel` (required) | list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) | The member steps. Each is a command string or a `run`, `task` or `rhai` step; a nested `parallel` group is refused. |
+| `timeout_ms` | integer | A time limit for the whole group. |
 
 ## Task
 
@@ -284,7 +300,7 @@ At `tasks.<name>`.
 | `mode` | string |  |
 | `profiles` | table of table ([ManagedProfile](#managedprofile)) | Alphabetical regardless of TOML declaration order (`preserve_order` is enabled for `[release.gates]`). |
 | `ready_message` | string |  |
-| `run` | string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) or table ([ManagedRunStepTable](#managedrunsteptable)) |  |
+| `run` | string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep)) |  |
 | `run_in` | `"host"` or `"container"` or `"either"` |  |
 | `scratch` | boolean | `false` keeps this task out of the configured per-run scratch directory (user config `[scratch]`). Unset or `true` uses it. |
 | `secrets` | `"required"` |  |
@@ -608,7 +624,7 @@ At `tasks.<name>.concurrent[]`, `tasks.<name>.profiles.<name>.concurrent[]`.
 | `run` | string |  |
 | `run_in` | `"host"` or `"container"` or `"either"` | Per-entry execution context override. When the parent task binds to a container/workspace, individual concurrent entries can opt out of that wrap with `run_in = "host"` — useful for host-only sidecars (e.g. an `autossh` tunnel that depends on the developer's local ssh_config). Defaults to `Either`, meaning the entry inherits the parent task's execution context. |
 | `service` | string |  |
-| `setup` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) |  |
+| `setup` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) |  |
 | `shutdown_on_exit` | boolean |  |
 | `start` | integer |  |
 | `start_after_ms` | integer | Retired ordering timer: a managed session starts workloads after observed readiness, never on a fixed delay. It still delays the entry for the v0.15 line and warns towards `after`/`depends_on`. |
@@ -640,9 +656,9 @@ At `test.suites.<name>`.
 | `default` | boolean | Default `true`. |
 | `env` | table of string or string |  |
 | `env_file` | string or list of string |  |
-| `run` (required) | string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) or table ([ManagedRunStepTable](#managedrunsteptable)) |  |
-| `setup` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) |  |
-| `teardown` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) |  |
+| `run` (required) | string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep)) |  |
+| `setup` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) |  |
+| `teardown` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) |  |
 | `teardown_policy` | `"always"` or `"on-success"` |  |
 
 ## ContainerExecAliasTableConfig

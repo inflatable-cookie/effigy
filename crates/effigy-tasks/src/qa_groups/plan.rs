@@ -8,7 +8,8 @@
 
 use effigy_manifest::{
     LoadedCatalog, ManifestManagedRun, ManifestManagedRunStep, ManifestQaGroup,
-    ManifestQaGroupMember, ManifestQaLifecycle, ManifestQaScopePolicy, ManifestTask, QaScopeToken,
+    ManifestQaGroupMember, ManifestQaLifecycle, ManifestQaScopePolicy, ManifestRunStepLeaf,
+    ManifestTask, QaScopeToken,
 };
 use std::collections::BTreeSet;
 
@@ -503,25 +504,27 @@ fn collect_step_references(
     owner_surface: crate::TaskSurface,
     out: &mut Vec<(crate::TaskSurface, String)>,
 ) {
-    match step {
-        ManifestManagedRunStep::Command(command) => {
-            collect_run_references(
-                &ManifestManagedRun::Command(command.clone()),
-                owner_surface,
-                out,
-            );
-        }
-        ManifestManagedRunStep::Step(table) => {
-            if let Some(reference) = table.task.as_deref() {
-                push_reference(crate::TaskSurface::Published, reference, out);
-            }
-
-            if let Some(run) = table.run.as_deref() {
+    for leaf in step.leaves() {
+        match leaf {
+            ManifestRunStepLeaf::Command(command) => {
                 collect_run_references(
-                    &ManifestManagedRun::Command(run.to_owned()),
+                    &ManifestManagedRun::Command(command.to_owned()),
                     owner_surface,
                     out,
                 );
+            }
+            ManifestRunStepLeaf::Step(table) => {
+                if let Some(reference) = table.task.as_deref() {
+                    push_reference(crate::TaskSurface::Published, reference, out);
+                }
+
+                if let Some(run) = table.run.as_deref() {
+                    collect_run_references(
+                        &ManifestManagedRun::Command(run.to_owned()),
+                        owner_surface,
+                        out,
+                    );
+                }
             }
         }
     }

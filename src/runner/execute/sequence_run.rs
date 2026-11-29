@@ -1,22 +1,29 @@
-//! One typed, ordered sequence engine. Output mode chooses sinks only.
+//! One typed, ordered sequence engine. Output mode chooses sinks only. A
+//! `parallel` step is one step of the sequence whose members run concurrently.
+#[path = "sequence_run/parallel.rs"]
+mod parallel;
+
 use effigy_ui::steps::ProgressFrame;
 
-use super::host_alias::{host_alias_resolver, secret_env_slice};
+use super::host_alias::{host_alias_resolver, secret_env_slice, HostAliasResolver};
 use super::{context::ExecutionTaskContext, preflight::ExecutionPreflight};
 use crate::runner::command_context::{command_repo_override, EmbeddedRepoOverrideMode};
 use crate::runner::error::RunnerError;
 use crate::runner::task_engine::{
-    run_effigy_child, run_plain, CustodyWait, PlainCommand, SpawnScope, TaskRun,
+    run_effigy_child, run_plain, CustodyWait, EnvOverride, PlainCommand, SpawnScope, TaskRun,
 };
 use effigy_cli::{Command, TaskInvocation};
 use effigy_env::{resolver::ResolvedEnv, secret::SecretString};
 use effigy_kernel::outcome::WorkloadOutcome;
 use effigy_managed::{render_step_command_template, StepEnvAccumulator};
-use effigy_manifest::{ManifestManagedRun, ManifestManagedRunStep, TaskSelection};
+use effigy_manifest::{
+    ManifestManagedRun, ManifestManagedRunStep, ManifestTaskAdmission, TaskSelection,
+};
 use effigy_routing::resolve_catalog_by_prefix;
 use effigy_tasks::{parse_task_reference_invocation, render_task_selector};
 use effigy_ui::steps::{live_step, streaming_step, streams_output, ProgressSource};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 pub(super) fn maybe_run_in_process_sequence(
@@ -99,6 +106,17 @@ pub(super) fn run_in_process_sequence_steps(
     owner: (&str, &[String]),
     run: &TaskRun,
 ) -> Result<(), RunnerError> {
+    // The managed run is admitted before its setup is read, so a group here
+    // could not be covered by that one admission.
+    if steps
+        .iter()
+        .any(|step| matches!(step, ManifestManagedRunStep::Parallel(_)))
+    {
+        return Err(RunnerError::task_invocation(format!(
+            "{} declares a `parallel` step in managed setup; declare it in a task's `run` and reference that task with `task = ...`",
+            owner.0
+        )));
+    }
     let tree = resolve_steps(preflight, selection, steps, owner.1, &mut Vec::new())?;
     let report = run_steps(preflight, selection, env_schema, secrets, owner, run, tree)?;
     if report.code == 0 {
@@ -123,7 +141,107 @@ pub(in crate::runner::execute) struct ResolvedSteps {
     steps: Vec<ResolvedStep>,
 }
 
-impl ResolvedSteps {}
+impl ResolvedSteps {
+    /// A composed task with a heavy `parallel` member is admitted as heavy
+    /// once, before its first step, so its members never ask for themselves.
+    pub(in crate::runner::execute) fn parallel_admission(&self) -> Option<ManifestTaskAdmission> {
+        self.steps
+            .iter()
+            .filter_map(|step| match &step.action {
+                StepAction::Parallel(group) => Some(&group.members),
+                _ => None,
+            })
+            .flatten()
+            .find_map(declared_admission)
+    }
+
+    /// The `parallel` steps of this tree, as a plan reports them.
+    pub(in crate::runner::execute) fn parallel_plan(&self) -> Vec<PlannedParallelGroup> {
+        let total = self.steps.len();
+        self.steps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| {
+                let StepAction::Parallel(group) = &step.action else {
+                    return None;
+                };
+                Some(PlannedParallelGroup {
+                    index,
+                    total,
+                    step: step
+                        .declaration
+                        .id()
+                        .map_or_else(|| (index + 1).to_string(), str::to_owned),
+                    concurrency: group.limits.declared,
+                    host_concurrency: group.limits.host,
+                    effective_concurrency: group.limits.effective,
+                    fail_fast: group.fail_fast,
+                    members: group
+                        .members
+                        .iter()
+                        .map(|member| {
+                            let (kind, target) =
+                                step_target(&member.declaration).unwrap_or(("run", String::new()));
+                            PlannedParallelMember {
+                                label: parallel::member_label(&member.declaration),
+                                kind,
+                                target,
+                            }
+                        })
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The class a member declares itself or through any task it composes.
+fn declared_admission(step: &ResolvedStep) -> Option<ManifestTaskAdmission> {
+    match &step.action {
+        StepAction::Task(child) => child
+            .task
+            .admission
+            .or_else(|| child.tree.steps.iter().find_map(declared_admission)),
+        StepAction::Parallel(group) => group.members.iter().find_map(declared_admission),
+        _ => None,
+    }
+}
+
+pub(in crate::runner::execute) struct PlannedParallelGroup {
+    pub(in crate::runner::execute) index: usize,
+    pub(in crate::runner::execute) total: usize,
+    pub(in crate::runner::execute) step: String,
+    pub(in crate::runner::execute) concurrency: NonZeroUsize,
+    pub(in crate::runner::execute) host_concurrency: Option<NonZeroUsize>,
+    pub(in crate::runner::execute) effective_concurrency: NonZeroUsize,
+    pub(in crate::runner::execute) fail_fast: bool,
+    pub(in crate::runner::execute) members: Vec<PlannedParallelMember>,
+}
+
+pub(in crate::runner::execute) struct PlannedParallelMember {
+    pub(in crate::runner::execute) label: String,
+    pub(in crate::runner::execute) kind: &'static str,
+    pub(in crate::runner::execute) target: String,
+}
+
+/// What a single step table or command runs: its kind and declared text.
+fn step_target(step: &ManifestManagedRunStep) -> Option<(&'static str, String)> {
+    match step {
+        ManifestManagedRunStep::Command(command) => {
+            Some(match command.strip_prefix("task:").map(str::trim) {
+                Some(task) if !task.is_empty() => ("task", task.to_owned()),
+                _ => ("run", command.clone()),
+            })
+        }
+        ManifestManagedRunStep::Step(table) => table
+            .task
+            .as_ref()
+            .map(|task| ("task", task.clone()))
+            .or_else(|| table.run.as_ref().map(|run| ("run", run.clone())))
+            .or_else(|| table.rhai.as_ref().map(|path| ("rhai", path.clone()))),
+        ManifestManagedRunStep::Parallel(_) => None,
+    }
+}
 
 struct ResolvedStep {
     action: StepAction,
@@ -255,6 +373,8 @@ fn resolve_steps(
         StepAction::Helper { foreground, .. } => *foreground,
         StepAction::Exec { .. } => false,
         StepAction::Task(child) => child.tree.foreground,
+        // Each member is a process with a run of its own.
+        StepAction::Parallel(_) => false,
     });
     Ok(ResolvedSteps { steps, foreground })
 }
@@ -319,13 +439,11 @@ fn run_steps(
     }
     let mut labels = std::collections::BTreeSet::new();
     for step in &tree.steps {
-        if let ManifestManagedRunStep::Step(table) = &step.declaration {
-            if let Some(label) = &table.id {
-                if label.trim().is_empty() || !labels.insert(label) {
-                    return Err(RunnerError::task_invocation(format!(
-                        "task `{task_name}` has an empty or duplicate step id `{label}`"
-                    )));
-                }
+        if let Some(label) = step.declaration.id() {
+            if label.trim().is_empty() || !labels.insert(label.to_owned()) {
+                return Err(RunnerError::task_invocation(format!(
+                    "task `{task_name}` has an empty or duplicate step id `{label}`"
+                )));
             }
         }
     }
@@ -343,7 +461,16 @@ fn run_steps(
     // declared backing-service alias in every environment it delivers,
     // including the values a step inherits from the task and chains from its
     // predecessors (contract 005).
-    let mut host_aliases = host_alias_resolver(preflight, selection)?;
+    let host_aliases = host_alias_resolver(preflight, selection)?;
+    let mut environment = StepEnvironment {
+        preflight,
+        selection,
+        task_name,
+        root,
+        task_env,
+        host_aliases,
+        secrets,
+    };
     let mut planned = Vec::with_capacity(tree.steps.len());
     for (
         index,
@@ -353,57 +480,50 @@ fn run_steps(
         },
     ) in tree.steps.into_iter().enumerate()
     {
-        env.apply_from_step(
-            task_name,
-            &step,
-            &selection.catalog.manifest.env,
-            root,
-            &preflight.catalogs,
-        )?;
-        let mut step_env = task_env.clone();
-        step_env.extend(env.chained_env().clone());
-        for value in step_env.values_mut() {
-            *value = value
-                .replace("{repo}", &root.display().to_string())
-                .replace("{project}", &root.display().to_string());
-            if let Some(source) = &preflight.task_source {
-                *value = value.replace("{skill}", &source.source_root.display().to_string());
-            }
-        }
-        if let Some(resolver) = host_aliases.as_mut() {
-            resolver.resolve_plain_env(&mut step_env)?;
-        }
-        // A step whose own environment delivers a key wins over a secret of
-        // the same name, so that secret is neither delivered again nor proved
-        // (effigy#431 review). The alias owner resolves the delivered
-        // environment, so no step, host run or session keeps its own copy.
-        let mut step_secrets: Option<Vec<(String, SecretString)>> = None;
-        let delivered = match host_aliases.as_mut() {
-            Some(resolver) => Some(resolver.resolve_delivered_env(
-                &step_env.keys().cloned().collect::<BTreeSet<_>>(),
-                secrets.unwrap_or_default(),
-                std::iter::empty(),
-                true,
-            )?),
-            None => None,
-        };
-        if let Some((secret_env, inherited)) = delivered {
-            if secrets.is_some() {
-                step_secrets = Some(secret_env);
-            }
-            for (key, value) in inherited {
-                step_env.entry(key).or_insert(value);
-            }
-        }
-        let (label, timeout) = match &step {
-            ManifestManagedRunStep::Command(_) => ((index + 1).to_string(), None),
-            ManifestManagedRunStep::Step(table) => (
-                table.id.clone().unwrap_or_else(|| (index + 1).to_string()),
-                table.timeout_ms,
-            ),
-        };
+        let label = step
+            .id()
+            .map_or_else(|| (index + 1).to_string(), str::to_owned);
         let subject = step_subject(&step);
-        planned.push((action, step_env, label, timeout, subject, step_secrets));
+        let (step_env, step_secrets) = environment.apply(&mut env, &step)?;
+        let work = match action {
+            StepAction::Parallel(group) => {
+                let members = group
+                    .members
+                    .into_iter()
+                    .map(|member| {
+                        // A member's own environment stays its own: it never
+                        // reaches a sibling or a later step.
+                        let mut env = env.clone();
+                        let (member_env, member_secrets) =
+                            environment.apply(&mut env, &member.declaration)?;
+                        let secrets = match member_secrets {
+                            Some(secrets) => secrets,
+                            None => owned_secrets(secrets),
+                        };
+                        Ok(parallel::PlannedMember {
+                            action: member.action,
+                            declaration: member.declaration,
+                            env: member_env,
+                            secrets,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, RunnerError>>()?;
+                Work::Parallel(parallel::PlannedParallel {
+                    limits: group.limits,
+                    fail_fast: group.fail_fast,
+                    members,
+                })
+            }
+            action => Work::Single(action),
+        };
+        planned.push((
+            work,
+            step_env,
+            label,
+            step.timeout_ms(),
+            subject,
+            step_secrets,
+        ));
     }
     let mut report = SequenceReport {
         code: 0,
@@ -420,7 +540,7 @@ fn run_steps(
         .ok()
         .filter(|name| !name.is_empty())
         .zip(crate::runner::managed_wait::WaitPublisher::from_run(run, None).ok());
-    for (index, (action, env, label, timeout, subject, step_secrets)) in
+    for (index, (work, env, label, timeout, subject, step_secrets)) in
         planned.into_iter().enumerate()
     {
         if report.code != 0 {
@@ -443,7 +563,10 @@ fn run_steps(
         // has waited, instead of redrawing one fixed ordinal (effigy#454,
         // Q-017).
         let position = index + 1;
-        let startup_gate = gates_startup(&action, position, total);
+        let startup_gate = match &work {
+            Work::Single(action) => gates_startup(action, position, total),
+            Work::Parallel(_) => position < total,
+        };
         if startup_gate {
             if let Some((name, publisher)) = &gate {
                 publisher.publish(&effigy_core::managed_waits::EntryState {
@@ -479,6 +602,7 @@ fn run_steps(
         // relayed live. Record what it relays, so a failure leaves the real
         // output in its retained record instead of an empty file (effigy#937).
         let relayed = crate::runner::scratch::record_relay();
+        let mut parallel_record = None;
         let result = {
             let _parent = child.enter();
             // A step that overrides a key does not deliver the secret of that
@@ -494,15 +618,33 @@ fn run_steps(
             };
             let _env = SpawnScope::enter(&env, step_secret_slice, preflight.output_json, timeout);
             let launch = SpawnScope::capture();
-            execute_step(
-                action,
-                preflight,
-                selection,
-                root,
-                (task_name, passthrough),
-                &launch,
-                &mut child,
-            )
+            match work {
+                Work::Single(action) => execute_step(
+                    action,
+                    preflight,
+                    selection,
+                    root,
+                    (task_name, passthrough),
+                    &launch,
+                    &mut child,
+                ),
+                Work::Parallel(group) => parallel::execute(
+                    group,
+                    &parallel::GroupContext {
+                        preflight,
+                        selection,
+                        root,
+                        task_name,
+                        passthrough,
+                        step: &label,
+                    },
+                    &mut child,
+                )
+                .map(|(exit, record)| {
+                    parallel_record = Some(record);
+                    exit
+                }),
+            }
         };
         let relayed = relayed.finish();
         let (code, stdout, mut stderr, workload) = match result {
@@ -597,7 +739,11 @@ fn run_steps(
                 format!("warning: step `{label}`: {warning}\n").as_bytes(),
             );
         }
-        report.steps.push(serde_json::json!({"index":index, "step":label, "run_id":child_id.to_string(), "outcome":workload, "exit_code":code, "stdout":stdout, "stderr":stderr}));
+        let mut entry = serde_json::json!({"index":index, "step":label, "run_id":child_id.to_string(), "outcome":workload, "exit_code":code, "stdout":stdout, "stderr":stderr});
+        if let Some(record) = parallel_record {
+            entry["parallel"] = record;
+        }
+        report.steps.push(entry);
         report.stdout.push_str(&stdout);
         report.stderr.push_str(&stderr);
         if code != 0 {
@@ -607,6 +753,87 @@ fn run_steps(
         }
     }
     Ok(report)
+}
+
+/// What one sequence step runs, once every environment is resolved.
+enum Work {
+    Single(StepAction),
+    Parallel(parallel::PlannedParallel),
+}
+
+fn owned_secrets(secrets: Option<&[(&str, &SecretString)]>) -> Vec<(String, SecretString)> {
+    secrets
+        .unwrap_or_default()
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).clone()))
+        .collect()
+}
+
+/// What every step's delivered environment is resolved against.
+struct StepEnvironment<'a> {
+    preflight: &'a ExecutionPreflight,
+    selection: &'a TaskSelection<'a>,
+    task_name: &'a str,
+    root: &'a Path,
+    task_env: BTreeMap<String, String>,
+    host_aliases: Option<HostAliasResolver>,
+    secrets: Option<&'a [(&'a str, &'a SecretString)]>,
+}
+
+type StepSecrets = Option<Vec<(String, SecretString)>>;
+
+impl StepEnvironment<'_> {
+    /// Adds `step`'s directives to `chain` and returns what the step receives.
+    /// The secrets are `None` when the task's own delivery applies unchanged.
+    fn apply(
+        &mut self,
+        chain: &mut StepEnvAccumulator,
+        step: &ManifestManagedRunStep,
+    ) -> Result<(BTreeMap<String, String>, StepSecrets), RunnerError> {
+        chain.apply_from_step(
+            self.task_name,
+            step,
+            &self.selection.catalog.manifest.env,
+            self.root,
+            &self.preflight.catalogs,
+        )?;
+        let mut step_env = self.task_env.clone();
+        step_env.extend(chain.chained_env().clone());
+        for value in step_env.values_mut() {
+            *value = value
+                .replace("{repo}", &self.root.display().to_string())
+                .replace("{project}", &self.root.display().to_string());
+            if let Some(source) = &self.preflight.task_source {
+                *value = value.replace("{skill}", &source.source_root.display().to_string());
+            }
+        }
+        if let Some(resolver) = self.host_aliases.as_mut() {
+            resolver.resolve_plain_env(&mut step_env)?;
+        }
+        // A step whose own environment delivers a key wins over a secret of
+        // the same name, so that secret is neither delivered again nor proved
+        // (effigy#431 review). The alias owner resolves the delivered
+        // environment, so no step, host run or session keeps its own copy.
+        let mut step_secrets = None;
+        let delivered = match self.host_aliases.as_mut() {
+            Some(resolver) => Some(resolver.resolve_delivered_env(
+                &step_env.keys().cloned().collect::<BTreeSet<_>>(),
+                self.secrets.unwrap_or_default(),
+                std::iter::empty(),
+                true,
+            )?),
+            None => None,
+        };
+        if let Some((secret_env, inherited)) = delivered {
+            if self.secrets.is_some() {
+                step_secrets = Some(secret_env);
+            }
+            for (key, value) in inherited {
+                step_env.entry(key).or_insert(value);
+            }
+        }
+        Ok((step_env, step_secrets))
+    }
 }
 
 /// A human subject from an explicit ID, task reference or command.
@@ -621,6 +848,14 @@ fn step_subject(step: &ManifestManagedRunStep) -> Option<String> {
                 return Some(task.to_owned());
             }
             table.run.as_deref().or(table.rhai.as_deref())
+        }
+        ManifestManagedRunStep::Parallel(group) => {
+            return Some(
+                group
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| format!("{} parallel members", group.parallel.len())),
+            );
         }
     };
     command
@@ -663,14 +898,13 @@ fn execute_step(
     launch: &crate::runner::task_engine::LaunchInputs,
     run: &mut TaskRun,
 ) -> Result<StepExit, RunnerError> {
-    let (task_name, passthrough) = owner;
     match action {
         StepAction::Noop => Ok((0, String::new(), String::new(), WorkloadOutcome::Succeeded)),
         StepAction::Task(child) => {
             let output = child.run(launch)?;
             nested_exit(output, preflight.output_json)
         }
-        StepAction::Exec { args, cwd } => {
+        StepAction::Exec { args, cwd, .. } => {
             let context = effigy_context::EffigyRuntimeContext::capture_lossy(
                 Some(cwd),
                 args.repo_override.clone(),
@@ -694,76 +928,18 @@ fn execute_step(
             )
             .and_then(|output| nested_exit(output, preflight.output_json))
         }
-        _ => {
+        action => {
             let helper = matches!(action, StepAction::Rhai { .. } | StepAction::Helper { .. });
-            let rhai = matches!(action, StepAction::Rhai { .. });
-            let mut cwd = root.to_path_buf();
-            let mut argv = Vec::new();
-            let command = match action {
-                StepAction::Command(command) => command,
-                StepAction::Helper {
-                    argv: resolved,
-                    cwd: selected,
-                    ..
-                } => {
-                    argv = resolved;
-                    cwd = selected;
-                    format!("effigy {}", argv.join(" "))
-                }
-                StepAction::Rhai { path } => {
-                    argv = effigy_core::effigy_invocation::resolve_effigy_invocation_argv()
-                        .map_err(RunnerError::Cwd)?;
-                    let path = path.display().to_string();
-                    argv.extend([
-                        "script".to_owned(),
-                        "run".to_owned(),
-                        "--file".to_owned(),
-                        path.clone(),
-                        "--repo-root".to_owned(),
-                        root.display().to_string(),
-                        "--task-name".to_owned(),
-                        task_name.to_owned(),
-                    ]);
-                    format!("script run {path}")
-                }
-                _ => unreachable!("references returned above"),
-            };
-            let mut environment = Vec::new();
-            if helper {
-                environment.push((
-                    "EFFIGY_INTERNAL_SUPPRESS_HEADER".to_owned(),
-                    crate::runner::task_engine::EnvOverride::Plain("1".to_owned()),
-                ));
-            }
-            if rhai {
-                // Rhai `args` must match what a run step's `{args}` template
-                // receives: Effigy consumes one leading `--` boundary flag of
-                // its own, and later `--` tokens stay the task's.
-                for (key, value) in [
-                    (
-                        "EFFIGY_RHAI_ARGS_JSON",
-                        serde_json::to_string(effigy_tasks::command_passthrough_args(passthrough))
-                            .map_err(|error| RunnerError::task_invocation(error.to_string()))?,
-                    ),
-                    (
-                        "EFFIGY_RHAI_CATALOG_ROOT",
-                        selection.catalog.catalog_root.display().to_string(),
-                    ),
-                    (
-                        "EFFIGY_RHAI_INVOCATION_CWD",
-                        preflight.invocation_cwd.display().to_string(),
-                    ),
-                ] {
-                    environment.push((
-                        key.to_owned(),
-                        crate::runner::task_engine::EnvOverride::Plain(value),
-                    ));
-                }
-            }
+            let PreparedCommand {
+                command,
+                cwd,
+                overrides,
+                effigy_argv,
+            } = prepare_command(action, preflight, selection, root, owner)?;
             let plain = PlainCommand {
                 command: &command,
                 cwd: &cwd,
-                env: environment,
+                env: overrides,
                 capture: preflight.output_json || helper,
                 // The scope already carries the absolute local/parent minimum.
                 timeout_ms: None,
@@ -773,16 +949,9 @@ fn execute_step(
             // never does.
             let relay_helper =
                 !preflight.output_json && (streams_output() || effigy_ui::steps::in_managed_pane());
-            let exit = if helper {
-                run_effigy_child(
-                    run,
-                    plain,
-                    argv.into_iter().map(std::ffi::OsString::from).collect(),
-                    launch,
-                    relay_helper,
-                )?
-            } else {
-                run_plain(run, plain)?
+            let exit = match effigy_argv {
+                Some(argv) => run_effigy_child(run, plain, argv, launch, relay_helper)?,
+                None => run_plain(run, plain)?,
             };
             let streamed_live = helper && relay_helper && streams_output();
             if helper && !preflight.output_json && !relay_helper {
@@ -807,6 +976,123 @@ fn execute_step(
             ))
         }
     }
+}
+
+/// One step as a process to spawn.
+struct PreparedCommand {
+    /// The shell command, or the display form of `effigy_argv`.
+    command: String,
+    cwd: PathBuf,
+    overrides: Vec<(String, EnvOverride)>,
+    /// Set when the process is Effigy's own child.
+    effigy_argv: Option<Vec<std::ffi::OsString>>,
+}
+
+/// A task reference is prepared only for a `parallel` member; a sequential one
+/// runs inside this process.
+fn prepare_command(
+    action: StepAction,
+    preflight: &ExecutionPreflight,
+    selection: &TaskSelection<'_>,
+    root: &Path,
+    owner: (&str, &[String]),
+) -> Result<PreparedCommand, RunnerError> {
+    let (task_name, passthrough) = owner;
+    let mut overrides = Vec::new();
+    if matches!(
+        action,
+        StepAction::Rhai { .. } | StepAction::Helper { .. } | StepAction::Task(_)
+    ) {
+        overrides.push((
+            "EFFIGY_INTERNAL_SUPPRESS_HEADER".to_owned(),
+            EnvOverride::Plain("1".to_owned()),
+        ));
+    }
+    let rhai = matches!(action, StepAction::Rhai { .. });
+    let mut cwd = root.to_path_buf();
+    let mut argv = Vec::new();
+    let command = match action {
+        StepAction::Command(command) => command,
+        StepAction::Helper {
+            argv: resolved,
+            cwd: selected,
+            ..
+        } => {
+            argv = resolved;
+            cwd = selected;
+            format!("effigy {}", argv.join(" "))
+        }
+        StepAction::Task(child) => {
+            let child = child.preflight;
+            let StepAction::Helper {
+                argv: resolved,
+                cwd: selected,
+                ..
+            } = helper_step(
+                Some(child.resolved.resolved_root),
+                &child.invocation.name,
+                &child.invocation.args,
+                child.invocation_cwd,
+                false,
+            )?
+            else {
+                unreachable!("helper_step always builds a helper");
+            };
+            argv = resolved;
+            cwd = selected;
+            format!("effigy {}", argv.join(" "))
+        }
+        StepAction::Rhai { path } => {
+            argv = effigy_core::effigy_invocation::resolve_effigy_invocation_argv()
+                .map_err(RunnerError::Cwd)?;
+            let path = path.display().to_string();
+            argv.extend([
+                "script".to_owned(),
+                "run".to_owned(),
+                "--file".to_owned(),
+                path.clone(),
+                "--repo-root".to_owned(),
+                root.display().to_string(),
+                "--task-name".to_owned(),
+                task_name.to_owned(),
+            ]);
+            format!("script run {path}")
+        }
+        StepAction::Exec { .. } | StepAction::Parallel(_) | StepAction::Noop => {
+            return Err(RunnerError::task_invocation(format!(
+                "task `{task_name}` has a step that cannot run as its own process"
+            )));
+        }
+    };
+    if rhai {
+        // Rhai `args` must match what a run step's `{args}` template
+        // receives: Effigy consumes one leading `--` boundary flag of
+        // its own, and later `--` tokens stay the task's.
+        for (key, value) in [
+            (
+                "EFFIGY_RHAI_ARGS_JSON",
+                serde_json::to_string(effigy_tasks::command_passthrough_args(passthrough))
+                    .map_err(|error| RunnerError::task_invocation(error.to_string()))?,
+            ),
+            (
+                "EFFIGY_RHAI_CATALOG_ROOT",
+                selection.catalog.catalog_root.display().to_string(),
+            ),
+            (
+                "EFFIGY_RHAI_INVOCATION_CWD",
+                preflight.invocation_cwd.display().to_string(),
+            ),
+        ] {
+            overrides.push((key.to_owned(), EnvOverride::Plain(value)));
+        }
+    }
+    Ok(PreparedCommand {
+        command,
+        cwd,
+        overrides,
+        effigy_argv: (!argv.is_empty())
+            .then(|| argv.into_iter().map(std::ffi::OsString::from).collect()),
+    })
 }
 
 fn nested_exit(output: String, capture: bool) -> Result<StepExit, RunnerError> {
@@ -845,11 +1131,14 @@ enum StepAction {
     Exec {
         args: effigy_cli::ExecArgs,
         cwd: PathBuf,
+        /// The reference's own arguments, for running it as a child process.
+        reference_args: Vec<String>,
     },
     Rhai {
         path: PathBuf,
     },
     Noop,
+    Parallel(Box<parallel::ResolvedParallel>),
 }
 fn gates_startup(action: &StepAction, position: usize, total: usize) -> bool {
     position < total
@@ -865,6 +1154,10 @@ fn resolve_step_action(
     ancestors: &mut Vec<(PathBuf, String)>,
 ) -> Result<StepAction, RunnerError> {
     match step {
+        ManifestManagedRunStep::Parallel(group) => {
+            parallel::resolve(group, preflight, selection, passthrough, ancestors)
+                .map(|group| StepAction::Parallel(Box::new(group)))
+        }
         ManifestManagedRunStep::Command(command) => {
             if let Some(task_ref) = command
                 .strip_prefix("task:")
@@ -1056,7 +1349,11 @@ fn resolve_task_step(
             } else {
                 if let Command::Exec(args) = parsed {
                     if !crate::runner::container_runtime::inside_container_handoff() {
-                        return Ok(StepAction::Exec { args, cwd });
+                        return Ok(StepAction::Exec {
+                            args,
+                            cwd,
+                            reference_args: invocation.args,
+                        });
                     }
                     return helper_step(
                         args.repo_override.clone(),
@@ -1478,7 +1775,7 @@ mod tests {
         for &(reference, expected) in cases {
             let (parsed, cwd) = match resolve(reference) {
                 StepAction::Helper { argv, cwd, .. } => (parse_helper_argv(&argv), cwd),
-                StepAction::Exec { args, cwd } => (Command::Exec(args), cwd),
+                StepAction::Exec { args, cwd, .. } => (Command::Exec(args), cwd),
                 _ => panic!("expected builtin: {reference}"),
             };
             assert!(expected(&parsed), "{reference}: {parsed:?}");

@@ -6,10 +6,19 @@ use effigy_ui::encode_json;
 pub(super) use payload::task_run_payload;
 pub(in crate::runner) use payload::PlannedRuntimeTarget;
 
+use super::sequence_run::PlannedParallelGroup;
 use crate::runner::error::RunnerError;
 use effigy_cli::builtin_names::builtin_escape_spelling;
-use effigy_manifest::TaskSelection;
+use effigy_manifest::{ManifestTaskAdmission, TaskSelection};
 use effigy_tasks::TaskSelector;
+
+/// What the resolved plan adds to a selector's command.
+pub(super) struct PlannedExecution {
+    pub(super) runtime: Option<payload::PlannedRuntimeTarget>,
+    /// The class the run is admitted under, declared or from its members.
+    pub(super) admission: Option<ManifestTaskAdmission>,
+    pub(super) parallel: Vec<PlannedParallelGroup>,
+}
 
 pub(super) fn render_task_plan(
     output_json: bool,
@@ -17,15 +26,15 @@ pub(super) fn render_task_plan(
     cwd: &std::path::Path,
     command: &str,
     selection: &TaskSelection<'_>,
-    runtime: Option<&payload::PlannedRuntimeTarget>,
+    planned: &PlannedExecution,
 ) -> Result<String, RunnerError> {
     if output_json {
         return encode_task_run_json(&payload::task_plan_payload(
-            selector, cwd, command, selection, runtime,
+            selector, cwd, command, selection, planned,
         ));
     }
     Ok(render_task_plan_text(
-        selector, cwd, command, selection, runtime,
+        selector, cwd, command, selection, planned,
     ))
 }
 
@@ -34,7 +43,7 @@ fn render_task_plan_text(
     cwd: &std::path::Path,
     command: &str,
     selection: &TaskSelection<'_>,
-    runtime: Option<&payload::PlannedRuntimeTarget>,
+    planned: &PlannedExecution,
 ) -> String {
     let rendered_selector = selector
         .prefix
@@ -50,7 +59,7 @@ fn render_task_plan_text(
             selection.catalog.catalog_root.display()
         )
     };
-    let runtime_line = match runtime {
+    let runtime_line = match &planned.runtime {
         Some(payload::PlannedRuntimeTarget::Container {
             container,
             service,
@@ -65,11 +74,38 @@ fn render_task_plan_text(
         Some(payload::PlannedRuntimeTarget::Host) | None => String::new(),
     };
     format!(
-        "Selector: {rendered_selector}\nTask: {}\nCatalog: {catalog}\nCommand: {command}\nCwd: {}\n{runtime_line}{}",
+        "Selector: {rendered_selector}\nTask: {}\nCatalog: {catalog}\nCommand: {command}\nCwd: {}\n{runtime_line}{}{}",
         selector.task_name,
         cwd.display(),
+        parallel_notice(&planned.parallel),
         shadowed_builtin_notice(selector)
     )
+}
+
+/// One line per `parallel` step with its worker bound, then its members.
+fn parallel_notice(groups: &[PlannedParallelGroup]) -> String {
+    let mut notice = String::new();
+    for group in groups {
+        let host = group.host_concurrency.map_or_else(String::new, |host| {
+            format!(", EFFIGY_TASK_CONCURRENCY={host}")
+        });
+        notice.push_str(&format!(
+            "Parallel: step {}/{}, {} members, up to {} at a time (declared {}{host}), fail_fast {}\n",
+            group.index + 1,
+            group.total,
+            group.members.len(),
+            group.effective_concurrency,
+            group.concurrency,
+            group.fail_fast,
+        ));
+        for member in &group.members {
+            notice.push_str(&format!(
+                "  {}: {} {}\n",
+                member.label, member.kind, member.target
+            ));
+        }
+    }
+    notice
 }
 
 /// Name the explicit spelling that still reaches a built-in whose word a

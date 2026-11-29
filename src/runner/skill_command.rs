@@ -8,7 +8,8 @@ use effigy_execution::{
     TaskExecutionRequestBuilder,
 };
 use effigy_manifest::{
-    LoadedCatalog, ManifestManagedRun, ManifestManagedRunStep, ManifestTask, ManifestTaskRunIn,
+    LoadedCatalog, ManifestManagedRun, ManifestManagedRunStep, ManifestRunStepLeaf, ManifestTask,
+    ManifestTaskRunIn,
 };
 use effigy_routing::{load_isolated_catalog, select_catalog_and_task, TASK_MANIFEST_FILE};
 use serde_json::{json, Value};
@@ -387,8 +388,8 @@ fn validate_rhai_assets(
     let Some(ManifestManagedRun::Sequence(steps)) = task.run.as_ref() else {
         return Ok(());
     };
-    for step in steps {
-        let ManifestManagedRunStep::Step(step) = step else {
+    for leaf in steps.iter().flat_map(ManifestManagedRunStep::leaves) {
+        let ManifestRunStepLeaf::Step(step) = leaf else {
             continue;
         };
         let Some(raw_path) = step.rhai.as_deref() else {
@@ -443,9 +444,9 @@ fn referenced_tasks(task: &ManifestTask) -> Vec<&str> {
 }
 
 fn collect_step_task_refs<'a>(steps: &'a [ManifestManagedRunStep], out: &mut Vec<&'a str>) {
-    for step in steps {
-        match step {
-            ManifestManagedRunStep::Command(command) => {
+    for leaf in steps.iter().flat_map(ManifestManagedRunStep::leaves) {
+        match leaf {
+            ManifestRunStepLeaf::Command(command) => {
                 if let Some(task_ref) = command
                     .strip_prefix("task:")
                     .map(str::trim)
@@ -454,7 +455,7 @@ fn collect_step_task_refs<'a>(steps: &'a [ManifestManagedRunStep], out: &mut Vec
                     out.push(task_ref);
                 }
             }
-            ManifestManagedRunStep::Step(step) => {
+            ManifestRunStepLeaf::Step(step) => {
                 if let Some(task_ref) = step.task.as_deref() {
                     out.push(task_ref);
                 }

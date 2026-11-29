@@ -190,6 +190,7 @@ lifetime belongs to its invoking process/session even when it has no terminal.
 | Invocation or obligation | Class and owner |
 | --- | --- |
 | Local foreground task, sequence or test; all descendants local and terminal-bound | `Foreground`: in-memory lifecycle, checkout resource locks and one terminal row at settlement |
+| A task with an opt-in `parallel` step | `CheckoutDurable`; each member is a child run with its own custody and process group, waited on by one owner thread, and a task member's process is a run of its own |
 | `tasks qa-group run` (maintained or temporary group, with or without heavy members) | `CheckoutDurable`; contract [051](051-bounded-qa-groups-contract.md) requires a retained definition, member ledger, result and run-scoped logs after completion; member runs use the group's checkout journal |
 | `--run-id <key>` on a supported one-shot command | `CheckoutDurable`, even without `--detach`; idempotency, requests and logs need a journal |
 | `--detach`; managed session in TUI, attached text or `--headless`; environment-owned host sidecar | `CheckoutDurable`; detached supervisor and journal-backed sentinel. Existing managed-task refusal of `--run-id` is unchanged |

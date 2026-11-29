@@ -165,6 +165,15 @@ fn managed_process_setup_label(process: &ManagedProcessSpec) -> String {
 
 fn render_setup_step_preview(step: &ManifestManagedRunStep) -> String {
     match step {
+        ManifestManagedRunStep::Parallel(group) => format!(
+            "parallel [{}]",
+            group
+                .parallel
+                .iter()
+                .map(render_setup_step_preview)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         ManifestManagedRunStep::Command(command) => command.to_owned(),
         ManifestManagedRunStep::Step(table) => {
             let table = table.as_ref();

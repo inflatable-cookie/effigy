@@ -343,6 +343,17 @@ Run-array step fields:
 The former sequence dependency and retry policy keys are rejected with removal
 instructions; declaration order defines the sequence.
 
+To run independent steps together, opt in with a bounded
+[`parallel` step](020-dag-lock-policy-baseline.md#parallel-steps):
+
+```toml
+[tasks."qa:proofs"]
+run = [
+  "bun run build",
+  { parallel = [{ task = "proof:api" }, { task = "proof:web" }], concurrency = 2 },
+]
+```
+
 `[task_defaults]` (covered in §3) does not apply at the array-element level;
 it sets the default for whole tasks defined in the same manifest. Per-step
 overrides happen inline on the array entry itself.

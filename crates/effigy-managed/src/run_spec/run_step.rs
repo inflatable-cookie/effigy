@@ -23,6 +23,12 @@ pub fn resolve_task_run_step(
             }
         }
         ManifestManagedRunStep::Step(step) => resolve_table_task_run_step(step.as_ref(), context),
+        // A shell projection joins steps with `&&`, which would silently drop
+        // the declared concurrency and failure behaviour.
+        ManifestManagedRunStep::Parallel(_) => Err(ManagedError::task_invocation(format!(
+            "task `{}` declares a `parallel` step, which only `effigy <task>` can run; it cannot be flattened into a shell command here. Use `run = \"effigy <task>\"` instead of a task reference",
+            context.task_name
+        ))),
     }
 }
 

@@ -10,7 +10,7 @@ use effigy_manifest::task_runtime::ManifestRunStepEnv;
 use effigy_manifest::LoadedCatalog;
 use effigy_manifest::{
     ManifestCargoEnvMatchMode, ManifestEnvEntry, ManifestEnvFileDirective, ManifestManagedRun,
-    ManifestManagedRunStep, ManifestTestSuiteTeardownPolicy,
+    ManifestManagedRunStep, ManifestRunStepLeaf, ManifestTestSuiteTeardownPolicy,
 };
 use effigy_tasks::normalize_builtin_test_suite;
 
@@ -265,13 +265,16 @@ fn managed_run_has_nested_invocation(run: Option<&ManifestManagedRun>) -> bool {
     };
     match run {
         ManifestManagedRun::Command(_) => false,
-        ManifestManagedRun::Sequence(steps) => steps.iter().any(|step| match step {
-            ManifestManagedRunStep::Command(command) => command
-                .strip_prefix("task:")
-                .map(str::trim)
-                .is_some_and(|value| !value.is_empty()),
-            ManifestManagedRunStep::Step(table) => table.task.is_some(),
-        }),
+        ManifestManagedRun::Sequence(steps) => steps
+            .iter()
+            .flat_map(ManifestManagedRunStep::leaves)
+            .any(|leaf| match leaf {
+                ManifestRunStepLeaf::Command(command) => command
+                    .strip_prefix("task:")
+                    .map(str::trim)
+                    .is_some_and(|value| !value.is_empty()),
+                ManifestRunStepLeaf::Step(table) => table.task.is_some(),
+            }),
     }
 }
 
