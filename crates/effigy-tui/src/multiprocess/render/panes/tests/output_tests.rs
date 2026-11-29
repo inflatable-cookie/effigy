@@ -292,6 +292,27 @@ fn plain_follow_renders_history_above_u16_range_from_a_bounded_window() {
 }
 
 #[test]
+fn plain_follow_slices_a_single_line_past_the_u16_visual_offset_limit() {
+    let mut state = SessionState::new(vec!["plain".to_owned()], 40, 40, 500);
+    state.output_seen.insert("plain".to_owned(), true);
+    let mut line = "x".repeat(800_000);
+    line.push_str("LATEST");
+    state.logs.get_mut("plain").unwrap().push_back(LogEntry {
+        styles: None,
+        kind: LogEntryKind::Stdout,
+        line,
+    });
+
+    let view = build_active_view_model(&mut state, 5, 10, false);
+    assert!(view.max_offset > u16::MAX as usize);
+    assert_eq!(view.scroll_offset, view.max_offset);
+    assert_eq!(view.render_scroll_offset, 0);
+    let (rows, scrollbar) = render_view(&view, "plain");
+    assert!(rows[4].contains("LATEST"), "bottom row: {rows:?}");
+    assert_eq!(scrollbar[3], "█", "scrollbar: {scrollbar:?}");
+}
+
+#[test]
 fn shell_capture_cursor_tracks_the_visible_prompt_after_scrollback() {
     let mut state = SessionState::new(vec!["shell".to_owned()], 40, 40, 500);
     state.output_seen.insert("shell".to_owned(), true);

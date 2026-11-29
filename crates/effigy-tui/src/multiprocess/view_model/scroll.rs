@@ -4,9 +4,10 @@ use super::super::state::SessionState;
 use super::snapshot::ActiveSnapshot;
 use crate::multiprocess::render::panes::output::output_lines;
 use crate::terminal_text::{vt_screen_row_line, VtVisualLayout};
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
-use ratatui::text::Line;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span, StyledGrapheme};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use std::ops::Range;
 use std::time::Duration;
@@ -260,6 +261,130 @@ fn visual_line_count(line: &Line<'static>, width: u16) -> usize {
         .line_count(width.max(1))
 }
 
+fn wrapped_line_window(
+    line: &Line<'static>,
+    width: u16,
+    start_row: usize,
+    max_rows: usize,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let mut output = Vec::with_capacity(max_rows);
+    let mut row_index = 0usize;
+    let mut pending_line = Vec::<StyledGrapheme<'_>>::new();
+    let mut pending_word = Vec::<StyledGrapheme<'_>>::new();
+    let mut pending_whitespace = std::collections::VecDeque::<StyledGrapheme<'_>>::new();
+    let mut line_width = 0u16;
+    let mut word_width = 0u16;
+    let mut whitespace_width = 0u16;
+    let mut non_whitespace_previous = false;
+
+    for grapheme in line.styled_graphemes(Style::default()) {
+        let is_whitespace = grapheme.is_whitespace();
+        let symbol_width = grapheme.symbol.cell_width();
+        if symbol_width > width {
+            continue;
+        }
+
+        let word_found = non_whitespace_previous && is_whitespace;
+        let untrimmed_overflow = pending_line.is_empty()
+            && word_width
+                .saturating_add(whitespace_width)
+                .saturating_add(symbol_width)
+                > width;
+        if word_found || untrimmed_overflow {
+            pending_line.extend(pending_whitespace.drain(..));
+            line_width = line_width.saturating_add(whitespace_width);
+            pending_line.append(&mut pending_word);
+            line_width = line_width.saturating_add(word_width);
+            pending_whitespace.clear();
+            whitespace_width = 0;
+            word_width = 0;
+        }
+
+        let line_full = line_width >= width;
+        let pending_word_overflow = symbol_width > 0
+            && line_width
+                .saturating_add(whitespace_width)
+                .saturating_add(word_width)
+                >= width;
+        if line_full || pending_word_overflow {
+            let mut remaining_width = width.saturating_sub(line_width);
+            push_wrapped_line(
+                &mut output,
+                &mut row_index,
+                std::mem::take(&mut pending_line),
+                start_row,
+                max_rows,
+            );
+            line_width = 0;
+            while let Some(grapheme) = pending_whitespace.front() {
+                let whitespace_cell_width = grapheme.symbol.cell_width();
+                if whitespace_cell_width > remaining_width {
+                    break;
+                }
+                whitespace_width = whitespace_width.saturating_sub(whitespace_cell_width);
+                remaining_width = remaining_width.saturating_sub(whitespace_cell_width);
+                pending_whitespace.pop_front();
+            }
+            if is_whitespace && pending_whitespace.is_empty() {
+                continue;
+            }
+        }
+
+        if is_whitespace {
+            whitespace_width = whitespace_width.saturating_add(symbol_width);
+            pending_whitespace.push_back(grapheme);
+        } else {
+            word_width = word_width.saturating_add(symbol_width);
+            pending_word.push(grapheme);
+        }
+        non_whitespace_previous = !is_whitespace;
+    }
+
+    pending_line.extend(pending_whitespace.drain(..));
+    pending_line.append(&mut pending_word);
+    if !pending_line.is_empty() {
+        push_wrapped_line(
+            &mut output,
+            &mut row_index,
+            pending_line,
+            start_row,
+            max_rows,
+        );
+    } else if row_index == 0 {
+        push_wrapped_line(&mut output, &mut row_index, Vec::new(), start_row, max_rows);
+    }
+    output
+}
+
+fn push_wrapped_line(
+    output: &mut Vec<Line<'static>>,
+    row_index: &mut usize,
+    graphemes: Vec<StyledGrapheme<'_>>,
+    start_row: usize,
+    max_rows: usize,
+) {
+    if *row_index >= start_row && output.len() < max_rows {
+        let mut spans = Vec::<Span<'static>>::new();
+        let mut content = String::new();
+        let mut style = None;
+        for grapheme in graphemes {
+            if let Some(current_style) = style {
+                if current_style != grapheme.style {
+                    spans.push(Span::styled(std::mem::take(&mut content), current_style));
+                }
+            }
+            style = Some(grapheme.style);
+            content.push_str(grapheme.symbol);
+        }
+        if let Some(style) = style {
+            spans.push(Span::styled(content, style));
+        }
+        output.push(Line::from(spans));
+    }
+    *row_index = row_index.saturating_add(1);
+}
+
 fn build_plain_scroll_view(
     state: &mut SessionState,
     snapshot: &ActiveSnapshot,
@@ -280,14 +405,16 @@ fn build_plain_scroll_view(
     );
     let width = output_width.max(1).min(u16::MAX as usize) as u16;
     let visual_starts = line_starts(&lines, width);
-    let visual_line_count = visual_starts.last().copied().unwrap_or_default();
-    let max_offset = visual_line_count.saturating_sub(output_height);
+    let total_visual_lines = visual_starts.last().copied().unwrap_or_default();
+    let max_offset = total_visual_lines.saturating_sub(output_height);
     let clamped = if snapshot.is_follow {
         max_offset
     } else {
         snapshot.stored_offset.min(max_offset)
     };
-    let visible_end = clamped.saturating_add(output_height).min(visual_line_count);
+    let visible_end = clamped
+        .saturating_add(output_height)
+        .min(total_visual_lines);
     let metadata_lines = usize::from(snapshot.name != "shell");
     let mut window = RenderedWindow::default();
     append_window_segment(
@@ -305,6 +432,21 @@ fn build_plain_scroll_view(
         .first_line_start
         .map(|line_start| clamped.saturating_sub(line_start))
         .unwrap_or_default();
+    let mut render_scroll_offset = render_scroll_offset;
+    if render_scroll_offset > u16::MAX as usize {
+        if let Some(first_line) = window.lines.first() {
+            let remaining_rows = visual_line_count(first_line, width)
+                .saturating_sub(render_scroll_offset)
+                .min(output_height);
+            let mut bounded_lines =
+                wrapped_line_window(first_line, width, render_scroll_offset, remaining_rows);
+            if remaining_rows < output_height {
+                bounded_lines.extend(window.lines.iter().skip(1).cloned());
+            }
+            window.lines = bounded_lines;
+            render_scroll_offset = 0;
+        }
+    }
     state.set_scroll_offset_for(&snapshot.name, clamped);
     ViewScroll {
         logs: window.logs,

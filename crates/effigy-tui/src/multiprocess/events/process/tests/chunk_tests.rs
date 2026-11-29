@@ -95,3 +95,52 @@ fn live_chunks_update_cached_filled_vt_history_without_rebuilding_it() {
         cache.visual_line_measure_count() - initial_measure_count
     );
 }
+
+#[test]
+fn non_scrolling_update_preserves_repeated_vt_history_rows() {
+    use crate::multiprocess::view_model::build_active_view_model;
+
+    let mut state = state_with_vt_process("api");
+    let mut diagnostics = diagnostics();
+    let mut output = String::from("OLDEST-MARKER\r\n");
+    for _ in 0..2_999 {
+        output.push_str("same-row\r\n");
+    }
+    let initial = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some(output.into_bytes()),
+    );
+    handle_chunk_event(&initial, &mut state, &mut diagnostics, true);
+    let mut view = build_active_view_model(&mut state, 5, 80, true);
+    let max_offset = view.max_offset;
+    assert!(max_offset > 0);
+
+    state.set_follow_for("api", false);
+    state.set_scroll_offset_for("api", 0);
+    view = build_active_view_model(&mut state, 5, 80, true);
+    assert!(
+        view.active_logs
+            .iter()
+            .any(|entry| entry.line.contains("OLDEST-MARKER")),
+        "oldest row is present before the screen update"
+    );
+
+    let update = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some(b"\x1b[2000;1Hchanged".to_vec()),
+    );
+    handle_chunk_event(&update, &mut state, &mut diagnostics, true);
+    view = build_active_view_model(&mut state, 5, 80, true);
+
+    assert_eq!(view.max_offset, max_offset);
+    assert!(
+        view.active_logs
+            .iter()
+            .any(|entry| entry.line.contains("OLDEST-MARKER")),
+        "a write without a scrolling newline preserves the oldest history row"
+    );
+}

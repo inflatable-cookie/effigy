@@ -42,6 +42,7 @@ pub(crate) struct VtHistoryCache {
     screen_rows: u16,
     parser_cols: u16,
     scrollback_rows: usize,
+    pending_scroll_rows: usize,
     rows: Vec<VtRow>,
     layout_width: Option<u16>,
     layout: Option<VtVisualLayout>,
@@ -73,6 +74,23 @@ struct HistoryChanges {
 }
 
 impl VtHistoryCache {
+    pub(crate) fn process_chunk(&mut self, parser: &mut VtParser, chunk: &[u8]) {
+        let screen_rows = usize::from(parser.screen().size().0);
+        let mut segment_start = 0;
+        for (index, byte) in chunk.iter().enumerate() {
+            if *byte != b'\n' {
+                continue;
+            }
+            parser.process(&chunk[segment_start..index]);
+            if usize::from(parser.screen().cursor_position().0).saturating_add(1) >= screen_rows {
+                self.pending_scroll_rows = self.pending_scroll_rows.saturating_add(1);
+            }
+            parser.process(&chunk[index..=index]);
+            segment_start = index + 1;
+        }
+        parser.process(&chunk[segment_start..]);
+    }
+
     pub(crate) fn layout(&mut self, parser: &mut VtParser, width: u16) -> &VtVisualLayout {
         let width = width.max(1);
         let (screen_rows, parser_cols) = parser.screen().size();
@@ -123,6 +141,7 @@ impl VtHistoryCache {
             let (rows, _, _) = collect_vt_history_rows(parser);
             self.rows = rows;
             self.scrollback_rows = new_scrollback;
+            self.pending_scroll_rows = 0;
             self.layout_width = None;
             self.layout = None;
             #[cfg(test)]
@@ -140,38 +159,44 @@ impl VtHistoryCache {
             changed_rows: Vec::new(),
         };
         let new_screen = current_screen_rows(parser, screen_rows);
-        if new_scrollback > self.scrollback_rows {
-            let old_len = self.rows.len();
-            let new_len = new_scrollback.saturating_add(screen_rows);
-            for logical_row in old_len..new_len {
-                let scrollback =
-                    new_scrollback.saturating_sub(1 + logical_row.saturating_sub(screen_rows));
-                parser.screen_mut().set_scrollback(scrollback);
-                let row = vt_row(parser.screen(), (screen_rows - 1) as u16, None)
-                    .unwrap_or_else(empty_vt_row);
-                self.rows.push(row);
-                changes.changed_rows.push(logical_row);
+        let scroll_rows = self.pending_scroll_rows;
+        self.pending_scroll_rows = 0;
+        let scrolled_rows = scroll_rows.max(new_scrollback.saturating_sub(self.scrollback_rows));
+        let new_len = new_scrollback.saturating_add(screen_rows);
+        if new_scrollback == 0 && scrolled_rows > 0 {
+            self.rows = new_screen.clone();
+            changes.dropped_prefix = self.layout.as_ref().map_or(0, |layout| layout.lines.len());
+            changes.changed_rows.extend(0..self.rows.len());
+        } else if scrolled_rows > 0 {
+            if scrolled_rows > new_len {
+                let (rows, _, _) = collect_vt_history_rows(parser);
+                self.rows = rows;
+                self.scrollback_rows = new_scrollback;
+                self.layout_width = None;
+                self.layout = None;
+                #[cfg(test)]
+                {
+                    self.history_build_count += 1;
+                }
+                parser.screen_mut().set_scrollback(previous_scrollback);
+                return HistoryChanges {
+                    dropped_prefix: 0,
+                    changed_rows: Vec::new(),
+                };
+            }
+            let grew = new_scrollback.saturating_sub(self.scrollback_rows);
+            let dropped = scrolled_rows.saturating_sub(grew);
+            self.rows.drain(..dropped.min(self.rows.len()));
+            changes.dropped_prefix = dropped;
+            let first_new_row = new_len.saturating_sub(scrolled_rows);
+            for logical_row in first_new_row..new_len {
+                self.rows
+                    .push(history_row_at(parser, logical_row, new_scrollback));
+                changes.changed_rows.push(self.rows.len() - 1);
             }
             self.scrollback_rows = new_scrollback;
         } else {
-            let old_screen = self
-                .rows
-                .get(self.scrollback_rows..self.scrollback_rows.saturating_add(screen_rows))
-                .unwrap_or_default();
-            let shift = if self.scrollback_rows > 0 {
-                screen_shift(old_screen, &new_screen)
-            } else {
-                0
-            };
-            if shift > 0 {
-                self.rows.drain(..shift);
-                self.rows
-                    .extend(new_screen[screen_rows - shift..].iter().cloned());
-                changes.dropped_prefix = shift;
-                changes
-                    .changed_rows
-                    .extend(self.rows.len().saturating_sub(shift)..self.rows.len());
-            }
+            self.scrollback_rows = new_scrollback;
         }
 
         let screen_start = new_scrollback;
@@ -389,27 +414,16 @@ fn current_screen_rows(parser: &mut VtParser, screen_rows: usize) -> Vec<VtRow> 
     rows
 }
 
-fn screen_shift(old_screen: &[VtRow], new_screen: &[VtRow]) -> usize {
-    let rows = old_screen.len().min(new_screen.len());
-    if old_screen.len() == new_screen.len()
-        && old_screen
-            .iter()
-            .zip(new_screen)
-            .all(|(old, new)| same_vt_row(old, new))
-    {
-        return 0;
+fn history_row_at(parser: &mut VtParser, logical_row: usize, scrollback_rows: usize) -> VtRow {
+    let (screen_rows, _) = parser.screen().size();
+    let screen_rows = usize::from(screen_rows.max(1));
+    if logical_row < screen_rows {
+        parser.screen_mut().set_scrollback(scrollback_rows);
+        return vt_row(parser.screen(), logical_row as u16, None).unwrap_or_else(empty_vt_row);
     }
-    (1..=rows)
-        .rev()
-        .find(|shift| {
-            let overlap = rows.saturating_sub(shift.saturating_mul(2));
-            overlap > 0
-                && old_screen[*shift..*shift + overlap]
-                    .iter()
-                    .zip(&new_screen[..overlap])
-                    .all(|(old, new)| same_vt_row(old, new))
-        })
-        .unwrap_or_default()
+    let scrollback = scrollback_rows.saturating_sub(1 + logical_row.saturating_sub(screen_rows));
+    parser.screen_mut().set_scrollback(scrollback);
+    vt_row(parser.screen(), (screen_rows - 1) as u16, None).unwrap_or_else(empty_vt_row)
 }
 
 fn same_vt_row(left: &VtRow, right: &VtRow) -> bool {

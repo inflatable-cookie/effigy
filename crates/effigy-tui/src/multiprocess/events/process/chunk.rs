@@ -28,10 +28,14 @@ pub(super) fn handle_chunk_event_impl(
     let Some(chunk) = event_item.chunk.as_ref() else {
         return;
     };
-    let Some(parser) = state.vt_parser_mut_for(&event_item.process) else {
+    let Some(parser) = state.vt_parsers.get_mut(&event_item.process) else {
         return;
     };
-    parser.process(chunk);
+    if let Some(cache) = state.vt_history_cache.get_mut(&event_item.process) {
+        cache.process_chunk(parser, chunk);
+    } else {
+        parser.process(chunk);
+    }
     state.set_vt_saw_chunk_for(&event_item.process, true);
     record_chunk_diagnostics(event_item, diagnostics);
 }
