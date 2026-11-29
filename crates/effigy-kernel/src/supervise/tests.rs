@@ -31,6 +31,7 @@ fn cx() -> EffectContext {
     .effects()
     .unwrap()
 }
+
 fn cleanup(cx: &EffectContext) -> CleanupContext {
     // Generous: a loaded host can spend seconds on admission alone.
     cx.operation().cleanup(Duration::from_secs(60)).unwrap()
