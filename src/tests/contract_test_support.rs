@@ -460,8 +460,12 @@ pub(super) fn run_in_isolated_test_process(test_name: &str) -> bool {
     use effigy_test_support::process::FixtureCommandExt;
     use std::os::unix::process::CommandExt as _;
     const MARKER: &str = "EFFIGY_TEST_ISOLATED_CASE";
+    // Keep process-global environment and cwd fixtures out of the parent's
+    // process-group cleanup too: wait_with_output invokes `ps` after spawning
+    // the child, so releasing this lock at spawn can hide it from a temporary
+    // fixture PATH (or run cleanup from a temporary cwd).
+    let _environment = lock_test();
     let child = {
-        let _environment = lock_test();
         if std::env::var(MARKER).ok().as_deref() == Some(test_name) {
             return false;
         }
@@ -477,6 +481,7 @@ pub(super) fn run_in_isolated_test_process(test_name: &str) -> bool {
         // runner pipes occupying slot 10/11) above the kernel's handoff slot
         // before exec so slot-claiming proofs start with 3..=HANDOFF_FD free
         // without dropping inherited runner evidence.
+        // SAFETY: the pre-exec hook uses only fcntl and close on inherited FDs.
         unsafe {
             command.pre_exec(|| {
                 let first_free = effigy_kernel::custody::HANDOFF_FD + 1;
