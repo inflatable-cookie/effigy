@@ -108,7 +108,11 @@ fn open_wired_barge() -> Result<Option<Barge>, RunnerError> {
     let Some(probe) = barge_leases::classify_open_barge_result(Barge::open_read_only())? else {
         return Ok(None);
     };
-    for name in ["container-profiles.json", "container-leases"] {
+    for name in [
+        "container-profiles.json",
+        "container-leases",
+        "run-targets.json",
+    ] {
         let path = probe.state_dir().join(name);
         if path.try_exists().map_err(|error| {
             RunnerError::task_invocation(format!(
@@ -120,6 +124,205 @@ fn open_wired_barge() -> Result<Option<Barge>, RunnerError> {
         }
     }
     Ok(None)
+}
+
+/// Placement of the checkout's Linux artifact builder.
+pub(in crate::runner) enum BuilderPlacement {
+    Native,
+    Container(Reservation),
+}
+
+/// Resolve only local placement. The returned reservation joins the normal
+/// stack lifecycle so the retained builder and its label keep the same lease.
+pub(in crate::runner) fn resolve_builder(
+    policy: &EffectiveContainerPolicy,
+    triple: &str,
+    command: &[String],
+) -> Result<Option<BuilderPlacement>, RunnerError> {
+    use barge::run::{
+        Capabilities, DenyReason, Fallback, PlatformConstraint, Resolution, RunPreview, RunRequest,
+        RunSource,
+    };
+
+    let Some(barge) = open_wired_barge()? else {
+        return Ok(None);
+    };
+    let targets = barge.state_dir().join("run-targets.json");
+    if !targets.try_exists().map_err(|error| {
+        RunnerError::task_invocation(format!("cannot inspect Barge run targets: {error}"))
+    })? {
+        return Ok(None);
+    }
+    let arch = triple.split('-').next().unwrap_or_default();
+    let checkout = effigy_core::worktree_scope::checkout_root(&policy.repo_root);
+    let owner = barge_leases::resolve_container_owner(&barge, &checkout)?;
+    let request = RunRequest {
+        platform: PlatformConstraint::Exact {
+            os: "linux".into(),
+            arch: arch.into(),
+        },
+        needs: Capabilities::default(),
+        source: RunSource {
+            repo: String::new(),
+            base: String::new(),
+            tree: String::new(),
+            bundle: None,
+            patch: None,
+        },
+        command: command.to_vec(),
+        env: Default::default(),
+        budget: Duration::from_secs(3600),
+        fallback: Fallback::LocalOnly,
+        container_project: Some(policy.project_name.clone()),
+        owner: owner.clone(),
+    };
+    let before = barge
+        .container_status()
+        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
+    // A retained stack outlives the resolving process. A new run_resolve
+    // lease is hold-ended, so first reserve an unheld persistent slot for the
+    // supported profile; resolution then adopts and holds that same slot.
+    // Preview is advisory: resolve still decides placement, and a reservation
+    // this call made is returned if that decision changes.
+    let preview = barge.run_preview(&request).map_err(|error| {
+        RunnerError::task_invocation(format!("Barge builder preview failed: {error}"))
+    })?;
+    if matches!(&preview, RunPreview::LocalContainer { profile } if profile == "effigy-release")
+        && before.iter().any(|lease| {
+            lease.profile == policy.profile
+                && lease.project == policy.project_name
+                && lease.ended.is_some()
+        })
+    {
+        return Err(RunnerError::task_invocation(
+            "the existing Barge builder lease has ended; stop its retained stack with `effigy container down linux-release` before retrying placement",
+        ));
+    }
+    let mut created = None;
+    if matches!(&preview, RunPreview::LocalContainer { profile } if profile == "effigy-release")
+        && !before
+            .iter()
+            .any(|lease| lease.profile == policy.profile && lease.project == policy.project_name)
+    {
+        let persistent = ContainerLeaseRequest {
+            profile: policy.profile.clone(),
+            project: policy.project_name.clone(),
+            owner: owner.clone(),
+            class: barge::container::ContainerClass::Worker,
+            hold: false,
+            wait: Some(barge_leases::lease_wait_budget_for(None)?),
+        };
+        match barge.container_lease(&persistent).map_err(|error| {
+            RunnerError::task_invocation(format!("Barge builder reservation failed: {error}"))
+        })? {
+            ContainerLeaseOutcome::Leased(lease) => created = Some(lease.id().to_owned()),
+            ContainerLeaseOutcome::Full {
+                profile,
+                max,
+                active,
+            } => {
+                return Err(RunnerError::task_invocation(format!(
+                    "profile `{profile}` is full ({active}/{max} in use)"
+                )))
+            }
+            ContainerLeaseOutcome::NotManaged => {
+                return Err(RunnerError::task_invocation(
+                    "Barge builder profile is no longer managed",
+                ))
+            }
+        }
+    }
+    let resolution = barge.run_resolve(
+        &request,
+        Some(barge_leases::lease_wait_budget_for(None)?),
+        &mut |_| {},
+    );
+    let resolution = match resolution {
+        Ok(resolution) => resolution,
+        Err(error) => {
+            if let Some(id) = &created {
+                barge.container_return(id).map_err(|return_error| RunnerError::task_invocation(format!("Barge builder placement failed: {error}; cannot return reservation `{id}`: {return_error}")))?;
+            }
+            return Err(RunnerError::task_invocation(format!(
+                "Barge builder placement failed: {error}"
+            )));
+        }
+    };
+    let selected_id = match &resolution {
+        Resolution::LocalContainer { lease } => Some(lease.id()),
+        _ => None,
+    };
+    if let Some(id) = &created {
+        if selected_id != Some(id.as_str()) {
+            barge.container_return(id).map_err(|error| {
+                RunnerError::task_invocation(format!(
+                    "cannot return unused builder reservation `{id}`: {error}"
+                ))
+            })?;
+        }
+    }
+    match resolution {
+        Resolution::LocalNative => Ok(Some(BuilderPlacement::Native)),
+        Resolution::LocalContainer { lease } => {
+            let fresh = !before.iter().any(|existing| existing.id == lease.id());
+            if lease.profile() != "effigy-release" {
+                let profile = lease.profile().to_owned();
+                let id = lease.id().to_owned();
+                drop(lease);
+                if fresh {
+                    barge.container_return(&id).map_err(|error| {
+                        RunnerError::task_invocation(format!(
+                            "cannot return unsupported profile lease `{id}`: {error}"
+                        ))
+                    })?;
+                }
+                return Err(RunnerError::task_invocation(format!("Barge selected profile `{profile}`; only the managed `effigy-release` Colima builder profile is supported")));
+            }
+            let reservation = Reservation {
+                request: ContainerLeaseRequest {
+                    profile: policy.profile.clone(),
+                    project: policy.project_name.clone(),
+                    owner,
+                    class: barge::container::ContainerClass::Worker,
+                    hold: true,
+                    wait: None,
+                },
+                id: lease.id().to_owned(),
+                fresh,
+                borrowed: false,
+            };
+            keep(policy, lease);
+            if let Err(error) = label_renders(policy, Some(&reservation.id)) {
+                reservation.settle_resolved_failure(policy);
+                release_hold(policy);
+                return Err(error);
+            }
+            Ok(Some(BuilderPlacement::Container(reservation)))
+        }
+        Resolution::Denied { reason } => {
+            let detail = match reason {
+                DenyReason::NoMatchingPlatform => "no matching local platform".to_owned(),
+                DenyReason::UnmetCapability => {
+                    "local capabilities do not meet the request".to_owned()
+                }
+                DenyReason::ProfileFull {
+                    profile,
+                    max,
+                    active,
+                } => format!("profile `{profile}` is full ({active}/{max} in use)"),
+                DenyReason::NoDisplayAvailable { .. } => "no local display is available".to_owned(),
+                DenyReason::FallbackForbidden => "local placement is forbidden".to_owned(),
+                DenyReason::MachinesFull => "machine capacity is full".to_owned(),
+                DenyReason::MachinesHeld => "machines are held".to_owned(),
+            };
+            Err(RunnerError::task_invocation(format!(
+                "Barge local builder placement denied: {detail}"
+            )))
+        }
+        _ => Err(RunnerError::task_invocation(
+            "Barge returned an unexpected non-local builder placement",
+        )),
+    }
 }
 
 #[cfg(not(test))]
@@ -240,6 +443,14 @@ fn keep(policy: &EffectiveContainerPolicy, lease: ContainerLease) {
 }
 
 impl Reservation {
+    /// A resolution may adopt a reservation owned by an existing stack. Only
+    /// a fresh reservation may be settled when this attempt fails.
+    pub(in crate::runner) fn settle_resolved_failure(&self, policy: &EffectiveContainerPolicy) {
+        if self.fresh {
+            self.settle_failed(policy, true);
+        }
+    }
+
     /// After a failed bring-up, free the slot at once unless the stack still
     /// runs. `applied` is whether Compose may have changed anything.
     pub(in crate::runner) fn settle_failed(

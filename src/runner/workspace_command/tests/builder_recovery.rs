@@ -217,7 +217,7 @@ if cmd == 'exec':
                 (cwd / 'cwd').symlink_to(state / 'build-tree')
         status = os.spawnve(os.P_WAIT, '/bin/sh', ['/bin/sh', '-lc', resolved], os.environ)
         sys.exit(status)
-    if not all(part in script for part in ['cargo build --release --bin effigy --target ', 'CARGO_BUILD_JOBS=1', 'cd /workspace', 'EFFIGY_ACTIVE_VERSION=', '/var/tmp/effigy-artifact-build']): sys.exit(26)
+    if not all(part in script for part in ['cargo build --release --bin effigy --target ', 'CARGO_BUILD_JOBS=1', 'EFFIGY_ARTIFACT_SOURCE:-/workspace', 'EFFIGY_ACTIVE_VERSION=', '/var/tmp/effigy-artifact-build']): sys.exit(26)
     (state / 'build-effect').write_text('verified current-source build')
     with (state / 'builds').open('a') as f: f.write('build\n')
     (state / 'build-source').write_text(bound)
@@ -3259,6 +3259,205 @@ fn builder_barge(fixture: &Fixture, max: u32) -> (EnvGuard, barge::Barge) {
     )
     .unwrap();
     (env, account)
+}
+
+fn non_native_linux_triple() -> &'static str {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "aarch64-unknown-linux-gnu"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    }
+}
+
+#[test]
+fn workspace_command_barge_local_placement_adopts_checkout_and_skips_remote() {
+    use crate::runner::container_command::barge_lifecycle::{self, BuilderPlacement};
+    let _lock = crate::contract_test_support::lock_test();
+    let fixture = Fixture::new(false, false, "docker");
+    let (_env, account) = builder_barge(&fixture, 1);
+    let command = vec!["sh".to_owned()];
+    assert!(
+        barge_lifecycle::resolve_builder(&fixture.policy, non_native_linux_triple(), &command)
+            .unwrap()
+            .is_none()
+    );
+    std::fs::write(account.state_dir().join("run-targets.json"), json!({
+        "local_container": [{"profile": "effigy-release", "platforms": ["linux-x86_64", "linux-arm64"]}],
+        "remote": [{"machine": "remote-builder", "platform": "linux-x86_64", "max": 1}]
+    }).to_string()).unwrap();
+    let first =
+        barge_lifecycle::resolve_builder(&fixture.policy, non_native_linux_triple(), &command)
+            .unwrap();
+    assert!(matches!(first, Some(BuilderPlacement::Container(_))));
+    let lease = account.container_status().unwrap().pop().unwrap();
+    assert_eq!(lease.project, fixture.policy.project_name);
+    assert_eq!(lease.profile, "effigy-release");
+    // Drop the held handle but keep the retained stack's reservation, as a
+    // completed build does. The next resolve must adopt the same slot.
+    barge_lifecycle::release_hold(&fixture.policy);
+    let second =
+        barge_lifecycle::resolve_builder(&fixture.policy, non_native_linux_triple(), &command)
+            .unwrap();
+    assert!(matches!(second, Some(BuilderPlacement::Container(_))));
+    let leases = account.container_status().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].id, lease.id);
+    assert!(account.machine_status().unwrap().leases.is_empty());
+    barge_lifecycle::release_hold(&fixture.policy);
+    account.container_return(&lease.id).unwrap();
+}
+
+#[test]
+fn workspace_command_barge_resolved_builder_builds_and_reuses_its_lease() {
+    let _lock = crate::contract_test_support::lock_test();
+    let fixture = Fixture::new(false, false, "docker");
+    let (_env, account) = builder_barge(&fixture, 1);
+    let _target = EnvGuard::set_many(&[(
+        "EFFIGY_LINUX_RELEASE_TRIPLE",
+        Some(non_native_linux_triple().to_owned()),
+    )]);
+    std::fs::write(account.state_dir().join("run-targets.json"), json!({"local_container": [{"profile": "effigy-release", "platforms": ["linux-x86_64", "linux-arm64"]}]}).to_string()).unwrap();
+    fixture.task().expect("fresh resolved builder");
+    let first = account.container_status().unwrap().pop().unwrap();
+    assert!(first.ended.is_none(), "the retained reservation stays live");
+    fixture.task().expect("adopted resolved builder");
+    let leases = account.container_status().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].id, first.id);
+    assert_builder_effects(&fixture, 1, 2, "resolved builder reuse");
+}
+
+#[test]
+fn workspace_command_barge_rejects_unknown_profile_and_returns_fresh_lease() {
+    use crate::runner::container_command::barge_lifecycle;
+    let _lock = crate::contract_test_support::lock_test();
+    let fixture = Fixture::new(false, false, "docker");
+    let (_env, account) = builder_barge(&fixture, 1);
+    std::fs::write(
+        account.state_dir().join("container-profiles.json"),
+        json!({"profiles": [{"name": "apple-container", "max": 1}]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(account.state_dir().join("run-targets.json"), json!({"local_container": [{"profile": "apple-container", "platforms": ["linux-x86_64", "linux-arm64"]}]}).to_string()).unwrap();
+    let error = match barge_lifecycle::resolve_builder(
+        &fixture.policy,
+        non_native_linux_triple(),
+        &["sh".into()],
+    ) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("unknown profile must be refused"),
+    };
+    assert!(
+        error.contains("apple-container") && error.contains("effigy-release"),
+        "{error}"
+    );
+    assert!(account.container_status().unwrap().is_empty());
+    assert_no_builder_effects(&fixture, "unknown profile");
+}
+
+#[test]
+fn workspace_command_barge_keeps_ended_retained_lease_until_stack_stops() {
+    use crate::runner::container_command::barge_lifecycle;
+    use barge::container::{
+        ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerOwner,
+    };
+    let _lock = crate::contract_test_support::lock_test();
+    let fixture = Fixture::new(false, false, "docker");
+    let (_env, account) = builder_barge(&fixture, 1);
+    std::fs::write(account.state_dir().join("run-targets.json"), json!({"local_container": [{"profile": "effigy-release", "platforms": ["linux-x86_64", "linux-arm64"]}]}).to_string()).unwrap();
+    let outcome = account
+        .container_lease(&ContainerLeaseRequest {
+            profile: "effigy-release".into(),
+            project: fixture.policy.project_name.clone(),
+            owner: ContainerOwner::Checkout(fixture.root.clone()),
+            class: ContainerClass::Worker,
+            hold: true,
+            wait: None,
+        })
+        .unwrap();
+    let ContainerLeaseOutcome::Leased(lease) = outcome else {
+        panic!("fixture lease")
+    };
+    let id = lease.id().to_owned();
+    drop(lease);
+    let error = match barge_lifecycle::resolve_builder(
+        &fixture.policy,
+        non_native_linux_triple(),
+        &["sh".into()],
+    ) {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("ended lease requires teardown"),
+    };
+    assert!(error.contains("container down linux-release"), "{error}");
+    assert_eq!(account.container_status().unwrap()[0].id, id);
+    assert_no_builder_effects(&fixture, "ended lease");
+    account.container_return(&id).unwrap();
+}
+
+#[test]
+fn workspace_command_native_builder_publishes_only_verified_output() {
+    use crate::runner::container_command::workspace_artifact_builder::build_native;
+    let _lock = crate::contract_test_support::lock_test();
+    let fixture = Fixture::new(false, false, "docker");
+    let triple = "x86_64-unknown-linux-gnu";
+    let script = format!(
+        r#"set -eu
+release="$EFFIGY_ARTIFACT_BUILD_TREE/target/{triple}/release"
+mkdir -p "$release"
+printf 'native artifact' > "$release/effigy"
+printf '%s\n' "$EFFIGY_RECOVERY_VERSION" > "$release/effigy.active-version"
+digest=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$release/effigy")
+printf 'release_triple={triple}\nsha256=%s\n' "$digest" > "$release/effigy.receipt"
+"#
+    );
+    build_native(
+        &fixture.root,
+        &["sh".into(), "-c".into(), script.clone()],
+        triple,
+        &|| Ok(()),
+    )
+    .expect("native fixture builds");
+    let artifact = fixture
+        .root
+        .join(".effigy/linux-release/artifacts/effigy-x86_64-unknown-linux-gnu");
+    assert_eq!(std::fs::read(&artifact).unwrap(), b"native artifact");
+    assert_no_builder_effects(&fixture, "native build");
+    let failure = build_native(
+        &fixture.root,
+        &["sh".into(), "-c".into(), "exit 7".into()],
+        triple,
+        &|| Ok(()),
+    );
+    assert!(failure.is_err());
+    assert_eq!(std::fs::read(&artifact).unwrap(), b"native artifact");
+    let interrupted = build_native(
+        &fixture.root,
+        &["sh".into(), "-c".into(), script],
+        triple,
+        &|| {
+            Err(crate::runner::error::RunnerError::task_invocation(
+                "interrupted",
+            ))
+        },
+    );
+    assert!(interrupted.is_err());
+    assert_eq!(std::fs::read(&artifact).unwrap(), b"native artifact");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workspace_command_barge_selects_matching_native_linux() {
+    use crate::runner::container_command::barge_lifecycle::{self, BuilderPlacement};
+    let _lock = crate::contract_test_support::lock_test();
+    let fixture = Fixture::new(false, false, "docker");
+    let (_env, account) = builder_barge(&fixture, 1);
+    std::fs::write(account.state_dir().join("run-targets.json"), "{}").unwrap();
+    let triple = format!("{}-unknown-linux-gnu", std::env::consts::ARCH);
+    assert!(matches!(
+        barge_lifecycle::resolve_builder(&fixture.policy, &triple, &["sh".into()]).unwrap(),
+        Some(BuilderPlacement::Native)
+    ));
+    assert!(account.container_status().unwrap().is_empty());
 }
 
 #[test]
