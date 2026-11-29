@@ -1,1 +1,1 @@
-Automated runs no longer block on the gateway reload prompt when they inherit a terminal; prompt opt-outs and admission-hook runs keep the running gateway and point to `effigy gateway restart`.
+Automated runs no longer block on gateway or Colima prompts when they inherit a terminal; they keep the gateway running and defer Colima profile migration until an interactive start.

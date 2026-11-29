@@ -60,6 +60,33 @@ use crate::theme::{is_ci_environment, resolve_color_enabled, OutputMode};
 /// waits and a nested banner (effigy#729).
 pub const MANAGED_PANE_ENV: &str = "EFFIGY_MANAGED_PANE";
 
+/// Whether this process may ask an interactive question.
+///
+/// Explicit prompt opt-outs and orchestrator admission hooks suppress prompts
+/// even when the process inherits a terminal.
+pub fn interactive_prompt_allowed() -> bool {
+    interactive_prompt_allowed_from_env(
+        std::env::var("EFFIGY_NO_PROMPT").ok().as_deref(),
+        std::env::var("EFFIGY_NON_INTERACTIVE").ok().as_deref(),
+        std::env::var_os("EFFIGY_ADMISSION_HOOK").is_some(),
+    )
+}
+
+fn interactive_prompt_allowed_from_env(
+    no_prompt: Option<&str>,
+    non_interactive: Option<&str>,
+    admission_hook_set: bool,
+) -> bool {
+    let is_truthy = |value: Option<&str>| {
+        value.is_some_and(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        })
+    };
+
+    !is_truthy(no_prompt) && !is_truthy(non_interactive) && !admission_hook_set
+}
+
 /// The first spelling of [`MANAGED_PANE_ENV`]. No longer written, still
 /// honoured: an invocation already carrying it is inside a pane either way.
 pub const LEGACY_MANAGED_PANE_ENV: &str = "EFFIGY_INTERNAL_MANAGED_PANE";

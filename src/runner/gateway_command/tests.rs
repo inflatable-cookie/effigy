@@ -2815,7 +2815,7 @@ fn gateway_reload_answers_default_to_reloading_and_keep_everything_else() {
 #[test]
 fn only_an_interactive_person_is_asked_to_reload_the_gateway() {
     assert!(gateway_reload_may_prompt(
-        false, true, true, false, false, false, false
+        false, true, true, false, false, false, false, true
     ));
     for (output_json, stdin_tty, stderr_tty, ci, test_harness, fixture, managed_pane) in [
         (true, true, true, false, false, false, false),
@@ -2835,6 +2835,7 @@ fn only_an_interactive_person_is_asked_to_reload_the_gateway() {
                 test_harness,
                 fixture,
                 managed_pane,
+                true,
             ),
             "json={output_json} stdin={stdin_tty} stderr={stderr_tty} ci={ci} test={test_harness} fixture={fixture} managed_pane={managed_pane}"
         );
@@ -2847,11 +2848,15 @@ fn only_an_interactive_person_is_asked_to_reload_the_gateway() {
 #[test]
 fn a_managed_start_never_prompts_in_a_json_run_on_a_terminal() {
     assert!(
-        !managed_gateway_reload_interactive_with(true, true, true, false, false, false, false),
+        !managed_gateway_reload_interactive_with(
+            true, true, true, false, false, false, false, true
+        ),
         "a terminal `--json` run must never be asked"
     );
     assert!(
-        managed_gateway_reload_interactive_with(false, true, true, false, false, false, false),
+        managed_gateway_reload_interactive_with(
+            false, true, true, false, false, false, false, true
+        ),
         "a person at a plain terminal is asked"
     );
     for (output_json, stdin_tty, stderr_tty, ci, test_harness, fixture, managed_pane) in [
@@ -2870,7 +2875,8 @@ fn a_managed_start_never_prompts_in_a_json_run_on_a_terminal() {
                 ci,
                 test_harness,
                 fixture,
-                managed_pane
+                managed_pane,
+                true
             ),
             "json={output_json} stdin={stdin_tty} stderr={stderr_tty} ci={ci} test={test_harness} fixture={fixture} managed_pane={managed_pane}"
         );
@@ -2878,30 +2884,31 @@ fn a_managed_start_never_prompts_in_a_json_run_on_a_terminal() {
 }
 
 #[test]
-fn managed_gateway_reload_suppresses_prompts_for_automation_environment() {
-    let _lock = crate::contract_test_support::lock_test();
-    for (no_prompt, non_interactive, admission_hook) in [
-        (Some("1"), None, None),
-        (None, Some("1"), None),
-        (None, None, Some("agent")),
+fn managed_gateway_reload_suppresses_prompts_when_shared_policy_denies_them() {
+    for policy_reason in [
+        "EFFIGY_NO_PROMPT=1",
+        "EFFIGY_NON_INTERACTIVE=1",
+        "EFFIGY_ADMISSION_HOOK is set",
     ] {
-        let _env = crate::contract_test_support::EnvGuard::set_many(&[
-            ("EFFIGY_NO_PROMPT", no_prompt.map(str::to_owned)),
-            ("EFFIGY_NON_INTERACTIVE", non_interactive.map(str::to_owned)),
-            ("EFFIGY_ADMISSION_HOOK", admission_hook.map(str::to_owned)),
-        ]);
+        let warning =
+            gateway_build_mismatch_warning(Some("running-build")).expect("mismatched builds warn");
         assert!(
-            !managed_gateway_reload_interactive_with(false, true, true, false, false, false, false),
-            "automated callers with a PTY must not be prompted"
+            warning.contains("effigy gateway restart"),
+            "the warning names the manual restart action: {warning}"
+        );
+        assert!(
+            !managed_gateway_reload_interactive_with(
+                false, true, true, false, false, false, false, false
+            ),
+            "{policy_reason} must suppress prompts despite a PTY"
         );
         assert_eq!(
             settle_outdated_gateway(
                 "running-build",
                 "current-build",
-                "[gateway] another build is available; run `effigy gateway restart` when ready"
-                    .to_owned(),
+                warning,
                 managed_gateway_reload_interactive_with(
-                    false, true, true, false, false, false, false
+                    false, true, true, false, false, false, false, false
                 ),
                 |_, _| panic!("automated callers must never prompt"),
                 || panic!("automated callers must never reload"),

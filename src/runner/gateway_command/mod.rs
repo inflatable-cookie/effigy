@@ -433,8 +433,9 @@ fn gateway_reload_may_prompt(
     test_harness: bool,
     fixture: bool,
     in_managed_pane: bool,
+    prompt_allowed: bool,
 ) -> bool {
-    super::interactive_prompt_allowed(false)
+    prompt_allowed
         && !output_json
         && !ci
         && !in_managed_pane
@@ -454,6 +455,7 @@ fn gateway_reload_interactive(output_json: bool) -> bool {
         gateway_process_is_test_harness(),
         gateway_process_is_fixture(),
         effigy_ui::steps::in_managed_pane(),
+        effigy_ui::steps::interactive_prompt_allowed(),
     )
 }
 
@@ -471,6 +473,7 @@ fn managed_gateway_reload_interactive() -> bool {
         gateway_process_is_test_harness(),
         gateway_process_is_fixture(),
         effigy_ui::steps::in_managed_pane(),
+        effigy_ui::steps::interactive_prompt_allowed(),
     )
 }
 
@@ -484,6 +487,7 @@ fn managed_gateway_reload_interactive_with(
     test_harness: bool,
     fixture: bool,
     in_managed_pane: bool,
+    prompt_allowed: bool,
 ) -> bool {
     gateway_reload_may_prompt(
         json_output,
@@ -493,6 +497,7 @@ fn managed_gateway_reload_interactive_with(
         test_harness,
         fixture,
         in_managed_pane,
+        prompt_allowed,
     )
 }
 

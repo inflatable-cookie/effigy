@@ -4,6 +4,27 @@
 use super::*;
 use std::path::Path;
 
+#[test]
+fn interactive_prompt_policy_suppresses_opt_out_and_admission_environments() {
+    assert!(interactive_prompt_allowed_from_env(None, None, false));
+    for (no_prompt, non_interactive, admission_hook_set) in [
+        (Some("1"), None, false),
+        (None, Some("1"), false),
+        (None, None, true),
+    ] {
+        assert!(!interactive_prompt_allowed_from_env(
+            no_prompt,
+            non_interactive,
+            admission_hook_set,
+        ));
+    }
+    assert!(interactive_prompt_allowed_from_env(
+        Some("0"),
+        Some("false"),
+        false
+    ));
+}
+
 #[derive(Clone, Default)]
 struct Buffer(Arc<Mutex<Vec<u8>>>);
 

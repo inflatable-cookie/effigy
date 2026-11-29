@@ -64,6 +64,8 @@ pub fn colima_advice_mode() -> ColimaAdviceMode {
         std::env::args_os().any(|arg| arg == "--json"),
         std::env::var_os("CI").is_some(),
         effigy_ui::steps::in_managed_pane(),
+        !std::env::args_os().any(|arg| arg == "--no-prompt")
+            && effigy_ui::steps::interactive_prompt_allowed(),
     )
 }
 
@@ -73,8 +75,15 @@ fn advice_mode_for_caller(
     json_output: bool,
     in_ci: bool,
     in_managed_pane: bool,
+    prompt_allowed: bool,
 ) -> ColimaAdviceMode {
-    if stdin_is_terminal && stdout_is_terminal && !json_output && !in_ci && !in_managed_pane {
+    if stdin_is_terminal
+        && stdout_is_terminal
+        && !json_output
+        && !in_ci
+        && !in_managed_pane
+        && prompt_allowed
+    {
         ColimaAdviceMode::Interactive
     } else {
         ColimaAdviceMode::Automated
@@ -2265,18 +2274,21 @@ mod tests {
     #[test]
     fn colima_recovery_advice_matches_interactive_and_automated_callers() {
         assert_eq!(
-            advice_mode_for_caller(true, true, false, false, false),
+            advice_mode_for_caller(true, true, false, false, false, true),
             ColimaAdviceMode::Interactive
         );
         for signals in [
-            (false, true, false, false, false),
-            (true, false, false, false, false),
-            (true, true, true, false, false),
-            (true, true, false, true, false),
-            (true, true, false, false, true),
+            (false, true, false, false, false, true),
+            (true, false, false, false, false, true),
+            (true, true, true, false, false, true),
+            (true, true, false, true, false, true),
+            (true, true, false, false, true, true),
+            (true, true, false, false, false, false),
         ] {
             assert_eq!(
-                advice_mode_for_caller(signals.0, signals.1, signals.2, signals.3, signals.4),
+                advice_mode_for_caller(
+                    signals.0, signals.1, signals.2, signals.3, signals.4, signals.5,
+                ),
                 ColimaAdviceMode::Automated
             );
         }
@@ -3352,7 +3364,7 @@ esac
     }
 
     #[test]
-    fn automated_running_profile_never_stops_or_edits_mount_inotify() {
+    fn pty_opt_out_defers_running_profile_mount_inotify_migration() {
         let _lock = crate::test_env_lock();
         let fixture = ManagedProfileFixture::new();
         fixture.state("listed");
@@ -3364,9 +3376,9 @@ esac
         let report = ensure_colima_running_report_with_advice_mode(
             &policy,
             &fixture.root,
-            ColimaAdviceMode::Automated,
+            advice_mode_for_caller(true, true, false, false, false, false),
         )
-        .expect("automated mode must reuse profile");
+        .expect("a PTY opt-out must reuse the profile without migration");
 
         assert!(!report.started);
         assert!(!report.profile_created_or_restarted);

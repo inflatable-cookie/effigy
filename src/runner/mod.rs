@@ -84,57 +84,7 @@ pub use error::RunnerError;
 /// Explicit no-prompt settings and orchestrated runs suppress terminal prompts
 /// even when an agent happens to inherit a PTY.
 pub(in crate::runner) fn interactive_prompt_allowed(no_prompt_flag: bool) -> bool {
-    interactive_prompt_allowed_with(
-        no_prompt_flag,
-        std::env::var("EFFIGY_NO_PROMPT").ok().as_deref(),
-        std::env::var("EFFIGY_NON_INTERACTIVE").ok().as_deref(),
-        std::env::var_os("EFFIGY_ADMISSION_HOOK").is_some(),
-    )
-}
-
-fn interactive_prompt_allowed_with(
-    no_prompt_flag: bool,
-    no_prompt_env: Option<&str>,
-    non_interactive_env: Option<&str>,
-    admission_hook_set: bool,
-) -> bool {
-    let truthy = |value: Option<&str>| {
-        value.is_some_and(|value| {
-            let value = value.trim();
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        })
-    };
-
-    !no_prompt_flag && !truthy(no_prompt_env) && !truthy(non_interactive_env) && !admission_hook_set
-}
-
-#[cfg(test)]
-mod interactive_prompt_tests {
-    use super::interactive_prompt_allowed_with;
-
-    #[test]
-    fn interactive_prompts_respect_opt_out_environment_and_cli_flag() {
-        assert!(interactive_prompt_allowed_with(false, None, None, false));
-        for (no_prompt_env, non_interactive_env, admission_hook_set, no_prompt_flag) in [
-            (Some("1"), None, false, false),
-            (None, Some("1"), false, false),
-            (None, None, true, false),
-            (None, None, false, true),
-        ] {
-            assert!(!interactive_prompt_allowed_with(
-                no_prompt_flag,
-                no_prompt_env,
-                non_interactive_env,
-                admission_hook_set,
-            ));
-        }
-        assert!(interactive_prompt_allowed_with(
-            false,
-            Some("0"),
-            Some("false"),
-            false
-        ));
-    }
+    !no_prompt_flag && effigy_ui::steps::interactive_prompt_allowed()
 }
 
 /// Refuses an environment that still sets a retired v0.15 switch, before any
