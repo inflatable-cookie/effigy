@@ -2838,6 +2838,8 @@ builder reserves a persistent worker slot before resolution, which adopts and
 holds it for the build; the retained stack keeps that reservation until it is
 stopped. An ended prior builder lease requires stopping that retained stack
 before retrying. Without run targets, the existing builder path remains in use.
+When run targets declare no matching local placement for the requested target,
+the standard local builder path remains in use.
 
 **Label.** The ID is recorded in
 `.effigy/runtime/barge-lease/<profile>.<project>`, and every render of that
