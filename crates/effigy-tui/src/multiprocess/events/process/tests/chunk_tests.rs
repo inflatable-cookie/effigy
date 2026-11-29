@@ -173,6 +173,37 @@ fn bottom_row_wrap_reconciles_full_vt_history_without_a_newline() {
             .any(|entry| entry.line.contains("line-08001")),
         "CSI S scrolls the screen row into the cached scrollback"
     );
+
+    let move_cursor = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some(b"\x1b[100;1H".to_vec()),
+    );
+    handle_chunk_event(&move_cursor, &mut state, &mut diagnostics, true);
+    let csi_prefix = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some(b"\x1b[".to_vec()),
+    );
+    handle_chunk_event(&csi_prefix, &mut state, &mut diagnostics, true);
+    let csi_final = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some(b"1S".to_vec()),
+    );
+    handle_chunk_event(&csi_final, &mut state, &mut diagnostics, true);
+
+    state.set_scroll_offset_for("api", view.max_offset - 2_000);
+    view = build_active_view_model(&mut state, 5, 80, true);
+    assert!(
+        view.active_logs
+            .iter()
+            .any(|entry| entry.line.contains("line-08002")),
+        "CSI S split across chunks remains synchronized with parser history"
+    );
 }
 
 #[test]

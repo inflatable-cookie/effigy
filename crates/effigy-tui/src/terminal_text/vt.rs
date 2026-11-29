@@ -45,6 +45,7 @@ pub(crate) struct VtHistoryCache {
     scrollback_rows: usize,
     pending_scroll_rows: usize,
     reconcile_after_chunk: bool,
+    input_state: VtInputState,
     rows: Vec<VtRow>,
     layout_width: Option<u16>,
     layout: Option<VtVisualLayout>,
@@ -75,6 +76,18 @@ struct HistoryChanges {
     changed_rows: Vec<usize>,
 }
 
+#[derive(Clone, Copy, Default)]
+enum VtInputState {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    Osc,
+    OscEscape,
+    String,
+    StringEscape,
+}
+
 impl VtHistoryCache {
     pub(crate) fn process_chunk(&mut self, parser: &mut VtParser, chunk: &[u8]) {
         let screen_rows = usize::from(parser.screen().size().0);
@@ -84,17 +97,79 @@ impl VtHistoryCache {
                 continue;
             }
             let segment = &chunk[segment_start..index];
-            self.reconcile_after_chunk |= chunk_may_scroll_full_history(parser, segment);
+            self.reconcile_after_chunk |= self.inspect_chunk(parser, segment);
             parser.process(segment);
             if usize::from(parser.screen().cursor_position().0).saturating_add(1) >= screen_rows {
                 self.pending_scroll_rows = self.pending_scroll_rows.saturating_add(1);
             }
+            self.reconcile_after_chunk |= self.inspect_chunk(parser, &chunk[index..=index]);
             parser.process(&chunk[index..=index]);
             segment_start = index + 1;
         }
         let segment = &chunk[segment_start..];
-        self.reconcile_after_chunk |= chunk_may_scroll_full_history(parser, segment);
+        self.reconcile_after_chunk |= self.inspect_chunk(parser, segment);
         parser.process(segment);
+    }
+
+    fn inspect_chunk(&mut self, parser: &mut VtParser, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let history_is_full = vt_max_scrollback(parser) >= VT_PARSER_SCROLLBACK;
+        let wraps_or_controls_scroll =
+            chunk_may_scroll_full_history(parser.screen(), bytes, history_is_full);
+        let command_scrolls = self.scan_scroll_commands(
+            bytes,
+            history_is_full,
+            parser.screen().cursor_position().0,
+            parser.screen().size().0,
+        );
+        wraps_or_controls_scroll || command_scrolls
+    }
+
+    fn scan_scroll_commands(
+        &mut self,
+        bytes: &[u8],
+        history_is_full: bool,
+        cursor_row: u16,
+        screen_rows: u16,
+    ) -> bool {
+        let mut should_reconcile = false;
+        for byte in bytes {
+            self.input_state = match (self.input_state, *byte) {
+                (VtInputState::Ground, 0x1b) => VtInputState::Escape,
+                (VtInputState::Ground, _) => VtInputState::Ground,
+                (VtInputState::Escape, b'[') => VtInputState::Csi,
+                (VtInputState::Escape, b']') => VtInputState::Osc,
+                (VtInputState::Escape, b'P' | b'^' | b'_') => VtInputState::String,
+                (VtInputState::Escape, b'D' | b'E') => {
+                    should_reconcile |=
+                        history_is_full && cursor_row.saturating_add(1) >= screen_rows;
+                    VtInputState::Ground
+                }
+                (VtInputState::Escape, 0x1b) => VtInputState::Escape,
+                (VtInputState::Escape, _) => VtInputState::Ground,
+                (VtInputState::Csi, byte) if (0x40..=0x7e).contains(&byte) => {
+                    if byte == b'S' {
+                        should_reconcile |= history_is_full;
+                    }
+                    VtInputState::Ground
+                }
+                (VtInputState::Csi, _) => VtInputState::Csi,
+                (VtInputState::Osc, 0x07) => VtInputState::Ground,
+                (VtInputState::Osc, 0x1b) => VtInputState::OscEscape,
+                (VtInputState::Osc, _) => VtInputState::Osc,
+                (VtInputState::OscEscape, b'\\') => VtInputState::Ground,
+                (VtInputState::OscEscape, 0x1b) => VtInputState::OscEscape,
+                (VtInputState::OscEscape, _) => VtInputState::Osc,
+                (VtInputState::String, 0x1b) => VtInputState::StringEscape,
+                (VtInputState::String, _) => VtInputState::String,
+                (VtInputState::StringEscape, b'\\') => VtInputState::Ground,
+                (VtInputState::StringEscape, 0x1b) => VtInputState::StringEscape,
+                (VtInputState::StringEscape, _) => VtInputState::String,
+            };
+        }
+        should_reconcile
     }
 
     pub(crate) fn layout(&mut self, parser: &mut VtParser, width: u16) -> &VtVisualLayout {
@@ -389,15 +464,13 @@ impl VtHistoryCache {
     }
 }
 
-fn chunk_may_scroll_full_history(parser: &mut VtParser, bytes: &[u8]) -> bool {
-    if bytes.is_empty() || vt_max_scrollback(parser) < VT_PARSER_SCROLLBACK {
+fn chunk_may_scroll_full_history(screen: &Screen, bytes: &[u8], history_is_full: bool) -> bool {
+    if bytes.is_empty() || !history_is_full {
         return false;
     }
 
-    let screen = parser.screen();
     let (rows, cols) = screen.size();
     let (cursor_row, cursor_col) = screen.cursor_position();
-    let has_printable = bytes.iter().any(|byte| *byte >= b' ' && *byte != 0x7f);
     let printable_bytes = bytes
         .iter()
         .filter(|byte| **byte >= b' ' && **byte != 0x7f)
@@ -409,32 +482,7 @@ fn chunk_may_scroll_full_history(parser: &mut VtParser, bytes: &[u8]) -> bool {
     let could_scroll_by_line_feed = cursor_row.saturating_add(1) >= rows
         && bytes.iter().any(|byte| matches!(*byte, 0x0b | 0x0c));
 
-    could_scroll_by_wrap
-        || could_scroll_by_line_feed
-        || (has_printable
-            && (contains_csi_final(bytes, b'H')
-                || contains_csi_final(bytes, b'f')
-                || contains_csi_final(bytes, b'S')))
-}
-
-fn contains_csi_final(bytes: &[u8], final_byte: u8) -> bool {
-    let mut index = 0;
-    while index + 1 < bytes.len() {
-        if bytes[index] == 0x1b && bytes[index + 1] == b'[' {
-            index += 2;
-            while let Some(byte) = bytes.get(index) {
-                if (0x40..=0x7e).contains(byte) {
-                    if *byte == final_byte {
-                        return true;
-                    }
-                    break;
-                }
-                index += 1;
-            }
-        }
-        index += 1;
-    }
-    false
+    could_scroll_by_wrap || could_scroll_by_line_feed
 }
 
 /// Returns the complete VT history as logical terminal rows, oldest first.
