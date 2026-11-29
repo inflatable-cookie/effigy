@@ -196,7 +196,14 @@ fn resolve_builder_with_runtime(
     let preview = barge.run_preview(&request).map_err(|error| {
         RunnerError::task_invocation(format!("Barge builder preview failed: {error}"))
     })?;
-    if matches!(&preview, RunPreview::LocalContainer { profile } if profile == "effigy-release")
+    let no_local_match = matches!(
+        &preview,
+        RunPreview::Denied {
+            reason: DenyReason::NoMatchingPlatform
+        }
+    );
+    if (no_local_match
+        || matches!(&preview, RunPreview::LocalContainer { profile } if profile == "effigy-release"))
         && before.iter().any(|lease| {
             lease.profile == policy.profile
                 && lease.project == policy.project_name
@@ -206,6 +213,9 @@ fn resolve_builder_with_runtime(
         return Err(RunnerError::task_invocation(
             "the existing Barge builder lease has ended; stop its retained stack with `effigy container linux-release down` before retrying placement",
         ));
+    }
+    if no_local_match {
+        return Ok(None);
     }
     let mut created = None;
     if matches!(&preview, RunPreview::LocalContainer { profile } if profile == "effigy-release")
@@ -304,6 +314,9 @@ fn resolve_builder_with_runtime(
             Ok(Some(BuilderPlacement::Container(reservation)))
         }
         Resolution::Denied { reason } => {
+            if reason == DenyReason::NoMatchingPlatform {
+                return Ok(None);
+            }
             let detail = match reason {
                 DenyReason::NoMatchingPlatform => "no matching local platform".to_owned(),
                 DenyReason::UnmetCapability => {
