@@ -25,10 +25,8 @@ no-default-features = false
 feature-depth = 1
 
 [advisories]
-# Reviewed exceptions. Each is either an *unmaintained* advisory, or a
-# vulnerability whose affected configuration this build does not produce. Each
-# reaches Effigy only transitively and has no safe upgrade today. Re-check on
-# each dependency bump and drop the entry once the upstream stack moves off it.
+# Reviewed exceptions are unmaintained-only advisories that reach Effigy
+# transitively and have no safe upgrade today. Re-check on each dependency bump.
 ignore = [
     # rustls-pemfile is archived; reached via the rustls / rustls-native-certs
     # stack used by the gateway's TLS. PEM parsing now lives in rustls-pki-types,
@@ -41,13 +39,6 @@ ignore = [
     # no feature or release that removes it. No vulnerability. Re-checked
     # 2026-11-23: still in the graph via the rhai runtime, so the ignore stays.
     { id = "RUSTSEC-2026-0249", reason = "reviewed 2026-11-23: unmaintained-only; transitive via Rhai runtime; no safe upgrade yet" },
-    # curve25519-dalek 4.1.3 AVX-512 scalar-multiplication bug, reached via
-    # x25519-dalek 2.0.1 <- barge-machine. Its patched line (>= 5.1.0) needs
-    # x25519-dalek to move, which is Barge's dependency. Nil exposure here: the
-    # affected 4.0.0-4.1.3 line needs nightly plus runtime AVX-512 selection,
-    # and Effigy pins stable Rust with no AVX-512 cfg or target-cpu. Drop this
-    # entry once Barge bumps or feature-gates x25519-dalek.
-    { id = "RUSTSEC-2026-0620", reason = "reviewed 2026-11-29: curve25519-dalek 4.1.3 via x25519-dalek 2.0.1 <- barge-machine; nil exposure because Effigy pins stable Rust 1.100.0 with no AVX-512 cfg/target-cpu and does not invoke barge-machine pairing; drop once Barge bumps or feature-gates x25519-dalek" },
 ]
 
 [licenses]
