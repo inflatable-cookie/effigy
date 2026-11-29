@@ -594,7 +594,15 @@ impl host::HostActivation for KernelActivation<'_> {
         // K12).
         let environment: Vec<(OsString, OsString)> =
             crate::runner::secret_session::workload_ambient_environment()
-                .filter(|(key, _)| key != "EFFIGY_CUSTODY_NONCE" && key != "EFFIGY_PROBE_NONCE")
+                .filter(|(key, _)| {
+                    key != "EFFIGY_CUSTODY_NONCE"
+                        && key != "EFFIGY_PROBE_NONCE"
+                        // A detached managed process outlives the command
+                        // that started it. Its own readiness timeout governs
+                        // startup; the caller's invocation deadline must not
+                        // become the lifetime of its supervisor or child.
+                        && key != effigy_core::run_deadline::RUN_DEADLINE_ENV
+                })
                 .collect();
         // The replace step: settle the previous generation of this exact
         // process (from an earlier `up`) and start its successor. A restart
