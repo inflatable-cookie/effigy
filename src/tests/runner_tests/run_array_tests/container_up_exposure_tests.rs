@@ -73,8 +73,9 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
 
 /// Accepts the readiness connection but closes it without an HTTP status.
 const NO_STATUS_CHILD: &str = r#"
-import socket, os
+import pathlib, socket, os
 host, port = os.environ["EFFIGY_MANAGED_HOST_LISTENER_BIND"].rsplit(":", 1)
+pathlib.Path("deadline-env").write_text(os.environ.get("EFFIGY_RUN_DEADLINE_MS", "<unset>"))
 server = socket.socket()
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind((host, int(port)))
@@ -1007,6 +1008,10 @@ fn detached_up_honors_the_listeners_own_readiness_timeout() {
         &one_listener(NO_STATUS_CHILD),
         LISTENER_OBSERVATION_BUDGET_SECS,
     );
+    let _deadline_env = EnvGuard::set_many(&[(
+        effigy_core::run_deadline::RUN_DEADLINE_ENV,
+        Some("120000".to_owned()),
+    )]);
     let manifest = fixture.repo().join("effigy.toml");
     let contents = std::fs::read_to_string(&manifest).expect("fixture manifest");
     std::fs::write(
@@ -1020,6 +1025,12 @@ fn detached_up_honors_the_listeners_own_readiness_timeout() {
         .up(false)
         .expect_err("no HTTP status means no route");
     assert!(started.elapsed() < Duration::from_secs(60));
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo().join("deadline-env"))
+            .expect("listener startup records its inherited deadline"),
+        "<unset>",
+        "the detached listener child does not inherit the invoking command's deadline"
+    );
     let text = error.to_string();
     assert!(text.contains("timed out after 18s"), "{text}");
     assert!(!text.contains("observation budget expired"), "{text}");

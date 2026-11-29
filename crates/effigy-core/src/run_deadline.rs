@@ -521,8 +521,7 @@ pub fn clear_injected_for_tests() {
 #[doc(hidden)]
 pub fn advance_clock_for_tests(by: Duration) {
     if CLOCK_HELD.load(Ordering::Acquire) {
-        let held_at = CLOCK_HELD_AT
-            .get_or_init(|| Mutex::new(None));
+        let held_at = CLOCK_HELD_AT.get_or_init(|| Mutex::new(None));
         let mut held_at = held_at.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(at) = *held_at {
             *held_at = at.checked_add(by);
