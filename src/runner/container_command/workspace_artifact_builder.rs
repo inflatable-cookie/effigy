@@ -872,7 +872,7 @@ pub(in crate::runner) fn build(repo_root: &Path, command: &[String]) -> Result<(
         effigy_containers::recorded_barge_lease(repo_root, &policy.profile, &policy.project_name);
     let placement = match barge_lifecycle::resolve_builder(&policy, &triple, command)? {
         Some(barge_lifecycle::BuilderPlacement::Remote(remote)) => {
-            match barge_remote_build::build(remote, repo_root, &triple, &stop)? {
+            match barge_remote_build::build(*remote, repo_root, &triple, &stop)? {
                 barge_remote_build::Settled::Published => return Ok(()),
                 // Only a confirmed pre-start infrastructure failure gets here;
                 // the remote lease is already returned.
@@ -885,11 +885,9 @@ pub(in crate::runner) fn build(repo_root: &Path, command: &[String]) -> Result<(
         other => other,
     };
     match placement {
-        Some(barge_lifecycle::BuilderPlacement::Remote(_)) => {
-            return Err(RunnerError::task_invocation(
-                "internal: a local fallback resolved to a remote placement",
-            ))
-        }
+        Some(barge_lifecycle::BuilderPlacement::Remote(_)) => Err(RunnerError::task_invocation(
+            "internal: a local fallback resolved to a remote placement",
+        )),
         Some(barge_lifecycle::BuilderPlacement::Native) => {
             eprintln!("[info] Linux workspace artifact placement: local native");
             build_native(repo_root, command, &triple, &check_interruption)

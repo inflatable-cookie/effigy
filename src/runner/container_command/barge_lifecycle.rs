@@ -133,7 +133,7 @@ pub(in crate::runner) enum BuilderPlacement {
     Container(Reservation),
     /// A declared remote machine holds the build. Its lease is returned once
     /// the remote build settles, on every path.
-    Remote(RemotePlacement),
+    Remote(Box<RemotePlacement>),
 }
 
 /// Resolve placement. When run targets declare a remote machine and the
@@ -355,13 +355,13 @@ fn resolve_builder_with_runtime(
                     "Barge placed the Linux builder remotely without a Git source to reproduce",
                 ));
             };
-            Ok(Some(BuilderPlacement::Remote(RemotePlacement {
+            Ok(Some(BuilderPlacement::Remote(Box::new(RemotePlacement {
                 barge: barge.clone(),
                 machine: lease.machine().to_owned(),
                 lease,
                 request,
                 source,
-            })))
+            }))))
         }
         Resolution::Denied { reason } => {
             // A declared remote that is full or held is a confirmed refusal of
