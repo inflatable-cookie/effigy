@@ -46,6 +46,8 @@ impl ManifestLifecycleDate {
     /// Today's date in the local calendar, used by production inventory and
     /// doctor surfaces. Tests inject an explicit date instead.
     pub fn today_local() -> Self {
+        // time 0.3.55 calls `localtime_r` directly in `local_offset_at`, so `now_local`
+        // preserves the local date; UTC is only a defensive fallback for `IndeterminateOffset`.
         let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
         Self(now.date())
     }

@@ -144,7 +144,11 @@ fn render_gateway_status_json_includes_routes_when_stopped() {
                 project: "/tmp/demo".to_owned(),
                 tls: false,
                 managed_listener: None,
-                registered: OffsetDateTime::now_utc(),
+                registered: OffsetDateTime::parse(
+                    "2026-04-16T10:00:00Z",
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .expect("valid RFC 3339 timestamp"),
             },
         )]
         .into_iter()
@@ -160,6 +164,10 @@ fn render_gateway_status_json_includes_routes_when_stopped() {
     assert!(rendered.contains("demo.test"));
     assert!(rendered.contains("\"project\":\"/tmp/demo\""));
     assert!(rendered.contains("\"cert_ready\":false"));
+    assert!(
+        rendered.contains("\"registered\":\"2026-04-16T10:00:00Z\""),
+        "{rendered}"
+    );
 }
 
 fn started_status(proxy_port: u16) -> GatewayStatus {

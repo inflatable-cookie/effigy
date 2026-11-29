@@ -157,3 +157,28 @@ fn sanitize_gate_file_stem(name: &str) -> String {
         sanitized
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::capture_started_at;
+
+    #[test]
+    fn capture_started_at_formats_whole_second_utc_rfc3339() {
+        let stamp = capture_started_at();
+        let bytes = stamp.as_bytes();
+        assert_eq!(bytes.len(), 20, "expected YYYY-MM-DDTHH:MM:SSZ: {stamp}");
+        assert_eq!(bytes[4], b'-', "{stamp}");
+        assert_eq!(bytes[7], b'-', "{stamp}");
+        assert_eq!(bytes[10], b'T', "{stamp}");
+        assert_eq!(bytes[13], b':', "{stamp}");
+        assert_eq!(bytes[16], b':', "{stamp}");
+        assert_eq!(bytes[19], b'Z', "{stamp}");
+        assert!(
+            bytes
+                .iter()
+                .enumerate()
+                .all(|(i, b)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || b.is_ascii_digit()),
+            "expected digits at timestamp fields: {stamp}"
+        );
+    }
+}

@@ -211,3 +211,21 @@ fn live_route_table_debug_does_not_lock_or_print_route_contents() {
     assert!(!rendered.contains("canary-domain.invalid"));
     assert!(!rendered.contains(&checkout.display().to_string()));
 }
+
+#[test]
+fn registered_timestamp_round_trips_as_rfc3339_and_formats_utc() {
+    let mut route = test_route("stamp.test", "127.0.0.1:8080");
+    route.registered = OffsetDateTime::parse("2026-04-16T12:00:00.123456+02:00", &Rfc3339)
+        .expect("offset RFC 3339 parses");
+
+    assert_eq!(
+        format_rfc3339(route.registered),
+        "2026-04-16T10:00:00.123456Z"
+    );
+
+    let json = serde_json::to_value(&route).expect("serialize route");
+    assert_eq!(json["registered"], "2026-04-16T12:00:00.123456+02:00");
+
+    let decoded: Route = serde_json::from_value(json).expect("deserialize route");
+    assert_eq!(decoded.registered, route.registered);
+}
