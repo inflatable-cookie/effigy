@@ -28,7 +28,6 @@ pub(super) fn handle_chunk_event_impl(
     let Some(chunk) = event_item.chunk.as_ref() else {
         return;
     };
-    state.vt_history_cache.remove(&event_item.process);
     let Some(parser) = state.vt_parser_mut_for(&event_item.process) else {
         return;
     };

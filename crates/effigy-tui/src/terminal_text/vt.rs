@@ -41,13 +41,17 @@ pub fn vt_logs(
 pub(crate) struct VtHistoryCache {
     screen_rows: u16,
     parser_cols: u16,
+    scrollback_rows: usize,
     rows: Vec<VtRow>,
     layout_width: Option<u16>,
     layout: Option<VtVisualLayout>,
     #[cfg(test)]
     history_build_count: usize,
+    #[cfg(test)]
+    visual_line_measure_count: usize,
 }
 
+#[derive(Clone)]
 struct VtRow {
     entry: LogEntry,
     line: Line<'static>,
@@ -56,61 +60,283 @@ struct VtRow {
 pub(crate) struct VtVisualLayout {
     pub(crate) entries: Vec<LogEntry>,
     pub(crate) lines: Vec<Line<'static>>,
-    pub(crate) screen_rows: usize,
+    /// Logical row where the parser's live screen begins, before blank rows are trimmed.
+    pub(crate) screen_start: usize,
     /// Visual line start for each terminal row, followed by the total height.
     pub(crate) visual_starts: Vec<usize>,
+    visual_heights: Vec<usize>,
+}
+
+struct HistoryChanges {
+    dropped_prefix: usize,
+    changed_rows: Vec<usize>,
 }
 
 impl VtHistoryCache {
     pub(crate) fn layout(&mut self, parser: &mut VtParser, width: u16) -> &VtVisualLayout {
+        let width = width.max(1);
         let (screen_rows, parser_cols) = parser.screen().size();
         if self.screen_rows != screen_rows || self.parser_cols != parser_cols {
-            self.rows = vt_history_rows(parser);
+            let (rows, _, _) = collect_vt_history_rows(parser);
+            self.rows = rows;
             self.screen_rows = screen_rows;
             self.parser_cols = parser_cols;
+            self.scrollback_rows = vt_max_scrollback(parser);
             self.layout_width = None;
             self.layout = None;
             #[cfg(test)]
             {
                 self.history_build_count += 1;
             }
+        } else {
+            let changes = self.sync_history(parser);
+            let layout_matches_width = self.layout_width == Some(width) && self.layout.is_some();
+            if layout_matches_width && changes.dropped_prefix > 0 {
+                if let Some(layout) = self.layout.as_mut() {
+                    let dropped = changes.dropped_prefix.min(layout.lines.len());
+                    layout.entries.drain(..dropped);
+                    layout.lines.drain(..dropped);
+                    layout.visual_heights.drain(..dropped);
+                }
+            }
+            if layout_matches_width && !changes.changed_rows.is_empty() {
+                self.update_layout_rows(width, changes.changed_rows);
+            }
         }
 
-        let width = width.max(1);
-        if self.layout_width != Some(width) {
-            let mut visual_starts = Vec::with_capacity(self.rows.len() + 1);
-            let mut visual_height = 0usize;
-            let lines = self
-                .rows
-                .iter()
-                .map(|row| {
-                    let line = row.line.clone();
-                    visual_starts.push(visual_height);
-                    visual_height = visual_height.saturating_add(
-                        Paragraph::new(line.clone())
-                            .wrap(Wrap { trim: false })
-                            .line_count(width),
-                    );
-                    line
-                })
-                .collect();
-            visual_starts.push(visual_height);
-            self.layout = Some(VtVisualLayout {
-                entries: self.rows.iter().map(|row| row.entry.clone()).collect(),
-                lines,
-                screen_rows: usize::from(self.screen_rows),
-                visual_starts,
-            });
+        if self.layout_width != Some(width) || self.layout.is_none() {
+            self.rebuild_layout(width, parser);
             self.layout_width = Some(width);
+        } else {
+            self.refresh_layout_extent(parser);
         }
         self.layout
             .as_ref()
             .expect("VT visual layout was inserted above")
     }
 
+    fn sync_history(&mut self, parser: &mut VtParser) -> HistoryChanges {
+        let screen_rows = usize::from(self.screen_rows);
+        let previous_scrollback = parser.screen().scrollback();
+        let new_scrollback = vt_max_scrollback(parser);
+        if new_scrollback < self.scrollback_rows {
+            let (rows, _, _) = collect_vt_history_rows(parser);
+            self.rows = rows;
+            self.scrollback_rows = new_scrollback;
+            self.layout_width = None;
+            self.layout = None;
+            #[cfg(test)]
+            {
+                self.history_build_count += 1;
+            }
+            return HistoryChanges {
+                dropped_prefix: 0,
+                changed_rows: Vec::new(),
+            };
+        }
+
+        let mut changes = HistoryChanges {
+            dropped_prefix: 0,
+            changed_rows: Vec::new(),
+        };
+        let new_screen = current_screen_rows(parser, screen_rows);
+        if new_scrollback > self.scrollback_rows {
+            let old_len = self.rows.len();
+            let new_len = new_scrollback.saturating_add(screen_rows);
+            for logical_row in old_len..new_len {
+                let scrollback =
+                    new_scrollback.saturating_sub(1 + logical_row.saturating_sub(screen_rows));
+                parser.screen_mut().set_scrollback(scrollback);
+                let row = vt_row(parser.screen(), (screen_rows - 1) as u16, None)
+                    .unwrap_or_else(empty_vt_row);
+                self.rows.push(row);
+                changes.changed_rows.push(logical_row);
+            }
+            self.scrollback_rows = new_scrollback;
+        } else {
+            let old_screen = self
+                .rows
+                .get(self.scrollback_rows..self.scrollback_rows.saturating_add(screen_rows))
+                .unwrap_or_default();
+            let shift = if self.scrollback_rows > 0 {
+                screen_shift(old_screen, &new_screen)
+            } else {
+                0
+            };
+            if shift > 0 {
+                self.rows.drain(..shift);
+                self.rows
+                    .extend(new_screen[screen_rows - shift..].iter().cloned());
+                changes.dropped_prefix = shift;
+                changes
+                    .changed_rows
+                    .extend(self.rows.len().saturating_sub(shift)..self.rows.len());
+            }
+        }
+
+        let screen_start = new_scrollback;
+        for (row_index, row) in new_screen.into_iter().enumerate() {
+            let logical_row = screen_start.saturating_add(row_index);
+            if self
+                .rows
+                .get(logical_row)
+                .is_some_and(|old| !same_vt_row(old, &row))
+            {
+                if logical_row >= self.rows.len() {
+                    self.rows.resize_with(logical_row + 1, empty_vt_row);
+                }
+                self.rows[logical_row] = row;
+                changes.changed_rows.push(logical_row);
+            }
+        }
+        self.scrollback_rows = new_scrollback;
+        parser.screen_mut().set_scrollback(previous_scrollback);
+        changes.changed_rows.sort_unstable();
+        changes.changed_rows.dedup();
+        changes
+    }
+
+    fn rebuild_layout(&mut self, width: u16, parser: &mut VtParser) {
+        let visible_rows = self.visible_row_count(parser);
+        let mut entries = Vec::with_capacity(visible_rows);
+        let mut lines = Vec::with_capacity(visible_rows);
+        let mut visual_heights = Vec::with_capacity(visible_rows);
+        for row_index in 0..visible_rows {
+            let entry = self.rows[row_index].entry.clone();
+            let line = self.rows[row_index].line.clone();
+            visual_heights.push(self.measure_line(&line, width));
+            entries.push(entry);
+            lines.push(line);
+        }
+        self.layout = Some(VtVisualLayout {
+            entries,
+            lines,
+            screen_start: self.scrollback_rows,
+            visual_starts: Vec::new(),
+            visual_heights,
+        });
+        self.rebuild_visual_starts();
+    }
+
+    fn update_layout_rows(&mut self, width: u16, changed_rows: Vec<usize>) {
+        let Some(layout) = self.layout.as_ref() else {
+            return;
+        };
+        let layout_len = layout.lines.len();
+        let mut updates = Vec::new();
+        for row_index in changed_rows {
+            let Some(row) = self.rows.get(row_index) else {
+                continue;
+            };
+            if row_index < layout_len {
+                let line = row.line.clone();
+                let entry = row.entry.clone();
+                let height = self.measure_line(&line, width);
+                updates.push((row_index, entry, line, height));
+            }
+        }
+        let Some(layout) = self.layout.as_mut() else {
+            return;
+        };
+        for (row_index, entry, line, height) in updates {
+            if row_index >= layout.lines.len() {
+                continue;
+            }
+            layout.entries[row_index] = entry;
+            layout.lines[row_index] = line;
+            layout.visual_heights[row_index] = height;
+        }
+        layout.screen_start = self.scrollback_rows;
+        self.rebuild_visual_starts();
+    }
+
+    fn refresh_layout_extent(&mut self, parser: &mut VtParser) {
+        let visible_rows = self.visible_row_count(parser);
+        let Some(layout) = self.layout.as_ref() else {
+            return;
+        };
+        let layout_len = layout.lines.len();
+        if visible_rows < layout_len {
+            let layout = self.layout.as_mut().expect("layout checked above");
+            layout.entries.truncate(visible_rows);
+            layout.lines.truncate(visible_rows);
+            layout.visual_heights.truncate(visible_rows);
+        } else if visible_rows > layout_len {
+            let width = self.layout_width.unwrap_or(1);
+            let start = layout_len;
+            let mut appended = Vec::new();
+            for row_index in start..visible_rows {
+                let Some(row) = self.rows.get(row_index) else {
+                    break;
+                };
+                let entry = row.entry.clone();
+                let line = row.line.clone();
+                let height = self.measure_line(&line, width);
+                appended.push((entry, line, height));
+            }
+            let layout = self.layout.as_mut().expect("layout checked above");
+            for (entry, line, height) in appended {
+                layout.entries.push(entry);
+                layout.lines.push(line);
+                layout.visual_heights.push(height);
+            }
+        }
+        self.layout
+            .as_mut()
+            .expect("layout checked above")
+            .screen_start = self.scrollback_rows;
+        self.rebuild_visual_starts();
+    }
+
+    fn visible_row_count(&self, parser: &VtParser) -> usize {
+        let cursor_row = usize::from(parser.screen().cursor_position().0)
+            .min(usize::from(self.screen_rows).saturating_sub(1));
+        let cursor_history_row = self.scrollback_rows.saturating_add(cursor_row);
+        let last_content_row = self
+            .rows
+            .iter()
+            .rposition(|row| !row.entry.line.trim().is_empty())
+            .unwrap_or_default();
+        cursor_history_row
+            .max(last_content_row)
+            .saturating_add(1)
+            .min(self.rows.len())
+    }
+
+    fn measure_line(&mut self, line: &Line<'static>, width: u16) -> usize {
+        #[cfg(test)]
+        {
+            self.visual_line_measure_count += 1;
+        }
+        Paragraph::new(line.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(width)
+    }
+
+    fn rebuild_visual_starts(&mut self) {
+        let Some(layout) = self.layout.as_mut() else {
+            return;
+        };
+        layout.visual_starts.clear();
+        layout
+            .visual_starts
+            .reserve(layout.visual_heights.len() + 1);
+        let mut visual_height = 0usize;
+        for height in &layout.visual_heights {
+            layout.visual_starts.push(visual_height);
+            visual_height = visual_height.saturating_add(*height);
+        }
+        layout.visual_starts.push(visual_height);
+    }
+
     #[cfg(test)]
     pub(crate) fn history_build_count(&self) -> usize {
         self.history_build_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visual_line_measure_count(&self) -> usize {
+        self.visual_line_measure_count
     }
 }
 
@@ -132,20 +358,6 @@ pub(crate) fn vt_screen_row_line(
     vt_row(parser.screen(), row, cursor_col).map(|row| row.line)
 }
 
-fn vt_history_rows(parser: &mut VtParser) -> Vec<VtRow> {
-    let (mut history, screen_rows, cursor_row) = collect_vt_history_rows(parser);
-    let cursor_history_row = history
-        .len()
-        .saturating_sub(screen_rows)
-        .saturating_add(cursor_row.min(screen_rows.saturating_sub(1)));
-    let last_content_row = history
-        .iter()
-        .rposition(|row| !row.entry.line.trim().is_empty())
-        .unwrap_or_default();
-    history.truncate(cursor_history_row.max(last_content_row).saturating_add(1));
-    history
-}
-
 fn collect_vt_history_rows(parser: &mut VtParser) -> (Vec<VtRow>, usize, usize) {
     let (screen_rows, _) = parser.screen().size();
     let safe_rows = usize::from(screen_rows.max(1));
@@ -165,6 +377,43 @@ fn collect_vt_history_rows(parser: &mut VtParser) -> (Vec<VtRow>, usize, usize) 
     }
     parser.screen_mut().set_scrollback(previous_scrollback);
     (history, safe_rows, cursor_row)
+}
+
+fn current_screen_rows(parser: &mut VtParser, screen_rows: usize) -> Vec<VtRow> {
+    let previous_scrollback = parser.screen().scrollback();
+    parser.screen_mut().set_scrollback(0);
+    let rows = (0..screen_rows)
+        .filter_map(|row| vt_row(parser.screen(), row as u16, None))
+        .collect();
+    parser.screen_mut().set_scrollback(previous_scrollback);
+    rows
+}
+
+fn screen_shift(old_screen: &[VtRow], new_screen: &[VtRow]) -> usize {
+    let rows = old_screen.len().min(new_screen.len());
+    if old_screen.len() == new_screen.len()
+        && old_screen
+            .iter()
+            .zip(new_screen)
+            .all(|(old, new)| same_vt_row(old, new))
+    {
+        return 0;
+    }
+    (1..=rows)
+        .rev()
+        .find(|shift| {
+            let overlap = rows.saturating_sub(shift.saturating_mul(2));
+            overlap > 0
+                && old_screen[*shift..*shift + overlap]
+                    .iter()
+                    .zip(&new_screen[..overlap])
+                    .all(|(old, new)| same_vt_row(old, new))
+        })
+        .unwrap_or_default()
+}
+
+fn same_vt_row(left: &VtRow, right: &VtRow) -> bool {
+    left.entry.line == right.entry.line && left.line == right.line
 }
 
 fn vt_row(screen: &Screen, row: u16, cursor_col: Option<u16>) -> Option<VtRow> {
@@ -231,6 +480,14 @@ fn vt_row(screen: &Screen, row: u16, cursor_col: Option<u16>) -> Option<VtRow> {
         entry: vt_log_entry(text),
         line: Line::from(spans),
     })
+}
+
+fn empty_vt_row() -> VtRow {
+    let entry = vt_log_entry(String::new());
+    VtRow {
+        entry,
+        line: Line::default(),
+    }
 }
 
 fn push_styled_text(

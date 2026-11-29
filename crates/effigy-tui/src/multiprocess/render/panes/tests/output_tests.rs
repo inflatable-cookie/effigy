@@ -265,6 +265,33 @@ fn vt_follow_renders_history_above_u16_range_from_a_cached_window() {
 }
 
 #[test]
+fn plain_follow_renders_history_above_u16_range_from_a_bounded_window() {
+    let mut state = SessionState::new(vec!["plain".to_owned()], 40, 40, 500);
+    state.output_seen.insert("plain".to_owned(), true);
+    let logs = state.logs.get_mut("plain").unwrap();
+    for _ in 0..2_000 {
+        logs.push_back(LogEntry {
+            styles: None,
+            kind: LogEntryKind::Stdout,
+            line: "x".repeat(400),
+        });
+    }
+    logs.push_back(LogEntry {
+        styles: None,
+        kind: LogEntryKind::Stdout,
+        line: "LATEST".to_owned(),
+    });
+
+    let view = build_active_view_model(&mut state, 5, 10, false);
+    assert!(view.max_offset > u16::MAX as usize);
+    assert_eq!(view.scroll_offset, view.max_offset);
+    assert!(view.render_scroll_offset <= u16::MAX as usize);
+    let (rows, scrollbar) = render_view(&view, "plain");
+    assert!(rows[4].contains("LATEST"), "bottom row: {rows:?}");
+    assert_eq!(scrollbar[3], "█", "scrollbar: {scrollbar:?}");
+}
+
+#[test]
 fn shell_capture_cursor_tracks_the_visible_prompt_after_scrollback() {
     let mut state = SessionState::new(vec!["shell".to_owned()], 40, 40, 500);
     state.output_seen.insert("shell".to_owned(), true);
@@ -297,6 +324,32 @@ fn shell_capture_cursor_tracks_the_visible_prompt_after_scrollback() {
     let scrolled_view = build_active_view_model(&mut state, 5, 10, true);
     assert_eq!(scrolled_view.scroll_offset, 0);
     assert_eq!(scrolled_view.shell_cursor, None);
+}
+
+#[test]
+fn shell_capture_cursor_tracks_home_after_scrollback_is_cleared() {
+    let mut state = SessionState::new(vec!["shell".to_owned()], 40, 40, 500);
+    state.output_seen.insert("shell".to_owned(), true);
+    state.vt_saw_chunk.insert("shell".to_owned(), true);
+    let parser = state.vt_parsers.get_mut("shell").unwrap();
+    let mut shell_output = String::new();
+    for index in 0..60 {
+        shell_output.push_str(&format!("old-{index}\r\n"));
+    }
+    parser.process(shell_output.as_bytes());
+    let _ = build_active_view_model(&mut state, 5, 10, true);
+
+    state
+        .vt_parsers
+        .get_mut("shell")
+        .unwrap()
+        .process(b"\x1b[2J\x1b[HPROMPT>");
+    let view = build_active_view_model(&mut state, 5, 10, true);
+    let (rows, _) = render_view(&view, "shell");
+    let cursor = rendered_cursor_position(&view, "shell");
+    let local_cursor = view.shell_cursor.expect("home cursor remains visible");
+    assert_eq!(cursor, Position::new(local_cursor.1, local_cursor.0));
+    assert!(rows[usize::from(local_cursor.0)].contains("PROMPT>"));
 }
 
 #[test]

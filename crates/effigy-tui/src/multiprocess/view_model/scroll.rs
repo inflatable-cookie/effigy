@@ -8,6 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Widget, Wrap};
+use std::ops::Range;
 use std::time::Duration;
 
 pub(super) struct ViewScroll {
@@ -18,6 +19,22 @@ pub(super) struct ViewScroll {
     pub(super) render_scroll_offset: usize,
     pub(super) scrollbar_total: usize,
     pub(super) shell_cursor: Option<(u16, u16)>,
+}
+
+#[derive(Default)]
+struct RenderedWindow {
+    lines: Vec<Line<'static>>,
+    logs: Vec<LogEntry>,
+    first_line_start: Option<usize>,
+}
+
+struct WindowSegment<'a> {
+    lines: &'a [Line<'static>],
+    logs: Option<&'a [LogEntry]>,
+    log_line_offset: usize,
+    visual_starts: &'a [usize],
+    global_start: usize,
+    window: Range<usize>,
 }
 
 pub(super) fn build_scroll_view(
@@ -105,39 +122,38 @@ fn build_vt_scroll_view(
         snapshot.stored_offset.min(max_offset)
     };
     let visible_end = clamped.saturating_add(output_height).min(total_height);
-    let mut rendered_lines = Vec::new();
-    let mut rendered_logs = Vec::new();
-    let mut first_line_start = None;
+    let mut rendered = RenderedWindow::default();
 
     if let Some(metadata) = metadata {
         if clamped < metadata_height && visible_end > 0 {
-            first_line_start = Some(0);
-            rendered_lines.push(metadata);
+            rendered.first_line_start = Some(0);
+            rendered.lines.push(metadata);
         }
     }
     append_window_segment(
-        &mut rendered_lines,
-        &mut rendered_logs,
-        &mut first_line_start,
-        layout.lines.as_slice(),
-        Some(layout.entries.as_slice()),
-        layout.visual_starts.as_slice(),
-        metadata_height,
-        clamped,
-        visible_end,
+        &mut rendered,
+        WindowSegment {
+            lines: layout.lines.as_slice(),
+            logs: Some(layout.entries.as_slice()),
+            log_line_offset: 0,
+            visual_starts: layout.visual_starts.as_slice(),
+            global_start: metadata_height,
+            window: clamped..visible_end,
+        },
     );
     append_window_segment(
-        &mut rendered_lines,
-        &mut rendered_logs,
-        &mut first_line_start,
-        exit_lines.as_slice(),
-        Some(exit_logs.as_slice()),
-        exit_starts.as_slice(),
-        exit_base,
-        clamped,
-        visible_end,
+        &mut rendered,
+        WindowSegment {
+            lines: exit_lines.as_slice(),
+            logs: Some(exit_logs.as_slice()),
+            log_line_offset: 0,
+            visual_starts: exit_starts.as_slice(),
+            global_start: exit_base,
+            window: clamped..visible_end,
+        },
     );
-    let local_offset = first_line_start
+    let local_offset = rendered
+        .first_line_start
         .map(|line_start| clamped.saturating_sub(line_start))
         .unwrap_or_default();
     let shell_cursor = if is_shell {
@@ -148,8 +164,8 @@ fn build_vt_scroll_view(
     state.set_scroll_offset_for(&snapshot.name, clamped);
 
     ViewScroll {
-        logs: rendered_logs,
-        output_lines: Some(rendered_lines),
+        logs: rendered.logs,
+        output_lines: Some(rendered.lines),
         scroll_offset: clamped,
         max_offset,
         render_scroll_offset: local_offset,
@@ -167,11 +183,7 @@ fn map_shell_cursor(
 ) -> Option<(u16, u16)> {
     parser.screen_mut().set_scrollback(0);
     let (cursor_row, cursor_col) = parser.screen().cursor_position();
-    let history_row = layout
-        .entries
-        .len()
-        .saturating_sub(layout.screen_rows)
-        .saturating_add(cursor_row as usize);
+    let history_row = layout.screen_start.saturating_add(cursor_row as usize);
     let row_start = *layout.visual_starts.get(history_row)?;
     let cursor_line = vt_screen_row_line(parser, cursor_row, Some(cursor_col))?;
     let (cursor_x, cursor_y) = find_cursor_marker(cursor_line, width, output_height)?;
@@ -192,42 +204,40 @@ fn find_cursor_marker(line: Line<'static>, width: u16, height: usize) -> Option<
     })
 }
 
-fn append_window_segment(
-    rendered_lines: &mut Vec<Line<'static>>,
-    rendered_logs: &mut Vec<LogEntry>,
-    first_line_start: &mut Option<usize>,
-    lines: &[Line<'static>],
-    logs: Option<&[LogEntry]>,
-    visual_starts: &[usize],
-    global_start: usize,
-    window_start: usize,
-    window_end: usize,
-) {
-    let Some(total_height) = visual_starts.last().copied() else {
+fn append_window_segment(rendered: &mut RenderedWindow, segment: WindowSegment<'_>) {
+    let Some(total_height) = segment.visual_starts.last().copied() else {
         return;
     };
-    let overlap_start = window_start.max(global_start);
-    let overlap_end = window_end.min(global_start.saturating_add(total_height));
-    if overlap_start >= overlap_end || lines.is_empty() {
+    let overlap_start = segment.window.start.max(segment.global_start);
+    let overlap_end = segment
+        .window
+        .end
+        .min(segment.global_start.saturating_add(total_height));
+    if overlap_start >= overlap_end || segment.lines.is_empty() {
         return;
     }
-    let local_start = overlap_start - global_start;
-    let local_end = overlap_end - global_start;
-    let line_count = lines.len();
-    let first = visual_starts[..line_count]
+    let local_start = overlap_start - segment.global_start;
+    let local_end = overlap_end - segment.global_start;
+    let line_count = segment.lines.len();
+    let first = segment.visual_starts[..line_count]
         .partition_point(|line_start| *line_start <= local_start)
         .saturating_sub(1)
         .min(line_count - 1);
-    let last = visual_starts[..line_count]
+    let last = segment.visual_starts[..line_count]
         .partition_point(|line_start| *line_start < local_end)
         .max(first + 1)
         .min(line_count);
     for index in first..last {
-        let _ = first_line_start.get_or_insert(global_start + visual_starts[index]);
-        rendered_lines.push(lines[index].clone());
-        if let Some(logs) = logs {
-            if let Some(log) = logs.get(index) {
-                rendered_logs.push(log.clone());
+        let _ = rendered
+            .first_line_start
+            .get_or_insert(segment.global_start + segment.visual_starts[index]);
+        rendered.lines.push(segment.lines[index].clone());
+        if index >= segment.log_line_offset {
+            if let Some(log) = segment
+                .logs
+                .and_then(|logs| logs.get(index - segment.log_line_offset))
+            {
+                rendered.logs.push(log.clone());
             }
         }
     }
@@ -268,22 +278,40 @@ fn build_plain_scroll_view(
         active_elapsed,
         active_restart_count,
     );
-    let visual_line_count = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .line_count(output_width.max(1).min(u16::MAX as usize) as u16);
+    let width = output_width.max(1).min(u16::MAX as usize) as u16;
+    let visual_starts = line_starts(&lines, width);
+    let visual_line_count = visual_starts.last().copied().unwrap_or_default();
     let max_offset = visual_line_count.saturating_sub(output_height);
     let clamped = if snapshot.is_follow {
         max_offset
     } else {
         snapshot.stored_offset.min(max_offset)
     };
+    let visible_end = clamped.saturating_add(output_height).min(visual_line_count);
+    let metadata_lines = usize::from(snapshot.name != "shell");
+    let mut window = RenderedWindow::default();
+    append_window_segment(
+        &mut window,
+        WindowSegment {
+            lines: &lines,
+            logs: Some(&rendered),
+            log_line_offset: metadata_lines,
+            visual_starts: &visual_starts,
+            global_start: 0,
+            window: clamped..visible_end,
+        },
+    );
+    let render_scroll_offset = window
+        .first_line_start
+        .map(|line_start| clamped.saturating_sub(line_start))
+        .unwrap_or_default();
     state.set_scroll_offset_for(&snapshot.name, clamped);
     ViewScroll {
-        logs: rendered,
-        output_lines: None,
+        logs: window.logs,
+        output_lines: Some(window.lines),
         scroll_offset: clamped,
         max_offset,
-        render_scroll_offset: clamped,
+        render_scroll_offset,
         scrollbar_total: max_offset.saturating_add(1),
         shell_cursor: None,
     }

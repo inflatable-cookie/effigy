@@ -82,7 +82,7 @@ fn command_key_page_down_to_bottom_reenables_follow() {
     let view = build_active_view_model(&mut state, 5, 80, false);
     assert!(view.max_offset > initial_max);
     assert_eq!(view.scroll_offset, view.max_offset);
-    assert_eq!(view.render_scroll_offset, view.max_offset);
+    assert_eq!(view.render_scroll_offset, 0);
     assert_eq!(view.active_logs.last().unwrap().line, "page-down head 11");
     assert_rendered_head(&view, "page-down head 11");
 }
@@ -116,7 +116,7 @@ fn command_key_down_to_bottom_reenables_follow_for_incoming_output() {
     let view = build_active_view_model(&mut state, 5, 80, false);
     assert!(view.max_offset > initial_max);
     assert_eq!(view.scroll_offset, view.max_offset);
-    assert_eq!(view.render_scroll_offset, view.max_offset);
+    assert_eq!(view.render_scroll_offset, 0);
     assert_eq!(view.active_logs.last().unwrap().line, "down head 11");
     assert_rendered_head(&view, "down head 11");
 }
