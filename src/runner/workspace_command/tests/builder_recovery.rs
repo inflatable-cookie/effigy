@@ -3553,6 +3553,7 @@ fn workspace_command_barge_stopped_profile_has_working_recovery_hint() {
 
 #[test]
 fn workspace_command_barge_remote_only_targets_fall_back_with_ended_builder_lease() {
+    let (remote_platform, requested_triple) = mismatched_remote_pair();
     use crate::runner::container_command::barge_lifecycle;
     use barge::container::{
         ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerOwner,
@@ -3560,10 +3561,14 @@ fn workspace_command_barge_remote_only_targets_fall_back_with_ended_builder_leas
     let _lock = crate::contract_test_support::lock_test();
     let fixture = Fixture::new(false, false, "docker");
     let (_env, account) = builder_barge(&fixture, 1);
+    let _target = EnvGuard::set_many(&[(
+        "EFFIGY_LINUX_RELEASE_TRIPLE",
+        Some(requested_triple.to_owned()),
+    )]);
     std::fs::write(
         account.state_dir().join("run-targets.json"),
         json!({
-            "remote": [{"machine": "bazzite", "platform": "linux-x86_64", "max": 2}],
+            "remote": [{"machine": "bazzite", "platform": remote_platform, "max": 2}],
             "host": {"display": true}
         })
         .to_string(),
@@ -3585,13 +3590,11 @@ fn workspace_command_barge_remote_only_targets_fall_back_with_ended_builder_leas
     let id = lease.id().to_owned();
     drop(lease);
 
-    assert!(barge_lifecycle::resolve_builder(
-        &fixture.policy,
-        non_native_linux_triple(),
-        &["sh".into()],
-    )
-    .unwrap()
-    .is_none());
+    assert!(
+        barge_lifecycle::resolve_builder(&fixture.policy, requested_triple, &["sh".into()],)
+            .unwrap()
+            .is_none()
+    );
     fixture
         .task()
         .expect("standard local builder sweeps ended lease");
