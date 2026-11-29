@@ -1,0 +1,2571 @@
+{
+  "$defs": {
+    "ManifestBootstrapConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "setup": {
+          "default": [],
+          "description": "Ordered task selectors run after the checkout, its sources and its\nsubmodules are ready.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "start": {
+          "description": "The one task selector started last unless `--no-start` is passed.",
+          "type": "string"
+        },
+        "submodules": {
+          "default": false,
+          "description": "Recursively initialise submodules at their recorded commits.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestBundleBase": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "dir": {
+              "type": "string"
+            },
+            "type": {
+              "const": "path",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "dir"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ref": {
+              "type": "string"
+            },
+            "rev": {
+              "type": "string"
+            },
+            "type": {
+              "const": "git",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "oci",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ManifestBundleConfig": {
+      "additionalProperties": true,
+      "properties": {
+        "base": {
+          "$ref": "#/$defs/ManifestBundleBase",
+          "description": "Where the bundle comes from."
+        },
+        "base_path": false,
+        "name": false,
+        "update": {
+          "$ref": "#/$defs/ManifestSourceUpdate"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestCargoEnvMatchMode": {
+      "enum": [
+        "executable-only",
+        "prefix-aware",
+        "shell-aware"
+      ],
+      "type": "string"
+    },
+    "ManifestCatalog": {
+      "additionalProperties": false,
+      "properties": {
+        "alias": {
+          "type": "string"
+        },
+        "graph": {
+          "deprecated": true,
+          "description": "Removed in v0.15. Loads and is ignored."
+        },
+        "members": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "sources": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestCatalogSourceConfig"
+          },
+          "default": {},
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestCatalogSourceConfig": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "dir": {
+              "type": "string"
+            },
+            "type": {
+              "const": "path",
+              "type": "string"
+            },
+            "update": {
+              "$ref": "#/$defs/ManifestSourceUpdate"
+            }
+          },
+          "required": [
+            "type",
+            "dir"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "ref": {
+              "type": "string"
+            },
+            "rev": {
+              "type": "string"
+            },
+            "type": {
+              "const": "git",
+              "type": "string"
+            },
+            "update": {
+              "$ref": "#/$defs/ManifestSourceUpdate"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "oci",
+              "type": "string"
+            },
+            "update": {
+              "$ref": "#/$defs/ManifestSourceUpdate"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ManifestCompositionSection": {
+      "additionalProperties": false,
+      "properties": {
+        "extend": {
+          "default": [],
+          "description": "Files applied over the composed manifest.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "description": "Fragment files composed into this manifest.",
+          "items": {
+            "$ref": "#/$defs/ManifestIncludeEntry"
+          },
+          "type": "array"
+        },
+        "maximum_effigy_version": {
+          "description": "Newest Effigy version the bundle declares support for.",
+          "type": "string"
+        },
+        "minimum_effigy_version": {
+          "description": "Oldest Effigy version that may load this manifest.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContainerConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "aliases": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestContainerExecAliasConfig"
+          },
+          "type": "object"
+        },
+        "checkout_scoped_identity": {
+          "default": false,
+          "description": "Own one Compose identity per checkout even when the checkout keeps\nprimary-checkout behaviour. The identity's suffix is derived from the\ncanonical checkout path, so two primary checkouts on one host never\nshare this environment's project while repeated commands in one\ncheckout reuse it. Runtime-scoped checkouts keep their generation\ntoken. Contradicts `share_runtime_identity`.",
+          "type": "boolean"
+        },
+        "compose_file": {
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/$defs/ManifestContainerDataConfig"
+        },
+        "data_from": {
+          "description": "Borrow this environment's service data volumes from another\nenvironment: services present in both environments with the same\ncatalog entry mount the target environment's named volumes, so the\ntwo environments see one database per checkout. Validated at manifest\nload; see `TaskManifest::validate`.",
+          "type": "string"
+        },
+        "dns": {
+          "$ref": "#/$defs/ManifestContainerDnsConfig"
+        },
+        "driver": {
+          "$ref": "#/$defs/ManifestContainerDriver"
+        },
+        "health": {
+          "$ref": "#/$defs/ManifestContainerHealthConfig"
+        },
+        "host": {
+          "$ref": "#/$defs/ManifestContainerHostConfig"
+        },
+        "host_processes": {
+          "description": "Host-side processes that follow this container's lifecycle.\nEach entry is started after `compose up` succeeds and stopped\nbefore `compose down`. Useful for sidecars that the containerised\napp depends on but that must run on the developer's host\n(e.g. an `autossh` SSH tunnel that needs the host's ssh_config).\nCrashes are restarted per the entry's `restart` policy. Output\nstreams to `.effigy/runtime/host-processes/<container>/<name>.log`.",
+          "items": {
+            "$ref": "#/$defs/ManifestContainerHostProcess"
+          },
+          "type": "array"
+        },
+        "lifecycle": {
+          "$ref": "#/$defs/ManifestContainerLifecycleConfig"
+        },
+        "primary_service": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "project_name": {
+          "type": "string"
+        },
+        "secrets": {
+          "$ref": "#/$defs/ManifestContainerSecretsConfig"
+        },
+        "services": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestContainerServiceConfig"
+          },
+          "type": "object"
+        },
+        "share_runtime_identity": {
+          "default": false,
+          "description": "Deliberately reuse one Compose identity across linked worktrees.",
+          "type": "boolean"
+        },
+        "startup": {
+          "$ref": "#/$defs/ManifestContainerStartup"
+        },
+        "working_dir": {
+          "type": "string"
+        },
+        "workspace_source": {
+          "description": "Where this environment's `/workspace` source comes from. `checkout`, the\ndefault, binds this checkout's own host path. `staged` binds the\ncheckout's staged source closure under the runtime profile's writable\nhost mount whenever that profile does not share the checkout's path, so\na builder the VM could not reach never compiles an empty directory.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContainerDataConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "media": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "pull_production": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContainerDnsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "base_domain": {
+          "description": "Apex used for generated TCP aliases and the container host-map cookie\ndomain. Defaults to the first resolved route's domain.",
+          "type": "string"
+        },
+        "domain_defaults": {
+          "$ref": "#/$defs/ManifestContainerDnsDomainDefaults",
+          "description": "Defaults applied to each `domains[i]` entry when expanded into\na route. Ignored if `domains` is empty."
+        },
+        "domains": {
+          "default": [],
+          "description": "Sugar: a flat list of domain names that expand into routes\ninheriting from `domain_defaults`. Literal entries in `routes`\nwith the same domain win over their sugar form, so power users\ncan still override individual entries.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "routes": {
+          "items": {
+            "$ref": "#/$defs/ManifestContainerDnsRouteConfig"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContainerDnsDomainDefaults": {
+      "additionalProperties": false,
+      "properties": {
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "service": {
+          "type": "string"
+        },
+        "target_host": {
+          "description": "External target in `host:port` form. When set, the gateway\nregisters the route directly against this host listener and\nskips the container-service resolution. Mutually exclusive\nwith `service`.",
+          "type": "string"
+        },
+        "tls": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContainerDnsRouteConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "service": {
+          "type": "string"
+        },
+        "target_host": {
+          "description": "External target in `host:port` form. See `domain_defaults`.\nMutually exclusive with `service` on the same route.",
+          "type": "string"
+        },
+        "tls": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "domain"
+      ],
+      "type": "object"
+    },
+    "ManifestContainerDriver": {
+      "enum": [
+        "colima"
+      ],
+      "type": "string"
+    },
+    "ManifestContainerExecAliasConfig": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ManifestContainerExecAliasTableConfig"
+        }
+      ]
+    },
+    "ManifestContainerExecAliasTableConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "service": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "service"
+      ],
+      "type": "object"
+    },
+    "ManifestContainerFsEventsConfig": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ManifestContainerFsEventsMode",
+          "description": "`fs_events = \"auto\" | \"on\" | \"off\"`."
+        },
+        {
+          "$ref": "#/$defs/ManifestContainerFsEventsTable",
+          "description": "`[containers.<name>.host.fs_events]` with per-field settings."
+        }
+      ],
+      "description": "`[containers.<name>.host].fs_events`, in shorthand or table form."
+    },
+    "ManifestContainerFsEventsMode": {
+      "description": "Whether the host-to-guest file-event relay runs for an environment.\n\n`auto` runs it when the environment has a writable bind mount to watch,\n`on` requires it, and `off` never runs it.",
+      "enum": [
+        "auto",
+        "on",
+        "off"
+      ],
+      "type": "string"
+    },
+    "ManifestContainerFsEventsTable": {
+      "additionalProperties": false,
+      "description": "The table form of `[containers.<name>.host].fs_events`.",
+      "properties": {
+        "debounce_ms": {
+          "description": "Coalescing window in milliseconds. Defaults to 100; must be greater\nthan zero.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ignore": {
+          "default": [],
+          "description": "Paths to skip, added to the built-in default ignores.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "$ref": "#/$defs/ManifestContainerFsEventsMode",
+          "description": "Defaults to `auto`."
+        },
+        "paths": {
+          "default": [],
+          "description": "Subpaths of the writable bind mounts to watch. Empty watches every\nwritable bind mount.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "services": {
+          "default": [],
+          "description": "Explicit target services for relayed events. Empty targets the\nprimary service.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContainerHealthConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "check": {
+          "type": "string"
+        },
+        "timeout_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContainerHostConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "fs_events": {
+          "$ref": "#/$defs/ManifestContainerFsEventsConfig",
+          "description": "Scoped host-to-guest file-event relay for this environment's bind\nmounts. Shorthand `fs_events = \"auto\"` or the table form."
+        },
+        "mounts": {
+          "items": {
+            "$ref": "#/$defs/ManifestContainerHostMount"
+          },
+          "type": "array"
+        },
+        "ports": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "publish_address": {
+          "description": "Host address used when publishing generated compose ports.\nDefaults to `127.0.0.1` so generated services are only reachable\nfrom the local machine. Set to `0.0.0.0` to publish on all\ninterfaces (previous behavior).",
+          "type": "string"
+        },
+        "stable_ports": {
+          "default": false,
+          "description": "Derive a stable host port for every published container port from this\ncheckout's path and probe it at `up`, instead of letting Compose assign\none per start. The derived port is never recorded. Off by default.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContainerHostMount": {
+      "anyOf": [
+        {
+          "description": "`\"host:container[:options]\"` — legacy form, repo-relative only.",
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ManifestContainerHostMountTable",
+          "description": "Structured form. Use `external = true` to source the mount from\noutside the repo root (with `${VAR}` / `~` expansion in `host`)."
+        }
+      ],
+      "description": "A host -> container bind mount declaration on `[containers.<name>.host]`.\n\nTwo forms accepted at the manifest layer:\n\n- **Legacy string form** — a colon-separated `host:container[:options]`\n  spec. Source must be repo-relative; absolute and `~`-prefixed paths\n  are rejected.\n- **Structured form** — a table that opts into out-of-repo sources via\n  `external = true` and supports `${VAR}` / `~` expansion in `host`.\n\nBoth forms render down to the same internal mount string before\nreaching the compose layer."
+    },
+    "ManifestContainerHostMountTable": {
+      "additionalProperties": false,
+      "properties": {
+        "container": {
+          "description": "Container-side mount target. Absolute path inside the container.",
+          "type": "string"
+        },
+        "external": {
+          "default": false,
+          "description": "Opt-in: source the mount from outside the repo root. Required\nto use absolute paths, `~` expansion, or `${VAR}` references\nthat resolve outside the repo. Defaults to false.",
+          "type": "boolean"
+        },
+        "host": {
+          "description": "Host-side path. Supports `${VAR}` (process env) and `~` expansion.\nWithout `external = true`, must resolve to a repo-relative path\nunder the manifest root; with `external = true`, may live\nanywhere on disk.",
+          "type": "string"
+        },
+        "options": {
+          "default": [],
+          "description": "Extra option tokens (e.g. `[\"ro\"]`) appended after the container\npath in the rendered mount spec. Reserved for future use; the\ncontainer layer passes them through unchanged today.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "host",
+        "container"
+      ],
+      "type": "object"
+    },
+    "ManifestContainerHostProcess": {
+      "additionalProperties": false,
+      "description": "A host-side process tied to a container's lifecycle.\n\nStarted after `compose up` for the parent container, stopped before\n`compose down`. Output is appended to a per-process log file under\n`.effigy/runtime/host-processes/<container>/<name>.log`. The kernel run\nowns the process lifecycle; legacy PID, spec and listener records in this\ndirectory are ignored and do not establish ownership.",
+      "properties": {
+        "cwd": {
+          "description": "Optional working directory, resolved relative to the manifest\ncheckout. Defaults to the checkout root.",
+          "type": "string"
+        },
+        "depends_on": {
+          "default": [],
+          "description": "Named host processes whose endpoint files this process consumes.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Literal environment values provided to this process. Managed\ndependency endpoint variables are added by Effigy.",
+          "type": "object"
+        },
+        "listener": {
+          "$ref": "#/$defs/ManifestManagedHostListener",
+          "description": "Bind, readiness, and route contract for an actually owned TCP listener."
+        },
+        "name": {
+          "description": "Stable identifier for this process. Used for its log name and\nkernel-run lifecycle lookup. Must be unique within the container's\n`host_processes` list and contain only `[A-Za-z0-9_-]` characters.",
+          "type": "string"
+        },
+        "restart": {
+          "$ref": "#/$defs/ManifestContainerHostProcessRestart",
+          "description": "Restart policy when the process exits. Defaults to `on-failure`\n(restart only when the exit code is non-zero). `always` restarts\nregardless; `never` exits the supervisor on first exit."
+        },
+        "restart_delay_ms": {
+          "description": "Delay between restart attempts, in milliseconds. Defaults to 1000.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run": {
+          "description": "Host shell command to execute. Runs under `sh -lc <run>`.",
+          "type": "string"
+        },
+        "shutdown_grace_secs": {
+          "description": "Seconds to wait after the shutdown signal before escalating to\n`SIGKILL`. Defaults to 5.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shutdown_signal": {
+          "description": "Signal sent during graceful shutdown. Defaults to `SIGTERM`.\nAccepts `SIGTERM`, `SIGINT`, `SIGHUP`, or `SIGKILL`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "run"
+      ],
+      "type": "object"
+    },
+    "ManifestContainerHostProcessRestart": {
+      "enum": [
+        "on-failure",
+        "always",
+        "never"
+      ],
+      "type": "string"
+    },
+    "ManifestContainerLifecycleConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "detach_timeout_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "on_task_exit": {
+          "$ref": "#/$defs/ManifestContainerOnTaskExit"
+        },
+        "shutdown": {
+          "$ref": "#/$defs/ManifestContainerShutdownMode"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContainerOnTaskExit": {
+      "enum": [
+        "stop",
+        "leave-running"
+      ],
+      "type": "string"
+    },
+    "ManifestContainerSecretDelivery": {
+      "enum": [
+        "compose-env",
+        "runtime-files"
+      ],
+      "type": "string"
+    },
+    "ManifestContainerSecretsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "delivery": {
+          "$ref": "#/$defs/ManifestContainerSecretDelivery"
+        },
+        "runtime_dir": {
+          "type": "string"
+        },
+        "source_for_deferrals": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContainerServiceConfig": {
+      "additionalProperties": true,
+      "properties": {
+        "catalog": {
+          "type": "string"
+        },
+        "config": {
+          "type": "string"
+        },
+        "shared": {
+          "type": "boolean"
+        },
+        "variant": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "catalog"
+      ],
+      "type": "object"
+    },
+    "ManifestContainerShutdownMode": {
+      "enum": [
+        "graceful",
+        "immediate"
+      ],
+      "type": "string"
+    },
+    "ManifestContainerStartup": {
+      "enum": [
+        "attached",
+        "detached"
+      ],
+      "type": "string"
+    },
+    "ManifestContainersConfig": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ManifestContainerConfig"
+      },
+      "properties": {
+        "default": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestContractsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "schema_index": {
+          "description": "Project-relative path to the JSON schema index.",
+          "type": "string"
+        },
+        "selection_contract": {
+          "description": "Project-relative path to the selection payload contract.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestDataConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "targets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestDataTargetConfig"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestDataTargetConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "database": {
+          "type": "string"
+        },
+        "service": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "service",
+        "database"
+      ],
+      "type": "object"
+    },
+    "ManifestDefer": {
+      "additionalProperties": false,
+      "properties": {
+        "builtins": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "run": {
+          "type": "string"
+        },
+        "run_in": {
+          "$ref": "#/$defs/ManifestTaskRunIn"
+        }
+      },
+      "required": [
+        "run"
+      ],
+      "type": "object"
+    },
+    "ManifestDocsPolicyConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "graph": {
+          "default": false,
+          "deprecated": true,
+          "description": "Retired in v0.16 (delivery D1): the repository-defined documentation\ngraph. Accepted only so an older manifest still loads; nothing reads it\nand validation names it once so the owner can delete the table."
+        },
+        "indexes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestDocsPolicyIndexConfig"
+          },
+          "type": "object"
+        },
+        "next-actions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestDocsPolicyNextActionConfig"
+          },
+          "type": "object"
+        },
+        "next_actions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestDocsPolicyNextActionConfig"
+          },
+          "type": "object",
+          "x-effigy-alias-of": "next-actions"
+        },
+        "sources": {
+          "$ref": "#/$defs/ManifestDocsPolicySourcesConfig"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestDocsPolicyIndexConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "exclude": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "file": {
+          "type": "string"
+        },
+        "section": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "file",
+        "dir"
+      ],
+      "type": "object"
+    },
+    "ManifestDocsPolicyNextActionConfig": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "anyOf": [
+            {
+              "required": [
+                "allowlist-file"
+              ]
+            },
+            {
+              "required": [
+                "allowlist_file"
+              ]
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "allowlist-file": {
+          "type": "string"
+        },
+        "allowlist_file": {
+          "type": "string",
+          "x-effigy-alias-of": "allowlist-file"
+        },
+        "heading": {
+          "type": "string"
+        },
+        "index": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "heading"
+      ],
+      "type": "object"
+    },
+    "ManifestDocsPolicySourcesConfig": {
+      "additionalProperties": false,
+      "description": "Repository-owned cross-repository sharing declaration (`[docs_policy.sources]`).\n\nThis is the repository's own half of two-sided membership: a portfolio file\nnames where to look, and this table says the repository wants to be found.\nAbsent table means the repository is never searched from another checkout.",
+      "properties": {
+        "front-doors": {
+          "default": [],
+          "description": "Repository-relative files an agent should read first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "front_doors": {
+          "default": [],
+          "description": "Repository-relative files an agent should read first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-effigy-alias-of": "front-doors"
+        },
+        "share": {
+          "default": false,
+          "description": "Opt in to cross-repository routing. Absent or `false` is `not-shared`.",
+          "type": "boolean"
+        },
+        "skill-roots": {
+          "default": [],
+          "description": "Repository-relative directories holding agent skills.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "skill_roots": {
+          "default": [],
+          "description": "Repository-relative directories holding agent skills.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-effigy-alias-of": "skill-roots"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestDuplicateBlocksConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "critical": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "doctor": {
+          "type": "boolean"
+        },
+        "exclude": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fail_on_findings": {
+          "type": "boolean"
+        },
+        "format": {
+          "$ref": "#/$defs/ManifestScanOutputFormat"
+        },
+        "high": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "include": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "min_occurrences": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "out": {
+          "type": "string"
+        },
+        "respect_gitignore": {
+          "type": "boolean"
+        },
+        "threshold": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer",
+          "x-effigy-alias-of": "warn"
+        },
+        "warn": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestEnvEntry": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "type": "array"
+        }
+      ]
+    },
+    "ManifestEnvFileDirective": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ]
+    },
+    "ManifestEnvSchemaConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "exec_timeout": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestGodFilesConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "critical": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "doctor": {
+          "type": "boolean"
+        },
+        "exclude": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fail_on_findings": {
+          "type": "boolean"
+        },
+        "format": {
+          "$ref": "#/$defs/ManifestScanOutputFormat"
+        },
+        "high": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "include": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "out": {
+          "type": "string"
+        },
+        "respect_gitignore": {
+          "type": "boolean"
+        },
+        "threshold": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer",
+          "x-effigy-alias-of": "warn"
+        },
+        "warn": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestIncludeDirective": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "ManifestIncludeEntry": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ManifestIncludeDirective"
+        }
+      ]
+    },
+    "ManifestInlineTaskDefinition": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "rhai": {
+          "type": "string"
+        },
+        "run": {
+          "type": "string"
+        },
+        "run_in": {
+          "$ref": "#/$defs/ManifestTaskRunIn"
+        },
+        "task": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestInlineTaskDefinitionShorthand": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "durable": {
+          "default": false,
+          "description": "Declare opaque script/adapter descendants which need retained Effigy\nauthority. The whole declared tree is admitted durably before go.",
+          "type": "boolean"
+        },
+        "group": {
+          "type": "string"
+        },
+        "rhai": {
+          "type": "string"
+        },
+        "run": {
+          "type": "string"
+        },
+        "run_in": {
+          "$ref": "#/$defs/ManifestTaskRunIn"
+        },
+        "task": {
+          "type": "string"
+        },
+        "visibility": {
+          "$ref": "#/$defs/ManifestTaskVisibility"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestInlineWorkspaceContainerConfig": {
+      "additionalProperties": true,
+      "properties": {
+        "image": {
+          "type": "string"
+        },
+        "mount": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestIsolationAdoption": {
+      "additionalProperties": false,
+      "properties": {
+        "repo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "type": "object"
+    },
+    "ManifestIsolationConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestJsPackageManager": {
+      "enum": [
+        "bun",
+        "pnpm",
+        "npm",
+        "direct"
+      ],
+      "type": "string"
+    },
+    "ManifestManagedConcurrentEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "after": {
+          "default": [],
+          "description": "What this entry must wait for before it starts. `environment` names\nthe managed run's environment phase, which always completes (or is\nobserved ready) before any workload starts; declaring it is optional\nand states the dependency the session already has. Ordering between\nhost processes is `depends_on` on the container's declaration.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "label": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "run": {
+          "type": "string"
+        },
+        "run_in": {
+          "$ref": "#/$defs/ManifestTaskRunIn",
+          "description": "Per-entry execution context override. When the parent task\nbinds to a container/workspace, individual concurrent entries\ncan opt out of that wrap with `run_in = \"host\"` — useful for\nhost-only sidecars (e.g. an `autossh` tunnel that depends on\nthe developer's local ssh_config). Defaults to `Either`,\nmeaning the entry inherits the parent task's execution context."
+        },
+        "service": {
+          "type": "string"
+        },
+        "setup": {
+          "items": {
+            "$ref": "#/$defs/ManifestManagedRunStep"
+          },
+          "type": "array"
+        },
+        "shutdown_on_exit": {
+          "type": "boolean"
+        },
+        "start": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "start_after_ms": {
+          "description": "Retired ordering timer: a\nmanaged session starts workloads after observed readiness, never on a\nfixed delay. It still delays the entry for the v0.15 line and warns\ntowards `after`/`depends_on`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tab": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "task": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestManagedHostListener": {
+      "additionalProperties": false,
+      "properties": {
+        "bind": {
+          "description": "Loopback preference passed to the adapter. Port 0 asks the adapter and\nOS for a dynamic port; fixed ports must be bound strictly.",
+          "type": "string"
+        },
+        "readiness": {
+          "$ref": "#/$defs/ManifestManagedHostListenerReadiness"
+        },
+        "route": {
+          "$ref": "#/$defs/ManifestManagedHostListenerRoute"
+        }
+      },
+      "required": [
+        "bind",
+        "readiness",
+        "route"
+      ],
+      "type": "object"
+    },
+    "ManifestManagedHostListenerReadiness": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "status": {
+          "default": 200,
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timeout_secs": {
+          "default": 60,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "ManifestManagedHostListenerRoute": {
+      "additionalProperties": false,
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "tls": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "domain"
+      ],
+      "type": "object"
+    },
+    "ManifestManagedProfile": {
+      "additionalProperties": false,
+      "properties": {
+        "concurrent": {
+          "items": {
+            "$ref": "#/$defs/ManifestManagedConcurrentEntry"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestManagedRun": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/ManifestManagedRunStep"
+          },
+          "type": "array"
+        },
+        {
+          "$ref": "#/$defs/ManifestManagedRunStepTable"
+        }
+      ]
+    },
+    "ManifestManagedRunStep": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ManifestManagedRunStepTable"
+        }
+      ]
+    },
+    "ManifestManagedRunStepTable": {
+      "additionalProperties": false,
+      "properties": {
+        "env": {
+          "$ref": "#/$defs/ManifestRunStepEnv"
+        },
+        "env_file": {
+          "$ref": "#/$defs/ManifestEnvFileDirective"
+        },
+        "id": {
+          "type": "string"
+        },
+        "rhai": {
+          "type": "string"
+        },
+        "run": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestManagedRunStepTableShorthand": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "description": "One line of human context for a public selector, shown by\n`effigy tasks` and `effigy <task> --help`.",
+          "type": "string"
+        },
+        "durable": {
+          "default": false,
+          "description": "Declare opaque script/adapter descendants which need retained Effigy\nauthority. The whole declared tree is admitted durably before go.",
+          "type": "boolean"
+        },
+        "env": {
+          "$ref": "#/$defs/ManifestRunStepEnv"
+        },
+        "env_file": {
+          "$ref": "#/$defs/ManifestEnvFileDirective"
+        },
+        "group": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "rhai": {
+          "type": "string"
+        },
+        "run": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string"
+        },
+        "timeout_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "visibility": {
+          "$ref": "#/$defs/ManifestTaskVisibility"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestPackageManagerConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "js": {
+          "$ref": "#/$defs/ManifestJsPackageManager"
+        },
+        "js_ts": {
+          "$ref": "#/$defs/ManifestJsPackageManager",
+          "x-effigy-alias-of": "js"
+        },
+        "typescript": {
+          "$ref": "#/$defs/ManifestJsPackageManager",
+          "x-effigy-alias-of": "js"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestPinnedSourceConfig": {
+      "additionalProperties": false,
+      "description": "One pinned extra source acquired beside the project checkout.\n\nExactly one of `rev` and `rev_file` selects the commit. An existing working\ncopy is never reset, fetched forward or cleaned: a different HEAD or local\nchanges are reported as drift and left untouched.",
+      "properties": {
+        "git": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "rev": {
+          "type": "string"
+        },
+        "rev_file": {
+          "description": "A file holding the pinned commit, relative to the manifest.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "git",
+        "path"
+      ],
+      "type": "object"
+    },
+    "ManifestQaCoverageGapTable": {
+      "additionalProperties": false,
+      "properties": {
+        "input": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "input",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ManifestQaCovers": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "ManifestQaGroupTable": {
+      "additionalProperties": false,
+      "description": "Raw `[qa.groups.<name>]` / `[qa_group]` table before validation.",
+      "properties": {
+        "catalog": {
+          "type": "string"
+        },
+        "coverage_gaps": {
+          "items": {
+            "$ref": "#/$defs/ManifestQaCoverageGapTable"
+          },
+          "type": "array"
+        },
+        "created": {
+          "type": "string"
+        },
+        "expectation_basis": {
+          "type": "string"
+        },
+        "expected_wall_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expires": {
+          "type": "string"
+        },
+        "lifecycle": {
+          "type": "string"
+        },
+        "members": {
+          "items": {
+            "$ref": "#/$defs/ManifestQaMemberTable"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "proof_limits": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "scope_policy": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "lifecycle",
+        "purpose",
+        "scope_policy",
+        "proof_limits",
+        "members"
+      ],
+      "type": "object"
+    },
+    "ManifestQaMemberTable": {
+      "additionalProperties": false,
+      "properties": {
+        "args": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "catalog": {
+          "type": "string"
+        },
+        "companions": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "covers": {
+          "$ref": "#/$defs/ManifestQaCovers"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "limits": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "surface": {
+          "type": "string"
+        },
+        "targets": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "task": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "task",
+        "targets",
+        "limits"
+      ],
+      "type": "object"
+    },
+    "ManifestQaSection": {
+      "additionalProperties": false,
+      "description": "Bounded QA groups (contract 051).",
+      "properties": {
+        "groups": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestQaGroupTable"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestReleaseArtifactConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task",
+        "path"
+      ],
+      "type": "object"
+    },
+    "ManifestReleaseConfig": {
+      "additionalProperties": false,
+      "description": "One `[release]` table (contract 054 §4).\n\nThe top-level single-identity keys are the shorthand for a one-`semver`\nidentity release. `identities`, `artifacts`, `targets` and `approve` express\nthe wider pipeline; `effigy release status` and `effigy release --plan`\nresolve them today (contract 054 §5).",
+      "properties": {
+        "approve": {
+          "description": "Stage boundaries that stop the Run for approval. `null` (the key is\nabsent) means the §10 ruling 3 default: `publish` when any target is not\na `tag` target, nothing otherwise. An explicit empty list means never.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "artifacts": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestReleaseArtifactConfig"
+          },
+          "description": "Build artifacts recorded by certify and carried by every target.",
+          "type": "object"
+        },
+        "changelog": {
+          "type": "string"
+        },
+        "gates": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestReleaseGateConfig"
+          },
+          "type": "object"
+        },
+        "identities": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestReleaseIdentityConfig"
+          },
+          "description": "Named identities (contract 054 §4.2, §4.3). Absent or empty means the\nshorthand's single identity.",
+          "type": "object"
+        },
+        "initial-tag-current-version": {
+          "type": "boolean"
+        },
+        "pre-1-0": {
+          "type": "boolean"
+        },
+        "sync-files": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tag-format": {
+          "type": "string"
+        },
+        "targets": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestReleaseTargetConfig"
+          },
+          "description": "Publish destinations, in declared order (contract 054 §4.2).",
+          "type": "object"
+        },
+        "version-file": {
+          "type": "string"
+        },
+        "version-path": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestReleaseGateConfig": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ManifestReleaseGateDetails"
+        }
+      ]
+    },
+    "ManifestReleaseGateDetails": {
+      "additionalProperties": false,
+      "description": "A gate runs either a shell `command` or an Effigy `task`, in one `stage`.",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "stage": {
+          "$ref": "#/$defs/ManifestReleaseGateStage"
+        },
+        "task": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestReleaseGateStage": {
+      "enum": [
+        "pre",
+        "certify"
+      ],
+      "type": "string"
+    },
+    "ManifestReleaseIdentityConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "follows": {
+          "description": "Bump together with this identity instead of independently.",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ManifestReleaseIdentityKind"
+        },
+        "tag-format": {
+          "type": "string"
+        },
+        "task": {
+          "description": "For `kind = \"task\"`: the task that prints this identity.",
+          "type": "string"
+        },
+        "version-file": {
+          "type": "string"
+        },
+        "version-path": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestReleaseIdentityKind": {
+      "oneOf": [
+        {
+          "const": "semver",
+          "description": "A version file, bumped from the changelog.",
+          "type": "string"
+        },
+        {
+          "const": "digest",
+          "description": "The digest of the identity's artifact.",
+          "type": "string"
+        },
+        {
+          "const": "source",
+          "description": "The source commit SHA.",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "A project task prints the identity.",
+          "type": "string"
+        }
+      ]
+    },
+    "ManifestReleaseTargetConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "check": {
+          "description": "For `kind = \"task\"`: the idempotency probe that reports whether this\ncandidate is already at the destination (contract 054 §7).",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ManifestReleaseTargetKind"
+        },
+        "task": {
+          "description": "For `kind = \"task\"`: the task that publishes the candidate.",
+          "type": "string"
+        },
+        "verify": {
+          "description": "The task that verifies what was published.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ManifestReleaseTargetKind": {
+      "enum": [
+        "tag",
+        "task"
+      ],
+      "type": "string"
+    },
+    "ManifestRunStepEnv": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": "object"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "ManifestScanConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "attention_markers": {
+          "deprecated": true,
+          "description": "`[scan.attention_markers]` is ignored; search markers with `rg -n 'TODO|FIXME' <path>` instead"
+        },
+        "boundary_violations": {
+          "deprecated": true,
+          "description": "`[scan.boundary_violations]` is ignored; the graph-backed boundary layers are gone and have no replacement"
+        },
+        "comment_ratio": {
+          "deprecated": true,
+          "description": "`[scan.comment_ratio]` is ignored; the scanner was removed and has no replacement"
+        },
+        "dead_code": {
+          "deprecated": true,
+          "description": "`[scan.dead_code]` is ignored; the graph-backed scanner is gone and has no replacement"
+        },
+        "duplicate_blocks": {
+          "$ref": "#/$defs/ManifestDuplicateBlocksConfig"
+        },
+        "generated_assets": {
+          "deprecated": true,
+          "description": "`[scan.generated_assets]` is ignored; keep bulky generated output out of versioned paths with `.gitignore`"
+        },
+        "generated_in_src": {
+          "deprecated": true,
+          "description": "`[scan.generated_in_src]` is ignored; keep generated output outside source trees"
+        },
+        "god_files": {
+          "$ref": "#/$defs/ManifestGodFilesConfig"
+        },
+        "stale_suppressions": {
+          "deprecated": true,
+          "description": "`[scan.stale_suppressions]` is ignored; let each tool report its own unused suppressions"
+        },
+        "validation_gaps": {
+          "deprecated": true,
+          "description": "`[scan.validation_gaps]` is ignored; use `effigy test --plan` to choose tests for changed files"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestScanOutputFormat": {
+      "enum": [
+        "text",
+        "markdown"
+      ],
+      "type": "string"
+    },
+    "ManifestSecretKeyConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "required": {
+          "default": false,
+          "type": "boolean"
+        },
+        "targets": {
+          "items": {
+            "$ref": "#/$defs/ManifestSecretTarget"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestSecretTarget": {
+      "enum": [
+        "tasks",
+        "containers",
+        "rhai",
+        "deploy",
+        "artifacts"
+      ],
+      "type": "string"
+    },
+    "ManifestSecretsBackend": {
+      "enum": [
+        "effigy-vault",
+        "external"
+      ],
+      "type": "string"
+    },
+    "ManifestSecretsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "backend": {
+          "$ref": "#/$defs/ManifestSecretsBackend"
+        },
+        "external": {
+          "$ref": "#/$defs/ManifestSecretsExternalConfig"
+        },
+        "keys": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestSecretKeyConfig"
+          },
+          "type": "object"
+        },
+        "vault": {
+          "$ref": "#/$defs/ManifestSecretsVaultConfig"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestSecretsExternalConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "adapter": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestSecretsVaultConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "generate": {
+          "$ref": "#/$defs/ManifestInlineTaskDefinition"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestSourceUpdate": {
+      "description": "How the Prepare paths treat a pin that is behind its declaration or its\nupstream (contract 020). `Auto` is the default: `dev`, `bootstrap` and\n`container up` refresh it themselves. `Manual` restores the strict rule\nwhere only `effigy bundle sync` moves selected bytes.",
+      "enum": [
+        "auto",
+        "manual"
+      ],
+      "type": "string"
+    },
+    "ManifestSystemConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "container": {
+          "$ref": "#/$defs/ManifestWorkspaceContainerRef"
+        },
+        "default_workspace": {
+          "type": "string"
+        },
+        "home": {
+          "type": "string"
+        },
+        "isolation": {
+          "items": {
+            "$ref": "#/$defs/ManifestIsolationAdoption"
+          },
+          "type": "array"
+        },
+        "mounts": {
+          "items": {
+            "$ref": "#/$defs/ManifestSystemMount"
+          },
+          "type": "array"
+        },
+        "user": {
+          "type": "string"
+        },
+        "working_dir": {
+          "type": "string"
+        },
+        "workspaces": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestWorkspaceConfig"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestSystemMount": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ManifestSystemMountTable"
+        }
+      ]
+    },
+    "ManifestSystemMountTable": {
+      "additionalProperties": false,
+      "properties": {
+        "catalog": {
+          "type": "boolean"
+        },
+        "member": {
+          "type": "string"
+        },
+        "options": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestSystemsConfig": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ManifestSystemConfig"
+      },
+      "properties": {
+        "default": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestTask": {
+      "additionalProperties": false,
+      "properties": {
+        "admission": {
+          "$ref": "#/$defs/ManifestTaskAdmission"
+        },
+        "cache": {
+          "$ref": "#/$defs/ManifestTaskCache"
+        },
+        "concurrent": {
+          "items": {
+            "$ref": "#/$defs/ManifestManagedConcurrentEntry"
+          },
+          "type": "array"
+        },
+        "container_lifecycle": {
+          "type": "boolean"
+        },
+        "description": {
+          "description": "One line of human context for a public selector, shown by\n`effigy tasks` and `effigy <task> --help`.",
+          "type": "string"
+        },
+        "durable": {
+          "default": false,
+          "description": "Declare opaque script/adapter descendants which need retained Effigy\nauthority. The whole declared tree is admitted durably before go.",
+          "type": "boolean"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "env_file": {
+          "$ref": "#/$defs/ManifestEnvFileDirective"
+        },
+        "fail_on_non_zero": {
+          "type": "boolean"
+        },
+        "gateway": {
+          "type": "boolean"
+        },
+        "group": {
+          "type": "string"
+        },
+        "health_wait": {
+          "type": "boolean"
+        },
+        "health_wait_timeout_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lock": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "profiles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestManagedProfile"
+          },
+          "description": "Alphabetical regardless of TOML declaration order (`preserve_order` is\nenabled for `[release.gates]`).",
+          "type": "object"
+        },
+        "ready_message": {
+          "type": "string"
+        },
+        "run": {
+          "$ref": "#/$defs/ManifestManagedRun"
+        },
+        "run_in": {
+          "$ref": "#/$defs/ManifestTaskRunIn"
+        },
+        "scratch": {
+          "description": "`false` keeps this task out of the configured per-run scratch\ndirectory (user config `[scratch]`). Unset or `true` uses it.",
+          "type": "boolean"
+        },
+        "secrets": {
+          "$ref": "#/$defs/ManifestTaskSecretsMode"
+        },
+        "stay_in_shell": {
+          "type": "boolean"
+        },
+        "system": {
+          "type": "string"
+        },
+        "visibility": {
+          "$ref": "#/$defs/ManifestTaskVisibility"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestTaskAdmission": {
+      "enum": [
+        "heavy"
+      ],
+      "type": "string"
+    },
+    "ManifestTaskCache": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "env": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "inputs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "outputs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestTaskDefaultsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "run_in": {
+          "$ref": "#/$defs/ManifestTaskRunIn"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestTaskDefinition": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/ManifestManagedRunStep"
+          },
+          "type": "array"
+        },
+        {
+          "$ref": "#/$defs/ManifestTask"
+        },
+        {
+          "$ref": "#/$defs/ManifestInlineTaskDefinitionShorthand"
+        },
+        {
+          "$ref": "#/$defs/ManifestManagedRunStepTableShorthand"
+        }
+      ]
+    },
+    "ManifestTaskRunIn": {
+      "enum": [
+        "host",
+        "container",
+        "either"
+      ],
+      "type": "string"
+    },
+    "ManifestTaskSecretsMode": {
+      "enum": [
+        "required"
+      ],
+      "type": "string"
+    },
+    "ManifestTaskVisibility": {
+      "description": "Discovery policy only: internal tasks remain directly runnable.",
+      "enum": [
+        "public",
+        "internal"
+      ],
+      "type": "string"
+    },
+    "ManifestTestConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "cargo_env_match": {
+          "$ref": "#/$defs/ManifestCargoEnvMatchMode"
+        },
+        "exclude_catalogs": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "max_parallel": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runners": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestTestRunnerOverride"
+          },
+          "type": "object"
+        },
+        "suites": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ManifestTestSuite"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestTestRunnerOverride": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ManifestTestRunnerOverrideTable"
+        }
+      ]
+    },
+    "ManifestTestRunnerOverrideTable": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestTestSuite": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ManifestTestSuiteTable"
+        }
+      ]
+    },
+    "ManifestTestSuiteTable": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "default": true,
+          "type": "boolean"
+        },
+        "env": {
+          "$ref": "#/$defs/ManifestRunStepEnv"
+        },
+        "env_file": {
+          "$ref": "#/$defs/ManifestEnvFileDirective"
+        },
+        "run": {
+          "$ref": "#/$defs/ManifestManagedRun"
+        },
+        "setup": {
+          "items": {
+            "$ref": "#/$defs/ManifestManagedRunStep"
+          },
+          "type": "array"
+        },
+        "teardown": {
+          "items": {
+            "$ref": "#/$defs/ManifestManagedRunStep"
+          },
+          "type": "array"
+        },
+        "teardown_policy": {
+          "$ref": "#/$defs/ManifestTestSuiteTeardownPolicy"
+        }
+      },
+      "required": [
+        "run"
+      ],
+      "type": "object"
+    },
+    "ManifestTestSuiteTeardownPolicy": {
+      "enum": [
+        "always",
+        "on-success"
+      ],
+      "type": "string"
+    },
+    "ManifestWorkspaceConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "container": {
+          "$ref": "#/$defs/ManifestWorkspaceContainerRef"
+        },
+        "home": {
+          "type": "string"
+        },
+        "mounts": {
+          "items": {
+            "$ref": "#/$defs/ManifestSystemMount"
+          },
+          "type": "array"
+        },
+        "user": {
+          "type": "string"
+        },
+        "working_dir": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ManifestWorkspaceContainerRef": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ManifestInlineWorkspaceContainerConfig"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "An Effigy project manifest after includes and bundle defaults are composed. A fragment on its own may omit keys that this schema requires.",
+  "properties": {
+    "bootstrap": {
+      "$ref": "#/$defs/ManifestBootstrapConfig",
+      "description": "What `effigy bootstrap` prepares and starts."
+    },
+    "bundle": {
+      "$ref": "#/$defs/ManifestBundleConfig",
+      "description": "The bundle that supplies manifest defaults."
+    },
+    "catalog": {
+      "$ref": "#/$defs/ManifestCatalog",
+      "description": "This catalog's alias, members and external sources."
+    },
+    "containers": {
+      "$ref": "#/$defs/ManifestContainersConfig",
+      "description": "Container environments."
+    },
+    "contracts": {
+      "$ref": "#/$defs/ManifestContractsConfig",
+      "description": "The project's own JSON contract paths."
+    },
+    "data": {
+      "$ref": "#/$defs/ManifestDataConfig",
+      "description": "Named database targets for data commands."
+    },
+    "defer": {
+      "$ref": "#/$defs/ManifestDefer",
+      "description": "Where selectors this catalog does not define are sent."
+    },
+    "demos": {
+      "deprecated": true,
+      "description": "Removed in v0.15. Loads and is ignored."
+    },
+    "deploy": {
+      "additionalProperties": true,
+      "description": "Raw deployment transaction config keyed by environment.\n\nThis intentionally remains a raw TOML value in the manifest crate so\nthe runner can evolve `[deploy.<env>]` without forcing every manifest\nconsumer to depend on deployment transaction semantics.",
+      "type": "object"
+    },
+    "distribution": {
+      "deprecated": true,
+      "description": "Removed in v0.15. Loads and is ignored."
+    },
+    "docs_policy": {
+      "$ref": "#/$defs/ManifestDocsPolicyConfig",
+      "description": "Documentation indexes and cross-repository sharing."
+    },
+    "env": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ManifestEnvEntry"
+      },
+      "description": "Environment values and named environment profiles.",
+      "type": "object"
+    },
+    "env_schema": {
+      "$ref": "#/$defs/ManifestEnvSchemaConfig",
+      "description": "Env schema resolution for task environments."
+    },
+    "isolation": {
+      "$ref": "#/$defs/ManifestIsolationConfig",
+      "description": "Paths kept separate for each isolated workspace."
+    },
+    "manifest": {
+      "$ref": "#/$defs/ManifestCompositionSection",
+      "description": "Composition: other files to include and version bounds."
+    },
+    "package_manager": {
+      "$ref": "#/$defs/ManifestPackageManagerConfig",
+      "description": "Preferred package managers."
+    },
+    "qa": {
+      "$ref": "#/$defs/ManifestQaSection",
+      "description": "Maintained bounded QA groups keyed under `[qa.groups.<name>]`\n(contract 051). Selected only through the explicit `tasks qa-group`\nsurfaces; never task aliases and never implicit discovery."
+    },
+    "release": {
+      "$ref": "#/$defs/ManifestReleaseConfig",
+      "description": "Release identities, gates, artifacts and targets."
+    },
+    "scan": {
+      "$ref": "#/$defs/ManifestScanConfig",
+      "description": "Built-in repository scanners."
+    },
+    "secrets": {
+      "$ref": "#/$defs/ManifestSecretsConfig",
+      "description": "Declared secrets and the backend that holds them."
+    },
+    "shell": {
+      "deprecated": true,
+      "description": "Removed in v0.15. Loads and is ignored."
+    },
+    "sources": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ManifestPinnedSourceConfig"
+      },
+      "description": "Pinned extra sources acquired beside this checkout (contract 020).\nDeclared as `[sources.<name>]`; replaces the removed\n`[bootstrap].children`.",
+      "type": "object"
+    },
+    "systems": {
+      "$ref": "#/$defs/ManifestSystemsConfig",
+      "description": "Systems and the workspaces tasks run in."
+    },
+    "task_defaults": {
+      "$ref": "#/$defs/ManifestTaskDefaultsConfig",
+      "description": "Defaults applied to every task."
+    },
+    "tasks": {
+      "additionalProperties": {
+        "$ref": "#/$defs/ManifestTaskDefinition"
+      },
+      "description": "Tasks by selector name.",
+      "type": "object"
+    },
+    "test": {
+      "$ref": "#/$defs/ManifestTestConfig",
+      "description": "Suites and settings for the built-in `effigy test`."
+    }
+  },
+  "title": "effigy.toml",
+  "type": "object"
+}

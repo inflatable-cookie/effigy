@@ -1,0 +1,904 @@
+# 086 - Manifest Key Reference
+
+<!-- Generated from the serde manifest model. Do not edit by hand: change the
+     Rust types, then run `effigy manifest:schema:write`. -->
+
+Every key `effigy.toml` accepts, generated from the types the loader parses.
+For patterns and examples, use the
+[manifest cookbook](022-manifest-cookbook.md). Editors and validators can use
+the [JSON Schema](../../crates/effigy-json-schema/schemas/effigy.manifest.schema.json).
+
+The tables describe shape after includes and bundle defaults are composed.
+Rules that span keys are enforced by the loader. `<name>` stands for a key you
+choose and `[]` for a list item.
+
+## Top level
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `bootstrap` | table ([BootstrapConfig](#bootstrapconfig)) | What `effigy bootstrap` prepares and starts. |
+| `bundle` | table ([BundleConfig](#bundleconfig)) | The bundle that supplies manifest defaults. |
+| `catalog` | table ([Catalog](#catalog)) | This catalog's alias, members and external sources. |
+| `containers` | table ([ContainersConfig](#containersconfig)) | Container environments. |
+| `contracts` | table ([ContractsConfig](#contractsconfig)) | The project's own JSON contract paths. |
+| `data` | table ([DataConfig](#dataconfig)) | Named database targets for data commands. |
+| `defer` | table ([Defer](#defer)) | Where selectors this catalog does not define are sent. |
+| `demos` | any value | Retired. Removed in v0.15. Loads and is ignored. |
+| `deploy` | table | Raw deployment transaction config keyed by environment. |
+| `distribution` | any value | Retired. Removed in v0.15. Loads and is ignored. |
+| `docs_policy` | table ([DocsPolicyConfig](#docspolicyconfig)) | Documentation indexes and cross-repository sharing. |
+| `env` | table of (string or list of table of string) | Environment values and named environment profiles. |
+| `env_schema` | table ([EnvSchemaConfig](#envschemaconfig)) | Env schema resolution for task environments. |
+| `isolation` | table ([IsolationConfig](#isolationconfig)) | Paths kept separate for each isolated workspace. |
+| `manifest` | table ([CompositionSection](#compositionsection)) | Composition: other files to include and version bounds. |
+| `package_manager` | table ([PackageManagerConfig](#packagemanagerconfig)) | Preferred package managers. |
+| `qa` | table ([QaSection](#qasection)) | Maintained bounded QA groups keyed under `[qa.groups.<name>]` (contract 051). Selected only through the explicit `tasks qa-group` surfaces; never task aliases and never implicit discovery. |
+| `release` | table ([ReleaseConfig](#releaseconfig)) | Release identities, gates, artifacts and targets. |
+| `scan` | table ([ScanConfig](#scanconfig)) | Built-in repository scanners. |
+| `secrets` | table ([SecretsConfig](#secretsconfig)) | Declared secrets and the backend that holds them. |
+| `shell` | any value | Retired. Removed in v0.15. Loads and is ignored. |
+| `sources` | table of table ([PinnedSourceConfig](#pinnedsourceconfig)) | Pinned extra sources acquired beside this checkout (contract 020). Declared as `[sources.<name>]`; replaces the removed `[bootstrap].children`. |
+| `systems` | table ([SystemsConfig](#systemsconfig)) | Systems and the workspaces tasks run in. |
+| `task_defaults` | table ([TaskDefaultsConfig](#taskdefaultsconfig)) | Defaults applied to every task. |
+| `tasks` | table of (string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) or table ([Task](#task)) or table ([InlineTaskDefinitionShorthand](#inlinetaskdefinitionshorthand)) or table ([ManagedRunStepTableShorthand](#managedrunsteptableshorthand))) | Tasks by selector name. |
+| `test` | table ([TestConfig](#testconfig)) | Suites and settings for the built-in `effigy test`. |
+
+## BootstrapConfig
+
+At `bootstrap`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `setup` | list of string | Ordered task selectors run after the checkout, its sources and its submodules are ready. |
+| `start` | string | The one task selector started last unless `--no-start` is passed. |
+| `submodules` | boolean | Recursively initialise submodules at their recorded commits. Default `false`. |
+
+## BundleConfig
+
+At `bundle`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `base` | table ([BundleBase](#bundlebase)) | Where the bundle comes from. |
+| `update` | `"auto"` or `"manual"` |  |
+| `<name>` | any value | Further keys are passed through. |
+
+## Catalog
+
+At `catalog`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `alias` | string |  |
+| `graph` | any value | Retired. Removed in v0.15. Loads and is ignored. |
+| `members` | table of string |  |
+| `sources` | table of table ([CatalogSourceConfig](#catalogsourceconfig)) |  |
+
+## ContainersConfig
+
+At `containers`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `default` | string |  |
+| `<name>` | table ([ContainerConfig](#containerconfig)) | |
+
+## ContractsConfig
+
+At `contracts`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `schema_index` | string | Project-relative path to the JSON schema index. |
+| `selection_contract` | string | Project-relative path to the selection payload contract. |
+
+## DataConfig
+
+At `data`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `targets` | table of table ([DataTargetConfig](#datatargetconfig)) |  |
+
+## Defer
+
+At `defer`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `builtins` | list of string |  |
+| `run` (required) | string |  |
+| `run_in` | `"host"` or `"container"` or `"either"` |  |
+
+## DocsPolicyConfig
+
+At `docs_policy`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `graph` | any value | Retired. Retired in v0.16 (delivery D1): the repository-defined documentation graph. Accepted only so an older manifest still loads; nothing reads it and validation names it once so the owner can delete the table. Default `false`. |
+| `indexes` | table of table ([DocsPolicyIndexConfig](#docspolicyindexconfig)) |  |
+| `next-actions` | table of table ([DocsPolicyNextActionConfig](#docspolicynextactionconfig)) | Also accepts `next_actions`. |
+| `sources` | table ([DocsPolicySourcesConfig](#docspolicysourcesconfig)) |  |
+
+## EnvSchemaConfig
+
+At `env_schema`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `enabled` | boolean |  |
+| `exec_timeout` | integer |  |
+| `schema` | string |  |
+
+## IsolationConfig
+
+At `isolation`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `paths` | list of string |  |
+
+## CompositionSection
+
+At `manifest`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `extend` | list of string | Files applied over the composed manifest. |
+| `include` | list of (string or table ([IncludeDirective](#includedirective))) | Fragment files composed into this manifest. |
+| `maximum_effigy_version` | string | Newest Effigy version the bundle declares support for. |
+| `minimum_effigy_version` | string | Oldest Effigy version that may load this manifest. |
+
+## PackageManagerConfig
+
+At `package_manager`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `js` | `"bun"` or `"pnpm"` or `"npm"` or `"direct"` | Also accepts `js_ts`, `typescript`. |
+
+## QaSection
+
+At `qa`.
+
+Bounded QA groups (contract 051).
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `groups` | table of table ([QaGroupTable](#qagrouptable)) |  |
+
+## ReleaseConfig
+
+At `release`.
+
+One `[release]` table (contract 054 §4).
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `approve` | list of string | Stage boundaries that stop the Run for approval. `null` (the key is absent) means the §10 ruling 3 default: `publish` when any target is not a `tag` target, nothing otherwise. An explicit empty list means never. |
+| `artifacts` | table of table ([ReleaseArtifactConfig](#releaseartifactconfig)) | Build artifacts recorded by certify and carried by every target. |
+| `changelog` | string |  |
+| `gates` | table of (string or table ([ReleaseGateDetails](#releasegatedetails))) |  |
+| `identities` | table of table ([ReleaseIdentityConfig](#releaseidentityconfig)) | Named identities (contract 054 §4.2, §4.3). Absent or empty means the shorthand's single identity. |
+| `initial-tag-current-version` | boolean |  |
+| `pre-1-0` | boolean |  |
+| `sync-files` | list of string |  |
+| `tag-format` | string |  |
+| `targets` | table of table ([ReleaseTargetConfig](#releasetargetconfig)) | Publish destinations, in declared order (contract 054 §4.2). |
+| `version-file` | string |  |
+| `version-path` | string |  |
+
+## ScanConfig
+
+At `scan`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `attention_markers` | any value | Retired. `[scan.attention_markers]` is ignored; search markers with `rg -n 'TODO\|FIXME' <path>` instead |
+| `boundary_violations` | any value | Retired. `[scan.boundary_violations]` is ignored; the graph-backed boundary layers are gone and have no replacement |
+| `comment_ratio` | any value | Retired. `[scan.comment_ratio]` is ignored; the scanner was removed and has no replacement |
+| `dead_code` | any value | Retired. `[scan.dead_code]` is ignored; the graph-backed scanner is gone and has no replacement |
+| `duplicate_blocks` | table ([DuplicateBlocksConfig](#duplicateblocksconfig)) |  |
+| `generated_assets` | any value | Retired. `[scan.generated_assets]` is ignored; keep bulky generated output out of versioned paths with `.gitignore` |
+| `generated_in_src` | any value | Retired. `[scan.generated_in_src]` is ignored; keep generated output outside source trees |
+| `god_files` | table ([GodFilesConfig](#godfilesconfig)) |  |
+| `stale_suppressions` | any value | Retired. `[scan.stale_suppressions]` is ignored; let each tool report its own unused suppressions |
+| `validation_gaps` | any value | Retired. `[scan.validation_gaps]` is ignored; use `effigy test --plan` to choose tests for changed files |
+
+## SecretsConfig
+
+At `secrets`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `backend` | `"effigy-vault"` or `"external"` |  |
+| `external` | table ([SecretsExternalConfig](#secretsexternalconfig)) |  |
+| `keys` | table of table ([SecretKeyConfig](#secretkeyconfig)) |  |
+| `vault` | table ([SecretsVaultConfig](#secretsvaultconfig)) |  |
+
+## PinnedSourceConfig
+
+At `sources.<name>`.
+
+One pinned extra source acquired beside the project checkout.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `git` (required) | string |  |
+| `path` (required) | string |  |
+| `rev` | string |  |
+| `rev_file` | string | A file holding the pinned commit, relative to the manifest. |
+
+## SystemsConfig
+
+At `systems`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `default` | string |  |
+| `<name>` | table ([SystemConfig](#systemconfig)) | |
+
+## TaskDefaultsConfig
+
+At `task_defaults`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `run_in` | `"host"` or `"container"` or `"either"` |  |
+
+## ManagedRunStepTable
+
+At `tasks.<name>.concurrent[].setup[]`, `tasks.<name>.run`, `tasks.<name>.run[]`, `tasks.<name>[]`, `test.suites.<name>.run`, `test.suites.<name>.run[]`, `test.suites.<name>.setup[]`, `test.suites.<name>.teardown[]`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `env` | table of string or string |  |
+| `env_file` | string or list of string |  |
+| `id` | string |  |
+| `rhai` | string |  |
+| `run` | string |  |
+| `task` | string |  |
+| `timeout_ms` | integer |  |
+
+## Task
+
+At `tasks.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `admission` | `"heavy"` |  |
+| `cache` | table ([TaskCache](#taskcache)) |  |
+| `concurrent` | list of table ([ManagedConcurrentEntry](#managedconcurrententry)) |  |
+| `container_lifecycle` | boolean |  |
+| `description` | string | One line of human context for a public selector, shown by `effigy tasks` and `effigy <task> --help`. |
+| `durable` | boolean | Declare opaque script/adapter descendants which need retained Effigy authority. The whole declared tree is admitted durably before go. Default `false`. |
+| `env` | table of string |  |
+| `env_file` | string or list of string |  |
+| `fail_on_non_zero` | boolean |  |
+| `gateway` | boolean |  |
+| `group` | string |  |
+| `health_wait` | boolean |  |
+| `health_wait_timeout_secs` | integer |  |
+| `lock` | string |  |
+| `mode` | string |  |
+| `profiles` | table of table ([ManagedProfile](#managedprofile)) | Alphabetical regardless of TOML declaration order (`preserve_order` is enabled for `[release.gates]`). |
+| `ready_message` | string |  |
+| `run` | string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) or table ([ManagedRunStepTable](#managedrunsteptable)) |  |
+| `run_in` | `"host"` or `"container"` or `"either"` |  |
+| `scratch` | boolean | `false` keeps this task out of the configured per-run scratch directory (user config `[scratch]`). Unset or `true` uses it. |
+| `secrets` | `"required"` |  |
+| `stay_in_shell` | boolean |  |
+| `system` | string |  |
+| `visibility` | `"public"` or `"internal"` |  |
+| `workspace` | string |  |
+
+## InlineTaskDefinitionShorthand
+
+At `tasks.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `description` | string |  |
+| `durable` | boolean | Declare opaque script/adapter descendants which need retained Effigy authority. The whole declared tree is admitted durably before go. Default `false`. |
+| `group` | string |  |
+| `rhai` | string |  |
+| `run` | string |  |
+| `run_in` | `"host"` or `"container"` or `"either"` |  |
+| `task` | string |  |
+| `visibility` | `"public"` or `"internal"` |  |
+
+## ManagedRunStepTableShorthand
+
+At `tasks.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `description` | string | One line of human context for a public selector, shown by `effigy tasks` and `effigy <task> --help`. |
+| `durable` | boolean | Declare opaque script/adapter descendants which need retained Effigy authority. The whole declared tree is admitted durably before go. Default `false`. |
+| `env` | table of string or string |  |
+| `env_file` | string or list of string |  |
+| `group` | string |  |
+| `id` | string |  |
+| `rhai` | string |  |
+| `run` | string |  |
+| `task` | string |  |
+| `timeout_ms` | integer |  |
+| `visibility` | `"public"` or `"internal"` |  |
+
+## TestConfig
+
+At `test`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `cargo_env_match` | `"executable-only"` or `"prefix-aware"` or `"shell-aware"` |  |
+| `exclude_catalogs` | list of string |  |
+| `max_parallel` | integer |  |
+| `runners` | table of (string or table ([TestRunnerOverrideTable](#testrunneroverridetable))) |  |
+| `suites` | table of (string or table ([TestSuiteTable](#testsuitetable))) |  |
+
+## BundleBase
+
+At `bundle.base`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `dir` | string |  |
+| `ref` | string |  |
+| `rev` | string |  |
+| `type` (required) | `"path"` or `"git"` or `"oci"` |  |
+| `url` | string |  |
+
+## CatalogSourceConfig
+
+At `catalog.sources.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `dir` | string |  |
+| `ref` | string |  |
+| `rev` | string |  |
+| `type` (required) | `"path"` or `"git"` or `"oci"` |  |
+| `update` | `"auto"` or `"manual"` |  |
+| `url` | string |  |
+
+## ContainerConfig
+
+At `containers.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `aliases` | table of (string or table ([ContainerExecAliasTableConfig](#containerexecaliastableconfig))) |  |
+| `checkout_scoped_identity` | boolean | Own one Compose identity per checkout even when the checkout keeps primary-checkout behaviour. The identity's suffix is derived from the canonical checkout path, so two primary checkouts on one host never share this environment's project while repeated commands in one checkout reuse it. Runtime-scoped checkouts keep their generation token. Contradicts `share_runtime_identity`. Default `false`. |
+| `compose_file` | string |  |
+| `data` | table ([ContainerDataConfig](#containerdataconfig)) |  |
+| `data_from` | string | Borrow this environment's service data volumes from another environment: services present in both environments with the same catalog entry mount the target environment's named volumes, so the two environments see one database per checkout. Validated at manifest load; see `TaskManifest::validate`. |
+| `dns` | table ([ContainerDnsConfig](#containerdnsconfig)) |  |
+| `driver` | `"colima"` |  |
+| `health` | table ([ContainerHealthConfig](#containerhealthconfig)) |  |
+| `host` | table ([ContainerHostConfig](#containerhostconfig)) |  |
+| `host_processes` | list of table ([ContainerHostProcess](#containerhostprocess)) | Host-side processes that follow this container's lifecycle. Each entry is started after `compose up` succeeds and stopped before `compose down`. Useful for sidecars that the containerised app depends on but that must run on the developer's host (e.g. an `autossh` SSH tunnel that needs the host's ssh_config). Crashes are restarted per the entry's `restart` policy. Output streams to `.effigy/runtime/host-processes/<container>/<name>.log`. |
+| `lifecycle` | table ([ContainerLifecycleConfig](#containerlifecycleconfig)) |  |
+| `primary_service` | string |  |
+| `profile` | string |  |
+| `project_name` | string |  |
+| `secrets` | table ([ContainerSecretsConfig](#containersecretsconfig)) |  |
+| `services` | table of table ([ContainerServiceConfig](#containerserviceconfig)) |  |
+| `share_runtime_identity` | boolean | Deliberately reuse one Compose identity across linked worktrees. Default `false`. |
+| `startup` | `"attached"` or `"detached"` |  |
+| `working_dir` | string |  |
+| `workspace_source` | string | Where this environment's `/workspace` source comes from. `checkout`, the default, binds this checkout's own host path. `staged` binds the checkout's staged source closure under the runtime profile's writable host mount whenever that profile does not share the checkout's path, so a builder the VM could not reach never compiles an empty directory. |
+
+## DataTargetConfig
+
+At `data.targets.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `database` (required) | string |  |
+| `service` (required) | string |  |
+
+## DocsPolicyIndexConfig
+
+At `docs_policy.indexes.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `dir` (required) | string |  |
+| `exclude` | list of string |  |
+| `file` (required) | string |  |
+| `section` | string |  |
+
+## DocsPolicyNextActionConfig
+
+At `docs_policy.next-actions.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `allowlist-file` (required) | string | Also accepts `allowlist_file`. |
+| `heading` (required) | string |  |
+| `index` (required) | string |  |
+
+## DocsPolicySourcesConfig
+
+At `docs_policy.sources`.
+
+Repository-owned cross-repository sharing declaration (`[docs_policy.sources]`).
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `front-doors` | list of string | Repository-relative files an agent should read first. Also accepts `front_doors`. |
+| `share` | boolean | Opt in to cross-repository routing. Absent or `false` is `not-shared`. Default `false`. |
+| `skill-roots` | list of string | Repository-relative directories holding agent skills. Also accepts `skill_roots`. |
+
+## IncludeDirective
+
+At `manifest.include[]`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `path` (required) | string |  |
+
+## QaGroupTable
+
+At `qa.groups.<name>`.
+
+Raw `[qa.groups.<name>]` / `[qa_group]` table before validation.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `catalog` | string |  |
+| `coverage_gaps` | list of table ([QaCoverageGapTable](#qacoveragegaptable)) |  |
+| `created` | string |  |
+| `expectation_basis` | string |  |
+| `expected_wall_ms` | integer |  |
+| `expires` | string |  |
+| `lifecycle` (required) | string |  |
+| `members` (required) | list of table ([QaMemberTable](#qamembertable)) |  |
+| `name` | string |  |
+| `proof_limits` (required) | list of string |  |
+| `purpose` (required) | string |  |
+| `scope_policy` (required) | string |  |
+
+## ReleaseArtifactConfig
+
+At `release.artifacts.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `path` (required) | string |  |
+| `task` (required) | string |  |
+
+## ReleaseGateDetails
+
+At `release.gates.<name>`.
+
+A gate runs either a shell `command` or an Effigy `task`, in one `stage`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `command` | string |  |
+| `description` | string |  |
+| `stage` | `"pre"` or `"certify"` |  |
+| `task` | string |  |
+
+## ReleaseIdentityConfig
+
+At `release.identities.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `follows` | string | Bump together with this identity instead of independently. |
+| `kind` | `"semver"` or `"digest"` or `"source"` or `"task"` |  |
+| `tag-format` | string |  |
+| `task` | string | For `kind = "task"`: the task that prints this identity. |
+| `version-file` | string |  |
+| `version-path` | string |  |
+
+## ReleaseTargetConfig
+
+At `release.targets.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `check` | string | For `kind = "task"`: the idempotency probe that reports whether this candidate is already at the destination (contract 054 §7). |
+| `kind` (required) | `"tag"` or `"task"` |  |
+| `task` | string | For `kind = "task"`: the task that publishes the candidate. |
+| `verify` | string | The task that verifies what was published. |
+
+## DuplicateBlocksConfig
+
+At `scan.duplicate_blocks`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `critical` | integer |  |
+| `doctor` | boolean |  |
+| `exclude` | list of string |  |
+| `fail_on_findings` | boolean |  |
+| `format` | `"text"` or `"markdown"` |  |
+| `high` | integer |  |
+| `include` | list of string |  |
+| `min_occurrences` | integer |  |
+| `out` | string |  |
+| `respect_gitignore` | boolean |  |
+| `warn` | integer | Also accepts `threshold`. |
+
+## GodFilesConfig
+
+At `scan.god_files`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `critical` | integer |  |
+| `doctor` | boolean |  |
+| `exclude` | list of string |  |
+| `fail_on_findings` | boolean |  |
+| `format` | `"text"` or `"markdown"` |  |
+| `high` | integer |  |
+| `include` | list of string |  |
+| `out` | string |  |
+| `respect_gitignore` | boolean |  |
+| `warn` | integer | Also accepts `threshold`. |
+
+## SecretsExternalConfig
+
+At `secrets.external`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `adapter` | string |  |
+
+## SecretKeyConfig
+
+At `secrets.keys.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `description` | string |  |
+| `required` | boolean | Default `false`. |
+| `targets` | list of (`"tasks"` or `"containers"` or `"rhai"` or `"deploy"` or `"artifacts"`) |  |
+
+## SecretsVaultConfig
+
+At `secrets.vault`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `generate` | table ([InlineTaskDefinition](#inlinetaskdefinition)) |  |
+| `path` | string |  |
+
+## SystemConfig
+
+At `systems.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `container` | string or table ([InlineWorkspaceContainerConfig](#inlineworkspacecontainerconfig)) |  |
+| `default_workspace` | string |  |
+| `home` | string |  |
+| `isolation` | list of table ([IsolationAdoption](#isolationadoption)) |  |
+| `mounts` | list of (string or table ([SystemMountTable](#systemmounttable))) |  |
+| `user` | string |  |
+| `working_dir` | string |  |
+| `workspaces` | table of table ([WorkspaceConfig](#workspaceconfig)) |  |
+
+## TaskCache
+
+At `tasks.<name>.cache`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `enabled` | boolean | Default `false`. |
+| `env` | list of string |  |
+| `inputs` | list of string |  |
+| `outputs` | list of string |  |
+
+## ManagedConcurrentEntry
+
+At `tasks.<name>.concurrent[]`, `tasks.<name>.profiles.<name>.concurrent[]`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `after` | list of string | What this entry must wait for before it starts. `environment` names the managed run's environment phase, which always completes (or is observed ready) before any workload starts; declaring it is optional and states the dependency the session already has. Ordering between host processes is `depends_on` on the container's declaration. |
+| `label` | string |  |
+| `name` | string |  |
+| `role` | string |  |
+| `run` | string |  |
+| `run_in` | `"host"` or `"container"` or `"either"` | Per-entry execution context override. When the parent task binds to a container/workspace, individual concurrent entries can opt out of that wrap with `run_in = "host"` — useful for host-only sidecars (e.g. an `autossh` tunnel that depends on the developer's local ssh_config). Defaults to `Either`, meaning the entry inherits the parent task's execution context. |
+| `service` | string |  |
+| `setup` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) |  |
+| `shutdown_on_exit` | boolean |  |
+| `start` | integer |  |
+| `start_after_ms` | integer | Retired ordering timer: a managed session starts workloads after observed readiness, never on a fixed delay. It still delays the entry for the v0.15 line and warns towards `after`/`depends_on`. |
+| `tab` | integer |  |
+| `task` | string |  |
+
+## ManagedProfile
+
+At `tasks.<name>.profiles.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `concurrent` | list of table ([ManagedConcurrentEntry](#managedconcurrententry)) |  |
+
+## TestRunnerOverrideTable
+
+At `test.runners.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `command` | string |  |
+
+## TestSuiteTable
+
+At `test.suites.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `default` | boolean | Default `true`. |
+| `env` | table of string or string |  |
+| `env_file` | string or list of string |  |
+| `run` (required) | string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) or table ([ManagedRunStepTable](#managedrunsteptable)) |  |
+| `setup` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) |  |
+| `teardown` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable))) |  |
+| `teardown_policy` | `"always"` or `"on-success"` |  |
+
+## ContainerExecAliasTableConfig
+
+At `containers.<name>.aliases.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `command` | string |  |
+| `service` (required) | string |  |
+
+## ContainerDataConfig
+
+At `containers.<name>.data`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `media` | list of string |  |
+| `pull_production` | string |  |
+
+## ContainerDnsConfig
+
+At `containers.<name>.dns`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `base_domain` | string | Apex used for generated TCP aliases and the container host-map cookie domain. Defaults to the first resolved route's domain. |
+| `domain_defaults` | table ([ContainerDnsDomainDefaults](#containerdnsdomaindefaults)) | Defaults applied to each `domains[i]` entry when expanded into a route. Ignored if `domains` is empty. |
+| `domains` | list of string | Sugar: a flat list of domain names that expand into routes inheriting from `domain_defaults`. Literal entries in `routes` with the same domain win over their sugar form, so power users can still override individual entries. |
+| `routes` | list of table ([ContainerDnsRouteConfig](#containerdnsrouteconfig)) |  |
+
+## ContainerHealthConfig
+
+At `containers.<name>.health`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `check` | string |  |
+| `timeout_secs` | integer |  |
+
+## ContainerHostConfig
+
+At `containers.<name>.host`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `fs_events` | `"auto"` or `"on"` or `"off"` or table ([ContainerFsEventsTable](#containerfseventstable)) | Scoped host-to-guest file-event relay for this environment's bind mounts. Shorthand `fs_events = "auto"` or the table form. |
+| `mounts` | list of (string or table ([ContainerHostMountTable](#containerhostmounttable))) |  |
+| `ports` | list of string |  |
+| `publish_address` | string | Host address used when publishing generated compose ports. Defaults to `127.0.0.1` so generated services are only reachable from the local machine. Set to `0.0.0.0` to publish on all interfaces (previous behavior). |
+| `stable_ports` | boolean | Derive a stable host port for every published container port from this checkout's path and probe it at `up`, instead of letting Compose assign one per start. The derived port is never recorded. Off by default. Default `false`. |
+
+## ContainerHostProcess
+
+At `containers.<name>.host_processes[]`.
+
+A host-side process tied to a container's lifecycle.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `cwd` | string | Optional working directory, resolved relative to the manifest checkout. Defaults to the checkout root. |
+| `depends_on` | list of string | Named host processes whose endpoint files this process consumes. |
+| `env` | table of string | Literal environment values provided to this process. Managed dependency endpoint variables are added by Effigy. |
+| `listener` | table ([ManagedHostListener](#managedhostlistener)) | Bind, readiness, and route contract for an actually owned TCP listener. |
+| `name` (required) | string | Stable identifier for this process. Used for its log name and kernel-run lifecycle lookup. Must be unique within the container's `host_processes` list and contain only `[A-Za-z0-9_-]` characters. |
+| `restart` | `"on-failure"` or `"always"` or `"never"` | Restart policy when the process exits. Defaults to `on-failure` (restart only when the exit code is non-zero). `always` restarts regardless; `never` exits the supervisor on first exit. |
+| `restart_delay_ms` | integer | Delay between restart attempts, in milliseconds. Defaults to 1000. |
+| `run` (required) | string | Host shell command to execute. Runs under `sh -lc <run>`. |
+| `shutdown_grace_secs` | integer | Seconds to wait after the shutdown signal before escalating to `SIGKILL`. Defaults to 5. |
+| `shutdown_signal` | string | Signal sent during graceful shutdown. Defaults to `SIGTERM`. Accepts `SIGTERM`, `SIGINT`, `SIGHUP`, or `SIGKILL`. |
+
+## ContainerLifecycleConfig
+
+At `containers.<name>.lifecycle`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `detach_timeout_secs` | integer |  |
+| `on_task_exit` | `"stop"` or `"leave-running"` |  |
+| `shutdown` | `"graceful"` or `"immediate"` |  |
+
+## ContainerSecretsConfig
+
+At `containers.<name>.secrets`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `delivery` | `"compose-env"` or `"runtime-files"` |  |
+| `runtime_dir` | string |  |
+| `source_for_deferrals` | boolean |  |
+
+## ContainerServiceConfig
+
+At `containers.<name>.services.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `catalog` (required) | string |  |
+| `config` | string |  |
+| `shared` | boolean |  |
+| `variant` | string |  |
+| `<name>` | any value | Further keys are passed through. |
+
+## QaCoverageGapTable
+
+At `qa.groups.<name>.coverage_gaps[]`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `input` (required) | string |  |
+| `reason` (required) | string |  |
+
+## QaMemberTable
+
+At `qa.groups.<name>.members[]`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `args` | list of string |  |
+| `catalog` | string |  |
+| `companions` | list of string |  |
+| `covers` | list of string or string |  |
+| `id` (required) | string |  |
+| `kind` (required) | string |  |
+| `limits` (required) | list of string |  |
+| `surface` | string |  |
+| `targets` (required) | list of string |  |
+| `task` (required) | string |  |
+
+## InlineTaskDefinition
+
+At `secrets.vault.generate`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `description` | string |  |
+| `rhai` | string |  |
+| `run` | string |  |
+| `run_in` | `"host"` or `"container"` or `"either"` |  |
+| `task` | string |  |
+
+## InlineWorkspaceContainerConfig
+
+At `systems.<name>.container`, `systems.<name>.workspaces.<name>.container`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `image` | string |  |
+| `mount` | string |  |
+| `<name>` | any value | Further keys are passed through. |
+
+## IsolationAdoption
+
+At `systems.<name>.isolation[]`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `repo` (required) | string |  |
+
+## SystemMountTable
+
+At `systems.<name>.mounts[]`, `systems.<name>.workspaces.<name>.mounts[]`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `catalog` | boolean |  |
+| `member` | string |  |
+| `options` | list of string |  |
+| `source` | string |  |
+| `target` | string |  |
+
+## WorkspaceConfig
+
+At `systems.<name>.workspaces.<name>`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `container` | string or table ([InlineWorkspaceContainerConfig](#inlineworkspacecontainerconfig)) |  |
+| `home` | string |  |
+| `mounts` | list of (string or table ([SystemMountTable](#systemmounttable))) |  |
+| `user` | string |  |
+| `working_dir` | string |  |
+
+## ContainerDnsDomainDefaults
+
+At `containers.<name>.dns.domain_defaults`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `port` | integer |  |
+| `service` | string |  |
+| `target_host` | string | External target in `host:port` form. When set, the gateway registers the route directly against this host listener and skips the container-service resolution. Mutually exclusive with `service`. |
+| `tls` | boolean |  |
+
+## ContainerDnsRouteConfig
+
+At `containers.<name>.dns.routes[]`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `domain` (required) | string |  |
+| `port` | integer |  |
+| `service` | string |  |
+| `target_host` | string | External target in `host:port` form. See `domain_defaults`. Mutually exclusive with `service` on the same route. |
+| `tls` | boolean |  |
+
+## ContainerFsEventsTable
+
+At `containers.<name>.host.fs_events`.
+
+The table form of `[containers.<name>.host].fs_events`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `debounce_ms` | integer | Coalescing window in milliseconds. Defaults to 100; must be greater than zero. |
+| `ignore` | list of string | Paths to skip, added to the built-in default ignores. |
+| `mode` | `"auto"` or `"on"` or `"off"` | Defaults to `auto`. |
+| `paths` | list of string | Subpaths of the writable bind mounts to watch. Empty watches every writable bind mount. |
+| `services` | list of string | Explicit target services for relayed events. Empty targets the primary service. |
+
+## ContainerHostMountTable
+
+At `containers.<name>.host.mounts[]`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `container` (required) | string | Container-side mount target. Absolute path inside the container. |
+| `external` | boolean | Opt-in: source the mount from outside the repo root. Required to use absolute paths, `~` expansion, or `${VAR}` references that resolve outside the repo. Defaults to false. Default `false`. |
+| `host` (required) | string | Host-side path. Supports `${VAR}` (process env) and `~` expansion. Without `external = true`, must resolve to a repo-relative path under the manifest root; with `external = true`, may live anywhere on disk. |
+| `options` | list of string | Extra option tokens (e.g. `["ro"]`) appended after the container path in the rendered mount spec. Reserved for future use; the container layer passes them through unchanged today. |
+
+## ManagedHostListener
+
+At `containers.<name>.host_processes[].listener`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `bind` (required) | string | Loopback preference passed to the adapter. Port 0 asks the adapter and OS for a dynamic port; fixed ports must be bound strictly. |
+| `readiness` (required) | table ([ManagedHostListenerReadiness](#managedhostlistenerreadiness)) |  |
+| `route` (required) | table ([ManagedHostListenerRoute](#managedhostlistenerroute)) |  |
+
+## ManagedHostListenerReadiness
+
+At `containers.<name>.host_processes[].listener.readiness`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `path` (required) | string |  |
+| `status` | integer | Default `200`. |
+| `timeout_secs` | integer | Default `60`. |
+
+## ManagedHostListenerRoute
+
+At `containers.<name>.host_processes[].listener.route`.
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `domain` (required) | string |  |
+| `tls` | boolean | Default `false`. |

@@ -81,6 +81,17 @@ these callers. `deny.toml` remains the dependency policy authority.
 | `effigy-managed` | managed-run/task-plan support |
 | `effigy-rhai` | Rhai integration and scripting support |
 
+The serde types in `effigy-manifest` are the one source of truth for the shape
+of `effigy.toml`. Its `schema` module generates the JSON Schema that
+`effigy-json-schema` embeds and the
+[manifest key reference](../../guides/086-manifest-key-reference.md);
+`effigy manifest:schema:write` regenerates both and `effigy qa:docs` fails when
+either drifts. Doctor takes shape findings from the loader's own grammar.
+Hand-written deserializers name the shape they parse with `schema_from_shape!`,
+serde aliases are repeated as `x-effigy-aliases`, and a parity test compares
+every closed table with the keys the parser accepts. Cross-key rules stay in the
+loader.
+
 ### Container and local runtime
 
 | Crate | Responsibility |
@@ -103,7 +114,7 @@ these callers. `deny.toml` remains the dependency policy authority.
 | `effigy-release` | release orchestration helpers |
 | `effigy-changelog` | changelog parsing, extraction, and release-note support |
 | `effigy-contracts` | contract file loading, project `[contracts]` configuration, and contract-surface helpers |
-| `effigy-json-schema` | the one JSON Schema (Draft 2020-12) validation engine; no Effigy dependencies, so `effigy-rhai` can depend on it ([055](../contracts/055-project-json-contract-validation-contract.md)) |
+| `effigy-json-schema` | the one JSON Schema (Draft 2020-12) validation engine and the published, generated `effigy.toml` schema; no Effigy dependencies, so `effigy-rhai` can depend on it ([055](../contracts/055-project-json-contract-validation-contract.md)) |
 | `effigy-docs-policy` | docs checks and policy validation helpers; recursive walks skip generated `target/` and `node_modules/` at entry ([030](030-docs-check-source-traversal.md)) |
 | `effigy-doctor` | doctor findings and diagnostics model |
 | `effigy-env` | env-schema integration and env contract helpers |

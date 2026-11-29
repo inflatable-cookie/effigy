@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ManifestBundleBase {
     Path {
@@ -22,7 +24,17 @@ pub enum ManifestBundleBase {
 /// upstream (contract 020). `Auto` is the default: `dev`, `bootstrap` and
 /// `container up` refresh it themselves. `Manual` restores the strict rule
 /// where only `effigy bundle sync` moves selected bytes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ManifestSourceUpdate {
     #[default]
@@ -49,6 +61,21 @@ pub struct ManifestBundleConfig {
 pub struct ManifestCatalogSourceConfig {
     pub base: ManifestBundleBase,
     pub update: ManifestSourceUpdate,
+}
+
+/// The schema mirrors the deserializer below: one [`ManifestBundleBase`] table
+/// that may also carry `update`.
+impl schemars::JsonSchema for ManifestCatalogSourceConfig {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ManifestCatalogSourceConfig".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = ManifestBundleBase::json_schema(generator);
+        let update = generator.subschema_for::<ManifestSourceUpdate>();
+        crate::schema::add_property_to_variants(&mut schema, "update", update.to_value());
+        schema
+    }
 }
 
 impl serde::Serialize for ManifestCatalogSourceConfig {
@@ -98,8 +125,9 @@ enum ManifestBundleBaseRepr {
     LegacyString(String),
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+#[schemars(rename = "ManifestBundleBase")]
 enum ManifestBundleBaseTable {
     Path {
         dir: String,
@@ -116,19 +144,28 @@ enum ManifestBundleBaseTable {
     },
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
+#[schemars(transform = crate::schema::reject_legacy_bundle_keys)]
 struct ManifestBundleConfigRepr {
+    /// Where the bundle comes from.
     #[serde(default)]
+    #[schemars(with = "Option<ManifestBundleBaseTable>")]
     base: Option<ManifestBundleBaseRepr>,
     #[serde(default)]
     update: Option<ManifestSourceUpdate>,
     #[serde(default)]
+    #[schemars(skip)]
     name: Option<String>,
     #[serde(default)]
+    #[schemars(skip)]
     base_path: Option<String>,
+    /// Every other key is an input the selected bundle declares.
     #[serde(flatten)]
+    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
     inputs: BTreeMap<String, toml::Value>,
 }
+
+crate::schema::schema_from_shape!(ManifestBundleConfig, ManifestBundleConfigRepr);
 
 impl From<ManifestBundleBaseRepr> for ManifestBundleBase {
     fn from(value: ManifestBundleBaseRepr) -> Self {

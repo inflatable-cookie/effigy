@@ -28,4 +28,6 @@ toml = "1"
 workspace = true
 
 [dev-dependencies]
+effigy-json-schema = { path = "../effigy-json-schema" }
 effigy-test-support = { path = "../effigy-test-support" }
+tempfile = "3"

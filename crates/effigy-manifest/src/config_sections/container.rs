@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use super::ManifestIsolationAdoption;
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 pub struct ManifestContainersConfig {
     #[serde(default)]
     pub default: Option<String>,
@@ -10,7 +10,7 @@ pub struct ManifestContainersConfig {
     pub environments: BTreeMap<String, ManifestContainerConfig>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 pub struct ManifestSystemsConfig {
     #[serde(default)]
     pub default: Option<String>,
@@ -18,7 +18,7 @@ pub struct ManifestSystemsConfig {
     pub systems: BTreeMap<String, ManifestSystemConfig>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSystemConfig {
     #[serde(default)]
@@ -39,7 +39,7 @@ pub struct ManifestSystemConfig {
     pub isolation: Vec<ManifestIsolationAdoption>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestWorkspaceConfig {
     #[serde(default)]
@@ -155,7 +155,16 @@ pub struct ManifestSystemMountTable {
     pub catalog: bool,
 }
 
-#[derive(serde::Deserialize)]
+// The two spellings `ManifestSystemMount`'s deserializer accepts.
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum SystemMountShape {
+    Spec(String),
+    Table(ManifestSystemMountTable),
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawManifestSystemMountTable {
     #[serde(default)]
@@ -203,6 +212,9 @@ impl<'de> serde::Deserialize<'de> for ManifestSystemMountTable {
         })
     }
 }
+
+crate::schema::schema_from_shape!(ManifestSystemMount, SystemMountShape);
+crate::schema::schema_from_shape!(ManifestSystemMountTable, RawManifestSystemMountTable);
 
 fn validate_mount_string<E: serde::de::Error>(
     value: Option<String>,
@@ -299,24 +311,25 @@ impl ManifestWorkspaceConfig {
     }
 }
 
-#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestWorkspaceContainerRef {
     Named(String),
     Inline(ManifestInlineWorkspaceContainerConfig),
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
 pub struct ManifestInlineWorkspaceContainerConfig {
     #[serde(default)]
     pub image: Option<String>,
     #[serde(default)]
     pub mount: Option<String>,
     #[serde(flatten)]
+    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
     pub extra: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerConfig {
     #[serde(default)]
@@ -385,7 +398,7 @@ pub struct ManifestContainerConfig {
     pub host_processes: Vec<ManifestContainerHostProcess>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerSecretsConfig {
     #[serde(default)]
@@ -396,14 +409,14 @@ pub struct ManifestContainerSecretsConfig {
     pub source_for_deferrals: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestContainerSecretDelivery {
     ComposeEnv,
     RuntimeFiles,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerDnsConfig {
     /// Apex used for generated TCP aliases and the container host-map cookie
@@ -458,7 +471,7 @@ impl ManifestContainerDnsConfig {
     }
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerDnsDomainDefaults {
     #[serde(default)]
@@ -475,7 +488,7 @@ pub struct ManifestContainerDnsDomainDefaults {
     pub target_host: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerDnsRouteConfig {
     pub domain: String,
@@ -491,7 +504,7 @@ pub struct ManifestContainerDnsRouteConfig {
     pub target_host: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 pub struct ManifestContainerServiceConfig {
     pub catalog: String,
     #[serde(default)]
@@ -501,17 +514,18 @@ pub struct ManifestContainerServiceConfig {
     #[serde(default)]
     pub shared: Option<bool>,
     #[serde(flatten)]
+    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
     pub params: BTreeMap<String, toml::Value>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestContainerExecAliasConfig {
     Service(String),
     Config(ManifestContainerExecAliasTableConfig),
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerExecAliasTableConfig {
     pub service: String,
@@ -535,34 +549,34 @@ impl ManifestContainerExecAliasConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ManifestContainerDriver {
     Colima,
 }
 
-#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ManifestContainerStartup {
     Attached,
     Detached,
 }
 
-#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestContainerOnTaskExit {
     Stop,
     LeaveRunning,
 }
 
-#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ManifestContainerShutdownMode {
     Graceful,
     Immediate,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerLifecycleConfig {
     #[serde(default)]
@@ -580,7 +594,7 @@ pub struct ManifestContainerLifecycleConfig {
 /// `.effigy/runtime/host-processes/<container>/<name>.log`. The kernel run
 /// owns the process lifecycle; legacy PID, spec and listener records in this
 /// directory are ignored and do not establish ownership.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerHostProcess {
     /// Stable identifier for this process. Used for its log name and
@@ -621,7 +635,7 @@ pub struct ManifestContainerHostProcess {
     pub shutdown_grace_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedHostListener {
     /// Loopback preference passed to the adapter. Port 0 asks the adapter and
@@ -631,7 +645,7 @@ pub struct ManifestManagedHostListener {
     pub route: ManifestManagedHostListenerRoute,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedHostListenerReadiness {
     pub path: String,
@@ -641,7 +655,7 @@ pub struct ManifestManagedHostListenerReadiness {
     pub timeout_secs: u64,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedHostListenerRoute {
     pub domain: String,
@@ -657,7 +671,7 @@ fn default_listener_timeout_secs() -> u64 {
     60
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestContainerHostProcessRestart {
     #[default]
@@ -676,7 +690,7 @@ impl ManifestContainerHostProcessRestart {
     }
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerHealthConfig {
     #[serde(default)]
@@ -685,7 +699,7 @@ pub struct ManifestContainerHealthConfig {
     pub timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerHostConfig {
     #[serde(default)]
@@ -713,7 +727,7 @@ pub struct ManifestContainerHostConfig {
 ///
 /// `auto` runs it when the environment has a writable bind mount to watch,
 /// `on` requires it, and `off` never runs it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ManifestContainerFsEventsMode {
     #[default]
@@ -723,7 +737,7 @@ pub enum ManifestContainerFsEventsMode {
 }
 
 /// The table form of `[containers.<name>.host].fs_events`.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerFsEventsTable {
     /// Defaults to `auto`.
@@ -747,7 +761,7 @@ pub struct ManifestContainerFsEventsTable {
 }
 
 /// `[containers.<name>.host].fs_events`, in shorthand or table form.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestContainerFsEventsConfig {
     /// `fs_events = "auto" | "on" | "off"`.
@@ -768,7 +782,7 @@ pub enum ManifestContainerFsEventsConfig {
 ///
 /// Both forms render down to the same internal mount string before
 /// reaching the compose layer.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestContainerHostMount {
     /// `"host:container[:options]"` — legacy form, repo-relative only.
@@ -778,7 +792,7 @@ pub enum ManifestContainerHostMount {
     Table(ManifestContainerHostMountTable),
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerHostMountTable {
     /// Host-side path. Supports `${VAR}` (process env) and `~` expansion.
@@ -800,7 +814,7 @@ pub struct ManifestContainerHostMountTable {
     pub options: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerDataConfig {
     #[serde(default)]
@@ -809,14 +823,14 @@ pub struct ManifestContainerDataConfig {
     pub pull_production: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDataConfig {
     #[serde(default)]
     pub targets: BTreeMap<String, ManifestDataTargetConfig>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDataTargetConfig {
     pub service: String,

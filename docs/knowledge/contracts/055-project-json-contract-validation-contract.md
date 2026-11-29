@@ -88,6 +88,10 @@ the real CLI. The unavailable row sets `expect_failure` and does not name
 - The crate has no Effigy dependencies, so the planned Rhai JSON Schema API
   (lead `e0330cf7`, Draft 2020-12) depends on this module instead of adding a
   second validator.
+- It also embeds `schemas/effigy.manifest.schema.json`, the Draft 2020-12
+  schema of `effigy.toml`. The file is generated from the `effigy-manifest`
+  serde model ([package map](../architecture/010-package-map.md)) and is never
+  edited by hand. It describes shape only; the loader stays authoritative.
 
 `contracts check-json` no longer contains hand-written payload assertions. What
 remains is identity: the payload's `schema`/`schema_version` must match the index

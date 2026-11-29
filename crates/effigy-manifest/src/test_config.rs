@@ -4,7 +4,7 @@ use super::task_runtime::{
     ManifestEnvFileDirective, ManifestManagedRun, ManifestManagedRunStep, ManifestRunStepEnv,
 };
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestTestConfig {
     #[serde(default)]
@@ -19,7 +19,7 @@ pub struct ManifestTestConfig {
     pub suites: BTreeMap<String, ManifestTestSuite>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestCargoEnvMatchMode {
     ExecutableOnly,
@@ -38,14 +38,14 @@ impl ManifestCargoEnvMatchMode {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestTestRunnerOverride {
     Command(String),
     Config(ManifestTestRunnerOverrideTable),
 }
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestTestRunnerOverrideTable {
     #[serde(default)]
@@ -61,7 +61,7 @@ impl ManifestTestRunnerOverride {
     }
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestTestSuite {
     Command(String),
@@ -69,7 +69,7 @@ pub enum ManifestTestSuite {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestTestSuiteTable {
     pub run: ManifestManagedRun,
@@ -91,7 +91,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestTestSuiteTeardownPolicy {
     Always,

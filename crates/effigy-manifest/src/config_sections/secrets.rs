@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::ManifestInlineTaskDefinition;
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSecretsConfig {
     #[serde(default)]
@@ -15,21 +15,21 @@ pub struct ManifestSecretsConfig {
     pub keys: BTreeMap<String, ManifestSecretKeyConfig>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestSecretsBackend {
     EffigyVault,
     External,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(from = "VaultConfig")]
 pub struct ManifestSecretsVaultConfig {
     pub path: Option<String>,
     pub generate: Option<ManifestInlineTaskDefinition>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct VaultConfig {
     path: Option<String>,
@@ -41,6 +41,7 @@ struct VaultConfig {
         alias = "external",
         deserialize_with = "reject_vault_policy"
     )]
+    #[schemars(skip)]
     _retired_policy: Option<toml::Value>,
 }
 
@@ -108,14 +109,14 @@ fn reject_vault_policy<'de, D: serde::Deserializer<'de>>(
     ))
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSecretsExternalConfig {
     #[serde(default)]
     pub adapter: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSecretKeyConfig {
     #[serde(default)]
@@ -140,7 +141,7 @@ pub fn secret_env_name(name: &str) -> String {
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestSecretTarget {
     Tasks,

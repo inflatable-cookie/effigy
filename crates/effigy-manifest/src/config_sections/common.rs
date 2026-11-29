@@ -1,40 +1,41 @@
 use crate::ManifestTaskRunIn;
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestTaskDefaultsConfig {
     #[serde(default)]
     pub run_in: Option<ManifestTaskRunIn>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestIsolationConfig {
     #[serde(default)]
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestIsolationAdoption {
     pub repo: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestScanOutputFormat {
     Text,
     Markdown,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestPackageManagerConfig {
     #[serde(default, alias = "js_ts", alias = "typescript")]
+    #[schemars(extend("x-effigy-aliases" = ["js_ts", "typescript"]))]
     pub js: Option<ManifestJsPackageManager>,
 }
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestScanConfig {
     #[serde(default)]
@@ -43,10 +44,11 @@ pub struct ManifestScanConfig {
     pub duplicate_blocks: Option<ManifestDuplicateBlocksConfig>,
 }
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestGodFilesConfig {
     #[serde(default, alias = "threshold")]
+    #[schemars(extend("x-effigy-aliases" = ["threshold"]))]
     pub warn: Option<usize>,
     #[serde(default)]
     pub high: Option<usize>,
@@ -68,10 +70,11 @@ pub struct ManifestGodFilesConfig {
     pub out: Option<String>,
 }
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDuplicateBlocksConfig {
     #[serde(default, alias = "threshold")]
+    #[schemars(extend("x-effigy-aliases" = ["threshold"]))]
     pub warn: Option<usize>,
     #[serde(default)]
     pub high: Option<usize>,
@@ -95,7 +98,7 @@ pub struct ManifestDuplicateBlocksConfig {
     pub out: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, serde::Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ManifestJsPackageManager {
     Bun,
@@ -144,7 +147,7 @@ impl ManifestJsPackageManager {
     }
 }
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestEnvSchemaConfig {
     #[serde(default)]

@@ -8,6 +8,8 @@ another wrapper script, shell note, or repo-local convention.
 This is not the best first page if you want narrative explanation first.
 
 Use:
+- [`086-manifest-key-reference.md`](086-manifest-key-reference.md)
+  for every accepted key and its value shape
 - [`059-manifest-composition-guide.md`](059-manifest-composition-guide.md)
   for fragment layout and `[manifest].include`
 - [`064-system-workspace-and-dev-contract.md`](064-system-workspace-and-dev-contract.md)

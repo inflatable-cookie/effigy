@@ -315,7 +315,7 @@ pub fn validate_qa_name_grammar(value: &str, label: &str) -> Result<(), String> 
 use std::collections::BTreeMap;
 
 /// Raw `[qa.groups.<name>]` / `[qa_group]` table before validation.
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestQaGroupTable {
     pub lifecycle: String,
@@ -339,18 +339,19 @@ pub struct ManifestQaGroupTable {
     /// Parsed only to reject it with the precise prerequisite diagnostic.
     /// QA-group controls require integration with owned-run supervision (contract 052).
     #[serde(default)]
+    #[schemars(skip)]
     pub hard_timeout_ms: Option<u64>,
     pub members: Vec<ManifestQaMemberTable>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestQaCoverageGapTable {
     pub input: String,
     pub reason: String,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestQaMemberTable {
     pub id: String,
@@ -370,7 +371,7 @@ pub struct ManifestQaMemberTable {
     pub limits: Vec<String>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestQaCovers {
     List(Vec<String>),
@@ -708,12 +709,15 @@ pub struct ManifestQaSection {
     pub groups: BTreeMap<String, ManifestQaGroup>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+/// Bounded QA groups (contract 051).
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawManifestQaSection {
     #[serde(default)]
     groups: BTreeMap<String, ManifestQaGroupTable>,
 }
+
+crate::schema::schema_from_shape!(ManifestQaSection, RawManifestQaSection);
 
 impl<'de> serde::Deserialize<'de> for ManifestQaSection {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>

@@ -174,3 +174,57 @@ impl<'a, 'b> ScanContext<'a, 'b> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::collect_manifest_findings;
+    use crate::{check_id, DoctorState};
+
+    fn schema_evidence(manifest: &str) -> Vec<String> {
+        let root = tempfile::tempdir().expect("doctor fixture");
+        std::fs::write(
+            root.path().join(effigy_manifest::TASK_MANIFEST_FILE),
+            manifest,
+        )
+        .expect("write manifest");
+        let mut state = DoctorState::new();
+        collect_manifest_findings(root.path(), &mut state).expect("scan manifest");
+        state
+            .findings
+            .into_iter()
+            .filter(|finding| finding.check_id == check_id::MANIFEST_SCHEMA)
+            .map(|finding| finding.evidence)
+            .collect()
+    }
+
+    /// Doctor and the published schema come from one model: no top-level table
+    /// the schema lists is unknown to doctor, and an unlisted one is.
+    #[test]
+    fn doctor_knows_exactly_the_published_top_level_tables() {
+        let schema = effigy_json_schema::project_manifest_schema().expect("published schema");
+        let published = schema["properties"]
+            .as_object()
+            .expect("top-level properties");
+        assert!(published.contains_key("tasks"), "{published:?}");
+
+        let every_table = published
+            .keys()
+            .map(|key| format!("[{key}]\n"))
+            .collect::<String>();
+        let findings = schema_evidence(&every_table);
+        // An empty table may still lack a required key, such as `defer.run`.
+        assert!(
+            findings
+                .iter()
+                .all(|finding| !finding.contains("unknown field")),
+            "{findings:#?}"
+        );
+
+        let findings = schema_evidence("[unpublished]\n");
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert!(
+            findings[0].contains("unknown field `unpublished`"),
+            "{findings:#?}"
+        );
+    }
+}

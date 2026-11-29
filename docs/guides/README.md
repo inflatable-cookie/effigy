@@ -34,6 +34,7 @@ Then add:
 
 Read:
 - [`022-manifest-cookbook.md`](022-manifest-cookbook.md)
+- [`086-manifest-key-reference.md`](086-manifest-key-reference.md), generated from the loader's types
 - [`059-manifest-composition-guide.md`](059-manifest-composition-guide.md)
 - [`050-env-schema-integration.md`](050-env-schema-integration.md)
 - [`028-migration-quick-paths.md`](028-migration-quick-paths.md)
@@ -172,6 +173,7 @@ Read:
 Use these when you need lookup material, not onboarding:
 
 - Full command reference: [`025-command-reference-matrix.md`](025-command-reference-matrix.md)
+- Every manifest key: [`086-manifest-key-reference.md`](086-manifest-key-reference.md)
 - Copy-paste snippets: [`027-copy-paste-snippets.md`](027-copy-paste-snippets.md)
 - Glossary: [`034-task-and-command-glossary.md`](034-task-and-command-glossary.md)
 - Archive: [`archive/README.md`](archive/README.md)
@@ -224,6 +226,7 @@ This section is inventory, not a recommended reading order.
 - [`075-secrets-and-vault-guide.md`](075-secrets-and-vault-guide.md)
 - [`080-host-wide-validation-admission.md`](080-host-wide-validation-admission.md)
 - [`081-bounded-qa-groups-workflow.md`](081-bounded-qa-groups-workflow.md)
+- [`086-manifest-key-reference.md`](086-manifest-key-reference.md)
 - [`068-rhai-host-surface-audit.md`](068-rhai-host-surface-audit.md)
 - [`069-workspace-host-integration.md`](069-workspace-host-integration.md)
 - [`070-per-machine-overlays-and-external-mounts.md`](070-per-machine-overlays-and-external-mounts.md)

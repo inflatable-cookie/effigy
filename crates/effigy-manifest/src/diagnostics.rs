@@ -13,7 +13,8 @@ use toml::map::Map;
 use toml::Value;
 
 use crate::manifest_section::ManifestSectionConfig;
-use crate::{TaskManifest, MANIFEST_TOP_LEVEL_KEYS};
+use crate::schema::is_manifest_top_level_key;
+use crate::TaskManifest;
 
 /// One place the production grammar refuses, with the parser's own message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +81,7 @@ fn first_line(message: &str) -> &str {
 
 fn known_top_level_table(keys: &[String]) -> bool {
     keys.first()
-        .is_some_and(|key| MANIFEST_TOP_LEVEL_KEYS.contains(&key.as_str()))
+        .is_some_and(|key| is_manifest_top_level_key(key))
 }
 
 /// The production grammar's refusal for one value, if it refuses it.

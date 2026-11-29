@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestTask {
     #[serde(default)]
@@ -64,14 +64,16 @@ pub struct ManifestTask {
 }
 
 /// Discovery policy only: internal tasks remain directly runnable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestTaskVisibility {
     Public,
     Internal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestTaskRunIn {
     Host,
@@ -79,7 +81,7 @@ pub enum ManifestTaskRunIn {
     Either,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestTaskAdmission {
     Heavy,
@@ -94,7 +96,7 @@ impl ManifestTaskAdmission {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestTaskSecretsMode {
     Required,
@@ -134,7 +136,7 @@ impl ManifestTaskRunIn {
     }
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestTaskLikeDefinition {
     Run(String),
@@ -201,7 +203,7 @@ impl ManifestTaskOrReferenceDefinition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedConcurrentEntry {
     #[serde(default)]
@@ -256,13 +258,15 @@ pub enum ManifestManagedRun {
     Sequence(Vec<ManifestManagedRunStep>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 enum ManifestManagedRunDef {
     Command(String),
     Sequence(Vec<ManifestManagedRunStep>),
     Step(Box<ManifestManagedRunStepTable>),
 }
+
+crate::schema::schema_from_shape!(ManifestManagedRun, ManifestManagedRunDef);
 
 impl<'de> serde::Deserialize<'de> for ManifestManagedRun {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -279,14 +283,14 @@ impl<'de> serde::Deserialize<'de> for ManifestManagedRun {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestManagedRunStep {
     Command(String),
     Step(Box<ManifestManagedRunStepTable>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedRunStepTable {
     #[serde(default)]
@@ -305,35 +309,35 @@ pub struct ManifestManagedRunStepTable {
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestRunStepEnv {
     Inline(BTreeMap<String, String>),
     Profile(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestEnvFileDirective {
     Single(String),
     Many(Vec<String>),
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestEnvEntry {
     Value(String),
     Profile(Vec<BTreeMap<String, String>>),
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedProfile {
     #[serde(default)]
     pub concurrent: Vec<ManifestManagedConcurrentEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestTaskCache {
     #[serde(default)]
@@ -346,7 +350,7 @@ pub struct ManifestTaskCache {
     pub env: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestInlineTaskDefinition {
     #[serde(default)]

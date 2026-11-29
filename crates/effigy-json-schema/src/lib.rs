@@ -1,4 +1,5 @@
-//! The one JSON Schema validation engine in Effigy.
+//! The one JSON Schema validation engine in Effigy, and the published
+//! `effigy.toml` schema.
 //!
 //! `effigy contracts check-json` validates a project's declared selection
 //! contract through this module, and the planned Rhai JSON Schema API
@@ -32,8 +33,23 @@
 //!
 //! Errors are returned as `"<json pointer>: <message>"` lines, sorted and
 //! de-duplicated so a report is stable between runs.
+//!
+//! # Project manifest schema
+//!
+//! [`PROJECT_MANIFEST_SCHEMA`] is generated from the serde model in
+//! `effigy-manifest` and committed here, so this crate stays free of Effigy
+//! dependencies. Do not edit it: run `effigy manifest:schema:write`.
 
 use serde_json::Value;
+
+/// The Draft 2020-12 JSON Schema of one `effigy.toml` document, as text.
+pub const PROJECT_MANIFEST_SCHEMA: &str = include_str!("../schemas/effigy.manifest.schema.json");
+
+/// [`PROJECT_MANIFEST_SCHEMA`] parsed, ready for [`CompiledSchema::compile`].
+pub fn project_manifest_schema() -> Result<Value, SchemaError> {
+    serde_json::from_str(PROJECT_MANIFEST_SCHEMA)
+        .map_err(|error| SchemaError::new(format!("invalid project manifest schema: {error}")))
+}
 
 /// A schema or contract the engine refused to accept.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 /// identity release. `identities`, `artifacts`, `targets` and `approve` express
 /// the wider pipeline; `effigy release status` and `effigy release --plan`
 /// resolve them today (contract 054 §5).
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct ManifestReleaseConfig {
@@ -27,6 +27,7 @@ pub struct ManifestReleaseConfig {
         rename = "sync-catalog-pack-support-policy",
         deserialize_with = "reject_catalog_pack_support_policy"
     )]
+    #[schemars(skip)]
     _retired_catalog_pack_support_policy: Option<toml::Value>,
     #[serde(default)]
     pub gates: IndexMap<String, ManifestReleaseGateConfig>,
@@ -56,7 +57,7 @@ fn reject_catalog_pack_support_policy<'de, D: serde::Deserializer<'de>>(
     Err(serde::de::Error::custom("`release.sync-catalog-pack-support-policy` was removed in v0.15 with the catalog-pack runtime; remove the key and delete the policy file"))
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ManifestReleaseGateConfig {
     Command(String),
@@ -64,7 +65,7 @@ pub enum ManifestReleaseGateConfig {
 }
 
 /// A gate runs either a shell `command` or an Effigy `task`, in one `stage`.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestReleaseGateDetails {
     #[serde(default)]
@@ -77,14 +78,14 @@ pub struct ManifestReleaseGateDetails {
     pub stage: Option<ManifestReleaseGateStage>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestReleaseGateStage {
     Pre,
     Certify,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestReleaseIdentityKind {
     /// A version file, bumped from the changelog.
@@ -97,7 +98,7 @@ pub enum ManifestReleaseIdentityKind {
     Task,
 }
 
-#[derive(Debug, serde::Deserialize, Default)]
+#[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ManifestReleaseIdentityConfig {
     #[serde(default)]
@@ -116,21 +117,21 @@ pub struct ManifestReleaseIdentityConfig {
     pub task: Option<String>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ManifestReleaseArtifactConfig {
     pub task: String,
     pub path: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ManifestReleaseTargetKind {
     Tag,
     Task,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ManifestReleaseTargetConfig {
     pub kind: ManifestReleaseTargetKind,

@@ -19,8 +19,10 @@ serde = { version = "1", features = ["derive"] }
 semver = "1"
 sha2 = "0.11"
 toml = { version = "1", features = ["preserve_order"] }
+schemars = { version = "1", features = ["indexmap2"] }
 
 [dev-dependencies]
+effigy-json-schema = { path = "../effigy-json-schema" }
 effigy-test-support = { path = "../effigy-test-support" }
 tempfile = "3"
 

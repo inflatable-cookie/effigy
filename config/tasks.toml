@@ -1682,6 +1682,10 @@
 # Every harness `mktemp` takes a `${TMPDIR:-/tmp}` template, so a run's scratch
 # on a configured `[scratch]` volume is where test temp actually lands.
 "qa:docs:mktemp" = { visibility = "internal", group = "Maintenance", run = "python3 scripts/check-mktemp.py" }
+# The manifest JSON Schema and key reference are generated from the serde model
+# in effigy-manifest; a model change fails here until they are regenerated.
+"qa:docs:manifest-schema" = { visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh run -q -p effigy-manifest --example manifest-schema -- --check", timeout_ms = 900000 }] }
+"manifest:schema:write" = { visibility = "internal", group = "Maintenance", description = "Regenerate the manifest JSON Schema and key reference from the serde model.", run = [{ run = "sh scripts/oxide-selector.sh run -q -p effigy-manifest --example manifest-schema -- --write", timeout_ms = 900000 }] }
 
 # Human-facing feedback (effigy#312): the step-progress API, the human error
 # renderer and the kernel's readable refusals. Each covers the crate and test
@@ -1722,7 +1726,7 @@
   { id = "usage-hint", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-cli --lib -E 'test(usage_hint::tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
   { id = "secrets-doctor-text", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(doctor_text_tests)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
 ]}
-"qa:docs" = { visibility = "public", group = "Validation", description = "Check documentation links, examples, agent defaults, knowledge and the changelog.", run = [
+"qa:docs" = { visibility = "public", group = "Validation", description = "Check documentation links, examples, agent defaults, knowledge, the changelog and the manifest reference.", run = [
   { task = "qa:docs:links" },
   { task = "qa:docs:examples" },
   { task = "qa:docs:agent-defaults" },
@@ -1731,6 +1735,7 @@
   { task = "qa:docs:cargo-routes" },
   { task = "qa:docs:human-error-debug" },
   { task = "qa:docs:mktemp" },
+  { task = "qa:docs:manifest-schema" },
 ] }
 
 # JSON contract QA

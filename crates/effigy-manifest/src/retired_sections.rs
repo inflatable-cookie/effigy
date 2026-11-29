@@ -18,7 +18,7 @@ use crate::retired_config::RetiredConfigDeclaration;
 /// Scanner tables whose scanners v0.15 removed with the code graph. The five
 /// Q-009 cuts come first, then the graph-backed three (including boundary
 /// layers). `god_files` and `duplicate_blocks` remain.
-const RETIRED_SCAN_SECTIONS: &[(&str, &str)] = &[
+pub(crate) const RETIRED_SCAN_SECTIONS: &[(&str, &str)] = &[
     (
         "attention_markers",
         "`[scan.attention_markers]` is ignored; search markers with `rg -n 'TODO|FIXME' <path>` instead",
@@ -53,6 +53,9 @@ const RETIRED_SCAN_SECTIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The code-graph table v0.15 removed from `[catalog]`.
+pub(crate) const RETIRED_CATALOG_KEY: &str = "graph";
+
 /// Drop the retired sections `root` still declares and record one statement
 /// per section. The value is the composed manifest, so a section coming from a
 /// bundle or an include is ignored the same way.
@@ -63,7 +66,7 @@ pub(crate) fn strip(root: &mut Value) -> RetiredConfigDeclaration {
     };
 
     if let Some(Value::Table(catalog)) = root.get_mut("catalog") {
-        if catalog.remove("graph").is_some() {
+        if catalog.remove(RETIRED_CATALOG_KEY).is_some() {
             declaration.record(
                 "`[catalog.graph]` is ignored; the code graph is gone and has no replacement: use `rg` for code navigation and `effigy test --plan` to choose tests",
             );

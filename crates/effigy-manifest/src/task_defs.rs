@@ -2,6 +2,38 @@ use std::collections::BTreeMap;
 
 use super::{ManifestTask, ManifestTaskLikeDefinition};
 
+/// Keys every table form of a `[tasks.<name>]` definition may carry beside the
+/// shorthand itself. [`deserialize_tasks`] lifts them out before it decides
+/// which form it is reading.
+const TASK_METADATA_KEYS: [&str; 4] = ["visibility", "group", "description", "durable"];
+
+/// Schema-only view of one `[tasks.<name>]` value as [`deserialize_tasks`]
+/// reads it: any [`ManifestTaskLikeDefinition`] form, with the metadata keys
+/// allowed on every table form.
+pub(crate) struct TaskDefinitionSchema;
+
+impl schemars::JsonSchema for TaskDefinitionSchema {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ManifestTaskDefinition".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut schema = ManifestTaskLikeDefinition::json_schema(generator);
+        // Metadata schemas are the full task table's own, so their types and
+        // descriptions have one source.
+        let task = ManifestTask::json_schema(generator);
+        let metadata = TASK_METADATA_KEYS.map(|key| {
+            let property = task
+                .as_value()
+                .pointer(&format!("/properties/{key}"))
+                .unwrap_or_else(|| panic!("task metadata key `{key}` is a ManifestTask field"));
+            (key, property.clone())
+        });
+        crate::schema::add_properties_to_closed_variants(&mut schema, generator, &metadata);
+        schema
+    }
+}
+
 pub fn deserialize_tasks<'de, D>(
     deserializer: D,
 ) -> Result<BTreeMap<String, ManifestTask>, D::Error>
@@ -15,17 +47,8 @@ where
         .map(|(name, mut value)| {
             // Discovery metadata belongs to every task shorthand, including a
             // run-step table with timeout/retry fields.
-            let (visibility, group, description, durable) =
-                if let Some(table) = value.as_table_mut() {
-                    (
-                        table.remove("visibility"),
-                        table.remove("group"),
-                        table.remove("description"),
-                        table.remove("durable"),
-                    )
-                } else {
-                    (None, None, None, None)
-                };
+            let [visibility, group, description, durable] = TASK_METADATA_KEYS
+                .map(|key| value.as_table_mut().and_then(|table| table.remove(key)));
             let definition: ManifestTaskLikeDefinition =
                 value.try_into().map_err(serde::de::Error::custom)?;
             let mut task = definition.into_manifest_task();
