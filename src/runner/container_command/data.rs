@@ -247,7 +247,7 @@ pub(super) fn run_container_data_seed(
     }
 
     let staged = stage_db_seed_files(repo_root, &effective_db_seeds)?;
-    maybe_confirm_container_data_seed(&policy.name, &staged, output_json, yes)?;
+    maybe_confirm_container_data_seed(&policy.name, &staged, output_json, no_prompt, yes)?;
     // The selected environment's policy travels into the seed: the task
     // resolves the declared targets against it and proves any shared target
     // before anything reconciles the environment (effigy#477).
@@ -515,8 +515,8 @@ pub(super) fn maybe_confirm_container_data_import(
         &policy.name,
         output_json,
         yes,
-        io::stdin().is_terminal(),
-        io::stdout().is_terminal(),
+        io::stdin().is_terminal() && crate::runner::interactive_prompt_allowed(false),
+        io::stdout().is_terminal() && crate::runner::interactive_prompt_allowed(false),
     )? {
         return Ok(());
     }
@@ -542,8 +542,8 @@ pub(super) fn maybe_confirm_destructive_container_action(
         command_label,
         output_json,
         yes,
-        io::stdin().is_terminal(),
-        io::stdout().is_terminal(),
+        io::stdin().is_terminal() && crate::runner::interactive_prompt_allowed(false),
+        io::stdout().is_terminal() && crate::runner::interactive_prompt_allowed(false),
     )? {
         return Ok(());
     }

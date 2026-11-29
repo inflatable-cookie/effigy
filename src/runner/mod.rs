@@ -79,6 +79,14 @@ pub(in crate::runner) use docs_command::run_docs;
 pub use entrypoints::resolve_command_root;
 pub use error::RunnerError;
 
+/// Whether this invocation may ask the operator an interactive question.
+///
+/// Explicit no-prompt settings and orchestrated runs suppress terminal prompts
+/// even when an agent happens to inherit a PTY.
+pub(in crate::runner) fn interactive_prompt_allowed(no_prompt_flag: bool) -> bool {
+    !no_prompt_flag && effigy_ui::steps::interactive_prompt_allowed()
+}
+
 /// Refuses an environment that still sets a retired v0.15 switch, before any
 /// command runs, so the change is named rather than silent.
 pub fn check_retired_switches() -> Result<(), RunnerError> {

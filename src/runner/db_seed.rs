@@ -129,7 +129,10 @@ pub(in crate::runner) fn maybe_prompt_db_seed_inputs(
 }
 
 pub(in crate::runner) fn should_prompt_db_seeds(output_json: bool, no_prompt: bool) -> bool {
-    !output_json && !no_prompt && io::stdin().is_terminal() && io::stdout().is_terminal()
+    !output_json
+        && crate::runner::interactive_prompt_allowed(no_prompt)
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
 }
 
 fn prompt_yes_no<R: BufRead, W: Write>(

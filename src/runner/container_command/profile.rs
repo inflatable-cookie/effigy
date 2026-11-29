@@ -728,7 +728,12 @@ fn resolve_profile_recreate_disk_gib(
     stdin_is_tty: bool,
     stdout_is_tty: bool,
 ) -> Result<Option<u64>, RunnerError> {
-    if explicit_disk_gib.is_some() || output_json || !stdin_is_tty || !stdout_is_tty {
+    if explicit_disk_gib.is_some()
+        || output_json
+        || !stdin_is_tty
+        || !stdout_is_tty
+        || !crate::runner::interactive_prompt_allowed(false)
+    {
         return Ok(explicit_disk_gib);
     }
 

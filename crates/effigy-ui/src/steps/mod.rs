@@ -60,6 +60,37 @@ use crate::theme::{is_ci_environment, resolve_color_enabled, OutputMode};
 /// waits and a nested banner (effigy#729).
 pub const MANAGED_PANE_ENV: &str = "EFFIGY_MANAGED_PANE";
 
+/// Whether this process may ask an interactive question.
+///
+/// Explicit prompt opt-outs and orchestrator admission hooks suppress prompts
+/// even when the process inherits a terminal.
+pub fn interactive_prompt_allowed() -> bool {
+    interactive_prompt_allowed_with(|name| std::env::var_os(name))
+}
+
+/// [`interactive_prompt_allowed`] with an injected environment reader.
+///
+/// This lets callers test automated and human execution without changing the
+/// process environment shared by parallel tests.
+pub fn interactive_prompt_allowed_with(
+    mut read_env: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    let is_truthy = |value: Option<&str>| {
+        value.is_some_and(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
+        })
+    };
+
+    let env_is_truthy = |value: Option<std::ffi::OsString>| {
+        is_truthy(value.as_deref().and_then(std::ffi::OsStr::to_str))
+    };
+
+    !env_is_truthy(read_env("EFFIGY_NO_PROMPT"))
+        && !env_is_truthy(read_env("EFFIGY_NON_INTERACTIVE"))
+        && read_env("EFFIGY_ADMISSION_HOOK").is_none()
+}
+
 /// The first spelling of [`MANAGED_PANE_ENV`]. No longer written, still
 /// honoured: an invocation already carrying it is inside a pane either way.
 pub const LEGACY_MANAGED_PANE_ENV: &str = "EFFIGY_INTERNAL_MANAGED_PANE";
