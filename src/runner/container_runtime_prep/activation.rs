@@ -138,7 +138,6 @@ pub(in crate::runner) fn activate_container_runtime_for_task(
             LeaseIntent {
                 retention: activation_retention(runtime_lease_policy(request.session_context)),
                 session: false,
-                leave_running: false,
                 explicit_detached: false,
             },
         )?

@@ -2849,9 +2849,9 @@ not.
 their process. A managed run holds it until it settles; the idle reaper takes
 the hold from the exiting command before that command ends. A persistent stack's
 lease is unheld, and a task's ensure never demotes it. An attached session that
-leaves its stack running reserves a persistent lease before taking its temporary
-hold. An existing held or unverified lease must be stopped before such a session;
-Barge cannot change a reservation's retention mode while its stack runs.
+leaves its stack running promotes its lease to persistent before releasing its
+own hold; a borrowed task hold remains with the task. Barge keeps the same ID
+and the running stack needs no teardown.
 
 **Immediate return.** Each teardown Effigy performs returns the lease in the
 same step, only after it succeeds: every environment stop transition (`down`,

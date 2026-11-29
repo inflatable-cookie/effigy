@@ -49,8 +49,6 @@ pub(in crate::runner) struct LeaseIntent {
     /// This command lives as long as it uses the stack: an attached `up` or a
     /// release build.
     pub(in crate::runner) session: bool,
-    /// An attached session whose stack remains running after it exits.
-    pub(in crate::runner) leave_running: bool,
     /// An explicit detached `container up`, which is a worker's when no
     /// terminal drives it.
     pub(in crate::runner) explicit_detached: bool,
@@ -141,6 +139,15 @@ pub(in crate::runner) fn resolve_builder(
     triple: &str,
     command: &[String],
 ) -> Result<Option<BuilderPlacement>, RunnerError> {
+    resolve_builder_with_runtime(policy, triple, command, &lease_runtime())
+}
+
+fn resolve_builder_with_runtime(
+    policy: &EffectiveContainerPolicy,
+    triple: &str,
+    command: &[String],
+    runtime: &dyn barge_leases::LeaseRuntime,
+) -> Result<Option<BuilderPlacement>, RunnerError> {
     use barge::run::{
         Capabilities, DenyReason, Fallback, PlatformConstraint, Resolution, RunPreview, RunRequest,
         RunSource,
@@ -216,7 +223,7 @@ pub(in crate::runner) fn resolve_builder(
         };
         match barge_leases::acquire_container_lease_with(
             Some(&barge),
-            &lease_runtime(),
+            runtime,
             &persistent,
             barge_leases::lease_wait_budget_for(None)?,
             barge_leases::DEFAULT_LEASE_WAIT_SLICE,
@@ -396,17 +403,6 @@ pub(in crate::runner) fn reserve(
         hold,
         wait: None,
     };
-    let existing = barge_leases::find_lease(&barge, &policy.profile, &policy.project_name)?;
-    if intent.leave_running
-        && existing.as_ref().is_some_and(|lease| {
-            lease.ended.is_some() || recorded_retention(policy) != Some(Retention::Persistent)
-        })
-    {
-        return Err(RunnerError::task_invocation(format!(
-            "project `{}` has a held or unverified Barge lease; stop the stack before starting a session that leaves it running",
-            policy.project_name
-        )));
-    }
     if let Some(id) = held_lease_id(&barge, policy)? {
         label_renders(policy, Some(&id))?;
         return Ok(Some(Reservation {
@@ -416,48 +412,15 @@ pub(in crate::runner) fn reserve(
             borrowed: true,
         }));
     }
-    let fresh = existing.is_none();
-    // Barge fixes the reservation's end-on-hold-release mode at creation.
-    // A leave-running session first creates a persistent reservation, then
-    // takes a temporary hold on that same ID for the session.
-    let mut persistent_id = None;
-    if intent.leave_running && fresh {
-        let mut persistent = request.clone();
-        persistent.hold = false;
-        match barge_leases::acquire_container_lease_with(
-            Some(&barge),
-            &lease_runtime(),
-            &persistent,
-            barge_leases::lease_wait_budget_for(None)?,
-            barge_leases::DEFAULT_LEASE_WAIT_SLICE,
-        )? {
-            LeaseAcquireOutcome::Leased(lease) => persistent_id = Some(lease.id().to_owned()),
-            LeaseAcquireOutcome::NotManaged => {
-                label_renders(policy, None)?;
-                return Ok(None);
-            }
-        }
-    }
+    let fresh = barge_leases::find_lease(&barge, &policy.profile, &policy.project_name)?.is_none();
     let outcome = barge_leases::acquire_container_lease_with(
         Some(&barge),
         &lease_runtime(),
         &request,
         barge_leases::lease_wait_budget_for(None)?,
         barge_leases::DEFAULT_LEASE_WAIT_SLICE,
-    );
-    let outcome = match outcome {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            if let Some(id) = persistent_id {
-                barge_leases::return_lease_by_id_with(Some(&barge), &id)?;
-            }
-            return Err(error);
-        }
-    };
+    )?;
     let LeaseAcquireOutcome::Leased(lease) = outcome else {
-        if let Some(id) = persistent_id {
-            barge_leases::return_lease_by_id_with(Some(&barge), &id)?;
-        }
         label_renders(policy, None)?;
         return Ok(None);
     };
@@ -553,12 +516,45 @@ impl Reservation {
         }
     }
 
-    /// Release the temporary hold on an already-persistent reservation.
-    pub(in crate::runner) fn keep_after_session(&self, policy: &EffectiveContainerPolicy) {
-        if self.borrowed || !self.request.hold {
-            return;
+    /// Promote the running stack before releasing this session's hold. A
+    /// borrowed hold still belongs to its original task and stays held there.
+    pub(in crate::runner) fn keep_after_session(
+        &self,
+        policy: &EffectiveContainerPolicy,
+    ) -> Result<(), RunnerError> {
+        let mut request = self.request.clone();
+        request.hold = false;
+        let barge = open_wired_barge()?.ok_or_else(|| {
+            RunnerError::task_invocation(
+                "Barge became unavailable while retaining the running stack",
+            )
+        })?;
+        match barge.container_lease(&request).map_err(|error| {
+            RunnerError::task_invocation(format!(
+                "cannot retain Barge lease for the running stack: {error}"
+            ))
+        })? {
+            ContainerLeaseOutcome::Leased(lease) if lease.id() == self.id => {}
+            ContainerLeaseOutcome::Leased(_) => {
+                return Err(RunnerError::task_invocation(
+                    "Barge returned a different lease while retaining the running stack",
+                ))
+            }
+            ContainerLeaseOutcome::NotManaged => {
+                return Err(RunnerError::task_invocation(
+                    "Barge profile became unmanaged while retaining the running stack",
+                ))
+            }
+            ContainerLeaseOutcome::Full { .. } => {
+                return Err(RunnerError::task_invocation(
+                    "Barge profile became full while retaining the running stack",
+                ))
+            }
         }
-        held().remove(&stack_key(policy));
+        if !self.borrowed && self.request.hold {
+            held().remove(&stack_key(policy));
+        }
+        Ok(())
     }
 }
 
@@ -695,7 +691,7 @@ pub(in crate::runner) fn await_handoff(path: &Path, reaper: &mut Child) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::runner) mod tests {
     use super::super::barge_leases::LeaseRuntime;
     use super::super::profile_inventory::ContainerRow;
     use super::*;
@@ -703,6 +699,45 @@ mod tests {
 
     /// A runtime with no profile, for unit tests that reach the lifecycle.
     pub(super) struct NoProfiles;
+
+    #[derive(Default)]
+    struct SweepFake {
+        torn_down: std::sync::Mutex<Vec<String>>,
+    }
+
+    pub(in crate::runner) fn resolve_with_fake_sweep(
+        policy: &effigy_containers::EffectiveContainerPolicy,
+        triple: &str,
+        command: &[String],
+    ) -> Result<(Option<super::BuilderPlacement>, Vec<String>), RunnerError> {
+        let runtime = SweepFake::default();
+        let placement = super::resolve_builder_with_runtime(policy, triple, command, &runtime)?;
+        let torn_down = runtime.torn_down.into_inner().expect("sweep test lock");
+        Ok((placement, torn_down))
+    }
+
+    impl LeaseRuntime for SweepFake {
+        fn running_profiles(&self) -> Result<Vec<String>, RunnerError> {
+            Ok(vec!["effigy-release".to_owned()])
+        }
+
+        fn list_containers(&self, _profile: &str) -> Result<Vec<ContainerRow>, RunnerError> {
+            Ok(Vec::new())
+        }
+
+        fn teardown_project(
+            &self,
+            _profile: &str,
+            project: &str,
+            _remove_volumes: bool,
+        ) -> Result<RetireOutcome, RunnerError> {
+            self.torn_down
+                .lock()
+                .expect("sweep test lock")
+                .push(project.to_owned());
+            Ok(RetireOutcome::default())
+        }
+    }
 
     impl LeaseRuntime for NoProfiles {
         fn running_profiles(&self) -> Result<Vec<String>, RunnerError> {

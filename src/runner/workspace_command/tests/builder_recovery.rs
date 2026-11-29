@@ -3328,6 +3328,49 @@ fn workspace_command_barge_resolved_builder_builds_and_reuses_its_lease() {
 }
 
 #[test]
+fn workspace_command_barge_sweeps_an_ended_release_slot_before_building() {
+    use crate::runner::container_command::barge_lifecycle::{self, BuilderPlacement};
+    use barge::container::{
+        ContainerClass, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerOwner,
+    };
+    let _lock = crate::contract_test_support::lock_test();
+    let fixture = Fixture::new(false, false, "docker");
+    let (_env, account) = builder_barge(&fixture, 1);
+    std::fs::write(account.state_dir().join("run-targets.json"), json!({"local_container": [{"profile": "effigy-release", "platforms": ["linux-x86_64", "linux-arm64"]}]}).to_string()).unwrap();
+    let other = fixture.root.join("state/other-checkout");
+    std::fs::create_dir(&other).unwrap();
+    let outcome = account
+        .container_lease(&ContainerLeaseRequest {
+            profile: "effigy-release".into(),
+            project: "other-builder".into(),
+            owner: ContainerOwner::Checkout(other),
+            class: ContainerClass::Worker,
+            hold: true,
+            wait: None,
+        })
+        .unwrap();
+    let ContainerLeaseOutcome::Leased(lease) = outcome else {
+        panic!("fixture reserves the slot")
+    };
+    let old_id = lease.id().to_owned();
+    drop(lease);
+    let (placement, torn_down) = barge_lifecycle::tests::resolve_with_fake_sweep(
+        &fixture.policy,
+        non_native_linux_triple(),
+        &["sh".into()],
+    )
+    .expect("sweep and resolve");
+    assert!(matches!(placement, Some(BuilderPlacement::Container(_))));
+    assert_eq!(torn_down, ["other-builder"]);
+    let leases = account.container_status().unwrap();
+    assert_eq!(leases.len(), 1);
+    assert_ne!(leases[0].id, old_id);
+    assert_eq!(leases[0].project, fixture.policy.project_name);
+    barge_lifecycle::release_hold(&fixture.policy);
+    account.container_return(&leases[0].id).unwrap();
+}
+
+#[test]
 fn workspace_command_barge_rejects_unknown_profile_and_returns_fresh_lease() {
     use crate::runner::container_command::barge_lifecycle;
     let _lock = crate::contract_test_support::lock_test();
