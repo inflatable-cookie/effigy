@@ -4,6 +4,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use vt100::{Parser as VtParser, Screen};
 
 use crate::core::{LogEntry, LogEntryKind};
+use crate::terminal_text::config::VT_PARSER_SCROLLBACK;
 
 pub fn vt_logs(
     parser: &mut VtParser,
@@ -43,6 +44,7 @@ pub(crate) struct VtHistoryCache {
     parser_cols: u16,
     scrollback_rows: usize,
     pending_scroll_rows: usize,
+    reconcile_after_chunk: bool,
     rows: Vec<VtRow>,
     layout_width: Option<u16>,
     layout: Option<VtVisualLayout>,
@@ -81,14 +83,18 @@ impl VtHistoryCache {
             if *byte != b'\n' {
                 continue;
             }
-            parser.process(&chunk[segment_start..index]);
+            let segment = &chunk[segment_start..index];
+            self.reconcile_after_chunk |= chunk_may_scroll_full_history(parser, segment);
+            parser.process(segment);
             if usize::from(parser.screen().cursor_position().0).saturating_add(1) >= screen_rows {
                 self.pending_scroll_rows = self.pending_scroll_rows.saturating_add(1);
             }
             parser.process(&chunk[index..=index]);
             segment_start = index + 1;
         }
-        parser.process(&chunk[segment_start..]);
+        let segment = &chunk[segment_start..];
+        self.reconcile_after_chunk |= chunk_may_scroll_full_history(parser, segment);
+        parser.process(segment);
     }
 
     pub(crate) fn layout(&mut self, parser: &mut VtParser, width: u16) -> &VtVisualLayout {
@@ -137,6 +143,24 @@ impl VtHistoryCache {
         let screen_rows = usize::from(self.screen_rows);
         let previous_scrollback = parser.screen().scrollback();
         let new_scrollback = vt_max_scrollback(parser);
+        if self.reconcile_after_chunk {
+            self.reconcile_after_chunk = false;
+            let (rows, _, _) = collect_vt_history_rows(parser);
+            self.rows = rows;
+            self.scrollback_rows = new_scrollback;
+            self.pending_scroll_rows = 0;
+            self.layout_width = None;
+            self.layout = None;
+            #[cfg(test)]
+            {
+                self.history_build_count += 1;
+            }
+            parser.screen_mut().set_scrollback(previous_scrollback);
+            return HistoryChanges {
+                dropped_prefix: 0,
+                changed_rows: Vec::new(),
+            };
+        }
         if new_scrollback < self.scrollback_rows {
             let (rows, _, _) = collect_vt_history_rows(parser);
             self.rows = rows;
@@ -363,6 +387,54 @@ impl VtHistoryCache {
     pub(crate) fn visual_line_measure_count(&self) -> usize {
         self.visual_line_measure_count
     }
+}
+
+fn chunk_may_scroll_full_history(parser: &mut VtParser, bytes: &[u8]) -> bool {
+    if bytes.is_empty() || vt_max_scrollback(parser) < VT_PARSER_SCROLLBACK {
+        return false;
+    }
+
+    let screen = parser.screen();
+    let (rows, cols) = screen.size();
+    let (cursor_row, cursor_col) = screen.cursor_position();
+    let has_printable = bytes.iter().any(|byte| *byte >= b' ' && *byte != 0x7f);
+    let printable_bytes = bytes
+        .iter()
+        .filter(|byte| **byte >= b' ' && **byte != 0x7f)
+        .count();
+    let available_cells =
+        usize::from(rows.saturating_sub(cursor_row)).saturating_mul(usize::from(cols));
+    let could_scroll_by_wrap =
+        usize::from(cursor_col).saturating_add(printable_bytes) > available_cells;
+    let could_scroll_by_line_feed = cursor_row.saturating_add(1) >= rows
+        && bytes.iter().any(|byte| matches!(*byte, 0x0b | 0x0c));
+
+    could_scroll_by_wrap
+        || could_scroll_by_line_feed
+        || (has_printable
+            && (contains_csi_final(bytes, b'H')
+                || contains_csi_final(bytes, b'f')
+                || contains_csi_final(bytes, b'S')))
+}
+
+fn contains_csi_final(bytes: &[u8], final_byte: u8) -> bool {
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        if bytes[index] == 0x1b && bytes[index + 1] == b'[' {
+            index += 2;
+            while let Some(byte) = bytes.get(index) {
+                if (0x40..=0x7e).contains(byte) {
+                    if *byte == final_byte {
+                        return true;
+                    }
+                    break;
+                }
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Returns the complete VT history as logical terminal rows, oldest first.

@@ -97,6 +97,85 @@ fn live_chunks_update_cached_filled_vt_history_without_rebuilding_it() {
 }
 
 #[test]
+fn bottom_row_wrap_reconciles_full_vt_history_without_a_newline() {
+    use crate::multiprocess::view_model::build_active_view_model;
+
+    let mut state = state_with_vt_process("api");
+    let mut diagnostics = diagnostics();
+    let mut output = String::with_capacity(9_999 * 13);
+    for index in 0..9_999 {
+        output.push_str(&format!("line-{index:05}\r\n"));
+    }
+    let initial = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some(output.into_bytes()),
+    );
+    handle_chunk_event(&initial, &mut state, &mut diagnostics, true);
+    let mut view = build_active_view_model(&mut state, 5, 80, true);
+    let initial_max_offset = view.max_offset;
+    assert!(initial_max_offset > 9_000);
+
+    state.set_follow_for("api", false);
+    state.set_scroll_offset_for("api", 0);
+    view = build_active_view_model(&mut state, 5, 80, true);
+    assert!(view
+        .active_logs
+        .iter()
+        .any(|entry| entry.line.contains("line-00000")));
+
+    let position = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some(b"\x1b[2000;240H".to_vec()),
+    );
+    handle_chunk_event(&position, &mut state, &mut diagnostics, true);
+    let wrap = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some(b"XY".to_vec()),
+    );
+    handle_chunk_event(&wrap, &mut state, &mut diagnostics, true);
+
+    view = build_active_view_model(&mut state, 5, 80, true);
+    assert!(view.max_offset >= initial_max_offset);
+    assert!(
+        view.active_logs
+            .iter()
+            .all(|entry| !entry.line.contains("line-00000")),
+        "full scrollback evicts the oldest row after a wrapped write"
+    );
+
+    state.set_scroll_offset_for("api", view.max_offset - 2_000);
+    view = build_active_view_model(&mut state, 5, 80, true);
+    assert!(
+        view.active_logs
+            .iter()
+            .any(|entry| entry.line.contains("line-08000")),
+        "the row moved into scrollback by wrapping remains reachable"
+    );
+
+    let scroll_up = process_event(
+        "api",
+        ProcessEventKind::StdoutChunk,
+        "",
+        Some(b"\x1b[1S".to_vec()),
+    );
+    handle_chunk_event(&scroll_up, &mut state, &mut diagnostics, true);
+    state.set_scroll_offset_for("api", view.max_offset - 2_000);
+    view = build_active_view_model(&mut state, 5, 80, true);
+    assert!(
+        view.active_logs
+            .iter()
+            .any(|entry| entry.line.contains("line-08001")),
+        "CSI S scrolls the screen row into the cached scrollback"
+    );
+}
+
+#[test]
 fn non_scrolling_update_preserves_repeated_vt_history_rows() {
     use crate::multiprocess::view_model::build_active_view_model;
 
