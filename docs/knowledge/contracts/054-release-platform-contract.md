@@ -104,16 +104,19 @@ working unchanged. New keys add identities, targets and stages.
 
 ```toml
 [release]
-version-file = "Cargo.toml"
-version-path = "workspace.package.version"
+version_file = "Cargo.toml"
+version_path = "workspace.package.version"
 changelog = "CHANGELOG.md"
-sync-files = ["Cargo.lock"]
-tag-format = "v{version}"
+sync_files = ["Cargo.lock"]
+tag_format = "v{version}"
 gates = { test = "qa", build = "build:release" }
 ```
 
 This means one identity named after the repo, gates in `certify`, one `tag`
-target, and no artifacts.
+target, and no artifacts. (`snake_case` is canonical in v0.16; the older
+kebab-case spellings `version-file`, `version-path`, `pre-1-0`,
+`initial-tag-current-version`, `sync-files` and `tag-format` remain accepted as
+deprecated aliases for v0.16.)
 
 ### 4.2 Several identities, artifacts and targets (for example Poodle or Longhorn)
 
@@ -123,12 +126,12 @@ changelog = "CHANGELOG.md"
 approve = ["publish"]
 
 [release.identities.core]
-version-file = "packages/core/package.json"
-tag-format = "core-v{version}"
+version_file = "packages/core/package.json"
+tag_format = "core-v{version}"
 
 [release.identities.react]
-version-file = "packages/react/package.json"
-tag-format = "react-v{version}"
+version_file = "packages/react/package.json"
+tag_format = "react-v{version}"
 follows = "core"            # bump together with core; omit for independent bumps
 
 [release.gates]
@@ -314,7 +317,7 @@ surface and the choices §4 left open; §12 records the Run.
 **Implemented here**
 
 - `[release.identities.<name>]` with `kind` (`semver`, `digest`, `source`,
-  `task`), `version-file`, `version-path`, `tag-format`, `follows` and `task`;
+  `task`), `version_file`, `version_path`, `tag_format`, `follows` and `task`;
 - `[release.artifacts.<name>]` with `task` and `path`;
 - `[release.targets.<name>]` with `kind` (`tag` or `task`), `task`, `check` and
   `verify`;
@@ -334,19 +337,19 @@ surface and the choices §4 left open; §12 records the Run.
 - **`follows` binds the follower to its leader's version number.** §4.2 says
   "bump together with core; omit for independent bumps", and one changelog
   feeds every identity, so the follower is released at the leader's next
-  version under its own `tag-format`, not merely with the same bump kind. A
+  version under its own `tag_format`, not merely with the same bump kind. A
   follower whose leader's version is not greater than its own current version
   is a blocker. Chains are allowed; cycles and self-references are refused.
-- **A named `semver` identity declares its own `version-file`.** The shorthand's
+- **A named `semver` identity declares its own `version_file`.** The shorthand's
   file detection does not spread across identities. Every identity in a
-  release with more than one identity also declares `tag-format`, because one
+  release with more than one identity also declares `tag_format`, because one
   shared default tag would collide.
 - **A gate that declares `task` runs as `effigy <task>`.** One runner executes
   both gate forms, and the plan reports the task name alongside the command.
-- **`sync-files` stays release-level.** §4.2 gives identities their own version
+- **`sync_files` stays release-level.** §4.2 gives identities their own version
   source but no per-identity lockfile, so the configured sync files belong to
   the release, which also means a release with no `semver` identity refuses
-  `sync-files`.
+  `sync_files`.
 - **A sync file may be nested, but only the declared file is written.** A
   `Cargo.lock` entry may name a workspace-excluded consumer's lockfile below
   the release root. `prepare` runs `cargo update -p <package>` for each release
@@ -504,7 +507,7 @@ documents, so the protocol and its schema cannot drift apart silently.
 
 **One changelog and one lockfile version.** One changelog feeds every identity,
 so `prepare` promotes `[Unreleased]` into the first `semver` identity's next
-version. `sync-files` stay release-level (§11), so a release whose `semver`
+version. `sync_files` stay release-level (§11), so a release whose `semver`
 identities resolve to different next versions refuses `prepare` when it
 declares sync files: a lockfile carries one version. `follows` is the way to
 keep them equal.

@@ -118,7 +118,7 @@ At `docs_policy`.
 | --- | --- | --- |
 | `graph` | any value | Retired. Retired in v0.16 (delivery D1): the repository-defined documentation graph. Accepted only so an older manifest still loads; nothing reads it and validation names it once so the owner can delete the table. Default `false`. |
 | `indexes` | table of table ([DocsPolicyIndexConfig](#docspolicyindexconfig)) |  |
-| `next-actions` | table of table ([DocsPolicyNextActionConfig](#docspolicynextactionconfig)) | Also accepts `next_actions`. |
+| `next_actions` | table of table ([DocsPolicyNextActionConfig](#docspolicynextactionconfig)) |  |
 | `sources` | table ([DocsPolicySourcesConfig](#docspolicysourcesconfig)) |  |
 
 ## EnvSchemaConfig
@@ -156,7 +156,7 @@ At `package_manager`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `js` | `"bun"` or `"pnpm"` or `"npm"` or `"direct"` | Also accepts `js_ts`, `typescript`. |
+| `js` | `"bun"` or `"pnpm"` or `"npm"` or `"direct"` |  |
 
 ## QaSection
 
@@ -181,13 +181,13 @@ One `[release]` table (contract 054 §4).
 | `changelog` | string |  |
 | `gates` | table of (string or table ([ReleaseGateDetails](#releasegatedetails))) |  |
 | `identities` | table of table ([ReleaseIdentityConfig](#releaseidentityconfig)) | Named identities (contract 054 §4.2, §4.3). Absent or empty means the shorthand's single identity. |
-| `initial-tag-current-version` | boolean |  |
-| `pre-1-0` | boolean |  |
-| `sync-files` | list of string |  |
-| `tag-format` | string |  |
+| `initial_tag_current_version` | boolean | Also accepts `initial-tag-current-version`. |
+| `pre_1_0` | boolean | Also accepts `pre-1-0`. |
+| `sync_files` | list of string | Also accepts `sync-files`. |
+| `tag_format` | string | Also accepts `tag-format`. |
 | `targets` | table of table ([ReleaseTargetConfig](#releasetargetconfig)) | Publish destinations, in declared order (contract 054 §4.2). |
-| `version-file` | string |  |
-| `version-path` | string |  |
+| `version_file` | string | Also accepts `version-file`. |
+| `version_path` | string | Also accepts `version-path`. |
 
 ## ScanConfig
 
@@ -428,11 +428,11 @@ At `docs_policy.indexes.<name>`.
 
 ## DocsPolicyNextActionConfig
 
-At `docs_policy.next-actions.<name>`.
+At `docs_policy.next_actions.<name>`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `allowlist-file` (required) | string | Also accepts `allowlist_file`. |
+| `allowlist_file` (required) | string |  |
 | `heading` (required) | string |  |
 | `index` (required) | string |  |
 
@@ -444,9 +444,9 @@ Repository-owned cross-repository sharing declaration (`[docs_policy.sources]`).
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `front-doors` | list of string | Repository-relative files an agent should read first. Also accepts `front_doors`. |
+| `front_doors` | list of string | Repository-relative files an agent should read first. |
 | `share` | boolean | Opt in to cross-repository routing. Absent or `false` is `not-shared`. Default `false`. |
-| `skill-roots` | list of string | Repository-relative directories holding agent skills. Also accepts `skill_roots`. |
+| `skill_roots` | list of string | Repository-relative directories holding agent skills. |
 
 ## IncludeDirective
 
@@ -507,10 +507,10 @@ At `release.identities.<name>`.
 | --- | --- | --- |
 | `follows` | string | Bump together with this identity instead of independently. |
 | `kind` | `"semver"` or `"digest"` or `"source"` or `"task"` |  |
-| `tag-format` | string |  |
+| `tag_format` | string | Also accepts `tag-format`. |
 | `task` | string | For `kind = "task"`: the task that prints this identity. |
-| `version-file` | string |  |
-| `version-path` | string |  |
+| `version_file` | string | Also accepts `version-file`. |
+| `version_path` | string | Also accepts `version-path`. |
 
 ## ReleaseTargetConfig
 
@@ -539,7 +539,7 @@ At `scan.duplicate_blocks`.
 | `min_occurrences` | integer |  |
 | `out` | string |  |
 | `respect_gitignore` | boolean |  |
-| `warn` | integer | Also accepts `threshold`. |
+| `warn` | integer |  |
 
 ## GodFilesConfig
 
@@ -556,7 +556,7 @@ At `scan.god_files`.
 | `include` | list of string |  |
 | `out` | string |  |
 | `respect_gitignore` | boolean |  |
-| `warn` | integer | Also accepts `threshold`. |
+| `warn` | integer |  |
 
 ## SecretsExternalConfig
 

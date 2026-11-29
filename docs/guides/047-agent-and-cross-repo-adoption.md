@@ -375,7 +375,7 @@ close to the repo's real version file instead of forcing a Rust-shaped layout.
 ```toml
 [release]
 changelog = "CHANGELOG.md"
-tag-format = "v{version}"
+tag_format = "v{version}"
 
 [release.gates]
 test = "npm test"
@@ -393,7 +393,7 @@ Expected behavior:
 ```toml
 [release]
 changelog = "CHANGELOG.md"
-tag-format = "v{version}"
+tag_format = "v{version}"
 
 [release.gates]
 test = "pytest -q"
@@ -408,9 +408,9 @@ Expected behavior:
 
 ```toml
 [release]
-version-file = "VERSION"
+version_file = "VERSION"
 changelog = "CHANGELOG.md"
-tag-format = "release-{version}"
+tag_format = "release-{version}"
 
 [release.gates]
 validate = "sh -lc './scripts/validate-all.sh'"

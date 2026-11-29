@@ -212,8 +212,8 @@ fn current_repo_release_config_matches_the_contract_054_shape() {
 
     let release_manifest =
         std::fs::read_to_string(root.join("config/release.toml")).expect("read release manifest");
-    assert!(release_manifest.contains("sync-files = [\"Cargo.lock\"]"));
-    assert!(release_manifest.contains("version-path = \"workspace.package.version\""));
+    assert!(release_manifest.contains("sync_files = [\"Cargo.lock\"]"));
+    assert!(release_manifest.contains("version_path = \"workspace.package.version\""));
     assert!(!release_manifest.contains("[distribution]"));
 
     let names = pipeline

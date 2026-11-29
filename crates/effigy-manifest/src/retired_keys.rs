@@ -50,6 +50,15 @@ impl crate::ingress::ManifestInput {
     }
 }
 
+fn reject_legacy_key(section: &str, legacy: &str, canonical: &str) -> Result<(), String> {
+    Err(crate::retired_notice::format_error_detail(
+        &format!("`[{section}].{legacy}` is no longer supported"),
+        None,
+        Some(&format!("Write `{canonical}` instead.")),
+        &[],
+    ))
+}
+
 fn reject_retired_keys(value: &Value) -> Result<(), String> {
     crate::retired_bootstrap::reject(value)?;
     let Some(root) = value.as_table() else {
@@ -61,12 +70,54 @@ fn reject_retired_keys(value: &Value) -> Result<(), String> {
             ("selection-contract", "selection_contract"),
         ] {
             if contracts.contains_key(legacy) {
-                return Err(crate::retired_notice::format_error_detail(
-                    &format!("`[contracts].{legacy}` is no longer supported"),
-                    None,
-                    Some(&format!("Write `{canonical}` instead.")),
-                    &[],
-                ));
+                return reject_legacy_key("contracts", legacy, canonical);
+            }
+        }
+    }
+    if let Some(package_manager) = root.get("package_manager").and_then(Value::as_table) {
+        for legacy in ["js_ts", "typescript"] {
+            if package_manager.contains_key(legacy) {
+                return reject_legacy_key("package_manager", legacy, "js");
+            }
+        }
+    }
+    if let Some(scan) = root.get("scan").and_then(Value::as_table) {
+        for section in ["god_files", "duplicate_blocks"] {
+            if scan
+                .get(section)
+                .and_then(Value::as_table)
+                .is_some_and(|table| table.contains_key("threshold"))
+            {
+                return reject_legacy_key(&format!("scan.{section}"), "threshold", "warn");
+            }
+        }
+    }
+    if let Some(docs_policy) = root.get("docs_policy").and_then(Value::as_table) {
+        if docs_policy.contains_key("next-actions") {
+            return reject_legacy_key("docs_policy", "next-actions", "next_actions");
+        }
+        if let Some(sources) = docs_policy.get("sources").and_then(Value::as_table) {
+            for (legacy, canonical) in [
+                ("front-doors", "front_doors"),
+                ("skill-roots", "skill_roots"),
+            ] {
+                if sources.contains_key(legacy) {
+                    return reject_legacy_key("docs_policy.sources", legacy, canonical);
+                }
+            }
+        }
+        if let Some(next_actions) = docs_policy.get("next_actions").and_then(Value::as_table) {
+            for entry in next_actions.values() {
+                if entry
+                    .as_table()
+                    .is_some_and(|table| table.contains_key("allowlist-file"))
+                {
+                    return reject_legacy_key(
+                        "docs_policy.next_actions.<name>",
+                        "allowlist-file",
+                        "allowlist_file",
+                    );
+                }
             }
         }
     }
@@ -76,12 +127,7 @@ fn reject_retired_keys(value: &Value) -> Result<(), String> {
                 .as_table()
                 .is_some_and(|table| table.contains_key("rev-file"))
             {
-                return Err(crate::retired_notice::format_error_detail(
-                    "`[sources.<name>].rev-file` is no longer supported",
-                    None,
-                    Some("Write `rev_file` instead."),
-                    &[],
-                ));
+                return reject_legacy_key("sources.<name>", "rev-file", "rev_file");
             }
         }
     }
@@ -272,5 +318,104 @@ mod tests {
         )
         .expect_err("drafts stay a manifest error");
         assert!(error.to_string().contains("`[drafts]`"), "{error}");
+    }
+
+    #[test]
+    fn retired_package_manager_and_scan_aliases_refuse_with_canonical_keys() {
+        for (manifest, legacy, canonical) in [
+            ("[package_manager]\njs_ts = \"bun\"\n", "js_ts", "js"),
+            (
+                "[package_manager]\ntypescript = \"pnpm\"\n",
+                "typescript",
+                "js",
+            ),
+            ("[scan.god_files]\nthreshold = 500\n", "threshold", "warn"),
+            (
+                "[scan.duplicate_blocks]\nthreshold = 20\n",
+                "threshold",
+                "warn",
+            ),
+        ] {
+            let error = toml::from_str::<TaskManifest>(manifest)
+                .expect_err("retired alias must be refused")
+                .to_string();
+            assert!(error.contains(legacy), "{manifest}: {error}");
+            assert!(
+                error.contains(&format!("Write `{canonical}` instead.")),
+                "{manifest}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_docs_policy_kebab_keys_refuse_with_canonical_snake_case_keys() {
+        for (manifest, legacy, canonical) in [
+            (
+                "[docs_policy.next-actions.topic]\nindex = \"docs/README.md\"\nheading = \"Next\"\nallowlist_file = \"docs/allow.txt\"\n",
+                "next-actions",
+                "next_actions",
+            ),
+            (
+                "[docs_policy.sources]\nfront-doors = [\"README.md\"]\n",
+                "front-doors",
+                "front_doors",
+            ),
+            (
+                "[docs_policy.sources]\nskill-roots = [\".agents/skills\"]\n",
+                "skill-roots",
+                "skill_roots",
+            ),
+            (
+                "[docs_policy.next_actions.topic]\nindex = \"docs/README.md\"\nheading = \"Next\"\nallowlist-file = \"docs/allow.txt\"\n",
+                "allowlist-file",
+                "allowlist_file",
+            ),
+        ] {
+            let error = toml::from_str::<TaskManifest>(manifest)
+                .expect_err("retired docs_policy kebab key must be refused")
+                .to_string();
+            assert!(error.contains(legacy), "{manifest}: {error}");
+            assert!(
+                error.contains(&format!("Write `{canonical}` instead.")),
+                "{manifest}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_snake_case_package_manager_scan_and_docs_policy_keys_parse() {
+        let manifest: TaskManifest = toml::from_str(
+            r#"
+[package_manager]
+js = "bun"
+
+[scan.god_files]
+warn = 500
+
+[scan.duplicate_blocks]
+warn = 20
+
+[docs_policy.sources]
+share = true
+front_doors = ["README.md"]
+skill_roots = [".agents/skills"]
+
+[docs_policy.next_actions.topic]
+index = "docs/README.md"
+heading = "Next"
+allowlist_file = "docs/allow.txt"
+"#,
+        )
+        .expect("canonical snake_case keys parse");
+
+        assert!(manifest.package_manager.is_some());
+        let scan = manifest.scan.expect("scan");
+        assert_eq!(scan.god_files.and_then(|c| c.warn), Some(500));
+        assert_eq!(scan.duplicate_blocks.and_then(|c| c.warn), Some(20));
+        let docs = manifest.docs_policy.expect("docs_policy");
+        let sources = docs.sources.expect("sources");
+        assert_eq!(sources.front_doors, vec!["README.md"]);
+        assert_eq!(sources.skill_roots, vec![".agents/skills"]);
+        assert_eq!(docs.next_actions["topic"].allowlist_file, "docs/allow.txt");
     }
 }

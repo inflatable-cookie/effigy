@@ -263,15 +263,25 @@ default repo-relative containment check.
 
 ## Retired spellings refused in v0.16
 
-v0.15 accepted a manual `[manifest].include` `optional` or `override`, and the
-kebab-case keys `[contracts].schema-index` / `selection-contract` and
-`[sources.<name>].rev-file`. v0.16 refuses each with its replacement:
+v0.15 accepted a manual `[manifest].include` `optional` or `override`, the
+kebab-case keys `[contracts].schema-index` / `selection-contract`,
+`[sources.<name>].rev-file` and `[docs_policy]` (`next-actions`,
+`front-doors`, `skill-roots`, `allowlist-file`), and the legacy aliases
+`[package_manager].js_ts` / `typescript` and
+`[scan.{god_files,duplicate_blocks}].threshold`. v0.16 refuses each with its
+replacement:
 
 - `optional` — omit a missing include, or rely on auto-discovered
   `effigy.local.toml`.
 - `override` — use auto-discovered `effigy.local.toml` for machine-local
   replacement, or `[manifest].extend` for arrays.
-- write `schema_index`, `selection_contract` and `rev_file`.
+- write `schema_index`, `selection_contract`, `rev_file`, `next_actions`,
+  `front_doors`, `skill_roots`, `allowlist_file`, `js`, and `warn`.
+
+`[release]` and `[release.identities.<name>]` make `snake_case` primary
+(`version_file`, `version_path`, `pre_1_0`, `initial_tag_current_version`,
+`sync_files`, `tag_format`) while keeping the corresponding kebab-case spellings
+as deprecated accepted aliases for v0.16.
 
 Auto-discovered `effigy.local.toml` is not one of these forms and stays silent.
 User-global program preference aliases (`colima-nerdctl`, `docker-compose`)

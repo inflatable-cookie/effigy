@@ -30,8 +30,7 @@ pub enum ManifestScanOutputFormat {
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestPackageManagerConfig {
-    #[serde(default, alias = "js_ts", alias = "typescript")]
-    #[schemars(extend("x-effigy-aliases" = ["js_ts", "typescript"]))]
+    #[serde(default)]
     pub js: Option<ManifestJsPackageManager>,
 }
 
@@ -47,8 +46,7 @@ pub struct ManifestScanConfig {
 #[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestGodFilesConfig {
-    #[serde(default, alias = "threshold")]
-    #[schemars(extend("x-effigy-aliases" = ["threshold"]))]
+    #[serde(default)]
     pub warn: Option<usize>,
     #[serde(default)]
     pub high: Option<usize>,
@@ -73,8 +71,7 @@ pub struct ManifestGodFilesConfig {
 #[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDuplicateBlocksConfig {
-    #[serde(default, alias = "threshold")]
-    #[schemars(extend("x-effigy-aliases" = ["threshold"]))]
+    #[serde(default)]
     pub warn: Option<usize>,
     #[serde(default)]
     pub high: Option<usize>,

@@ -7,20 +7,24 @@ use indexmap::IndexMap;
 /// the wider pipeline; `effigy release status` and `effigy release --plan`
 /// resolve them today (contract 054 §5).
 #[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct ManifestReleaseConfig {
-    #[serde(default)]
+    #[serde(default, alias = "version-file")]
+    #[schemars(extend("x-effigy-aliases" = ["version-file"]))]
     pub version_file: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "version-path")]
+    #[schemars(extend("x-effigy-aliases" = ["version-path"]))]
     pub version_path: Option<String>,
     #[serde(default)]
     pub changelog: Option<String>,
-    #[serde(default, rename = "pre-1-0")]
+    #[serde(default, alias = "pre-1-0")]
+    #[schemars(extend("x-effigy-aliases" = ["pre-1-0"]))]
     pub pre_1_0: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "initial-tag-current-version")]
+    #[schemars(extend("x-effigy-aliases" = ["initial-tag-current-version"]))]
     pub initial_tag_current_version: Option<bool>,
-    #[serde(default)]
+    #[serde(default, alias = "sync-files")]
+    #[schemars(extend("x-effigy-aliases" = ["sync-files"]))]
     pub sync_files: Vec<String>,
     #[serde(
         default,
@@ -31,7 +35,8 @@ pub struct ManifestReleaseConfig {
     _retired_catalog_pack_support_policy: Option<toml::Value>,
     #[serde(default)]
     pub gates: IndexMap<String, ManifestReleaseGateConfig>,
-    #[serde(default)]
+    #[serde(default, alias = "tag-format")]
+    #[schemars(extend("x-effigy-aliases" = ["tag-format"]))]
     pub tag_format: Option<String>,
     /// Named identities (contract 054 §4.2, §4.3). Absent or empty means the
     /// shorthand's single identity.
@@ -99,15 +104,18 @@ pub enum ManifestReleaseIdentityKind {
 }
 
 #[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestReleaseIdentityConfig {
     #[serde(default)]
     pub kind: Option<ManifestReleaseIdentityKind>,
-    #[serde(default)]
+    #[serde(default, alias = "version-file")]
+    #[schemars(extend("x-effigy-aliases" = ["version-file"]))]
     pub version_file: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "version-path")]
+    #[schemars(extend("x-effigy-aliases" = ["version-path"]))]
     pub version_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "tag-format")]
+    #[schemars(extend("x-effigy-aliases" = ["tag-format"]))]
     pub tag_format: Option<String>,
     /// Bump together with this identity instead of independently.
     #[serde(default)]
@@ -118,7 +126,7 @@ pub struct ManifestReleaseIdentityConfig {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestReleaseArtifactConfig {
     pub task: String,
     pub path: String,
@@ -132,7 +140,7 @@ pub enum ManifestReleaseTargetKind {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestReleaseTargetConfig {
     pub kind: ManifestReleaseTargetKind,
     /// For `kind = "task"`: the task that publishes the candidate.
@@ -292,5 +300,61 @@ kind = "calendar"
         )
         .expect_err("unknown kind must be refused");
         assert!(error.to_string().contains("calendar"), "{error}");
+    }
+
+    #[test]
+    fn release_accepts_primary_snake_case_and_deprecated_kebab_case_aliases() {
+        let snake: ManifestReleaseConfig = toml::from_str(
+            r#"
+version_file = "Cargo.toml"
+version_path = "workspace.package.version"
+pre_1_0 = true
+initial_tag_current_version = true
+sync_files = ["Cargo.lock"]
+tag_format = "v{version}"
+
+[identities.core]
+version_file = "packages/core/package.json"
+version_path = "version"
+tag_format = "core-v{version}"
+"#,
+        )
+        .expect("parse snake_case release keys");
+
+        let kebab: ManifestReleaseConfig = toml::from_str(
+            r#"
+version-file = "Cargo.toml"
+version-path = "workspace.package.version"
+pre-1-0 = true
+initial-tag-current-version = true
+sync-files = ["Cargo.lock"]
+tag-format = "v{version}"
+
+[identities.core]
+version-file = "packages/core/package.json"
+version-path = "version"
+tag-format = "core-v{version}"
+"#,
+        )
+        .expect("parse deprecated kebab-case release aliases");
+
+        for parsed in [&snake, &kebab] {
+            assert_eq!(parsed.version_file.as_deref(), Some("Cargo.toml"));
+            assert_eq!(
+                parsed.version_path.as_deref(),
+                Some("workspace.package.version")
+            );
+            assert_eq!(parsed.pre_1_0, Some(true));
+            assert_eq!(parsed.initial_tag_current_version, Some(true));
+            assert_eq!(parsed.sync_files, vec!["Cargo.lock"]);
+            assert_eq!(parsed.tag_format.as_deref(), Some("v{version}"));
+            let core = parsed.identities.get("core").expect("core identity");
+            assert_eq!(
+                core.version_file.as_deref(),
+                Some("packages/core/package.json")
+            );
+            assert_eq!(core.version_path.as_deref(), Some("version"));
+            assert_eq!(core.tag_format.as_deref(), Some("core-v{version}"));
+        }
     }
 }
