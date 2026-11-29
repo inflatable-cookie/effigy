@@ -220,10 +220,24 @@ version = "16"
     /// minute.
     fn set_health_budget(&self, i: usize, secs: u64) {
         let root = &self.stacks[i].root;
-        let manifest = fs::read_to_string(root.join("effigy.toml")).expect("manifest");
+        let mut manifest: toml::Value =
+            toml::from_str(&fs::read_to_string(root.join("effigy.toml")).expect("manifest"))
+                .expect("parse manifest");
+        let web = manifest["containers"]["web"]
+            .as_table_mut()
+            .expect("web container table");
+        let health = web
+            .entry("health")
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+            .as_table_mut()
+            .expect("health table");
+        health.insert(
+            "timeout_secs".to_owned(),
+            toml::Value::Integer(secs.try_into().expect("health timeout fits TOML integer")),
+        );
         fs::write(
             root.join("effigy.toml"),
-            format!("{manifest}\n[containers.web.health]\ntimeout_secs = {secs}\n"),
+            toml::to_string(&manifest).expect("serialize manifest"),
         )
         .expect("declared health budget");
     }
@@ -748,6 +762,9 @@ fn private_three_scopes_concurrent_resume_replacement_and_cli_refusals() {
         );
     }
     fixture.set(0, "mode", json!("ready"));
+    // The short budget only bounds the deliberate hung-inventory phase. Later
+    // resume and replacement operations use the normal readiness budget.
+    fixture.set_health_budget(0, 60);
     let resumed = fixture.run(0, &["container", "up", "--detach", "--json"]);
     assert!(resumed.status.success(), "{resumed:?}");
     fixture.probe(0);

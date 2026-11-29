@@ -238,27 +238,53 @@ fn resolve_builder_with_runtime(
             reason: DenyReason::NoMatchingPlatform
         }
     );
-    if (no_local_match
-        || matches!(&preview, RunPreview::LocalContainer { profile } if profile == "effigy-release"))
-        && before.iter().any(|lease| {
-            lease.profile == policy.profile
-                && lease.project == policy.project_name
-                && lease.ended.is_some()
-        })
-    {
-        return Err(RunnerError::task_invocation(
-            "the existing Barge builder lease has ended; stop its retained stack with `effigy container linux-release down` before retrying placement",
-        ));
-    }
+    let ended_builder_lease = before.iter().find(|lease| {
+        lease.profile == policy.profile
+            && lease.project == policy.project_name
+            && lease.ended.is_some()
+    });
     if no_local_match {
         return Ok(None);
     }
     let mut created = None;
     if matches!(&preview, RunPreview::LocalContainer { profile } if profile == "effigy-release")
-        && !before
-            .iter()
-            .any(|lease| lease.profile == policy.profile && lease.project == policy.project_name)
+        && (ended_builder_lease.is_some()
+            || !before.iter().any(|lease| {
+                lease.profile == policy.profile && lease.project == policy.project_name
+            }))
     {
+        if let Some(ended) = ended_builder_lease {
+            let sweep = barge_leases::sweep_ended_profile_leases_with(
+                Some(&barge),
+                runtime,
+                &policy.profile,
+            )
+            .map_err(|error| {
+                RunnerError::task_invocation(format!(
+                    "the existing Barge builder lease has ended and could not be reclaimed: {error}; recover it with `effigy container prune --profile effigy-release`"
+                ))
+            })?;
+            if !sweep
+                .returned_leases
+                .iter()
+                .any(|lease| lease.id == ended.id)
+            {
+                let recovery = if sweep.stopped_profiles.contains(&policy.profile) {
+                    "start it with `colima start --profile effigy-release`, then retry `effigy container prune --profile effigy-release`"
+                } else {
+                    "recover it with `effigy container prune --profile effigy-release`"
+                };
+                let detail = sweep
+                    .retained_failures
+                    .iter()
+                    .find(|failure| failure.lease_id == ended.id)
+                    .map(|failure| format!(": {}", failure.error))
+                    .unwrap_or_default();
+                return Err(RunnerError::task_invocation(format!(
+                    "the existing Barge builder lease has ended and could not be reclaimed{detail}; {recovery}"
+                )));
+            }
+        }
         let persistent = ContainerLeaseRequest {
             profile: policy.profile.clone(),
             project: policy.project_name.clone(),
@@ -783,6 +809,14 @@ pub(in crate::runner) mod tests {
             super::resolve_builder_with_runtime(policy, triple, command, &runtime, true)?;
         let torn_down = runtime.torn_down.into_inner().expect("sweep test lock");
         Ok((placement, torn_down))
+    }
+
+    pub(in crate::runner) fn resolve_with_stopped_profile(
+        policy: &effigy_containers::EffectiveContainerPolicy,
+        triple: &str,
+        command: &[String],
+    ) -> Result<Option<super::BuilderPlacement>, RunnerError> {
+        super::resolve_builder_with_runtime(policy, triple, command, &NoProfiles, true)
     }
 
     impl LeaseRuntime for SweepFake {

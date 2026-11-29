@@ -315,6 +315,7 @@ fn assert_owner_cancellation_record(fixture: &Fixture, run_id: &str, signal: i32
 /// both are bounded waits here, never absence.
 fn assert_owner_death_record(fixture: &Fixture, run_id: &str, cell: &str) {
     let started = Instant::now();
+    let timeout = effigy_test_support::load_scaled_guard(Duration::from_secs(20));
     loop {
         let (success, envelope, text) = run_status(fixture, run_id, cell);
         if success {
@@ -324,7 +325,7 @@ fn assert_owner_death_record(fixture: &Fixture, run_id: &str, cell: &str) {
             return;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(20),
+            started.elapsed() < timeout,
             "{cell}: the sentinel never recorded its owner-death row (last: {text})"
         );
         std::thread::sleep(Duration::from_millis(20));
