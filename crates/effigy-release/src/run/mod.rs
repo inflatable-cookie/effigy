@@ -72,7 +72,7 @@ pub(crate) fn plan_prepare_mutations(
                 "changelog.d fragments changed since the release was planned; re-run `effigy release --plan` before preparing".to_owned(),
             ));
         }
-        let date = Utc::now().date_naive().to_string();
+        let date = OffsetDateTime::now_utc().date().to_string();
         let after = render_prepared_changelog_contents(&source.changelog, &primary, &date)?;
         if after != source.raw {
             mutations.push(changelog_write_mutation(
@@ -198,10 +198,10 @@ pub use record::{
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use effigy_kernel::observe::UnknownReason;
 use effigy_kernel::outcome::WorkloadOutcome;
 use effigy_kernel::run::{EffectSpec, EffectTicket, Run, Settlement};
+use time::OffsetDateTime;
 
 use crate::model::{FileMutationApply, FileMutationPlan};
 use crate::pipeline::{
@@ -274,7 +274,7 @@ impl ReleaseRunOutcome {
 }
 
 fn now() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::gate_reports::capture_started_at()
 }
 
 /// Run, resume or approve a release.

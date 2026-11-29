@@ -8,7 +8,6 @@ description = "Runtime session and orchestration helpers for Effigy"
 
 [dependencies]
 anstyle = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 effigy-catalog = { path = "../effigy-catalog" }
 effigy-containers = { path = "../effigy-containers" }
 effigy-core = { path = "../effigy-core" }
@@ -29,6 +28,7 @@ effigy-test-support = { path = "../effigy-test-support" }
 # The workspace-route proof pins the Effigy home through the test seam.
 effigy-containers = { path = "../effigy-containers", features = ["test-support"] }
 tempfile = "3"
+time = { version = "0.3", default-features = false, features = ["formatting", "std"] }
 
 [lints]
 workspace = true

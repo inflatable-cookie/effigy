@@ -362,7 +362,7 @@ async fn proxy_tcp_alias_connection(
 mod tests {
     use super::*;
     use crate::routes::{Route, RouteSource, RouteTable};
-    use chrono::Utc;
+    use time::OffsetDateTime;
 
     #[tokio::test]
     async fn loopback_aliases_follow_bound_ports_and_close_before_removal() {
@@ -548,7 +548,7 @@ mod tests {
             project: "/tmp/app".to_owned(),
             tls: false,
             managed_listener: None,
-            registered: Utc::now(),
+            registered: OffsetDateTime::now_utc(),
         });
 
         let desired = desired_tcp_aliases(&table);
@@ -573,7 +573,7 @@ mod tests {
                 project: "/tmp/app".to_owned(),
                 tls: false,
                 managed_listener: None,
-                registered: Utc::now(),
+                registered: OffsetDateTime::now_utc(),
             });
         }
 

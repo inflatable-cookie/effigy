@@ -650,7 +650,7 @@ fn registered_gateway_routes_match_project_requires_exact_project_owned_routes()
         project: repo_root.display().to_string(),
         tls: desired.tls,
         managed_listener: None,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     });
     assert!(registered_gateway_routes_match_project(
         &table,
@@ -1338,7 +1338,7 @@ fn a_new_checkout_takes_the_lowest_address_no_live_route_references() {
                         project: sibling.display().to_string(),
                         managed_listener: None,
                         tls: false,
-                        registered: chrono::Utc::now(),
+                        registered: time::OffsetDateTime::now_utc(),
                     });
                 }
                 Ok(())

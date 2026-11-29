@@ -323,7 +323,7 @@ shell = "/bin/sh"
         project: sibling_root.display().to_string(),
         tls: false,
         managed_listener: None,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     });
     fs::create_dir_all(routes_path.parent().unwrap()).unwrap();
     routes.save(&routes_path).unwrap();

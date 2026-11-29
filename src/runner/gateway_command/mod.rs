@@ -2116,7 +2116,7 @@ struct GatewayRouteDashboardEntry {
     project: String,
     tls: bool,
     cert_ready: bool,
-    registered: chrono::DateTime<chrono::Utc>,
+    registered: time::OffsetDateTime,
 }
 
 fn render_route_line(route: &GatewayRouteDashboardEntry) -> String {
@@ -2162,7 +2162,7 @@ fn render_routes_json(routes: &[GatewayRouteDashboardEntry]) -> Vec<serde_json::
                 "project": route.project,
                 "tls": route.tls,
                 "cert_ready": route.cert_ready,
-                "registered": route.registered,
+                "registered": effigy_gateway::routes::format_rfc3339(route.registered),
             })
         })
         .collect()

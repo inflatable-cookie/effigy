@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
 use crate::error::GatewayError;
 
@@ -58,7 +58,16 @@ pub struct Route {
     pub tls: bool,
 
     /// When this route was registered.
-    pub registered: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub registered: OffsetDateTime,
+}
+
+/// Format an `OffsetDateTime` as a UTC RFC 3339 string for JSON surfaces.
+pub fn format_rfc3339(timestamp: OffsetDateTime) -> String {
+    timestamp
+        .to_offset(UtcOffset::UTC)
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| timestamp.unix_timestamp().to_string())
 }
 
 /// The recorded owner of a managed host listener route: the checkout path,

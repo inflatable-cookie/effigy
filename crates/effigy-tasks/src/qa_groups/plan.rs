@@ -211,7 +211,7 @@ pub fn build_qa_group_plan(
 
     let scope = compare_scope(group, request.scope_tokens)?;
 
-    let expired = group.is_expired_on(request.today.to_naive_date());
+    let expired = group.is_expired_on(request.today);
     // Every group carries definition provenance: temporary groups digest
     // their raw file bytes; maintained groups digest the canonical rendering
     // of their validated definition, since the composed manifest is shared

@@ -14,7 +14,7 @@ fn route(domain: &str, checkout: &str, dns_ip: Option<Ipv4Addr>, target: Option<
         project: checkout.to_owned(),
         managed_listener: None,
         tls: false,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     }
 }
 

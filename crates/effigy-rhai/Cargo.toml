@@ -17,7 +17,7 @@ effigy-secrets = { path = "../effigy-secrets" }
 effigy-ui = { path = "../effigy-ui" }
 anstyle = "1"
 base64 = "0.23"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+time = { version = "0.3", default-features = false, features = ["formatting", "macros", "std"] }
 portable-pty = "0.9"
 ring = "0.17"
 rhai = { version = "1", features = ["serde"] }

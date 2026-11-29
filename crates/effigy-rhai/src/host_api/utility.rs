@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use chrono::Utc;
 use effigy_core::shell::shell_quote;
 use rhai::{Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map};
+use time::{macros::format_description, OffsetDateTime};
 use url::Url;
 
 use crate::surface::{
@@ -46,7 +46,11 @@ pub(super) fn register_utility_modules(engine: &mut Engine, context: Arc<ScriptC
 fn build_time_module(context: Arc<ScriptContext>) -> rhai::Module {
     let mut module = rhai::Module::new();
     module.set_native_fn("now_utc", || -> Result<String, Box<EvalAltResult>> {
-        Ok(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        OffsetDateTime::now_utc()
+            .format(format_description!(
+                "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+            ))
+            .map_err(|error| rhai_runtime_error(error.to_string()))
     });
     module.set_native_fn("process_id", || -> Result<i64, Box<EvalAltResult>> {
         Ok(i64::from(std::process::id()))

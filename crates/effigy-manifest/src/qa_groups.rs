@@ -8,8 +8,6 @@
 
 use std::collections::BTreeSet;
 
-use chrono::NaiveDate;
-
 use super::lifecycle_date::ManifestLifecycleDate;
 
 /// Group lifecycle surface: `maintained` in the manifest, `temporary` in an
@@ -289,9 +287,8 @@ pub struct ManifestQaGroup {
 
 impl ManifestQaGroup {
     /// Advisory expiry evidence. Expiry never blocks selection or execution.
-    pub fn is_expired_on(&self, today: NaiveDate) -> bool {
-        self.expires
-            .is_some_and(|expires| today > expires.to_naive_date())
+    pub fn is_expired_on(&self, today: ManifestLifecycleDate) -> bool {
+        self.expires.is_some_and(|expires| today > expires)
     }
 }
 

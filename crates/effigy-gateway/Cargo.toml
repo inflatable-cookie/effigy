@@ -45,7 +45,7 @@ effigy-process = { path = "../effigy-process" }
 # Utilities
 thiserror = "2"
 tracing = "0.1"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+time = { version = "0.3", default-features = false, features = ["formatting", "parsing", "serde-well-known", "std"] }
 effigy-core = { path = "../effigy-core" }
 fs2 = "0.4"
 

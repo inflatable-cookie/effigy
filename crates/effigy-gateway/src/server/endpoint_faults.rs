@@ -141,7 +141,7 @@ async fn faults_engine_gateway_endpoint_commit() {
                         project: home.path().display().to_string(),
                         managed_listener: None,
                         tls: false,
-                        registered: chrono::Utc::now(),
+                        registered: time::OffsetDateTime::now_utc(),
                     });
                     Ok(())
                 })

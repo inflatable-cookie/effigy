@@ -844,7 +844,7 @@ fn demo_route_table() -> RouteTable {
         source: RouteSource::Container,
         project: "/tmp/demo".to_owned(),
         managed_listener: None,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     });
     table
 }
@@ -968,7 +968,7 @@ fn route_published_after_startup_reaches_a_watcher_installed_on_a_fresh_store() 
                 source: RouteSource::Container,
                 project: checkout.display().to_string(),
                 managed_listener: None,
-                registered: chrono::Utc::now(),
+                registered: time::OffsetDateTime::now_utc(),
             });
             Ok::<_, crate::GatewayError>(())
         })
@@ -1355,7 +1355,7 @@ fn private_invalid_table(revision: u64) -> RouteTable {
         source: RouteSource::Container,
         project: "fixture".to_owned(),
         managed_listener: None,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     });
     table
 }
@@ -1804,7 +1804,7 @@ fn publish_route_with_tls(routes: &Path, domain: &str, tls: bool) {
                 // write, so the owner is the fixture's own existing directory.
                 project: routes.parent().unwrap().display().to_string(),
                 managed_listener: None,
-                registered: chrono::Utc::now(),
+                registered: time::OffsetDateTime::now_utc(),
             });
             Ok::<_, GatewayError>(())
         })

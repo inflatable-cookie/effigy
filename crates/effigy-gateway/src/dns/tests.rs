@@ -32,7 +32,7 @@ fn route_table_with(domain: &str) -> Arc<RwLock<RouteTable>> {
         project: "/tmp/test".to_string(),
         tls: false,
         managed_listener: None,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     });
     Arc::new(RwLock::new(table))
 }
@@ -49,7 +49,7 @@ fn route_table_with_dns_ip(domain: &str, dns_ip: Ipv4Addr) -> Arc<RwLock<RouteTa
         project: "/tmp/test".to_string(),
         tls: false,
         managed_listener: None,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     });
     Arc::new(RwLock::new(table))
 }

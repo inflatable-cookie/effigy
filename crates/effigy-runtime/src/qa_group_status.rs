@@ -300,7 +300,11 @@ mod tests {
             owner_pid,
             owner_start_identity: None,
             boot_identity: None,
-            updated_at: Some(chrono::Utc::now().to_rfc3339()),
+            updated_at: Some(
+                time::OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .expect("UTC RFC 3339 timestamp formats"),
+            ),
             members: vec![QaGroupMemberRecord {
                 id: "one".to_owned(),
                 kind: "test".to_owned(),

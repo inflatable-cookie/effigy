@@ -90,7 +90,7 @@ pub fn list_qa_groups(
                     continue;
                 }
             }
-            let expired = group.is_expired_on(request.today.to_naive_date());
+            let expired = group.is_expired_on(request.today);
             rows.push(QaGroupListRow {
                 selector,
                 name: name.clone(),
@@ -113,7 +113,7 @@ pub fn list_qa_groups(
     let mut file = None;
     if let Some(path) = request.file {
         let (group, relative, digest) = load_temporary_qa_group(path, request.resolved_root, None)?;
-        let expired = group.is_expired_on(request.today.to_naive_date());
+        let expired = group.is_expired_on(request.today);
         let mut notices = expiry_notices(expired, group.lifecycle);
         if request.file_tracking == QaFileTracking::Untracked {
             notices.push("untracked definition: this file is not portable evidence".to_owned());

@@ -425,7 +425,7 @@ fn handle_gateway_endpoint(
                         "tls_available": r.tls && config.tls_bind_addr.is_some()
                             && config.tls_resolver.as_ref().is_some_and(|resolver| resolver.cert_for_name(&r.domain).is_some()),
                         "project": r.project,
-                        "registered": r.registered.to_rfc3339(),
+                        "registered": crate::routes::format_rfc3339(r.registered),
                     })
                 })
                 .collect();

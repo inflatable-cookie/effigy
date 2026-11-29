@@ -33,7 +33,7 @@ fn listener_log_path(checkout: &Path, profile: &str, process: &str) -> PathBuf {
 /// the store could not answer at all.
 #[derive(Debug)]
 enum RouteObservation {
-    Present(Route),
+    Present(Box<Route>),
     Absent,
     Unreadable(String),
 }
@@ -53,7 +53,7 @@ impl RouteObservation {
 fn observe_published_route(routes_path: &Path, domain: &str) -> RouteObservation {
     match RouteTable::load(routes_path) {
         Ok(table) => match table.lookup(domain) {
-            Some(route) => RouteObservation::Present(route.clone()),
+            Some(route) => RouteObservation::Present(Box::new(route.clone())),
             None => RouteObservation::Absent,
         },
         Err(error) => RouteObservation::Unreadable(error.to_string()),
@@ -75,7 +75,7 @@ fn wait_for_published_route(
 ) -> Route {
     loop {
         match observe_published_route(routes_path, domain) {
-            RouteObservation::Present(route) if wanted(&route) => return route,
+            RouteObservation::Present(route) if wanted(&route) => return *route,
             observation => assert!(
                 Instant::now() < deadline,
                 "{timeout_message}: last {} and state={:?}",
@@ -1504,7 +1504,7 @@ fn an_endpoint_store_unknown_never_settles_a_route_wait() {
                 project: project_root.display().to_string(),
                 managed_listener: None,
                 tls: true,
-                registered: Utc::now(),
+                registered: OffsetDateTime::now_utc(),
             });
             table.save(&routes_path).expect("republish the route");
         })

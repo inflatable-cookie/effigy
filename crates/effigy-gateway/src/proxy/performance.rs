@@ -75,7 +75,7 @@ async fn keep_alive_requests_reuse_one_upstream_connection() {
         project: fixture.path().display().to_string(),
         managed_listener: None,
         tls: false,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     };
     let mut routes = RouteTable::new();
     routes.upsert(route);
@@ -138,7 +138,7 @@ async fn loopback_keep_alive_latency_766() {
         project: fixture.path().display().to_string(),
         managed_listener: None,
         tls: false,
-        registered: chrono::Utc::now(),
+        registered: time::OffsetDateTime::now_utc(),
     };
     let mut table = RouteTable::new();
     table.upsert(route.clone());
