@@ -717,3 +717,94 @@ fn workspace_command_remote_source_without_origin_is_not_remotely_placeable() {
 
     assert!(git_source(repo.path()).unwrap().is_none());
 }
+
+/// The paths a tree holds, sorted, as `git ls-tree` names them.
+fn tree_paths(dir: &Path, tree: &str) -> Vec<String> {
+    let listing = Command::new("git")
+        .current_dir(dir)
+        .args(["ls-tree", "-r", "--name-only", tree])
+        .output()
+        .unwrap();
+    assert!(listing.status.success());
+    let mut names: Vec<String> = String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn workspace_command_remote_source_drops_a_staged_deletion_from_the_remote_tree() {
+    let repo = git_repo_with_origin();
+    std::fs::write(repo.path().join("gone.txt"), "to be deleted\n").unwrap();
+    git(repo.path(), &["add", "gone.txt"]);
+    git(repo.path(), &["commit", "--quiet", "-m", "add gone"]);
+    // The deletion is staged, so the file is absent from the closure's
+    // inventory and from the working tree.
+    git(repo.path(), &["rm", "--quiet", "gone.txt"]);
+
+    let source = git_source(repo.path()).unwrap().expect("a checkout");
+
+    assert_eq!(
+        tree_paths(repo.path(), &source.tree),
+        vec!["kept.txt".to_owned()],
+        "the remote tree holds exactly the closure, so the staged deletion is absent"
+    );
+    assert!(source.dirty, "the deletion makes the tree differ from HEAD");
+    let patch = repo.path().join("source.patch");
+    write_patch(repo.path(), &source, &patch).unwrap();
+    let text = std::fs::read_to_string(&patch).unwrap();
+    assert!(
+        text.contains("deleted file mode") && text.contains("gone.txt"),
+        "the patch removes the file on the machine: {text}"
+    );
+}
+
+#[test]
+fn workspace_command_remote_source_leaves_excluded_tracked_paths_out_of_the_remote_tree() {
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "--quiet"]);
+    git(
+        repo.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/effigy.git",
+        ],
+    );
+    std::fs::write(repo.path().join("kept.txt"), "one\n").unwrap();
+    // Tracked, but excluded from the authorized closure by the staging rules.
+    std::fs::write(repo.path().join(".env"), "SECRET=1\n").unwrap();
+    std::fs::create_dir_all(repo.path().join(".effigy")).unwrap();
+    std::fs::write(repo.path().join(".effigy/state.json"), "{}\n").unwrap();
+    git(
+        repo.path(),
+        &["add", "kept.txt", ".env", ".effigy/state.json"],
+    );
+    git(repo.path(), &["commit", "--quiet", "-m", "base"]);
+
+    let source = git_source(repo.path()).unwrap().expect("a checkout");
+
+    assert_eq!(
+        tree_paths(repo.path(), &source.tree),
+        vec!["kept.txt".to_owned()],
+        "excluded tracked paths never reach the remote work tree"
+    );
+    assert!(
+        source.dirty,
+        "removing the excluded paths differs from the HEAD tree, so a patch deletes them remotely"
+    );
+    let patch = repo.path().join("source.patch");
+    write_patch(repo.path(), &source, &patch).unwrap();
+    let text = std::fs::read_to_string(&patch).unwrap();
+    // The patch removes both paths on the machine. A deletion hunk repeats the
+    // committed content, which the base history already carries; the work tree is
+    // what the closure controls, and it does not contain these paths.
+    assert!(
+        text.contains(".env") && text.contains(".effigy/state.json"),
+        "{text}"
+    );
+    assert_eq!(text.matches("deleted file mode").count(), 2, "{text}");
+}

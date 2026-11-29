@@ -218,9 +218,11 @@ When `run-targets.json` declares a remote machine and the checkout has an
 The request names the checkout's `origin`, its base commit, and the expected
 tree of the authorized source closure: the same tracked regular files, at their
 working-tree bytes, that the source digest covers, with submodules at their
-recorded commits. Untracked files, ignored files and excluded paths never enter
-the tree or the patch, so they never leave the host. A dirty closure also sends
-a binary patch from the base to that tree. The machine runs the same builder
+recorded commits. Untracked files, ignored files, staged deletions and excluded
+paths never enter the remote tree. A dirty closure also sends a
+binary patch from the base to that tree. A deletion hunk for a committed excluded
+path repeats its committed content, which the base history carries to the
+machine as it always does; the patch adds no content beyond that history. The machine runs the same builder
 script in a private `.effigy-remote-build` tree inside its work tree. The three
 roles (`effigy`, `effigy.receipt`, `effigy.active-version`) are declared outputs
 with the same caps as the local producer. The host verifies each one against the

@@ -123,11 +123,11 @@ pub(in crate::runner) fn git_source(checkout: &Path) -> Result<Option<GitSource>
     }))
 }
 
-/// The tree of the authorized source closure: HEAD's tree with each closure
-/// file replaced by its working-tree bytes, read raw as the closure digest reads
-/// them, and each closure submodule at its recorded commit. Untracked files
-/// never enter it. Excluded paths keep HEAD's entries, which the builder never
-/// reads. A private index in scratch leaves the checkout's own index untouched.
+/// The tree of exactly the authorized source closure: each closure file at its
+/// working-tree bytes, read raw as the closure digest reads them, and each
+/// closure submodule at its recorded commit. Nothing else enters it: untracked
+/// files, staged deletions, and excluded tracked paths are all absent. A private
+/// index in scratch leaves the checkout's own index untouched.
 fn closure_tree(checkout: &Path) -> Result<String, RunnerError> {
     let source = workspace_artifact_source::authorized_source(checkout)?;
     let scratch = tempfile::Builder::new()
@@ -137,9 +137,12 @@ fn closure_tree(checkout: &Path) -> Result<String, RunnerError> {
             RunnerError::task_invocation(format!("cannot create the source index: {error}"))
         })?;
     let index = scratch.path().join("index");
+    // Start empty: the tree is exactly the authorized closure. Starting from HEAD
+    // would keep every HEAD path the closure omits, such as a staged deletion or
+    // an excluded tracked file.
     checked(
-        git_output(checkout, Some(&index), &["read-tree", "HEAD"])?,
-        "read HEAD into a private index",
+        git_output(checkout, Some(&index), &["read-tree", "--empty"])?,
+        "start a private index for the source closure",
     )?;
     let mut entries = String::new();
     if !source.files.is_empty() {
