@@ -149,7 +149,7 @@ pub(super) fn handle_key_event(
         return Ok(control);
     }
     if state.input_mode == crate::core::InputMode::Insert {
-        handle_insert_key(key, supervisor, state)?;
+        handle_insert_key(key, supervisor, state, max_offset)?;
         return Ok(LoopControl::Continue);
     }
     handle_command_key(key, state, max_offset)

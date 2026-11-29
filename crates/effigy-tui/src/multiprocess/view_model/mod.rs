@@ -1,3 +1,4 @@
+use ratatui::text::Line;
 use std::time::{Duration, Instant};
 
 use super::state::SessionState;
@@ -8,12 +9,13 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
-use scroll::{build_scroll_view, shell_cursor};
+use scroll::build_scroll_view;
 use snapshot::active_snapshot;
 
 pub struct ActiveViewModel {
     pub active_process: String,
     pub active_logs: Vec<LogEntry>,
+    pub active_output_lines: Option<Vec<Line<'static>>>,
     pub active_vt: bool,
     pub scroll_offset: usize,
     pub max_offset: usize,
@@ -33,24 +35,34 @@ pub fn build_active_view_model(
     vt_emulator_enabled: bool,
 ) -> ActiveViewModel {
     let snapshot = active_snapshot(state);
+    let now = Instant::now();
+    let active_elapsed = state
+        .process_started_at_for(&snapshot.name)
+        .map(|started| now.saturating_duration_since(started))
+        .unwrap_or_default();
+    let active_restart_count = snapshot.restart_count;
     let scroll = build_scroll_view(
         state,
         &snapshot,
         output_height,
         output_width,
         vt_emulator_enabled,
+        active_elapsed,
+        active_restart_count,
     );
-    let shell_cursor = shell_cursor(state, &snapshot.name, vt_emulator_enabled);
-
-    let now = Instant::now();
-    let active_elapsed = state
-        .process_started_at_for(&snapshot.name)
-        .map(|started| now.saturating_duration_since(started))
-        .unwrap_or_default();
-
+    let shell_cursor = if scroll.shell_cursor.is_some() || snapshot.vt_has_chunks {
+        scroll.shell_cursor
+    } else if snapshot.name == "shell" && vt_emulator_enabled {
+        state
+            .vt_parser_for(&snapshot.name)
+            .map(|parser| parser.screen().cursor_position())
+    } else {
+        None
+    };
     ActiveViewModel {
         active_process: snapshot.name,
         active_logs: scroll.logs,
+        active_output_lines: scroll.output_lines,
         active_vt: vt_emulator_enabled && snapshot.vt_has_chunks,
         scroll_offset: scroll.scroll_offset,
         max_offset: scroll.max_offset,
@@ -59,7 +71,7 @@ pub fn build_active_view_model(
         is_follow: snapshot.is_follow,
         shell_cursor,
         active_elapsed,
-        active_restart_count: snapshot.restart_count,
+        active_restart_count,
         active_output_seen: snapshot.output_seen,
     }
 }

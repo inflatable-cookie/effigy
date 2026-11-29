@@ -30,7 +30,7 @@ fn accessor_fallbacks_remain_safe_for_unknown_processes() {
     assert!(!state.vt_saw_chunk_for("missing"));
     assert!(state.logs_for("missing").is_none());
     assert!(state.vt_parser_for("missing").is_none());
-    assert!(state.vt_parser_mut_for("missing").is_none());
+    assert!(state.vt_parsers.get_mut("missing").is_none());
 
     assert!(!state.mark_process_received_output("missing"));
     assert!(!state.restart_pending_for("missing"));

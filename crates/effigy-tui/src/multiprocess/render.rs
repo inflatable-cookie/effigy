@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::core::{InputMode, LogEntry, ProcessExitState};
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::text::Line;
 use ratatui::{Frame, Terminal};
 
 use super::state::ProcessStartupState;
@@ -13,7 +14,7 @@ use crate::waits::EntryState;
 mod footer;
 mod header;
 mod help_overlay;
-mod panes;
+pub(crate) mod panes;
 
 use footer::render_footer;
 use header::{render_tabs, TabBar};
@@ -28,6 +29,7 @@ pub(super) struct RenderUiState<'a> {
     pub(super) process_names: &'a [String],
     pub(super) active_index: usize,
     pub(super) active_logs: &'a [LogEntry],
+    pub(super) active_output_lines: Option<&'a [Line<'static>]>,
     pub(super) scroll_offset: usize,
     pub(super) max_offset: usize,
     pub(super) render_scroll_offset: usize,
@@ -61,6 +63,7 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, state: RenderUiState<'_>) {
         process_names,
         active_index,
         active_logs,
+        active_output_lines,
         scroll_offset,
         max_offset,
         render_scroll_offset,
@@ -110,6 +113,7 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, state: RenderUiState<'_>) {
             chunks[2],
             OutputPaneRenderArgs {
                 active_logs,
+                active_output_lines,
                 scroll_offset,
                 max_offset,
                 render_scroll_offset,
@@ -221,6 +225,7 @@ pub fn render_snapshot_frame(snapshot: FrameSnapshot<'_>) -> Result<String, Stri
                     process_names: names,
                     active_index,
                     active_logs: logs,
+                    active_output_lines: None,
                     scroll_offset: 0,
                     max_offset: 0,
                     render_scroll_offset: 0,
@@ -285,6 +290,7 @@ mod tests {
                     process_names: &names,
                     active_index: 0,
                     active_logs: &logs,
+                    active_output_lines: None,
                     scroll_offset: 0,
                     max_offset: 0,
                     render_scroll_offset: 0,

@@ -4,6 +4,7 @@ use std::time::Instant;
 use vt100::Parser as VtParser;
 
 use crate::core::{InputMode, LogEntry, ProcessExitState};
+use crate::terminal_text::VtHistoryCache;
 use crate::waits::EntryState;
 
 mod accessors;
@@ -61,6 +62,7 @@ pub struct SessionState {
     pub vt_enabled_processes: HashSet<String>,
     pub vt_parsers: HashMap<String, VtParser>,
     pub vt_saw_chunk: HashMap<String, bool>,
+    pub vt_history_cache: HashMap<String, VtHistoryCache>,
 }
 
 impl SessionState {

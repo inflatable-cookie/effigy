@@ -9,6 +9,7 @@ pub(super) fn handle_insert_key(
     key: &KeyEvent,
     supervisor: &dyn SessionProcesses,
     state: &mut SessionState,
+    max_offset: usize,
 ) -> Result<(), MultiProcessTuiError> {
     match key.code {
         KeyCode::Up => {
@@ -19,9 +20,12 @@ pub(super) fn handle_insert_key(
         }
         KeyCode::Down => {
             let target = state.active_process().to_owned();
-            state.set_follow_for(&target, false);
-            state
-                .set_scroll_offset_for(&target, state.scroll_offset_for(&target).saturating_add(1));
+            let next = state
+                .scroll_offset_for(&target)
+                .saturating_add(1)
+                .min(max_offset);
+            state.set_scroll_offset_for(&target, next);
+            state.set_follow_for(&target, next >= max_offset);
         }
         KeyCode::PageUp => {
             let target = state.active_process().to_owned();
@@ -33,11 +37,12 @@ pub(super) fn handle_insert_key(
         }
         KeyCode::PageDown => {
             let target = state.active_process().to_owned();
-            state.set_follow_for(&target, false);
-            state.set_scroll_offset_for(
-                &target,
-                state.scroll_offset_for(&target).saturating_add(10),
-            );
+            let next = state
+                .scroll_offset_for(&target)
+                .saturating_add(10)
+                .min(max_offset);
+            state.set_scroll_offset_for(&target, next);
+            state.set_follow_for(&target, next >= max_offset);
         }
         KeyCode::Home => {
             let target = state.active_process().to_owned();
@@ -47,6 +52,7 @@ pub(super) fn handle_insert_key(
         KeyCode::End => {
             let target = state.active_process().to_owned();
             state.set_follow_for(&target, true);
+            state.set_scroll_offset_for(&target, max_offset);
         }
         KeyCode::Enter if !state.input_line.is_empty() => {
             let target = &state.process_names[state.active_index];
