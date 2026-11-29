@@ -41,6 +41,7 @@ use crate::runner::exec_command::{
 use crate::runner::task_engine::TaskRun;
 
 use super::barge_lifecycle::{self, LeaseIntent};
+use super::barge_remote_build;
 use super::workspace_artifact_source;
 
 /// Whether the builder's environment is recorded as retained: its record
@@ -869,8 +870,24 @@ pub(in crate::runner) fn build(repo_root: &Path, command: &[String]) -> Result<(
     let triple = release_triple()?;
     let previous_lease =
         effigy_containers::recorded_barge_lease(repo_root, &policy.profile, &policy.project_name);
-    let placement = barge_lifecycle::resolve_builder(&policy, &triple, command)?;
+    let placement = match barge_lifecycle::resolve_builder(&policy, &triple, command)? {
+        Some(barge_lifecycle::BuilderPlacement::Remote(remote)) => {
+            match barge_remote_build::build(*remote, repo_root, &triple, &stop)? {
+                barge_remote_build::Settled::Published => return Ok(()),
+                // Only a confirmed pre-start infrastructure failure gets here;
+                // the remote lease is already returned.
+                barge_remote_build::Settled::FallBackLocal { reason } => {
+                    eprintln!("[warn] remote Linux workspace artifact build fell back to local placement: {reason}");
+                    barge_lifecycle::resolve_builder_local(&policy, &triple, command)?
+                }
+            }
+        }
+        other => other,
+    };
     match placement {
+        Some(barge_lifecycle::BuilderPlacement::Remote(_)) => Err(RunnerError::task_invocation(
+            "internal: a local fallback resolved to a remote placement",
+        )),
         Some(barge_lifecycle::BuilderPlacement::Native) => {
             eprintln!("[info] Linux workspace artifact placement: local native");
             build_native(repo_root, command, &triple, &check_interruption)

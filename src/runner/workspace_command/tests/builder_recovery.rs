@@ -3269,25 +3269,39 @@ fn non_native_linux_triple() -> &'static str {
     }
 }
 
+/// A remote target platform and a requested triple that cannot match each
+/// other. The remote platform is this host's own architecture and the requested
+/// triple is the other one, so the request is never native to the executing
+/// host, on any Linux or macOS host, and `LocalNative` cannot apply either.
+fn mismatched_remote_pair() -> (&'static str, &'static str) {
+    if cfg!(target_arch = "x86_64") {
+        ("linux-x86_64", "aarch64-unknown-linux-gnu")
+    } else {
+        ("linux-arm64", "x86_64-unknown-linux-gnu")
+    }
+}
+
 #[test]
 fn workspace_command_barge_local_placement_adopts_checkout_and_skips_remote() {
+    let (remote_platform, requested_triple) = mismatched_remote_pair();
+    // The declared remote target is linux-x86_64, so this request must name a
+    // platform it does not match: a matching remote would now take the build.
     use crate::runner::container_command::barge_lifecycle::{self, BuilderPlacement};
     let _lock = crate::contract_test_support::lock_test();
     let fixture = Fixture::new(false, false, "docker");
     let (_env, account) = builder_barge(&fixture, 1);
     let command = vec!["sh".to_owned()];
     assert!(
-        barge_lifecycle::resolve_builder(&fixture.policy, non_native_linux_triple(), &command)
+        barge_lifecycle::resolve_builder(&fixture.policy, requested_triple, &command)
             .unwrap()
             .is_none()
     );
     std::fs::write(account.state_dir().join("run-targets.json"), json!({
         "local_container": [{"profile": "effigy-release", "platforms": ["linux-x86_64", "linux-arm64"]}],
-        "remote": [{"machine": "remote-builder", "platform": "linux-x86_64", "max": 1}]
+        "remote": [{"machine": "remote-builder", "platform": remote_platform, "max": 1}]
     }).to_string()).unwrap();
     let first =
-        barge_lifecycle::resolve_builder(&fixture.policy, non_native_linux_triple(), &command)
-            .unwrap();
+        barge_lifecycle::resolve_builder(&fixture.policy, requested_triple, &command).unwrap();
     assert!(matches!(first, Some(BuilderPlacement::Container(_))));
     let lease = account.container_status().unwrap().pop().unwrap();
     assert_eq!(lease.project, fixture.policy.project_name);
@@ -3296,8 +3310,7 @@ fn workspace_command_barge_local_placement_adopts_checkout_and_skips_remote() {
     // completed build does. The next resolve must adopt the same slot.
     barge_lifecycle::release_hold(&fixture.policy);
     let second =
-        barge_lifecycle::resolve_builder(&fixture.policy, non_native_linux_triple(), &command)
-            .unwrap();
+        barge_lifecycle::resolve_builder(&fixture.policy, requested_triple, &command).unwrap();
     assert!(matches!(second, Some(BuilderPlacement::Container(_))));
     let leases = account.container_status().unwrap();
     assert_eq!(leases.len(), 1);
@@ -3309,18 +3322,21 @@ fn workspace_command_barge_local_placement_adopts_checkout_and_skips_remote() {
 
 #[test]
 fn workspace_command_barge_remote_only_targets_fall_back_to_the_local_builder() {
+    let (remote_platform, requested_triple) = mismatched_remote_pair();
+    // The declared remote target is linux-x86_64, so this request must name a
+    // platform it does not match: a matching remote would now take the build.
     use crate::runner::container_command::barge_lifecycle;
     let _lock = crate::contract_test_support::lock_test();
     let fixture = Fixture::new(false, false, "docker");
     let (_env, account) = builder_barge(&fixture, 1);
     let _target = EnvGuard::set_many(&[(
         "EFFIGY_LINUX_RELEASE_TRIPLE",
-        Some(non_native_linux_triple().to_owned()),
+        Some(requested_triple.to_owned()),
     )]);
     std::fs::write(
         account.state_dir().join("run-targets.json"),
         json!({
-            "remote": [{"machine": "bazzite", "platform": "linux-x86_64", "max": 2}],
+            "remote": [{"machine": "bazzite", "platform": remote_platform, "max": 2}],
             "host": {"display": true}
         })
         .to_string(),
@@ -3328,13 +3344,9 @@ fn workspace_command_barge_remote_only_targets_fall_back_to_the_local_builder() 
     .unwrap();
 
     assert!(
-        barge_lifecycle::resolve_builder(
-            &fixture.policy,
-            non_native_linux_triple(),
-            &["sh".into()],
-        )
-        .unwrap()
-        .is_none(),
+        barge_lifecycle::resolve_builder(&fixture.policy, requested_triple, &["sh".into()],)
+            .unwrap()
+            .is_none(),
         "remote-only targets have no local builder override"
     );
     fixture
