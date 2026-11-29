@@ -2,24 +2,28 @@
 //!
 //! When `run-targets.json` declares a remote machine for the requested Linux
 //! target, the same builder script runs in a private work tree on that machine.
-//! The checkout supplies the Git identity: its base commit, the tree its working
-//! tree stages to and, for a dirty tree, a binary patch that reproduces that
-//! tree. The three artifact roles come back as declared outputs. Each is checked
-//! against the size and digest the machine recorded, and only then does the host
-//! publish them through the same atomic publish the native and container builds
-//! use. Partial or unverified bytes never reach the artifact path.
+//! The machine receives exactly the authorized source closure of the checkout:
+//! tracked files at their working-tree bytes, the set the closure digest covers.
+//! Untracked files, ignored files and excluded paths never enter the tree or the
+//! patch, so they never leave the host. The three artifact roles come back as
+//! declared outputs. Each is checked against the size and digest the machine
+//! recorded, and the checkout and host identity are rechecked after the transfer
+//! and before the atomic publish. Partial or unverified bytes never reach the
+//! artifact path.
 //!
-//! Fallback follows Barge's rule. A confirmed infrastructure outcome before the
+//! Fallback follows Barge's rule. A confirmed infrastructure failure before the
 //! command starts falls back to local placement. Any outcome after start is an
 //! unknown or failed execution: the build fails closed, names the machine, stage
-//! and log, and is never repeated.
+//! and log, and is never repeated. The machine lease is returned before any
+//! outcome is acted on; a return that still fails stops the build with a
+//! recovery diagnosis instead of reporting success.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use barge::run::{
@@ -54,7 +58,7 @@ pub(in crate::runner) struct GitSource {
     pub(in crate::runner) repo: String,
     /// HEAD's commit, the base the machine starts from.
     pub(in crate::runner) base: String,
-    /// The tree the working tree stages to, untracked non-ignored files included.
+    /// The tree of the authorized source closure.
     pub(in crate::runner) tree: String,
     /// Whether `tree` differs from the base's tree, so a patch carries the rest.
     pub(in crate::runner) dirty: bool,
@@ -110,7 +114,7 @@ pub(in crate::runner) fn git_source(checkout: &Path) -> Result<Option<GitSource>
     if repo.is_empty() {
         return Ok(None);
     }
-    let tree = working_tree(checkout)?;
+    let tree = closure_tree(checkout)?;
     Ok(Some(GitSource {
         repo,
         base,
@@ -119,9 +123,13 @@ pub(in crate::runner) fn git_source(checkout: &Path) -> Result<Option<GitSource>
     }))
 }
 
-/// The tree the working tree stages to. A private index in scratch leaves the
-/// checkout's own index untouched; ignored files stay out, as in any Git build.
-fn working_tree(checkout: &Path) -> Result<String, RunnerError> {
+/// The tree of the authorized source closure: HEAD's tree with each closure
+/// file replaced by its working-tree bytes, read raw as the closure digest reads
+/// them, and each closure submodule at its recorded commit. Untracked files
+/// never enter it. Excluded paths keep HEAD's entries, which the builder never
+/// reads. A private index in scratch leaves the checkout's own index untouched.
+fn closure_tree(checkout: &Path) -> Result<String, RunnerError> {
+    let source = workspace_artifact_source::authorized_source(checkout)?;
     let scratch = tempfile::Builder::new()
         .prefix("effigy-remote-index-")
         .tempdir_in(scratch_root())
@@ -129,13 +137,61 @@ fn working_tree(checkout: &Path) -> Result<String, RunnerError> {
             RunnerError::task_invocation(format!("cannot create the source index: {error}"))
         })?;
     let index = scratch.path().join("index");
-    let run = |args: &[&str]| git_output(checkout, Some(&index), args);
     checked(
-        run(&["read-tree", "HEAD"])?,
+        git_output(checkout, Some(&index), &["read-tree", "HEAD"])?,
         "read HEAD into a private index",
     )?;
-    checked(run(&["add", "--all"])?, "stage the working tree")?;
-    let output = checked(run(&["write-tree"])?, "write the working tree's tree")?;
+    let mut entries = String::new();
+    if !source.files.is_empty() {
+        let mut paths = String::new();
+        for (path, _) in &source.files {
+            if path.contains('\n') {
+                return Err(RunnerError::task_invocation(format!(
+                    "source path `{path}` contains a newline and cannot enter the remote tree"
+                )));
+            }
+            paths.push_str(path);
+            paths.push('\n');
+        }
+        let hashed = checked(
+            git_with_input(
+                checkout,
+                Some(&index),
+                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+                paths.as_bytes(),
+            )?,
+            "hash the source closure",
+        )?;
+        let objects: Vec<String> = String::from_utf8_lossy(&hashed.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        if objects.len() != source.files.len() {
+            return Err(RunnerError::task_invocation(
+                "git returned a different number of objects than the source closure has files",
+            ));
+        }
+        for ((path, executable), object) in source.files.iter().zip(&objects) {
+            let mode = if *executable { "100755" } else { "100644" };
+            entries.push_str(&format!("{mode} {object}\t{path}\0"));
+        }
+    }
+    for (path, commit) in &source.submodules {
+        entries.push_str(&format!("160000 {commit}\t{path}\0"));
+    }
+    checked(
+        git_with_input(
+            checkout,
+            Some(&index),
+            &["update-index", "-z", "--index-info"],
+            entries.as_bytes(),
+        )?,
+        "record the source closure",
+    )?;
+    let output = checked(
+        git_output(checkout, Some(&index), &["write-tree"])?,
+        "write the source closure's tree",
+    )?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
@@ -179,6 +235,44 @@ fn git_output(checkout: &Path, index: Option<&Path>, args: &[&str]) -> Result<Ou
     command.output().map_err(|error| {
         RunnerError::task_invocation(format!("cannot run git for the remote build: {error}"))
     })
+}
+
+/// Like `git_output`, with `input` on stdin. The input is written from a thread,
+/// so a command that writes a large answer while reading cannot deadlock.
+fn git_with_input(
+    checkout: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    input: &[u8],
+) -> Result<Output, RunnerError> {
+    let mut command = Command::new("git");
+    command
+        .current_dir(checkout)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        RunnerError::task_invocation(format!("cannot run git for the remote build: {error}"))
+    })?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        RunnerError::task_invocation("git did not open its input for the remote build")
+    })?;
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child.wait_with_output().map_err(|error| {
+        RunnerError::task_invocation(format!("cannot wait for git in the remote build: {error}"))
+    })?;
+    writer
+        .join()
+        .map_err(|_| RunnerError::task_invocation("the git input writer panicked"))?
+        .map_err(|error| {
+            RunnerError::task_invocation(format!("cannot write git's input: {error}"))
+        })?;
+    Ok(output)
 }
 
 /// Trimmed stdout of a git command that succeeds, or `None` when it fails.
@@ -280,8 +374,8 @@ pub(in crate::runner) fn run_request(
     }
 }
 
-/// How a remote build settled. Only a confirmed infrastructure failure before
-/// the command started falls back; the lease is already returned by then.
+/// How a remote build settled. Only a confirmed failure before the command
+/// started falls back; the lease is already returned by then.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::runner) enum Settled {
     Published,
@@ -298,10 +392,20 @@ pub(in crate::runner) struct Site<'a> {
     pub(in crate::runner) source_digest: &'a str,
 }
 
+/// What must still hold when the artifact is published: the interruption flag
+/// is clear, and `unchanged` confirms the source and host identity still match.
+pub(in crate::runner) struct Gate<'a> {
+    pub(in crate::runner) cancel: &'a AtomicBool,
+    pub(in crate::runner) unchanged: &'a dyn Fn() -> Result<(), RunnerError>,
+}
+
 /// The Barge calls a remote build makes. A real account implements it through
 /// `barge-machine`; a test implements it with scripted results.
 pub(in crate::runner) trait RemoteTransport {
     type Lease;
+
+    /// The Barge ID of a lease, for diagnosis.
+    fn lease_id(&self, lease: &Self::Lease) -> String;
 
     /// Run `request` on `lease`, forwarding progress. `Err` is an unknown
     /// outcome: the run may have started.
@@ -321,8 +425,8 @@ pub(in crate::runner) trait RemoteTransport {
         dest: &Path,
     ) -> Result<FetchedOutput, String>;
 
-    /// Free the lease's slot. Idempotent on the Barge side.
-    fn return_lease(&self, lease: Self::Lease) -> Result<(), String>;
+    /// Return the lease's slot. Barge's return is idempotent, so a repeat is safe.
+    fn return_lease(&self, lease: &Self::Lease) -> Result<(), String>;
 }
 
 /// The real transport: the account's lease, run and fetch through `barge-machine`.
@@ -332,6 +436,10 @@ struct BargeTransport<'a> {
 
 impl RemoteTransport for BargeTransport<'_> {
     type Lease = MachineLease;
+
+    fn lease_id(&self, lease: &MachineLease) -> String {
+        lease.id().to_owned()
+    }
 
     fn run(
         &self,
@@ -353,15 +461,16 @@ impl RemoteTransport for BargeTransport<'_> {
         barge_machine::fetch_output(log, output, dest).map_err(|error| error.to_string())
     }
 
-    fn return_lease(&self, lease: MachineLease) -> Result<(), String> {
+    fn return_lease(&self, lease: &MachineLease) -> Result<(), String> {
         self.barge
             .machine_return(lease.id())
             .map_err(|error| error.to_string())
     }
 }
 
-/// A held lease that is returned on every path out of a remote build. An
-/// explicit `release` reports the return; dropping the guard returns it too.
+/// A held lease, returned on every path out of a remote build. The guard keeps
+/// ownership until a return succeeds, so a failed return is never forgotten:
+/// `release` reports it, and dropping the guard retries once more and warns.
 pub(in crate::runner) struct LeaseGuard<'a, T: RemoteTransport> {
     transport: &'a T,
     lease: Option<T::Lease>,
@@ -375,6 +484,13 @@ impl<'a, T: RemoteTransport> LeaseGuard<'a, T> {
         }
     }
 
+    fn lease_id(&self) -> String {
+        self.lease
+            .as_ref()
+            .map(|lease| self.transport.lease_id(lease))
+            .unwrap_or_default()
+    }
+
     fn run(
         &self,
         request: &RunRequest,
@@ -384,24 +500,37 @@ impl<'a, T: RemoteTransport> LeaseGuard<'a, T> {
         let lease = self
             .lease
             .as_ref()
-            .expect("a guard holds its lease until released");
+            .expect("a guard holds its lease until it is released");
         self.transport.run(lease, request, cancel, events)
     }
 
-    /// Return the lease now and report whether that succeeded.
-    fn release(mut self) -> Result<(), String> {
-        match self.lease.take() {
-            Some(lease) => self.transport.return_lease(lease),
-            None => Ok(()),
+    /// Return the lease, retrying once. Ownership is given up only on success.
+    fn release(&mut self) -> Result<(), String> {
+        let Some(lease) = self.lease.as_ref() else {
+            return Ok(());
+        };
+        let outcome = match self.transport.return_lease(lease) {
+            Ok(()) => Ok(()),
+            Err(first) => self
+                .transport
+                .return_lease(lease)
+                .map_err(|second| format!("{second} (the first attempt failed with: {first})")),
+        };
+        if outcome.is_ok() {
+            self.lease = None;
         }
+        outcome
     }
 }
 
 impl<T: RemoteTransport> Drop for LeaseGuard<'_, T> {
     fn drop(&mut self) {
         if let Some(lease) = self.lease.take() {
-            if let Err(error) = self.transport.return_lease(lease) {
-                eprintln!("[warn] Barge machine lease was not returned: {error}");
+            if let Err(error) = self.transport.return_lease(&lease) {
+                eprintln!(
+                    "[warn] Barge machine lease `{}` was not returned: {error}",
+                    self.transport.lease_id(&lease)
+                );
             }
         }
     }
@@ -443,18 +572,27 @@ pub(in crate::runner) fn build(
     let source_digest = workspace_artifact_source::workspace_source_digest(checkout)?;
     let active_version = effigy_core::build_info::active_version();
     let unchanged = || -> Result<(), RunnerError> {
-        if working_tree(checkout)? != source.tree
+        let host = std::env::current_exe().map_err(RunnerError::Cwd)?;
+        let identity_now = crate::runner::workspace_command::provisioning::local_artifact_identity(
+            &host, checkout,
+        )?;
+        if closure_tree(checkout)? != source.tree
             || workspace_artifact_source::workspace_source_digest(checkout)? != source_digest
+            || identity_now != identity
         {
             return Err(RunnerError::task_invocation(
-                "workspace artifact source changed during the remote build; no artifact published",
+                "workspace artifact source or host identity changed during the remote build; no artifact published",
             ));
         }
         Ok(())
     };
+    let gate = Gate {
+        cancel,
+        unchanged: &unchanged,
+    };
     let site = Site {
         checkout,
-        triple: &triple,
+        triple,
         active_version: &active_version,
         install_identity: &identity,
         source_digest: &source_digest,
@@ -465,25 +603,25 @@ pub(in crate::runner) fn build(
         held,
         &machine,
         &request,
-        cancel,
-        &unchanged,
+        &gate,
         &site,
         staging.path(),
     )
 }
 
 /// Run `request` on the held lease and publish its verified outputs. The lease
-/// is returned before any output is read, so the slot never outlives the run.
+/// is returned before any outcome is read; a return that still fails stops the
+/// build before it can publish or fall back.
 pub(in crate::runner) fn execute<T: RemoteTransport>(
     transport: &T,
-    held: LeaseGuard<'_, T>,
+    mut held: LeaseGuard<'_, T>,
     machine: &str,
     request: &RunRequest,
-    cancel: &AtomicBool,
-    unchanged: &dyn Fn() -> Result<(), RunnerError>,
+    gate: &Gate<'_>,
     site: &Site<'_>,
     staging: &Path,
 ) -> Result<Settled, RunnerError> {
+    let lease_id = held.lease_id();
     let last_stage = Cell::new(None::<RunStage>);
     let mut events = |event: RunEvent| match event {
         RunEvent::Stage(next) => last_stage.set(Some(next)),
@@ -492,9 +630,9 @@ pub(in crate::runner) fn execute<T: RemoteTransport>(
         }
         _ => {}
     };
-    let run = held.run(request, cancel, &mut events);
+    let run = held.run(request, gate.cancel, &mut events);
     if let Err(error) = held.release() {
-        eprintln!("[warn] Barge machine lease of `{machine}` was not returned: {error}");
+        return Err(return_failed(machine, &lease_id, &error));
     }
     let result = match run {
         Ok(result) => result,
@@ -531,7 +669,10 @@ pub(in crate::runner) fn execute<T: RemoteTransport>(
     if let Some(waking) = result.waking_ms {
         eprintln!("[info] `{machine}` woke after {waking} ms");
     }
-    unchanged()?;
+    if gate.cancel.load(Ordering::SeqCst) {
+        return Err(interrupted(machine));
+    }
+    (gate.unchanged)()?;
     let specs = &request.outputs;
     if result.outputs.len() != specs.len() {
         return Err(fail(
@@ -599,6 +740,12 @@ pub(in crate::runner) fn execute<T: RemoteTransport>(
         }
         collected.push(contents);
     }
+    // The transfer can run for a long time. The source, host identity and
+    // interruption must hold at the moment of publication, not only before.
+    if gate.cancel.load(Ordering::SeqCst) {
+        return Err(interrupted(machine));
+    }
+    (gate.unchanged)()?;
     let [binary, receipt, sidecar]: [Vec<u8>; 3] = collected.try_into().map_err(|_| {
         fail(
             machine,
@@ -692,5 +839,19 @@ fn fail(machine: &str, stage: &str, log: Option<&LogRef>, detail: &str) -> Runne
     let location = log.map_or("unavailable", |log| log.location.as_str());
     RunnerError::task_invocation(format!(
         "remote Linux workspace artifact build on `{machine}` failed at stage `{stage}`: {detail}; log: {location}; no artifact was published and the build was not retried"
+    ))
+}
+
+/// A lease that would not return. Nothing is published and no local fallback
+/// runs, because the slot is still reserved on the machine.
+fn return_failed(machine: &str, lease_id: &str, error: &str) -> RunnerError {
+    RunnerError::task_invocation(format!(
+        "the Barge machine lease `{lease_id}` on `{machine}` could not be returned after the run ({error}); no artifact was published and no local fallback ran. The slot stays reserved until Barge returns it or its owner ends; `barge run status` lists it. Retry the build to run it again"
+    ))
+}
+
+fn interrupted(machine: &str) -> RunnerError {
+    RunnerError::task_invocation(format!(
+        "workspace artifact build interrupted before publication on `{machine}`; no artifact was published; original admission retained"
     ))
 }

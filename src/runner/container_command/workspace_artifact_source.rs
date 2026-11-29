@@ -607,6 +607,26 @@ pub(in crate::runner) fn workspace_source_digest(caller: &Path) -> Result<String
     Ok(workspace_closure(caller)?.digest)
 }
 
+/// The entries of the authorized source closure, the set the digest covers:
+/// tracked regular files with their executable bit, and submodules with the
+/// commit they record. Untracked and excluded paths never appear.
+pub(in crate::runner) struct AuthorizedSource {
+    pub(in crate::runner) files: Vec<(String, bool)>,
+    pub(in crate::runner) submodules: Vec<(String, String)>,
+}
+
+pub(in crate::runner) fn authorized_source(caller: &Path) -> Result<AuthorizedSource, RunnerError> {
+    let closure = workspace_closure(caller)?;
+    Ok(AuthorizedSource {
+        files: closure
+            .files
+            .iter()
+            .map(|(path, file)| (path.clone(), file.executable))
+            .collect(),
+        submodules: closure.submodules.into_iter().collect(),
+    })
+}
+
 fn workspace_closure(caller: &Path) -> Result<WorkspaceClosure, RunnerError> {
     let output = effigy_core::git_exec::run_git_output(
         Some(caller),

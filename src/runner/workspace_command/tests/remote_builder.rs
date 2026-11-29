@@ -16,7 +16,7 @@ use barge_machine::{FetchedOutput, OutputSelector, RunEvent};
 use effigy_core::git_source::sha256_hex;
 
 use crate::runner::container_command::barge_remote_build::{
-    declared_outputs, execute, git_source, outputs_cap, run_request, write_patch, GitSource,
+    declared_outputs, execute, git_source, outputs_cap, run_request, write_patch, Gate, GitSource,
     LeaseGuard, RemoteTransport, Settled, Site,
 };
 use crate::runner::error::RunnerError;
@@ -111,10 +111,13 @@ fn request() -> RunRequest {
 
 /// A transport whose answers the test scripts. `served` is what a fetch writes
 /// for each declared index, which a test may make disagree with its record.
+/// `on_fetch` runs before each fetch, so a test can change the world mid-transfer.
 #[derive(Default)]
 struct FakeRemote {
     outcome: RefCell<Option<Result<RunResult, String>>>,
     served: Vec<Vec<u8>>,
+    on_fetch: Option<Box<dyn Fn()>>,
+    return_failures: Cell<u32>,
     requests: RefCell<Vec<RunRequest>>,
     returned: RefCell<Vec<String>>,
     fetches: Cell<usize>,
@@ -122,6 +125,10 @@ struct FakeRemote {
 
 impl RemoteTransport for FakeRemote {
     type Lease = String;
+
+    fn lease_id(&self, lease: &String) -> String {
+        lease.clone()
+    }
 
     fn run(
         &self,
@@ -148,6 +155,9 @@ impl RemoteTransport for FakeRemote {
         let OutputSelector::Index(index) = output else {
             panic!("declared outputs are fetched by index");
         };
+        if let Some(on_fetch) = &self.on_fetch {
+            on_fetch();
+        }
         self.fetches.set(self.fetches.get() + 1);
         let bytes = self.served[index].clone();
         std::fs::write(dest, &bytes).map_err(|error| error.to_string())?;
@@ -158,20 +168,53 @@ impl RemoteTransport for FakeRemote {
         })
     }
 
-    fn return_lease(&self, lease: String) -> Result<(), String> {
-        self.returned.borrow_mut().push(lease);
+    fn return_lease(&self, lease: &String) -> Result<(), String> {
+        if self.return_failures.get() > 0 {
+            self.return_failures.set(self.return_failures.get() - 1);
+            return Err("the machine refused the return".to_owned());
+        }
+        self.returned.borrow_mut().push(lease.clone());
         Ok(())
     }
 }
 
-fn drive(
+/// The interruption flag and source-changed marker a build reads, shared with
+/// the transport so a test can flip either one while the transfer runs.
+struct Harness {
+    cancel: std::sync::Arc<AtomicBool>,
+    changed: std::rc::Rc<Cell<bool>>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self {
+            cancel: std::sync::Arc::new(AtomicBool::new(false)),
+            changed: std::rc::Rc::new(Cell::new(false)),
+        }
+    }
+}
+
+fn drive_with(
     fake: &FakeRemote,
     checkout: &Path,
     staging: &Path,
     request: &RunRequest,
+    harness: &Harness,
 ) -> Result<Settled, RunnerError> {
-    let cancel = AtomicBool::new(false);
-    let unchanged = || -> Result<(), RunnerError> { Ok(()) };
+    let changed = harness.changed.clone();
+    let unchanged = move || -> Result<(), RunnerError> {
+        if changed.get() {
+            Err(RunnerError::task_invocation(
+                "workspace artifact source or host identity changed during the remote build; no artifact published",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let gate = Gate {
+        cancel: harness.cancel.as_ref(),
+        unchanged: &unchanged,
+    };
     let site = Site {
         checkout,
         triple: TRIPLE,
@@ -184,30 +227,44 @@ fn drive(
         LeaseGuard::hold(fake, LEASE.to_owned()),
         MACHINE,
         request,
-        &cancel,
-        &unchanged,
+        &gate,
         &site,
         staging,
     )
 }
 
-#[test]
-fn workspace_command_remote_build_publishes_verified_outputs_and_returns_the_lease() {
+fn drive(
+    fake: &FakeRemote,
+    checkout: &Path,
+    staging: &Path,
+    request: &RunRequest,
+) -> Result<Settled, RunnerError> {
+    drive_with(fake, checkout, staging, request, &Harness::new())
+}
+
+/// A fake whose run succeeded and whose three roles are all collected.
+fn successful_fake() -> FakeRemote {
     let contents = produced();
-    let specs = declared_outputs(TRIPLE);
-    let outputs = specs
+    let outputs = declared_outputs(TRIPLE)
         .iter()
         .zip(&contents)
         .map(|(spec, contents)| collected(spec, contents))
         .collect();
-    let fake = FakeRemote {
+    FakeRemote {
         outcome: RefCell::new(Some(Ok(run_result(
             RunOutcome::Exited { code: 0 },
             outputs,
         )))),
         served: contents.to_vec(),
         ..Default::default()
-    };
+    }
+}
+
+#[test]
+fn workspace_command_remote_build_publishes_verified_outputs_and_returns_the_lease() {
+    let contents = produced();
+    let specs = declared_outputs(TRIPLE);
+    let fake = successful_fake();
     let checkout = tempfile::tempdir().unwrap();
     let staging = tempfile::tempdir().unwrap();
 
@@ -245,24 +302,9 @@ fn workspace_command_remote_build_publishes_verified_outputs_and_returns_the_lea
 
 #[test]
 fn workspace_command_remote_build_digest_mismatch_fails_closed_and_keeps_the_prior_artifact() {
-    let contents = produced();
-    let specs = declared_outputs(TRIPLE);
-    let outputs = specs
-        .iter()
-        .zip(&contents)
-        .map(|(spec, contents)| collected(spec, contents))
-        .collect();
+    let mut fake = successful_fake();
     // The record names the real bytes; the fetch serves different ones.
-    let mut served = contents.to_vec();
-    served[0] = b"tampered binary".to_vec();
-    let fake = FakeRemote {
-        outcome: RefCell::new(Some(Ok(run_result(
-            RunOutcome::Exited { code: 0 },
-            outputs,
-        )))),
-        served,
-        ..Default::default()
-    };
+    fake.served[0] = b"tampered binary".to_vec();
     let checkout = tempfile::tempdir().unwrap();
     let staging = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(published_dir(checkout.path())).unwrap();
@@ -320,6 +362,64 @@ fn workspace_command_remote_build_missing_declared_output_fails_closed_before_an
         "nothing is fetched once a record is missing"
     );
     assert!(!published_binary(checkout.path()).exists());
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+}
+
+#[test]
+fn workspace_command_remote_build_interrupted_during_transfer_publishes_nothing() {
+    let harness = Harness::new();
+    let mut fake = successful_fake();
+    // An interrupt arrives while the outputs are still being transferred.
+    let flag = harness.cancel.clone();
+    fake.on_fetch = Some(Box::new(move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst)
+    }));
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(published_dir(checkout.path())).unwrap();
+    std::fs::write(published_binary(checkout.path()), b"the prior valid build").unwrap();
+
+    let error =
+        drive_with(&fake, checkout.path(), staging.path(), &request(), &harness).unwrap_err();
+
+    assert!(
+        error.to_string().contains("interrupted before publication"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(published_binary(checkout.path())).unwrap(),
+        b"the prior valid build",
+        "an interrupt during transfer never publishes"
+    );
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+}
+
+#[test]
+fn workspace_command_remote_build_source_change_during_transfer_publishes_nothing() {
+    let harness = Harness::new();
+    let mut fake = successful_fake();
+    // A tracked file is edited while the outputs are still being transferred.
+    let changed = harness.changed.clone();
+    fake.on_fetch = Some(Box::new(move || changed.set(true)));
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(published_dir(checkout.path())).unwrap();
+    std::fs::write(published_binary(checkout.path()), b"the prior valid build").unwrap();
+
+    let error =
+        drive_with(&fake, checkout.path(), staging.path(), &request(), &harness).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("changed during the remote build"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(published_binary(checkout.path())).unwrap(),
+        b"the prior valid build",
+        "a source change during transfer never publishes"
+    );
     assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
 }
 
@@ -428,6 +528,71 @@ fn workspace_command_remote_build_unknown_post_start_error_fails_closed_without_
 }
 
 #[test]
+fn workspace_command_remote_lease_return_retry_recovers_on_the_success_path() {
+    let fake = successful_fake();
+    fake.return_failures.set(1);
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+
+    let settled = drive(&fake, checkout.path(), staging.path(), &request()).unwrap();
+
+    assert_eq!(settled, Settled::Published);
+    assert_eq!(*fake.returned.borrow(), vec![LEASE.to_owned()]);
+}
+
+#[test]
+fn workspace_command_remote_lease_return_failure_on_success_stops_before_publish() {
+    let fake = successful_fake();
+    // The release makes two attempts and the guard's drop makes a third: every
+    // attempt must fail for the slot to stay held.
+    fake.return_failures.set(3);
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+
+    let error = drive(&fake, checkout.path(), staging.path(), &request()).unwrap_err();
+
+    let text = error.to_string();
+    assert!(text.contains("could not be returned"), "{text}");
+    assert!(text.contains("barge run status"), "{text}");
+    assert_eq!(
+        fake.fetches.get(),
+        0,
+        "no output is fetched while the slot is still held"
+    );
+    assert!(!published_binary(checkout.path()).exists());
+    assert!(
+        fake.returned.borrow().is_empty(),
+        "the failed return is not recorded as returned"
+    );
+}
+
+#[test]
+fn workspace_command_remote_lease_return_failure_on_fallback_does_not_fall_back() {
+    let fake = FakeRemote {
+        outcome: RefCell::new(Some(Ok(run_result(
+            RunOutcome::Infrastructure {
+                stage: RunStage::Waking,
+                reason: "wake timed out".into(),
+            },
+            Vec::new(),
+        )))),
+        // Two release attempts and the guard's drop attempt: all must fail.
+        return_failures: Cell::new(3),
+        ..Default::default()
+    };
+    let checkout = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+
+    let error = drive(&fake, checkout.path(), staging.path(), &request()).unwrap_err();
+
+    assert!(
+        error.to_string().contains("could not be returned"),
+        "a held slot never proceeds to a local fallback: {error}"
+    );
+    assert!(fake.returned.borrow().is_empty());
+}
+
+#[test]
 fn workspace_command_remote_lease_is_returned_when_the_build_is_dropped_early() {
     let fake = FakeRemote::default();
     {
@@ -454,8 +619,7 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-#[test]
-fn workspace_command_remote_source_reproduces_a_dirty_tree_as_a_patch() {
+fn git_repo_with_origin() -> tempfile::TempDir {
     let repo = tempfile::tempdir().unwrap();
     git(repo.path(), &["init", "--quiet"]);
     git(
@@ -470,34 +634,77 @@ fn workspace_command_remote_source_reproduces_a_dirty_tree_as_a_patch() {
     std::fs::write(repo.path().join("kept.txt"), "one\n").unwrap();
     git(repo.path(), &["add", "kept.txt"]);
     git(repo.path(), &["commit", "--quiet", "-m", "base"]);
+    repo
+}
+
+#[test]
+fn workspace_command_remote_source_reproduces_a_clean_checkout_as_its_head() {
+    let repo = git_repo_with_origin();
 
     let clean = git_source(repo.path())
         .unwrap()
         .expect("a checkout with origin and HEAD");
+
     assert!(!clean.dirty, "a clean checkout's tree is its HEAD's tree");
     assert_eq!(clean.repo, "https://example.invalid/effigy.git");
+}
 
+#[test]
+fn workspace_command_remote_source_carries_dirty_tracked_files_and_keeps_untracked_secrets_home() {
+    let repo = git_repo_with_origin();
+    let clean = git_source(repo.path()).unwrap().expect("a checkout");
+
+    // A dirty tracked file, a newly staged file, and an untracked, non-ignored
+    // secret that must never leave the host.
     std::fs::write(repo.path().join("kept.txt"), "two\n").unwrap();
-    std::fs::write(repo.path().join("added.txt"), "new\n").unwrap();
+    std::fs::write(repo.path().join("staged.txt"), "staged\n").unwrap();
+    git(repo.path(), &["add", "staged.txt"]);
+    std::fs::write(repo.path().join("secret.env"), "TOKEN=do-not-send\n").unwrap();
+
     let dirty = git_source(repo.path()).unwrap().expect("still a checkout");
     assert!(dirty.dirty);
     assert_eq!(dirty.base, clean.base);
     assert_ne!(dirty.tree, clean.tree);
 
+    // The tree the machine receives holds the tracked content, never the secret.
+    let listing = Command::new("git")
+        .current_dir(repo.path())
+        .args(["ls-tree", "-r", "--name-only", &dirty.tree])
+        .output()
+        .unwrap();
+    let names = String::from_utf8_lossy(&listing.stdout);
+    assert!(names.contains("staged.txt"), "{names}");
+    assert!(!names.contains("secret.env"), "{names}");
+    let kept = Command::new("git")
+        .current_dir(repo.path())
+        .args(["show", &format!("{}:kept.txt", dirty.tree)])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&kept.stdout), "two\n");
+
     let patch = repo.path().join("source.patch");
     write_patch(repo.path(), &dirty, &patch).unwrap();
     let text = std::fs::read_to_string(&patch).unwrap();
     assert!(
-        text.contains("+two") && text.contains("added.txt"),
+        text.contains("+two") && text.contains("staged.txt"),
         "{text}"
     );
-    // The checkout's own index is untouched by the staging of the tree.
+    assert!(
+        !text.contains("secret.env") && !text.contains("do-not-send"),
+        "the patch carries no untracked content: {text}"
+    );
+
+    // The checkout's own index is untouched by building the tree.
     let status = Command::new("git")
         .current_dir(repo.path())
         .args(["diff", "--cached", "--name-only"])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&status.stdout).trim().is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout).trim(),
+        "staged.txt",
+        "only the user's own staging remains"
+    );
 }
 
 #[test]
