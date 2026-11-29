@@ -4,7 +4,7 @@
 //! documentation tree, so any project validates its JSON artifacts against its
 //! own schema index and selection contract (contract 055).
 
-#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContractsConfig {
     /// Project-relative path to the JSON schema index.

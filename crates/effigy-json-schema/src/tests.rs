@@ -1,6 +1,17 @@
 use serde_json::json;
 
-use super::{validate, CompiledSchema};
+use super::{project_manifest_schema, validate, CompiledSchema};
+
+#[test]
+fn the_published_project_manifest_schema_compiles_and_closes_the_root() {
+    let schema = project_manifest_schema().expect("committed schema parses");
+    let compiled = CompiledSchema::compile(&schema).expect("committed schema compiles");
+
+    assert!(compiled.validate(&json!({ "tasks": {} })).is_empty());
+    let errors = compiled.validate(&json!({ "not_a_manifest_key": true }));
+    assert_eq!(errors.len(), 1, "unexpected errors: {errors:?}");
+    assert!(errors[0].contains("not_a_manifest_key"), "{errors:?}");
+}
 
 #[test]
 fn valid_instance_reports_no_errors() {

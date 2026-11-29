@@ -4,27 +4,32 @@ use semver::Version;
 
 use crate::ManifestError;
 
-#[derive(Debug, Default, serde::Deserialize)]
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(rename = "ManifestCompositionSection")]
 pub(crate) struct ManifestSectionConfig {
+    /// Fragment files composed into this manifest.
     #[serde(default)]
     pub(crate) include: Vec<ManifestIncludeEntry>,
+    /// Files applied over the composed manifest.
     #[serde(default)]
     pub(crate) extend: Vec<String>,
+    /// Oldest Effigy version that may load this manifest.
     #[serde(default)]
     pub(crate) minimum_effigy_version: Option<String>,
+    /// Newest Effigy version the bundle declares support for.
     #[serde(default)]
     pub(crate) maximum_effigy_version: Option<String>,
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub(crate) enum ManifestIncludeEntry {
     Path(String),
     Detailed(ManifestIncludeDirective),
 }
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManifestIncludeDirective {
     pub(crate) path: String,

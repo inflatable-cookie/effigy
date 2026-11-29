@@ -6,18 +6,20 @@ use effigy_core::repo_markers::TASK_MANIFEST_FILE;
 
 use crate::ManifestError;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDocsPolicyConfig {
     #[serde(default)]
     pub indexes: BTreeMap<String, ManifestDocsPolicyIndexConfig>,
     #[serde(default, alias = "next_actions")]
+    #[schemars(extend("x-effigy-aliases" = ["next_actions"]))]
     pub next_actions: BTreeMap<String, ManifestDocsPolicyNextActionConfig>,
     /// Retired in v0.16 (delivery D1): the repository-defined documentation
     /// graph. Accepted only so an older manifest still loads; nothing reads it
     /// and validation names it once so the owner can delete the table.
     #[serde(default, deserialize_with = "retired_table_present")]
+    #[schemars(with = "serde_json::Value", extend("deprecated" = true))]
     pub graph: bool,
     #[serde(default)]
     pub sources: Option<ManifestDocsPolicySourcesConfig>,
@@ -43,7 +45,7 @@ impl ManifestDocsPolicyConfig {
 /// This is the repository's own half of two-sided membership: a portfolio file
 /// names where to look, and this table says the repository wants to be found.
 /// Absent table means the repository is never searched from another checkout.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDocsPolicySourcesConfig {
@@ -52,9 +54,11 @@ pub struct ManifestDocsPolicySourcesConfig {
     pub share: bool,
     /// Repository-relative files an agent should read first.
     #[serde(default, alias = "front_doors")]
+    #[schemars(extend("x-effigy-aliases" = ["front_doors"]))]
     pub front_doors: Vec<String>,
     /// Repository-relative directories holding agent skills.
     #[serde(default, alias = "skill_roots")]
+    #[schemars(extend("x-effigy-aliases" = ["skill_roots"]))]
     pub skill_roots: Vec<String>,
 }
 
@@ -166,7 +170,7 @@ impl ManifestDocsPolicySourcesConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDocsPolicyIndexConfig {
@@ -178,13 +182,14 @@ pub struct ManifestDocsPolicyIndexConfig {
     pub exclude: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDocsPolicyNextActionConfig {
     pub index: String,
     pub heading: String,
     #[serde(alias = "allowlist_file")]
+    #[schemars(extend("x-effigy-aliases" = ["allowlist_file"]))]
     pub allowlist_file: String,
 }
 

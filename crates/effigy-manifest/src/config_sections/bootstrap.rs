@@ -7,7 +7,7 @@
 //! at their recorded commits. Pinned extra sources live in `[sources.<name>]`
 //! and replace the removed `[bootstrap].children` table.
 
-#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct ManifestBootstrapConfig {
@@ -28,7 +28,7 @@ pub struct ManifestBootstrapConfig {
 /// Exactly one of `rev` and `rev_file` selects the commit. An existing working
 /// copy is never reset, fetched forward or cleaned: a different HEAD or local
 /// changes are reported as drift and left untouched.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct ManifestPinnedSourceConfig {

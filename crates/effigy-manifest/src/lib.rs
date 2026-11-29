@@ -25,6 +25,7 @@ mod retired_config;
 mod retired_keys;
 mod retired_notice;
 mod retired_sections;
+pub mod schema;
 pub mod sources;
 mod task_defs;
 pub mod task_runtime;
@@ -160,56 +161,27 @@ impl std::fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// Top-level tables an `effigy.toml` may declare: the composition-only
-/// `[manifest]` section, every [`TaskManifest`] field, and the retired tables
-/// that still load for one release ([`RETIRED_MANIFEST_TOP_LEVEL_KEYS`]).
-/// Schema consumers such as doctor read this list instead of keeping their own
-/// copy.
-pub const MANIFEST_TOP_LEVEL_KEYS: &[&str] = &[
-    "manifest",
-    "catalog",
-    "bundle",
-    "defer",
-    "env",
-    "data",
-    "deploy",
-    "test",
-    "package_manager",
-    "scan",
-    "env_schema",
-    "secrets",
-    "docs_policy",
-    "task_defaults",
-    "bootstrap",
-    "sources",
-    "isolation",
-    "containers",
-    "systems",
-    "distribution",
-    "release",
-    "contracts",
-    "shell",
-    "demos",
-    "tasks",
-    "qa",
-];
-
 /// Top-level tables retired in v0.15 that still load for one release. They are
 /// accepted document keys but not [`TaskManifest`] fields: the manifest drops
 /// them and names each in its one deprecation notice (effigy#274).
 pub const RETIRED_MANIFEST_TOP_LEVEL_KEYS: &[&str] = &["shell", "demos", "distribution"];
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct TaskManifest {
+    /// This catalog's alias, members and external sources.
     #[serde(default)]
     pub catalog: Option<ManifestCatalog>,
+    /// The bundle that supplies manifest defaults.
     #[serde(default)]
     pub bundle: Option<ManifestBundleConfig>,
+    /// Where selectors this catalog does not define are sent.
     #[serde(default)]
     pub defer: Option<ManifestDefer>,
+    /// Environment values and named environment profiles.
     #[serde(default)]
     pub env: BTreeMap<String, ManifestEnvEntry>,
+    /// Named database targets for data commands.
     #[serde(default)]
     pub data: Option<ManifestDataConfig>,
     /// Raw deployment transaction config keyed by environment.
@@ -218,21 +190,30 @@ pub struct TaskManifest {
     /// the runner can evolve `[deploy.<env>]` without forcing every manifest
     /// consumer to depend on deployment transaction semantics.
     #[serde(default)]
+    #[schemars(with = "Option<BTreeMap<String, serde_json::Value>>")]
     pub deploy: Option<toml::Value>,
+    /// Suites and settings for the built-in `effigy test`.
     #[serde(default)]
     pub test: Option<ManifestTestConfig>,
+    /// Preferred package managers.
     #[serde(default)]
     pub package_manager: Option<ManifestPackageManagerConfig>,
+    /// Built-in repository scanners.
     #[serde(default)]
     pub scan: Option<ManifestScanConfig>,
+    /// Env schema resolution for task environments.
     #[serde(default)]
     pub env_schema: Option<ManifestEnvSchemaConfig>,
+    /// Declared secrets and the backend that holds them.
     #[serde(default)]
     pub secrets: Option<ManifestSecretsConfig>,
+    /// Documentation indexes and cross-repository sharing.
     #[serde(default)]
     pub docs_policy: Option<ManifestDocsPolicyConfig>,
+    /// Defaults applied to every task.
     #[serde(default)]
     pub task_defaults: Option<ManifestTaskDefaultsConfig>,
+    /// What `effigy bootstrap` prepares and starts.
     #[serde(default)]
     pub bootstrap: Option<ManifestBootstrapConfig>,
     /// What this manifest's retired v0.15 config read or ignored. It is never
@@ -245,17 +226,24 @@ pub struct TaskManifest {
     /// `[bootstrap].children`.
     #[serde(default, deserialize_with = "deserialize_sources")]
     pub sources: BTreeMap<String, ManifestPinnedSourceConfig>,
+    /// Paths kept separate for each isolated workspace.
     #[serde(default)]
     pub isolation: Option<ManifestIsolationConfig>,
+    /// Container environments.
     #[serde(default)]
     pub containers: Option<ManifestContainersConfig>,
+    /// Systems and the workspaces tasks run in.
     #[serde(default)]
     pub systems: Option<ManifestSystemsConfig>,
+    /// Release identities, gates, artifacts and targets.
     #[serde(default)]
     pub release: Option<ManifestReleaseConfig>,
+    /// The project's own JSON contract paths.
     #[serde(default)]
     pub contracts: Option<ManifestContractsConfig>,
+    /// Tasks by selector name.
     #[serde(default, deserialize_with = "deserialize_tasks")]
+    #[schemars(with = "BTreeMap<String, task_defs::TaskDefinitionSchema>")]
     pub tasks: BTreeMap<String, ManifestTask>,
     /// Maintained bounded QA groups keyed under `[qa.groups.<name>]`
     /// (contract 051). Selected only through the explicit `tasks qa-group`
@@ -264,7 +252,7 @@ pub struct TaskManifest {
     pub qa: Option<ManifestQaSection>,
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestCatalog {
     pub alias: Option<String>,
@@ -315,7 +303,7 @@ where
     Ok(sources)
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDefer {
     pub run: String,
@@ -1550,30 +1538,6 @@ catalog = "postgres"
         );
         let error = err(&parse(&manifest));
         assert!(error.contains("cannot reconcile service `db`"), "{error}");
-    }
-}
-
-#[cfg(test)]
-mod top_level_keys_tests {
-    use super::{TaskManifest, MANIFEST_TOP_LEVEL_KEYS, RETIRED_MANIFEST_TOP_LEVEL_KEYS};
-    use std::collections::BTreeSet;
-
-    #[test]
-    fn top_level_keys_match_task_manifest_fields() {
-        let error = toml::from_str::<TaskManifest>("__effigy_probe = 1")
-            .expect_err("unknown top-level key must be rejected")
-            .to_string();
-        let expected = error
-            .split_once("expected one of")
-            .map(|(_, fields)| fields)
-            .unwrap_or_else(|| panic!("unexpected serde error shape: {error}"));
-        let fields: BTreeSet<&str> = expected.split('`').skip(1).step_by(2).collect();
-        let declared: BTreeSet<&str> = MANIFEST_TOP_LEVEL_KEYS
-            .iter()
-            .copied()
-            .filter(|key| *key != "manifest" && !RETIRED_MANIFEST_TOP_LEVEL_KEYS.contains(key))
-            .collect();
-        assert_eq!(declared, fields);
     }
 }
 
