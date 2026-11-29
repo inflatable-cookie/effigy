@@ -49,6 +49,8 @@ pub(in crate::runner) struct LeaseIntent {
     /// This command lives as long as it uses the stack: an attached `up` or a
     /// release build.
     pub(in crate::runner) session: bool,
+    /// An attached session whose stack remains running after it exits.
+    pub(in crate::runner) leave_running: bool,
     /// An explicit detached `container up`, which is a worker's when no
     /// terminal drives it.
     pub(in crate::runner) explicit_detached: bool,
@@ -212,20 +214,15 @@ pub(in crate::runner) fn resolve_builder(
             hold: false,
             wait: Some(barge_leases::lease_wait_budget_for(None)?),
         };
-        match barge.container_lease(&persistent).map_err(|error| {
-            RunnerError::task_invocation(format!("Barge builder reservation failed: {error}"))
-        })? {
-            ContainerLeaseOutcome::Leased(lease) => created = Some(lease.id().to_owned()),
-            ContainerLeaseOutcome::Full {
-                profile,
-                max,
-                active,
-            } => {
-                return Err(RunnerError::task_invocation(format!(
-                    "profile `{profile}` is full ({active}/{max} in use)"
-                )))
-            }
-            ContainerLeaseOutcome::NotManaged => {
+        match barge_leases::acquire_container_lease_with(
+            Some(&barge),
+            &lease_runtime(),
+            &persistent,
+            barge_leases::lease_wait_budget_for(None)?,
+            barge_leases::DEFAULT_LEASE_WAIT_SLICE,
+        )? {
+            LeaseAcquireOutcome::Leased(lease) => created = Some(lease.id().to_owned()),
+            LeaseAcquireOutcome::NotManaged => {
                 return Err(RunnerError::task_invocation(
                     "Barge builder profile is no longer managed",
                 ))
@@ -399,6 +396,17 @@ pub(in crate::runner) fn reserve(
         hold,
         wait: None,
     };
+    let existing = barge_leases::find_lease(&barge, &policy.profile, &policy.project_name)?;
+    if intent.leave_running
+        && existing.as_ref().is_some_and(|lease| {
+            lease.ended.is_some() || recorded_retention(policy) != Some(Retention::Persistent)
+        })
+    {
+        return Err(RunnerError::task_invocation(format!(
+            "project `{}` has a held or unverified Barge lease; stop the stack before starting a session that leaves it running",
+            policy.project_name
+        )));
+    }
     if let Some(id) = held_lease_id(&barge, policy)? {
         label_renders(policy, Some(&id))?;
         return Ok(Some(Reservation {
@@ -408,15 +416,48 @@ pub(in crate::runner) fn reserve(
             borrowed: true,
         }));
     }
-    let fresh = barge_leases::find_lease(&barge, &policy.profile, &policy.project_name)?.is_none();
+    let fresh = existing.is_none();
+    // Barge fixes the reservation's end-on-hold-release mode at creation.
+    // A leave-running session first creates a persistent reservation, then
+    // takes a temporary hold on that same ID for the session.
+    let mut persistent_id = None;
+    if intent.leave_running && fresh {
+        let mut persistent = request.clone();
+        persistent.hold = false;
+        match barge_leases::acquire_container_lease_with(
+            Some(&barge),
+            &lease_runtime(),
+            &persistent,
+            barge_leases::lease_wait_budget_for(None)?,
+            barge_leases::DEFAULT_LEASE_WAIT_SLICE,
+        )? {
+            LeaseAcquireOutcome::Leased(lease) => persistent_id = Some(lease.id().to_owned()),
+            LeaseAcquireOutcome::NotManaged => {
+                label_renders(policy, None)?;
+                return Ok(None);
+            }
+        }
+    }
     let outcome = barge_leases::acquire_container_lease_with(
         Some(&barge),
         &lease_runtime(),
         &request,
         barge_leases::lease_wait_budget_for(None)?,
         barge_leases::DEFAULT_LEASE_WAIT_SLICE,
-    )?;
+    );
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if let Some(id) = persistent_id {
+                barge_leases::return_lease_by_id_with(Some(&barge), &id)?;
+            }
+            return Err(error);
+        }
+    };
     let LeaseAcquireOutcome::Leased(lease) = outcome else {
+        if let Some(id) = persistent_id {
+            barge_leases::return_lease_by_id_with(Some(&barge), &id)?;
+        }
         label_renders(policy, None)?;
         return Ok(None);
     };
@@ -512,31 +553,12 @@ impl Reservation {
         }
     }
 
-    /// An attached session that ends with its stack left running turns the
-    /// held lease into one that lasts until the stack is torn down.
+    /// Release the temporary hold on an already-persistent reservation.
     pub(in crate::runner) fn keep_after_session(&self, policy: &EffectiveContainerPolicy) {
         if self.borrowed || !self.request.hold {
             return;
         }
-        let mut request = self.request.clone();
-        request.hold = false;
-        let kept = open_wired_barge().and_then(|barge| {
-            let Some(barge) = barge else {
-                return Ok(());
-            };
-            // The outcome carries no hold; dropping it leaves the reservation.
-            barge
-                .container_lease(&request)
-                .map(drop)
-                .map_err(|error| RunnerError::task_invocation(error.to_string()))
-        });
         held().remove(&stack_key(policy));
-        if let Err(error) = kept {
-            eprintln!(
-                "[warn] Barge lease `{}` of project `{}` could not be kept for the running stack: {error}",
-                self.id, policy.project_name
-            );
-        }
     }
 }
 

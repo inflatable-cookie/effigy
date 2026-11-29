@@ -459,6 +459,8 @@ fn reserve_up_lease(
         LeaseIntent {
             retention,
             session: attached,
+            leave_running: attached
+                && plan.policy.on_task_exit != ManifestContainerOnTaskExit::Stop,
             explicit_detached: !attached
                 && retention == Retention::Persistent
                 && holders.is_empty()

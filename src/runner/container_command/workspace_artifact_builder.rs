@@ -1000,6 +1000,7 @@ fn build_container(
         LeaseIntent {
             retention: effigy_containers::environment::Retention::Persistent,
             session: true,
+            leave_running: false,
             explicit_detached: false,
         },
     )?;

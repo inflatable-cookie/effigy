@@ -343,14 +343,39 @@ fn attached_session_returns_its_lease_on_stop_and_keeps_it_for_a_stack_left_runn
     }
     let fixture =
         LeaseFixture::managed("\n[containers.dev.lifecycle]\non_task_exit = \"leave-running\"");
+    let _ci = EnvGuard::set_many(&[("CI", Some("true".to_owned()))]);
     fixture
         .up(true, Retention::Persistent)
         .expect("attached up");
     let lease = fixture.only_lease();
+    assert_eq!(lease.class, ContainerClass::Worker);
     assert!(!fixture.recorded_hold(&lease.id));
     assert_eq!(lease.ended, None);
+    fixture
+        .up(true, Retention::Persistent)
+        .expect("reuse persistent lease");
+    assert_eq!(fixture.only_lease().id, lease.id);
+    assert_eq!(fixture.only_lease().ended, None);
     fixture.down();
     assert_eq!(fixture.leases(), Vec::new());
+}
+
+#[test]
+fn leave_running_session_refuses_to_convert_a_held_task_lease() {
+    let _stream = EnvGuard::set_many(&[("EFFIGY_CONTAINER_STREAM", Some("1".to_owned()))]);
+    let fixture =
+        LeaseFixture::managed("\n[containers.dev.lifecycle]\non_task_exit = \"leave-running\"");
+    let _ci = EnvGuard::set_many(&[("CI", Some("true".to_owned()))]);
+    fixture.up(false, Retention::Held).expect("held task stack");
+    let lease = fixture.only_lease();
+    let error = fixture
+        .up(true, Retention::Persistent)
+        .expect_err("held lease cannot become persistent");
+    assert!(error.to_string().contains("stop the stack"), "{error}");
+    assert_eq!(fixture.only_lease().id, lease.id);
+    assert_eq!(fixture.only_lease().ended, None);
+    assert!(fixture.state.join("running").exists());
+    fixture.down();
 }
 
 /// A long-lived process that held a lease another teardown returned reserves
@@ -437,6 +462,7 @@ fn an_inline_workspace_stack_takes_no_lease() {
         barge_lifecycle::LeaseIntent {
             retention: Retention::Persistent,
             session: false,
+            leave_running: false,
             explicit_detached: false,
         },
     )
