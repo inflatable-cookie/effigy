@@ -5,6 +5,7 @@
 //! The record's stream states live in `<container>.streams/`.
 
 use super::detect::{Backend, FsEventsState};
+use crate::record_file;
 use crate::{EffectiveContainerPolicy, EffectiveFsEventsMode};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -153,9 +154,7 @@ pub fn read_fs_relay_record(repo_root: &Path, container: &str) -> io::Result<Opt
 
 pub(super) fn write_record(repo_root: &Path, record: &RelayRecord) -> io::Result<()> {
     let path = fs_relay_record_path(repo_root, &record.container);
-    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&temp, serde_json::to_vec_pretty(record)?)?;
-    fs::rename(temp, path)
+    record_file::publish(&path, &serde_json::to_vec_pretty(record)?, 0o644)
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -175,7 +174,7 @@ fn process_alive(pid: u32) -> bool {
 pub fn clear_dead_fs_relay_record(repo_root: &Path, container: &str) {
     if let Ok(Some(record)) = read_fs_relay_record(repo_root, container) {
         if !process_alive(record.pid) {
-            let _ = fs::remove_file(fs_relay_record_path(repo_root, container));
+            let _ = record_file::remove(&fs_relay_record_path(repo_root, container));
             let _ = fs::remove_dir_all(stream_state_dir(repo_root, container));
         }
     }

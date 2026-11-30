@@ -10,6 +10,7 @@ use super::{
     },
     targets::{resolve_targets, ServiceMount},
 };
+use crate::record_file;
 use crate::{
     compose::{resolve_compose_backend_for_repo, ComposeBackend},
     exec::{
@@ -54,7 +55,7 @@ impl Drop for FsRelaySession {
         if let Some(handle) = self.handle.take() {
             handle.shutdown();
         }
-        let _ = fs::remove_file(fs_relay_record_path(&self.repo_root, &self.container));
+        let _ = record_file::remove(&fs_relay_record_path(&self.repo_root, &self.container));
         let _ = fs::remove_dir_all(stream_state_dir(&self.repo_root, &self.container));
     }
 }

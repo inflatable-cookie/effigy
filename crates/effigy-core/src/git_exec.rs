@@ -1,5 +1,45 @@
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+
+/// Run `git args` to completion with stdin closed and `env` set, returning its
+/// output whatever the exit status.
+pub fn git_capture(
+    cwd: Option<&Path>,
+    env: &[(&str, &Path)],
+    args: &[&str],
+) -> std::io::Result<Output> {
+    let mut command = Command::new("git");
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command.args(args).stdin(Stdio::null());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.output()
+}
+
+/// Start `git args` with piped stdin, stdout and stderr, for a caller that
+/// feeds input and reads the answer itself.
+pub fn git_spawn_piped(
+    cwd: Option<&Path>,
+    env: &[(&str, &Path)],
+    args: &[&str],
+) -> std::io::Result<Child> {
+    let mut command = Command::new("git");
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.spawn()
+}
 
 pub fn run_git_output<E>(
     cwd: Option<&Path>,
@@ -7,11 +47,7 @@ pub fn run_git_output<E>(
     spawn_error: impl FnOnce(std::io::Error) -> E,
     failure_error: impl FnOnce(String) -> E,
 ) -> Result<Output, E> {
-    let mut command = Command::new("git");
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    let output = command.args(args).output().map_err(spawn_error)?;
+    let output = git_capture(cwd, &[], args).map_err(spawn_error)?;
     if output.status.success() {
         Ok(output)
     } else {

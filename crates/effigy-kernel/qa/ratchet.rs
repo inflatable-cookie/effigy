@@ -2,7 +2,7 @@
 //! This is QA tooling, shared by the example and its regression tests. It is
 //! never linked into the runtime library.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use syn::visit::{self, Visit};
@@ -77,8 +77,10 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
         }
     }
     files.sort();
+    let known: BTreeSet<PathBuf> = files.iter().cloned().collect();
     let mut sources = BTreeMap::new();
     let mut state_modules = BTreeMap::new();
+    let mut declared: BTreeMap<PathBuf, Vec<(PathBuf, bool)>> = BTreeMap::new();
     for file in &files {
         let source = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
         let parsed = syn::parse_file(&source).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -86,8 +88,33 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
         for item in &parsed.items {
             finder.visit_item(item);
         }
+        let mut children = Vec::new();
+        declared_modules(
+            &parsed.items,
+            &module_dir(file),
+            &known,
+            false,
+            &mut children,
+        );
+        declared.insert(file.clone(), children);
         state_modules.insert(file.clone(), finder.0);
         sources.insert(file.clone(), source);
+    }
+    // A `#[cfg(test)] mod name;` declares a test-only file, and every module
+    // that file declares is test-only too, whatever its own attributes say.
+    let mut test_only = BTreeSet::new();
+    let mut pending: Vec<PathBuf> = declared
+        .values()
+        .flatten()
+        .filter(|(_, test)| *test)
+        .map(|(path, _)| path.clone())
+        .collect();
+    while let Some(path) = pending.pop() {
+        if test_only.insert(path.clone()) {
+            if let Some(children) = declared.get(&path) {
+                pending.extend(children.iter().map(|(child, _)| child.clone()));
+            }
+        }
     }
     let mut result = Inventory {
         schema: 1,
@@ -120,12 +147,9 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
             }
             directory = dir.parent();
         }
-        let mut found = scan_in_state(
-            source,
-            relative.split('/').any(|part| part == "tests") || relative.ends_with("/tests.rs"),
-            inherited_state,
-        )?;
-        if vault_storage_path(&relative) && !relative.ends_with("/tests.rs") {
+        let test_file = is_test_file(&relative) || test_only.contains(&file);
+        let mut found = scan_in_state(source, test_file, inherited_state)?;
+        if vault_storage_path(&relative) && !test_file {
             // Keep explicit zero ceilings for the adopted writers. Before the
             // cutover these boundaries contained four raw write constructs.
             found.0.entry("std::fs::write".into()).or_insert(0);
@@ -134,7 +158,7 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
                 .entry("std.fs.OpenOptions.write".into())
                 .or_insert(0);
         }
-        if !relative.ends_with("/tests.rs") {
+        if !test_file {
             enforce_external_ceilings(&relative, &found.0)?;
         }
         if !found.0.is_empty() {
@@ -188,6 +212,62 @@ pub fn enforce_external_ceilings(relative: &str, counts: &FileCounts) -> Result<
         }
     }
     Ok(())
+}
+
+/// Test code by path: a `tests` directory, a `tests.rs` module, or a
+/// `*_tests.rs` module such as `barge_tests.rs`.
+fn is_test_file(relative: &str) -> bool {
+    relative.split('/').any(|part| part == "tests")
+        || relative.ends_with("/tests.rs")
+        || relative
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.ends_with("_tests.rs"))
+}
+
+/// The directory a file's `mod name;` declarations resolve in. A module root
+/// (`mod.rs`, `lib.rs`, `main.rs`, a `src/bin` target) declares its children
+/// beside itself; any other `a.rs` declares them under `a/`.
+fn module_dir(file: &Path) -> PathBuf {
+    let parent = file.parent().unwrap_or(Path::new("")).to_path_buf();
+    let stem = file
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let root = matches!(stem, "mod" | "lib" | "main")
+        || parent.file_name().is_some_and(|name| name == "bin");
+    if root {
+        parent
+    } else {
+        parent.join(stem)
+    }
+}
+
+/// Each external module a file declares, with whether it is test-only: its
+/// own `#[cfg(test)]`, or an enclosing inline `#[cfg(test)] mod`.
+fn declared_modules(
+    items: &[Item],
+    dir: &Path,
+    known: &BTreeSet<PathBuf>,
+    inherited_test: bool,
+    out: &mut Vec<(PathBuf, bool)>,
+) {
+    for item in items {
+        let Item::Mod(module) = item else {
+            continue;
+        };
+        let test = inherited_test || test_cfg(&module.attrs);
+        let child = dir.join(module.ident.to_string());
+        match &module.content {
+            Some((_, inner)) => declared_modules(inner, &child, known, test, out),
+            None => {
+                let candidates = [child.with_extension("rs"), child.join("mod.rs")];
+                if let Some(path) = candidates.into_iter().find(|path| known.contains(path)) {
+                    out.push((path, test));
+                }
+            }
+        }
+    }
 }
 
 fn vault_storage_path(relative: &str) -> bool {

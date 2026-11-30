@@ -196,7 +196,7 @@ fn ratchet_uses_the_file_cfg_for_test_only_modules() {
     let command = r#"fn run() { std::process::Command::new("true"); }"#;
     for (name, cfg) in [
         ("test_only.rs", "#![cfg(all(test, unix))]"),
-        ("mixed_tests.rs", "#![cfg(any(test, unix))]"),
+        ("mixed.rs", "#![cfg(any(test, unix))]"),
     ] {
         std::fs::write(
             root.path().join("src").join(name),
@@ -208,7 +208,7 @@ fn ratchet_uses_the_file_cfg_for_test_only_modules() {
     let found = inventory(root.path()).expect("inventory");
     assert_eq!(found.production.len(), 1);
     assert_eq!(
-        found.production["src/mixed_tests.rs"]["std.process.Command.new"],
+        found.production["src/mixed.rs"]["std.process.Command.new"],
         1
     );
     assert_eq!(found.tests.len(), 1);
@@ -218,7 +218,79 @@ fn ratchet_uses_the_file_cfg_for_test_only_modules() {
     );
 }
 
-/// Merged proof: ratchet_vault_parameter_paths_cannot_hide_raw_writes, ratchet_accounts_for_external_boundaries_by_name_and_ceiling, ratchet_inventory_refuses_an_external_boundary_above_its_ceiling.
+/// Regression (effigy#1188): `*_tests.rs` modules and `#[cfg(test)] mod x;`
+/// children count as test code, never as production.
+#[test]
+fn ratchet_classifies_test_modules_by_name_and_declaration() {
+    let root = tempfile::tempdir().expect("fresh checkout");
+    let command = root.path().join("src/runner/container_command");
+    std::fs::create_dir_all(command.join("lifecycle/barge_tests")).expect("module directory");
+    std::fs::create_dir_all(root.path().join("crates")).expect("workspace root");
+    let files = [
+        (
+            "src/runner/container_command/lifecycle.rs",
+            "#[cfg(test)]\nmod barge_tests;\nmod down;\n#[cfg(test)]\nmod fs_relay_tests;\n",
+        ),
+        (
+            "src/runner/container_command/lifecycle/barge_tests.rs",
+            "mod nested;\nfn t() { std::process::Command::new(\"true\").status(); }",
+        ),
+        (
+            "src/runner/container_command/lifecycle/barge_tests/nested.rs",
+            "fn n() { let p = \".effigy/runtime\"; std::fs::write(p, \"x\"); }",
+        ),
+        (
+            "src/runner/container_command/lifecycle/fs_relay_tests.rs",
+            "fn t() { let p = \".effigy/runtime\"; std::fs::write(p, \"x\"); }",
+        ),
+        (
+            "src/runner/container_command/lifecycle/down.rs",
+            "fn down() { let p = \".effigy/runtime\"; std::fs::write(p, \"x\"); }",
+        ),
+        (
+            "src/widget_tests.rs",
+            "fn w() { std::process::Command::new(\"true\").output(); }",
+        ),
+    ];
+    for (relative, source) in files {
+        let path = root.path().join(relative);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+        std::fs::write(path, source).expect("fixture module");
+    }
+
+    let found = inventory(root.path()).expect("inventory");
+    assert_eq!(
+        found.production.keys().collect::<Vec<_>>(),
+        vec!["src/runner/container_command/lifecycle/down.rs"],
+        "{found:?}"
+    );
+    assert_eq!(
+        found.tests.keys().collect::<Vec<_>>(),
+        vec![
+            "src/runner/container_command/lifecycle/barge_tests.rs",
+            "src/runner/container_command/lifecycle/barge_tests/nested.rs",
+            "src/runner/container_command/lifecycle/fs_relay_tests.rs",
+            "src/widget_tests.rs",
+        ],
+        "{found:?}"
+    );
+    assert_eq!(
+        found.tests["src/runner/container_command/lifecycle/barge_tests.rs"]
+            ["std.process.Command.status"],
+        1
+    );
+    assert_eq!(
+        found.tests["src/runner/container_command/lifecycle/barge_tests/nested.rs"]
+            ["std::fs::write"],
+        1
+    );
+    assert_eq!(
+        found.production["src/runner/container_command/lifecycle/down.rs"]["std::fs::write"],
+        1
+    );
+}
+
+/// Merged proof: ratchet_vault_parameter_paths_cannot_hide_raw_writes,ratchet_accounts_for_external_boundaries_by_name_and_ceiling, ratchet_inventory_refuses_an_external_boundary_above_its_ceiling.
 #[test]
 fn ratchet_reports_each_command_shape() {
     // ratchet_vault_parameter_paths_cannot_hide_raw_writes

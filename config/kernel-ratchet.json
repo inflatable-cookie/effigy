@@ -31,6 +31,7 @@
       "std::fs::write": 1
     },
     "crates/effigy-containers/src/exec/colima_runtime.rs": {
+      "std.fs.OpenOptions.write": 2,
       "std.process.Command.new": 1,
       "std.process.Command.output": 1
     },
@@ -43,6 +44,13 @@
       "std.process.Command.new": 4,
       "std.process.Command.output": 1,
       "std.process.Command.spawn": 3
+    },
+    "crates/effigy-containers/src/fs_relay/relay.rs": {
+      "std.process.Command.new": 1,
+      "std.process.Command.spawn": 1
+    },
+    "crates/effigy-containers/src/fs_relay/state.rs": {
+      "nix::sys::signal::kill": 1
     },
     "crates/effigy-containers/src/policy/render/publication.rs": {
       "std::fs::rename": 1,
@@ -66,8 +74,9 @@
       "std.process.Command.output": 3
     },
     "crates/effigy-core/src/git_exec.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.output": 1
+      "std.process.Command.new": 2,
+      "std.process.Command.output": 1,
+      "std.process.Command.spawn": 1
     },
     "crates/effigy-core/src/runtime_dir.rs": {
       "std.fs.OpenOptions.write": 2
@@ -263,6 +272,9 @@
       "std.process.Command.new": 2,
       "std.process.Command.spawn": 2
     },
+    "src/runner/container_command/barge_leases.rs": {
+      "std.fs.OpenOptions.write": 2
+    },
     "src/runner/container_command/data/hooks.rs": {
       "std.process.Command.new": 1,
       "std.process.Command.output": 1
@@ -288,8 +300,9 @@
       "std.process.Command.output": 1
     },
     "src/runner/container_command/workspace_artifact_builder.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.spawn": 1
+      "std.process.Command.new": 2,
+      "std.process.Command.spawn": 1,
+      "std.process.Command.status": 1
     },
     "src/runner/container_command/workspace_artifact_source.rs": {
       "std::fs::File::create": 1,
@@ -426,7 +439,7 @@
     },
     "crates/effigy-containers/src/colima/tests.rs": {
       "std::env::remove_var": 11,
-      "std::env::set_var": 21,
+      "std::env::set_var": 22,
       "std::fs::write": 5
     },
     "crates/effigy-containers/src/compose/tests.rs": {
@@ -473,7 +486,7 @@
     "crates/effigy-containers/src/exec/colima_runtime.rs": {
       "std::env::remove_var": 1,
       "std::env::set_var": 2,
-      "std::fs::remove_file": 3,
+      "std::fs::remove_file": 7,
       "std::fs::write": 6
     },
     "crates/effigy-containers/src/exec/exit141_tests.rs": {
@@ -531,10 +544,26 @@
     },
     "crates/effigy-containers/src/exec/ssh_agent_preflight.rs": {
       "std.process.Command.new": 1,
-      "std.process.Command.output": 1
+      "std.process.Command.output": 1,
+      "std::fs::remove_file": 2,
+      "std::fs::write": 5
     },
     "crates/effigy-containers/src/exec/tests/interpolation.rs": {
       "std::fs::write": 1
+    },
+    "crates/effigy-containers/src/fs_relay/relay.rs": {
+      "nix::sys::signal::kill": 1,
+      "std::fs::remove_file": 1,
+      "std::fs::write": 5
+    },
+    "crates/effigy-containers/src/fs_relay/state.rs": {
+      "std.process.Command.new": 1,
+      "std.process.Command.spawn": 1,
+      "std::fs::write": 1
+    },
+    "crates/effigy-containers/src/fs_relay/watcher.rs": {
+      "std::fs::remove_file": 1,
+      "std::fs::write": 4
     },
     "crates/effigy-containers/src/manager.rs": {
       "std::env::set_var": 3,
@@ -559,7 +588,7 @@
     },
     "crates/effigy-containers/src/policy/render/tests.rs": {
       "std::env::set_var": 1,
-      "std::fs::write": 23
+      "std::fs::write": 24
     },
     "crates/effigy-containers/src/policy/render/vm.rs": {
       "std.process.Command.new": 1,
@@ -580,7 +609,7 @@
     "crates/effigy-containers/src/policy_support/generated_compose.rs": {
       "std::env::remove_var": 2,
       "std::env::set_var": 4,
-      "std::fs::write": 3
+      "std::fs::write": 5
     },
     "crates/effigy-containers/src/runtime/dns.rs": {
       "std::env::remove_var": 1,
@@ -700,7 +729,12 @@
       "std.process.Command.status": 1
     },
     "crates/effigy-gateway/src/operator.rs": {
-      "std::fs::write": 1
+      "std.process.Command.new": 1,
+      "std.process.Command.spawn": 1,
+      "std::env::remove_var": 1,
+      "std::env::set_var": 2,
+      "std::fs::remove_file": 1,
+      "std::fs::write": 2
     },
     "crates/effigy-gateway/src/private_state.rs": {
       "std::fs::remove_file": 2,
@@ -722,7 +756,7 @@
     },
     "crates/effigy-gateway/src/setup/broker.rs": {
       "std::fs::remove_file": 1,
-      "std::fs::write": 2
+      "std::fs::write": 4
     },
     "crates/effigy-gateway/src/tls/tests.rs": {
       "std.process.Command.new": 1,
@@ -736,11 +770,16 @@
       "std::env::remove_var": 2,
       "std::env::set_var": 2
     },
+    "crates/effigy-manifest/src/bundles/compatibility.rs": {
+      "std::fs::write": 2
+    },
     "crates/effigy-manifest/src/bundles/source.rs": {
       "std::fs::write": 7
     },
     "crates/effigy-manifest/src/bundles/source/prepare.rs": {
-      "std::fs::write": 16
+      "std.process.Command.new": 1,
+      "std.process.Command.output": 1,
+      "std::fs::write": 24
     },
     "crates/effigy-manifest/src/composition.rs": {
       "std::env::remove_var": 6,
@@ -779,7 +818,7 @@
       "std.process.Command.output": 2,
       "std.process.Command.status": 1,
       "std::fs::remove_file": 1,
-      "std::fs::write": 12
+      "std::fs::write": 14
     },
     "crates/effigy-release/src/run/tests/changelog_fragments.rs": {
       "std::fs::remove_file": 2,
@@ -844,9 +883,19 @@
     "crates/effigy-test-support/src/process.rs": {
       "std.process.Command.new": 1
     },
+    "crates/effigy-tui/src/multiprocess/startup_visibility.rs": {
+      "libc::kill": 2,
+      "std.process.Command.new": 2,
+      "std.process.Command.spawn": 2
+    },
     "src/runner/bootstrap_command/tests.rs": {
       "std.process.Command.new": 1,
       "std.process.Command.output": 1
+    },
+    "src/runner/container_command/barge_leases.rs": {
+      "std.process.Command.new": 2,
+      "std.process.Command.output": 2,
+      "std::fs::write": 8
     },
     "src/runner/container_command/bounded_exec/tests.rs": {
       "std.process.Command.new": 4,
@@ -866,11 +915,25 @@
     "src/runner/container_command/handover.rs": {
       "std::fs::write": 9
     },
+    "src/runner/container_command/lifecycle/barge_tests.rs": {
+      "std.process.Command.new": 1,
+      "std.process.Command.status": 1,
+      "std::fs::remove_file": 1,
+      "std::fs::write": 6
+    },
+    "src/runner/container_command/lifecycle/fs_relay_tests.rs": {
+      "std.process.Command.new": 2,
+      "std.process.Command.status": 2,
+      "std::fs::remove_file": 1,
+      "std::fs::write": 18
+    },
     "src/runner/container_command/lifecycle/tests.rs": {
-      "std::fs::write": 26
+      "std.process.Command.new": 1,
+      "std.process.Command.status": 1,
+      "std::fs::write": 30
     },
     "src/runner/container_command/retire.rs": {
-      "std::fs::write": 2
+      "std::fs::write": 5
     },
     "src/runner/container_command/scope.rs": {
       "std::fs::write": 4
@@ -880,6 +943,7 @@
       "std.process.Command.output": 1,
       "std::env::remove_var": 2,
       "std::env::set_var": 2,
+      "std::fs::remove_file": 1,
       "std::fs::write": 10
     },
     "src/runner/container_command/shared_credentials.rs": {
@@ -908,7 +972,7 @@
       "std::fs::write": 2
     },
     "src/runner/container_runtime_prep/tests.rs": {
-      "std::fs::write": 14
+      "std::fs::write": 16
     },
     "src/runner/db_seed.rs": {
       "std::fs::write": 18
@@ -919,10 +983,13 @@
     },
     "src/runner/doctor_ports.rs": {
       "nix::sys::signal::kill": 1,
-      "std::fs::write": 5
+      "std::fs::write": 6
     },
     "src/runner/environment.rs": {
-      "std::fs::write": 4
+      "std.fs.OpenOptions.write": 4,
+      "std.process.Command.new": 1,
+      "std.process.Command.spawn": 1,
+      "std::fs::write": 6
     },
     "src/runner/exec_command/bounded.rs": {
       "nix::sys::signal::kill": 1,
@@ -1003,9 +1070,9 @@
       "std::fs::write": 5
     },
     "src/runner/run_control/tests.rs": {
-      "std.fs.OpenOptions.write": 2,
-      "std.process.Command.new": 1,
-      "std.process.Command.spawn": 1,
+      "std.fs.OpenOptions.write": 4,
+      "std.process.Command.new": 3,
+      "std.process.Command.spawn": 3,
       "std::fs::rename": 1,
       "std::fs::write": 4
     },
@@ -1089,15 +1156,20 @@
       "std.process.Command.status": 3,
       "std::env::set_var": 1,
       "std::fs::File::create": 2,
-      "std::fs::remove_file": 1,
+      "std::fs::remove_file": 2,
       "std::fs::rename": 1,
-      "std::fs::write": 53
+      "std::fs::write": 64
     },
     "src/runner/workspace_command/tests/provisioning_guest.rs": {
       "std.process.Command.new": 2,
       "std::fs::remove_file": 3,
       "std::fs::rename": 1,
       "std::fs::write": 39
+    },
+    "src/runner/workspace_command/tests/remote_builder.rs": {
+      "std.process.Command.new": 5,
+      "std.process.Command.output": 5,
+      "std::fs::write": 13
     },
     "src/tests/contract_test_support.rs": {
       "std.process.Command.new": 2,

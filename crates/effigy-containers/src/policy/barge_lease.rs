@@ -8,6 +8,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::record_file;
+
 /// Container label naming the Barge lease that reserves a stack's slot.
 pub const BARGE_LEASE_LABEL: &str = "barge.lease";
 
@@ -50,7 +52,7 @@ pub fn record_barge_lease(
         )
     })?;
     let Some(id) = id else {
-        return match std::fs::remove_file(&path) {
+        return match record_file::remove(&path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         };
@@ -58,8 +60,6 @@ pub fn record_barge_lease(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    // Renamed into place, so a concurrent render never reads half an ID.
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&temporary, id)?;
-    std::fs::rename(&temporary, &path)
+    // Replaced atomically, so a concurrent render never reads half an ID.
+    record_file::publish(&path, id.as_bytes(), 0o644)
 }

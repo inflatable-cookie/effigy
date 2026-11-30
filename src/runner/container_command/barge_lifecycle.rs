@@ -784,7 +784,7 @@ pub(in crate::runner) fn await_handoff(path: &Path, reaper: &mut Child) {
     while !path.exists() && Instant::now() < deadline && matches!(reaper.try_wait(), Ok(None)) {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let _ = std::fs::remove_file(path);
+    let _ = effigy_containers::record_file::remove(path);
 }
 
 #[cfg(test)]
