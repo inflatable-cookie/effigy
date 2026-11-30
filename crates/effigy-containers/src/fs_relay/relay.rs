@@ -186,7 +186,7 @@ fn rescan(
 }
 fn write_state(path: &Path, state: &str) -> io::Result<()> {
     let bytes = serde_json::to_vec(&serde_json::json!({"state":state}))?;
-    record_file::publish(path, &bytes, 0o644)
+    record_file::publish(path, &bytes)
 }
 fn spawn(program: &OsString, args: &[OsString]) -> io::Result<Child> {
     use nix::fcntl::{fcntl, FcntlArg, OFlag};

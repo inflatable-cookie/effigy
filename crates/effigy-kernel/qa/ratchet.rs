@@ -100,15 +100,23 @@ pub fn inventory(root: &Path) -> Result<Inventory, String> {
         state_modules.insert(file.clone(), finder.0);
         sources.insert(file.clone(), source);
     }
-    // A `#[cfg(test)] mod name;` declares a test-only file, and every module
-    // that file declares is test-only too, whatever its own attributes say.
+    // Test-only modules seed the traversal from two places: a `#[cfg(test)] mod
+    // name;` declaration, and a file that is test code by its name. Every
+    // module such a file declares is test code too, whatever its own
+    // attributes say, and so is everything those modules declare.
     let mut test_only = BTreeSet::new();
-    let mut pending: Vec<PathBuf> = declared
-        .values()
-        .flatten()
-        .filter(|(_, test)| *test)
-        .map(|(path, _)| path.clone())
-        .collect();
+    let mut pending: Vec<PathBuf> = Vec::new();
+    for (file, children) in &declared {
+        let by_name = file
+            .strip_prefix(root)
+            .map(|relative| is_test_file(&relative.to_string_lossy().replace('\\', "/")))
+            .unwrap_or(false);
+        for (child, test) in children {
+            if by_name || *test {
+                pending.push(child.clone());
+            }
+        }
+    }
     while let Some(path) = pending.pop() {
         if test_only.insert(path.clone()) {
             if let Some(children) = declared.get(&path) {

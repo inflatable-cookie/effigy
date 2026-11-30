@@ -61,5 +61,5 @@ pub fn record_barge_lease(
         std::fs::create_dir_all(parent)?;
     }
     // Replaced atomically, so a concurrent render never reads half an ID.
-    record_file::publish(&path, id.as_bytes(), 0o644)
+    record_file::publish(&path, id.as_bytes())
 }

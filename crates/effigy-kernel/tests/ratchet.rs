@@ -290,6 +290,40 @@ fn ratchet_classifies_test_modules_by_name_and_declaration() {
     );
 }
 
+/// Regression (effigy#1188 review): a module declared by a `*_tests.rs` file is
+/// test code even with no `#[cfg(test)]` declaration anywhere above it.
+#[test]
+fn ratchet_name_classified_test_files_propagate_to_their_children() {
+    let root = tempfile::tempdir().expect("fresh checkout");
+    std::fs::create_dir_all(root.path().join("src/widget_tests")).expect("module directory");
+    std::fs::create_dir_all(root.path().join("crates")).expect("workspace root");
+    let files = [
+        (
+            "src/widget_tests.rs",
+            "mod nested;\nfn t() { std::process::Command::new(\"true\").status(); }",
+        ),
+        (
+            "src/widget_tests/nested.rs",
+            "fn n() { let p = \".effigy/runtime\"; std::fs::write(p, \"x\"); }",
+        ),
+    ];
+    for (relative, source) in files {
+        std::fs::write(root.path().join(relative), source).expect("fixture module");
+    }
+
+    let found = inventory(root.path()).expect("inventory");
+    assert!(found.production.is_empty(), "{found:?}");
+    assert_eq!(
+        found.tests.keys().collect::<Vec<_>>(),
+        vec!["src/widget_tests.rs", "src/widget_tests/nested.rs"],
+        "{found:?}"
+    );
+    assert_eq!(
+        found.tests["src/widget_tests/nested.rs"]["std::fs::write"],
+        1
+    );
+}
+
 /// Merged proof: ratchet_vault_parameter_paths_cannot_hide_raw_writes,ratchet_accounts_for_external_boundaries_by_name_and_ceiling, ratchet_inventory_refuses_an_external_boundary_above_its_ceiling.
 #[test]
 fn ratchet_reports_each_command_shape() {

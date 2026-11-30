@@ -154,7 +154,7 @@ pub fn read_fs_relay_record(repo_root: &Path, container: &str) -> io::Result<Opt
 
 pub(super) fn write_record(repo_root: &Path, record: &RelayRecord) -> io::Result<()> {
     let path = fs_relay_record_path(repo_root, &record.container);
-    record_file::publish(&path, &serde_json::to_vec_pretty(record)?, 0o644)
+    record_file::publish(&path, &serde_json::to_vec_pretty(record)?)
 }
 
 fn process_alive(pid: u32) -> bool {

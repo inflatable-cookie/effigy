@@ -9,6 +9,7 @@ use crate::store::StoreError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -42,6 +43,17 @@ pub struct Replaced {
     pub previous_kept: bool,
 }
 
+/// The creation mode of a replaced record's file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateMode {
+    /// Exactly this mode, whatever the umask. Group or other write bits are refused.
+    Exact(u32),
+    /// The mode the process umask gives a new file, `0666` filtered by it, with
+    /// group and other write bits then cleared. This is what `std::fs::write`
+    /// creates, so a restrictive umask stays restrictive.
+    Umask,
+}
+
 /// Temp, write, fsync, optional `.prev` link, `renameat`, directory fsync.
 /// The target is always the old or the new file, never torn (I-S4). The
 /// caller holds the target's store gate; leftover temporaries from a killed
@@ -54,23 +66,60 @@ pub fn atomic_replace(
     bytes: &[u8],
     opts: ReplaceOpts,
 ) -> Result<Replaced, StoreError> {
+    atomic_replace_as(
+        cx,
+        guard,
+        dir,
+        name,
+        bytes,
+        CreateMode::Exact(opts.mode),
+        opts.keep_previous,
+    )
+}
+
+/// [`atomic_replace`] with the creation mode chosen by the caller.
+pub fn atomic_replace_as(
+    cx: &EffectContext,
+    guard: &GateGuard,
+    dir: &DirFd,
+    name: &FileName,
+    bytes: &[u8],
+    mode: CreateMode,
+    keep_previous: bool,
+) -> Result<Replaced, StoreError> {
     if !guard.ids().any(|id| id.kind() == ResourceKind::Store) {
         return Err(StoreError::Refused(
             "this record change needs the write guard for its resource".into(),
         ));
     }
-    if opts.mode & !0o777 != 0 || opts.mode & 0o022 != 0 {
-        return Err(StoreError::Untrusted {
-            path: dir.join(name.as_str()),
-            reason: "group- or other-writable mode".into(),
-        });
+    if let CreateMode::Exact(exact) = mode {
+        if exact & !0o777 != 0 || exact & 0o022 != 0 {
+            return Err(StoreError::Untrusted {
+                path: dir.join(name.as_str()),
+                reason: "group- or other-writable mode".into(),
+            });
+        }
     }
     cx.operation()
         .check("atomic replace")
         .map_err(StoreError::Interrupted)?;
     let target = dir.join(name.as_str());
     if let Some(stat) = dir.entry(name)? {
-        fs::check(&stat, Trust::Operator, fs::Kind::File, &target)?;
+        match mode {
+            CreateMode::Exact(_) => fs::check(&stat, Trust::Operator, fs::Kind::File, &target)?,
+            // The old file is replaced, never written through, so an umask that
+            // once left it group-writable does not block the replacement; its
+            // type and owner still must be ours.
+            CreateMode::Umask => {
+                fs::check(&stat, Trust::Ancestor, fs::Kind::File, &target)?;
+                if stat.st_uid != fs::operator_uid() {
+                    return Err(StoreError::Untrusted {
+                        path: target,
+                        reason: "wrong owner".into(),
+                    });
+                }
+            }
+        }
     }
     remove_temporaries(dir, name)?;
     let temp = name.with_suffix(&format!(
@@ -82,16 +131,29 @@ pub fn atomic_replace(
     let io = |op, error: std::io::Error| StoreError::Io(IoError::new(op, &target, &error));
 
     crate::fault_point!(ReplaceOpen).map_err(|e| io("open", e))?;
-    let (mut file, _) = dir
+    let (open_mode, open_trust) = match mode {
+        CreateMode::Exact(exact) => (exact, Trust::Operator),
+        // The umask sets this mode; it is settled and checked below.
+        CreateMode::Umask => (0o666, Trust::Ancestor),
+    };
+    let (mut file, created) = dir
         .open_file(
             &temp,
             libc::O_WRONLY | libc::O_EXCL,
-            Some(opts.mode),
-            Trust::Operator,
+            Some(open_mode),
+            open_trust,
         )?
         .expect("created temporary");
     let written = (|| {
-        fs::fchmod(&file, opts.mode).map_err(|e| io("chmod", e))?;
+        let settled = match mode {
+            CreateMode::Exact(exact) => exact,
+            CreateMode::Umask => (created.st_mode as u32) & 0o777 & !0o022,
+        };
+        fs::fchmod(&file, settled).map_err(|e| io("chmod", e))?;
+        if matches!(mode, CreateMode::Umask) {
+            let stat = fs::fstat(file.as_raw_fd()).map_err(|e| io("stat", e))?;
+            fs::check(&stat, Trust::Operator, fs::Kind::File, &target)?;
+        }
         crate::fault_point!(ReplaceWrite).map_err(|e| io("write", e))?;
         file.write_all(bytes).map_err(|e| io("write", e))?;
         crate::fault_point!(ReplaceFsync).map_err(|e| io("fsync", e))?;
@@ -101,7 +163,7 @@ pub fn atomic_replace(
     drop(file);
     let mut previous_kept = false;
     let renamed = written.and_then(|()| {
-        if opts.keep_previous && dir.entry(name)?.is_some() {
+        if keep_previous && dir.entry(name)?.is_some() {
             crate::fault_point!(ReplaceLinkPrev).map_err(|e| io("link", e))?;
             let staged = FileName::new(&format!(".{}", temp.as_str().trim_start_matches('.')))?
                 .with_suffix(".prev")?;
