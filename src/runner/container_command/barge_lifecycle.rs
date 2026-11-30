@@ -185,7 +185,8 @@ fn resolve_builder_with_runtime(
         None
     };
     let remote_offered = remote.is_some();
-    let owner = barge_leases::resolve_container_owner(&barge, &checkout)?;
+    let invocation_cwd = crate::runner::command_context::active_invocation_cwd()?;
+    let owner = barge_leases::resolve_container_owner(&barge, &checkout, &invocation_cwd)?;
     let request = match &remote {
         Some(source) => remote_build::run_request(
             source,
@@ -470,7 +471,8 @@ pub(in crate::runner) fn reserve(
         return Ok(None);
     };
     let checkout = effigy_core::worktree_scope::checkout_root(&policy.repo_root);
-    let owner = barge_leases::resolve_container_owner(&barge, &checkout)?;
+    let invocation_cwd = crate::runner::command_context::active_invocation_cwd()?;
+    let owner = barge_leases::resolve_container_owner(&barge, &checkout, &invocation_cwd)?;
     let scope = effigy_core::worktree_scope::scope_kind(&checkout)
         .ok()
         .flatten();
@@ -723,7 +725,8 @@ pub(in crate::runner) fn hold_for_session(policy: &EffectiveContainerPolicy) {
             return Ok(());
         }
         let checkout = effigy_core::worktree_scope::checkout_root(&policy.repo_root);
-        let owner = barge_leases::resolve_container_owner(&barge, &checkout)?;
+        let invocation_cwd = crate::runner::command_context::active_invocation_cwd()?;
+        let owner = barge_leases::resolve_container_owner(&barge, &checkout, &invocation_cwd)?;
         if let Some(lease) = barge_leases::hold_existing_lease_with(
             &barge,
             &policy.profile,
