@@ -61,7 +61,7 @@ pub(super) fn read_gateway_identity_elevated(
     eprintln!(
         "[gateway] process identity is unreadable to this user; approve the bounded read-only administrator verification prompt if it appears (15 seconds)"
     );
-    let executable = std::env::current_exe().ok()?;
+    let executable = effigy_gateway::setup::resolve_current_exe().ok()?;
     let mut command =
         build_gateway_identity_reader_command(&executable, digest, target_digest, owner_uid)?;
     let output = bounded_reader_output_with_timeout(&mut command, Duration::from_secs(15), 1024)?;

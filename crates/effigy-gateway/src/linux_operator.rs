@@ -1716,7 +1716,7 @@ impl CurrentExecutable {
     /// without reopening a path a writer could have swapped.
     fn open(&mut self) -> io::Result<(std::fs::File, ExecutableIdentity)> {
         use std::os::unix::fs::OpenOptionsExt;
-        let path = std::env::current_exe()?;
+        let path = crate::setup::resolve_current_exe()?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
