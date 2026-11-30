@@ -67,7 +67,7 @@ pub fn remove(path: &Path) -> io::Result<()> {
     let root = StateRoot::foreground_effects(&cx, &location).map_err(io::Error::other)?;
     let dir = DirFd::open(parent).map_err(io::Error::other)?;
     let guard = gate(&cx, &root, &name)?;
-    record::remove_record(&cx, &guard, &dir, &name).map_err(io::Error::other)
+    record::remove_record_as(&cx, &guard, &dir, &name, CreateMode::Umask).map_err(io::Error::other)
 }
 
 fn publish_with(path: &Path, bytes: &[u8], mode: CreateMode) -> io::Result<()> {
@@ -155,5 +155,35 @@ mod tests {
         assert_eq!(mode(&restrictive), 0o600);
         assert_eq!(mode(&private), 0o600);
         assert_eq!(mode(&common), 0o644);
+    }
+
+    /// Under a group-writable umask a new record is created `0644`: the kernel
+    /// refuses group or other write bits, so the group write that `0664` would
+    /// give is not kept. A record an earlier version left `0664` is still
+    /// removable, because removal checks its owner and type, not its write bits.
+    #[test]
+    fn a_legacy_group_writable_record_is_removable_and_new_ones_are_not_group_writable() {
+        use nix::sys::stat::{umask, Mode};
+        let dir = tempfile::tempdir().expect("fresh checkout");
+        let legacy = dir.path().join("legacy.json");
+        let fresh = dir.path().join("fresh.json");
+        let previous = umask(Mode::from_bits_truncate(0o002));
+        std::fs::write(&legacy, b"{}").expect("legacy record");
+        let published = publish(&fresh, b"{}");
+        umask(previous);
+        published.expect("publish under umask 002");
+        let mode = |path: &Path| {
+            std::fs::metadata(path)
+                .expect("record")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode(&legacy), 0o664, "the legacy record was group-writable");
+        assert_eq!(mode(&fresh), 0o644);
+        remove(&legacy).expect("a legacy group-writable record is removed");
+        assert!(!legacy.exists());
+        remove(&fresh).expect("a new record is removed");
+        assert!(!fresh.exists());
     }
 }

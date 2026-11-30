@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::io::Write;
 use std::os::fd::AsRawFd;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -41,6 +42,32 @@ impl Default for ReplaceOpts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Replaced {
     pub previous_kept: bool,
+}
+
+/// The mode bits of a stat as a `u32`. `st_mode` is `u16` on macOS and `u32` on
+/// Linux, so neither arm casts (the same split as `objects::permission_bits`).
+#[cfg(target_os = "linux")]
+fn mode_bits(mode: libc::mode_t) -> u32 {
+    mode
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mode_bits(mode: libc::mode_t) -> u32 {
+    u32::from(mode)
+}
+
+/// The owner and type of a record that is replaced or removed whatever its
+/// mode. A record made under `CreateMode::Umask` may carry the group or other
+/// write bits an earlier umask allowed, so it is not refused for them.
+fn check_owned(stat: &libc::stat, path: &Path) -> Result<(), StoreError> {
+    fs::check(stat, Trust::Ancestor, fs::Kind::File, path)?;
+    if stat.st_uid != fs::operator_uid() {
+        return Err(StoreError::Untrusted {
+            path: path.to_path_buf(),
+            reason: "wrong owner".into(),
+        });
+    }
+    Ok(())
 }
 
 /// The creation mode of a replaced record's file.
@@ -110,15 +137,7 @@ pub fn atomic_replace_as(
             // The old file is replaced, never written through, so an umask that
             // once left it group-writable does not block the replacement; its
             // type and owner still must be ours.
-            CreateMode::Umask => {
-                fs::check(&stat, Trust::Ancestor, fs::Kind::File, &target)?;
-                if stat.st_uid != fs::operator_uid() {
-                    return Err(StoreError::Untrusted {
-                        path: target,
-                        reason: "wrong owner".into(),
-                    });
-                }
-            }
+            CreateMode::Umask => check_owned(&stat, &target)?,
         }
     }
     remove_temporaries(dir, name)?;
@@ -147,7 +166,7 @@ pub fn atomic_replace_as(
     let written = (|| {
         let settled = match mode {
             CreateMode::Exact(exact) => exact,
-            CreateMode::Umask => (created.st_mode as u32) & 0o777 & !0o022,
+            CreateMode::Umask => mode_bits(created.st_mode) & 0o777 & !0o022,
         };
         fs::fchmod(&file, settled).map_err(|e| io("chmod", e))?;
         if matches!(mode, CreateMode::Umask) {
@@ -227,6 +246,35 @@ pub fn open_output(
 
 /// Remove an owner-checked regular record without following a symlink.
 /// Cache retirement must supply the same store gate used by publication.
+/// [`remove_record`] with the trust the record's creation mode allows. A record
+/// made under `CreateMode::Umask` is removed when it is ours, whatever write bits
+/// an earlier umask gave it, so a legacy record can always be cleared.
+pub fn remove_record_as(
+    cx: &EffectContext,
+    guard: &GateGuard,
+    dir: &DirFd,
+    name: &FileName,
+    mode: CreateMode,
+) -> Result<(), StoreError> {
+    record_effect(cx, guard)?;
+    if let Some(stat) = dir.entry(name)? {
+        let path = dir.path().join(name.as_str());
+        match mode {
+            CreateMode::Exact(_) => fs::check(&stat, Trust::Operator, fs::Kind::File, &path)?,
+            CreateMode::Umask => check_owned(&stat, &path)?,
+        }
+        if stat.st_nlink != 1 {
+            return Err(StoreError::Untrusted {
+                path,
+                reason: "hard-linked cache record".into(),
+            });
+        }
+        dir.remove(name, false)?;
+        dir.sync()?;
+    }
+    Ok(())
+}
+
 pub fn remove_record(
     cx: &EffectContext,
     guard: &GateGuard,
