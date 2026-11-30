@@ -332,37 +332,51 @@ fn assert_owner_death_record(fixture: &Fixture, run_id: &str, cell: &str) {
     }
 }
 
-/// Read back the live run by its exact id before killing its owner. The task
-/// status gate can become visible just ahead of run-status registration under
-/// load, so the signal waits for both views to agree on the owner and run.
-fn wait_live_run_registration(
-    fixture: &Fixture,
-    run_id: &str,
-    owner_pid: u32,
-    cell: &str,
-    timeout: Duration,
-) {
-    let started = Instant::now();
-    loop {
-        let (success, envelope, text) = run_status(fixture, run_id, cell);
-        if success {
-            let run = envelope
-                .get("result")
-                .and_then(|result| result.get("run"))
-                .unwrap_or(&envelope);
-            if run["run_id"] == run_id
-                && run["state"] == "running"
-                && run["pid"].as_u64() == Some(u64::from(owner_pid))
-            {
-                return;
-            }
-        }
-        assert!(
-            started.elapsed() < timeout,
-            "{cell}: live run was not registered before signaling its owner (last: {text})"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+/// Foreground runs intentionally have no persisted live row. Prime and verify
+/// their terminal-record store before the owner-death case, so the sentinel
+/// does not have to create the checkout journal and schema while settling the
+/// killed run under CI load.
+fn prime_foreground_terminal_store(fixture: &Fixture, cell: &str) {
+    let primed = fixture
+        .effigy(&["prime"])
+        .output_owned()
+        .expect("prime run");
+    assert!(
+        primed.status.success(),
+        "{cell}: prime run failed: {primed:?}"
+    );
+
+    let output = fixture
+        .effigy(&["runs", "--json"])
+        .output_owned()
+        .expect("list primed terminal records");
+    assert!(
+        output.status.success(),
+        "{cell}: list runs failed: {output:?}"
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let envelope: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("{cell}: runs JSON ({error}): {text}"));
+    let listing = envelope.get("result").unwrap_or(&envelope);
+    let prime = listing["runs"]
+        .as_array()
+        .and_then(|runs| {
+            runs.iter().find(|run| {
+                run["task"] == "prime"
+                    && run["state"] == "succeeded"
+                    && run["evidence_source"] == "foreground-terminal-record.v1"
+            })
+        })
+        .unwrap_or_else(|| panic!("{cell}: foreground terminal was not persisted: {listing}"));
+    let run_id = prime["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{cell}: primed terminal has no run id: {prime}"));
+    let (success, status, text) = run_status(fixture, run_id, cell);
+    assert!(success, "{cell}: primed terminal is not readable: {text}");
+    assert_eq!(
+        status["result"]["run"]["evidence_source"], "foreground-terminal-record.v1",
+        "{cell}: terminal record is the persisted evidence: {status}"
+    );
 }
 
 /// Wait until a journaled task has `wanted` closed rows, then return its view.
@@ -661,7 +675,7 @@ fn sequence_signal_cell(step: usize, signal: i32, json: bool) {
         .join(",");
     fs::write(
         fixture.repo.join("effigy.toml"),
-        format!("[tasks.hold]\nrun = [{steps}]\n"),
+        format!("[tasks.prime]\nrun = 'true'\n\n[tasks.hold]\nrun = [{steps}]\n"),
     )
     .unwrap();
     let args = if json {
@@ -669,9 +683,10 @@ fn sequence_signal_cell(step: usize, signal: i32, json: bool) {
     } else {
         vec!["hold"]
     };
-    let mut owner = fixture.effigy(&args).spawn_owned().unwrap();
     let cell = format!("step={step}, signal={signal}, json={json}");
     eprintln!("sequence matrix {cell}");
+    prime_foreground_terminal_store(&fixture, &cell);
+    let mut owner = fixture.effigy(&args).spawn_owned().unwrap();
     let grandchild = fixture.read_sequence_pid("grandchild.pid", &mut owner, &cell);
     let leader = fixture.read_sequence_pid("leader.pid", &mut owner, &cell);
     // Ready/go barrier: the live gate names this owner, so the
@@ -688,13 +703,6 @@ fn sequence_signal_cell(step: usize, signal: i32, json: bool) {
         .unwrap_or_else(|| panic!("{cell}: live run id: {live}"))
         .to_owned();
     let _sentinels = Sentinels::for_owner(owner.id(), Duration::from_secs(10));
-    wait_live_run_registration(
-        &fixture,
-        &run_id,
-        owner.id(),
-        &cell,
-        Duration::from_secs(15),
-    );
     // SAFETY: our direct fixture child, never a pattern or foreign PID.
     assert_eq!(unsafe { libc::kill(owner.id() as i32, signal) }, 0);
     let exit = wait_exit(&mut owner, Duration::from_secs(40)).expect("sequence exits");
