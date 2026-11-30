@@ -3693,6 +3693,27 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
     )
     .expect("leader pid fits a process id");
 
+    // The lifecycle snapshot and route are published before the initial
+    // readiness observation can be consumed by the HTTPS proxy. Confirm both
+    // listeners actually serve before the test starts terminating leaders.
+    let initial_deadline = Instant::now() + Duration::from_secs(30);
+    wait_for_listener_https(
+        https_address,
+        &ca_path,
+        replaced_domain,
+        &replaced,
+        "restart-body",
+        initial_deadline,
+    );
+    wait_for_listener_https(
+        https_address,
+        &ca_path,
+        settled_domain,
+        &settled,
+        "settled-body",
+        initial_deadline,
+    );
+
     let controlled = HeldListenerProxy::start(&private_gateway, held_routes.shared_table());
 
     // The operator's own signal ends the child leader: its group is that leader,

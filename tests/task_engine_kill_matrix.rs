@@ -332,6 +332,39 @@ fn assert_owner_death_record(fixture: &Fixture, run_id: &str, cell: &str) {
     }
 }
 
+/// Read back the live run by its exact id before killing its owner. The task
+/// status gate can become visible just ahead of run-status registration under
+/// load, so the signal waits for both views to agree on the owner and run.
+fn wait_live_run_registration(
+    fixture: &Fixture,
+    run_id: &str,
+    owner_pid: u32,
+    cell: &str,
+    timeout: Duration,
+) {
+    let started = Instant::now();
+    loop {
+        let (success, envelope, text) = run_status(fixture, run_id, cell);
+        if success {
+            let run = envelope
+                .get("result")
+                .and_then(|result| result.get("run"))
+                .unwrap_or(&envelope);
+            if run["run_id"] == run_id
+                && run["state"] == "running"
+                && run["pid"].as_u64() == Some(u64::from(owner_pid))
+            {
+                return;
+            }
+        }
+        assert!(
+            started.elapsed() < timeout,
+            "{cell}: live run was not registered before signaling its owner (last: {text})"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Wait until a journaled task has `wanted` closed rows, then return its view.
 /// A durable run commits its row before its successor's gate is released, so
 /// a bounded wait here is the barrier, not a guess about settle speed.
@@ -655,6 +688,13 @@ fn sequence_signal_cell(step: usize, signal: i32, json: bool) {
         .unwrap_or_else(|| panic!("{cell}: live run id: {live}"))
         .to_owned();
     let _sentinels = Sentinels::for_owner(owner.id(), Duration::from_secs(10));
+    wait_live_run_registration(
+        &fixture,
+        &run_id,
+        owner.id(),
+        &cell,
+        Duration::from_secs(15),
+    );
     // SAFETY: our direct fixture child, never a pattern or foreign PID.
     assert_eq!(unsafe { libc::kill(owner.id() as i32, signal) }, 0);
     let exit = wait_exit(&mut owner, Duration::from_secs(40)).expect("sequence exits");
