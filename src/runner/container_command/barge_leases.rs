@@ -327,8 +327,9 @@ pub(super) fn classify_open_barge_result(
 pub(in crate::runner) fn resolve_container_owner(
     barge: &Barge,
     checkout: &Path,
+    invocation_cwd: &Path,
 ) -> Result<ContainerOwner, RunnerError> {
-    let canonical = canonical_or_absolute(checkout)?;
+    let canonical = canonical_or_absolute(checkout, invocation_cwd)?;
     let pools = barge.worktree_status(None).map_err(barge_error)?;
     for pool in pools {
         for root in pool.roots {
@@ -343,20 +344,14 @@ pub(in crate::runner) fn resolve_container_owner(
     Ok(ContainerOwner::Checkout(canonical))
 }
 
-fn canonical_or_absolute(path: &Path) -> Result<PathBuf, RunnerError> {
+fn canonical_or_absolute(path: &Path, invocation_cwd: &Path) -> Result<PathBuf, RunnerError> {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return Ok(canonical);
     }
     if path.is_absolute() {
         return Ok(path.to_path_buf());
     }
-    let cwd = std::env::current_dir().map_err(|error| {
-        RunnerError::task_invocation(format!(
-            "cannot resolve current directory for checkout `{}`: {error}",
-            path.display()
-        ))
-    })?;
-    Ok(cwd.join(path))
+    Ok(invocation_cwd.join(path))
 }
 
 fn root_matches_checkout(
@@ -2089,6 +2084,18 @@ mod tests {
     }
 
     #[test]
+    fn relative_checkout_fallback_uses_invocation_cwd() {
+        let invocation_cwd = tempfile::tempdir().expect("tempdir");
+        let relative = Path::new(invocation_cwd.path().file_name().expect("tempdir basename"))
+            .join("missing-checkout");
+
+        assert_eq!(
+            canonical_or_absolute(&relative, invocation_cwd.path()).expect("resolve relative"),
+            invocation_cwd.path().join(relative)
+        );
+    }
+
+    #[test]
     fn explicit_docker_profile_prune_errors_while_global_prune_skips_it() {
         let fixture = BargeFixture::new();
         fixture.declare_profiles(&[("default", 4), ("effigy", 4)]);
@@ -2200,8 +2207,8 @@ mod tests {
             )
             .expect("lease worktree");
 
-        let wt_owner =
-            resolve_container_owner(&barge, Path::new(&wt_lease.path)).expect("resolve wt owner");
+        let wt_owner = resolve_container_owner(&barge, Path::new(&wt_lease.path), temp.path())
+            .expect("resolve wt owner");
         assert_eq!(
             wt_owner,
             ContainerOwner::Worktree(wt_lease.lease_id.clone())
@@ -2209,8 +2216,8 @@ mod tests {
 
         let plain_checkout = temp.path().join("plain-checkout");
         std::fs::create_dir_all(&plain_checkout).expect("mkdir plain");
-        let plain_owner =
-            resolve_container_owner(&barge, &plain_checkout).expect("resolve plain owner");
+        let plain_owner = resolve_container_owner(&barge, &plain_checkout, temp.path())
+            .expect("resolve plain owner");
         assert_eq!(
             plain_owner,
             ContainerOwner::Checkout(std::fs::canonicalize(&plain_checkout).expect("canonical"))

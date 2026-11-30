@@ -45,7 +45,7 @@ pub(super) fn run(
     // runtime commands even when invoked outside a repository.
     let caller = match repo_override {
         Some(path) => retire_checkout(Some(path))?,
-        None => std::env::current_dir().unwrap_or_else(|_| Path::new("/").to_path_buf()),
+        None => crate::runner::command_context::active_invocation_cwd()?,
     };
     let inventory = Inventory::read(&caller)?;
     let mut dead = Vec::new();
