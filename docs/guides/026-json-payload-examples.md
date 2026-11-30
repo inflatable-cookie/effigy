@@ -1339,8 +1339,14 @@ exits `130`, the interrupted convention a QA-group member records as
       "workspace:js:prepare"
     ]
   },
+  "seed": {
+    "requested": false,
+    "selectors": [],
+    "ran": []
+  },
   "start": {
     "requested": true,
+    "skip_reason": null,
     "selector": "dev",
     "ran": true
   },
@@ -1380,8 +1386,11 @@ exits `130`, the interrupted convention a QA-group member records as
     ],
     "submodules": false,
     "setup": ["workspace:js:prepare"],
+    "seed": [],
+    "seed_requested": false,
     "start": "dev",
-    "start_requested": true
+    "start_requested": true,
+    "start_skip_reason": null
   }
 }
 ```

@@ -143,7 +143,7 @@ fn bootstrap_help_is_command_specific() {
     assert!(stdout.contains("bootstrap Help"), "{stdout}");
     assert!(
         stdout.contains(
-            "effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--no-start] [--plan] [--json]"
+            "effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--seed|--no-seed] [--no-start] [--plan] [--json]"
         ),
         "{stdout}"
     );
@@ -377,7 +377,11 @@ run = "printf 'dev\n' >> order.txt"
     assert_eq!(parsed["result"]["destination_source"], "existing-checkout");
     assert_eq!(
         fs::read_to_string(cwd.join("order.txt")).expect("order file"),
-        "a\ndev\n"
+        "a\n"
+    );
+    assert_eq!(
+        parsed["result"]["start"]["skip_reason"],
+        "non-interactive existing checkout"
     );
 }
 
@@ -388,7 +392,10 @@ fn retired_bootstrap_surfaces_fail_with_their_replacement() {
         (vec!["bootstrap", "children"], "[sources.<name>]"),
         (vec!["bootstrap", "deps"], "[bootstrap].setup"),
         (vec!["bootstrap", "teardown"], "container <name> down"),
-        (vec!["bootstrap", "./repo", "--db-seed", "x.sql"], "setup"),
+        (
+            vec!["bootstrap", "./repo", "--db-seed", "x.sql"],
+            "[bootstrap].seed",
+        ),
         (
             vec!["bootstrap", "./repo", "--fresh"],
             "container <name> down",

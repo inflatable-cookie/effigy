@@ -1,0 +1,1 @@
+Bootstrap now separates deterministic setup from ordered first-time seeding, with interactive URL onboarding and explicit seed controls. Non-interactive runs in existing checkouts also skip the start selector by default. Bootstrap reports observed container state when setup or seed fails or start is skipped.

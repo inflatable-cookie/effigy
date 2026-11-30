@@ -445,6 +445,8 @@ pub struct BootstrapArgs {
     pub path: Option<PathBuf>,
     pub branch: Option<String>,
     pub no_start: bool,
+    pub seed: bool,
+    pub no_seed: bool,
     pub plan: bool,
     pub output_json: bool,
 }

@@ -115,6 +115,8 @@ fn command_requests_json_checks_task_or_global_mode() {
         path: None,
         branch: None,
         no_start: false,
+        seed: false,
+        no_seed: false,
         plan: true,
         output_json: true,
     });
@@ -169,6 +171,8 @@ fn apply_global_json_flag_sets_non_task_command_json_mode() {
         path: None,
         branch: None,
         no_start: false,
+        seed: false,
+        no_seed: false,
         plan: true,
         output_json: false,
     });

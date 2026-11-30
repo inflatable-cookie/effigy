@@ -37,6 +37,8 @@ pub struct BootstrapRequest {
     pub destination_source: &'static str,
     pub branch: Option<String>,
     pub start_requested: bool,
+    pub seed_requested: bool,
+    pub start_skip_reason: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +51,7 @@ pub struct BootstrapPlan {
     pub sources: Vec<PinnedSourceReport>,
     pub submodules: bool,
     pub setup: Vec<String>,
+    pub seed: Vec<String>,
     pub start: Option<String>,
 }
 
@@ -63,6 +66,8 @@ pub struct BootstrapExecutionResult {
     pub submodules: SubmoduleReport,
     pub setup_selectors: Vec<String>,
     pub setup_ran: Vec<String>,
+    pub seed_selectors: Vec<String>,
+    pub seed_ran: Vec<String>,
     pub start_selector: Option<String>,
     pub start_ran: bool,
     pub warnings: Vec<String>,
@@ -102,6 +107,14 @@ pub enum BootstrapProgressEvent {
         selector: String,
     },
     SetupTaskFinished {
+        destination: PathBuf,
+        selector: String,
+    },
+    SeedTaskStarted {
+        destination: PathBuf,
+        selector: String,
+    },
+    SeedTaskFinished {
         destination: PathBuf,
         selector: String,
     },
@@ -190,6 +203,8 @@ pub fn resolve_bootstrap_request(
             destination_source: "existing-checkout",
             branch: None,
             start_requested,
+            seed_requested: false,
+            start_skip_reason: None,
         });
     };
 
@@ -208,6 +223,8 @@ pub fn resolve_bootstrap_request(
         destination_source,
         branch: branch.map(str::to_owned),
         start_requested,
+        seed_requested: false,
+        start_skip_reason: None,
     })
 }
 
@@ -223,6 +240,7 @@ pub fn plan_bootstrap_request(request: &BootstrapRequest) -> Result<BootstrapPla
         sources: Vec::new(),
         submodules: false,
         setup: Vec::new(),
+        seed: Vec::new(),
         start: None,
     };
     if !manifest_found {
@@ -237,6 +255,7 @@ pub fn plan_bootstrap_request(request: &BootstrapRequest) -> Result<BootstrapPla
             if let Some(bootstrap) = manifest.bootstrap {
                 plan.submodules = bootstrap.submodules;
                 plan.setup = bootstrap.setup;
+                plan.seed = bootstrap.seed;
                 plan.start = bootstrap.start;
             }
         }
@@ -338,6 +357,22 @@ where
         setup_ran.push(selector.clone());
     }
 
+    let mut seed_ran = Vec::new();
+    if request.seed_requested {
+        for selector in &bootstrap.seed {
+            report_progress(BootstrapProgressEvent::SeedTaskStarted {
+                destination: destination.clone(),
+                selector: selector.clone(),
+            })?;
+            run_selector(&destination, selector, "bootstrap seed")?;
+            report_progress(BootstrapProgressEvent::SeedTaskFinished {
+                destination: destination.clone(),
+                selector: selector.clone(),
+            })?;
+            seed_ran.push(selector.clone());
+        }
+    }
+
     let mut start_ran = false;
     if request.start_requested {
         if let Some(selector) = bootstrap.start.as_deref() {
@@ -367,6 +402,8 @@ where
         submodules,
         setup_selectors: bootstrap.setup,
         setup_ran,
+        seed_selectors: bootstrap.seed,
+        seed_ran,
         start_selector: bootstrap.start,
         start_ran,
         warnings,
@@ -374,7 +411,10 @@ where
 }
 
 fn is_empty_contract(bootstrap: &ManifestBootstrapConfig) -> bool {
-    bootstrap.setup.is_empty() && bootstrap.start.is_none() && !bootstrap.submodules
+    bootstrap.setup.is_empty()
+        && bootstrap.seed.is_empty()
+        && bootstrap.start.is_none()
+        && !bootstrap.submodules
 }
 
 /// Load a checkout's `[bootstrap]` contract. A retired `[bootstrap]` spelling
@@ -425,6 +465,9 @@ pub fn render_bootstrap_plan(plan: &BootstrapPlan, output_json: bool) -> String 
             "sources": source_rows(),
             "submodules": plan.submodules,
             "setup": plan.setup,
+            "seed": plan.seed,
+            "seed_requested": plan.request.seed_requested,
+            "start_skip_reason": plan.request.start_skip_reason,
             "start": plan.start,
             "start_requested": plan.request.start_requested,
         },
@@ -491,9 +534,19 @@ pub fn render_bootstrap_plan(plan: &BootstrapPlan, output_json: bool) -> String 
     } else {
         lines.push(format!("setup: {}", plan.setup.join(", ")));
     }
+    lines.push(if plan.seed.is_empty() {
+        "seed: none".to_owned()
+    } else if plan.request.seed_requested {
+        format!("seed: {}", plan.seed.join(", "))
+    } else {
+        format!("seed: skipped ({})", plan.seed.join(", "))
+    });
     match plan.start.as_deref() {
         Some(start) if plan.request.start_requested => lines.push(format!("start: {start}")),
-        Some(_) => lines.push("start: skipped (--no-start)".to_owned()),
+        Some(_) => lines.push(format!(
+            "start: skipped ({})",
+            plan.request.start_skip_reason.unwrap_or("--no-start")
+        )),
         None => lines.push("start: none".to_owned()),
     }
     lines.join("\n")
@@ -535,8 +588,14 @@ pub fn render_bootstrap_result(result: &BootstrapExecutionResult, output_json: b
             "selectors": result.setup_selectors,
             "ran": result.setup_ran,
         },
+        "seed": {
+            "requested": result.request.seed_requested,
+            "selectors": result.seed_selectors,
+            "ran": result.seed_ran,
+        },
         "start": {
             "requested": result.request.start_requested,
+            "skip_reason": result.request.start_skip_reason,
             "selector": result.start_selector,
             "ran": result.start_ran,
         },
@@ -604,9 +663,19 @@ pub fn render_bootstrap_result(result: &BootstrapExecutionResult, output_json: b
     } else {
         lines.push(format!("setup: {}", result.setup_ran.join(", ")));
     }
+    lines.push(if result.seed_selectors.is_empty() {
+        "seed: none".to_owned()
+    } else if result.request.seed_requested {
+        format!("seed: {} (ran)", result.seed_ran.join(", "))
+    } else {
+        format!("seed: {} (skipped)", result.seed_selectors.join(", "))
+    });
     match result.start_selector.as_deref() {
         Some(selector) if result.start_ran => lines.push(format!("start: {selector} (ran)")),
-        Some(selector) => lines.push(format!("start: {selector} (skipped by --no-start)")),
+        Some(selector) => lines.push(format!(
+            "start: {selector} (skipped: {})",
+            result.request.start_skip_reason.unwrap_or("--no-start")
+        )),
         None => lines.push("start: none".to_owned()),
     }
     for warning in &result.warnings {

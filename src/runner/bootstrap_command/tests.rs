@@ -23,6 +23,8 @@ fn bootstrap_args(
         path: path.map(Path::to_path_buf),
         branch: branch.map(str::to_owned),
         no_start,
+        seed: false,
+        no_seed: false,
         plan,
         output_json,
     }
@@ -89,7 +91,11 @@ run = "printf 'start\n' >> order.txt"
     assert!(output.contains("[ok] bootstrap completed"), "{output}");
     assert!(output.contains("root repo: existing"), "{output}");
     let order = std::fs::read_to_string(project.join("order.txt")).expect("order file");
-    assert_eq!(order, "one\ntwo\nstart\n");
+    assert_eq!(order, "one\ntwo\n");
+    assert!(
+        output.contains("non-interactive existing checkout"),
+        "{output}"
+    );
 }
 
 #[test]
@@ -151,7 +157,10 @@ run = "printf 'start\n' >> order.txt"
         "{output}"
     );
     assert!(output.contains("setup: record-setup"), "{output}");
-    assert!(output.contains("start: record-start"), "{output}");
+    assert!(
+        output.contains("start: skipped (non-interactive existing checkout)"),
+        "{output}"
+    );
     assert!(!project.join("order.txt").exists());
 }
 
@@ -293,6 +302,19 @@ fn a_start_step_that_never_finishes_ends_with_a_cross_naming_its_selector() {
 }
 
 #[test]
+fn a_seed_step_that_never_finishes_ends_with_a_cross_naming_its_selector() {
+    let (_, lines) = effigy_ui::steps::capture_lines(|| {
+        let mut reporter = BootstrapProgressReporter::new(false);
+        reporter.handle(BootstrapProgressEvent::SeedTaskStarted {
+            destination: PathBuf::from("app"),
+            selector: "seed:db".to_owned(),
+        });
+        drop(reporter);
+    });
+    assert_eq!(lines, vec!["✗ running seed seed:db failed".to_owned()]);
+}
+
+#[test]
 fn a_finished_setup_step_ends_with_one_tick_and_json_draws_nothing() {
     let (_, lines) = effigy_ui::steps::capture_lines(|| {
         let mut reporter = BootstrapProgressReporter::new(false);
@@ -427,5 +449,30 @@ fn an_unknown_setup_entry_fails_with_its_phase_selector_and_next_step() {
     assert!(
         message.contains("run `effigy no-such-task` on its own to see it fail"),
         "{message}"
+    );
+}
+
+#[test]
+fn bootstrap_phase_selection_matrix() {
+    use super::phase_selection;
+    assert_eq!(
+        phase_selection(true, true, false, false, false),
+        (true, true, None)
+    );
+    assert_eq!(
+        phase_selection(true, false, false, false, false),
+        (false, true, None)
+    );
+    assert_eq!(
+        phase_selection(false, false, false, false, false),
+        (false, false, Some("non-interactive existing checkout"))
+    );
+    assert_eq!(
+        phase_selection(false, false, true, false, false),
+        (true, false, Some("non-interactive existing checkout"))
+    );
+    assert_eq!(
+        phase_selection(true, true, false, true, true),
+        (false, false, Some("--no-start"))
     );
 }

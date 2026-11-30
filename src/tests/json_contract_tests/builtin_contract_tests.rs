@@ -44,6 +44,8 @@ fn bootstrap_plan_json_contract_has_versioned_shape() {
             path: None,
             branch: None,
             no_start: false,
+            seed: false,
+            no_seed: false,
             plan: true,
             output_json: true,
         }))

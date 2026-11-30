@@ -1,4 +1,4 @@
-//! Bootstrap seed proof: a `setup` selector that seeds a database runs only
+//! Bootstrap seed proof: a `seed` selector that seeds a database runs only
 //! after the environment it depends on reports ready, and a re-run never resets
 //! existing data (Q-009 "First database seed").
 //!
@@ -217,13 +217,15 @@ fn bootstrap_args() -> BootstrapArgs {
         path: None,
         branch: None,
         no_start: true,
+        seed: true,
+        no_seed: false,
         plan: false,
         output_json: false,
     }
 }
 
 #[test]
-fn a_setup_seed_runs_only_after_the_environment_is_ready_and_a_re_run_keeps_data() {
+fn bootstrap_seed_handoff_waits_for_readiness_and_keeps_data() {
     let _guard = lock_test();
     let temp = effigy_test_support::Fixture::workspace("effigy-bootstrap-seed-")
         .expect("private fixture root");
@@ -250,6 +252,13 @@ if !result["success"] { throw("seed failed"); }
 "#,
     )
     .expect("write seed script");
+    fs::write(
+        root.join("scripts/fail.rhai"),
+        r#"let result = container::exec("dev", ["sh", "-c", "printf attempted > failed-seed.txt; exit 7"]);
+if !result["success"] { throw("container seed exit code: " + result["status"]); }
+"#,
+    )
+    .expect("write failing container seed");
     let order = root.join("order.log");
     fs::write(&order, "").expect("create order log");
     let db_ready = state.join("db-ready");
@@ -286,7 +295,15 @@ if !result["success"] { throw("seed failed"); }
         &root.join("effigy.toml"),
         &format!(
             r#"[bootstrap]
-setup = ["env:up", "db:seed"]
+setup = ["env:up"]
+seed = ["db:seed"]
+start = "verify:start"
+
+[tasks."verify:start"]
+run = "test -f db.txt && printf verified > start.txt"
+
+[tasks."seed:fail"]
+run = [{{ rhai = "scripts/fail.rhai" }}]
 
 [tasks."env:up"]
 run = [{{ rhai = "scripts/env-up.rhai" }}]
@@ -320,6 +337,10 @@ mounts = ["./:/workspace"]
     crate::runner::test_support::migrate_declared_compose_files(&root);
 
     run_bootstrap_with_cwd(bootstrap_args(), root.clone()).expect("first bootstrap");
+    assert!(
+        state.join("running").is_file(),
+        "--no-start leaves the previously started environment running"
+    );
     let recorded = fs::read_to_string(&order).expect("read order log");
     let lines: Vec<&str> = recorded.lines().collect();
     let ready_at = lines
@@ -347,6 +368,124 @@ mounts = ["./:/workspace"]
         fs::read_to_string(root.join("db.txt")).expect("kept data"),
         "seeded\nuser-row\n"
     );
+    // Exercise the same dispatch used by URL onboarding with start selected.
+    let mut request = effigy_bootstrap::resolve_bootstrap_request(&root, None, None, None, true)
+        .expect("request");
+    request.seed_requested = true;
+    let run = |request: &effigy_bootstrap::BootstrapRequest, fail_seed: bool| {
+        effigy_bootstrap::execute_bootstrap_request_with_progress(
+            request,
+            |path| {
+                let mut contract = effigy_bootstrap::load_manifest_bootstrap(path)?;
+                if fail_seed {
+                    contract.as_mut().expect("bootstrap contract").seed =
+                        vec!["seed:fail".to_owned()];
+                }
+                Ok(contract)
+            },
+            |root, selector, phase| {
+                crate::runner::bootstrap_command::run_bootstrap_selector(root, selector, phase)
+                    .map_err(|error| {
+                        effigy_bootstrap::BootstrapError::task_invocation(error.to_string())
+                    })
+            },
+            |_| Ok(()),
+        )
+    };
+    run(&request, false).expect("seed and start handoff");
+    assert_eq!(
+        fs::read_to_string(root.join("start.txt")).expect("start marker"),
+        "verified"
+    );
+    fs::remove_file(root.join("start.txt")).expect("remove start marker");
+    let error = run(&request, true).expect_err("failing seed stops bootstrap");
+    let failure = error.to_string();
+    assert!(failure.contains("seed:fail"), "{failure}");
+    assert!(
+        failure.contains("container seed exit code: 7"),
+        "expected exit 7: {failure}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("failed-seed.txt")).expect("failing seed ran"),
+        "attempted"
+    );
+    assert!(
+        !root.join("start.txt").exists(),
+        "start must not run after a failed seed"
+    );
+
+    assert!(
+        state.join("running").is_file(),
+        "failed seed preserves the previously running environment"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("db.txt")).expect("data after failed seed"),
+        "seeded\nuser-row\n"
+    );
+    // An environment brought up by seed is reported even if a later seed fails.
+    let manifest_path = root.join("effigy.toml");
+    let original = fs::read_to_string(&manifest_path).expect("read manifest");
+    let seed_only = original
+        .replace("setup = [\"env:up\"]", "setup = []")
+        .replace("seed = [\"db:seed\"]", "seed = [\"env:up\", \"seed:fail\"]");
+    fs::write(&manifest_path, &seed_only).expect("write seed-only manifest");
+    fs::remove_file(state.join("running")).expect("stop fake environment");
+    fs::remove_file(root.join("db.txt")).expect("remove seeded data");
+    fs::remove_file(root.join("failed-seed.txt")).expect("remove failure marker");
+    let failure = run_bootstrap_with_cwd(bootstrap_args(), root.clone())
+        .expect_err("seed failure")
+        .to_string();
+    assert!(
+        failure.contains("container seed exit code: 7"),
+        "expected exit 7: {failure}"
+    );
+    assert!(
+        root.join("failed-seed.txt").exists(),
+        "failing seed must execute"
+    );
+    assert!(state.join("running").exists(), "fake stack remains running");
+    assert!(!root.join("db.txt").exists(), "fixture remains unseeded");
+    assert!(
+        failure.contains(
+            "bootstrap environment `dev` after seed: fixture-seed-dev-app-1: Up 1 second"
+        ),
+        "{failure}"
+    );
+    assert!(
+        failure.contains("data contents were not verified"),
+        "{failure}"
+    );
+
+    // A successful seed-only invocation also reports the still-running stack.
+    fs::remove_file(state.join("running")).expect("stop fake environment");
+    fs::write(
+        &manifest_path,
+        seed_only.replace("seed = [\"env:up\", \"seed:fail\"]", "seed = [\"env:up\"]"),
+    )
+    .expect("write no-start manifest");
+    let output = run_bootstrap_with_cwd(bootstrap_args(), root.clone()).expect("seed only");
+    assert!(state.join("running").exists(), "fake stack remains running");
+    assert!(
+        output.contains(
+            "bootstrap environment `dev` after seed: fixture-seed-dev-app-1: Up 1 second"
+        ),
+        "{output}"
+    );
+    assert!(
+        output.contains("data contents were not verified"),
+        "{output}"
+    );
+
+    let mut json_args = bootstrap_args();
+    json_args.output_json = true;
+    let json: serde_json::Value = serde_json::from_str(
+        &run_bootstrap_with_cwd(json_args, root.clone()).expect("seed-only json"),
+    )
+    .expect("parse bootstrap json");
+    assert!(json["warnings"].as_array().expect("warnings").iter().any(|warning| {
+        warning.as_str().is_some_and(|text| text.contains("bootstrap environment `dev` after seed: fixture-seed-dev-app-1: Up 1 second"))
+    }), "{json}");
+
     let after = fs::read_to_string(&order).expect("read order log");
     assert!(
         !after.lines().any(|line| line == "down"),

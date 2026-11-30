@@ -1,5 +1,6 @@
 use effigy_ui::steps::ProgressFrame;
 use std::cell::RefCell;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use effigy_bootstrap::{
@@ -29,14 +30,26 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
     args: BootstrapArgs,
     cwd: PathBuf,
 ) -> Result<String, RunnerError> {
-    let request = crate_resolve_bootstrap(
+    let interactive = effigy_ui::steps::interactive_prompt_allowed()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    let (seed_requested, start_requested, start_skip_reason) = phase_selection(
+        args.repo_url.is_some(),
+        interactive,
+        args.seed,
+        args.no_seed,
+        args.no_start,
+    );
+    let mut request = crate_resolve_bootstrap(
         &cwd,
         args.repo_url.as_deref(),
         args.path.as_deref(),
         args.branch.as_deref(),
-        !args.no_start,
+        start_requested,
     )
     .map_err(map_bootstrap_error)?;
+    request.seed_requested = seed_requested;
+    request.start_skip_reason = start_skip_reason;
 
     if args.plan {
         let plan = crate_plan_bootstrap(&request).map_err(map_bootstrap_error)?;
@@ -53,7 +66,7 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
     }
 
     let progress = RefCell::new(BootstrapProgressReporter::new(args.output_json));
-    let result = crate_execute_bootstrap(
+    let mut result = crate_execute_bootstrap(
         &request,
         |manifest_path| {
             // Bundle and catalog sources first: the composed manifest needs
@@ -73,8 +86,21 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
             Ok::<_, BootstrapError>(manifest.bootstrap)
         },
         |repo_root, selector, phase| {
-            run_bootstrap_selector(repo_root, selector, phase)
-                .map_err(|error| BootstrapError::task_invocation(error.to_string()))
+            run_bootstrap_selector(repo_root, selector, phase).map_err(|error| {
+                let mut message = error.to_string();
+                if matches!(phase, "bootstrap setup" | "bootstrap seed") {
+                    let label = if phase == "bootstrap seed" {
+                        "seed"
+                    } else {
+                        "setup"
+                    };
+                    for status in seed_container_status(repo_root, label) {
+                        message.push('\n');
+                        message.push_str(&status);
+                    }
+                }
+                BootstrapError::task_invocation(message)
+            })
         },
         |event| {
             progress.borrow_mut().handle(event);
@@ -83,10 +109,101 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
     )
     .map_err(map_bootstrap_error)?;
 
+    if !result.start_ran && (!result.seed_ran.is_empty() || !result.setup_ran.is_empty()) {
+        let phase = if result.seed_ran.is_empty() {
+            "setup"
+        } else {
+            "seed"
+        };
+        result
+            .warnings
+            .extend(seed_container_status(&result.request.destination, phase));
+    }
+
     Ok(with_source_update_notes(
         crate_render_bootstrap_result(&result, args.output_json),
         args.output_json,
     ))
+}
+
+/// Inventory the checkout's declared environments rather than stopping a
+/// stack that may also be in use by another session.
+fn seed_container_status(repo_root: &Path, phase: &str) -> Vec<String> {
+    use effigy_containers::exec::list_compose_containers_for_policy_including_stopped_with_timeout;
+    use std::time::Duration;
+
+    let manifest = match load_task_manifest(&repo_root.join(effigy_manifest::TASK_MANIFEST_FILE)) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            return vec![format!(
+                "bootstrap environment state unknown: cannot read manifest: {error}"
+            )]
+        }
+    };
+    let Some(containers) = manifest.containers else {
+        return if manifest.systems.is_some() {
+            vec![
+                "bootstrap environment state unknown: no named container inventory is declared"
+                    .to_owned(),
+            ]
+        } else {
+            Vec::new()
+        };
+    };
+    if containers.environments.is_empty() && manifest.systems.is_some() {
+        return vec![
+            "bootstrap environment state unknown: no named container inventory is declared"
+                .to_owned(),
+        ];
+    }
+    containers
+        .environments
+        .keys()
+        .map(|name| {
+            let detail = match effigy_containers::load_container_policy_for_inspection(
+                repo_root,
+                Some(name),
+            ) {
+                Ok(policy) => {
+                    match list_compose_containers_for_policy_including_stopped_with_timeout(
+                        repo_root,
+                        &policy,
+                        Duration::from_secs(5),
+                    ) {
+                        Ok(rows) if rows.is_empty() => "no containers found".to_owned(),
+                        Ok(rows) => rows
+                            .iter()
+                            .map(|row| format!("{}: {}", row.container_name, row.status))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        Err(error) => format!("inventory unknown: {error}"),
+                    }
+                }
+                Err(error) => format!("inventory unknown: {error}"),
+            };
+            format!(
+                "bootstrap environment `{name}` after {phase}: {detail}; data contents were not verified"
+            )
+        })
+        .collect()
+}
+
+fn phase_selection(
+    has_url: bool,
+    interactive: bool,
+    seed: bool,
+    no_seed: bool,
+    no_start: bool,
+) -> (bool, bool, Option<&'static str>) {
+    let seed_requested = !no_seed && (seed || (has_url && interactive));
+    let reason = if no_start {
+        Some("--no-start")
+    } else if !has_url && !interactive {
+        Some("non-interactive existing checkout")
+    } else {
+        None
+    };
+    (seed_requested, reason.is_none(), reason)
 }
 
 /// Bundle or catalog sources this Prepare refreshed, in the JSON envelope's
@@ -166,7 +283,7 @@ fn dispatch_bootstrap_entry(repo_root: &Path, selector: &str) -> Result<(), Runn
 /// Dispatch one `setup` or `start` entry through the same pipeline as
 /// `effigy <entry>`: environment, gateway, readiness, secrets and cleanup
 /// are the runner's, not bootstrap's.
-fn run_bootstrap_selector(
+pub(in crate::runner) fn run_bootstrap_selector(
     repo_root: &Path,
     selector: &str,
     phase: &str,
@@ -189,7 +306,11 @@ fn run_bootstrap_selector(
 
 pub(in crate::runner) fn bootstrap_runtime_session_context(phase: &str) -> RuntimeSessionContext {
     RuntimeSessionContext {
-        lease_refresh_policy: LeaseRefreshPolicy::SkipRefresh,
+        lease_refresh_policy: if phase == "bootstrap seed" {
+            LeaseRefreshPolicy::RefreshOnActivation
+        } else {
+            LeaseRefreshPolicy::SkipRefresh
+        },
         public_workspace_cleanup: if phase == "bootstrap start" {
             PublicWorkspaceCleanupOverride::ForceStopOnExit
         } else {
@@ -231,18 +352,15 @@ pub(in crate::runner) fn phase_progress(label: &str, awaiting: String) -> Progre
     })
 }
 
-/// One running phase: its live step, and the label it started with. A phase
-/// that never finishes ends as `✗ <label> failed`, so the label is kept apart
-/// from the frames the step draws while it runs.
+/// A running phase keeps its label even when interactive work has no spinner.
+/// An unfinished phase ends as `✗ <label> failed`.
 struct RunningPhase {
-    step: Step,
+    step: Option<Step>,
     label: String,
 }
 
-/// Draws bootstrap's phases as live steps: one spinner for the phase that is
-/// running, with its current action, the exact thing it waits on and elapsed
-/// time, and one line when it ends. `--json`, pipes and CI draw nothing, which
-/// is what the step sink decides.
+/// Draws live steps for checkout and setup; interactive phases use no spinner.
+/// `--json`, pipes and CI draw nothing, as decided by the step sink.
 struct BootstrapProgressReporter {
     running: Option<RunningPhase>,
     enabled: bool,
@@ -304,8 +422,14 @@ impl BootstrapProgressReporter {
             BootstrapProgressEvent::SetupTaskFinished { selector, .. } => {
                 self.finish(format!("setup complete ({selector})"));
             }
+            BootstrapProgressEvent::SeedTaskStarted { selector, .. } => {
+                self.start_interactive(format!("running seed {selector}"));
+            }
+            BootstrapProgressEvent::SeedTaskFinished { selector, .. } => {
+                self.finish(format!("seed complete ({selector})"));
+            }
             BootstrapProgressEvent::StartTaskStarted { selector, .. } => {
-                self.start(starting_label(&selector), task_awaiting(&selector));
+                self.start_interactive(starting_label(&selector));
             }
             BootstrapProgressEvent::StartTaskFinished { selector, .. } => {
                 self.finish(format!("start task complete ({selector})"));
@@ -318,14 +442,25 @@ impl BootstrapProgressReporter {
     fn start(&mut self, label: String, awaiting: String) {
         self.fail_unfinished();
         self.running = Some(RunningPhase {
-            step: effigy_ui::steps::live_step(phase_progress(&label, awaiting)),
+            step: Some(effigy_ui::steps::live_step(phase_progress(
+                &label, awaiting,
+            ))),
             label,
         });
     }
 
+    fn start_interactive(&mut self, label: String) {
+        self.fail_unfinished();
+        effigy_ui::steps::print_line(&label);
+        self.running = Some(RunningPhase { step: None, label });
+    }
+
     fn finish(&mut self, summary: String) {
         match self.running.take() {
-            Some(phase) => phase.step.succeed(&summary),
+            Some(RunningPhase {
+                step: Some(step), ..
+            }) => step.succeed(&summary),
+            Some(RunningPhase { step: None, .. }) => effigy_ui::steps::finish_line(true, &summary),
             None => self.note(summary),
         }
     }
@@ -333,8 +468,12 @@ impl BootstrapProgressReporter {
     /// A phase that has no spinner: its one line is the whole story.
     fn note(&mut self, summary: String) {
         match self.running.take() {
-            Some(phase) => phase.step.succeed(&summary),
-            None => effigy_ui::steps::finish_line(true, &summary),
+            Some(RunningPhase {
+                step: Some(step), ..
+            }) => step.succeed(&summary),
+            Some(RunningPhase { step: None, .. }) | None => {
+                effigy_ui::steps::finish_line(true, &summary)
+            }
         }
     }
 
@@ -343,7 +482,11 @@ impl BootstrapProgressReporter {
     /// from the terminal. The error the command returns carries the cause.
     fn fail_unfinished(&mut self) {
         if let Some(phase) = self.running.take() {
-            phase.step.fail(&format!("{} failed", phase.label));
+            let summary = format!("{} failed", phase.label);
+            match phase.step {
+                Some(step) => step.fail(&summary),
+                None => effigy_ui::steps::finish_line(false, &summary),
+            }
         }
     }
 }

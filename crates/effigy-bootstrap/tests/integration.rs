@@ -570,3 +570,27 @@ impl FileProtocolGuard {
         }
     }
 }
+
+#[test]
+fn bootstrap_runs_seed_entries_between_setup_and_start() {
+    let workspace = temp_dir("ordered-seed");
+    let root = workspace.join("checkout");
+    fs::create_dir_all(&root).expect("create checkout");
+    fs::write(
+        root.join("effigy.toml"),
+        "[bootstrap]\nsetup = [\"prepare\"]\nseed = [\"first\", \"second\"]\nstart = \"dev\"\n",
+    )
+    .expect("write manifest");
+    let mut request =
+        resolve_bootstrap_request(&workspace, None, Some(&root), None, true).expect("request");
+    request.seed_requested = true;
+    let result = run_bootstrap(&request).expect("bootstrap");
+    assert_eq!(
+        fs::read_to_string(workspace.join("selectors.txt")).expect("order"),
+        "prepare\nfirst\nsecond\ndev\n"
+    );
+    assert_eq!(result.seed_ran, ["first", "second"]);
+    let json: serde_json::Value =
+        serde_json::from_str(&render_bootstrap_result(&result, true)).expect("json");
+    assert_eq!(json["seed"]["ran"][1], "second");
+}

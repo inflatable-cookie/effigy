@@ -3,6 +3,14 @@
     "ManifestBootstrapConfig": {
       "additionalProperties": false,
       "properties": {
+        "seed": {
+          "default": [],
+          "description": "Ordered optional seeding selectors run after setup.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "setup": {
           "default": [],
           "description": "Ordered task selectors run after the checkout, its sources and its\nsubmodules are ready.",

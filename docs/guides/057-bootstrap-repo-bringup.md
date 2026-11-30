@@ -10,16 +10,17 @@ effigy bootstrap <git-url>
 Run inside an existing checkout with no URL, `effigy bootstrap` uses that
 checkout in place.
 
-`effigy bootstrap` does five things, in this order:
+`effigy bootstrap` does six things, in this order:
 
 1. clones the repo (or uses the existing checkout when no URL is given);
 2. materialises its pinned bundle, catalog and extra sources;
 3. initialises submodules when `[bootstrap] submodules = true`;
 4. runs the project's `setup` entries in order, each as `effigy <entry>` would;
-5. starts its `start` selector unless `--no-start` is passed.
+5. runs the ordered `seed` entries when selected;
+6. starts its `start` selector when selected.
 
 Everything else the old bootstrap did is gone. There is no child-repo clone, no
-dependency installer, no database-dump prompting, no fresh-session teardown and
+dependency installer, no fresh-session teardown and
 no per-invocation backend override. The ruling is Q-009, and each retired spelling
 refuses with its replacement.
 
@@ -33,7 +34,8 @@ refuses with its replacement.
 
 ```toml
 [bootstrap]
-setup = ["workspace:js:prepare", "db:seed:schema"]  # ordered entries, as typed after `effigy`
+setup = ["workspace:js:prepare"]                   # deterministic preparation
+seed = ["container data seed", "seed:legacy-mariadb"] # ordered first-time seeds
 start = "dev"                                       # one selector; --no-start skips it
 submodules = true                                   # recursive init at recorded commits
 
@@ -48,7 +50,8 @@ path = "../book"
   `secrets init`. Each one runs at the checkout through the same pipeline as
   `effigy <entry>`, so environment, gateway, readiness, secrets and cleanup
   behave identically. A task entry runs on the bootstrap surface.
-- `start` is one ordinary selector. A repo with no long-running process simply
+- `seed` is an ordered list dispatched like `setup`. Interactive URL onboarding runs it by default; existing checkouts and non-interactive sessions skip it unless `--seed` is passed. `--no-seed` always skips it.
+- `start` is one ordinary selector. URL onboarding starts it by default; non-interactive existing checkouts skip it. A repo with no long-running process simply
   omits it; bootstrap then stops after `setup`.
 - `submodules = true` runs one recursive init at the commits `.gitmodules`
   records. Omit it when the repo has no submodules.
@@ -102,12 +105,14 @@ effigy bootstrap
 ## CLI
 
 ```text
-effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--no-start] [--plan] [--json]
+effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--seed|--no-seed] [--no-start] [--plan] [--json]
 ```
 
 - `--path <DIR>`: use this destination instead of the URL-derived directory.
 - `--branch <NAME>`: clone or update this branch instead of the remote default.
   It requires a URL; an existing checkout is used exactly as it is.
+- `--seed`: run the seed entries even when they would otherwise be skipped.
+- `--no-seed`: skip the seed entries. These flags cannot be combined.
 - `--no-start`: run `setup`, skip `start`.
 - `--plan`: list the work, change nothing.
 - `--json`: return `effigy.bootstrap.v1` inside the normal command envelope.
@@ -138,22 +143,31 @@ no other submodule is moved either.
 
 ## First database seed
 
-A first seed is a repo task in `setup`, not a bootstrap flag:
+Keep first-time data imports separate from deterministic setup:
 
 ```toml
 [bootstrap]
-setup = ["container up --detach", "db:seed:schema"]
+setup = ["workspace:js:prepare"]
+seed = ["container data seed", "seed:legacy-mariadb"]
 start = "dev"
 ```
 
-The seed must run only once the environment it depends on reports ready. That is
-what the ordinary task pipeline guarantees: the seed declares the environment it
-needs, so environment bring-up and its readiness check complete before the seed
-body runs. `effigy test:focused -p effigy --lib -E 'test(bootstrap_seed_tests::)'`
-holds that proof against a fixture Compose project and a real readiness probe.
-A re-run must not reset existing data: keep the seed empty-only (schema seed,
-`INSERT ... WHERE NOT EXISTS`, and so on), because bootstrap never resets,
-stops or tears down an environment on its own.
+`container data seed` asks for dump paths for each declared `[data.targets.*]`,
+including multiple database engines. Follow it with any project-specific seed
+entries in the order they must run. Explicit `--seed` selects the phase in an
+agent session, but the data command still refuses to prompt without a human TTY;
+provide non-interactive inputs through a suitable task instead.
+
+Seeding may run again on a later bootstrap. Make automatic seed tasks safe to
+repeat, for example by applying schema or inserting data only when absent.
+`container data seed` resets and imports the selected data, so use it only when
+you intend to replace that data.
+
+After a setup or seed failure, or a `--no-start` run, bootstrap reports the
+observed status of the checkout’s declared containers and says that data
+contents were not verified. An unreadable inventory is reported as unknown.
+The observation does not stop a running environment; use the named container’s
+normal status and down commands when needed.
 
 ## Prerequisites
 
@@ -209,11 +223,12 @@ Text output shows the clone, the sources, submodules, `setup` and `start`.
   "destination_source": "explicit-path" | "cwd-default" | "existing-checkout",
   "branch": null,
   "manifest_found": true,
-  "plan": { "clone": {}, "sources": [], "submodules": false, "setup": [], "start": null, "start_requested": true },
+  "plan": { "clone": {}, "sources": [], "submodules": false, "setup": [], "seed": [], "seed_requested": false, "start": null, "start_requested": true, "start_skip_reason": null },
   "sources": [{ "name": "book", "git": "...", "rev": "...", "path": "...", "state": "cloned|present|drift|missing|not-checkout|remote-mismatch", "head": "...", "dirty": false }],
   "submodules": { "requested": true, "applied": false, "drift": [] },
   "setup": { "selectors": [], "ran": [] },
-  "start": { "requested": true, "selector": "dev", "ran": true },
+  "seed": { "requested": false, "selectors": [], "ran": [] },
+  "start": { "requested": true, "skip_reason": null, "selector": "dev", "ran": true },
   "warnings": []
 }
 ```
@@ -232,7 +247,7 @@ payload carries `plan` instead of the executed-only keys.
 | `[[bootstrap.children]]` | `[sources.<name>]` with `git`, `rev`/`rev_file`, `path` |
 | `effigy bootstrap children status` | `effigy doctor` (source drift) |
 | `effigy bootstrap deps sync` | a repo task selector in `[bootstrap].setup` |
-| `effigy bootstrap --db-seed <dump>` | a first-seed task in `[bootstrap].setup` |
+| `effigy bootstrap --db-seed <dump>` | `container data seed` in `[bootstrap].seed` |
 | `effigy bootstrap --fresh` + `bootstrap teardown` | named environments; `effigy container <name> down` |
 | `effigy bootstrap --backend <b>` | the declared environment plus the machine backend preference |
 | `effigy bootstrap --start` | start is the default |
