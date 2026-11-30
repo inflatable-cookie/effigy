@@ -158,6 +158,11 @@ entries in the order they must run. Explicit `--seed` selects the phase in an
 agent session, but the data command still refuses to prompt without a human TTY;
 provide non-interactive inputs through a suitable task instead.
 
+Seeding may run again on a later bootstrap. Make automatic seed tasks safe to
+repeat, for example by applying schema or inserting data only when absent.
+`container data seed` resets and imports the selected data, so use it only when
+you intend to replace that data.
+
 ## Prerequisites
 
 Bootstrap collects every missing prerequisite it can see and fails **once**,

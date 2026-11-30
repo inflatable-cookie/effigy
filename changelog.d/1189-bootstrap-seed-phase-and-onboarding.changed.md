@@ -1,1 +1,1 @@
-Bootstrap now separates deterministic setup from ordered first-time seeding, with interactive URL onboarding and explicit seed controls for existing checkouts.
+Bootstrap now separates deterministic setup from ordered first-time seeding, with interactive URL onboarding and explicit seed controls. Non-interactive runs in existing checkouts also skip the start selector by default.

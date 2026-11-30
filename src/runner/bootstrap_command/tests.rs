@@ -289,7 +289,7 @@ fn a_setup_step_that_never_finishes_ends_with_a_cross_naming_its_selector() {
 }
 
 #[test]
-fn a_start_step_does_not_run_a_spinner_over_the_task() {
+fn a_start_step_that_never_finishes_ends_with_a_cross_naming_its_selector() {
     let (_, lines) = effigy_ui::steps::capture_lines(|| {
         let mut reporter = BootstrapProgressReporter::new(false);
         reporter.handle(BootstrapProgressEvent::StartTaskStarted {
@@ -298,7 +298,20 @@ fn a_start_step_does_not_run_a_spinner_over_the_task() {
         });
         drop(reporter);
     });
-    assert_eq!(lines, vec!["✓ starting dev".to_owned()]);
+    assert_eq!(lines, vec!["✗ starting dev failed".to_owned()]);
+}
+
+#[test]
+fn a_seed_step_that_never_finishes_ends_with_a_cross_naming_its_selector() {
+    let (_, lines) = effigy_ui::steps::capture_lines(|| {
+        let mut reporter = BootstrapProgressReporter::new(false);
+        reporter.handle(BootstrapProgressEvent::SeedTaskStarted {
+            destination: PathBuf::from("app"),
+            selector: "seed:db".to_owned(),
+        });
+        drop(reporter);
+    });
+    assert_eq!(lines, vec!["✗ running seed seed:db failed".to_owned()]);
 }
 
 #[test]

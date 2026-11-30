@@ -331,6 +331,10 @@ mounts = ["./:/workspace"]
     crate::runner::test_support::migrate_declared_compose_files(&root);
 
     run_bootstrap_with_cwd(bootstrap_args(), root.clone()).expect("first bootstrap");
+    assert!(
+        state.join("running").is_file(),
+        "--no-start leaves the previously started environment running"
+    );
     let recorded = fs::read_to_string(&order).expect("read order log");
     let lines: Vec<&str> = recorded.lines().collect();
     let ready_at = lines
@@ -395,6 +399,14 @@ mounts = ["./:/workspace"]
         "start must not run after a failed seed"
     );
 
+    assert!(
+        state.join("running").is_file(),
+        "failed seed preserves the previously running environment"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("db.txt")).expect("data after failed seed"),
+        "seeded\nuser-row\n"
+    );
     let after = fs::read_to_string(&order).expect("read order log");
     assert!(
         !after.lines().any(|line| line == "down"),

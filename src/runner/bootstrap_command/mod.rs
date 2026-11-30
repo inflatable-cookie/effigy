@@ -266,18 +266,15 @@ pub(in crate::runner) fn phase_progress(label: &str, awaiting: String) -> Progre
     })
 }
 
-/// One running phase: its live step, and the label it started with. A phase
-/// that never finishes ends as `✗ <label> failed`, so the label is kept apart
-/// from the frames the step draws while it runs.
+/// A running phase keeps its label even when interactive work has no spinner.
+/// An unfinished phase ends as `✗ <label> failed`.
 struct RunningPhase {
-    step: Step,
+    step: Option<Step>,
     label: String,
 }
 
-/// Draws bootstrap's phases as live steps: one spinner for the phase that is
-/// running, with its current action, the exact thing it waits on and elapsed
-/// time, and one line when it ends. `--json`, pipes and CI draw nothing, which
-/// is what the step sink decides.
+/// Draws live steps for checkout and setup; interactive phases use no spinner.
+/// `--json`, pipes and CI draw nothing, as decided by the step sink.
 struct BootstrapProgressReporter {
     running: Option<RunningPhase>,
     enabled: bool,
@@ -340,13 +337,13 @@ impl BootstrapProgressReporter {
                 self.finish(format!("setup complete ({selector})"));
             }
             BootstrapProgressEvent::SeedTaskStarted { selector, .. } => {
-                self.note(format!("running seed {selector}"));
+                self.start_interactive(format!("running seed {selector}"));
             }
             BootstrapProgressEvent::SeedTaskFinished { selector, .. } => {
-                self.note(format!("seed complete ({selector})"));
+                self.finish(format!("seed complete ({selector})"));
             }
             BootstrapProgressEvent::StartTaskStarted { selector, .. } => {
-                self.note(starting_label(&selector));
+                self.start_interactive(starting_label(&selector));
             }
             BootstrapProgressEvent::StartTaskFinished { selector, .. } => {
                 self.finish(format!("start task complete ({selector})"));
@@ -359,14 +356,24 @@ impl BootstrapProgressReporter {
     fn start(&mut self, label: String, awaiting: String) {
         self.fail_unfinished();
         self.running = Some(RunningPhase {
-            step: effigy_ui::steps::live_step(phase_progress(&label, awaiting)),
+            step: Some(effigy_ui::steps::live_step(phase_progress(
+                &label, awaiting,
+            ))),
             label,
         });
     }
 
+    fn start_interactive(&mut self, label: String) {
+        self.fail_unfinished();
+        self.running = Some(RunningPhase { step: None, label });
+    }
+
     fn finish(&mut self, summary: String) {
         match self.running.take() {
-            Some(phase) => phase.step.succeed(&summary),
+            Some(RunningPhase {
+                step: Some(step), ..
+            }) => step.succeed(&summary),
+            Some(RunningPhase { step: None, .. }) => effigy_ui::steps::finish_line(true, &summary),
             None => self.note(summary),
         }
     }
@@ -374,8 +381,12 @@ impl BootstrapProgressReporter {
     /// A phase that has no spinner: its one line is the whole story.
     fn note(&mut self, summary: String) {
         match self.running.take() {
-            Some(phase) => phase.step.succeed(&summary),
-            None => effigy_ui::steps::finish_line(true, &summary),
+            Some(RunningPhase {
+                step: Some(step), ..
+            }) => step.succeed(&summary),
+            Some(RunningPhase { step: None, .. }) | None => {
+                effigy_ui::steps::finish_line(true, &summary)
+            }
         }
     }
 
@@ -384,7 +395,11 @@ impl BootstrapProgressReporter {
     /// from the terminal. The error the command returns carries the cause.
     fn fail_unfinished(&mut self) {
         if let Some(phase) = self.running.take() {
-            phase.step.fail(&format!("{} failed", phase.label));
+            let summary = format!("{} failed", phase.label);
+            match phase.step {
+                Some(step) => step.fail(&summary),
+                None => effigy_ui::steps::finish_line(false, &summary),
+            }
         }
     }
 }
