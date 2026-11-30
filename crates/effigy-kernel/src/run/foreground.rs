@@ -151,7 +151,7 @@ impl ForegroundRun {
             &inv.spec().task,
             ancestor_owners.is_empty(),
         );
-        let guard = MemoryGuard::start(
+        let mut guard = MemoryGuard::start(
             &mut gate,
             crate::supervise::memory::MemoryStart {
                 executable: &plan.executable,
@@ -168,6 +168,7 @@ impl ForegroundRun {
                     .map(|deadline| deadline.ceiling_nanos()),
             },
         )?;
+        guard.expect_terminal_record();
         let boot = crate::ident::boot_identity()
             .verified()
             .map(|boot| boot.as_str().to_owned())
@@ -353,14 +354,12 @@ impl ForegroundRun {
             self.truncated = true;
             effigy_core::run_deadline::note_settlement_incomplete();
         }
-        // Always attempt the guard's positive close, bounded by the cleanup
-        // context (which the run deadline already caps). An error leaves the
-        // guard field for `settle` to abandon without a second wait;
-        // a successful close is the only case where the guard is taken.
+        // Finish sentinel cleanup first, but keep its gates until the terminal
+        // row is committed. If the owner dies in that interval, the sentinel
+        // still owns custody and can write the interrupted record.
         if let Some(guard) = self.guard.as_mut() {
-            guard.close(cleanup)?;
+            guard.finish(cleanup)?;
         }
-        self.guard.take();
         let Scope::Checkout(checkout) = self.record.incarnation().owner.scope() else {
             unreachable!("foreground admission requires a checkout");
         };
@@ -384,17 +383,30 @@ impl ForegroundRun {
             cleanup: if incomplete { "incomplete" } else { "complete" }.to_owned(),
             closed_at_ms: crate::store::wall_ms(),
         };
-        if let Err(error) = terminal::record(
+        let terminal_recorded = match terminal::record(
             &cleanup.operation().effects().expect("cleanup has effects"),
             &self.root,
             &record,
         ) {
-            outcome.add_warning(crate::outcome::Warning {
-                code: "terminal_record".into(),
-                message: format!("could not record foreground outcome: {error}"),
-            });
+            Ok(()) => true,
+            Err(error) => {
+                outcome.add_warning(crate::outcome::Warning {
+                    code: "terminal_record".into(),
+                    message: format!("could not record foreground outcome: {error}"),
+                });
+                if let Some(mut guard) = self.guard.take() {
+                    guard.abandon();
+                }
+                false
+            }
+        };
+        if terminal_recorded {
+            if let Some(guard) = self.guard.as_mut() {
+                guard.commit_terminal_record(cleanup)?;
+            }
+            self.guard.take();
         }
-        if effects_complete && descendants_closed {
+        if terminal_recorded && effects_complete && descendants_closed {
             self._gate.release_closed_custody();
             if let Some(completion) = &self.completion {
                 *completion
@@ -424,7 +436,7 @@ impl Drop for ForegroundRun {
                     .stop(&cleanup);
             }
             if let Some(mut guard) = self.guard.take() {
-                let _ = guard.close(&cleanup);
+                guard.abandon();
             }
         }
     }

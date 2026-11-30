@@ -368,10 +368,12 @@ upgrade a parked `unknown`/`incomplete` row to `interrupted`/`complete`
 after proving closure. The guard writes `released`/`complete` when it
 honours a verified explicit release. Other existing terminal rows are kept.
 Every clean guard close sends `Finish`, even when the run retained no
-interpolation files. That marker distinguishes normal input EOF from owner
-death. EOF before `Finish` is not itself an owner-death observation: the guard
-retries the exact owner identity within its deadline and checks it again after
-descendant settlement before releasing gates and writing the owner-death row.
+interpolation files. The owner then writes the terminal row and sends a
+separate terminal-commit marker; the sentinel keeps its gates until that
+marker. EOF before terminal commit is not itself an owner-death observation,
+whether it arrives before or after `Finish`: the guard retries the exact owner
+identity within its deadline and checks it again after descendant settlement
+before releasing gates and writing the owner-death row.
 
 The row carries neither PID, PGID nor start identity. `run status <id>`
 reports it with `evidence_source: "foreground-terminal-record.v1"`.
