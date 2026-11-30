@@ -10,7 +10,6 @@ description = "Shared TUI core and terminal-text primitives for Effigy"
 anstream = "1"
 anstyle = "1"
 crossterm = "0.29"
-effigy-cli = { path = "../effigy-cli" }
 effigy-core = { path = "../effigy-core" }
 effigy-process = { path = "../effigy-process" }
 effigy-ui = { path = "../effigy-ui" }
