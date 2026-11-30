@@ -432,33 +432,32 @@ fn stage_generated_runtime_files(
     let json_path = dir.join("runtime.json");
     let env_bytes = render_runtime_env_file(&runtime.env);
     let json_bytes = render_runtime_json_file(&runtime.env);
-    // The env file's previous bytes. A file that cannot be read before the stage
-    // has no known generation to return to, so the stage stops here.
-    let previous_env = match std::fs::read(&env_path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(RunnerError::task_invocation(format!(
-                "backup secret runtime file: {error}"
-            )))
-        }
-    };
+    // Both files' previous bytes. A file that cannot be read before the stage has
+    // no known generation to return to, so the stage stops before writing.
+    let previous_env = read_previous(&env_path)?;
+    let previous_json = read_previous(&json_path)?;
     // A publish error can come after the rename, when only the directory sync
-    // failed. The kernel replaces a file whole, so a readable file either holds
-    // the new bytes or the previous generation; an unreadable one is neither.
+    // failed, so each file's readback decides. The kernel replaces a file whole:
+    // a readable file either holds the new bytes or the previous generation.
     let env_result = record_file::publish_private(&env_path, env_bytes.as_bytes());
     if let Err(error) = &env_result {
         match content(&env_path, env_bytes.as_bytes()) {
             Content::Matches => {}
+            // Nothing has changed: the env is the previous generation and the json
+            // was not written.
             Content::Differs => {
                 return Err(RunnerError::task_invocation(format!(
                     "publish secret runtime env: {error}"
                 )))
             }
+            // The env may have landed, and the json is not written, so the env goes
+            // back to its previous bytes rather than being left as an unknown state.
             Content::Unreadable => {
+                let restored = restore_file(&env_path, previous_env.as_deref());
                 return Err(RunnerError::task_invocation(format!(
-                    "publish secret runtime env: {error}; its state could not be read, so runtime.json was not written"
-                )))
+                    "publish secret runtime env: {error}; its state could not be read; {}",
+                    restore_outcome("env", restored)
+                )));
             }
         }
     }
@@ -466,21 +465,25 @@ fn stage_generated_runtime_files(
     if let Err(error) = &json_result {
         match content(&json_path, json_bytes.as_bytes()) {
             Content::Matches => {}
+            // The json is still the previous generation, so the env goes back to it.
             Content::Differs => {
-                // The json is still the previous generation, so the env goes back to it.
-                return Err(RunnerError::task_invocation(
-                    match restore_env(&env_path, previous_env.as_deref()) {
-                        Ok(()) => format!("publish secret runtime json: {error}"),
-                        Err(detail) => {
-                            format!("publish secret runtime json: {error}; restore env: {detail}")
-                        }
-                    },
-                ));
-            }
-            Content::Unreadable => {
+                let restored = restore_file(&env_path, previous_env.as_deref());
                 return Err(RunnerError::task_invocation(format!(
-                    "publish secret runtime json: {error}; its state could not be read, so runtime.env was left as published and the pair needs a fresh stage"
-                )))
+                    "publish secret runtime json: {error}; {}",
+                    restore_outcome("env", restored)
+                )));
+            }
+            // Neither generation can be claimed for the json, and the env may already
+            // be new. Both files go back to their previous bytes; each restore is a
+            // whole-file replace, so it lands the old bytes or reports that it did not.
+            Content::Unreadable => {
+                let env_restored = restore_file(&env_path, previous_env.as_deref());
+                let json_restored = restore_file(&json_path, previous_json.as_deref());
+                return Err(RunnerError::task_invocation(format!(
+                    "publish secret runtime json: {error}; its state could not be read; {}; {}",
+                    restore_outcome("env", env_restored),
+                    restore_outcome("json", json_restored)
+                )));
             }
         }
     }
@@ -525,10 +528,22 @@ fn content(path: &Path, expected: &[u8]) -> Content {
     }
 }
 
-/// Put the env file back to its previous bytes, or remove it when there were
-/// none. A restore that reported an error still counts when the file already
-/// holds the restored state; an unreadable file counts as neither.
-fn restore_env(path: &Path, previous: Option<&[u8]>) -> Result<(), String> {
+/// A file's bytes before the stage, or `None` when it was absent. A file that
+/// cannot be read has no generation to return to, so the stage refuses to start.
+fn read_previous(path: &Path) -> Result<Option<Vec<u8>>, RunnerError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(RunnerError::task_invocation(format!(
+            "backup secret runtime file: {error}"
+        ))),
+    }
+}
+
+/// Put a file back to its previous bytes, or remove it when there were none. A
+/// restore that reported an error still counts when the file already holds the
+/// restored state; an unreadable file counts as neither.
+fn restore_file(path: &Path, previous: Option<&[u8]>) -> Result<(), String> {
     let result = match previous {
         Some(bytes) => record_file::publish_private(path, bytes),
         None => record_file::remove(path),
@@ -548,8 +563,16 @@ fn restore_env(path: &Path, previous: Option<&[u8]>) -> Result<(), String> {
         Content::Matches => Ok(()),
         Content::Differs => Err(error.to_string()),
         Content::Unreadable => Err(format!(
-            "{error}; its state could not be read, so runtime.env may hold the new generation"
+            "{error}; its state could not be read, so the file may hold the new generation"
         )),
+    }
+}
+
+/// One restore's outcome, phrased for the stage's error.
+fn restore_outcome(label: &str, restored: Result<(), String>) -> String {
+    match restored {
+        Ok(()) => format!("the previous runtime.{label} was restored"),
+        Err(detail) => format!("restore {label}: {detail}"),
     }
 }
 
@@ -1073,13 +1096,14 @@ mod tests {
         fs::remove_dir_all(fresh).expect("fixture cleanup");
     }
 
-    /// A file whose state cannot be read after a failed publish is neither the
-    /// new nor the previous generation, so the stage must not roll the other
-    /// file back on its say-so. The hook revokes read access at the crossing
-    /// where the file has landed and its sync fails, so the readback is unreadable.
+    /// A pair whose state cannot be read back is never left mixed. When the json's
+    /// readback is unreadable, the env may be new and the json's state is unknown,
+    /// so both files go back to their previous bytes. When the env's readback is
+    /// unreadable before the json is written, the env goes back. Each hook revokes
+    /// read access at the crossing where a file has landed and its sync fails.
     #[cfg(feature = "fault-injection")]
     #[test]
-    fn a_runtime_file_that_cannot_be_read_back_is_never_taken_for_the_previous_generation() {
+    fn a_runtime_pair_whose_state_cannot_be_read_back_is_restored() {
         use std::os::unix::fs::PermissionsExt;
         let root = temp_repo("staged-runtime-unreadable");
         let policy = test_runtime_files_policy();
@@ -1094,8 +1118,8 @@ mod tests {
         let read = |path: &Path| fs::read_to_string(path).expect("runtime file");
         super::stage_container_secret_runtime(&root, &policy, &runtime("first")).expect("first");
 
-        // The json lands and its sync fails; its readback is unreadable. Rolling
-        // the env back would mix generations, so the stage reports the state.
+        // The json lands and its sync fails; its readback is unreadable. The env is
+        // new, so the stage restores both files to the first generation.
         let json_to_lock = json.clone();
         let mut syncs = 0usize;
         let hook = move |name: &'static str| -> std::io::Result<()> {
@@ -1117,11 +1141,29 @@ mod tests {
         fs::set_permissions(&json, fs::Permissions::from_mode(0o600)).expect("readable again");
         let error = failed.expect_err("an unverifiable json fails the stage");
         assert!(error.to_string().contains("could not be read"), "{error}");
-        assert!(read(&env).contains("second"), "the env was not rolled back");
-        assert!(read(&json).contains("second"));
+        assert!(
+            error
+                .to_string()
+                .contains("the previous runtime.env was restored"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("the previous runtime.json was restored"),
+            "{error}"
+        );
+        assert!(
+            read(&env).contains("first"),
+            "the env is the first generation"
+        );
+        assert!(
+            read(&json).contains("first"),
+            "the json is the first generation"
+        );
 
-        // The env lands and its sync fails; its readback is unreadable. The json
-        // was not written, so the pair is reported, not claimed as the old one.
+        // The env lands and its sync fails; its readback is unreadable. The json was
+        // not written, so the env goes back and the pair stays the first generation.
         let env_to_lock = env.clone();
         let mut syncs = 0usize;
         let hook = move |name: &'static str| -> std::io::Result<()> {
@@ -1139,12 +1181,18 @@ mod tests {
         });
         fs::set_permissions(&env, fs::Permissions::from_mode(0o600)).expect("readable again");
         let error = failed.expect_err("an unverifiable env fails the stage");
+        assert!(error.to_string().contains("could not be read"), "{error}");
         assert!(
-            error.to_string().contains("runtime.json was not written"),
+            error
+                .to_string()
+                .contains("the previous runtime.env was restored"),
             "{error}"
         );
-        assert!(read(&env).contains("third"));
-        assert!(read(&json).contains("second"), "the json was not written");
+        assert!(
+            read(&env).contains("first"),
+            "the env went back to its previous bytes"
+        );
+        assert!(read(&json).contains("first"), "the json was never written");
         fs::remove_dir_all(root).expect("fixture cleanup");
     }
 
