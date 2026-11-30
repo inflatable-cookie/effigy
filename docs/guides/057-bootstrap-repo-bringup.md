@@ -163,6 +163,12 @@ repeat, for example by applying schema or inserting data only when absent.
 `container data seed` resets and imports the selected data, so use it only when
 you intend to replace that data.
 
+After a setup or seed failure, or a `--no-start` run, bootstrap reports the
+observed status of the checkout’s declared containers and says that data
+contents were not verified. An unreadable inventory is reported as unknown.
+The observation does not stop a running environment; use the named container’s
+normal status and down commands when needed.
+
 ## Prerequisites
 
 Bootstrap collects every missing prerequisite it can see and fails **once**,

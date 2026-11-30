@@ -252,6 +252,13 @@ if !result["success"] { throw("seed failed"); }
 "#,
     )
     .expect("write seed script");
+    fs::write(
+        root.join("scripts/fail.rhai"),
+        r#"let result = container::exec("dev", ["sh", "-c", "printf attempted > failed-seed.txt; exit 7"]);
+if !result["success"] { throw("container seed exit code: " + result["status"]); }
+"#,
+    )
+    .expect("write failing container seed");
     let order = root.join("order.log");
     fs::write(&order, "").expect("create order log");
     let db_ready = state.join("db-ready");
@@ -296,8 +303,7 @@ start = "verify:start"
 run = "test -f db.txt && printf verified > start.txt"
 
 [tasks."seed:fail"]
-run_in = "container"
-run = "exit 7"
+run = [{{ rhai = "scripts/fail.rhai" }}]
 
 [tasks."env:up"]
 run = [{{ rhai = "scripts/env-up.rhai" }}]
@@ -393,7 +399,16 @@ mounts = ["./:/workspace"]
     );
     fs::remove_file(root.join("start.txt")).expect("remove start marker");
     let error = run(&request, true).expect_err("failing seed stops bootstrap");
-    assert!(error.to_string().contains("seed:fail"), "{error}");
+    let failure = error.to_string();
+    assert!(failure.contains("seed:fail"), "{failure}");
+    assert!(
+        failure.contains("container seed exit code: 7"),
+        "expected exit 7: {failure}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("failed-seed.txt")).expect("failing seed ran"),
+        "attempted"
+    );
     assert!(
         !root.join("start.txt").exists(),
         "start must not run after a failed seed"
@@ -407,6 +422,70 @@ mounts = ["./:/workspace"]
         fs::read_to_string(root.join("db.txt")).expect("data after failed seed"),
         "seeded\nuser-row\n"
     );
+    // An environment brought up by seed is reported even if a later seed fails.
+    let manifest_path = root.join("effigy.toml");
+    let original = fs::read_to_string(&manifest_path).expect("read manifest");
+    let seed_only = original
+        .replace("setup = [\"env:up\"]", "setup = []")
+        .replace("seed = [\"db:seed\"]", "seed = [\"env:up\", \"seed:fail\"]");
+    fs::write(&manifest_path, &seed_only).expect("write seed-only manifest");
+    fs::remove_file(state.join("running")).expect("stop fake environment");
+    fs::remove_file(root.join("db.txt")).expect("remove seeded data");
+    fs::remove_file(root.join("failed-seed.txt")).expect("remove failure marker");
+    let failure = run_bootstrap_with_cwd(bootstrap_args(), root.clone())
+        .expect_err("seed failure")
+        .to_string();
+    assert!(
+        failure.contains("container seed exit code: 7"),
+        "expected exit 7: {failure}"
+    );
+    assert!(
+        root.join("failed-seed.txt").exists(),
+        "failing seed must execute"
+    );
+    assert!(state.join("running").exists(), "fake stack remains running");
+    assert!(!root.join("db.txt").exists(), "fixture remains unseeded");
+    assert!(
+        failure.contains(
+            "bootstrap environment `dev` after seed: fixture-seed-dev-app-1: Up 1 second"
+        ),
+        "{failure}"
+    );
+    assert!(
+        failure.contains("data contents were not verified"),
+        "{failure}"
+    );
+
+    // A successful seed-only invocation also reports the still-running stack.
+    fs::remove_file(state.join("running")).expect("stop fake environment");
+    fs::write(
+        &manifest_path,
+        seed_only.replace("seed = [\"env:up\", \"seed:fail\"]", "seed = [\"env:up\"]"),
+    )
+    .expect("write no-start manifest");
+    let output = run_bootstrap_with_cwd(bootstrap_args(), root.clone()).expect("seed only");
+    assert!(state.join("running").exists(), "fake stack remains running");
+    assert!(
+        output.contains(
+            "bootstrap environment `dev` after seed: fixture-seed-dev-app-1: Up 1 second"
+        ),
+        "{output}"
+    );
+    assert!(
+        output.contains("data contents were not verified"),
+        "{output}"
+    );
+
+    let mut json_args = bootstrap_args();
+    json_args.output_json = true;
+    let json: serde_json::Value = serde_json::from_str(
+        &run_bootstrap_with_cwd(json_args, root.clone()).expect("seed-only json"),
+    )
+    .expect("parse bootstrap json");
+    assert!(json["warnings"].as_array().expect("warnings").iter().any(|warning| {
+        warning.as_str().is_some_and(|text| text.contains("bootstrap environment `dev` after seed: fixture-seed-dev-app-1: Up 1 second"))
+    }), "{json}");
+
     let after = fs::read_to_string(&order).expect("read order log");
     assert!(
         !after.lines().any(|line| line == "down"),

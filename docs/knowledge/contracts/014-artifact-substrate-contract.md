@@ -189,6 +189,9 @@ data target on an interactive terminal. The phase runs by default for interactiv
 URL onboarding, and otherwise requires `--seed`; `--no-seed` skips it. Its
 `effigy.bootstrap.v1` plan carries `seed` and `seed_requested`, while the
 executed payload carries `seed.requested`, `seed.selectors` and `seed.ran`.
+After setup or seed fails, or a no-start run executes either phase, bootstrap
+reports each declared container’s observed inventory (or an unknown result)
+and does not claim that the data contents have been verified.
 - `container data dump --db-dump <target>=<artifact-destination>`
 
 For seed operations, local files and OCI artifacts must resolve to the same

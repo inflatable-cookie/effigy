@@ -473,6 +473,45 @@ default = "dev"
     }
 
     #[test]
+    fn bootstrap_container_seed_with_explicit_workspace_routes_to_its_container() {
+        let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
+        let containers = containers_toml(
+            r#"
+[containers.web]
+primary_service = "app"
+"#,
+        );
+        let systems = systems_toml(
+            r#"
+[systems.seed]
+default_workspace = "app"
+
+[systems.seed.workspaces.app]
+container = "web"
+"#,
+        );
+        let task = ManifestTask {
+            run_in: Some(ManifestTaskRunIn::Container),
+            system: Some("seed".to_owned()),
+            workspace: Some("app".to_owned()),
+            ..Default::default()
+        };
+        let routed = route_standard_task_execution(
+            "seed:fail",
+            None,
+            &task,
+            Some(&systems),
+            Some(&containers),
+            |_| Ok(true),
+        )
+        .expect("route bound bootstrap seed task");
+        assert_eq!(
+            routed_container_target(&routed.decision),
+            Some(("web", "app"))
+        );
+    }
+
+    #[test]
     fn container_override_requires_container_target() {
         let _env = EnvGuard::set_many(&[("EFFIGY_INTERNAL_CONTAINER_HANDOFF", None)]);
         let mut task = manifest_task();
