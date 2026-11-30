@@ -674,6 +674,18 @@ impl DirFd {
         }
         Ok(dir)
     }
+    /// Reuse a verified directory for unprivileged setup-owner checks in tests.
+    ///
+    /// This bypasses `open_setup`'s authority and home-owner checks. It exists
+    /// only with `test-support` so tests can exercise the real foreign-owner
+    /// refusal without changing file ownership or running as root.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_setup_uid_for_test(&self, uid: u32) -> Self {
+        let mut dir = self.clone();
+        dir.setup_uid = Some(uid);
+        dir
+    }
     /// Descriptor-relative descendants never canonicalize a mutable child.
     pub fn setup_child(&self, name: &FileName) -> Result<Option<Self>, FsError> {
         if self.setup_uid.is_none() {
@@ -753,7 +765,7 @@ impl DirFd {
         path: &Path,
     ) -> Result<(), FsError> {
         if let Some(uid) = self.setup_uid {
-            if stat.st_uid != 0 && stat.st_uid != uid {
+            if !setup_owner_matches(stat.st_uid, uid) {
                 return Err(FsError::untrusted(path, "foreign setup owner"));
             }
             // Preserve the normal type/mode/link policy after checking the
@@ -1171,6 +1183,10 @@ pub(crate) fn operator_uid() -> u32 {
     }
     // SAFETY: geteuid has no arguments or preconditions.
     unsafe { libc::geteuid() }
+}
+/// Whether a setup entry belongs to root or to the requested operator UID.
+pub(crate) fn setup_owner_matches(owner_uid: u32, target_uid: u32) -> bool {
+    owner_uid == 0 || owner_uid == target_uid
 }
 pub(crate) fn check(
     stat: &libc::stat,
