@@ -1,10 +1,12 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use effigy_containers::record_file;
 use effigy_containers::ContainerAction;
 use effigy_containers::EffectiveContainerPolicy;
 use effigy_core::shell::shell_quote;
 use effigy_env::secret::SecretString;
+use effigy_kernel::root::StateRoot;
 use effigy_manifest::{
     ManifestContainerSecretDelivery, ManifestSecretKeyConfig, ManifestSecretTarget,
     ManifestSecretsBackend,
@@ -84,7 +86,8 @@ pub(in crate::runner) fn compose_env(
 /// An absent record predates delivery tracking and must be reconciled if this
 /// run can deliver secrets. Persist only after Compose succeeds.
 pub(in crate::runner) struct ComposeDelivery {
-    path: PathBuf,
+    root: &'static StateRoot,
+    name: String,
     fingerprint: String,
     pub recreate: bool,
 }
@@ -119,7 +122,8 @@ impl ComposeDelivery {
         let id = Sha256::digest(format!("{}\0{}", policy.profile, policy.project_name).as_bytes());
         let root = crate::runner::task_engine::checkout_effects_root(repo_root)?;
         let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
-        let path = root.path().join(format!("compose-secrets-{id}"));
+        let name = format!("compose-secrets-{id}");
+        let path = root.path().join(&name);
         let previous = match std::fs::read_to_string(&path) {
             Ok(value) => Some(value),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -131,23 +135,24 @@ impl ComposeDelivery {
         };
         let recreate = previous.as_deref().unwrap_or("none") != fingerprint;
         Ok(Some(Self {
-            path,
+            root,
+            name,
             fingerprint,
             recreate,
         }))
     }
 
     pub(in crate::runner) fn record(self) -> Result<(), RunnerError> {
-        let temporary = self
-            .path
-            .with_extension(format!("tmp-{}", std::process::id()));
-        std::fs::write(&temporary, &self.fingerprint)
-            .and_then(|()| std::fs::rename(&temporary, &self.path))
-            .map_err(|error| {
-                RunnerError::task_invocation(format!(
-                    "cannot record container secret delivery state: {error}"
-                ))
-            })
+        effigy_containers::record_file::publish_in_state(
+            self.root,
+            &self.name,
+            self.fingerprint.as_bytes(),
+        )
+        .map_err(|error| {
+            RunnerError::task_invocation(format!(
+                "cannot record container secret delivery state: {error}"
+            ))
+        })
     }
 }
 
@@ -381,7 +386,6 @@ fn stage_generated_runtime_files(
     policy: &EffectiveContainerPolicy,
     runtime: &ResolvedContainerSecretRuntime,
 ) -> Result<(), RunnerError> {
-    use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let dir = repo_root.join(".effigy/runtime/secrets").join(&policy.name);
     let existing_directory = dir.is_dir();
@@ -400,37 +404,14 @@ fn stage_generated_runtime_files(
     })?;
     // The non-secret project identity lets retirement find this directory even
     // after the environment declaration has been removed.
-    let mut identity = tempfile::NamedTempFile::new_in(&dir).map_err(|e| {
-        RunnerError::task_invocation(format!("create secret runtime identity: {e}"))
-    })?;
-    identity
-        .write_all(policy.project_name.as_bytes())
-        .map_err(|e| RunnerError::task_invocation(format!("write secret runtime identity: {e}")))?;
-    identity.persist(dir.join(".project")).map_err(|e| {
-        RunnerError::task_invocation(format!("publish secret runtime identity: {e}"))
-    })?;
+    record_file::publish_private(&dir.join(".project"), policy.project_name.as_bytes()).map_err(
+        |e| RunnerError::task_invocation(format!("publish secret runtime identity: {e}")),
+    )?;
     if !writes_runtime_secret_files(runtime) {
         return Ok(());
     }
     let previous = std::fs::read_to_string(dir.join("runtime.json")).ok();
     let changed = changed_runtime_secret_keys(previous.as_deref(), runtime);
-    // Prepare both files before replacing either, then retain a hard link to
-    // the first original so a failed second rename can restore it.
-    let prepare = |contents: &str| -> Result<tempfile::NamedTempFile, RunnerError> {
-        let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| {
-            RunnerError::task_invocation(format!("create secret runtime file: {e}"))
-        })?;
-        file.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| {
-                RunnerError::task_invocation(format!("protect secret runtime file: {e}"))
-            })?;
-        file.write_all(contents.as_bytes())
-            .map_err(|e| RunnerError::task_invocation(format!("write secret runtime file: {e}")))?;
-        Ok(file)
-    };
-    let env_file = prepare(&render_runtime_env_file(&runtime.env))?;
-    let json_file = prepare(&render_runtime_json_file(&runtime.env))?;
     for name in ["runtime.env", "runtime.json"] {
         match std::fs::symlink_metadata(dir.join(name)) {
             Ok(meta) if !meta.is_file() => {
@@ -448,31 +429,72 @@ fn stage_generated_runtime_files(
         }
     }
     let env_path = dir.join("runtime.env");
-    let backup = if env_path.exists() {
-        let backup = tempfile::NamedTempFile::new_in(&dir)
-            .map_err(|e| RunnerError::task_invocation(format!("reserve secret backup: {e}")))?;
-        std::fs::remove_file(backup.path())
-            .and_then(|()| std::fs::hard_link(&env_path, backup.path()))
-            .map_err(|e| {
-                RunnerError::task_invocation(format!("backup secret runtime file: {e}"))
-            })?;
-        Some(backup)
-    } else {
-        None
-    };
-    env_file
-        .persist(&env_path)
-        .map_err(|e| RunnerError::task_invocation(format!("publish secret runtime env: {e}")))?;
-    if let Err(error) = json_file.persist(dir.join("runtime.json")) {
-        let restore = match backup {
-            Some(backup) => std::fs::rename(backup.path(), &env_path),
-            None => std::fs::remove_file(&env_path),
-        };
-        if let Err(restore_error) = restore {
-            return Err(RunnerError::task_invocation(format!(
-                "publish secret runtime json: {error}; restore env: {restore_error}"
-            )));
+    let json_path = dir.join("runtime.json");
+    let env_bytes = render_runtime_env_file(&runtime.env);
+    let json_bytes = render_runtime_json_file(&runtime.env);
+    // Both files' previous bytes. A file that cannot be read before the stage has
+    // no known generation to return to, so the stage stops before writing.
+    let previous_env = read_previous(&env_path)?;
+    let previous_json = read_previous(&json_path)?;
+    // A publish error can come after the rename, when only the directory sync
+    // failed, so each file's readback decides. The kernel replaces a file whole:
+    // a readable file either holds the new bytes or the previous generation.
+    let env_result = record_file::publish_private(&env_path, env_bytes.as_bytes());
+    if let Err(error) = &env_result {
+        match content(&env_path, env_bytes.as_bytes()) {
+            Content::Matches => {}
+            // Nothing has changed: the env is the previous generation and the json
+            // was not written.
+            Content::Differs => {
+                return Err(RunnerError::task_invocation(format!(
+                    "publish secret runtime env: {error}"
+                )))
+            }
+            // The env may have landed, and the json is not written, so the env goes
+            // back to its previous bytes rather than being left as an unknown state.
+            Content::Unreadable => {
+                let restored = restore_file(&env_path, previous_env.as_deref());
+                return Err(RunnerError::task_invocation(format!(
+                    "publish secret runtime env: {error}; its state could not be read; {}",
+                    restore_outcome("env", restored)
+                )));
+            }
         }
+    }
+    let json_result = record_file::publish_private(&json_path, json_bytes.as_bytes());
+    if let Err(error) = &json_result {
+        match content(&json_path, json_bytes.as_bytes()) {
+            Content::Matches => {}
+            // The json is still the previous generation, so the env goes back to it.
+            Content::Differs => {
+                let restored = restore_file(&env_path, previous_env.as_deref());
+                return Err(RunnerError::task_invocation(format!(
+                    "publish secret runtime json: {error}; {}",
+                    restore_outcome("env", restored)
+                )));
+            }
+            // Neither generation can be claimed for the json, and the env may already
+            // be new. Both files go back to their previous bytes; each restore is a
+            // whole-file replace, so it lands the old bytes or reports that it did not.
+            Content::Unreadable => {
+                let env_restored = restore_file(&env_path, previous_env.as_deref());
+                let json_restored = restore_file(&json_path, previous_json.as_deref());
+                return Err(RunnerError::task_invocation(format!(
+                    "publish secret runtime json: {error}; its state could not be read; {}; {}",
+                    restore_outcome("env", env_restored),
+                    restore_outcome("json", json_restored)
+                )));
+            }
+        }
+    }
+    // Both files now hold the new generation. A reported error only means the
+    // rename may not be durable, so it still fails the stage; the pair stays whole.
+    if let Err(error) = env_result {
+        return Err(RunnerError::task_invocation(format!(
+            "publish secret runtime env: {error}"
+        )));
+    }
+    if let Err(error) = json_result {
         return Err(RunnerError::task_invocation(format!(
             "publish secret runtime json: {error}"
         )));
@@ -485,6 +507,73 @@ fn stage_generated_runtime_files(
         }
     }
     Ok(())
+}
+
+/// What a file holds against the bytes a publish or restore expected.
+enum Content {
+    Matches,
+    /// Readable and different. The kernel replaces a file whole, so this is the
+    /// previous generation.
+    Differs,
+    /// Not readable, so neither generation can be claimed.
+    Unreadable,
+}
+
+fn content(path: &Path, expected: &[u8]) -> Content {
+    match std::fs::read(path) {
+        Ok(now) if now == expected => Content::Matches,
+        Ok(_) => Content::Differs,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Content::Differs,
+        Err(_) => Content::Unreadable,
+    }
+}
+
+/// A file's bytes before the stage, or `None` when it was absent. A file that
+/// cannot be read has no generation to return to, so the stage refuses to start.
+fn read_previous(path: &Path) -> Result<Option<Vec<u8>>, RunnerError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(RunnerError::task_invocation(format!(
+            "backup secret runtime file: {error}"
+        ))),
+    }
+}
+
+/// Put a file back to its previous bytes, or remove it when there were none. A
+/// restore that reported an error still counts when the file already holds the
+/// restored state; an unreadable file counts as neither.
+fn restore_file(path: &Path, previous: Option<&[u8]>) -> Result<(), String> {
+    let result = match previous {
+        Some(bytes) => record_file::publish_private(path, bytes),
+        None => record_file::remove(path),
+    };
+    let Err(error) = result else {
+        return Ok(());
+    };
+    let now = match previous {
+        Some(bytes) => content(path, bytes),
+        None => match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Content::Matches,
+            Ok(_) => Content::Differs,
+            Err(_) => Content::Unreadable,
+        },
+    };
+    match now {
+        Content::Matches => Ok(()),
+        Content::Differs => Err(error.to_string()),
+        Content::Unreadable => Err(format!(
+            "{error}; its state could not be read, so the file may hold the new generation"
+        )),
+    }
+}
+
+/// One restore's outcome, phrased for the stage's error.
+fn restore_outcome(label: &str, restored: Result<(), String>) -> String {
+    match restored {
+        Ok(()) => format!("the previous runtime.{label} was restored"),
+        Err(detail) => format!("restore {label}: {detail}"),
+    }
 }
 
 pub(in crate::runner) fn cleanup_container_secret_runtime(
@@ -845,7 +934,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert!(first.recreate);
-        let path = first.path.clone();
+        let path = first.root.path().join(&first.name);
         first.record().unwrap();
         assert!(!fs::read_to_string(path)
             .unwrap()
@@ -908,6 +997,211 @@ mod tests {
         super::cleanup_container_secret_runtime(&root, "web").expect("cleanup is idempotent");
         assert!(!dir.exists());
         fs::remove_dir_all(root).expect("fixture cleanup");
+    }
+
+    /// Fails the nth crossing of each named kernel fault point, once per stage.
+    #[cfg(feature = "fault-injection")]
+    fn failing_at(
+        rules: Vec<(&'static str, usize)>,
+    ) -> impl FnMut(&'static str) -> std::io::Result<()> {
+        let mut seen = std::collections::HashMap::<&'static str, usize>::new();
+        move |name| {
+            let count = seen.entry(name).or_default();
+            *count += 1;
+            if rules
+                .iter()
+                .any(|(point, nth)| *point == name && *nth == *count)
+            {
+                return Err(std::io::Error::other(format!("injected {name}")));
+            }
+            Ok(())
+        }
+    }
+
+    /// The stage publishes `.project`, then `runtime.env`, then `runtime.json`,
+    /// so the nth `ReplaceDirFsync` or `ReplaceRename` is a known file. A
+    /// failure after the rename leaves the new bytes visible, and the pair must
+    /// still be one generation; a failure before the json lands must put the env
+    /// file back to the previous generation.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_failed_runtime_pair_publish_leaves_one_generation_on_disk() {
+        let root = temp_repo("staged-runtime-pair");
+        let policy = test_runtime_files_policy();
+        let runtime = |value: &str| ResolvedContainerSecretRuntime {
+            delivery: ManifestContainerSecretDelivery::RuntimeFiles,
+            env: vec![("TOKEN".to_owned(), SecretString::new(value.to_owned()))],
+            warnings: Vec::new(),
+        };
+        let dir = root.join(".effigy/runtime/secrets/web");
+        let read = |name: &str| fs::read_to_string(dir.join(name)).expect("runtime file");
+        super::stage_container_secret_runtime(&root, &policy, &runtime("first")).expect("first");
+
+        // Env lands but its directory sync fails: the env is the new generation,
+        // json then lands too, so the pair is whole and the stage reports the error.
+        let failed = fs_fault_injection(failing_at(vec![("ReplaceDirFsync", 2)]), || {
+            super::stage_container_secret_runtime(&root, &policy, &runtime("second"))
+        });
+        let error = failed.expect_err("a reported env publish error fails the stage");
+        assert!(
+            error.to_string().contains("publish secret runtime env"),
+            "{error}"
+        );
+        assert!(read("runtime.env").contains("second"));
+        assert!(read("runtime.json").contains("second"));
+
+        // Json lands but its directory sync fails: both are the new generation.
+        let failed = fs_fault_injection(failing_at(vec![("ReplaceDirFsync", 3)]), || {
+            super::stage_container_secret_runtime(&root, &policy, &runtime("third"))
+        });
+        let error = failed.expect_err("a reported json publish error fails the stage");
+        assert!(
+            error.to_string().contains("publish secret runtime json"),
+            "{error}"
+        );
+        assert!(read("runtime.env").contains("third"));
+        assert!(read("runtime.json").contains("third"));
+
+        // Json is refused before its rename: the env goes back to the previous
+        // generation, so no file mixes the two.
+        let failed = fs_fault_injection(failing_at(vec![("ReplaceRename", 3)]), || {
+            super::stage_container_secret_runtime(&root, &policy, &runtime("fourth"))
+        });
+        let error = failed.expect_err("a refused json publish fails the stage");
+        assert!(
+            error.to_string().contains("publish secret runtime json"),
+            "{error}"
+        );
+        assert!(read("runtime.env").contains("third"));
+        assert!(read("runtime.json").contains("third"));
+
+        // Env lands and its sync fails, then json is refused: the env still goes back.
+        let failed = fs_fault_injection(
+            failing_at(vec![("ReplaceDirFsync", 2), ("ReplaceRename", 3)]),
+            || super::stage_container_secret_runtime(&root, &policy, &runtime("fifth")),
+        );
+        failed.expect_err("a refused json publish fails the stage");
+        assert!(read("runtime.env").contains("third"));
+        assert!(read("runtime.json").contains("third"));
+
+        // No previous env: a refused json removes the env it published.
+        let fresh = temp_repo("staged-runtime-pair-fresh");
+        let fresh_dir = fresh.join(".effigy/runtime/secrets/web");
+        let failed = fs_fault_injection(failing_at(vec![("ReplaceRename", 3)]), || {
+            super::stage_container_secret_runtime(&fresh, &policy, &runtime("first"))
+        });
+        failed.expect_err("a refused json publish fails the stage");
+        assert!(!fresh_dir.join("runtime.env").exists());
+        fs::remove_dir_all(root).expect("fixture cleanup");
+        fs::remove_dir_all(fresh).expect("fixture cleanup");
+    }
+
+    /// A pair whose state cannot be read back is never left mixed. When the json's
+    /// readback is unreadable, the env may be new and the json's state is unknown,
+    /// so both files go back to their previous bytes. When the env's readback is
+    /// unreadable before the json is written, the env goes back. Each hook revokes
+    /// read access at the crossing where a file has landed and its sync fails.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_runtime_pair_whose_state_cannot_be_read_back_is_restored() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_repo("staged-runtime-unreadable");
+        let policy = test_runtime_files_policy();
+        let runtime = |value: &str| ResolvedContainerSecretRuntime {
+            delivery: ManifestContainerSecretDelivery::RuntimeFiles,
+            env: vec![("TOKEN".to_owned(), SecretString::new(value.to_owned()))],
+            warnings: Vec::new(),
+        };
+        let dir = root.join(".effigy/runtime/secrets/web");
+        let env = dir.join("runtime.env");
+        let json = dir.join("runtime.json");
+        let read = |path: &Path| fs::read_to_string(path).expect("runtime file");
+        super::stage_container_secret_runtime(&root, &policy, &runtime("first")).expect("first");
+
+        // The json lands and its sync fails; its readback is unreadable. The env is
+        // new, so the stage restores both files to the first generation.
+        let json_to_lock = json.clone();
+        let mut syncs = 0usize;
+        let hook = move |name: &'static str| -> std::io::Result<()> {
+            if name == "ReplaceDirFsync" {
+                syncs += 1;
+                if syncs == 3 {
+                    std::fs::set_permissions(
+                        &json_to_lock,
+                        std::fs::Permissions::from_mode(0o000),
+                    )?;
+                    return Err(std::io::Error::other("injected json directory sync"));
+                }
+            }
+            Ok(())
+        };
+        let failed = effigy_kernel::fault_injection::with_hook(hook, || {
+            super::stage_container_secret_runtime(&root, &policy, &runtime("second"))
+        });
+        fs::set_permissions(&json, fs::Permissions::from_mode(0o600)).expect("readable again");
+        let error = failed.expect_err("an unverifiable json fails the stage");
+        assert!(error.to_string().contains("could not be read"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("the previous runtime.env was restored"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("the previous runtime.json was restored"),
+            "{error}"
+        );
+        assert!(
+            read(&env).contains("first"),
+            "the env is the first generation"
+        );
+        assert!(
+            read(&json).contains("first"),
+            "the json is the first generation"
+        );
+
+        // The env lands and its sync fails; its readback is unreadable. The json was
+        // not written, so the env goes back and the pair stays the first generation.
+        let env_to_lock = env.clone();
+        let mut syncs = 0usize;
+        let hook = move |name: &'static str| -> std::io::Result<()> {
+            if name == "ReplaceDirFsync" {
+                syncs += 1;
+                if syncs == 2 {
+                    std::fs::set_permissions(&env_to_lock, std::fs::Permissions::from_mode(0o000))?;
+                    return Err(std::io::Error::other("injected env directory sync"));
+                }
+            }
+            Ok(())
+        };
+        let failed = effigy_kernel::fault_injection::with_hook(hook, || {
+            super::stage_container_secret_runtime(&root, &policy, &runtime("third"))
+        });
+        fs::set_permissions(&env, fs::Permissions::from_mode(0o600)).expect("readable again");
+        let error = failed.expect_err("an unverifiable env fails the stage");
+        assert!(error.to_string().contains("could not be read"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("the previous runtime.env was restored"),
+            "{error}"
+        );
+        assert!(
+            read(&env).contains("first"),
+            "the env went back to its previous bytes"
+        );
+        assert!(read(&json).contains("first"), "the json was never written");
+        fs::remove_dir_all(root).expect("fixture cleanup");
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn fs_fault_injection<T>(
+        hook: impl FnMut(&'static str) -> std::io::Result<()> + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        effigy_kernel::fault_injection::with_hook(hook, run)
     }
 
     #[test]

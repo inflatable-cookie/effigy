@@ -22,7 +22,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -35,6 +35,7 @@ use barge_machine::{FetchedOutput, OutputSelector, RunEvent};
 use effigy_containers::{
     ARTIFACT_BINARY_CAP_BYTES, ARTIFACT_RECEIPT_CAP_BYTES, ARTIFACT_SIDECAR_CAP_BYTES,
 };
+use effigy_core::git_exec::{git_capture, git_spawn_piped};
 use effigy_core::git_source::sha256_hex;
 
 use crate::runner::error::RunnerError;
@@ -198,13 +199,15 @@ fn closure_tree(checkout: &Path) -> Result<String, RunnerError> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Write the binary patch that turns `source.base` into `source.tree`.
+/// Write the binary patch that turns `source.base` into `source.tree`. Git
+/// writes the file itself, so the bytes are exactly the diff's output.
 pub(in crate::runner) fn write_patch(
     checkout: &Path,
     source: &GitSource,
     dest: &Path,
 ) -> Result<(), RunnerError> {
-    let output = checked(
+    let output_arg = format!("--output={}", dest.display());
+    checked(
         git_output(
             checkout,
             None,
@@ -215,29 +218,27 @@ pub(in crate::runner) fn write_patch(
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
+                &output_arg,
                 &source.base,
                 &source.tree,
             ],
         )?,
         "write the source patch",
     )?;
-    std::fs::write(dest, &output.stdout).map_err(|error| {
-        RunnerError::task_invocation(format!("cannot write the source patch: {error}"))
-    })
+    Ok(())
 }
 
 fn git_output(checkout: &Path, index: Option<&Path>, args: &[&str]) -> Result<Output, RunnerError> {
-    let mut command = Command::new("git");
-    command
-        .current_dir(checkout)
-        .args(args)
-        .stdin(Stdio::null());
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
-    }
-    command.output().map_err(|error| {
+    git_capture(Some(checkout), &index_env(index), args).map_err(|error| {
         RunnerError::task_invocation(format!("cannot run git for the remote build: {error}"))
     })
+}
+
+/// The index override that every git call of one source closure shares.
+fn index_env(index: Option<&Path>) -> Vec<(&'static str, &Path)> {
+    index
+        .map(|index| vec![("GIT_INDEX_FILE", index)])
+        .unwrap_or_default()
 }
 
 /// Like `git_output`, with `input` on stdin. The input is written from a thread,
@@ -248,17 +249,7 @@ fn git_with_input(
     args: &[&str],
     input: &[u8],
 ) -> Result<Output, RunnerError> {
-    let mut command = Command::new("git");
-    command
-        .current_dir(checkout)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
-    }
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = git_spawn_piped(Some(checkout), &index_env(index), args).map_err(|error| {
         RunnerError::task_invocation(format!("cannot run git for the remote build: {error}"))
     })?;
     let mut stdin = child.stdin.take().ok_or_else(|| {

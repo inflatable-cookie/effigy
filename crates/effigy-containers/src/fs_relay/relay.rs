@@ -4,6 +4,7 @@ use super::{
     targets::RelayTarget,
     watcher::{Coalescer, EventFilter, PathFingerprint},
 };
+use crate::record_file;
 use crate::{ContainerBackendDetection, ContainerManager, EffectiveFsEventsConfig};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
@@ -184,12 +185,8 @@ fn rescan(
     }
 }
 fn write_state(path: &Path, state: &str) -> io::Result<()> {
-    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(
-        &temp,
-        serde_json::to_vec(&serde_json::json!({"state":state}))?,
-    )?;
-    fs::rename(temp, path)
+    let bytes = serde_json::to_vec(&serde_json::json!({"state":state}))?;
+    record_file::publish(path, &bytes)
 }
 fn spawn(program: &OsString, args: &[OsString]) -> io::Result<Child> {
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
@@ -309,7 +306,7 @@ fn stream_loop(
         let _ = c.kill();
         let _ = c.wait();
     }
-    let _ = fs::remove_file(state);
+    let _ = record_file::remove(state);
 }
 
 #[cfg(all(test, unix))]

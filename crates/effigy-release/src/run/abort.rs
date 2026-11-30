@@ -12,7 +12,6 @@
 //! anything is removed.
 
 use std::path::Path;
-use std::process::Command as ProcessCommand;
 
 use effigy_kernel::id::RunId;
 use effigy_kernel::outcome::{CleanupOutcome, WorkloadOutcome};
@@ -227,21 +226,21 @@ fn prepared_commit(
 }
 
 fn remote_contains(repo_root: &Path, commit: &str) -> Result<bool, ReleaseError> {
-    let output = ProcessCommand::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["branch", "--remotes", "--contains", commit])
-        .output()
-        .map_err(|error| {
+    let output = effigy_core::git_exec::run_git_output(
+        Some(repo_root),
+        &["branch", "--remotes", "--contains", commit],
+        |error| {
             ReleaseError::TaskInvocation(format!(
                 "release abort could not read the remote branches: {error}; nothing was discarded"
             ))
-        })?;
-    if !output.status.success() {
-        return Err(ReleaseError::TaskInvocation(
-            "release abort could not read the remote branches; nothing was discarded".to_owned(),
-        ));
-    }
+        },
+        |_| {
+            ReleaseError::TaskInvocation(
+                "release abort could not read the remote branches; nothing was discarded"
+                    .to_owned(),
+            )
+        },
+    )?;
     Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }
 
