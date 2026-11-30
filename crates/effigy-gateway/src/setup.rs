@@ -28,6 +28,9 @@ use crate::server::GatewayConfig;
 mod broker;
 pub(crate) const MARKER: &str = "Managed by Effigy gateway setup v1";
 const MAX_FILE: u64 = 8 << 20;
+/// Legacy gateway logs are bounded during ownership adoption to avoid
+/// accepting an unexpectedly large root-owned file.
+const MAX_GATEWAY_LOG: u64 = 64 << 20;
 /// Bound on one executable image staged for privileged setup. A developer
 /// build of `effigy` with debug info is well past 128 MiB, so the bound leaves
 /// room for one (#392); a larger file is not the binary setup just ran.
@@ -1047,9 +1050,10 @@ pub fn remove_platform(
     let _ = (config, uid, suffixes);
     Ok(())
 }
-/// Repair only the three explicit legacy registries and leaf-certificate
-/// files after the authenticated root daemon has stopped. Never recurse or
-/// change CA material. Descriptor operations preserve every input byte.
+/// Adopt fixed legacy gateway state, logs, locks, registries and
+/// leaf-certificate files after the authenticated root daemon has stopped.
+/// Never recurse or change CA material. Descriptor operations preserve every
+/// input byte.
 pub fn adopt_legacy_files(home: &Path, uid: u32) -> io::Result<()> {
     let op = operator::context(Duration::from_secs(5), EffectClass::Mutate);
     let cx = op.effects().map_err(error)?;
@@ -1082,6 +1086,27 @@ pub fn adopt_legacy_files(home: &Path, uid: u32) -> io::Result<()> {
             MAX_FILE,
         )
         .map_err(error)?;
+    for name in [
+        "routes.lock",
+        "gateway.lock",
+        "gateway.transition.lock",
+        "loopback-ips.json",
+        "loopback-ips.lock",
+    ] {
+        gateway
+            .adopt_setup_entry(&cx, &FileName::new(name).map_err(error)?, false, MAX_FILE)
+            .map_err(error)?;
+    }
+    for name in ["gateway.stderr.log", "gateway.stdout.log"] {
+        gateway
+            .adopt_setup_entry(
+                &cx,
+                &FileName::new(name).map_err(error)?,
+                false,
+                MAX_GATEWAY_LOG,
+            )
+            .map_err(error)?;
+    }
     let certs_name = FileName::new("certs").map_err(error)?;
     if let Some(certs) = gateway.setup_child(&certs_name).map_err(error)? {
         for name in certs.setup_entries(4096).map_err(error)? {
@@ -1327,6 +1352,116 @@ fn read_migration_record(
 pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    const LEGACY_GATEWAY_FILES: [&str; 7] = [
+        "routes.lock",
+        "gateway.lock",
+        "gateway.transition.lock",
+        "loopback-ips.json",
+        "loopback-ips.lock",
+        "gateway.stderr.log",
+        "gateway.stdout.log",
+    ];
+
+    fn legacy_gateway_fixture() -> (tempfile::TempDir, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let gateway = home.path().join(".effigy/gateway");
+        std::fs::create_dir_all(&gateway).unwrap();
+        std::fs::write(gateway.join("routes.json"), b"legacy routes").unwrap();
+        (home, gateway)
+    }
+
+    fn legacy_file_limit(name: &str) -> u64 {
+        if name.ends_with(".log") {
+            MAX_GATEWAY_LOG
+        } else {
+            MAX_FILE
+        }
+    }
+
+    #[test]
+    fn adopt_legacy_files_transfers_fixed_gateway_state_and_logs() {
+        let (home, gateway) = legacy_gateway_fixture();
+        for (index, name) in LEGACY_GATEWAY_FILES.iter().enumerate() {
+            let path = gateway.join(name);
+            std::fs::write(&path, format!("legacy file {index}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw()).unwrap();
+
+        for (index, name) in LEGACY_GATEWAY_FILES.iter().enumerate() {
+            let path = gateway.join(name);
+            let metadata = std::fs::metadata(&path).unwrap();
+            assert_eq!(metadata.uid(), nix::unistd::Uid::effective().as_raw());
+            assert_eq!(metadata.mode() & 0o777, 0o600, "{name}");
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                format!("legacy file {index}")
+            );
+        }
+    }
+
+    #[test]
+    fn adopt_legacy_files_skips_any_absent_fixed_files() {
+        let (home, _gateway) = legacy_gateway_fixture();
+        adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw()).unwrap();
+    }
+
+    #[test]
+    fn adopt_legacy_files_refuses_symlinks_and_hard_links_for_fixed_files() {
+        for name in LEGACY_GATEWAY_FILES {
+            let (home, gateway) = legacy_gateway_fixture();
+            let target = home.path().join("target");
+            std::fs::write(&target, b"outside gateway").unwrap();
+            std::os::unix::fs::symlink(&target, gateway.join(name)).unwrap();
+            assert!(
+                adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw()).is_err(),
+                "accepted symlink {name}"
+            );
+            assert_eq!(std::fs::read(target).unwrap(), b"outside gateway");
+
+            let (home, gateway) = legacy_gateway_fixture();
+            let path = gateway.join(name);
+            std::fs::write(&path, b"linked file").unwrap();
+            let link = home.path().join("second-link");
+            std::fs::hard_link(&path, link).unwrap();
+            assert!(
+                adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw()).is_err(),
+                "accepted hard link {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn adopt_legacy_files_refuses_foreign_owners_and_oversized_fixed_files() {
+        if nix::unistd::Uid::effective().is_root() {
+            for name in LEGACY_GATEWAY_FILES {
+                let (home, gateway) = legacy_gateway_fixture();
+                let path = gateway.join(name);
+                std::fs::write(&path, b"foreign owner").unwrap();
+                nix::unistd::chown(&path, Some(nix::unistd::Uid::from_raw(65534)), None).unwrap();
+                assert!(
+                    adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw())
+                        .is_err(),
+                    "accepted foreign owner {name}"
+                );
+            }
+        }
+
+        for name in LEGACY_GATEWAY_FILES {
+            let (home, gateway) = legacy_gateway_fixture();
+            let path = gateway.join(name);
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(legacy_file_limit(name) + 1)
+                .unwrap();
+            assert!(
+                adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw()).is_err(),
+                "accepted oversized file {name}"
+            );
+        }
+    }
 
     /// One phase line is one internal line: the schema marks it as ours, and a
     /// line for anything else is never read as a phase.
