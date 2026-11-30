@@ -1403,6 +1403,52 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "proof: requires root to transfer root-owned files to a distinct operator UID"]
+    fn adopt_legacy_files_transfers_root_owned_files_to_a_distinct_operator() {
+        let root = nix::unistd::Uid::effective();
+        assert!(root.is_root(), "this proof must run as root");
+        let uid = std::env::var("SUDO_UID")
+            .ok()
+            .and_then(|uid| uid.parse::<u32>().ok())
+            .filter(|uid| *uid != 0)
+            .expect("SUDO_UID must identify the unprivileged test operator");
+        let (home, gateway) = legacy_gateway_fixture();
+        for name in LEGACY_GATEWAY_FILES {
+            let path = gateway.join(name);
+            std::fs::write(&path, b"root-owned legacy file").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let operator = nix::unistd::Uid::from_raw(uid);
+        let effigy = home.path().join(".effigy");
+        for directory in [home.path(), effigy.as_path(), gateway.as_path()] {
+            nix::unistd::chown(directory, Some(operator), None).unwrap();
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        adopt_legacy_files(home.path(), uid).unwrap();
+
+        for name in LEGACY_GATEWAY_FILES {
+            let metadata = std::fs::metadata(gateway.join(name)).unwrap();
+            assert_eq!(metadata.uid(), uid, "{name} should leave root ownership");
+            assert_eq!(metadata.mode() & 0o777, 0o600, "{name}");
+        }
+
+        let foreign_uid = if uid == 65_534 { 65_533 } else { 65_534 };
+        let foreign = gateway.join("gateway.lock");
+        nix::unistd::chown(
+            &foreign,
+            Some(nix::unistd::Uid::from_raw(foreign_uid)),
+            None,
+        )
+        .unwrap();
+        assert!(
+            adopt_legacy_files(home.path(), uid).is_err(),
+            "a file owned by neither root nor the operator must be refused"
+        );
+    }
+
+    #[test]
     fn adopt_legacy_files_skips_any_absent_fixed_files() {
         let (home, _gateway) = legacy_gateway_fixture();
         adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw()).unwrap();
