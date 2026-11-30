@@ -186,4 +186,36 @@ mod tests {
         remove(&fresh).expect("a new record is removed");
         assert!(!fresh.exists());
     }
+
+    /// A legacy `0664` record is replaced in place: the new bytes land, the
+    /// record is `0644` afterwards (no group write), and the replacement is
+    /// verified by reading it back. This is the upgrade path for records an
+    /// earlier umask left group-writable.
+    #[test]
+    fn a_legacy_group_writable_record_is_replaced_in_place() {
+        use nix::sys::stat::{umask, Mode};
+        let dir = tempfile::tempdir().expect("fresh checkout");
+        let legacy = dir.path().join("lease.json");
+        let previous = umask(Mode::from_bits_truncate(0o002));
+        std::fs::write(&legacy, b"old-lease").expect("legacy record");
+        umask(previous);
+        assert_eq!(
+            std::fs::metadata(&legacy)
+                .expect("legacy")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o664
+        );
+        publish(&legacy, b"new-lease").expect("a legacy group-writable record is replaced");
+        assert_eq!(std::fs::read(&legacy).expect("replaced"), b"new-lease");
+        assert_eq!(
+            std::fs::metadata(&legacy)
+                .expect("replaced")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+    }
 }
