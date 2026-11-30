@@ -753,7 +753,7 @@ impl DirFd {
         path: &Path,
     ) -> Result<(), FsError> {
         if let Some(uid) = self.setup_uid {
-            if stat.st_uid != 0 && stat.st_uid != uid {
+            if !setup_owner_matches(stat.st_uid, uid) {
                 return Err(FsError::untrusted(path, "foreign setup owner"));
             }
             // Preserve the normal type/mode/link policy after checking the
@@ -1171,6 +1171,10 @@ pub(crate) fn operator_uid() -> u32 {
     }
     // SAFETY: geteuid has no arguments or preconditions.
     unsafe { libc::geteuid() }
+}
+/// Whether a setup entry belongs to root or to the requested operator UID.
+pub fn setup_owner_matches(owner_uid: u32, target_uid: u32) -> bool {
+    owner_uid == 0 || owner_uid == target_uid
 }
 pub(crate) fn check(
     stat: &libc::stat,

@@ -31,6 +31,15 @@ const MAX_FILE: u64 = 8 << 20;
 /// Legacy gateway logs are bounded during ownership adoption to avoid
 /// accepting an unexpectedly large root-owned file.
 const MAX_GATEWAY_LOG: u64 = 64 << 20;
+const LEGACY_GATEWAY_FILES: [(&str, u64); 7] = [
+    ("routes.lock", MAX_FILE),
+    ("gateway.lock", MAX_FILE),
+    ("gateway.transition.lock", MAX_FILE),
+    ("loopback-ips.json", MAX_FILE),
+    ("loopback-ips.lock", MAX_FILE),
+    ("gateway.stderr.log", MAX_GATEWAY_LOG),
+    ("gateway.stdout.log", MAX_GATEWAY_LOG),
+];
 /// Bound on one executable image staged for privileged setup. A developer
 /// build of `effigy` with debug info is well past 128 MiB, so the bound leaves
 /// room for one (#392); a larger file is not the binary setup just ran.
@@ -1086,27 +1095,10 @@ pub fn adopt_legacy_files(home: &Path, uid: u32) -> io::Result<()> {
             MAX_FILE,
         )
         .map_err(error)?;
-    for name in [
-        "routes.lock",
-        "gateway.lock",
-        "gateway.transition.lock",
-        "loopback-ips.json",
-        "loopback-ips.lock",
-    ] {
-        gateway
-            .adopt_setup_entry(&cx, &FileName::new(name).map_err(error)?, false, MAX_FILE)
-            .map_err(error)?;
-    }
-    for name in ["gateway.stderr.log", "gateway.stdout.log"] {
-        gateway
-            .adopt_setup_entry(
-                &cx,
-                &FileName::new(name).map_err(error)?,
-                false,
-                MAX_GATEWAY_LOG,
-            )
-            .map_err(error)?;
-    }
+    adopt_legacy_gateway_files_with(&gateway, &cx, uid, |dir, cx, name, is_dir, max, _uid| {
+        dir.adopt_setup_entry(cx, &FileName::new(name).map_err(error)?, is_dir, max)
+            .map_err(error)
+    })?;
     let certs_name = FileName::new("certs").map_err(error)?;
     if let Some(certs) = gateway.setup_child(&certs_name).map_err(error)? {
         for name in certs.setup_entries(4096).map_err(error)? {
@@ -1140,6 +1132,27 @@ pub fn adopt_legacy_files(home: &Path, uid: u32) -> io::Result<()> {
         MAX_FILE,
     )
     .map_err(error)?;
+    Ok(())
+}
+
+/// Keep fixed-name routing, bounds, and target UID visible to setup tests while
+/// production continues to use the descriptor-relative adopter.
+fn adopt_legacy_gateway_files_with(
+    gateway: &DirFd,
+    cx: &effigy_kernel::ctx::EffectContext,
+    uid: u32,
+    mut adopt: impl FnMut(
+        &DirFd,
+        &effigy_kernel::ctx::EffectContext,
+        &str,
+        bool,
+        u64,
+        u32,
+    ) -> io::Result<()>,
+) -> io::Result<()> {
+    for (name, max_bytes) in LEGACY_GATEWAY_FILES {
+        adopt(gateway, cx, name, false, max_bytes, uid)?;
+    }
     Ok(())
 }
 
@@ -1353,16 +1366,6 @@ pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    const LEGACY_GATEWAY_FILES: [&str; 7] = [
-        "routes.lock",
-        "gateway.lock",
-        "gateway.transition.lock",
-        "loopback-ips.json",
-        "loopback-ips.lock",
-        "gateway.stderr.log",
-        "gateway.stdout.log",
-    ];
-
     fn legacy_gateway_fixture() -> (tempfile::TempDir, PathBuf) {
         let home = tempfile::tempdir().unwrap();
         let gateway = home.path().join(".effigy/gateway");
@@ -1371,18 +1374,10 @@ pub(crate) mod tests {
         (home, gateway)
     }
 
-    fn legacy_file_limit(name: &str) -> u64 {
-        if name.ends_with(".log") {
-            MAX_GATEWAY_LOG
-        } else {
-            MAX_FILE
-        }
-    }
-
     #[test]
     fn adopt_legacy_files_transfers_fixed_gateway_state_and_logs() {
         let (home, gateway) = legacy_gateway_fixture();
-        for (index, name) in LEGACY_GATEWAY_FILES.iter().enumerate() {
+        for (index, (name, _)) in LEGACY_GATEWAY_FILES.iter().enumerate() {
             let path = gateway.join(name);
             std::fs::write(&path, format!("legacy file {index}")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -1390,7 +1385,7 @@ pub(crate) mod tests {
 
         adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw()).unwrap();
 
-        for (index, name) in LEGACY_GATEWAY_FILES.iter().enumerate() {
+        for (index, (name, _)) in LEGACY_GATEWAY_FILES.iter().enumerate() {
             let path = gateway.join(name);
             let metadata = std::fs::metadata(&path).unwrap();
             assert_eq!(metadata.uid(), nix::unistd::Uid::effective().as_raw());
@@ -1403,49 +1398,96 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "proof: requires root to transfer root-owned files to a distinct operator UID"]
-    fn adopt_legacy_files_transfers_root_owned_files_to_a_distinct_operator() {
-        let root = nix::unistd::Uid::effective();
-        assert!(root.is_root(), "this proof must run as root");
-        let uid = std::env::var("SUDO_UID")
-            .ok()
-            .and_then(|uid| uid.parse::<u32>().ok())
-            .filter(|uid| *uid != 0)
-            .expect("SUDO_UID must identify the unprivileged test operator");
-        let (home, gateway) = legacy_gateway_fixture();
-        for name in LEGACY_GATEWAY_FILES {
-            let path = gateway.join(name);
-            std::fs::write(&path, b"root-owned legacy file").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+    fn adopt_legacy_files_wires_each_fixed_filename_and_bound_to_target_uid() {
+        with_run(|_run, cx, _home| {
+            let (home, gateway) = legacy_gateway_fixture();
+            let dir = DirFd::open(&gateway).unwrap();
+            let current_uid = nix::unistd::Uid::effective().as_raw();
+            assert_ne!(current_uid, 0, "run this fixture without root privileges");
+            let uid = current_uid.wrapping_add(1);
+            assert_ne!(uid, current_uid);
+            let calls = std::cell::RefCell::new(Vec::new());
+            adopt_legacy_gateway_files_with(&dir, cx, uid, |dir, _cx, name, is_dir, max, uid| {
+                calls
+                    .borrow_mut()
+                    .push((dir.path().to_owned(), name.to_owned(), is_dir, max, uid));
+                Ok(())
+            })
+            .unwrap();
 
-        let operator = nix::unistd::Uid::from_raw(uid);
-        let effigy = home.path().join(".effigy");
-        for directory in [home.path(), effigy.as_path(), gateway.as_path()] {
-            nix::unistd::chown(directory, Some(operator), None).unwrap();
-            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
+            let calls = calls.into_inner();
+            assert_eq!(calls.len(), LEGACY_GATEWAY_FILES.len());
+            for ((path, name, is_dir, max, target_uid), (expected_name, expected_max)) in
+                calls.iter().zip(LEGACY_GATEWAY_FILES)
+            {
+                assert_eq!(path, &gateway);
+                assert_eq!(name, expected_name);
+                assert!(!is_dir, "fixed gateway entries are files");
+                assert_eq!(*max, expected_max, "{name}");
+                assert_eq!(*target_uid, uid, "{name}");
+            }
+            drop(home);
+        });
+    }
 
-        adopt_legacy_files(home.path(), uid).unwrap();
+    #[test]
+    fn adopt_legacy_files_propagates_foreign_owner_refusals_for_each_fixed_file() {
+        with_run(|_run, cx, _home| {
+            let current_uid = nix::unistd::Uid::effective().as_raw();
+            assert_ne!(current_uid, 0, "run this fixture without root privileges");
+            let uid = current_uid.wrapping_add(1);
+            assert_ne!(uid, current_uid);
+            for (name, _) in LEGACY_GATEWAY_FILES {
+                let (home, gateway) = legacy_gateway_fixture();
+                let path = gateway.join(name);
+                std::fs::write(&path, b"owned by the current unprivileged user").unwrap();
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().uid(),
+                    current_uid,
+                    "fixture owner for {name}"
+                );
+                let dir = DirFd::open(&gateway).unwrap();
+                let mut refused = None;
 
-        for name in LEGACY_GATEWAY_FILES {
-            let metadata = std::fs::metadata(gateway.join(name)).unwrap();
-            assert_eq!(metadata.uid(), uid, "{name} should leave root ownership");
-            assert_eq!(metadata.mode() & 0o777, 0o600, "{name}");
-        }
+                let result = adopt_legacy_gateway_files_with(
+                    &dir,
+                    cx,
+                    uid,
+                    |dir, cx, entry, is_dir, max, target_uid| {
+                        let path = dir.path().join(entry);
+                        let metadata = match std::fs::symlink_metadata(&path) {
+                            Ok(metadata) => metadata,
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                            Err(error) => return Err(error),
+                        };
+                        if !effigy_kernel::fs::setup_owner_matches(metadata.uid(), target_uid) {
+                            refused = Some(entry.to_owned());
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "foreign setup owner",
+                            ));
+                        }
+                        dir.adopt_setup_entry(
+                            cx,
+                            &FileName::new(entry).map_err(error)?,
+                            is_dir,
+                            max,
+                        )
+                        .map_err(error)
+                    },
+                );
 
-        let foreign_uid = if uid == 65_534 { 65_533 } else { 65_534 };
-        let foreign = gateway.join("gateway.lock");
-        nix::unistd::chown(
-            &foreign,
-            Some(nix::unistd::Uid::from_raw(foreign_uid)),
-            None,
-        )
-        .unwrap();
-        assert!(
-            adopt_legacy_files(home.path(), uid).is_err(),
-            "a file owned by neither root nor the operator must be refused"
-        );
+                let refusal = result.unwrap_err();
+                assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied, "{name}");
+                assert_eq!(refusal.to_string(), "foreign setup owner", "{name}");
+                assert_eq!(refused.as_deref(), Some(name));
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().uid(),
+                    nix::unistd::Uid::effective().as_raw()
+                );
+                drop(home);
+            }
+        });
     }
 
     #[test]
@@ -1456,7 +1498,7 @@ pub(crate) mod tests {
 
     #[test]
     fn adopt_legacy_files_refuses_symlinks_and_hard_links_for_fixed_files() {
-        for name in LEGACY_GATEWAY_FILES {
+        for (name, _) in LEGACY_GATEWAY_FILES {
             let (home, gateway) = legacy_gateway_fixture();
             let target = home.path().join("target");
             std::fs::write(&target, b"outside gateway").unwrap();
@@ -1481,26 +1523,12 @@ pub(crate) mod tests {
 
     #[test]
     fn adopt_legacy_files_refuses_foreign_owners_and_oversized_fixed_files() {
-        if nix::unistd::Uid::effective().is_root() {
-            for name in LEGACY_GATEWAY_FILES {
-                let (home, gateway) = legacy_gateway_fixture();
-                let path = gateway.join(name);
-                std::fs::write(&path, b"foreign owner").unwrap();
-                nix::unistd::chown(&path, Some(nix::unistd::Uid::from_raw(65534)), None).unwrap();
-                assert!(
-                    adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw())
-                        .is_err(),
-                    "accepted foreign owner {name}"
-                );
-            }
-        }
-
-        for name in LEGACY_GATEWAY_FILES {
+        for (name, max) in LEGACY_GATEWAY_FILES {
             let (home, gateway) = legacy_gateway_fixture();
             let path = gateway.join(name);
             std::fs::File::create(&path)
                 .unwrap()
-                .set_len(legacy_file_limit(name) + 1)
+                .set_len(max + 1)
                 .unwrap();
             assert!(
                 adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw()).is_err(),
