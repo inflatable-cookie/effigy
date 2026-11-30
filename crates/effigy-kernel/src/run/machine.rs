@@ -546,7 +546,9 @@ mod tests {
             options.custody = None;
             options
         };
-        let short = cx.operation().cleanup(Duration::from_millis(200)).unwrap();
+        // Admission and store opening share this budget with the sentinel wait.
+        // Leave enough time to reach that wait even on a loaded machine.
+        let short = cx.operation().cleanup(Duration::from_secs(5)).unwrap();
         assert!(matches!(
             Run::begin(&cx, &root, &invocation, successor(), &short, &mut adapter),
             Err(RunError::Interrupted(Interrupt::TimedOut { phase, .. })) if phase == "completed sentinel exit"

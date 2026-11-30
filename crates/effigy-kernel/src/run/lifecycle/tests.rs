@@ -2016,6 +2016,9 @@ fn check_foreground_owner_loss(pin_held: bool, owner_end: OwnerEnd, followup: Pa
     let home = effigy_test_support::short_tempdir("og-").unwrap();
     let cx = super::super::tests::context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
+    // The polling assertion below requires a readable journal before the guard
+    // asynchronously records its terminal row.
+    drop(Store::open(&cx, &root).expect("initialize the foreground journal"));
     let checkout = crate::id::CheckoutId::new(crate::id::CheckoutKind::LinkedWorktree, [3; 16]);
     let task = crate::id::TaskId::new(
         checkout,
