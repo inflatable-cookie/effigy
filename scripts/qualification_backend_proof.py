@@ -46,13 +46,41 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 SCHEMA = "effigy.qualification.backend.v1"
-DEFAULT_EVIDENCE_ROOT = Path("/Volumes/Stash/scratch/effigy/evidence")
+REPO_ROOT = Path(__file__).resolve().parent.parent
 RUN_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _local_env_value(path: Path, key: str) -> str:
+    """The value of `key` in a dotenv-style file, or empty when absent."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        name, sep, value = line.strip().partition("=")
+        if sep and name.strip() == key:
+            return value.strip().strip("'\"")
+    return ""
+
+
+def default_evidence_root() -> Path:
+    """`$AGENTS_SCRATCH_DIR/effigy/evidence`, from the environment or the repo's
+    `.agents.local.env`; system temp when neither is set."""
+    scratch = os.environ.get("AGENTS_SCRATCH_DIR", "").strip()
+    if not scratch:
+        scratch = _local_env_value(REPO_ROOT / ".agents.local.env", "AGENTS_SCRATCH_DIR")
+    if scratch:
+        return Path(scratch) / "effigy" / "evidence"
+    return Path(tempfile.gettempdir()) / "effigy" / "evidence"
+
+
+DEFAULT_EVIDENCE_ROOT = default_evidence_root()
 
 
 class Refusal(Exception):

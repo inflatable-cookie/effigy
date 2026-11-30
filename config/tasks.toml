@@ -940,8 +940,8 @@
 
 # The supervisor SIGKILLed at every kernel journal crossing it makes, each
 # followed by a settle and a clean restart (test-binary-only arming).
-# Routed through Oxide on 2026-10-23; the earlier refusal ("untrusted
-# /Volumes/Builds") named a pool Effigy no longer uses.
+# Routed through Oxide on 2026-10-23; the earlier refusal named a build pool
+# that Effigy no longer uses.
 "test:supervisor:faults" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/supervisor-faults-nextest.toml --user-config-file none -p effigy --features fault-injection --lib --filterset 'test(managed_supervisor_fault_tests::)' --success-output immediate --no-fail-fast --retries 0 --no-tests fail {args}", timeout_ms = 3600000 }] }
 
 # The 108-cell strict-fake lifecycle matrix (front end × prior × stop ×
