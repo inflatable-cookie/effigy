@@ -1411,6 +1411,7 @@ pub(crate) mod tests {
     fn adopt_legacy_files_wires_each_fixed_filename_and_bound_to_target_uid() {
         with_run(|_run, cx, _home| {
             let (home, gateway) = legacy_gateway_fixture();
+            let gateway = std::fs::canonicalize(gateway).unwrap();
             let dir = DirFd::open(&gateway).unwrap();
             let current_uid = nix::unistd::Uid::effective().as_raw();
             assert_ne!(current_uid, 0, "run this fixture without root privileges");
