@@ -30,3 +30,6 @@ target-*/
 # END EFFIGY LOCAL STATE
 effigy.local.toml
 /.oxide-outputs/
+
+# Machine-local agent paths; copy .agents.local.env.example and fill it in.
+.agents.local.env

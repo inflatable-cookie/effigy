@@ -94,7 +94,7 @@ fault-injection = ["effigy-kernel/fault-injection"]
 [dependencies]
 barge = { git = "https://github.com/inflatable-cookie/barge", rev = "e1b98907fa92602c2d241636f740016245299b4a" }
 barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "e1b98907fa92602c2d241636f740016245299b4a" }
-base64 = "0.22"
+base64 = "0.23"
 effigy-bootstrap = { path = "crates/effigy-bootstrap" }
 effigy-builtin = { path = "crates/effigy-builtin" }
 effigy-catalog = { path = "crates/effigy-catalog" }
@@ -134,12 +134,12 @@ serde_json = "1"
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
 sha2 = "0.11"
 toml = "1"
-toml_edit = "0.25.11"
+toml_edit = "0.25.21"
 time = { version = "0.3", default-features = false, features = ["formatting", "macros", "parsing", "std"] }
 ratatui = "0.30"
 crossterm = "0.29"
-nix = { version = "0.31", default-features = false, features = ["process", "signal"] }
-vt100 = "0.16.2"
+nix = { version = "0.32", default-features = false, features = ["process", "signal"] }
+vt100 = "0.18.1"
 globset = "0.4"
 walkdir = "2"
 semver = "1"
@@ -148,9 +148,9 @@ libc = "0.2"
 signal-hook = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
-minijinja = "2"
+minijinja = "3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-x509-parser = "0.16"
+x509-parser = "0.18"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
 tempfile = "3"
 
@@ -160,7 +160,7 @@ effigy-json-schema = { path = "crates/effigy-json-schema" }
 effigy-test-support = { path = "crates/effigy-test-support" }
 # A settled-run proof asks the kernel whether a workload group still exists.
 libc = "0.2"
-base64 = "0.22"
+base64 = "0.23"
 # Ordinary HTTP/1 server fixture for the managed listener readiness probe.
 bytes = "1"
 http-body-util = "0.1"
@@ -169,7 +169,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1", features = ["net"] }
 effigy-containers = { path = "crates/effigy-containers", features = ["test-support"] }
 # The managed gateway auto-start PTY proof uses a real private pseudo-terminal.
-nix = { version = "0.31", default-features = false, features = ["term"] }
+nix = { version = "0.32", default-features = false, features = ["term"] }
 # A run-control proof writes the fixture journal in a loop to show a read
 # beside a continuous writer answers at once (effigy#339).
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }

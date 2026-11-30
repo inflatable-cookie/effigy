@@ -872,18 +872,18 @@ mod tests {
     #[test]
     fn profile_mounts_read_the_mapping_and_short_forms() {
         let mounts = super::super::colima::colima_profile_mounts_in_config(&config(
-            "  - location: /Volumes/Stash/scratch/effigy/release-source\n    writable: true\n  - /Volumes/Builds/readonly\n",
+            "  - location: /Volumes/TestScratch/effigy/release-source\n    writable: true\n  - /Volumes/ReadOnly/readonly\n",
         ))
         .expect("profile mounts");
         assert_eq!(
             mounts,
             vec![
                 super::super::colima::ColimaProfileMount {
-                    location: PathBuf::from("/Volumes/Stash/scratch/effigy/release-source"),
+                    location: PathBuf::from("/Volumes/TestScratch/effigy/release-source"),
                     writable: true,
                 },
                 super::super::colima::ColimaProfileMount {
-                    location: PathBuf::from("/Volumes/Builds/readonly"),
+                    location: PathBuf::from("/Volumes/ReadOnly/readonly"),
                     writable: false,
                 },
             ]
@@ -908,13 +908,13 @@ mod tests {
     #[test]
     fn a_stage_child_is_named_by_the_project_under_the_mount() {
         let plan = StagePlan::under(
-            Path::new("/Volumes/Stash/scratch/effigy/release-source"),
+            Path::new("/Volumes/TestScratch/effigy/release-source"),
             "effigy-artifact-builder-v1-co-0123456789ab",
         );
         assert_eq!(
             plan.source,
             Path::new(
-                "/Volumes/Stash/scratch/effigy/release-source/effigy-builder-source/effigy-artifact-builder-v1-co-0123456789ab/source"
+                "/Volumes/TestScratch/effigy/release-source/effigy-builder-source/effigy-artifact-builder-v1-co-0123456789ab/source"
             )
         );
         assert_eq!(plan.manifest.parent(), Some(plan.stage_root.as_path()));

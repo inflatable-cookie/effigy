@@ -11,20 +11,36 @@ let bin_path = if !args.is_empty() {
     "effigy"
 };
 
+// Checkout paths for the matrix come from the environment, then from
+// `.agents.local.env` at the repo root (see `.agents.local.env.example`).
+let local_env = fs::env_file_entries(path::join(repo_root, ".agents.local.env"));
+
+fn configured_repo(name, local_env) {
+    let value = str::trim(env(name));
+    if value == "" && local_env.contains(name) {
+        value = str::trim(local_env[name].to_string());
+    }
+    if value == "" {
+        throw "[error] " + name + " is not set. Set it in the environment or in "
+            + ".agents.local.env to the absolute path of the checkout to profile.";
+    }
+    value
+}
+
 let matrix = [
     #{
         label: "decodelabs-archetype-library",
-        repo: "/Users/tom/Dev/legacy/libraries/decodelabs/archetype",
+        repo: configured_repo("EFFIGY_PROFILE_REPO_ARCHETYPE", local_env),
         container: "web",
     },
     #{
         label: "decodelabs-brains",
-        repo: "/Users/tom/Dev/legacy/sites/brains",
+        repo: configured_repo("EFFIGY_PROFILE_REPO_BRAINS", local_env),
         container: "web",
     },
     #{
         label: "underlay-reference-stack",
-        repo: "/Users/tom/Dev/projects/underlay-reference",
+        repo: configured_repo("EFFIGY_PROFILE_REPO_UNDERLAY_REFERENCE", local_env),
         container: "stack",
     },
 ];

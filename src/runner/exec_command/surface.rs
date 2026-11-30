@@ -11,7 +11,6 @@ use effigy_manifest::{
     ResolvedWorkspaceContainer, TASK_MANIFEST_FILE,
 };
 use minijinja::{Environment, Value};
-use serde::Serialize;
 
 use crate::runner::container_command::support::validate_running_container_runtime_match;
 use crate::runner::error::RunnerError;
@@ -241,14 +240,15 @@ fn render_alias_command(
     })?;
 
     let context = AliasTemplateContext::from_config(config);
-    template.render(&context).map_err(|error| {
-        RunnerError::task_invocation(format!(
-            "failed to render command template for alias `{alias_name}`: {error}"
-        ))
-    })
+    template
+        .render(context.to_template_value())
+        .map_err(|error| {
+            RunnerError::task_invocation(format!(
+                "failed to render command template for alias `{alias_name}`: {error}"
+            ))
+        })
 }
 
-#[derive(Serialize)]
 struct AliasTemplateContext {
     services: HashMap<String, AliasTemplateService>,
 }
@@ -263,9 +263,20 @@ impl AliasTemplateContext {
                 .collect(),
         }
     }
+
+    fn to_template_value(&self) -> Value {
+        let services: HashMap<String, Value> = self
+            .services
+            .iter()
+            .map(|(name, service)| (name.clone(), service.to_template_value()))
+            .collect();
+        Value::from(HashMap::from([(
+            "services".to_owned(),
+            Value::from(services),
+        )]))
+    }
 }
 
-#[derive(Serialize)]
 struct AliasTemplateService {
     catalog: String,
     params: HashMap<String, Value>,
@@ -282,6 +293,13 @@ impl AliasTemplateService {
                 .collect(),
         }
     }
+
+    fn to_template_value(&self) -> Value {
+        Value::from(HashMap::from([
+            ("catalog".to_owned(), Value::from(self.catalog.as_str())),
+            ("params".to_owned(), Value::from(self.params.clone())),
+        ]))
+    }
 }
 
 fn toml_to_minijinja(value: &toml::Value) -> Value {
@@ -293,11 +311,11 @@ fn toml_to_minijinja(value: &toml::Value) -> Value {
         toml::Value::Array(values) => {
             Value::from(values.iter().map(toml_to_minijinja).collect::<Vec<_>>())
         }
-        toml::Value::Table(values) => Value::from_serialize(
+        toml::Value::Table(values) => Value::from(
             values
                 .iter()
                 .map(|(key, value)| (key.clone(), toml_to_minijinja(value)))
-                .collect::<HashMap<_, _>>(),
+                .collect::<HashMap<String, Value>>(),
         ),
         toml::Value::Datetime(value) => Value::from(value.to_string()),
     }

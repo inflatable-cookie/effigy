@@ -16,9 +16,11 @@ executable copy.
 
 Each route runs `scripts/qualification_backend_proof.py`, uses ordinary
 `effigy container`/`effigy exec` commands, and writes exactly one verdict file:
-`<evidence-root>/<run>/<backend>.verdict.json`. The evidence root defaults to
-`/Volumes/Stash/scratch/effigy/evidence`; the script refuses a root inside the
-run's TMPDIR, so evidence never lands in disposable run scratch (effigy#1041).
+`<evidence-root>/<run>/<backend>.verdict.json`. The evidence root defaults to `$AGENTS_SCRATCH_DIR/effigy/evidence`, read from
+the environment or the repo's `.agents.local.env`, and to the system temp
+directory when neither is set. The script refuses a root inside the run's
+TMPDIR, so evidence never lands in disposable run scratch (effigy#1041). Under
+a run TMPDIR with no `AGENTS_SCRATCH_DIR`, pass `--evidence-root` explicitly.
 Run instructions, the verdict schema and the refusal list are in the script's
 docstring. Use a disposable checkout: teardown retires the stack's containers,
 volumes and networks, and the proof asserts the engine inventory is unchanged

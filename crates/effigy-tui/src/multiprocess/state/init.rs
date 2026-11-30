@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
 use std::time::Instant;
 
 use vt100::Parser as VtParser;
@@ -23,7 +24,12 @@ impl SessionState {
         let process_restart_count = map_for_processes(&process_names, || 0usize);
         let startup_states = map_for_processes(&process_names, || ProcessStartupState::Waiting);
         let vt_parsers = map_for_processes(&process_names, || {
-            VtParser::new(vt_rows, vt_cols, vt_scrollback)
+            // vt100 rejects a zero dimension; clamp it to one cell instead.
+            VtParser::new(
+                NonZeroU16::new(vt_rows).unwrap_or(NonZeroU16::MIN),
+                NonZeroU16::new(vt_cols).unwrap_or(NonZeroU16::MIN),
+                vt_scrollback,
+            )
         });
         let vt_saw_chunk = map_for_processes(&process_names, || false);
 

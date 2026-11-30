@@ -10,8 +10,8 @@ description = "Machine-local dependency link models and state stores for Effigy"
 effigy-core = { path = "../effigy-core" }
 fs2 = "0.4"
 globset = "0.4"
-jsonc-parser = "0.33.1"
-nix = { version = "0.31", default-features = false, features = ["process", "signal"] }
+jsonc-parser = "0.34.0"
+nix = { version = "0.32", default-features = false, features = ["process", "signal"] }
 serde = { version = "1", features = ["derive"] }
 signal-hook = "0.4"
 serde_json = "1"

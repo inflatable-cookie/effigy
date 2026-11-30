@@ -68,8 +68,8 @@ pub(super) fn prepare_runtime_session(
     ));
     let mut state = SessionState::new(
         process_names,
-        VT_PARSER_ROWS,
-        VT_PARSER_COLS,
+        VT_PARSER_ROWS.get(),
+        VT_PARSER_COLS.get(),
         VT_PARSER_SCROLLBACK,
     );
     state.pending_startup = pending_startup;
@@ -100,8 +100,8 @@ pub(super) fn prepare_source_session<'a>(
     let process_names = select_process_tabs(default_tabs, tab_order);
     let mut state = SessionState::new(
         process_names,
-        VT_PARSER_ROWS,
-        VT_PARSER_COLS,
+        VT_PARSER_ROWS.get(),
+        VT_PARSER_COLS.get(),
         VT_PARSER_SCROLLBACK,
     );
     state.pending_startup = tabs.len();
