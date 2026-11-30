@@ -1,5 +1,6 @@
 use effigy_ui::steps::ProgressFrame;
 use std::cell::RefCell;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use effigy_bootstrap::{
@@ -29,14 +30,26 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
     args: BootstrapArgs,
     cwd: PathBuf,
 ) -> Result<String, RunnerError> {
-    let request = crate_resolve_bootstrap(
+    let interactive = effigy_ui::steps::interactive_prompt_allowed()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    let (seed_requested, start_requested, start_skip_reason) = phase_selection(
+        args.repo_url.is_some(),
+        interactive,
+        args.seed,
+        args.no_seed,
+        args.no_start,
+    );
+    let mut request = crate_resolve_bootstrap(
         &cwd,
         args.repo_url.as_deref(),
         args.path.as_deref(),
         args.branch.as_deref(),
-        !args.no_start,
+        start_requested,
     )
     .map_err(map_bootstrap_error)?;
+    request.seed_requested = seed_requested;
+    request.start_skip_reason = start_skip_reason;
 
     if args.plan {
         let plan = crate_plan_bootstrap(&request).map_err(map_bootstrap_error)?;
@@ -87,6 +100,24 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
         crate_render_bootstrap_result(&result, args.output_json),
         args.output_json,
     ))
+}
+
+fn phase_selection(
+    has_url: bool,
+    interactive: bool,
+    seed: bool,
+    no_seed: bool,
+    no_start: bool,
+) -> (bool, bool, Option<&'static str>) {
+    let seed_requested = !no_seed && (seed || (has_url && interactive));
+    let reason = if no_start {
+        Some("--no-start")
+    } else if !has_url && !interactive {
+        Some("non-interactive existing checkout")
+    } else {
+        None
+    };
+    (seed_requested, reason.is_none(), reason)
 }
 
 /// Bundle or catalog sources this Prepare refreshed, in the JSON envelope's
@@ -166,7 +197,7 @@ fn dispatch_bootstrap_entry(repo_root: &Path, selector: &str) -> Result<(), Runn
 /// Dispatch one `setup` or `start` entry through the same pipeline as
 /// `effigy <entry>`: environment, gateway, readiness, secrets and cleanup
 /// are the runner's, not bootstrap's.
-fn run_bootstrap_selector(
+pub(in crate::runner) fn run_bootstrap_selector(
     repo_root: &Path,
     selector: &str,
     phase: &str,
@@ -189,7 +220,11 @@ fn run_bootstrap_selector(
 
 pub(in crate::runner) fn bootstrap_runtime_session_context(phase: &str) -> RuntimeSessionContext {
     RuntimeSessionContext {
-        lease_refresh_policy: LeaseRefreshPolicy::SkipRefresh,
+        lease_refresh_policy: if phase == "bootstrap seed" {
+            LeaseRefreshPolicy::RefreshOnActivation
+        } else {
+            LeaseRefreshPolicy::SkipRefresh
+        },
         public_workspace_cleanup: if phase == "bootstrap start" {
             PublicWorkspaceCleanupOverride::ForceStopOnExit
         } else {
@@ -304,8 +339,14 @@ impl BootstrapProgressReporter {
             BootstrapProgressEvent::SetupTaskFinished { selector, .. } => {
                 self.finish(format!("setup complete ({selector})"));
             }
+            BootstrapProgressEvent::SeedTaskStarted { selector, .. } => {
+                self.note(format!("running seed {selector}"));
+            }
+            BootstrapProgressEvent::SeedTaskFinished { selector, .. } => {
+                self.note(format!("seed complete ({selector})"));
+            }
             BootstrapProgressEvent::StartTaskStarted { selector, .. } => {
-                self.start(starting_label(&selector), task_awaiting(&selector));
+                self.note(starting_label(&selector));
             }
             BootstrapProgressEvent::StartTaskFinished { selector, .. } => {
                 self.finish(format!("start task complete ({selector})"));

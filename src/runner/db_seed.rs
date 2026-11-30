@@ -27,6 +27,7 @@ use crate::runner::container_command::{
 };
 use crate::runner::container_runtime_prep::{
     activate_container_runtime_for_task, build_runtime_activation_plan, ActivationRequest,
+    ContainerTaskActivation,
 };
 use crate::runner::db_services::collect_manifest_database_services;
 use crate::runner::execute::api::run_manifest_task_with_surface_and_env;
@@ -565,7 +566,7 @@ pub(in crate::runner) fn run_db_seed_task_for_policy(
     let manifest = load_task_manifest(&repo_root.join(TASK_MANIFEST_FILE))?;
     if manifest.tasks.contains_key(DB_SEED_TASK) {
         // An app-defined seed task owns its own environment binding.
-        prepare_db_seed_runtime(repo_root, &manifest)?;
+        let _activation = prepare_db_seed_runtime(repo_root, &manifest)?;
         return run_manifest_db_seed_task(repo_root, env_overrides);
     }
     let entries = resolve_builtin_db_seed_entries(repo_root, &manifest, policy, env_overrides)?;
@@ -573,9 +574,11 @@ pub(in crate::runner) fn run_db_seed_task_for_policy(
     for binding in &shared {
         verify_shared_data_target(policy, binding)?;
     }
-    if shared.is_empty() {
-        prepare_builtin_db_seed_runtime(repo_root, policy)?;
-    }
+    let _activation = if shared.is_empty() {
+        Some(prepare_builtin_db_seed_runtime(repo_root, policy)?)
+    } else {
+        None
+    };
     run_builtin_db_seed_entries_with(
         repo_root,
         policy,
@@ -613,9 +616,9 @@ fn run_manifest_db_seed_task(
 fn prepare_db_seed_runtime(
     repo_root: &Path,
     manifest: &effigy_manifest::TaskManifest,
-) -> Result<(), RunnerError> {
+) -> Result<Option<ContainerTaskActivation>, RunnerError> {
     let Some(task) = manifest.tasks.get(DB_SEED_TASK) else {
-        return Ok(());
+        return Ok(None);
     };
     let binding_resolution = resolve_execution_binding_resolution(
         manifest
@@ -629,7 +632,7 @@ fn prepare_db_seed_runtime(
         "database seed",
     )?;
     let Some(policy) = binding_resolution.effective_policy(repo_root)? else {
-        return Ok(());
+        return Ok(None);
     };
     let session_context = data_seed_runtime_session_context();
     let plan = db_seed_runtime_activation_plan(
@@ -641,7 +644,7 @@ fn prepare_db_seed_runtime(
             .map(str::to_owned),
         session_context,
     );
-    activate_container_runtime_for_task(
+    let activation = activate_container_runtime_for_task(
         repo_root,
         &policy,
         ActivationRequest {
@@ -654,13 +657,13 @@ fn prepare_db_seed_runtime(
             reconcile_shared_services: policy.shared_services.is_empty(),
         },
     )?;
-    Ok(())
+    Ok(Some(activation))
 }
 
 fn prepare_builtin_db_seed_runtime(
     repo_root: &Path,
     policy: &effigy_containers::EffectiveContainerPolicy,
-) -> Result<(), RunnerError> {
+) -> Result<ContainerTaskActivation, RunnerError> {
     let session_context = data_seed_runtime_session_context();
     activate_container_runtime_for_task(
         repo_root,
@@ -674,8 +677,7 @@ fn prepare_builtin_db_seed_runtime(
             // alone; one with none keeps its prior bring-up behaviour.
             reconcile_shared_services: policy.shared_services.is_empty(),
         },
-    )?;
-    Ok(())
+    )
 }
 
 fn db_seed_runtime_activation_plan(

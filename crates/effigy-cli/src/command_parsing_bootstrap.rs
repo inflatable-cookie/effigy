@@ -22,6 +22,8 @@ where
             path: None,
             branch: None,
             no_start: false,
+            seed: false,
+            no_seed: false,
             plan: false,
             output_json: false,
         }));
@@ -37,6 +39,8 @@ where
     let mut path: Option<PathBuf> = None;
     let mut branch: Option<String> = None;
     let mut no_start = false;
+    let mut seed = false;
+    let mut no_seed = false;
     let mut plan = false;
     let mut output_json = false;
 
@@ -44,6 +48,8 @@ where
         match arg.as_str() {
             "--json" => output_json = true,
             "--no-start" => no_start = true,
+            "--seed" => seed = true,
+            "--no-seed" => no_seed = true,
             "--plan" => plan = true,
             "--path" => {
                 path = Some(PathBuf::from(next_required_value(
@@ -67,7 +73,7 @@ where
             )),
             "--db-seed" => return Err(retired_flag(
                 "--db-seed",
-                "`[bootstrap].db-seed` handling was removed in v0.15; a first seed is an ordinary repo task in `[bootstrap].setup` (for example `setup = [\"db:seed:schema\"]`), and `effigy container data seed` imports a user-supplied dump explicitly",
+                "`--db-seed` was removed in v0.15; use `container data seed` in `[bootstrap].seed` or run it directly with `--db-seed`",
             )),
             "--fresh" | "--no-prompt" | "--reuse-path" | "--backend" => {
                 return Err(retired_flag(
@@ -80,7 +86,7 @@ where
                             "`--backend` was removed in v0.15; the project's declared environment and the machine's backend preference choose the container backend"
                         }
                         _ => {
-                            "bootstrap prompts were removed in v0.15; there is no interactive destination or dump prompt to disable"
+                            "destination prompts were removed in v0.15; use `--no-seed` to skip bootstrap seeding"
                         }
                     },
                 ))
@@ -101,11 +107,19 @@ where
         }
     }
 
+    if seed && no_seed {
+        return Err(CliParseError::InvalidArguments(
+            "`--seed` and `--no-seed` cannot be combined".to_owned(),
+        ));
+    }
+
     Ok(Command::Bootstrap(BootstrapArgs {
         repo_url,
         path,
         branch,
         no_start,
+        seed,
+        no_seed,
         plan,
         output_json,
     }))
@@ -160,6 +174,13 @@ mod tests {
             Command::Bootstrap(args) => args,
             other => panic!("expected bootstrap command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn seed_flags_are_exclusive() {
+        assert!(bootstrap(parse(&["--seed"]).expect("seed")).seed);
+        assert!(bootstrap(parse(&["--no-seed"]).expect("no seed")).no_seed);
+        assert!(parse(&["--seed", "--no-seed"]).is_err());
     }
 
     #[test]
@@ -233,11 +254,11 @@ mod tests {
     fn retired_flags_name_their_replacement() {
         for (flag, expected) in [
             ("--start", "start is the default"),
-            ("--db-seed", "setup"),
+            ("--db-seed", "[bootstrap].seed"),
             ("--fresh", "container <name> down"),
             ("--backend", "environment"),
-            ("--no-prompt", "prompts were removed"),
-            ("--reuse-path", "prompts were removed"),
+            ("--no-prompt", "--no-seed"),
+            ("--reuse-path", "--no-seed"),
         ] {
             let error = parse(&["./repo", flag, "x"]).expect_err("retired flag");
             let message = error.to_string();

@@ -1,4 +1,4 @@
-//! Bootstrap seed proof: a `setup` selector that seeds a database runs only
+//! Bootstrap seed proof: a `seed` selector that seeds a database runs only
 //! after the environment it depends on reports ready, and a re-run never resets
 //! existing data (Q-009 "First database seed").
 //!
@@ -217,13 +217,15 @@ fn bootstrap_args() -> BootstrapArgs {
         path: None,
         branch: None,
         no_start: true,
+        seed: true,
+        no_seed: false,
         plan: false,
         output_json: false,
     }
 }
 
 #[test]
-fn a_setup_seed_runs_only_after_the_environment_is_ready_and_a_re_run_keeps_data() {
+fn bootstrap_seed_handoff_waits_for_readiness_and_keeps_data() {
     let _guard = lock_test();
     let temp = effigy_test_support::Fixture::workspace("effigy-bootstrap-seed-")
         .expect("private fixture root");
@@ -286,7 +288,16 @@ if !result["success"] { throw("seed failed"); }
         &root.join("effigy.toml"),
         &format!(
             r#"[bootstrap]
-setup = ["env:up", "db:seed"]
+setup = ["env:up"]
+seed = ["db:seed"]
+start = "verify:start"
+
+[tasks."verify:start"]
+run = "test -f db.txt && printf verified > start.txt"
+
+[tasks."seed:fail"]
+run_in = "container"
+run = "exit 7"
 
 [tasks."env:up"]
 run = [{{ rhai = "scripts/env-up.rhai" }}]
@@ -347,6 +358,43 @@ mounts = ["./:/workspace"]
         fs::read_to_string(root.join("db.txt")).expect("kept data"),
         "seeded\nuser-row\n"
     );
+    // Exercise the same dispatch used by URL onboarding with start selected.
+    let mut request = effigy_bootstrap::resolve_bootstrap_request(&root, None, None, None, true)
+        .expect("request");
+    request.seed_requested = true;
+    let run = |request: &effigy_bootstrap::BootstrapRequest, fail_seed: bool| {
+        effigy_bootstrap::execute_bootstrap_request_with_progress(
+            request,
+            |path| {
+                let mut contract = effigy_bootstrap::load_manifest_bootstrap(path)?;
+                if fail_seed {
+                    contract.as_mut().expect("bootstrap contract").seed =
+                        vec!["seed:fail".to_owned()];
+                }
+                Ok(contract)
+            },
+            |root, selector, phase| {
+                crate::runner::bootstrap_command::run_bootstrap_selector(root, selector, phase)
+                    .map_err(|error| {
+                        effigy_bootstrap::BootstrapError::task_invocation(error.to_string())
+                    })
+            },
+            |_| Ok(()),
+        )
+    };
+    run(&request, false).expect("seed and start handoff");
+    assert_eq!(
+        fs::read_to_string(root.join("start.txt")).expect("start marker"),
+        "verified"
+    );
+    fs::remove_file(root.join("start.txt")).expect("remove start marker");
+    let error = run(&request, true).expect_err("failing seed stops bootstrap");
+    assert!(error.to_string().contains("seed:fail"), "{error}");
+    assert!(
+        !root.join("start.txt").exists(),
+        "start must not run after a failed seed"
+    );
+
     let after = fs::read_to_string(&order).expect("read order log");
     assert!(
         !after.lines().any(|line| line == "down"),

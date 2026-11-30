@@ -76,6 +76,7 @@ fn a_plan_lists_clone_sources_submodules_setup_and_start() {
         r#"
 [bootstrap]
 setup = ["workspace:js:prepare", "db:seed"]
+seed = ["container data seed", "seed:legacy"]
 start = "dev"
 submodules = true
 "#,
@@ -86,6 +87,7 @@ submodules = true
     let plan = plan_bootstrap_request(&request).expect("plan");
     assert!(plan.manifest_found);
     assert_eq!(plan.setup, vec!["workspace:js:prepare", "db:seed"]);
+    assert_eq!(plan.seed, vec!["container data seed", "seed:legacy"]);
     assert_eq!(plan.start.as_deref(), Some("dev"));
     assert!(plan.submodules);
 
@@ -103,6 +105,8 @@ submodules = true
         serde_json::from_str(&render_bootstrap_plan(&plan, true)).expect("plan json");
     assert_eq!(json["schema"], "effigy.bootstrap.v1");
     assert_eq!(json["plan"]["setup"][0], "workspace:js:prepare");
+    assert_eq!(json["plan"]["seed"][1], "seed:legacy");
+    assert_eq!(json["plan"]["seed_requested"], false);
     assert_eq!(json["plan"]["start"], "dev");
     assert_eq!(json["plan"]["submodules"], true);
 }
@@ -149,6 +153,8 @@ fn a_result_renders_sources_submodules_setup_and_start() {
             destination_source: "explicit-path",
             branch: None,
             start_requested: true,
+            seed_requested: false,
+            start_skip_reason: None,
         },
         root_repo_state: "cloned",
         manifest_path: PathBuf::from("/dev/app/effigy.toml"),
@@ -161,6 +167,8 @@ fn a_result_renders_sources_submodules_setup_and_start() {
             drift: vec!["submodule `vendor/lib` has local changes; left untouched".to_owned()],
         },
         setup_selectors: vec!["prepare".to_owned()],
+        seed_selectors: Vec::new(),
+        seed_ran: Vec::new(),
         setup_ran: vec!["prepare".to_owned()],
         start_selector: Some("dev".to_owned()),
         start_ran: true,
@@ -192,6 +200,8 @@ fn a_result_without_a_start_says_so() {
             destination_source: "existing-checkout",
             branch: None,
             start_requested: true,
+            seed_requested: false,
+            start_skip_reason: None,
         },
         root_repo_state: "existing",
         manifest_path: PathBuf::from("/dev/app/effigy.toml"),
@@ -200,6 +210,8 @@ fn a_result_without_a_start_says_so() {
         sources: Vec::new(),
         submodules: SubmoduleReport::default(),
         setup_selectors: Vec::new(),
+        seed_selectors: Vec::new(),
+        seed_ran: Vec::new(),
         setup_ran: Vec::new(),
         start_selector: None,
         start_ran: false,

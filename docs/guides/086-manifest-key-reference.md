@@ -49,6 +49,7 @@ At `bootstrap`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
+| `seed` | list of string | Ordered optional seeding selectors run after setup. |
 | `setup` | list of string | Ordered task selectors run after the checkout, its sources and its submodules are ready. |
 | `start` | string | The one task selector started last unless `--no-start` is passed. |
 | `submodules` | boolean | Recursively initialise submodules at their recorded commits. Default `false`. |

@@ -14,6 +14,9 @@ pub struct ManifestBootstrapConfig {
     /// submodules are ready.
     #[serde(default)]
     pub setup: Vec<String>,
+    /// Ordered optional seeding selectors run after setup.
+    #[serde(default)]
+    pub seed: Vec<String>,
     /// The one task selector started last unless `--no-start` is passed.
     #[serde(default)]
     pub start: Option<String>,
@@ -72,8 +75,21 @@ submodules = true
     fn bootstrap_defaults_to_nothing_configured() {
         let bootstrap: ManifestBootstrapConfig = toml::from_str("").expect("parse bootstrap");
         assert!(bootstrap.setup.is_empty());
+        assert!(bootstrap.seed.is_empty());
         assert_eq!(bootstrap.start, None);
         assert!(!bootstrap.submodules);
+    }
+
+    #[test]
+    fn bootstrap_seed_accepts_ordered_entries() {
+        for entries in [
+            vec!["container data seed"],
+            vec!["container data seed", "seed:legacy-mariadb"],
+        ] {
+            let text = format!("seed = {:?}", entries);
+            let bootstrap: ManifestBootstrapConfig = toml::from_str(&text).expect("parse seed");
+            assert_eq!(bootstrap.seed, entries);
+        }
     }
 
     #[test]
