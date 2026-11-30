@@ -1366,6 +1366,16 @@ pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    const EXPECTED_LEGACY_GATEWAY_FILES: [(&str, u64); 7] = [
+        ("routes.lock", 8 << 20),
+        ("gateway.lock", 8 << 20),
+        ("gateway.transition.lock", 8 << 20),
+        ("loopback-ips.json", 8 << 20),
+        ("loopback-ips.lock", 8 << 20),
+        ("gateway.stderr.log", 64 << 20),
+        ("gateway.stdout.log", 64 << 20),
+    ];
+
     fn legacy_gateway_fixture() -> (tempfile::TempDir, PathBuf) {
         let home = tempfile::tempdir().unwrap();
         let gateway = home.path().join(".effigy/gateway");
@@ -1377,7 +1387,7 @@ pub(crate) mod tests {
     #[test]
     fn adopt_legacy_files_transfers_fixed_gateway_state_and_logs() {
         let (home, gateway) = legacy_gateway_fixture();
-        for (index, (name, _)) in LEGACY_GATEWAY_FILES.iter().enumerate() {
+        for (index, (name, _)) in EXPECTED_LEGACY_GATEWAY_FILES.iter().enumerate() {
             let path = gateway.join(name);
             std::fs::write(&path, format!("legacy file {index}")).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
@@ -1385,7 +1395,7 @@ pub(crate) mod tests {
 
         adopt_legacy_files(home.path(), nix::unistd::Uid::effective().as_raw()).unwrap();
 
-        for (index, (name, _)) in LEGACY_GATEWAY_FILES.iter().enumerate() {
+        for (index, (name, _)) in EXPECTED_LEGACY_GATEWAY_FILES.iter().enumerate() {
             let path = gateway.join(name);
             let metadata = std::fs::metadata(&path).unwrap();
             assert_eq!(metadata.uid(), nix::unistd::Uid::effective().as_raw());
@@ -1416,9 +1426,9 @@ pub(crate) mod tests {
             .unwrap();
 
             let calls = calls.into_inner();
-            assert_eq!(calls.len(), LEGACY_GATEWAY_FILES.len());
+            assert_eq!(calls.len(), EXPECTED_LEGACY_GATEWAY_FILES.len());
             for ((path, name, is_dir, max, target_uid), (expected_name, expected_max)) in
-                calls.iter().zip(LEGACY_GATEWAY_FILES)
+                calls.iter().zip(EXPECTED_LEGACY_GATEWAY_FILES)
             {
                 assert_eq!(path, &gateway);
                 assert_eq!(name, expected_name);
@@ -1437,7 +1447,7 @@ pub(crate) mod tests {
             assert_ne!(current_uid, 0, "run this fixture without root privileges");
             let uid = current_uid.wrapping_add(1);
             assert_ne!(uid, current_uid);
-            for (name, _) in LEGACY_GATEWAY_FILES {
+            for (name, max) in EXPECTED_LEGACY_GATEWAY_FILES {
                 let (home, gateway) = legacy_gateway_fixture();
                 let path = gateway.join(name);
                 std::fs::write(&path, b"owned by the current unprivileged user").unwrap();
@@ -1446,44 +1456,18 @@ pub(crate) mod tests {
                     current_uid,
                     "fixture owner for {name}"
                 );
-                let dir = DirFd::open(&gateway).unwrap();
-                let mut refused = None;
-
-                let result = adopt_legacy_gateway_files_with(
-                    &dir,
-                    cx,
-                    uid,
-                    |dir, cx, entry, is_dir, max, target_uid| {
-                        let path = dir.path().join(entry);
-                        let metadata = match std::fs::symlink_metadata(&path) {
-                            Ok(metadata) => metadata,
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                            Err(error) => return Err(error),
-                        };
-                        if !effigy_kernel::fs::setup_owner_matches(metadata.uid(), target_uid) {
-                            refused = Some(entry.to_owned());
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "foreign setup owner",
-                            ));
-                        }
-                        dir.adopt_setup_entry(
-                            cx,
-                            &FileName::new(entry).map_err(error)?,
-                            is_dir,
-                            max,
-                        )
-                        .map_err(error)
-                    },
+                let setup_dir = DirFd::open(&gateway).unwrap().with_setup_uid_for_test(uid);
+                let refusal = setup_dir
+                    .adopt_setup_entry(cx, &FileName::new(name).unwrap(), false, max)
+                    .expect_err("accepted a file owned by neither root nor the target UID");
+                assert!(
+                    refusal.to_string().contains("foreign setup owner"),
+                    "expected the real owner refusal for {name}, got {refusal}"
                 );
-
-                let refusal = result.unwrap_err();
-                assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied, "{name}");
-                assert_eq!(refusal.to_string(), "foreign setup owner", "{name}");
-                assert_eq!(refused.as_deref(), Some(name));
                 assert_eq!(
                     std::fs::metadata(path).unwrap().uid(),
-                    nix::unistd::Uid::effective().as_raw()
+                    current_uid,
+                    "refusal must leave {name} owned by the current user"
                 );
                 drop(home);
             }
@@ -1498,7 +1482,7 @@ pub(crate) mod tests {
 
     #[test]
     fn adopt_legacy_files_refuses_symlinks_and_hard_links_for_fixed_files() {
-        for (name, _) in LEGACY_GATEWAY_FILES {
+        for (name, _) in EXPECTED_LEGACY_GATEWAY_FILES {
             let (home, gateway) = legacy_gateway_fixture();
             let target = home.path().join("target");
             std::fs::write(&target, b"outside gateway").unwrap();
@@ -1523,7 +1507,7 @@ pub(crate) mod tests {
 
     #[test]
     fn adopt_legacy_files_refuses_foreign_owners_and_oversized_fixed_files() {
-        for (name, max) in LEGACY_GATEWAY_FILES {
+        for (name, max) in EXPECTED_LEGACY_GATEWAY_FILES {
             let (home, gateway) = legacy_gateway_fixture();
             let path = gateway.join(name);
             std::fs::File::create(&path)
