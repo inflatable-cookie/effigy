@@ -271,5 +271,84 @@ class Rules(unittest.TestCase):
                 proof.result(refused, "version")
 
 
+class DefaultEvidenceRootTests(unittest.TestCase):
+    """The default evidence root follows Effigy's dotenv rules for
+    `.agents.local.env`, lets the environment win, and refuses a temp-based
+    default inside TMPDIR."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="qualification-default-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.repo = self.base / "repo"
+        self.repo.mkdir()
+        self.scratch = self.base / "scratch"
+
+    def write_local(self, text: str) -> None:
+        (self.repo / ".agents.local.env").write_text(text, encoding="utf-8")
+
+    def test_dotenv_parser_matches_effigy_rules(self) -> None:
+        entries = proof.parse_dotenv_entries(
+            "# comment\n\nexport AGENTS_SCRATCH_DIR = '/first'\n"
+            "KEY_WITH_EQUALS=a=b=c\nNO_EQUALS\n=empty_key\n"
+            'UNMATCHED="value\n'
+            'AGENTS_SCRATCH_DIR="/second"\n'
+        )
+        self.assertEqual(entries["AGENTS_SCRATCH_DIR"], "/second")
+        self.assertEqual(entries["KEY_WITH_EQUALS"], "a=b=c")
+        self.assertEqual(entries["UNMATCHED"], '"value')
+        self.assertNotIn("NO_EQUALS", entries)
+        self.assertNotIn("", entries)
+
+    def test_file_value_is_read_through_export_prefix(self) -> None:
+        self.write_local(f'# local paths\nexport AGENTS_SCRATCH_DIR="{self.scratch}"\n')
+        self.assertEqual(
+            proof.default_evidence_root(self.repo, {}),
+            self.scratch / "effigy" / "evidence",
+        )
+
+    def test_last_duplicate_assignment_wins(self) -> None:
+        self.write_local(
+            f"AGENTS_SCRATCH_DIR={self.scratch}/old\nAGENTS_SCRATCH_DIR={self.scratch}\n"
+        )
+        self.assertEqual(
+            proof.default_evidence_root(self.repo, {}),
+            self.scratch / "effigy" / "evidence",
+        )
+
+    def test_environment_beats_local_file(self) -> None:
+        self.write_local(f"AGENTS_SCRATCH_DIR={self.scratch}/file\n")
+        env_scratch = self.base / "env-scratch"
+        self.assertEqual(
+            proof.default_evidence_root(self.repo, {"AGENTS_SCRATCH_DIR": str(env_scratch)}),
+            env_scratch / "effigy" / "evidence",
+        )
+
+    def test_blank_environment_value_falls_back_to_local_file(self) -> None:
+        self.write_local(f"AGENTS_SCRATCH_DIR={self.scratch}\n")
+        self.assertEqual(
+            proof.default_evidence_root(self.repo, {"AGENTS_SCRATCH_DIR": "   "}),
+            self.scratch / "effigy" / "evidence",
+        )
+
+    def test_unset_everywhere_uses_temp_and_is_refused_inside_tmpdir(self) -> None:
+        fake_temp = self.base / "tmpdir"
+        fake_temp.mkdir()
+        previous = tempfile.tempdir
+        tempfile.tempdir = str(fake_temp)
+        try:
+            root = proof.default_evidence_root(self.repo, {})
+        finally:
+            tempfile.tempdir = previous
+        self.assertEqual(root, fake_temp / "effigy" / "evidence")
+        with self.assertRaises(proof.Refusal):
+            proof.evidence_root(str(root), str(fake_temp))
+
+    def test_relative_scratch_value_is_refused(self) -> None:
+        root = proof.default_evidence_root(self.repo, {"AGENTS_SCRATCH_DIR": "relative/scratch"})
+        with self.assertRaises(proof.Refusal):
+            proof.evidence_root(str(root), None)
+
+
 if __name__ == "__main__":
     unittest.main()

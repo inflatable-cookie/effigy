@@ -48,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,25 +57,53 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 RUN_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
+def _strip_matching_quotes(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def parse_dotenv_entries(text: str) -> dict[str, str]:
+    """Dotenv entries read the way Effigy's own parser reads them
+    (crates/effigy-env/src/dotenv.rs): comments and blank lines skipped, an
+    `export ` prefix accepted, the first `=` splits the key, matching quotes
+    are stripped, and the last assignment of a key wins."""
+    entries: dict[str, str] = {}
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].lstrip()
+        key_raw, sep, value_raw = line.partition("=")
+        if not sep:
+            continue
+        key = key_raw.strip()
+        if not key:
+            continue
+        entries[key] = _strip_matching_quotes(value_raw.strip())
+    return entries
+
+
 def _local_env_value(path: Path, key: str) -> str:
-    """The value of `key` in a dotenv-style file, or empty when absent."""
+    """The value of `key` in a dotenv file, or empty when absent or unreadable."""
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        text = path.read_text(encoding="utf-8")
     except OSError:
         return ""
-    for line in lines:
-        name, sep, value = line.strip().partition("=")
-        if sep and name.strip() == key:
-            return value.strip().strip("'\"")
-    return ""
+    return parse_dotenv_entries(text).get(key, "")
 
 
-def default_evidence_root() -> Path:
-    """`$AGENTS_SCRATCH_DIR/effigy/evidence`, from the environment or the repo's
-    `.agents.local.env`; system temp when neither is set."""
-    scratch = os.environ.get("AGENTS_SCRATCH_DIR", "").strip()
+def default_evidence_root(
+    repo_root: Path = REPO_ROOT, environ: Mapping[str, str] | None = None
+) -> Path:
+    """`$AGENTS_SCRATCH_DIR/effigy/evidence`. The environment wins over the
+    repo's `.agents.local.env`, and the system temp directory is the last
+    fallback. An empty value counts as unset, as the Rhai profile script treats it."""
+    env = os.environ if environ is None else environ
+    scratch = str(env.get("AGENTS_SCRATCH_DIR", "")).strip()
     if not scratch:
-        scratch = _local_env_value(REPO_ROOT / ".agents.local.env", "AGENTS_SCRATCH_DIR")
+        scratch = _local_env_value(repo_root / ".agents.local.env", "AGENTS_SCRATCH_DIR").strip()
     if scratch:
         return Path(scratch) / "effigy" / "evidence"
     return Path(tempfile.gettempdir()) / "effigy" / "evidence"
