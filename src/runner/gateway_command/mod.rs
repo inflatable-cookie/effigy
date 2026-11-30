@@ -2451,7 +2451,7 @@ fn probe_low_ports(
     let addresses = low_port_addresses(config);
     probe_bind_addresses(&addresses, progress, |address| {
         let argv: Vec<OsString> = vec![
-            std::env::current_exe()?.into_os_string(),
+            effigy_gateway::setup::resolve_current_exe()?.into_os_string(),
             effigy_gateway::linux_operator::BIND_PROBE_ENTRY.into(),
             OsString::from(address),
         ];
@@ -2946,7 +2946,7 @@ fn run_gateway_setup(
                 )?;
             }
             let argv = setup_elevation_argv(
-                &std::env::current_exe()?,
+                &effigy_gateway::setup::resolve_current_exe()?,
                 operator_uid.as_raw(),
                 &operator_home,
                 remove,
@@ -3016,7 +3016,7 @@ fn run_gateway_setup(
                             cx,
                             &effigy_gateway::linux_operator::LaunchPaths::standard(&home),
                             operator_uid.as_raw(),
-                            &std::env::current_exe()?,
+                            &effigy_gateway::setup::resolve_current_exe()?,
                             &mut effigy_gateway::linux_operator::Systemctl::default(),
                         )
                     },

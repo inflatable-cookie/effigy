@@ -254,6 +254,38 @@ pub(super) fn remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn resolved_symlink_image_reads_regular_executable_without_following_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("effigy");
+        let link = dir.path().join("homebrew-effigy");
+        let expected = b"fixture executable image";
+        std::fs::write(&target, expected).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let resolved = crate::setup::resolve_executable(&link).unwrap();
+        assert_eq!(resolved, target.canonicalize().unwrap());
+        assert_eq!(image(&resolved).unwrap(), expected);
+    }
+
+    #[test]
+    fn broker_image_refuses_direct_and_broken_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("effigy");
+        let link = dir.path().join("effigy-link");
+        let broken = dir.path().join("broken-link");
+        std::fs::write(&target, b"fixture executable image").unwrap();
+        symlink(&target, &link).unwrap();
+        symlink(dir.path().join("missing"), &broken).unwrap();
+
+        assert!(image(&link).is_err());
+        assert!(image(&broken).is_err());
+        assert!(crate::setup::resolve_executable(&broken).is_err());
+    }
+
     #[test]
     fn loaded_foreign_job_and_unknown_observation_never_bootout() {
         crate::setup::tests::with_run(|run, cx, home| {

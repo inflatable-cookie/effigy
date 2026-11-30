@@ -484,7 +484,7 @@ pub enum StartPhase {
 pub fn up_observed(config: &GatewayConfig, report: &dyn Fn(StartPhase)) -> io::Result<Status> {
     up_with_executable_observed(
         config,
-        &std::env::current_exe()?,
+        &crate::setup::resolve_current_exe()?,
         StartupBudget::DEFAULT,
         report,
     )

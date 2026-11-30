@@ -33,6 +33,18 @@ const MAX_FILE: u64 = 8 << 20;
 /// room for one (#392); a larger file is not the binary setup just ran.
 const MAX_STAGED_EXECUTABLE: u64 = 512 << 20;
 
+/// Resolve the running executable to its regular-file target before callers
+/// open it with `O_NOFOLLOW` (for example, Homebrew's `bin/effigy` symlink).
+pub fn resolve_current_exe() -> io::Result<PathBuf> {
+    resolve_executable(&std::env::current_exe()?)
+}
+
+/// Resolve an executable path while retaining no-follow checks at the later
+/// open boundary.
+pub fn resolve_executable(path: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(path)
+}
+
 /// True only when a staged image of this length may be read for setup.
 fn staged_executable_fits(len: u64) -> bool {
     len <= MAX_STAGED_EXECUTABLE
@@ -249,7 +261,7 @@ pub fn session<T>(
         let temp = tempfile::Builder::new()
             .prefix("gateway-setup-")
             .tempdir_in(root.path())?;
-        let source = std::env::current_exe()?;
+        let source = resolve_current_exe()?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -857,7 +869,7 @@ pub fn apply_platform(
             &MacosPlatform {
                 identity: (operator, user.gid.as_raw()),
                 dns_bind: config.dns.bind_addr,
-                helper: &std::env::current_exe()?,
+                helper: &resolve_current_exe()?,
                 etc: &etc,
                 jobs: &jobs,
                 library: &library,
