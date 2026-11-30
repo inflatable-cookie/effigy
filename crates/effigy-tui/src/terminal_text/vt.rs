@@ -1,3 +1,5 @@
+use std::num::NonZeroU16;
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
@@ -5,6 +7,20 @@ use vt100::{Parser as VtParser, Screen};
 
 use crate::core::{LogEntry, LogEntryKind};
 use crate::terminal_text::config::VT_PARSER_SCROLLBACK;
+
+/// The screen's (rows, cols) as plain integers. vt100 0.18 stores them as
+/// `NonZeroU16`; every size it reports is non-zero, so the widening is lossless.
+fn screen_size(screen: &Screen) -> (u16, u16) {
+    let (rows, cols) = screen.size();
+    (rows.get(), cols.get())
+}
+
+/// A screen dimension for `set_size`, which rejects zero. Panel sizes are
+/// clamped to at least one row or column before they reach here.
+fn screen_dimension(value: usize) -> NonZeroU16 {
+    let clamped = u16::try_from(value.max(1)).unwrap_or(u16::MAX);
+    NonZeroU16::new(clamped).unwrap_or(NonZeroU16::MIN)
+}
 
 pub fn vt_logs(
     parser: &mut VtParser,
@@ -14,8 +30,11 @@ pub fn vt_logs(
     follow: bool,
 ) -> (Vec<LogEntry>, usize, usize) {
     let safe_rows = panel_rows.max(1);
-    let (_, current_cols) = parser.screen().size();
-    parser.screen_mut().set_size(safe_rows as u16, current_cols);
+    let (_, current_cols) = screen_size(parser.screen());
+    parser.screen_mut().set_size(
+        screen_dimension(safe_rows),
+        screen_dimension(usize::from(current_cols)),
+    );
     let max_offset = vt_max_scrollback(parser);
     let clamped = if follow {
         max_offset
@@ -31,7 +50,7 @@ pub fn vt_logs(
         .map(|row| LogEntry {
             styles: None,
             kind: LogEntryKind::Stdout,
-            line: String::from_utf8_lossy(&row).into_owned(),
+            line: row,
         })
         .collect();
     (rows, clamped, max_offset)
@@ -260,7 +279,7 @@ fn parse_csi_parameter(parameter: &[u8]) -> Option<usize> {
 
 impl VtHistoryCache {
     pub(crate) fn process_chunk(&mut self, parser: &mut VtParser, chunk: &[u8]) {
-        let screen_rows = usize::from(parser.screen().size().0);
+        let screen_rows = usize::from(screen_size(parser.screen()).0);
         let mut segment_start = 0;
         for (index, byte) in chunk.iter().enumerate() {
             if *byte != b'\n' {
@@ -292,7 +311,7 @@ impl VtHistoryCache {
             bytes,
             history_is_full,
             parser.screen().cursor_position(),
-            parser.screen().size(),
+            screen_size(parser.screen()),
         );
         wraps_or_controls_scroll || command_scrolls
     }
@@ -378,7 +397,7 @@ impl VtHistoryCache {
 
     pub(crate) fn layout(&mut self, parser: &mut VtParser, width: u16) -> &VtVisualLayout {
         let width = width.max(1);
-        let (screen_rows, parser_cols) = parser.screen().size();
+        let (screen_rows, parser_cols) = screen_size(parser.screen());
         if self.screen_rows != screen_rows || self.parser_cols != parser_cols {
             let (rows, _, _) = collect_vt_history_rows(parser);
             self.rows = rows;
@@ -676,7 +695,7 @@ fn chunk_may_scroll_full_history(screen: &Screen, bytes: &[u8], history_is_full:
         return false;
     }
 
-    let (rows, cols) = screen.size();
+    let (rows, cols) = screen_size(screen);
     let (cursor_row, cursor_col) = screen.cursor_position();
     let printable_bytes = bytes
         .iter()
@@ -711,7 +730,7 @@ pub(crate) fn vt_screen_row_line(
 }
 
 fn collect_vt_history_rows(parser: &mut VtParser) -> (Vec<VtRow>, usize, usize) {
-    let (screen_rows, _) = parser.screen().size();
+    let (screen_rows, _) = screen_size(parser.screen());
     let safe_rows = usize::from(screen_rows.max(1));
     let previous_scrollback = parser.screen().scrollback();
     let cursor_row = usize::from(parser.screen().cursor_position().0);
@@ -742,7 +761,7 @@ fn current_screen_rows(parser: &mut VtParser, screen_rows: usize) -> Vec<VtRow> 
 }
 
 fn history_row_at(parser: &mut VtParser, logical_row: usize, scrollback_rows: usize) -> VtRow {
-    let (screen_rows, _) = parser.screen().size();
+    let (screen_rows, _) = screen_size(parser.screen());
     let screen_rows = usize::from(screen_rows.max(1));
     if logical_row < screen_rows {
         parser.screen_mut().set_scrollback(scrollback_rows);
@@ -758,7 +777,7 @@ fn same_vt_row(left: &VtRow, right: &VtRow) -> bool {
 }
 
 fn vt_row(screen: &Screen, row: u16, cursor_col: Option<u16>) -> Option<VtRow> {
-    let (rows, cols) = screen.size();
+    let (rows, cols) = screen_size(screen);
     if cols == 0 || row >= rows {
         return None;
     }

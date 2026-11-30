@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::num::NonZeroU16;
 use std::time::Duration;
 
 use ratatui::style::{Color, Style};
@@ -9,6 +10,10 @@ use crate::core::LogEntryKind;
 use super::{
     ansi_line, format_elapsed, ingest_log_payload, runtime_meta_line, sanitize_log_text, vt_logs,
 };
+
+fn nonzero(value: u16) -> NonZeroU16 {
+    NonZeroU16::new(value).expect("test dimensions are non-zero")
+}
 
 /// Every SGR colour class the panes render keeps its own parsed form: basic
 /// foreground colours, 256-indexed colours and truecolor RGB each produce
@@ -133,7 +138,7 @@ fn ansi_line_ignores_non_sgr_escape_sequences() {
 
 #[test]
 fn vt_logs_clamps_overscroll_without_panicking() {
-    let mut parser = VtParser::new(8, 40, 200);
+    let mut parser = VtParser::new(nonzero(8), nonzero(40), 200);
     for i in 0..200 {
         parser.process(format!("line-{i}\n").as_bytes());
     }
@@ -145,7 +150,7 @@ fn vt_logs_clamps_overscroll_without_panicking() {
 
 #[test]
 fn vt_logs_reports_full_scrollback_range_not_one_screen_only() {
-    let mut parser = VtParser::new(8, 40, 200);
+    let mut parser = VtParser::new(nonzero(8), nonzero(40), 200);
     for i in 0..40 {
         parser.process(format!("line-{i}\n").as_bytes());
     }
@@ -160,7 +165,7 @@ fn vt_logs_reports_full_scrollback_range_not_one_screen_only() {
 
 #[test]
 fn vt_logs_do_not_rewrap_terminal_rows_to_narrow_panel_width() {
-    let mut parser = VtParser::new(8, 80, 100);
+    let mut parser = VtParser::new(nonzero(8), nonzero(80), 100);
     parser.process(b"progress: 1234567890123456789012345678901234567890");
 
     let (rows, _, _) = vt_logs(&mut parser, 8, 20, 0, true);

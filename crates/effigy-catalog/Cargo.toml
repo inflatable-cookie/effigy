@@ -10,7 +10,7 @@ description = "Service catalog and compose assembly for Effigy container environ
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
-minijinja = "2"
+minijinja = "3"
 indexmap = { version = "2", features = ["serde"] }
 rust-embed = { version = "8", features = ["debug-embed"] }
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }

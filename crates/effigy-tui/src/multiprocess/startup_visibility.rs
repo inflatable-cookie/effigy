@@ -387,7 +387,11 @@ impl PtySession {
             slave,
             initial_modes,
             output: Vec::new(),
-            screen: vt100::Parser::new(24, 100, 0),
+            screen: vt100::Parser::new(
+                std::num::NonZeroU16::new(24).expect("PTY rows are non-zero"),
+                std::num::NonZeroU16::new(100).expect("PTY cols are non-zero"),
+                0,
+            ),
             cursor_query_answered: false,
         }
     }

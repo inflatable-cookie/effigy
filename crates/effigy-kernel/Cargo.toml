@@ -19,8 +19,8 @@ test-support = []
 effigy-core = { path = "../effigy-core" }
 effigy-ui = { path = "../effigy-ui" }
 libc = "0.2"
-nix = { version = "0.31", default-features = false, features = ["fs", "socket", "uio"] }
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "socket", "uio"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
@@ -30,7 +30,7 @@ unicode-normalization = "0.1"
 effigy-test-support = { path = "../effigy-test-support" }
 # Interpreter conformance only: product engines still own script integration.
 rhai = "1"
-syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+syn = { version = "3", features = ["full", "visit", "extra-traits"] }
 proc-macro2 = "1"
 tempfile = "3"
 

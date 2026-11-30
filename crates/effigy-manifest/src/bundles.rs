@@ -809,7 +809,7 @@ pub(super) fn render_bundle_template_with_inputs(
         },
     };
     template
-        .render(context)
+        .render(minijinja::value::Serde(context))
         .map_err(|error| ManifestError::Render {
             path: manifest_path.to_path_buf(),
             detail: format!("bundle `{bundle_name}` template render error: {error}"),

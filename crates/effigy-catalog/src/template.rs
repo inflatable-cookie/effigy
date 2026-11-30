@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 
 use minijinja::{Environment, Value};
-use serde::Serialize;
 
 use crate::error::CatalogError;
 use crate::schema::{ParamSchema, ParamType, ServiceSchema};
@@ -47,7 +46,7 @@ impl TemplateRenderer {
                 reason: e.to_string(),
             })?;
 
-        tmpl.render(context)
+        tmpl.render(Value::from(context))
             .map_err(|e| CatalogError::TemplateRenderError {
                 name: fragment_name.to_string(),
                 reason: format!("render error: {e}"),
@@ -148,10 +147,9 @@ impl Default for TemplateRenderer {
 }
 
 /// Context passed to a fragment template during rendering.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct TemplateContext {
     /// Validated parameter values.
-    #[serde(flatten)]
     pub params: HashMap<String, Value>,
 
     /// The name assigned to this service in the compose file.
@@ -176,8 +174,41 @@ pub struct TemplateContext {
     pub host_gid: u32,
 }
 
+/// Template view of a [`TemplateContext`]: parameters sit at the top level
+/// beside the system variables, as they did when the context was serialized.
+impl From<&TemplateContext> for Value {
+    fn from(context: &TemplateContext) -> Self {
+        let mut map: HashMap<String, Value> = context.params.clone();
+        map.insert(
+            "service_name".to_owned(),
+            Value::from(context.service_name.as_str()),
+        );
+        let services: HashMap<String, Value> = context
+            .services
+            .iter()
+            .map(|(role, sibling)| (role.clone(), Value::from(sibling)))
+            .collect();
+        map.insert("services".to_owned(), Value::from(services));
+        map.insert(
+            "repo_root".to_owned(),
+            Value::from(context.repo_root.as_str()),
+        );
+        map.insert(
+            "catalog_path".to_owned(),
+            Value::from(context.catalog_path.as_str()),
+        );
+        map.insert(
+            "project_name".to_owned(),
+            Value::from(context.project_name.as_str()),
+        );
+        map.insert("host_uid".to_owned(), Value::from(context.host_uid));
+        map.insert("host_gid".to_owned(), Value::from(context.host_gid));
+        Value::from(map)
+    }
+}
+
 /// Information about a sibling service in the stack.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct SiblingService {
     /// Service name in the compose file.
     pub name: String,
@@ -190,6 +221,17 @@ pub struct SiblingService {
 
     /// Validated manifest parameters declared for this sibling.
     pub params: HashMap<String, Value>,
+}
+
+impl From<&SiblingService> for Value {
+    fn from(sibling: &SiblingService) -> Self {
+        let mut map: HashMap<String, Value> = HashMap::new();
+        map.insert("name".to_owned(), Value::from(sibling.name.as_str()));
+        map.insert("catalog".to_owned(), Value::from(sibling.catalog.as_str()));
+        map.insert("port".to_owned(), Value::from(sibling.port));
+        map.insert("params".to_owned(), Value::from(sibling.params.clone()));
+        Value::from(map)
+    }
 }
 
 /// System-level context variables.
@@ -227,7 +269,7 @@ pub(crate) fn toml_to_minijinja(v: &toml::Value) -> Value {
                 .iter()
                 .map(|(k, v)| (k.clone(), toml_to_minijinja(v)))
                 .collect();
-            Value::from_serialize(&map)
+            Value::from(map)
         }
         toml::Value::Datetime(dt) => Value::from(dt.to_string()),
     }
