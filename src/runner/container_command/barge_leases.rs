@@ -2084,6 +2084,18 @@ mod tests {
     }
 
     #[test]
+    fn relative_checkout_fallback_uses_invocation_cwd() {
+        let invocation_cwd = tempfile::tempdir().expect("tempdir");
+        let relative = Path::new(invocation_cwd.path().file_name().expect("tempdir basename"))
+            .join("missing-checkout");
+
+        assert_eq!(
+            canonical_or_absolute(&relative, invocation_cwd.path()).expect("resolve relative"),
+            invocation_cwd.path().join(relative)
+        );
+    }
+
+    #[test]
     fn explicit_docker_profile_prune_errors_while_global_prune_skips_it() {
         let fixture = BargeFixture::new();
         fixture.declare_profiles(&[("default", 4), ("effigy", 4)]);
