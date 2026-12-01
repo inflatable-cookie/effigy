@@ -505,3 +505,33 @@ fn parse_platform(value: &str) -> Result<String, CliParseError> {
         .map(|platform| platform.to_string())
         .map_err(|error| CliParseError::InvalidArguments(format!("invalid --platform: {error}")))
 }
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn platform_options_validate_and_refuse_non_tasks() {
+        for args in [
+            vec!["--platform", "linux", "build"],
+            vec!["--platform=linux", "build"],
+        ] {
+            let (remaining, options) =
+                strip_global_cli_flags(args.into_iter().map(str::to_owned).collect())
+                    .expect("valid");
+            assert_eq!(remaining, ["build"]);
+            assert_eq!(options.task_platform.as_deref(), Some("linux-any"));
+        }
+        for args in [
+            vec!["--platform"],
+            vec!["--platform", "arm64", "build"],
+            vec!["--platform=bogus", "build"],
+        ] {
+            assert!(strip_global_cli_flags(args.into_iter().map(str::to_owned).collect()).is_err());
+        }
+        let (_, options) =
+            strip_global_cli_flags(vec!["--platform=linux".into(), "--version".into()])
+                .expect("flags");
+        assert!(apply_global_cli_options(Command::Version, &options).is_err());
+    }
+}

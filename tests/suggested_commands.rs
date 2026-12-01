@@ -342,6 +342,9 @@ fn sample_value(placeholder: &str, preceding: Option<&str>) -> &'static str {
             name.push_str(flag);
         }
     }
+    if preceding == Some("--platform") {
+        return "linux-any";
+    }
     if name.contains("digest") || name.contains("sha") {
         return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     }

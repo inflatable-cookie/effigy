@@ -698,6 +698,7 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
 fn capture_process(repo_root: &Path, program: &OsStr, args: &[OsString]) -> ProcessCommand {
     let mut command = ProcessCommand::new(program);
     command.current_dir(repo_root).args(args);
+    crate::runner::task_engine::apply_platform(&mut command);
     command
 }
 

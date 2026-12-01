@@ -1136,6 +1136,10 @@
         "group": {
           "type": "string"
         },
+        "platform": {
+          "description": "Platform constraint for Oxide placement.",
+          "type": "string"
+        },
         "rhai": {
           "type": "string"
         },
@@ -1418,6 +1422,10 @@
           "type": "string"
         },
         "id": {
+          "type": "string"
+        },
+        "platform": {
+          "description": "Platform constraint for Oxide placement.",
           "type": "string"
         },
         "rhai": {

@@ -5,7 +5,7 @@ use super::{ManifestTask, ManifestTaskLikeDefinition};
 /// Keys every table form of a `[tasks.<name>]` definition may carry beside the
 /// shorthand itself. [`deserialize_tasks`] lifts them out before it decides
 /// which form it is reading.
-const TASK_METADATA_KEYS: [&str; 4] = ["visibility", "group", "description", "durable"];
+const TASK_METADATA_KEYS: [&str; 5] = ["visibility", "group", "description", "durable", "platform"];
 
 /// Schema-only view of one `[tasks.<name>]` value as [`deserialize_tasks`]
 /// reads it: any [`ManifestTaskLikeDefinition`] form, with the metadata keys
@@ -47,11 +47,20 @@ where
         .map(|(name, mut value)| {
             // Discovery metadata belongs to every task shorthand, including a
             // run-step table with timeout/retry fields.
-            let [visibility, group, description, durable] = TASK_METADATA_KEYS
+            let [visibility, group, description, durable, platform] = TASK_METADATA_KEYS
                 .map(|key| value.as_table_mut().and_then(|table| table.remove(key)));
             let definition: ManifestTaskLikeDefinition =
                 value.try_into().map_err(serde::de::Error::custom)?;
             let mut task = definition.into_manifest_task();
+            task.platform = platform
+                .map(toml::Value::try_into)
+                .transpose()
+                .map_err(serde::de::Error::custom)?;
+            if let Some(value) = &task.platform {
+                value
+                    .parse::<barge::run::PlatformConstraint>()
+                    .map_err(serde::de::Error::custom)?;
+            }
             task.durable = durable
                 .map(toml::Value::try_into)
                 .transpose()

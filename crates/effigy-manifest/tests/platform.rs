@@ -42,3 +42,18 @@ fn platform_manifest_accepts_barge_grammar_and_rejects_invalid_values() {
         }
     }
 }
+
+#[test]
+fn platform_step_shorthand_is_validated() {
+    let manifest: TaskManifest =
+        toml::from_str("[tasks]\nstep = { run = 'true', timeout_ms = 500, platform = 'linux' }")
+            .expect("shorthand");
+    assert_eq!(
+        manifest.task_platform(&manifest.tasks["step"]).to_string(),
+        "linux-any"
+    );
+    assert!(toml::from_str::<TaskManifest>(
+        "[tasks]\nstep = { run = 'true', timeout_ms = 500, platform = 'arm64' }"
+    )
+    .is_err());
+}

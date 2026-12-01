@@ -20,6 +20,43 @@ pub(super) fn run_fallback_route<'a>(
     route: Route<'a>,
     key: Option<&RunKey>,
 ) -> Result<SelectionResolution<'a>, RunnerError> {
+    let _platform_scope = if matches!(route, Route::Task { .. }) {
+        None
+    } else {
+        let catalog = preflight
+            .selector
+            .prefix
+            .as_deref()
+            .and_then(|prefix| {
+                effigy_routing::resolve_catalog_by_prefix(
+                    prefix,
+                    &preflight.catalogs,
+                    &preflight.invocation_cwd,
+                )
+            })
+            .or_else(|| {
+                effigy_manifest::nearest_catalog(&preflight.catalogs, &preflight.invocation_cwd)
+            });
+        let platform = task
+            .options
+            .as_ref()
+            .and_then(|options| options.task_platform.as_deref())
+            .or_else(|| {
+                catalog
+                    .and_then(|catalog| catalog.manifest.task_defaults.as_ref())
+                    .and_then(|defaults| defaults.platform.as_deref())
+            })
+            .map(|value| {
+                value
+                    .parse::<barge::run::PlatformConstraint>()
+                    .expect("platform was validated")
+            })
+            .unwrap_or_default();
+        Some(crate::runner::task_engine::SpawnScope::platform(
+            (!matches!(platform, barge::run::PlatformConstraint::Local))
+                .then(|| platform.to_string()),
+        ))
+    };
     match route {
         Route::Task { selection } => Ok(SelectionResolution::Selected { selection }),
         Route::Builtin => {

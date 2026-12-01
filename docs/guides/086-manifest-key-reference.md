@@ -321,6 +321,7 @@ At `tasks.<name>`.
 | `description` | string |  |
 | `durable` | boolean | Declare opaque script/adapter descendants which need retained Effigy authority. The whole declared tree is admitted durably before go. Default `false`. |
 | `group` | string |  |
+| `platform` | string | Platform constraint for Oxide placement. |
 | `rhai` | string |  |
 | `run` | string |  |
 | `run_in` | `"host"` or `"container"` or `"either"` |  |
@@ -339,6 +340,7 @@ At `tasks.<name>`.
 | `env_file` | string or list of string |  |
 | `group` | string |  |
 | `id` | string |  |
+| `platform` | string | Platform constraint for Oxide placement. |
 | `rhai` | string |  |
 | `run` | string |  |
 | `task` | string |  |

@@ -75,3 +75,83 @@ run = "printf 'PLATFORM=%s\\n' ${OXIDE_PLATFORM-unset}"
         .expect("run effigy");
     assert!(!output.status.success());
 }
+
+#[test]
+fn platform_builtin_test_and_deferral() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    std::fs::write(
+        dir.path().join("effigy.toml"),
+        r#"
+[test]
+max_parallel = 2
+[test.suites]
+one = "printf 'SUITE_ONE=%s\\n' ${OXIDE_PLATFORM-unset}"
+two = "printf 'SUITE_TWO=%s\\n' ${OXIDE_PLATFORM-unset}"
+[defer]
+run = "printf 'DEFER_PLATFORM=%s\\n' ${OXIDE_PLATFORM-unset}"
+run_in = "host"
+"#,
+    )
+    .expect("manifest");
+    for (args, values) in [
+        (
+            vec!["--platform", "darwin", "test"],
+            vec!["SUITE_ONE=darwin-any", "SUITE_TWO=darwin-any"],
+        ),
+        (vec!["test"], vec!["SUITE_ONE=unset", "SUITE_TWO=unset"]),
+        (
+            vec!["--platform=linux", "unknown"],
+            vec!["DEFER_PLATFORM=linux-any"],
+        ),
+        (vec!["unknown"], vec!["DEFER_PLATFORM=unset"]),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .current_dir(dir.path())
+            .env("OXIDE_PLATFORM", "ambient")
+            .env("SHELL", "sh")
+            .args(&args)
+            .output()
+            .expect("run");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for value in values {
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(value),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+    let manifest_path = dir.path().join("effigy.toml");
+    let mut manifest = std::fs::read_to_string(&manifest_path).expect("manifest");
+    manifest.push_str("\n[task_defaults]\nplatform = 'linux'\n");
+    std::fs::write(&manifest_path, manifest).expect("default platform");
+    for (args, expected) in [
+        (vec!["test"], "linux-any"),
+        (vec!["--platform=local", "test"], "unset"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .current_dir(dir.path())
+            .env("OXIDE_PLATFORM", "ambient")
+            .args(&args)
+            .output()
+            .expect("run");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("SUITE_ONE={expected}")));
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("SUITE_TWO={expected}")));
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .current_dir(dir.path())
+        .args(["--platform", "linux", "config"])
+        .output()
+        .expect("run");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--platform"));
+}

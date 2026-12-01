@@ -193,7 +193,7 @@ Effigy's own flags come before the selector; everything after it belongs to
 the task (D1-34):
 
 ```text
-effigy [--json] [--plan] [--repo <PATH>] [--lock-wait-ms <MS>] [--env-schema <PATH>] [--verbose-root] <selector> [task args]
+effigy [--json] [--plan] [--platform <SPEC>] [--repo <PATH>] [--lock-wait-ms <MS>] [--env-schema <PATH>] [--verbose-root] <selector> [task args]
 ```
 
 The CLI joins the two halves with an internal boundary, so the request knows

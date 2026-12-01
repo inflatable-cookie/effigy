@@ -149,7 +149,7 @@ pub(super) fn render_suite_execution_command(
         &suite.runtime,
         suite.nested_invocation,
         &suite.root,
-        &lifecycle,
+        &suite_platform_command(&lifecycle, ports.test_platform().as_deref()),
     )
 }
 
@@ -282,5 +282,16 @@ mod tests {
             suite_effigy_for(executable, Some(std::ffi::OsStr::new("/opt/effigy"))),
             Some("/opt/effigy".to_owned())
         );
+    }
+}
+
+/// Carry platform placement into suite shells, including worker and TUI spawns.
+pub(super) fn suite_platform_command(command: &str, platform: Option<&str>) -> String {
+    match platform {
+        Some(value) => format!(
+            "export OXIDE_PLATFORM={}; {command}",
+            effigy_core::shell::shell_quote(value)
+        ),
+        None => format!("unset OXIDE_PLATFORM; {command}"),
     }
 }

@@ -353,13 +353,25 @@ fn run_raw_exec(request: RawExecRequest<'_>) -> Result<String, RunnerError> {
     } else {
         None
     };
+    let mut scoped_command = Vec::new();
+    if let Some(platform) = crate::runner::task_engine::platform_override() {
+        scoped_command.extend([
+            "env".to_owned(),
+            "-u".to_owned(),
+            "OXIDE_PLATFORM".to_owned(),
+        ]);
+        if let Some(value) = platform {
+            scoped_command.push(format!("OXIDE_PLATFORM={value}"));
+        }
+    }
+    scoped_command.extend_from_slice(command);
     let args = build_raw_exec_args(
         repo_root,
         invocation_cwd,
         container_name,
         config,
         service,
-        command,
+        &scoped_command,
         RawExecOptions {
             workspace_identity,
             allocate_tty: !output_json

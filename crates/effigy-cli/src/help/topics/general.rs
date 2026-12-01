@@ -45,6 +45,7 @@ pub(crate) fn render_general_help<R: HelpRenderer + ?Sized>(
             "--plan <task>",
             "Inspect the resolved task, catalog, and command without executing",
         ),
+        KeyValue::new("--platform <SPEC> <task>", "Set the task's platform constraint"),
         KeyValue::new(
             "--lock-wait-ms <MS> <task>",
             "Wait up to MS for a live run of the same task to finish; nested `effigy` steps inherit the wait",
