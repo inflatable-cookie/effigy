@@ -1,1 +1,1 @@
-Foreground sentinels keep custody until the terminal record is committed and wait for verified owner exit after earlier EOF before recording interrupted runs.
+Foreground sentinels release fully settled custody when a terminal write fails, and verify owner exit before recording interrupted runs after earlier EOF.

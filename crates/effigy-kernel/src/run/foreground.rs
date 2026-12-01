@@ -394,19 +394,37 @@ impl ForegroundRun {
                     code: "terminal_record".into(),
                     message: format!("could not record foreground outcome: {error}"),
                 });
-                if let Some(mut guard) = self.guard.take() {
-                    guard.abandon();
-                }
                 false
             }
         };
-        if terminal_recorded {
+        let custody_closed = if terminal_recorded {
             if let Some(guard) = self.guard.as_mut() {
                 guard.commit_terminal_record(cleanup)?;
             }
             self.guard.take();
-        }
-        if terminal_recorded && effects_complete && descendants_closed {
+            true
+        } else if effects_complete && descendants_closed {
+            match self.guard.take() {
+                Some(mut guard) => match guard.close_without_terminal_record(cleanup) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        outcome.add_warning(crate::outcome::Warning {
+                            code: "custody_close".into(),
+                            message: format!("could not close settled foreground custody: {error}"),
+                        });
+                        guard.abandon();
+                        false
+                    }
+                },
+                None => true,
+            }
+        } else {
+            if let Some(mut guard) = self.guard.take() {
+                guard.abandon();
+            }
+            false
+        };
+        if custody_closed && effects_complete && descendants_closed {
             self._gate.release_closed_custody();
             if let Some(completion) = &self.completion {
                 *completion
@@ -436,7 +454,18 @@ impl Drop for ForegroundRun {
                     .stop(&cleanup);
             }
             if let Some(mut guard) = self.guard.take() {
-                guard.abandon();
+                let no_effects_or_children = self.record.effects().is_empty()
+                    && self.processes.is_empty()
+                    && self.children.iter().all(|child| {
+                        child
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_some()
+                    });
+                if !no_effects_or_children || guard.close_without_terminal_record(&cleanup).is_err()
+                {
+                    guard.abandon();
+                }
             }
         }
     }

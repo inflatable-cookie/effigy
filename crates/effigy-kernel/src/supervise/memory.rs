@@ -124,7 +124,7 @@ enum Message {
     TerminalRecordCommitted {
         request: u64,
     },
-    /// A guard with no active foreground terminal row is closing cleanly.
+    /// The owner confirms settled custody can close without a terminal row.
     Close {
         request: u64,
     },
@@ -732,6 +732,24 @@ impl MemoryGuard {
                 "foreground guard must commit its terminal record before close",
             ));
         }
+        self.close_after_finish(cx)
+    }
+
+    /// Close fully settled foreground custody when no terminal record will be
+    /// written. The caller must have positively settled every effect and child.
+    pub(crate) fn close_without_terminal_record(
+        &mut self,
+        cx: &CleanupContext,
+    ) -> Result<(), RunError> {
+        if !self.terminal_expected {
+            return Err(RunError::broken(
+                "foreground guard has no terminal-record obligation",
+            ));
+        }
+        self.close_after_finish(cx)
+    }
+
+    fn close_after_finish(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
         self.finish(cx)?;
         if self.protocol {
             let request = self.requests.reserve()?;
@@ -1035,7 +1053,7 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
     > = Default::default();
     let mut last_request = 0u64;
     let mut finishing = false;
-    let mut terminal_committed = false;
+    let mut terminal_resolved = false;
     let mut retained_completed = false;
     let mut last_file: Option<(u64, String)> = None;
     // Registration frames are length-prefixed. Reading the first byte is the
@@ -1050,7 +1068,7 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
                     let bytes = read_frame_after_first(input, first[0])?;
                     let request = match serde_json::from_slice(&bytes)? {
                         Message::Finish { request } => {
-                            if terminal_committed || request < last_request || request == 0 {
+                            if terminal_resolved || request < last_request || request == 0 {
                                 return Err(RunError::refused("stale retained cleanup request"));
                             }
                             finishing = true;
@@ -1070,13 +1088,13 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
                                 || !config.foreground
                                 || request < last_request
                                 || request == 0
-                                || (terminal_committed && request != last_request)
+                                || (terminal_resolved && request != last_request)
                             {
                                 return Err(RunError::refused(
                                     "invalid foreground terminal commit",
                                 ));
                             }
-                            terminal_committed = true;
+                            terminal_resolved = true;
                             last_request = request;
                             output.write_all(&request.to_be_bytes())?;
                             output.flush()?;
@@ -1086,7 +1104,7 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
                             if !finishing || request < last_request || request == 0 {
                                 return Err(RunError::refused("invalid clean guard close"));
                             }
-                            terminal_committed = true;
+                            terminal_resolved = true;
                             last_request = request;
                             output.write_all(&request.to_be_bytes())?;
                             output.flush()?;
@@ -1272,7 +1290,7 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
     // report the run then, so the wait also observes the owner this guard
     // recorded: a verifiably gone owner ends the wait, and the guard takes the
     // settlement over instead of holding the lock forever (effigy#986).
-    let closure = wait_for_closure(&mut watch, &config, finishing, terminal_committed);
+    let closure = wait_for_closure(&mut watch, &config, finishing, terminal_resolved);
     // The run's own coordinates, read while the gate descriptions are still
     // open: the journal row names the task and checkout the dead owner wrote.
     let coordinates = gates.iter().find_map(|gate| {
@@ -1290,9 +1308,10 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
         .is_some_and(super::park::GroupInventory::proved_empty);
     let pin_closed = closure.closed || pin_is_closed(&mut watch);
     // EOF can beat the kernel's process-state update for SIGKILL. If the owner
-    // has not committed its terminal row, recheck after settling descendants,
-    // when an owner that died during the wait can no longer suppress its row.
-    let owner_lost = owner_lost_after_settlement(&config, closure, terminal_committed);
+    // has not resolved its terminal obligation, recheck after settling
+    // descendants, when an owner that died during the wait can no longer
+    // suppress its row.
+    let owner_lost = owner_lost_after_settlement(&config, closure, terminal_resolved);
     let unproved = !(groups_empty && pin_closed) && (residue || !pin_closed);
     if unproved {
         // Record only what is true: custody closed (`interrupted`) or it did
@@ -1329,19 +1348,19 @@ pub(super) struct ClosureWait {
     pub(super) owner_lost: bool,
 }
 
-/// Wait for the cleanup pin, and — for a foreground run without terminal commit
-/// — stop waiting when the recorded owner is verifiably gone. A pin nobody
-/// releases is exactly the case in which the owner is the only process that
-/// could have reported the run (effigy#986). A checkout-lease backup keeps
-/// waiting: a durable run's outcome and custody belong to its own journal and
-/// sentinel.
+/// Wait for the cleanup pin, and — until a foreground terminal obligation is
+/// resolved — stop waiting when the recorded owner is verifiably gone. A pin
+/// nobody releases is exactly the case in which the owner is the only process
+/// that could have reported the run (effigy#986). A checkout-lease backup
+/// keeps waiting: a durable run's outcome and custody belong to its own journal
+/// and sentinel.
 fn wait_for_closure(
     watch: &mut std::fs::File,
     config: &Config,
     finishing: bool,
-    terminal_committed: bool,
+    terminal_resolved: bool,
 ) -> ClosureWait {
-    debug_assert!(!terminal_committed || finishing);
+    debug_assert!(!terminal_resolved || finishing);
     let mut bytes = [0u8; 4096];
     // The pin is polled every 5 ms; the owner's identity costs one process
     // observation, so it is re-read every twentieth poll (100 ms). A
@@ -1352,7 +1371,7 @@ fn wait_for_closure(
         match watch.read(&mut bytes) {
             Ok(0) => {
                 let owner_lost =
-                    config.foreground && !terminal_committed && wait_for_owner_loss(config);
+                    config.foreground && !terminal_resolved && wait_for_owner_loss(config);
                 return ClosureWait {
                     closed: true,
                     owner_lost,
@@ -1367,7 +1386,7 @@ fn wait_for_closure(
             Err(_) => {}
         }
         if config.foreground
-            && !terminal_committed
+            && !terminal_resolved
             && ticks.is_multiple_of(20)
             && owner_is_gone(config)
         {
@@ -1382,7 +1401,7 @@ fn wait_for_closure(
         if config.deadline_passed() {
             return ClosureWait {
                 closed: false,
-                owner_lost: config.foreground && !terminal_committed && owner_is_gone(config),
+                owner_lost: config.foreground && !terminal_resolved && owner_is_gone(config),
             };
         }
         ticks = ticks.wrapping_add(1);
@@ -1421,9 +1440,9 @@ fn wait_for_owner_loss(config: &Config) -> bool {
 fn owner_lost_after_settlement(
     config: &Config,
     closure: ClosureWait,
-    terminal_committed: bool,
+    terminal_resolved: bool,
 ) -> bool {
-    closure.owner_lost || (config.foreground && !terminal_committed && owner_is_gone(config))
+    closure.owner_lost || (config.foreground && !terminal_resolved && owner_is_gone(config))
 }
 
 /// Whether the owner this guard recorded is verifiably gone: no process holds
