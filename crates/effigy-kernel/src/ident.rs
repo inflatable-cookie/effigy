@@ -2,12 +2,96 @@
 use crate::observe::{AbsenceProof, Evidence, Observed, UnknownReason};
 use std::time::Duration;
 
+/// Prefix of the sandbox-visible boot identity: PID 1's start time.
+const LAUNCHD_START_PREFIX: &str = "launchd-start:";
+
+/// The stable per-boot identity, serialized as one string. Its scheme is part of
+/// the value: a session UUID and a `launchd-start:` identity name the same boot
+/// only when they are read by the same scheme, so they are never compared as
+/// either the same boot or a different one (see [`BootIdentity::compare`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BootIdentity(String);
 impl BootIdentity {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+    /// Compare this boot with another read or persisted boot identity.
+    pub fn compare(&self, other: &Self) -> BootComparison {
+        self.compare_recorded(other.as_str())
+    }
+    /// Compare this boot with a persisted boot value, which is never trusted:
+    /// a malformed value, or one from a different scheme, is `Incomparable`.
+    pub fn compare_recorded(&self, recorded: &str) -> BootComparison {
+        match (scheme_of(&self.0), scheme_of(recorded)) {
+            (Some(current), Some(other)) if current == other => {
+                if self.0.eq_ignore_ascii_case(recorded) {
+                    BootComparison::Same
+                } else {
+                    BootComparison::Different
+                }
+            }
+            _ => BootComparison::Incomparable,
+        }
+    }
+}
+
+/// How a boot identity was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootScheme {
+    /// `kern.bootsessionuuid` on macOS, `boot_id` on Linux.
+    SessionUuid,
+    /// PID 1's start time, used only where the session UUID is denied (macOS
+    /// Seatbelt). It is fixed for the life of `launchd`, which starts once per boot.
+    LaunchdStart,
+}
+
+/// Result of comparing two boot identities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootComparison {
+    /// The same boot.
+    Same,
+    /// Proven to be different boots (same scheme, different value).
+    Different,
+    /// Not comparable: different schemes, or a malformed value. Never read as a
+    /// different boot; callers treat it as unknown.
+    Incomparable,
+}
+
+/// The scheme of a canonical boot identity string, or `None` when malformed.
+fn scheme_of(value: &str) -> Option<BootScheme> {
+    if is_canonical_uuid(value) {
+        Some(BootScheme::SessionUuid)
+    } else if parse_launchd_start(value).is_some() {
+        Some(BootScheme::LaunchdStart)
+    } else {
+        None
+    }
+}
+
+/// `launchd-start:<seconds>.<microseconds:06>`, or `None` unless it is exactly
+/// the canonical form of a timeval with microseconds below one million.
+fn parse_launchd_start(value: &str) -> Option<(u64, u64)> {
+    let rest = value.strip_prefix(LAUNCHD_START_PREFIX)?;
+    let (seconds, microseconds) = rest.split_once('.')?;
+    let seconds = seconds.parse::<u64>().ok()?;
+    let microseconds = microseconds.parse::<u64>().ok()?;
+    (microseconds < 1_000_000 && format_launchd_start(seconds, microseconds) == value)
+        .then_some((seconds, microseconds))
+}
+
+fn format_launchd_start(seconds: u64, microseconds: u64) -> String {
+    format!("{LAUNCHD_START_PREFIX}{seconds}.{microseconds:06}")
+}
+
+fn is_canonical_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProcessStartIdentity {
@@ -325,7 +409,7 @@ impl BootInstant {
     /// A reboot invalidates a persisted deadline, rather than comparing clocks
     /// from different boots. Wall time is never involved.
     pub fn elapsed_since(&self, earlier: &Self) -> Option<Duration> {
-        (self.boot == earlier.boot)
+        (self.boot.compare(&earlier.boot) == BootComparison::Same)
             .then(|| self.elapsed.checked_sub(earlier.elapsed))
             .flatten()
     }
@@ -357,18 +441,25 @@ pub fn boot_identity() -> Observed<BootIdentity> {
 }
 fn parse_boot_identity(value: &str) -> Option<BootIdentity> {
     let value = value.trim();
-    if value.len() != 36
-        || !value.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        })
-    {
-        return None;
+    if is_canonical_uuid(value) {
+        return Some(BootIdentity(value.to_ascii_lowercase()));
     }
-    Some(BootIdentity(value.to_ascii_lowercase()))
+    parse_launchd_start(value)?;
+    Some(BootIdentity(value.to_owned()))
+}
+
+/// The session identity when the kernel grants it. Only a sandbox refusal
+/// (`EPERM`/`EACCES`) falls back to the launchd start identity; any other failure
+/// stays a failure, so an unreadable boot is never guessed.
+#[cfg(any(target_os = "macos", test))]
+fn boot_with_fallback(
+    session: impl FnOnce() -> std::io::Result<String>,
+    launchd: impl FnOnce() -> std::io::Result<String>,
+) -> std::io::Result<String> {
+    match session() {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES)) => launchd(),
+        other => other,
+    }
 }
 pub fn process_identity(pid: u32) -> Observed<ProcessIdentity> {
     #[cfg(all(test, feature = "fault-injection"))]
@@ -610,6 +701,54 @@ mod platform {
     use super::*;
     use std::io;
     pub fn boot() -> io::Result<String> {
+        super::boot_with_fallback(session_uuid, launchd_start)
+    }
+    /// PID 1's start time, read from its `kinfo_proc`. `launchd` starts once per
+    /// boot and keeps that start time, unlike `kern.boottime`, which the clock can
+    /// shift. Used only where the session UUID is denied.
+    fn launchd_start() -> io::Result<String> {
+        // The `extern_proc` prefix of `kinfo_proc`: the first union member is
+        // `p_starttime`, and `p_pid` follows the flags and status bytes.
+        #[repr(C)]
+        struct Prefix {
+            start: libc::timeval,
+            vmspace: usize,
+            sigacts: usize,
+            flags: libc::c_int,
+            status: libc::c_char,
+            pid: libc::pid_t,
+        }
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, 1];
+        let mut storage = [0usize; 512];
+        let mut size = std::mem::size_of_val(&storage);
+        // SAFETY: mib names kern.proc.pid.1 with four elements; storage is aligned
+        // and writable for size bytes; null newp makes this a pure read.
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                storage.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if size < std::mem::size_of::<Prefix>() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: the kernel wrote a kinfo_proc of at least Prefix's size into the
+        // aligned storage, and Prefix is no larger than that.
+        let prefix = unsafe { &*storage.as_ptr().cast::<Prefix>() };
+        let (seconds, microseconds) = (prefix.start.tv_sec, prefix.start.tv_usec);
+        if prefix.pid != 1 || seconds < 0 || !(0..1_000_000).contains(&microseconds) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(format_launchd_start(seconds as u64, microseconds as u64))
+    }
+    fn session_uuid() -> io::Result<String> {
         let mut data = [0u8; 256];
         let mut size = data.len();
         // SAFETY: constant NUL-terminated name, data is writable for size bytes,
@@ -1082,5 +1221,156 @@ mod tests {
             }),
             None
         );
+    }
+
+    fn uuid_boot(value: &str) -> BootIdentity {
+        parse_boot_identity(value).expect("canonical session identity")
+    }
+
+    fn launchd_boot(value: &str) -> BootIdentity {
+        parse_boot_identity(value).expect("canonical launchd start identity")
+    }
+
+    #[test]
+    fn boot_identity_schemes_compare_same_different_and_incomparable() {
+        let session = uuid_boot("aaaaaaaa-0000-0000-0000-000000000000");
+        let other_session = uuid_boot("bbbbbbbb-0000-0000-0000-000000000000");
+        let launchd = launchd_boot("launchd-start:1700000000.000002");
+        let other_launchd = launchd_boot("launchd-start:1700000999.000002");
+        // Same scheme: equal is the same boot, unequal is another boot.
+        assert_eq!(session.compare(&session), BootComparison::Same);
+        assert_eq!(session.compare(&other_session), BootComparison::Different);
+        assert_eq!(launchd.compare(&launchd), BootComparison::Same);
+        assert_eq!(launchd.compare(&other_launchd), BootComparison::Different);
+        // Mixed schemes are never the same boot and never a different one.
+        assert_eq!(session.compare(&launchd), BootComparison::Incomparable);
+        assert_eq!(launchd.compare(&session), BootComparison::Incomparable);
+        // A malformed persisted value is never a different boot either.
+        assert_eq!(
+            session.compare_recorded("launchd-start:not-a-time"),
+            BootComparison::Incomparable
+        );
+        assert_eq!(
+            launchd.compare_recorded("garbage"),
+            BootComparison::Incomparable
+        );
+        // Uppercase text is the same UUID, as the kernel's sysctl text can be.
+        assert_eq!(
+            session.compare_recorded("AAAAAAAA-0000-0000-0000-000000000000"),
+            BootComparison::Same
+        );
+        // Mixed schemes give no elapsed time either.
+        let at = |boot: &BootIdentity, secs: u64| BootInstant {
+            boot: boot.clone(),
+            elapsed: Duration::from_secs(secs),
+        };
+        assert_eq!(at(&launchd, 10).elapsed_since(&at(&session, 0)), None);
+    }
+
+    #[test]
+    fn launchd_start_identity_parses_only_in_canonical_form() {
+        assert!(parse_boot_identity("launchd-start:1700000000.000002").is_some());
+        for malformed in [
+            "launchd-start:1700000000.2",
+            "launchd-start:1700000000.1000000",
+            "launchd-start:+1700000000.000002",
+            "launchd-start:1700000000",
+            "LAUNCHD-START:1700000000.000002",
+        ] {
+            assert!(parse_boot_identity(malformed).is_none(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn launchd_fallback_is_taken_only_for_a_sandbox_refusal() {
+        use std::io::{Error, ErrorKind};
+        let launchd = || Ok("launchd-start:1700000000.000002".to_owned());
+        for errno in [libc::EPERM, libc::EACCES] {
+            assert_eq!(
+                boot_with_fallback(|| Err(Error::from_raw_os_error(errno)), launchd)
+                    .expect("fallback identity"),
+                "launchd-start:1700000000.000002"
+            );
+        }
+        assert!(boot_with_fallback(
+            || Err(Error::from_raw_os_error(libc::ENOENT)),
+            || panic!("fallback read")
+        )
+        .is_err());
+        assert!(boot_with_fallback(
+            || Err(Error::from(ErrorKind::Other)),
+            || panic!("fallback read")
+        )
+        .is_err());
+        assert_eq!(
+            boot_with_fallback(
+                || Ok("aaaaaaaa-0000-0000-0000-000000000000".to_owned()),
+                || { panic!("fallback read") }
+            )
+            .expect("session identity"),
+            "aaaaaaaa-0000-0000-0000-000000000000"
+        );
+    }
+
+    /// A deadline recorded under one boot scheme is never read as expired by a
+    /// reader on the other scheme: mixed evidence is unknown, not a passed
+    /// deadline. Same-scheme evidence keeps its ordinary meaning.
+    #[test]
+    fn deadline_across_boot_schemes_is_unknown_never_expired() {
+        use crate::store::BootDeadline;
+        let session = uuid_boot("aaaaaaaa-0000-0000-0000-000000000000");
+        let launchd = launchd_boot("launchd-start:1700000000.000002");
+        let now = |boot: &BootIdentity, nanos: u64| {
+            Observed::Verified(
+                BootInstant {
+                    boot: boot.clone(),
+                    elapsed: Duration::from_nanos(nanos),
+                },
+                evidence("test boot clock"),
+            )
+        };
+        let deadline = |boot: &str| BootDeadline {
+            boot: boot.to_owned(),
+            nanos: 1_000,
+        };
+        let session_deadline = deadline(session.as_str());
+        let launchd_deadline = deadline(launchd.as_str());
+        // Same scheme keeps the ordinary elapsed comparison.
+        assert_eq!(
+            session_deadline
+                .passed(&now(&session, 500))
+                .verified()
+                .copied(),
+            Some(false)
+        );
+        assert_eq!(
+            session_deadline
+                .passed(&now(&session, 1_500))
+                .verified()
+                .copied(),
+            Some(true)
+        );
+        // A proven different boot of the same scheme ended the deadline.
+        assert_eq!(
+            launchd_deadline
+                .passed(&now(&launchd_boot("launchd-start:1700000999.000002"), 0))
+                .verified()
+                .copied(),
+            Some(true)
+        );
+        // Mixed schemes, either way, are unknown and never expired.
+        assert!(matches!(
+            session_deadline.passed(&now(&launchd, 1_500)),
+            Observed::Unknown(_)
+        ));
+        assert!(matches!(
+            launchd_deadline.passed(&now(&session, 1_500)),
+            Observed::Unknown(_)
+        ));
+        // A malformed recorded boot is unknown, not a different boot.
+        assert!(matches!(
+            deadline("not-a-boot").passed(&now(&session, 0)),
+            Observed::Unknown(_)
+        ));
     }
 }

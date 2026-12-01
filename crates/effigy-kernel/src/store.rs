@@ -1400,11 +1400,20 @@ impl BootDeadline {
     }
     pub fn passed(&self, now: &Observed<BootInstant>) -> Observed<bool> {
         match now {
-            Observed::Verified(now, _) => Observed::Verified(
-                now.boot.as_str() != self.boot
-                    || u64::try_from(now.elapsed.as_nanos()).unwrap_or(u64::MAX) >= self.nanos,
-                evidence("kernel boot clock"),
-            ),
+            Observed::Verified(now, _) => match now.boot.compare_recorded(&self.boot) {
+                // A proven different boot ended the deadline; wall time is never read.
+                crate::ident::BootComparison::Different => {
+                    Observed::Verified(true, evidence("kernel boot clock"))
+                }
+                crate::ident::BootComparison::Same => Observed::Verified(
+                    u64::try_from(now.elapsed.as_nanos()).unwrap_or(u64::MAX) >= self.nanos,
+                    evidence("kernel boot clock"),
+                ),
+                // Mixed or malformed boot evidence cannot prove the deadline passed.
+                crate::ident::BootComparison::Incomparable => Observed::Unknown(
+                    UnknownReason::Inconsistent("deadline boot identity is incomparable".into()),
+                ),
+            },
             Observed::Absent(proof) => Observed::Absent(proof.clone()),
             Observed::Unknown(reason) => Observed::Unknown(reason.clone()),
         }

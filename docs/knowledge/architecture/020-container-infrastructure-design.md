@@ -477,11 +477,21 @@ it as running or send it a signal. A missing, unreadable or legacy record is
 replacement starts. A numeric PID alone never authorizes a signal.
 
 - **Boot identity.** macOS reads the kernel `kern.bootsessionuuid` session
-  identity through `sysctl` and accepts only a canonical 8-4-4-4-12 UUID;
-  missing, failed, empty, non-UTF-8 or malformed output is `Unknown`. Linux
-  reads `/proc/sys/kernel/random/boot_id`. `effigy_process::compare_boot_identity`
-  is the single comparison point and answers `Match`, `DifferentSession` or
-  `Unknown`; a record written before the change holds the `kern.boottime`
+  identity in-process and accepts only a canonical 8-4-4-4-12 UUID; missing,
+  failed, empty, non-UTF-8 or malformed output is `Unknown`. Where a Seatbelt
+  sandbox refuses that read (`EPERM`/`EACCES`, as Claude Code's sandbox does),
+  the identity falls back to PID 1's start time, written
+  `launchd-start:<seconds>.<microseconds:06>`. It is fixed for the life of
+  `launchd`, which starts once per boot; `kern.boottime` is not used because
+  the clock can shift it. Any other failure stays `Unknown`. Linux reads
+  `/proc/sys/kernel/random/boot_id`. The two schemes are never compared as the
+  same or a different boot: `BootIdentity::compare` answers `Same`, `Different`
+  or `Incomparable`, and `Incomparable` (mixed schemes or a malformed value)
+  refuses or preserves, never reclaims. A persisted deadline is never read as
+  expired across schemes, and a memory guard releases custody only on a proven
+  different boot. `effigy_process::compare_boot_identity` is the single
+  comparison point for gateway records and answers `Match`, `DifferentSession`
+  or `Unknown`; a record written before the change holds the `kern.boottime`
   timeval, whose seconds component is wall-clock-adjusted within one boot, so a
   changed or unreadable legacy value is `Unknown`, never `DifferentSession`.
   `probe_live_identity` uses that comparison for the ordinary and elevated
