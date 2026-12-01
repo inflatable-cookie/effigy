@@ -1391,8 +1391,12 @@ printf '%s\n' effigy-aarch64-apple-darwin effigy-aarch64-unknown-linux-gnu effig
         &bin.join("brew"),
         r#"#!/bin/sh
 log_dir="${STUB_LOG_DIR:?STUB_LOG_DIR is not set}"
-printf '%s\n' "$@" >> "$log_dir/brew-args"
-printf '{"formulae":[{"versions":{"stable":"0.9.1"}}]}'
+printf 'call:' >> "$log_dir/brew-calls"
+for arg do printf ' %s' "$arg" >> "$log_dir/brew-calls"; done
+printf '\n' >> "$log_dir/brew-calls"
+if [ "${1:-}" = "info" ]; then
+  printf '{"formulae":[{"versions":{"stable":"0.9.1"}}]}'
+fi
 "#,
     );
     write_stub_cargo(&bin, "0.9.1");
@@ -1417,7 +1421,16 @@ printf '{"formulae":[{"versions":{"stable":"0.9.1"}}]}'
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let brew_args = fs::read_to_string(log_dir.join("brew-args")).expect("brew was invoked");
+    let brew_args = fs::read_to_string(log_dir.join("brew-calls")).expect("brew was invoked");
+    let brew_calls = brew_args.lines().collect::<Vec<_>>();
+    assert_eq!(
+        brew_calls,
+        [
+            "call: update --quiet",
+            "call: info --json=v2 inflatable-cookie/tap/effigy"
+        ],
+        "verify-binaries must refresh Homebrew before querying the tap: {brew_args}"
+    );
     assert!(
         brew_args.contains("inflatable-cookie/tap/effigy"),
         "brew must be queried for the tap formula, got: {brew_args}"

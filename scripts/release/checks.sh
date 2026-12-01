@@ -618,6 +618,7 @@ case "$verb" in
     else
       command -v brew >/dev/null 2>&1 \
         || fail "brew is not available, so the Homebrew tap cannot be verified; install Homebrew, verify the tap another way, or pass --skip-homebrew deliberately"
+      brew update --quiet
       brew_formula=$(brew info --json=v2 inflatable-cookie/tap/effigy 2>/dev/null | jq -r '.formulae[0].versions.stable // ""' || true)
       [ -n "$brew_formula" ] || fail "the Homebrew tap does not publish effigy"
       [ "$brew_formula" = "${tag#v}" ] || fail "Homebrew tap publishes $brew_formula, expected ${tag#v}"

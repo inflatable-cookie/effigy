@@ -188,6 +188,11 @@ env.update(EFFIGY_EXECUTABLE=binary, TERM='xterm-256color', EFFIGY_COMPOSE_BACKE
            EFFIGY_BUILDER_FIXTURE_ROOT=str(root), PATH=str(root / 'tools') + os.pathsep + env['PATH'])
 artifacts = root / '.effigy/linux-release/artifacts'
 name = 'effigy-x86_64-unknown-linux-gnu'
+isolated_home = root / 'adapter/home'
+isolated_barge = root / 'adapter/barge'
+isolated_home.mkdir(parents=True, exist_ok=True)
+isolated_barge.mkdir(parents=True, exist_ok=True)
+env.update(HOME=str(isolated_home), BARGE_STATE_DIR=str(isolated_barge))
 def run(mode):
     (state / 'mode').write_text(mode)
     for file in ('release', 'build-done', 'transfers', 'execs'):
