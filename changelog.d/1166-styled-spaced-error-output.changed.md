@@ -1,1 +1,0 @@
-Human-readable CLI errors now use Effigy's color palette for badges, headlines, inline commands, actions, and details, with blank lines around top-level error output; plain-text and JSON error contracts remain unchanged.

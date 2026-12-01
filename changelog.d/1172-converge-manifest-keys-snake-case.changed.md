@@ -1,1 +1,0 @@
-Promoted `snake_case` keys (`version_file`, `version_path`, `pre_1_0`, `initial_tag_current_version`, `sync_files`, `tag_format`) as primary on `[release]` and `[release.identities.<name>]`, while keeping their kebab-case spellings as deprecated accepted aliases for v0.16.

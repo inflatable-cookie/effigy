@@ -1,1 +1,0 @@
-Removed legacy `[package_manager]` keys `js_ts` and `typescript`, `[scan]` key `threshold`, and `[docs_policy]` kebab-case keys `next-actions`, `front-doors`, `skill-roots`, and `allowlist-file`; each now produces a refusal diagnostic naming its canonical `snake_case` replacement (`js`, `warn`, `next_actions`, `front_doors`, `skill_roots`, or `allowlist_file`).
