@@ -20,6 +20,10 @@ fn platform_manifest_accepts_barge_grammar_and_rejects_invalid_values() {
         ("macos", "darwin-any".into()),
         ("any", "any".into()),
         ("local", "local".into()),
+        ("arm64", "any-aarch64".into()),
+        ("aarch64", "any-aarch64".into()),
+        ("x86_64", "any-x86_64".into()),
+        ("amd64", "any-x86_64".into()),
     ] {
         let text = format!("[task_defaults]\nplatform = '{input}'\n[tasks.a]\nrun = 'true'\n[tasks.b]\nrun = 'true'\nplatform = 'any-arm64'\n");
         let manifest: TaskManifest = toml::from_str(&text).expect("valid platform");
@@ -33,7 +37,7 @@ fn platform_manifest_accepts_barge_grammar_and_rejects_invalid_values() {
             "any-aarch64"
         );
     }
-    for invalid in ["arm64", "bogus", "linux-unknown"] {
+    for invalid in ["bogus", "linux-unknown"] {
         for text in [
             format!("[task_defaults]\nplatform = '{invalid}'"),
             format!("[tasks.a]\nrun = 'true'\nplatform = '{invalid}'"),
@@ -52,8 +56,17 @@ fn platform_step_shorthand_is_validated() {
         manifest.task_platform(&manifest.tasks["step"]).to_string(),
         "linux-any"
     );
+    let bare_arch: TaskManifest =
+        toml::from_str("[tasks]\nstep = { run = 'true', timeout_ms = 500, platform = 'arm64' }")
+            .expect("bare architecture");
+    assert_eq!(
+        bare_arch
+            .task_platform(&bare_arch.tasks["step"])
+            .to_string(),
+        "any-aarch64"
+    );
     assert!(toml::from_str::<TaskManifest>(
-        "[tasks]\nstep = { run = 'true', timeout_ms = 500, platform = 'arm64' }"
+        "[tasks]\nstep = { run = 'true', timeout_ms = 500, platform = 'bogus' }"
     )
     .is_err());
 }

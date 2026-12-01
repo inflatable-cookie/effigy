@@ -26,6 +26,22 @@ run = "printf 'PLATFORM=%s\\n' ${OXIDE_PLATFORM-unset}"
         (vec!["--platform", "local", "override"], "unset".to_owned()),
         (vec!["local"], "unset".to_owned()),
         (
+            vec!["--platform", "arm64", "defaulted"],
+            "any-aarch64".to_owned(),
+        ),
+        (
+            vec!["--platform", "aarch64", "defaulted"],
+            "any-aarch64".to_owned(),
+        ),
+        (
+            vec!["--platform", "x86_64", "defaulted"],
+            "any-x86_64".to_owned(),
+        ),
+        (
+            vec!["--platform", "amd64", "defaulted"],
+            "any-x86_64".to_owned(),
+        ),
+        (
             vec!["--platform", "host", "local"],
             "host"
                 .parse::<barge::run::PlatformConstraint>()
@@ -70,9 +86,9 @@ run = "printf 'PLATFORM=%s\\n' ${OXIDE_PLATFORM-unset}"
     assert!(String::from_utf8_lossy(&local.stdout).contains("PLATFORM=unset"));
     let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
         .current_dir(dir.path())
-        .args(["--platform", "arm64", "local"])
+        .args(["--platform", "bogus", "local"])
         .output()
-        .expect("run effigy");
+        .expect("run effigy with unknown architecture");
     assert!(!output.status.success());
 }
 

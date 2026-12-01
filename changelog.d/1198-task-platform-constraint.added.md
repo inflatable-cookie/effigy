@@ -1,1 +1,1 @@
-Tasks can declare platform constraints through manifest defaults, per-task settings, or `--platform`; Effigy resolves host components and manages `OXIDE_PLATFORM` for child workloads.
+Tasks can declare platform constraints through manifest defaults, per-task settings, or `--platform`; Effigy resolves host components and manages `OXIDE_PLATFORM` for child workloads. Bare architecture aliases are supported: `arm64`/`aarch64` select the canonical `any-aarch64`, and `x86_64`/`amd64` select `any-x86_64`.
