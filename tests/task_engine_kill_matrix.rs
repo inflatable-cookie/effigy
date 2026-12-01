@@ -332,6 +332,53 @@ fn assert_owner_death_record(fixture: &Fixture, run_id: &str, cell: &str) {
     }
 }
 
+/// Foreground runs intentionally have no persisted live row. Prime and verify
+/// their terminal-record store before the owner-death case, so the sentinel
+/// does not have to create the checkout journal and schema while settling the
+/// killed run under CI load.
+fn prime_foreground_terminal_store(fixture: &Fixture, cell: &str) {
+    let primed = fixture
+        .effigy(&["prime"])
+        .output_owned()
+        .expect("prime run");
+    assert!(
+        primed.status.success(),
+        "{cell}: prime run failed: {primed:?}"
+    );
+
+    let output = fixture
+        .effigy(&["runs", "--json"])
+        .output_owned()
+        .expect("list primed terminal records");
+    assert!(
+        output.status.success(),
+        "{cell}: list runs failed: {output:?}"
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    let envelope: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|error| panic!("{cell}: runs JSON ({error}): {text}"));
+    let listing = envelope.get("result").unwrap_or(&envelope);
+    let prime = listing["runs"]
+        .as_array()
+        .and_then(|runs| {
+            runs.iter().find(|run| {
+                run["task"] == "prime"
+                    && run["state"] == "succeeded"
+                    && run["evidence_source"] == "foreground-terminal-record.v1"
+            })
+        })
+        .unwrap_or_else(|| panic!("{cell}: foreground terminal was not persisted: {listing}"));
+    let run_id = prime["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{cell}: primed terminal has no run id: {prime}"));
+    let (success, status, text) = run_status(fixture, run_id, cell);
+    assert!(success, "{cell}: primed terminal is not readable: {text}");
+    assert_eq!(
+        status["result"]["run"]["evidence_source"], "foreground-terminal-record.v1",
+        "{cell}: terminal record is the persisted evidence: {status}"
+    );
+}
+
 /// Wait until a journaled task has `wanted` closed rows, then return its view.
 /// A durable run commits its row before its successor's gate is released, so
 /// a bounded wait here is the barrier, not a guess about settle speed.
@@ -628,7 +675,7 @@ fn sequence_signal_cell(step: usize, signal: i32, json: bool) {
         .join(",");
     fs::write(
         fixture.repo.join("effigy.toml"),
-        format!("[tasks.hold]\nrun = [{steps}]\n"),
+        format!("[tasks.prime]\nrun = 'true'\n\n[tasks.hold]\nrun = [{steps}]\n"),
     )
     .unwrap();
     let args = if json {
@@ -636,9 +683,10 @@ fn sequence_signal_cell(step: usize, signal: i32, json: bool) {
     } else {
         vec!["hold"]
     };
-    let mut owner = fixture.effigy(&args).spawn_owned().unwrap();
     let cell = format!("step={step}, signal={signal}, json={json}");
     eprintln!("sequence matrix {cell}");
+    prime_foreground_terminal_store(&fixture, &cell);
+    let mut owner = fixture.effigy(&args).spawn_owned().unwrap();
     let grandchild = fixture.read_sequence_pid("grandchild.pid", &mut owner, &cell);
     let leader = fixture.read_sequence_pid("leader.pid", &mut owner, &cell);
     // Ready/go barrier: the live gate names this owner, so the

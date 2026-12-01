@@ -357,8 +357,11 @@ Guaranteed restartable recovery requires a durable class.
 
 **The foreground terminal record.** The settling owner writes the workload
 outcome, its exit code or signal when observed, and the cleanup result to the
-owning checkout journal's `foreground_terminals` table. Each run has one row,
-identified by run id, with its checkout, boot, task and closed time.
+owning checkout journal's `foreground_terminals` table. A recorded run has one
+row, identified by run id, with its checkout, boot, task and closed time. If no
+terminal row will be written, the owner may explicitly close custody without
+a row only after all effects and descendants are positively settled; status
+remains `not-recorded`.
 
 If the owner dies, the surviving memory guard records custody evidence.
 It writes `interrupted` with `cleanup: "complete"` when custody closes, or
@@ -367,6 +370,15 @@ unproven. It leaves the exit code and signal empty. Either custodian may
 upgrade a parked `unknown`/`incomplete` row to `interrupted`/`complete`
 after proving closure. The guard writes `released`/`complete` when it
 honours a verified explicit release. Other existing terminal rows are kept.
+Every clean guard close sends `Finish`, even when the run retained no
+interpolation files. The owner then writes the terminal row and sends a
+separate terminal-commit marker; the sentinel keeps its gates until that
+marker. When cleanup is complete but the row cannot be written, an explicit
+no-row close resolves the terminal obligation. EOF before either resolution is
+not itself an owner-death observation, whether it arrives before or after
+`Finish`: the guard retries the exact owner identity within its deadline and
+checks it again after descendant settlement before releasing gates and writing
+the owner-death row.
 
 The row carries neither PID, PGID nor start identity. `run status <id>`
 reports it with `evidence_source: "foreground-terminal-record.v1"`.
@@ -764,9 +776,10 @@ gates/<scope-name>/<rid-name>.gate LOCK_EX by the holder; never unlinked while t
   `Run` owned by that store. A gate taken outside a run, for one
   `atomic_replace` or one claim check, covers one bounded critical section
   with no subprocess, prompt or network call (K14).
-- I-G5: a run's terminal record commits before its owner gate is released.
-  A successor never sees a free gate with a stale terminal write still
-  pending.
+- I-G5: when a foreground terminal record is written, it commits before its
+  owner gate is released. If no row is written, a positively settled
+  foreground run may release its gate only after explicit no-row close. A
+  successor never sees a free gate with a terminal write still pending.
 - I-G6: gate descriptors are `O_CLOEXEC`. A spawned workload never inherits a
   gate across exec; custody closes unrelated descriptors before its spawn
   barrier (§5.7). A concurrent fork can temporarily copy a gate's open file

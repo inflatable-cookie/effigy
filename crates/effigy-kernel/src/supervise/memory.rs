@@ -22,6 +22,10 @@ pub(crate) struct MemoryGuard {
     confirmed_files: std::collections::BTreeSet<String>,
     pending_files: std::collections::BTreeMap<String, u64>,
     pending_finish: Option<u64>,
+    pending_terminal_commit: Option<u64>,
+    finish_sent: bool,
+    terminal_expected: bool,
+    protocol: bool,
     input: Option<ChildStdin>,
     output: Option<ChildStdout>,
     stderr: StderrCapture,
@@ -112,7 +116,16 @@ enum Message {
         sequence: i64,
         request: u64,
     },
+    /// Explicitly close a guard session after the owner has settled its work.
     Finish {
+        request: u64,
+    },
+    /// The owner committed its foreground terminal row after `Finish`.
+    TerminalRecordCommitted {
+        request: u64,
+    },
+    /// The owner confirms settled custody can close without a terminal row.
+    Close {
         request: u64,
     },
 }
@@ -272,6 +285,10 @@ impl MemoryGuard {
             confirmed_files: Default::default(),
             pending_files: Default::default(),
             pending_finish: None,
+            pending_terminal_commit: None,
+            finish_sent: false,
+            terminal_expected: false,
+            protocol: true,
             input,
             output,
             stderr,
@@ -348,6 +365,10 @@ impl MemoryGuard {
             confirmed_files: Default::default(),
             pending_files: Default::default(),
             pending_finish: None,
+            pending_terminal_commit: None,
+            finish_sent: false,
+            terminal_expected: false,
+            protocol: false,
             input: Some(input),
             output: Some(output),
             stderr,
@@ -593,27 +614,104 @@ impl MemoryGuard {
             }
         }
     }
-    pub(crate) fn close(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
+    /// Mark a successfully constructed foreground run as requiring a durable
+    /// terminal-record acknowledgement before the sentinel releases its gates.
+    pub(crate) fn expect_terminal_record(&mut self) {
+        self.terminal_expected = true;
+    }
+
+    /// Send the owner-settled marker and wait for retained cleanup. The helper
+    /// keeps its gates after this acknowledgement until the terminal row is
+    /// committed or a non-run guard explicitly closes.
+    pub(crate) fn finish(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
+        if !self.protocol || self.finish_sent {
+            return Ok(());
+        }
         if self.has_unconfirmed_files() {
             return Err(RunError::unavailable(
                 "interpolation handoff remains unconfirmed",
             ));
         }
-        if self.has_interpolation && self.input.is_some() {
+        if self.has_interpolation {
             self.verify_retained()?;
-            let request = match self.pending_finish {
+        }
+        let request = match self.pending_finish {
+            Some(request) => request,
+            None => {
+                let request = self.requests.reserve()?;
+                self.pending_finish = Some(request);
+                request
+            }
+        };
+        let finish = {
+            let input = self
+                .input
+                .as_mut()
+                .ok_or_else(|| RunError::unavailable("custody input closed"))?;
+            memory_frame(input, &Message::Finish { request }, cx.operation())
+        };
+        finish.map_err(|error| self.with_stderr(guard_frame_error(error, "finish frame")))?;
+        let acknowledgement = {
+            let output = self
+                .output
+                .as_mut()
+                .ok_or_else(|| RunError::unavailable("custody output closed"))?;
+            read_acknowledgement(output, request, cx.operation())
+        };
+        acknowledgement.map_err(|error| self.with_stderr(error))?;
+        let mut answer = [0];
+        let answer_result = {
+            let output = self.output.as_mut().expect("output checked");
+            frame::read_exact(output, &mut answer, cx.operation())
+        };
+        answer_result.map_err(|_| {
+            self.with_stderr(RunError::unavailable(
+                "foreground sentinel cleanup answer unavailable",
+            ))
+        })?;
+        crate::fault_point!(InterpolationFinishReply)?;
+        self.pending_finish = None;
+        if answer != [1] {
+            return Err(RunError::unavailable(
+                "foreground sentinel cleanup remains Unknown",
+            ));
+        }
+        self.finish_sent = true;
+        Ok(())
+    }
+
+    /// Tell the sentinel that an active foreground terminal record has been
+    /// written, then close the owner's pins and wait for gate release.
+    pub(crate) fn commit_terminal_record(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
+        if !self.terminal_expected {
+            return Err(RunError::broken(
+                "foreground terminal commit was not expected",
+            ));
+        }
+        self.finish(cx)?;
+        if self.protocol {
+            let request = match self.pending_terminal_commit {
                 Some(request) => request,
                 None => {
                     let request = self.requests.reserve()?;
-                    self.pending_finish = Some(request);
+                    self.pending_terminal_commit = Some(request);
                     request
                 }
             };
-            let finish = {
-                let input = self.input.as_mut().expect("input checked");
-                memory_frame(input, &Message::Finish { request }, cx.operation())
+            let commit = {
+                let input = self
+                    .input
+                    .as_mut()
+                    .ok_or_else(|| RunError::unavailable("custody input closed"))?;
+                memory_frame(
+                    input,
+                    &Message::TerminalRecordCommitted { request },
+                    cx.operation(),
+                )
             };
-            finish.map_err(|error| self.with_stderr(guard_frame_error(error, "finish frame")))?;
+            commit.map_err(|error| {
+                self.with_stderr(guard_frame_error(error, "terminal commit frame"))
+            })?;
             let acknowledgement = {
                 let output = self
                     .output
@@ -622,24 +720,60 @@ impl MemoryGuard {
                 read_acknowledgement(output, request, cx.operation())
             };
             acknowledgement.map_err(|error| self.with_stderr(error))?;
-            let mut answer = [0];
-            let answer_result = {
-                let output = self.output.as_mut().expect("output checked");
-                frame::read_exact(output, &mut answer, cx.operation())
-            };
-            answer_result.map_err(|_| {
-                self.with_stderr(RunError::unavailable(
-                    "interpolation cleanup answer unavailable",
-                ))
-            })?;
-            crate::fault_point!(InterpolationFinishReply)?;
-            self.pending_finish = None;
-            if answer != [1] {
-                return Err(RunError::unavailable(
-                    "retained interpolation cleanup remains Unknown",
-                ));
-            }
+            self.pending_terminal_commit = None;
         }
+        self.close_and_wait(cx)
+    }
+
+    /// Close a guard that has no active foreground terminal-record obligation.
+    pub(crate) fn close(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
+        if self.terminal_expected {
+            return Err(RunError::broken(
+                "foreground guard must commit its terminal record before close",
+            ));
+        }
+        self.close_after_finish(cx)
+    }
+
+    /// Close fully settled foreground custody when no terminal record will be
+    /// written. The caller must have positively settled every effect and child.
+    pub(crate) fn close_without_terminal_record(
+        &mut self,
+        cx: &CleanupContext,
+    ) -> Result<(), RunError> {
+        if !self.terminal_expected {
+            return Err(RunError::broken(
+                "foreground guard has no terminal-record obligation",
+            ));
+        }
+        self.close_after_finish(cx)
+    }
+
+    fn close_after_finish(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
+        self.finish(cx)?;
+        if self.protocol {
+            let request = self.requests.reserve()?;
+            let close = {
+                let input = self
+                    .input
+                    .as_mut()
+                    .ok_or_else(|| RunError::unavailable("custody input closed"))?;
+                memory_frame(input, &Message::Close { request }, cx.operation())
+            };
+            close.map_err(|error| self.with_stderr(guard_frame_error(error, "close frame")))?;
+            let acknowledgement = {
+                let output = self
+                    .output
+                    .as_mut()
+                    .ok_or_else(|| RunError::unavailable("custody output closed"))?;
+                read_acknowledgement(output, request, cx.operation())
+            };
+            acknowledgement.map_err(|error| self.with_stderr(error))?;
+        }
+        self.close_and_wait(cx)
+    }
+
+    fn close_and_wait(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
         self.closure.take();
         self.input.take();
         self.close_deadline = Some(Instant::now() + cx.operation().remaining().unwrap_or_default());
@@ -919,6 +1053,7 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
     > = Default::default();
     let mut last_request = 0u64;
     let mut finishing = false;
+    let mut terminal_resolved = false;
     let mut retained_completed = false;
     let mut last_file: Option<(u64, String)> = None;
     // Registration frames are length-prefixed. Reading the first byte is the
@@ -933,17 +1068,45 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
                     let bytes = read_frame_after_first(input, first[0])?;
                     let request = match serde_json::from_slice(&bytes)? {
                         Message::Finish { request } => {
-                            if request < last_request || request == 0 {
+                            if terminal_resolved || request < last_request || request == 0 {
                                 return Err(RunError::refused("stale retained cleanup request"));
                             }
                             finishing = true;
                             let complete = prelaunch_files.is_empty()
                                 && (retained_completed
+                                    || files.is_empty()
                                     || finish_interpolations(&effects, &mut files, &config)?);
                             retained_completed |= complete;
                             last_request = request;
                             output.write_all(&request.to_be_bytes())?;
                             output.write_all(&[u8::from(complete)])?;
+                            output.flush()?;
+                            return Ok(());
+                        }
+                        Message::TerminalRecordCommitted { request } => {
+                            if !finishing
+                                || !config.foreground
+                                || request < last_request
+                                || request == 0
+                                || (terminal_resolved && request != last_request)
+                            {
+                                return Err(RunError::refused(
+                                    "invalid foreground terminal commit",
+                                ));
+                            }
+                            terminal_resolved = true;
+                            last_request = request;
+                            output.write_all(&request.to_be_bytes())?;
+                            output.flush()?;
+                            return Ok(());
+                        }
+                        Message::Close { request } => {
+                            if !finishing || request < last_request || request == 0 {
+                                return Err(RunError::refused("invalid clean guard close"));
+                            }
+                            terminal_resolved = true;
+                            last_request = request;
+                            output.write_all(&request.to_be_bytes())?;
                             output.flush()?;
                             return Ok(());
                         }
@@ -1127,7 +1290,7 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
     // report the run then, so the wait also observes the owner this guard
     // recorded: a verifiably gone owner ends the wait, and the guard takes the
     // settlement over instead of holding the lock forever (effigy#986).
-    let closure = wait_for_closure(&mut watch, &config);
+    let closure = wait_for_closure(&mut watch, &config, finishing, terminal_resolved);
     // The run's own coordinates, read while the gate descriptions are still
     // open: the journal row names the task and checkout the dead owner wrote.
     let coordinates = gates.iter().find_map(|gate| {
@@ -1144,6 +1307,11 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
         .as_ref()
         .is_some_and(super::park::GroupInventory::proved_empty);
     let pin_closed = closure.closed || pin_is_closed(&mut watch);
+    // EOF can beat the kernel's process-state update for SIGKILL. If the owner
+    // has not resolved its terminal obligation, recheck after settling
+    // descendants, when an owner that died during the wait can no longer
+    // suppress its row.
+    let owner_lost = owner_lost_after_settlement(&config, closure, terminal_resolved);
     let unproved = !(groups_empty && pin_closed) && (residue || !pin_closed);
     if unproved {
         // Record only what is true: custody closed (`interrupted`) or it did
@@ -1160,7 +1328,7 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
         return Ok(());
     }
     drop(gates); // positive delegated closure; no numeric replay
-    if closure.owner_lost {
+    if owner_lost {
         // With proved custody, publish the terminal row only after releasing
         // the gate, so readers cannot observe conflicting live-gate evidence.
         record_owner_loss(&config, coordinates.as_ref(), true, "interrupted");
@@ -1180,25 +1348,34 @@ pub(super) struct ClosureWait {
     pub(super) owner_lost: bool,
 }
 
-/// Wait for the cleanup pin, and — for a foreground run — stop waiting when the
-/// recorded owner is verifiably gone. A pin nobody releases is exactly the case
-/// in which the owner is the only process that could have reported the run
-/// (effigy#986). A checkout-lease backup keeps waiting: a durable run's outcome
-/// and custody belong to its own journal and sentinel.
-fn wait_for_closure(watch: &mut std::fs::File, config: &Config) -> ClosureWait {
+/// Wait for the cleanup pin, and — until a foreground terminal obligation is
+/// resolved — stop waiting when the recorded owner is verifiably gone. A pin
+/// nobody releases is exactly the case in which the owner is the only process
+/// that could have reported the run (effigy#986). A checkout-lease backup
+/// keeps waiting: a durable run's outcome and custody belong to its own journal
+/// and sentinel.
+fn wait_for_closure(
+    watch: &mut std::fs::File,
+    config: &Config,
+    finishing: bool,
+    terminal_resolved: bool,
+) -> ClosureWait {
+    debug_assert!(!terminal_resolved || finishing);
     let mut bytes = [0u8; 4096];
     // The pin is polled every 5 ms; the owner's identity costs one process
-    // observation, so it is re-read every twentieth poll (100 ms). A foreground
-    // guard therefore settles within 100 ms of its owner's death and asks the
-    // kernel ten times a second while it waits.
+    // observation, so it is re-read every twentieth poll (100 ms). A
+    // foreground guard without a terminal commit settles within 100 ms of
+    // owner death and asks the kernel ten times a second while it waits.
     let mut ticks = 0u64;
     loop {
         match watch.read(&mut bytes) {
             Ok(0) => {
+                let owner_lost =
+                    config.foreground && !terminal_resolved && wait_for_owner_loss(config);
                 return ClosureWait {
                     closed: true,
-                    owner_lost: config.foreground && owner_is_gone(config),
-                }
+                    owner_lost,
+                };
             }
             Ok(_) => {}
             Err(error)
@@ -1208,7 +1385,11 @@ fn wait_for_closure(watch: &mut std::fs::File, config: &Config) -> ClosureWait {
                 ) => {}
             Err(_) => {}
         }
-        if config.foreground && ticks.is_multiple_of(20) && owner_is_gone(config) {
+        if config.foreground
+            && !terminal_resolved
+            && ticks.is_multiple_of(20)
+            && owner_is_gone(config)
+        {
             return ClosureWait {
                 closed: false,
                 owner_lost: true,
@@ -1220,7 +1401,7 @@ fn wait_for_closure(watch: &mut std::fs::File, config: &Config) -> ClosureWait {
         if config.deadline_passed() {
             return ClosureWait {
                 closed: false,
-                owner_lost: config.foreground && owner_is_gone(config),
+                owner_lost: config.foreground && !terminal_resolved && owner_is_gone(config),
             };
         }
         ticks = ticks.wrapping_add(1);
@@ -1231,6 +1412,37 @@ fn wait_for_closure(watch: &mut std::fs::File, config: &Config) -> ClosureWait {
             });
         std::thread::sleep(sleep);
     }
+}
+
+/// A pipe closed before terminal commit means the owner could not finish
+/// recording normally, even if the sentinel already acknowledged `Finish`.
+/// Keep observing until its exact identity is gone, rather than treating an
+/// early active or unknown snapshot as the final owner state.
+fn wait_for_owner_loss(config: &Config) -> bool {
+    loop {
+        if owner_is_gone(config) {
+            return true;
+        }
+        if config.deadline_passed() {
+            return false;
+        }
+        let sleep = config
+            .deadline_left()
+            .map_or(Duration::from_millis(5), |left| {
+                left.min(Duration::from_millis(5))
+            });
+        std::thread::sleep(sleep);
+    }
+}
+
+/// Preserve the earlier owner-loss proof and recheck it after descendant
+/// settlement, which may have outlasted the owner's final process transition.
+fn owner_lost_after_settlement(
+    config: &Config,
+    closure: ClosureWait,
+    terminal_resolved: bool,
+) -> bool {
+    closure.owner_lost || (config.foreground && !terminal_resolved && owner_is_gone(config))
 }
 
 /// Whether the owner this guard recorded is verifiably gone: no process holds
@@ -1659,6 +1871,61 @@ mod tests {
             deadline_nanos: None,
         };
         assert!(!owner_is_gone(&config));
+    }
+
+    fn eof_before_finish_waits_for_owner_death() {
+        use std::os::unix::net::UnixStream;
+
+        let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
+        let identity = ident::process_identity(owner.id())
+            .verified()
+            .cloned()
+            .expect("sleep owner identity");
+        let config = Config {
+            protocol: HELPER_PROTOCOL,
+            memory: true,
+            owner: identity,
+            gates: 1,
+            gate_fds: vec![],
+            run: RunId::new(1, [2; 10]).unwrap(),
+            fence: Fence {
+                resource: crate::id::ResourceId::store(crate::id::Scope::Machine, "gate")
+                    .expect("fixed name"),
+                generation: crate::id::Generation::new(0),
+            },
+            watch: -1,
+            descriptors: None,
+            home: PathBuf::from("/nonexistent"),
+            foreground: true,
+            deadline_nanos: None,
+        };
+        assert!(!owner_is_gone(&config), "owner is live before EOF");
+
+        let (watch, pin) = UnixStream::pair().expect("closure pipe");
+        drop(pin);
+        let watch_fd: OwnedFd = watch.into();
+        let mut watch = std::fs::File::from(watch_fd);
+        let owner_pid = owner.id();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            // SAFETY: this is the exact owner child recorded above.
+            assert_eq!(unsafe { libc::kill(owner_pid as i32, libc::SIGKILL) }, 0);
+        });
+
+        let closure = wait_for_closure(&mut watch, &config, false, false);
+        killer.join().expect("owner killer thread");
+        owner.wait().expect("reap killed owner");
+        assert!(closure.closed, "the cleanup pin reached EOF: {closure:?}");
+        assert!(
+            closure.owner_lost,
+            "EOF's initial live observation must not erase later owner death: {closure:?}"
+        );
+        assert!(owner_lost_after_settlement(&config, closure, false));
+    }
+
+    #[test]
+    fn eof_before_finish_waits_for_the_later_verified_owner_death() {
+        eof_before_finish_waits_for_owner_death();
     }
 
     #[test]
