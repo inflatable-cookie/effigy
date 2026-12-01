@@ -1854,7 +1854,7 @@ mod tests {
         assert!(!owner_is_gone(&config));
     }
 
-    fn eof_waits_for_owner_death_before_terminal_commit(finishing: bool) {
+    fn eof_before_finish_waits_for_owner_death() {
         use std::os::unix::net::UnixStream;
 
         let mut owner = Command::new("sleep").arg("30").spawn().unwrap();
@@ -1893,7 +1893,7 @@ mod tests {
             assert_eq!(unsafe { libc::kill(owner_pid as i32, libc::SIGKILL) }, 0);
         });
 
-        let closure = wait_for_closure(&mut watch, &config, finishing, false);
+        let closure = wait_for_closure(&mut watch, &config, false, false);
         killer.join().expect("owner killer thread");
         owner.wait().expect("reap killed owner");
         assert!(closure.closed, "the cleanup pin reached EOF: {closure:?}");
@@ -1906,12 +1906,7 @@ mod tests {
 
     #[test]
     fn eof_before_finish_waits_for_the_later_verified_owner_death() {
-        eof_waits_for_owner_death_before_terminal_commit(false);
-    }
-
-    #[test]
-    fn eof_after_finish_ack_before_terminal_commit_still_waits_for_owner_death() {
-        eof_waits_for_owner_death_before_terminal_commit(true);
+        eof_before_finish_waits_for_owner_death();
     }
 
     #[test]

@@ -441,3 +441,171 @@ impl Drop for ForegroundRun {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Instant;
+
+    const OWNER_HOME: &str = "EFFIGY_FINISH_ACK_OWNER_HOME";
+    const FINISH_ACKNOWLEDGED: &str = "finish-acknowledged";
+
+    fn options() -> crate::run::BeginOpts {
+        let mut options = crate::run::tests::opts(61);
+        options.custody = Some(crate::supervise::LifecyclePlan {
+            executable: Executable::capture(&crate::fixture::custody_fixture())
+                .expect("capture the custody test helper"),
+            placement: crate::supervise::Placement::Inline,
+        });
+        options
+    }
+
+    #[test]
+    #[ignore = "child entry for owner death after the real Finish acknowledgement"]
+    fn finish_ack_owner_child() {
+        let home = std::path::PathBuf::from(
+            std::env::var_os(OWNER_HOME).expect("parent provides the isolated checkout"),
+        );
+        let cx = crate::run::tests::context();
+        let root = StateRoot::effects(&cx, &home).expect("open the isolated checkout");
+        let invocation = crate::run::tests::inv(crate::run::tests::owner());
+        let mut foreground = ForegroundRun::begin(&cx, &root, &invocation, options())
+            .expect("begin a foreground run with its real sentinel");
+        foreground
+            .guard
+            .as_mut()
+            .expect("foreground run owns its sentinel")
+            .finish(&crate::run::tests::cleanup(&cx))
+            .expect("the real sentinel acknowledges Finish");
+
+        let marker = home.join(FINISH_ACKNOWLEDGED);
+        let mut file = std::fs::File::create(marker).expect("create the acknowledgement marker");
+        file.write_all(b"acknowledged")
+            .expect("write the acknowledgement marker");
+        file.sync_all().expect("publish the acknowledgement marker");
+
+        let mut byte = [0];
+        let _ = std::io::stdin().read(&mut byte);
+    }
+
+    struct OwnerChild(Child);
+
+    impl Drop for OwnerChild {
+        fn drop(&mut self) {
+            if self.0.try_wait().ok().flatten().is_none() {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn owner_sigkill_after_real_finish_ack_records_interrupted_and_releases_gate() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let home = effigy_test_support::short_tempdir("fa-")
+            .expect("create an isolated checkout for the owner");
+        let cx = crate::run::tests::context();
+        let root = StateRoot::effects(&cx, home.path()).expect("open the isolated checkout");
+        drop(crate::store::Store::open(&cx, &root).expect("initialize the terminal journal"));
+
+        let invocation = crate::run::tests::inv(crate::run::tests::owner());
+        let owner = invocation.spec().owner.clone();
+        let task = invocation.spec().task.task().to_owned();
+        let options = options();
+        let run = options.id;
+        let mut command = Command::new(std::env::current_exe().expect("locate the test binary"));
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "run::foreground::tests::finish_ack_owner_child",
+                "--nocapture",
+            ])
+            .env(OWNER_HOME, home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
+        let child = command.spawn().expect("start the owner test process");
+        let mut owner_child = OwnerChild(child);
+        let marker = home.path().join(FINISH_ACKNOWLEDGED);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "owner did not publish the real Finish acknowledgement"
+            );
+            assert!(
+                owner_child
+                    .0
+                    .try_wait()
+                    .expect("observe the owner process")
+                    .is_none(),
+                "owner exited before acknowledging Finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read(&marker).expect("read the acknowledgement marker"),
+            b"acknowledged",
+            "the marker is written only after finish receives the sentinel reply"
+        );
+
+        let observe = cx.operation().observe().expect("create observer context");
+        assert!(matches!(
+            crate::gate::Gate::probe(&observe, &root, &owner),
+            crate::observe::Observed::Verified(crate::gate::GateState::Held(_), _)
+        ));
+        {
+            let reader = match crate::store::Store::read(&observe, &root) {
+                crate::observe::Observed::Verified(reader, _) => reader,
+                other => panic!("initialized terminal journal is readable: {other:?}"),
+            };
+            assert!(matches!(
+                crate::run::terminal_record(&reader, run),
+                crate::observe::Observed::Absent(_)
+            ));
+        }
+
+        owner_child
+            .0
+            .kill()
+            .expect("SIGKILL the exact acknowledged owner");
+        let status = owner_child.0.wait().expect("reap the killed owner");
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "the owner dies before sending TerminalRecordCommitted"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let observe = cx.operation().observe().expect("create observer context");
+            let reader = match crate::store::Store::read(&observe, &root) {
+                crate::observe::Observed::Verified(reader, _) => reader,
+                other => panic!("initialized terminal journal remains readable: {other:?}"),
+            };
+            if let crate::observe::Observed::Verified(Some(record), _) =
+                crate::run::terminal_record(&reader, run)
+            {
+                assert_eq!(record.outcome, "interrupted");
+                assert_eq!(record.cleanup, "complete");
+                assert_eq!(record.task, task);
+                assert_eq!(record.exit_code, None);
+                assert_eq!(record.signal, None);
+                assert!(matches!(
+                    crate::gate::Gate::probe(&observe, &root, &owner),
+                    crate::observe::Observed::Verified(crate::gate::GateState::Free, _)
+                ));
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the sentinel did not record owner death and release custody"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
