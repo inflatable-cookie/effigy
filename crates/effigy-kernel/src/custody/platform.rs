@@ -797,6 +797,15 @@ pub(crate) fn generation(expected: &ProcessIdentity) -> Observed<()> {
         Observed::Verified(current, _) if current == *expected => {
             Observed::Verified((), evidence())
         }
+        // Mixed or malformed boot evidence cannot show the process was replaced,
+        // so it is unknown: a signal is never sent on it.
+        Observed::Verified(current, _)
+            if current.boot.compare(&expected.boot) == ident::BootComparison::Incomparable =>
+        {
+            Observed::Unknown(UnknownReason::Inconsistent(
+                "boot identity is incomparable with the expected process".into(),
+            ))
+        }
         Observed::Verified(_, _) => {
             Observed::Absent(AbsenceProof::StartIdentityDiffers { pid: expected.pid })
         }

@@ -1453,8 +1453,14 @@ pub(super) fn owner_is_gone(config: &Config) -> bool {
     match ident::process_identity(config.owner.pid) {
         Observed::Absent(_) => true,
         Observed::Verified(identity, _) => {
+            // Incomparable boot evidence proves nothing about the owner, so it
+            // never releases custody. Only a proven different boot does.
+            let boot = identity.boot.compare(&config.owner.boot);
+            if boot == crate::ident::BootComparison::Incomparable {
+                return false;
+            }
             if identity.start.text() != config.owner.start.text()
-                || identity.boot.as_str() != config.owner.boot.as_str()
+                || boot == crate::ident::BootComparison::Different
             {
                 return true;
             }

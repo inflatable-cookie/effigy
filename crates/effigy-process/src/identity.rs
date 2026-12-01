@@ -32,12 +32,109 @@ fn read_boot_identity() -> Option<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        read_boot_identity_with(|| run_sysctl("kern.bootsessionuuid"))
+        boot_identity_with(
+            || sysctl_by_name(c"kern.bootsessionuuid"),
+            launchd_start_identity,
+        )
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
+}
+
+/// Session identity from `primary`. Only a sandbox refusal (`EPERM`/`EACCES`)
+/// falls back to `fallback`, the launchd start identity; any other failure, or
+/// malformed output, is `None` (unknown), never a guessed identity.
+#[cfg(any(target_os = "macos", test))]
+fn boot_identity_with(
+    primary: impl FnOnce() -> std::io::Result<Vec<u8>>,
+    fallback: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    match primary() {
+        Ok(stdout) => parse_session_uuid(&stdout),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES)) => {
+            fallback()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Validate a `kern.bootsessionuuid` value as a canonical 8-4-4-4-12 UUID.
+#[cfg(any(target_os = "macos", test))]
+fn parse_session_uuid(stdout: &[u8]) -> Option<String> {
+    let value = std::str::from_utf8(stdout).ok()?.trim();
+    canonical_uuid(value).then(|| value.to_owned())
+}
+
+/// Read a numeric or string sysctl by name in-process, so a refusal keeps its
+/// errno (a `sysctl` subprocess reports only its exit status).
+#[cfg(target_os = "macos")]
+fn sysctl_by_name(name: &std::ffi::CStr) -> std::io::Result<Vec<u8>> {
+    let mut data = [0u8; 256];
+    let mut size = data.len();
+    // SAFETY: name is NUL-terminated; data is writable for size bytes and lives
+    // through the call; null newp and zero newlen make this a pure read.
+    if unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            data.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let bytes = data
+        .get(..size)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    Ok(bytes.strip_suffix(&[0]).unwrap_or(bytes).to_vec())
+}
+
+/// PID 1's start time, `launchd-start:<seconds>.<microseconds:06>`: fixed for the
+/// life of `launchd`, which starts once per boot. Readable inside a Seatbelt
+/// profile that denies `kern.bootsessionuuid`. This mirrors the reader in
+/// `effigy-kernel` (`ident.rs`), which must produce the same string.
+#[cfg(target_os = "macos")]
+fn launchd_start_identity() -> Option<String> {
+    // The `extern_proc` prefix of `kinfo_proc`; `p_starttime` is the first
+    // union member and `p_pid` follows the flags and status bytes.
+    #[repr(C)]
+    struct Prefix {
+        start: libc::timeval,
+        vmspace: usize,
+        sigacts: usize,
+        flags: libc::c_int,
+        status: libc::c_char,
+        pid: libc::pid_t,
+    }
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, 1];
+    let mut storage = [0usize; 512];
+    let mut size = std::mem::size_of_val(&storage);
+    // SAFETY: mib names kern.proc.pid.1; storage is aligned and writable for size
+    // bytes; null newp makes this a pure read.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            storage.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size < std::mem::size_of::<Prefix>()
+    {
+        return None;
+    }
+    // SAFETY: the kernel wrote a kinfo_proc of at least Prefix's size into the
+    // aligned storage.
+    let prefix = unsafe { &*storage.as_ptr().cast::<Prefix>() };
+    let (seconds, microseconds) = (prefix.start.tv_sec, prefix.start.tv_usec);
+    (prefix.pid == 1 && seconds >= 0 && (0..1_000_000).contains(&microseconds))
+        .then(|| format!("launchd-start:{seconds}.{microseconds:06}"))
 }
 
 /// Result of comparing a recorded boot identity with supported kernel
@@ -66,38 +163,48 @@ pub fn compare_boot_identity(recorded: &str) -> BootIdentityComparison {
     let Some(current) = boot_identity() else {
         return BootIdentityComparison::Unknown;
     };
+    compare_with_current(&current, recorded, current_boot_time_seconds)
+}
+
+/// Classify `recorded` against the current boot identity.
+///
+/// Two values of one scheme are the same boot when equal and another boot when
+/// not. A session UUID and a `launchd-start:` identity are never compared: a
+/// sandboxed reader and an unsandboxed writer therefore get `Unknown`, never
+/// `DifferentSession`. `current_seconds` reads the live `kern.boottime` seconds,
+/// consulted only for a legacy timeval record under the session UUID scheme.
+fn compare_with_current(
+    current: &str,
+    recorded: &str,
+    current_seconds: impl FnOnce() -> Option<u64>,
+) -> BootIdentityComparison {
     if recorded == current {
         return BootIdentityComparison::Match;
     }
-    #[cfg(target_os = "macos")]
-    {
-        // A different well-formed session identity can only come from another
-        // boot. Anything else is compared as the legacy timeval below.
-        if canonical_uuid(recorded) {
-            return BootIdentityComparison::DifferentSession;
-        }
-        match parse_legacy_boot_time_seconds(recorded) {
-            Some(recorded_seconds) => match current_boot_time_seconds() {
-                Some(current_seconds) if current_seconds == recorded_seconds => {
-                    BootIdentityComparison::Match
-                }
-                // A changed `kern.boottime` is ambiguous: same-boot clock
-                // adjustment and a real reboot are indistinguishable through
-                // this field. Preserve and refuse.
-                _ => BootIdentityComparison::Unknown,
-            },
-            None => BootIdentityComparison::Unknown,
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        // Linux boot ids are stable and unique per boot; a different canonical
-        // id is provably another boot. A malformed record is unknown.
-        if canonical_uuid(recorded) {
+    if canonical_uuid(recorded) {
+        return if canonical_uuid(current) {
             BootIdentityComparison::DifferentSession
         } else {
             BootIdentityComparison::Unknown
+        };
+    }
+    if parse_launchd_start(recorded).is_some() {
+        return if parse_launchd_start(current).is_some() {
+            BootIdentityComparison::DifferentSession
+        } else {
+            BootIdentityComparison::Unknown
+        };
+    }
+    // A legacy `kern.boottime` record is compared by its seconds, and only with
+    // the session UUID scheme. A changed value is ambiguous (a same-boot clock
+    // adjustment and a real reboot look alike), so it is preserved and refused.
+    match parse_legacy_boot_time_seconds(recorded) {
+        Some(recorded_seconds)
+            if canonical_uuid(current) && current_seconds() == Some(recorded_seconds) =>
+        {
+            BootIdentityComparison::Match
         }
+        _ => BootIdentityComparison::Unknown,
     }
 }
 
@@ -130,27 +237,7 @@ fn run_sysctl(name: &str) -> Option<(bool, Vec<u8>)> {
     Some((output.status.success(), output.stdout))
 }
 
-/// Read the boot-session identity through an injected kernel command.
-///
-/// The closure models a `sysctl -n kern.bootsessionuuid` call and returns
-/// `(success, stdout)`. Missing, failed, empty, non-UTF-8 or malformed output
-/// is `None` (unknown), never a guessed identity.
-#[cfg(target_os = "macos")]
-fn read_boot_identity_with(run: impl FnOnce() -> Option<(bool, Vec<u8>)>) -> Option<String> {
-    let (success, stdout) = run()?;
-    parse_boot_session_uuid(success, &stdout)
-}
-
-/// Validate a `kern.bootsessionuuid` result as a canonical 8-4-4-4-12 UUID.
-#[cfg(target_os = "macos")]
-fn parse_boot_session_uuid(success: bool, stdout: &[u8]) -> Option<String> {
-    if !success {
-        return None;
-    }
-    let value = std::str::from_utf8(stdout).ok()?.trim();
-    canonical_uuid(value).then(|| value.to_owned())
-}
-
+/// Whether `value` is a canonical 8-4-4-4-12 UUID.
 fn canonical_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 36
@@ -158,6 +245,17 @@ fn canonical_uuid(value: &str) -> bool {
             8 | 13 | 18 | 23 => *byte == b'-',
             _ => byte.is_ascii_hexdigit(),
         })
+}
+
+/// Whether `value` is the canonical `launchd-start:<seconds>.<microseconds:06>`
+/// identity, with microseconds below one million.
+fn parse_launchd_start(value: &str) -> Option<(u64, u64)> {
+    let rest = value.strip_prefix("launchd-start:")?;
+    let (seconds, microseconds) = rest.split_once('.')?;
+    let seconds = seconds.parse::<u64>().ok()?;
+    let microseconds = microseconds.parse::<u64>().ok()?;
+    (microseconds < 1_000_000 && format!("launchd-start:{seconds}.{microseconds:06}") == value)
+        .then_some((seconds, microseconds))
 }
 
 #[cfg(target_os = "macos")]
@@ -169,6 +267,12 @@ fn current_boot_time_seconds() -> Option<u64> {
     parse_legacy_boot_time_seconds(&current)
 }
 
+/// Legacy `kern.boottime` evidence exists on macOS only.
+#[cfg(not(target_os = "macos"))]
+fn current_boot_time_seconds() -> Option<u64> {
+    None
+}
+
 /// Seconds component of a legacy `kern.boottime` timeval.
 ///
 /// The recorded value is `sysctl -n kern.boottime` output, for example
@@ -176,7 +280,6 @@ fn current_boot_time_seconds() -> Option<u64> {
 /// and `usec` must be exact decimal fields inside the braced timeval; unknown,
 /// duplicate, missing, or non-decimal fields and a missing brace are rejected.
 /// Trailing kernel-provided text after `}` is allowed.
-#[cfg(target_os = "macos")]
 fn parse_legacy_boot_time_seconds(value: &str) -> Option<u64> {
     let rest = value.trim().strip_prefix('{')?;
     let (timeval, trailing) = rest.split_once('}')?;
@@ -270,45 +373,180 @@ mod tests {
         assert!(!process_start_identity_matches(u32::MAX - 1, "whatever"));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn boot_session_uuid_parser_rejects_missing_failed_and_malformed() {
-        use super::parse_boot_session_uuid;
+    fn session_uuid_parser_rejects_malformed_output() {
+        use super::parse_session_uuid;
         let canonical = "5c42afa5-6f5c-420b-b203-86a715e66c68";
         assert_eq!(
-            parse_boot_session_uuid(true, format!("{canonical}\n").as_bytes()),
+            parse_session_uuid(format!("{canonical}\n").as_bytes()),
             Some(canonical.to_owned())
         );
         assert_eq!(
-            parse_boot_session_uuid(true, canonical.to_uppercase().as_bytes()),
+            parse_session_uuid(canonical.to_uppercase().as_bytes()),
             Some(canonical.to_uppercase())
         );
-        assert_eq!(parse_boot_session_uuid(false, canonical.as_bytes()), None);
-        assert_eq!(parse_boot_session_uuid(true, b"\n"), None);
-        assert_eq!(parse_boot_session_uuid(true, b"not-a-uuid"), None);
-        assert_eq!(
-            parse_boot_session_uuid(true, b"{ sec = 1, usec = 2 }"),
-            None
-        );
-        assert_eq!(parse_boot_session_uuid(true, &[0xff, 0xfe]), None);
+        assert_eq!(parse_session_uuid(b"\n"), None);
+        assert_eq!(parse_session_uuid(b"not-a-uuid"), None);
+        assert_eq!(parse_session_uuid(b"{ sec = 1, usec = 2 }"), None);
+        assert_eq!(parse_session_uuid(&[0xff, 0xfe]), None);
         // 36 characters but wrong separators is malformed, not a session id.
         assert_eq!(
-            parse_boot_session_uuid(true, b"5c42afa56f5c420bb20386a715e66c68----"),
+            parse_session_uuid(b"5c42afa56f5c420bb20386a715e66c68----"),
             None
+        );
+    }
+
+    #[test]
+    fn boot_identity_falls_back_only_on_sandbox_refusal() {
+        use super::boot_identity_with;
+        use std::io::{Error, ErrorKind};
+        let uuid = b"5c42afa5-6f5c-420b-b203-86a715e66c68\n".to_vec();
+        let launchd = || Some("launchd-start:1700000000.000002".to_owned());
+        // A readable session identity is primary, and the fallback is not read.
+        assert_eq!(
+            boot_identity_with(|| Ok(uuid.clone()), || panic!("fallback read")),
+            Some("5c42afa5-6f5c-420b-b203-86a715e66c68".to_owned())
+        );
+        // A sandbox refusal (EPERM or EACCES) takes the launchd identity.
+        for errno in [libc::EPERM, libc::EACCES] {
+            assert_eq!(
+                boot_identity_with(|| Err(Error::from_raw_os_error(errno)), launchd),
+                Some("launchd-start:1700000000.000002".to_owned())
+            );
+        }
+        // Any other failure is unknown and never reads the fallback.
+        assert_eq!(
+            boot_identity_with(
+                || Err(Error::from_raw_os_error(libc::ENOENT)),
+                || panic!("fallback read")
+            ),
+            None
+        );
+        assert_eq!(
+            boot_identity_with(
+                || Err(Error::from(ErrorKind::Other)),
+                || panic!("fallback read")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn launchd_start_identity_parser_requires_the_canonical_form() {
+        use super::parse_launchd_start;
+        assert_eq!(
+            parse_launchd_start("launchd-start:1700000000.000002"),
+            Some((1_700_000_000, 2))
+        );
+        assert_eq!(
+            parse_launchd_start("launchd-start:0.999999"),
+            Some((0, 999_999))
+        );
+        for malformed in [
+            "launchd-start:1700000000.2",
+            "launchd-start:1700000000.1000000",
+            "launchd-start:+1700000000.000002",
+            "launchd-start:01700000000.000002",
+            "launchd-start:1700000000.-00002",
+            "launchd-start:1700000000",
+            "launchd-start:",
+            "LAUNCHD-START:1700000000.000002",
+            "5c42afa5-6f5c-420b-b203-86a715e66c68",
+        ] {
+            assert_eq!(parse_launchd_start(malformed), None, "{malformed}");
+        }
+    }
+
+    /// The mixed-scheme rule: a session UUID and a launchd start identity are
+    /// never compared as the same boot or as different boots. A sandboxed reader
+    /// and an unsandboxed writer get `Unknown`, which reclaims nothing.
+    #[test]
+    fn mixed_boot_schemes_are_unknown_never_different_session() {
+        use super::compare_with_current;
+        let uuid = "5c42afa5-6f5c-420b-b203-86a715e66c68";
+        let other_uuid = "00000000-0000-0000-0000-000000000000";
+        let launchd = "launchd-start:1700000000.000002";
+        let other_launchd = "launchd-start:1700000999.000002";
+        let no_seconds = || None;
+        let same = BootIdentityComparison::Match;
+        // Same scheme: equal is the same boot, unequal is another boot.
+        assert_eq!(compare_with_current(uuid, uuid, no_seconds), same);
+        assert_eq!(
+            compare_with_current(uuid, other_uuid, no_seconds),
+            BootIdentityComparison::DifferentSession
+        );
+        assert_eq!(compare_with_current(launchd, launchd, no_seconds), same);
+        assert_eq!(
+            compare_with_current(launchd, other_launchd, no_seconds),
+            BootIdentityComparison::DifferentSession
+        );
+        // Mixed schemes, in both directions, are Unknown.
+        assert_eq!(
+            compare_with_current(launchd, uuid, no_seconds),
+            BootIdentityComparison::Unknown
+        );
+        assert_eq!(
+            compare_with_current(uuid, launchd, no_seconds),
+            BootIdentityComparison::Unknown
+        );
+        // A malformed record is never a different session.
+        assert_eq!(
+            compare_with_current(uuid, "launchd-start:nonsense", no_seconds),
+            BootIdentityComparison::Unknown
+        );
+        assert_eq!(
+            compare_with_current(launchd, "not-a-boot", no_seconds),
+            BootIdentityComparison::Unknown
+        );
+    }
+
+    #[test]
+    fn legacy_timeval_is_matched_only_against_session_uuid_seconds() {
+        use super::compare_with_current;
+        let uuid = "5c42afa5-6f5c-420b-b203-86a715e66c68";
+        let launchd = "launchd-start:1700000000.000002";
+        let legacy = "{ sec = 1791182898, usec = 362055 } Mon Oct  5 07:48:18 2026";
+        assert_eq!(
+            compare_with_current(uuid, legacy, || Some(1_791_182_898)),
+            BootIdentityComparison::Match
+        );
+        // A changed seconds value is ambiguous, so it is Unknown and never a
+        // different session.
+        assert_eq!(
+            compare_with_current(uuid, legacy, || Some(1_791_182_899)),
+            BootIdentityComparison::Unknown
+        );
+        // Under the launchd scheme the kernel's boottime is not consulted.
+        assert_eq!(
+            compare_with_current(launchd, legacy, || Some(1_791_182_898)),
+            BootIdentityComparison::Unknown
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launchd_start_identity_is_a_valid_stable_pid_one_identity() {
+        use super::{launchd_start_identity, parse_launchd_start};
+        let first = launchd_start_identity().expect("launchd start identity");
+        let second = launchd_start_identity().expect("launchd start identity");
+        assert_eq!(first, second);
+        assert!(
+            parse_launchd_start(&first).is_some(),
+            "canonical launchd-start form: {first}"
         );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn boot_session_identity_reader_is_stable_and_ignores_boot_time() {
-        use super::read_boot_identity_with;
-        // The injected kernel command yields the same session identity on both
+        use super::boot_identity_with;
+        // The injected kernel read yields the same session identity on both
         // reads even though the host separately reports a changing
         // `kern.boottime` microsecond field. The session identity must not be
         // re-derived from that drifting value.
-        let read = || Some((true, b"5c42afa5-6f5c-420b-b203-86a715e66c68\n".to_vec()));
-        let first = read_boot_identity_with(read).expect("first same-session identity");
-        let second = read_boot_identity_with(read).expect("second same-session identity");
+        let read = || Ok(b"5c42afa5-6f5c-420b-b203-86a715e66c68\n".to_vec());
+        let first = boot_identity_with(read, || None).expect("first same-session identity");
+        let second = boot_identity_with(read, || None).expect("second same-session identity");
         assert_eq!(first, second);
     }
 

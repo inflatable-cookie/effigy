@@ -5144,3 +5144,60 @@ fn foreground_child_suspends_steps_while_running_and_restores_after_exit() {
         "dropping TerminalLease after child exit restores effigy_ui::steps"
     );
 }
+
+#[cfg(test)]
+mod mixed_scheme_generation {
+    use crate::ident::{self, ProcessIdentity};
+    use crate::observe::{AbsenceProof, Observed};
+
+    fn boot_from(value: &str) -> ident::BootIdentity {
+        serde_json::from_value(serde_json::Value::String(value.to_owned()))
+            .expect("boot identity text")
+    }
+
+    fn own_identity() -> ProcessIdentity {
+        ident::process_identity(std::process::id())
+            .verified()
+            .cloned()
+            .expect("own process identity")
+    }
+
+    /// A generation check under mixed boot evidence must not report the process
+    /// replaced, because a replaced verdict is what a reclaim acts on. A
+    /// same-scheme different boot still reports the process replaced.
+    #[test]
+    fn generation_under_mixed_boot_scheme_is_unknown_not_replaced() {
+        let own = own_identity();
+        let launchd_current = own.boot.as_str().starts_with("launchd-start:");
+        let mut mixed = own.clone();
+        mixed.boot = boot_from(if launchd_current {
+            "aaaaaaaa-0000-0000-0000-000000000000"
+        } else {
+            "launchd-start:1700000000.000002"
+        });
+        assert!(
+            matches!(
+                crate::custody::platform::generation(&mixed),
+                Observed::Unknown(_)
+            ),
+            "mixed boot schemes are unknown, never replaced"
+        );
+        let mut other_boot = own.clone();
+        other_boot.boot = boot_from(if launchd_current {
+            "launchd-start:1.000002"
+        } else {
+            "00000000-0000-0000-0000-000000000000"
+        });
+        assert!(
+            matches!(
+                crate::custody::platform::generation(&other_boot),
+                Observed::Absent(AbsenceProof::StartIdentityDiffers { .. })
+            ),
+            "a proven different boot is still replaced"
+        );
+        assert!(matches!(
+            crate::custody::platform::generation(&own),
+            Observed::Verified(..)
+        ));
+    }
+}
