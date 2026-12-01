@@ -121,7 +121,9 @@ fn prepare_in(
             .map(|(_, value)| value)
         {
             Some(EnvOverride::Plain(value) | EnvOverride::Secret(value)) => value.clone(),
-            None => return Err("managed environment value is missing".into()),
+            None | Some(EnvOverride::Remove) => {
+                return Err("managed environment value is missing".into())
+            }
         };
         script.push_str(&format!("export {name}={}\n", shell_quote(&value)));
     }

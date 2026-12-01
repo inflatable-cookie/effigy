@@ -19,6 +19,7 @@ pub struct GlobalCliOptions {
     pub task_env_schema: Option<std::path::PathBuf>,
     pub task_lock_wait_ms: Option<u64>,
     pub task_plan: bool,
+    pub task_platform: Option<String>,
     /// `--run-id <key>`: a caller-chosen idempotency key for one task run.
     pub run_id: Option<String>,
 }

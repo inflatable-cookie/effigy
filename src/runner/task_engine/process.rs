@@ -61,6 +61,7 @@ pub(in crate::runner) struct PlainCommand<'a> {
 pub(in crate::runner) enum EnvOverride {
     Plain(String),
     Secret(String),
+    Remove,
 }
 
 #[derive(Debug)]
@@ -621,7 +622,12 @@ pub(in crate::runner) fn environment(
         env.insert(OsString::from(key), EnvValue::Plain(value.into_os_string()));
     }
     for (key, value) in super::spawn_env::entries().into_iter().chain(overrides) {
+        if matches!(value, EnvOverride::Remove) {
+            env.remove(std::ffi::OsStr::new(&key));
+            continue;
+        }
         let value = match value {
+            EnvOverride::Remove => unreachable!(),
             EnvOverride::Plain(value) => EnvValue::Plain(OsString::from(value)),
             EnvOverride::Secret(value) if value.is_empty() => EnvValue::Plain(OsString::new()),
             EnvOverride::Secret(value) => {

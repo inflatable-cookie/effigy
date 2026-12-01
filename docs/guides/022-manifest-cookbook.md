@@ -1181,3 +1181,17 @@ to confirm the repo now explains itself more clearly, then use
 [`023-troubleshooting-and-failure-recipes.md`](023-troubleshooting-and-failure-recipes.md)
 or [`025-command-reference-matrix.md`](025-command-reference-matrix.md) to
 close any remaining rough edges in the operator path.
+
+## Task platform constraints
+
+Set `[task_defaults].platform` for tasks in that manifest, or `platform` on a
+`[tasks.<name>]` table to override it. `effigy --platform <SPEC> <task>` (or
+`--platform=<SPEC>`) overrides both for one invocation. Omission means `local`.
+
+A constraint is `local`, `any`, `host`, a bare OS (`linux`, `darwin`, or
+`macos`), or `<os>-<arch>`. Either component can be `any` or `host`; supported
+architectures are `arm64`/`aarch64` and `x86_64`/`amd64`. A bare architecture
+is invalid. `host` components resolve to the invoking host. For non-local
+constraints Effigy exports Barge's canonical form as `OXIDE_PLATFORM`; for
+`local` it removes that variable from the child environment, including any
+inherited value. This controls Oxide placement independently of `run_in`.

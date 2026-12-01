@@ -353,6 +353,23 @@ impl TaskManifest {
         retired
     }
 
+    /// Resolve a task's declared platform against its manifest default.
+    pub fn task_platform(&self, task: &ManifestTask) -> barge::run::PlatformConstraint {
+        task.platform
+            .as_deref()
+            .or_else(|| {
+                self.task_defaults
+                    .as_ref()
+                    .and_then(|defaults| defaults.platform.as_deref())
+            })
+            .map(|value| {
+                value
+                    .parse()
+                    .expect("platform was validated during deserialization")
+            })
+            .unwrap_or_default()
+    }
+
     pub fn task_run_in(&self, task: &ManifestTask) -> ManifestTaskRunIn {
         task.effective_run_in(
             self.task_defaults
@@ -1607,4 +1624,18 @@ mod task_description_validation_tests {
             Some(at_limit.as_str())
         );
     }
+}
+
+/// Deserialize a platform string using Barge's grammar.
+pub(crate) fn deserialize_platform<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    use serde::Deserialize;
+    let value = Option::<String>::deserialize(deserializer)?;
+    if let Some(ref value) = value {
+        value
+            .parse::<barge::run::PlatformConstraint>()
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(value)
 }

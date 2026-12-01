@@ -31,6 +31,17 @@ impl SpawnScope {
             })
     }
 
+    pub(in crate::runner) fn platform(value: Option<String>) -> Self {
+        let mut inputs = Self::capture();
+        inputs.env.retain(|(key, _)| key != "OXIDE_PLATFORM");
+        inputs.env.push((
+            "OXIDE_PLATFORM".to_owned(),
+            value.map_or(EnvOverride::Remove, EnvOverride::Plain),
+        ));
+        SCOPES.with(|scopes| scopes.borrow_mut().push(inputs));
+        Self
+    }
+
     pub(in crate::runner) fn inherit(inputs: &LaunchInputs) -> Self {
         SCOPES.with(|scopes| scopes.borrow_mut().push(inputs.clone()));
         Self

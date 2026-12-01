@@ -5,6 +5,9 @@ use crate::ManifestTaskRunIn;
 pub struct ManifestTaskDefaultsConfig {
     #[serde(default)]
     pub run_in: Option<ManifestTaskRunIn>,
+    /// Platform constraint for Oxide placement.
+    #[serde(default, deserialize_with = "crate::deserialize_platform")]
+    pub platform: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]

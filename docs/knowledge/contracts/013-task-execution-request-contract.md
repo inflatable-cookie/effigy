@@ -104,6 +104,11 @@ Rules:
   resolvable target fails before execution instead of silently running on the
   host or choosing a container by location.
 
+A task platform constraint is separate from this route. The CLI override wins
+over the selected task and its manifest default; omission is local. Barge parses
+the constraint and resolves host components at invocation. Child workloads get
+its canonical `OXIDE_PLATFORM`, or have that variable removed for local.
+
 No caller may decide host-versus-container execution by directly probing cwd,
 env vars, or process state after a request has been built.
 

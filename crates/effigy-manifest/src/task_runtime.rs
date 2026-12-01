@@ -16,6 +16,9 @@ pub struct ManifestTask {
     pub run: Option<ManifestManagedRun>,
     #[serde(default)]
     pub run_in: Option<ManifestTaskRunIn>,
+    /// Platform constraint for Oxide placement.
+    #[serde(default, deserialize_with = "crate::deserialize_platform")]
+    pub platform: Option<String>,
     #[serde(default)]
     pub admission: Option<ManifestTaskAdmission>,
     /// Declare opaque script/adapter descendants which need retained Effigy
