@@ -68,7 +68,8 @@ pub fn prepare_root(path: &Path) -> Result<(), GatewayError> {
     validate_root_entries(path)
 }
 
-pub(crate) fn private_endpoint_path(path: &Path) -> PathBuf {
+/// The verified endpoint receipt a private gateway publishes in its root.
+pub fn private_endpoint_path(path: &Path) -> PathBuf {
     path.join("gateway.addresses.json")
 }
 
