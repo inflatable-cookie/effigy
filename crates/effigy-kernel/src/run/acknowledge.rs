@@ -108,9 +108,11 @@ pub fn acknowledge_residue(
             if let Some(anchor) = &receipt.anchor {
                 record_identity_liveness(anchor, &mut live_pids, &mut unproven);
             }
-            let same_boot = current_boot
-                .as_ref()
-                .is_some_and(|boot| *boot == receipt.process.identity.boot);
+            let same_boot = group_in_this_boot(
+                current_boot.as_ref(),
+                &receipt.process.identity.boot,
+                &mut unproven,
+            );
             if same_boot && receipt.process.pgid > 0 {
                 pgids.push(receipt.process.pgid);
             }
@@ -330,13 +332,44 @@ fn record_identity_liveness(
     }
 }
 
+/// Whether a recorded process group belongs to the current boot, so its members
+/// may be inventoried. A different boot's groups are gone. Incomparable boot
+/// evidence cannot place the group, so it is unproven and refuses acknowledgement.
+fn group_in_this_boot(
+    current: Option<&ident::BootIdentity>,
+    recorded: &ident::BootIdentity,
+    unproven: &mut Vec<String>,
+) -> bool {
+    match current.map(|boot| boot.compare(recorded)) {
+        Some(ident::BootComparison::Same) => true,
+        Some(ident::BootComparison::Different) | None => false,
+        Some(ident::BootComparison::Incomparable) => {
+            unproven.push("process group boot identity is incomparable with this boot".to_owned());
+            false
+        }
+    }
+}
+
 fn check_identity(identity: &ProcessIdentity) -> IdentityLiveness {
     if identity.pid == 0 || identity.pid > i32::MAX as u32 {
         return IdentityLiveness::Unproven(format!("invalid pid {}", identity.pid));
     }
     match ident::process_identity(identity.pid) {
         Observed::Absent(_) => IdentityLiveness::Dead,
-        Observed::Verified(actual, _) if actual != *identity => IdentityLiveness::Dead,
+        // A mismatch is death only when the boots are provably comparable. A
+        // session UUID and a launchd start identity cannot say which boot the
+        // process belongs to, so that evidence is unproven, never dead.
+        Observed::Verified(actual, _) if actual != *identity => {
+            match actual.boot.compare(&identity.boot) {
+                ident::BootComparison::Incomparable => IdentityLiveness::Unproven(format!(
+                    "pid {}: boot identity is incomparable with the recorded process",
+                    identity.pid
+                )),
+                ident::BootComparison::Same | ident::BootComparison::Different => {
+                    IdentityLiveness::Dead
+                }
+            }
+        }
         Observed::Verified(_, _) => match ident::process_state(identity.pid) {
             Observed::Absent(_) => IdentityLiveness::Dead,
             Observed::Verified(ProcessState::Zombie, _) => {
@@ -394,10 +427,13 @@ fn inspect_raw_receipt(
             .and_then(|n| u32::try_from(n).ok())
             .filter(|pgid| *pgid > 0)
         {
-            let boot_matches = map
+            let boot_matches = match map
                 .get("identity")
                 .and_then(|v| serde_json::from_value::<ProcessIdentity>(v.clone()).ok())
-                .is_none_or(|id| current_boot.is_some_and(|boot| *boot == id.boot));
+            {
+                Some(id) => group_in_this_boot(current_boot, &id.boot, unproven),
+                None => true,
+            };
             if boot_matches {
                 pgids.push(pgid);
             }
@@ -1096,6 +1132,94 @@ mod tests {
         assert!(
             file_path.exists(),
             "foreign/replaced inode must never be deleted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod mixed_scheme_tests {
+    use super::*;
+
+    fn boot_from(value: &str) -> ident::BootIdentity {
+        serde_json::from_value(serde_json::Value::String(value.to_owned()))
+            .expect("boot identity text")
+    }
+
+    /// A boot identity of the other scheme from this process's own boot.
+    fn other_scheme(current: &ident::BootIdentity) -> ident::BootIdentity {
+        boot_from(if current.as_str().starts_with("launchd-start:") {
+            "aaaaaaaa-0000-0000-0000-000000000000"
+        } else {
+            "launchd-start:1700000000.000002"
+        })
+    }
+
+    /// A boot identity of the same scheme as this process's, naming another boot.
+    fn other_same_scheme(current: &ident::BootIdentity) -> ident::BootIdentity {
+        boot_from(if current.as_str().starts_with("launchd-start:") {
+            "launchd-start:1.000002"
+        } else {
+            "00000000-0000-0000-0000-000000000000"
+        })
+    }
+
+    fn own_identity() -> ProcessIdentity {
+        ident::process_identity(std::process::id())
+            .verified()
+            .cloned()
+            .expect("own process identity")
+    }
+
+    #[test]
+    fn mixed_scheme_identity_mismatch_is_unproven_never_dead() {
+        // A live process recorded under the other scheme must keep its residue
+        // in place: the boots cannot be compared, so death is not proven.
+        let own = own_identity();
+        let mut recorded = own.clone();
+        recorded.boot = other_scheme(&own.boot);
+        assert!(
+            matches!(check_identity(&recorded), IdentityLiveness::Unproven(_)),
+            "a mixed-scheme identity mismatch must be unproven"
+        );
+    }
+
+    #[test]
+    fn proven_different_boot_is_dead_and_same_boot_is_live() {
+        let own = own_identity();
+        let mut other_boot = own.clone();
+        other_boot.boot = other_same_scheme(&own.boot);
+        assert!(
+            matches!(check_identity(&other_boot), IdentityLiveness::Dead),
+            "a same-scheme different boot is proven dead"
+        );
+        assert!(
+            matches!(check_identity(&own), IdentityLiveness::Live(_)),
+            "the live process with its recorded identity is live"
+        );
+    }
+
+    #[test]
+    fn group_under_incomparable_boot_is_unproven_not_skipped() {
+        let own = own_identity();
+        let current = own.boot.clone();
+        let mut unproven = Vec::new();
+        assert!(!group_in_this_boot(
+            Some(&current),
+            &other_scheme(&current),
+            &mut unproven
+        ));
+        assert_eq!(unproven.len(), 1, "incomparable group boot must refuse");
+        let mut unproven = Vec::new();
+        assert!(group_in_this_boot(Some(&current), &current, &mut unproven));
+        assert!(unproven.is_empty());
+        assert!(!group_in_this_boot(
+            Some(&current),
+            &other_same_scheme(&current),
+            &mut unproven
+        ));
+        assert!(
+            unproven.is_empty(),
+            "a proven different boot's group is gone, not unproven"
         );
     }
 }
