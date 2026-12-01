@@ -201,9 +201,20 @@ pub trait ReleaseEffects: std::fmt::Debug {
     /// Restore `paths` to HEAD in both the index and the working tree: a
     /// prepared change that never committed leaves nothing behind.
     fn discard_staged(&mut self, run: &mut Run<'_>, paths: &[PathBuf]) -> Result<(), ReleaseError>;
-    /// Restore the repository working tree and index back to clean HEAD (and
-    /// remove non-ignored untracked files created since `validate`).
-    fn restore_clean_tree(&mut self, run: &mut Run<'_>) -> Result<(), ReleaseError>;
+    /// Create a detached temporary worktree at `commit` to isolate `pre-gates`
+    /// mutations and staging from the live checkout.
+    fn create_detached_worktree(
+        &mut self,
+        run: &mut Run<'_>,
+        directory: &Path,
+        commit: &str,
+    ) -> Result<(), ReleaseError>;
+    /// Remove a temporary `pre-gates` worktree and verify no residual remains.
+    fn remove_detached_worktree(
+        &mut self,
+        run: &mut Run<'_>,
+        directory: &Path,
+    ) -> Result<(), ReleaseError>;
     fn run_task(
         &mut self,
         run: &mut Run<'_>,
@@ -650,7 +661,7 @@ impl ReleaseEffects for GitEffects {
         ]
         .map(OsString::from)
         .to_vec();
-        ls_args.extend(rel_paths);
+        ls_args.extend(rel_paths.iter().cloned());
         let ls_output = self.git_args(run, ls_args)?;
         if !ls_output.status.success() {
             return Err(command_error("`git ls-tree`", &ls_output));
@@ -661,37 +672,117 @@ impl ReleaseEffects for GitEffects {
             .filter(|entry| !entry.is_empty())
             .map(|entry| OsString::from(String::from_utf8_lossy(entry).into_owned()))
             .collect();
-        if head_paths.is_empty() {
-            return Ok(());
+        if !head_paths.is_empty() {
+            let mut restore_args = ["restore", "--source=HEAD", "--worktree", "--"]
+                .map(OsString::from)
+                .to_vec();
+            restore_args.extend(head_paths);
+            let restore_output = self.git_args(run, restore_args)?;
+            if !restore_output.status.success() {
+                return Err(command_error("`git restore`", &restore_output));
+            }
         }
-        let mut restore_args = ["restore", "--source=HEAD", "--worktree", "--"]
-            .map(OsString::from)
-            .to_vec();
-        restore_args.extend(head_paths);
-        let restore_output = self.git_args(run, restore_args)?;
-        if restore_output.status.success() {
+
+        let mut status_args = [
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        status_args.extend(rel_paths);
+        let status_output = self.git_args(run, status_args)?;
+        if !status_output.status.success() {
+            return Err(command_error("`git status`", &status_output));
+        }
+        if !status_output.stdout.is_empty() {
+            let remaining: Vec<String> = status_output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| String::from_utf8_lossy(entry).into_owned())
+                .collect();
+            return Err(ReleaseError::TaskInvocation(format!(
+                "prepared paths remain dirty after rollback: {}",
+                remaining.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    fn create_detached_worktree(
+        &mut self,
+        run: &mut Run<'_>,
+        directory: &Path,
+        commit: &str,
+    ) -> Result<(), ReleaseError> {
+        let output = self.git_args(
+            run,
+            vec![
+                "worktree".into(),
+                "add".into(),
+                "--detach".into(),
+                directory.as_os_str().to_owned(),
+                commit.into(),
+            ],
+        )?;
+        if output.status.success() {
             Ok(())
         } else {
-            Err(command_error("`git restore`", &restore_output))
+            Err(command_error("`git worktree add`", &output))
         }
     }
 
-    fn restore_clean_tree(&mut self, run: &mut Run<'_>) -> Result<(), ReleaseError> {
-        let reset_output = self.git(run, &["reset", "-q", "HEAD"])?;
-        if !reset_output.status.success() {
-            return Err(command_error("`git reset`", &reset_output));
+    fn remove_detached_worktree(
+        &mut self,
+        run: &mut Run<'_>,
+        directory: &Path,
+    ) -> Result<(), ReleaseError> {
+        let remove_output = self.git_args(
+            run,
+            vec![
+                "worktree".into(),
+                "remove".into(),
+                "--force".into(),
+                directory.as_os_str().to_owned(),
+            ],
+        )?;
+        let remove_detail = (!remove_output.status.success())
+            .then(|| command_error("`git worktree remove`", &remove_output).to_string());
+        if directory.exists() {
+            if let Err(error) = std::fs::remove_dir_all(directory) {
+                let prune_note = match self.git(run, &["worktree", "prune"]) {
+                    Ok(output) if output.status.success() => String::new(),
+                    Ok(output) => format!("; {}", command_error("`git worktree prune`", &output)),
+                    Err(prune_err) => format!("; {prune_err}"),
+                };
+                return Err(ReleaseError::TaskInvocation(format!(
+                    "isolated pre-gate worktree residual remains at {}: {error}{}{prune_note}",
+                    directory.display(),
+                    remove_detail
+                        .as_deref()
+                        .map(|detail| format!(" ({detail})"))
+                        .unwrap_or_default()
+                )));
+            }
         }
-        let restore_output =
-            self.git(run, &["restore", "--source=HEAD", "--worktree", "--", "."])?;
-        if !restore_output.status.success() {
-            return Err(command_error("`git restore`", &restore_output));
+        if remove_detail.is_some() {
+            let prune_output = self.git(run, &["worktree", "prune"])?;
+            if !prune_output.status.success() {
+                return Err(command_error("`git worktree prune`", &prune_output));
+            }
         }
-        let clean_output = self.git(run, &["clean", "-fdq"])?;
-        if clean_output.status.success() {
-            Ok(())
-        } else {
-            Err(command_error("`git clean`", &clean_output))
+        if directory.exists() {
+            return Err(ReleaseError::TaskInvocation(format!(
+                "isolated pre-gate worktree residual remains at {}",
+                directory.display()
+            )));
         }
+        Ok(())
     }
 
     fn run_task(

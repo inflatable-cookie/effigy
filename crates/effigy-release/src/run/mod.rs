@@ -218,7 +218,7 @@ use crate::prepare_helpers::build_sync_mutations;
 use crate::version::{build_version_mutation_detail_lines, render_updated_version_contents};
 use crate::ResolvedGate;
 use crate::{
-    render_prepared_changelog_contents, run_release_gates_with_observer, GateObserver,
+    render_prepared_changelog_contents, run_release_gates_in_dir_with_observer, GateObserver,
     ReleaseError, ResolvedSyncFile, SilentGateObserver,
 };
 
@@ -973,12 +973,7 @@ impl<'a, 's> Runner<'a, 's> {
                 .push(format!("no `{}` gates configured", stage.stage_name()));
             return Ok(());
         }
-        let clean_before_pre_gates = if stage == GateStage::Pre {
-            self.effects.working_tree_clean(self.run)?
-        } else {
-            false
-        };
-        let mut failed = Vec::new();
+        let mut pending = Vec::new();
         for gate in gates {
             if self.record.gate_passed(stage.stage_name(), &gate.name) {
                 // A resumed gate stage continues where it stopped: a gate that
@@ -987,14 +982,59 @@ impl<'a, 's> Runner<'a, 's> {
                     "gate `{}` already passed; it is not run again",
                     gate.name
                 ));
-                continue;
+            } else {
+                pending.push(gate);
             }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        // Isolate `pre-gates` in a temporary detached worktree at `source_commit`
+        // so gate mutations, staged files, or nested repos never touch the live
+        // checkout or destroy concurrent user edits in `repo_root`.
+        let (temp_parent, work_dir) = if stage == GateStage::Pre {
+            let commit = self.gate_commit(GateStage::Pre)?;
+            let parent = tempfile::Builder::new()
+                .prefix("effigy-release-pre-gates-")
+                .tempdir()
+                .map_err(|error| {
+                    ReleaseError::TaskInvocation(format!(
+                        "failed to allocate isolated pre-gate directory: {error}"
+                    ))
+                })?;
+            let checkout = parent.path().join("checkout");
+            self.effects
+                .create_detached_worktree(self.run, &checkout, &commit)?;
+            (Some(parent), checkout)
+        } else {
+            (None, self.plan.repo_root.clone())
+        };
+
+        let mut failed = Vec::new();
+        for gate in pending {
             // A gate is an ordinary command or task. The runner exports the
             // exact commit it gates, so a provider-specific gate task verifies
             // that candidate rather than whatever the work tree holds now
             // (contract 054 §3).
-            let commit = self.gate_commit(stage)?;
-            let report = run_release_gates_with_observer(
+            let commit = match self.gate_commit(stage) {
+                Ok(commit) => commit,
+                Err(error) => {
+                    if temp_parent.is_some() {
+                        if let Err(cleanup_error) =
+                            self.effects.remove_detached_worktree(self.run, &work_dir)
+                        {
+                            self.messages.push(cleanup_error.to_string());
+                            return Err(ReleaseError::TaskInvocation(format!(
+                                "{error}; {cleanup_error}"
+                            )));
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            let report = run_release_gates_in_dir_with_observer(
+                &work_dir,
                 &self.plan.repo_root,
                 std::slice::from_ref(&gate),
                 true,
@@ -1018,36 +1058,40 @@ impl<'a, 's> Runner<'a, 's> {
                 failed.push(format!("gate `{}` failed: {detail}", result.name));
             }
         }
-        if failed.is_empty() {
-            Ok(())
+
+        let cleanup_result = if temp_parent.is_some() {
+            self.effects.remove_detached_worktree(self.run, &work_dir)
         } else {
-            let rollback_suffix = if clean_before_pre_gates {
-                match self.effects.working_tree_clean(self.run) {
-                    Ok(true) => String::new(),
-                    Ok(false) => match self.effects.restore_clean_tree(self.run) {
-                        Ok(()) => "; the working tree was rolled back".to_owned(),
-                        Err(error) => {
-                            let message =
-                                format!("pre-gate changes could not be rolled back: {error}");
-                            self.messages.push(message.clone());
-                            format!("; {message}")
-                        }
-                    },
-                    Err(error) => {
-                        let message =
-                            format!("pre-gate working tree state could not be checked: {error}");
-                        self.messages.push(message.clone());
-                        format!("; {message}")
-                    }
-                }
-            } else {
-                String::new()
-            };
-            Err(ReleaseError::TaskInvocation(format!(
-                "release {} gates failed{rollback_suffix}: {}",
-                stage.stage_name(),
-                failed.join("; ")
-            )))
+            Ok(())
+        };
+        drop(temp_parent);
+
+        match (failed.is_empty(), cleanup_result) {
+            (true, Ok(())) => Ok(()),
+            (true, Err(cleanup_error)) => {
+                self.messages.push(cleanup_error.to_string());
+                Err(cleanup_error)
+            }
+            (false, Ok(())) => {
+                let note = if stage == GateStage::Pre {
+                    " (isolated pre-gate checkout cleaned up)"
+                } else {
+                    ""
+                };
+                Err(ReleaseError::TaskInvocation(format!(
+                    "release {} gates failed{note}: {}",
+                    stage.stage_name(),
+                    failed.join("; ")
+                )))
+            }
+            (false, Err(cleanup_error)) => {
+                self.messages.push(cleanup_error.to_string());
+                Err(ReleaseError::TaskInvocation(format!(
+                    "release {} gates failed; {cleanup_error}: {}",
+                    stage.stage_name(),
+                    failed.join("; ")
+                )))
+            }
         }
     }
 
