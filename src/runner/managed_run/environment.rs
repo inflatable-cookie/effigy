@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -267,8 +268,16 @@ impl RouteHealth {
             return Health::Pending;
         }
         while let Some(url) = self.urls.first() {
+            let private = match crate::runner::gateway_command::private_route_probe_listener(
+                url.starts_with("https://"),
+            ) {
+                Ok(private) => private,
+                Err(reason) => {
+                    return Health::Failed(format!("route {url} cannot be probed: {reason}"));
+                }
+            };
             let observed = match find_program("curl") {
-                Some(curl) => probe_route(&curl, url),
+                Some(curl) => probe_route(&curl, url, private),
                 None => {
                     return Health::Failed(
                         "`health_wait` needs `curl` on PATH to probe routes".to_owned(),
@@ -495,22 +504,28 @@ fn exec_ready(
 }
 
 /// One `health_wait` route probe: any status other than a gateway or
-/// connection failure (000, 502, 503, 504), run under a probe guard.
-fn probe_route(curl: &Path, url: &str) -> Result<(), String> {
+/// connection failure (000, 502, 503, 504), run under a probe guard. A
+/// `private` listener is connected to instead of the name's own resolution.
+fn probe_route(curl: &Path, url: &str, private: Option<SocketAddr>) -> Result<(), String> {
     let observe = task_engine::observe_context(ROUTE_PROBE + Duration::from_secs(1));
+    let mut argv: Vec<OsString> = vec![
+        curl.into(),
+        "-k".into(),
+        "-s".into(),
+        "-o".into(),
+        "/dev/null".into(),
+        "-w".into(),
+        "%{http_code}".into(),
+        "--max-time".into(),
+        ROUTE_PROBE.as_secs().to_string().into(),
+    ];
+    if let Some(listener) = private {
+        argv.push("--connect-to".into());
+        argv.push(connect_to(url, listener).into());
+    }
+    argv.push(url.into());
     let output = observe.probe_process(ProbeCommand {
-        argv: vec![
-            curl.into(),
-            "-k".into(),
-            "-s".into(),
-            "-o".into(),
-            "/dev/null".into(),
-            "-w".into(),
-            "%{http_code}".into(),
-            "--max-time".into(),
-            ROUTE_PROBE.as_secs().to_string().into(),
-            url.into(),
-        ],
+        argv,
         cwd: PathBuf::from("/"),
         // curl needs only these; the kernel refuses its reserved keys.
         env: ["PATH", "HOME"]
@@ -536,6 +551,20 @@ fn probe_route(curl: &Path, url: &str) -> Result<(), String> {
         Observed::Absent(_) => Err("probe produced no observation".to_owned()),
         Observed::Unknown(reason) => Err(format!("unobservable: {reason}")),
     }
+}
+
+/// The `--connect-to` pair for a private listener. curl keeps the URL's host
+/// and port for the `Host` header and TLS SNI, and only the socket moves to
+/// the listener, so the route keeps its identity.
+fn connect_to(url: &str, listener: SocketAddr) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().unwrap_or(default_port)),
+        None => (authority, default_port),
+    };
+    format!("{host}:{port}:{}:{}", listener.ip(), listener.port())
 }
 
 /// Retries `attempt` until it succeeds, `deadline` passes or the run stops,
@@ -756,6 +785,89 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(health.ready_lines.is_empty(), "ready lines print once");
+    }
+
+    /// A private listener answers the probe: curl connects to it while the
+    /// request keeps the route's own `Host`. The name never resolves, so
+    /// ordinary resolution would never reach this listener.
+    #[test]
+    fn the_private_gateway_probe_connects_to_the_listener_and_keeps_the_route() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private listener");
+        let address = listener.local_addr().expect("private address");
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = [0u8; 2048];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let _ = seen_tx.send(String::from_utf8_lossy(&request[..read]).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let curl = find_program("curl").expect("curl on PATH");
+        let result = probe_route(&curl, "http://private-route.invalid", Some(address));
+        assert!(result.is_ok(), "{result:?}");
+        let request = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the private listener saw the probe");
+        assert!(
+            request
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("host: private-route.invalid")),
+            "{request}"
+        );
+    }
+
+    /// The HTTPS listener receives the route's SNI in the ClientHello. A plain
+    /// peer cannot finish the handshake, so the probe reports no answer; the
+    /// proof is the hello that reached the private port.
+    #[test]
+    fn the_private_https_probe_connects_to_the_https_listener_with_the_route_sni() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private listener");
+        let address = listener.local_addr().expect("private address");
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut hello = [0u8; 2048];
+            let read = stream.read(&mut hello).unwrap_or(0);
+            let _ = seen_tx.send(hello[..read].to_vec());
+        });
+        let curl = find_program("curl").expect("curl on PATH");
+        let result = probe_route(&curl, "https://private-route.invalid", Some(address));
+        assert!(result.is_err(), "a plain peer cannot answer: {result:?}");
+        let hello = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the private HTTPS listener saw the probe");
+        assert!(
+            hello
+                .windows(b"private-route.invalid".len())
+                .any(|window| window == b"private-route.invalid"),
+            "the ClientHello names the route for SNI"
+        );
+    }
+
+    /// Without a private selection the probe connects by the name's own
+    /// resolution, so the shared gateway's readiness keeps its meaning.
+    #[test]
+    fn connect_to_names_the_route_port_and_the_private_listener() {
+        let listener: SocketAddr = "127.0.0.1:41234".parse().expect("listener");
+        assert_eq!(
+            connect_to("http://app.test", listener),
+            "app.test:80:127.0.0.1:41234"
+        );
+        assert_eq!(
+            connect_to("https://app.test/api", listener),
+            "app.test:443:127.0.0.1:41234"
+        );
+        assert_eq!(
+            connect_to("https://app.test:8443", listener),
+            "app.test:8443:127.0.0.1:41234"
+        );
     }
 
     #[test]
