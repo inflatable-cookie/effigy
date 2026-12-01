@@ -522,9 +522,20 @@ mod platform_tests {
             assert_eq!(remaining, ["build"]);
             assert_eq!(options.task_platform.as_deref(), Some("linux-any"));
         }
+        for (architecture, expected) in [
+            ("arm64", "any-aarch64"),
+            ("aarch64", "any-aarch64"),
+            ("x86_64", "any-x86_64"),
+            ("amd64", "any-x86_64"),
+        ] {
+            let args = vec!["--platform".into(), architecture.into(), "build".into()];
+            let (remaining, options) = strip_global_cli_flags(args).expect("bare architecture");
+            assert_eq!(remaining, ["build"]);
+            assert_eq!(options.task_platform.as_deref(), Some(expected));
+        }
         for args in [
             vec!["--platform"],
-            vec!["--platform", "arm64", "build"],
+            vec!["--platform", "bogus", "build"],
             vec!["--platform=bogus", "build"],
         ] {
             assert!(strip_global_cli_flags(args.into_iter().map(str::to_owned).collect()).is_err());
