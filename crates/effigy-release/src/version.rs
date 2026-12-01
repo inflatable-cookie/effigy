@@ -598,6 +598,93 @@ fn render_updated_json_contents(
     replace_json_string_at_path_preserving_layout(&raw, path, &new_version.to_string())
 }
 
+pub(crate) struct PackageLockInfo {
+    pub(crate) raw: String,
+    pub(crate) current_version: semver::Version,
+    pub(crate) has_root_package_version: bool,
+}
+
+pub(crate) fn inspect_package_lock_file(path: &Path) -> Result<PackageLockInfo, ReleaseError> {
+    let raw = std::fs::read_to_string(path).map_err(|error| {
+        ReleaseError::TaskInvocation(format!(
+            "failed to read release sync file {}: {error}",
+            path.display()
+        ))
+    })?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        ReleaseError::TaskInvocation(format!("failed to parse {}: {error}", path.display()))
+    })?;
+    let Some(root_obj) = parsed.as_object() else {
+        return Err(ReleaseError::TaskInvocation(format!(
+            "release sync file {} must be a JSON object",
+            path.display()
+        )));
+    };
+    let Some(top_version) = root_obj.get("version").and_then(serde_json::Value::as_str) else {
+        return Err(ReleaseError::TaskInvocation(format!(
+            "release sync file {} is missing a string `version` field",
+            path.display()
+        )));
+    };
+    let current_version = parse_semver_from_text(path, top_version)?;
+
+    let has_root_package_version = match root_obj.get("packages") {
+        None => false,
+        Some(packages_val) => {
+            let Some(packages) = packages_val.as_object() else {
+                return Err(ReleaseError::TaskInvocation(format!(
+                    "release sync file {} has a non-object `packages` field",
+                    path.display()
+                )));
+            };
+            match packages.get("") {
+                None => false,
+                Some(root_pkg_val) => {
+                    let Some(root_pkg) = root_pkg_val.as_object() else {
+                        return Err(ReleaseError::TaskInvocation(format!(
+                            "release sync file {} has a non-object `packages[\"\"]` entry",
+                            path.display()
+                        )));
+                    };
+                    match root_pkg.get("version") {
+                        None => false,
+                        Some(pkg_version_val) => {
+                            let Some(pkg_version) = pkg_version_val.as_str() else {
+                                return Err(ReleaseError::TaskInvocation(format!(
+                                    "release sync file {} has a non-string `packages[\"\"].version` field",
+                                    path.display()
+                                )));
+                            };
+                            parse_semver_from_text(path, pkg_version)?;
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    Ok(PackageLockInfo {
+        raw,
+        current_version,
+        has_root_package_version,
+    })
+}
+
+pub(crate) fn render_updated_package_lock_contents(
+    path: &Path,
+    new_version: &semver::Version,
+) -> Result<(PackageLockInfo, String), ReleaseError> {
+    let info = inspect_package_lock_file(path)?;
+    let target = new_version.to_string();
+    let mut updated = replace_json_string_at_path_preserving_layout(&info.raw, "version", &target)?;
+    if info.has_root_package_version {
+        updated =
+            replace_json_string_at_path_preserving_layout(&updated, "packages..version", &target)?;
+    }
+    Ok((info, updated))
+}
+
 fn set_toml_document_string_at_path(
     document: &mut toml_edit::DocumentMut,
     path: &str,
