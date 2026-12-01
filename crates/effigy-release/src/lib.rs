@@ -571,7 +571,6 @@ where
     let mut observer = TextGateObserver { progress };
     run_release_gates_observed(
         root,
-        root,
         gates,
         fail_fast,
         gate_head_commit(root).as_deref(),
@@ -657,37 +656,25 @@ pub fn run_release_gates_with_observer(
     commit: Option<&str>,
     observer: &mut dyn GateObserver,
 ) -> GateExecutionReport {
-    run_release_gates_in_dir_with_observer(root, root, gates, fail_fast, commit, observer)
-}
-
-pub(crate) fn run_release_gates_in_dir_with_observer(
-    work_dir: &Path,
-    report_root: &Path,
-    gates: &[ResolvedGate],
-    fail_fast: bool,
-    commit: Option<&str>,
-    observer: &mut dyn GateObserver,
-) -> GateExecutionReport {
-    run_release_gates_observed(work_dir, report_root, gates, fail_fast, commit, observer)
+    run_release_gates_observed(root, gates, fail_fast, commit, observer)
 }
 
 fn run_release_gates_observed(
-    work_dir: &Path,
-    report_root: &Path,
+    root: &Path,
     gates: &[ResolvedGate],
     fail_fast: bool,
     commit: Option<&str>,
     observer: &mut dyn GateObserver,
 ) -> GateExecutionReport {
     let started = Instant::now();
-    let environment_path = gate_reports::persist_gate_run_environment(report_root);
+    let environment_path = gate_reports::persist_gate_run_environment(root);
     let mut results = Vec::with_capacity(gates.len());
     let mut stopped_early = false;
 
     for (index, gate) in gates.iter().enumerate() {
         let position = index + 1;
         observer.gate_started(position, gates.len(), gate);
-        let result = run_release_gate_in_dir(work_dir, report_root, gate, commit);
+        let result = run_release_gate(root, gate, commit);
         observer.gate_finished(position, gates.len(), &result);
         let passed = result.passed;
         results.push(result);
@@ -726,20 +713,11 @@ pub fn collect_release_gate_run(
 }
 
 pub fn run_release_gate(root: &Path, gate: &ResolvedGate, commit: Option<&str>) -> GateResult {
-    run_release_gate_in_dir(root, root, gate, commit)
-}
-
-fn run_release_gate_in_dir(
-    work_dir: &Path,
-    report_root: &Path,
-    gate: &ResolvedGate,
-    commit: Option<&str>,
-) -> GateResult {
     let shell = gate_reports::resolved_shell();
     let started_at = gate_reports::capture_started_at();
     let started = Instant::now();
     let mut command = ProcessCommand::new(&shell);
-    command.arg("-lc").arg(&gate.command).current_dir(work_dir);
+    command.arg("-lc").arg(&gate.command).current_dir(root);
     if let Some(commit) = commit {
         command.env(RELEASE_GATE_COMMIT_ENV, commit);
     } else {
@@ -771,7 +749,7 @@ fn run_release_gate_in_dir(
             log_path: None,
         },
     };
-    result.log_path = gate_reports::persist_gate_result_log(report_root, &result, &started_at);
+    result.log_path = gate_reports::persist_gate_result_log(root, &result, &started_at);
     result
 }
 

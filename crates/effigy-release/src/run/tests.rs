@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::effects::PreGateBaseline;
 use super::kernel::read_release_observation;
 use super::*;
 
@@ -379,8 +380,6 @@ struct TestEffects {
     /// What an artifact task builds, relative to the release root.
     artifact_path: Option<String>,
     artifact_contents: Vec<u8>,
-    /// Most recent isolated `pre-gates` worktree path passed to effects.
-    last_worktree: Option<PathBuf>,
 }
 
 impl TestEffects {
@@ -408,7 +407,6 @@ impl TestEffects {
             outputs: Vec::new(),
             artifact_path: None,
             artifact_contents: b"certified artifact".to_vec(),
-            last_worktree: None,
         }
     }
 
@@ -516,22 +514,16 @@ impl ReleaseEffects for TestEffects {
         self.inner.discard_staged(run, paths)
     }
 
-    fn create_detached_worktree(
-        &mut self,
-        run: &mut Run<'_>,
-        directory: &Path,
-        commit: &str,
-    ) -> Result<(), ReleaseError> {
-        self.last_worktree = Some(directory.to_path_buf());
-        self.inner.create_detached_worktree(run, directory, commit)
+    fn snapshot_pre_gate(&mut self, run: &mut Run<'_>) -> Result<PreGateBaseline, ReleaseError> {
+        self.inner.snapshot_pre_gate(run)
     }
 
-    fn remove_detached_worktree(
+    fn rollback_pre_gate(
         &mut self,
         run: &mut Run<'_>,
-        directory: &Path,
+        baseline: &PreGateBaseline,
     ) -> Result<(), ReleaseError> {
-        self.inner.remove_detached_worktree(run, directory)
+        self.inner.rollback_pre_gate(run, baseline)
     }
 
     fn run_task(
@@ -1513,13 +1505,136 @@ kind = "tag"
 }
 
 #[test]
-fn a_failed_pre_gate_runs_isolated_and_preserves_concurrent_user_edits_and_cleans_nested_repos() {
-    let fixture = fixture("pre-gate-isolated");
+fn a_pre_gate_preserves_checkout_local_dependencies_submodules_branch_and_passing_outputs() {
+    let fixture = fixture("pre-gate-context");
+    single_identity_project(&fixture);
+
+    // Initialize a real git submodule outside `fixture.root`.
+    let submodule_src = fixture.home.join("plugin-src");
+    std::fs::create_dir_all(&submodule_src).expect("submodule src dir");
+    init_repo(&submodule_src);
+    write(
+        &submodule_src,
+        "check.sh",
+        "#!/bin/sh\necho 'submodule check ok'\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            submodule_src.join("check.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod submodule check.sh");
+    }
+    commit_all(&submodule_src, "submodule init");
+
+    write(
+        &fixture.root,
+        ".gitignore",
+        "node_modules/\n.env.local\ndist/\n",
+    );
+    write(
+        &fixture.root,
+        "gates/pre_context.sh",
+        "#!/bin/sh\nset -eu\n\
+         branch=$(git symbolic-ref --short HEAD)\n\
+         test \"$branch\" = \"main\"\n\
+         grep -q 'LOCAL_TOKEN=ok' .env.local\n\
+         ./node_modules/.bin/eslint --version >/dev/null\n\
+         sh ./vendor/plugin/check.sh >/dev/null\n\
+         mkdir -p dist\n\
+         printf '%s\\n' \"$branch\" > dist/pre-generated.txt\n",
+    );
+    write(
+        &fixture.root,
+        "effigy.toml",
+        r#"[release]
+changelog = "CHANGELOG.md"
+
+[release.identities.app]
+version-file = "Cargo.toml"
+version-path = "package.version"
+tag-format = "v{version}"
+
+[release.gates]
+pre-context = { command = "sh gates/pre_context.sh", stage = "pre" }
+
+[release.targets.tags]
+kind = "tag"
+"#,
+    );
+    commit_all(&fixture.root, "pre-gate script");
+    git(
+        &fixture.root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &submodule_src.display().to_string(),
+            "vendor/plugin",
+        ],
+    );
+    commit_all(&fixture.root, "add plugin submodule");
+    git(&fixture.root, &["push"]);
+
+    // Ignored local inputs created in the live checkout before release.
+    write(
+        &fixture.root,
+        "node_modules/.bin/eslint",
+        "#!/bin/sh\necho 'eslint 9.0.0'\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            fixture.root.join("node_modules/.bin/eslint"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod local eslint");
+    }
+    write(&fixture.root, ".env.local", "LOCAL_TOKEN=ok\n");
+
+    let mut effects = TestEffects::new(&fixture.root);
+    let prepared = run(
+        &fixture,
+        &mut effects,
+        ReleaseAction::Run,
+        Some(ReleaseStage::Prepare),
+    );
+    assert!(
+        prepared.succeeded(),
+        "pre-gate with local deps, submodules, and branch failed: {:?}",
+        prepared.record.errors
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("dist/pre-generated.txt"))
+            .expect("passing pre-gate output preserved")
+            .trim(),
+        "main"
+    );
+    assert!(fixture.root.join("node_modules/.bin/eslint").is_file());
+    assert!(fixture.root.join("vendor/plugin/check.sh").is_file());
+    assert!(fixture.root.join(".env.local").is_file());
+}
+
+#[test]
+fn a_failed_pre_gate_rolls_back_gate_changes_and_nested_repos_while_preserving_unrelated_and_local_context(
+) {
+    let fixture = fixture("pre-gate-rollback");
     let cargo_before = "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n";
     let changelog_before =
         "# Changelog\n\n## [Unreleased]\n\n## [0.2.4] - 2026-10-01\n\n### Fixed\n- Prior.\n";
     let fragment_before = "- Add pre-gate rollback proof.\n";
-    let readme_before = "# Fixture\n";
+
+    // Submodule outside `fixture.root` initialized in the live checkout.
+    let submodule_src = fixture.home.join("plugin-src");
+    std::fs::create_dir_all(&submodule_src).expect("submodule src dir");
+    init_repo(&submodule_src);
+    write(&submodule_src, "check.sh", "#!/bin/sh\necho 'ok'\n");
+    commit_all(&submodule_src, "submodule init");
 
     write(&fixture.root, "Cargo.toml", cargo_before);
     write(&fixture.root, "CHANGELOG.md", changelog_before);
@@ -1528,36 +1643,34 @@ fn a_failed_pre_gate_runs_isolated_and_preserves_concurrent_user_edits_and_clean
         "changelog.d/1194-pregate.added.md",
         fragment_before,
     );
-    write(&fixture.root, "README.md", readme_before);
-    write(&fixture.root, ".gitignore", "dist/\n");
-    let gate_started = fixture.home.join("gate-started");
-    let user_edited = fixture.home.join("user-edited");
+    write(&fixture.root, "README.md", "# Fixture\n");
+    write(
+        &fixture.root,
+        ".gitignore",
+        "node_modules/\n.env.local\ndist/\n",
+    );
     write(
         &fixture.root,
         "gates/pre_dirty.sh",
-        &format!(
-            "#!/bin/sh\nset -eu\n\
-             touch '{started}'\n\
-             i=0\n\
-             while [ ! -f '{edited}' ]; do\n\
-               i=$((i + 1))\n\
-               if [ \"$i\" -gt 1500 ]; then echo 'timed out waiting for user edit' >&2; exit 2; fi\n\
-               sleep 0.02\n\
-             done\n\
-             echo '# edited by pre-gate' >> Cargo.toml\n\
-             git add Cargo.toml\n\
-             echo '# unstaged edit' >> CHANGELOG.md\n\
-             git rm -q changelog.d/1194-pregate.added.md\n\
-             echo 'staged new' > staged-by-gate.txt\n\
-             git add staged-by-gate.txt\n\
-             mkdir -p generated-nested\n\
-             git init -q generated-nested\n\
-             echo 'nested untracked' > generated-nested/sub.txt\n\
-             echo 'pre-gate failing after mutating isolated worktree' >&2\n\
-             exit 1\n",
-            started = gate_started.display(),
-            edited = user_edited.display(),
-        ),
+        "#!/bin/sh\nset -eu\n\
+         test \"$(git symbolic-ref --short HEAD)\" = \"main\"\n\
+         ./node_modules/.bin/eslint >/dev/null\n\
+         sh ./vendor/plugin/check.sh >/dev/null\n\
+         echo '# edited by pre-gate' >> Cargo.toml\n\
+         git add Cargo.toml\n\
+         echo '# unstaged edit' >> CHANGELOG.md\n\
+         git rm -q changelog.d/1194-pregate.added.md\n\
+         echo 'staged new' > staged-by-gate.txt\n\
+         git add staged-by-gate.txt\n\
+         mkdir -p generated-by-gate\n\
+         echo 'untracked stray' > generated-by-gate/out.txt\n\
+         mkdir -p generated-nested\n\
+         git init -q generated-nested\n\
+         echo 'nested untracked' > generated-nested/sub.txt\n\
+         echo '# gate appended to user-edited file' >> README.md\n\
+         git reset -q HEAD -- user-staged.txt\n\
+         echo 'pre-gate failing after mutating tree' >&2\n\
+         exit 1\n",
     );
     write(
         &fixture.root,
@@ -1577,53 +1690,68 @@ pre-dirty = { command = "sh gates/pre_dirty.sh", stage = "pre" }
 kind = "tag"
 "#,
     );
-    commit_and_push(&fixture);
+    commit_all(&fixture.root, "initial release fixture");
+    git(
+        &fixture.root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &submodule_src.display().to_string(),
+            "vendor/plugin",
+        ],
+    );
+    commit_all(&fixture.root, "add submodule");
+    git(&fixture.root, &["push", "-u", "origin", "main"]);
+
+    write(
+        &fixture.root,
+        "node_modules/.bin/eslint",
+        "#!/bin/sh\necho ok\n",
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            fixture.root.join("node_modules/.bin/eslint"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod eslint");
+    }
+    write(&fixture.root, ".env.local", "SECRET=1\n");
 
     let mut effects = TestEffects::new(&fixture.root);
-    let release_done = std::sync::atomic::AtomicBool::new(false);
-    let gate_started_ref = &gate_started;
-    let user_edited_ref = &user_edited;
-    let fixture_root = &fixture.root;
-    let outcome = std::thread::scope(|scope| {
-        let release_done = &release_done;
-        let editor = scope.spawn(move || {
-            for _ in 0..1500 {
-                if gate_started_ref.exists()
-                    || release_done.load(std::sync::atomic::Ordering::Acquire)
-                {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            if !gate_started_ref.exists() {
-                return;
-            }
-            // Concurrent user edits to the live checkout while the pre-gate runs.
-            std::fs::write(
-                fixture_root.join("README.md"),
-                "# Fixture\nuser concurrent edit\n",
-            )
-            .expect("concurrent edit to README.md");
-            std::fs::write(
-                fixture_root.join("user-notes.txt"),
-                "keep my untracked file\n",
-            )
-            .expect("concurrent untracked user-notes.txt");
-            std::fs::write(user_edited_ref, "done\n").expect("signal user edits finished");
-        });
-        let outcome = run(&fixture, &mut effects, ReleaseAction::Run, None);
-        release_done.store(true, std::sync::atomic::Ordering::Release);
-        editor.join().expect("concurrent editor thread");
-        outcome
-    });
-    assert!(
-        gate_started.exists(),
-        "pre-gate never signaled start; errors: {:?}",
-        outcome.record.errors
+    let validated = run(
+        &fixture,
+        &mut effects,
+        ReleaseAction::Run,
+        Some(ReleaseStage::Validate),
     );
-    assert!(
-        user_edited.exists(),
-        "concurrent editor did not finish before pre-gate completed"
+    assert!(validated.succeeded(), "{:?}", validated.record.errors);
+
+    // Unrelated work present before `pre-gates` runs on resume:
+    write(
+        &fixture.root,
+        "README.md",
+        "# Fixture\nuser unrelated edit\n",
+    );
+    write(&fixture.root, "user-staged.txt", "keep staged\n");
+    git(&fixture.root, &["add", "user-staged.txt"]);
+    write(&fixture.root, "user-notes.txt", "keep my untracked file\n");
+    let user_subrepo = fixture.root.join("user-subrepo");
+    std::fs::create_dir_all(&user_subrepo).expect("create user-subrepo");
+    git(&user_subrepo, &["init", "-q"]);
+    write(&user_subrepo, "note.txt", "keep user nested repo\n");
+
+    let outcome = run(
+        &fixture,
+        &mut effects,
+        ReleaseAction::Resume {
+            run: validated.record.run_id.clone(),
+        },
+        None,
     );
 
     assert_eq!(outcome.record.status, ReleaseRunStatus::Failed);
@@ -1633,26 +1761,33 @@ kind = "tag"
             .record
             .errors
             .iter()
-            .any(|error| error.contains("pre-gates gates failed")
-                && error.contains("isolated pre-gate checkout cleaned up")),
+            .any(|error| error.contains("pre-gates gates failed (working tree rolled back)")),
         "{:?}",
         outcome.record.errors
     );
     assert_eq!(
         git(&fixture.root, &["diff", "--cached", "--name-only"]),
-        "",
-        "staged files from failed pre-gate must never touch main checkout index"
+        "user-staged.txt",
+        "only pre-existing user-staged.txt may remain staged"
     );
     assert_eq!(
         std::fs::read_to_string(fixture.root.join("README.md")).expect("README.md"),
-        "# Fixture\nuser concurrent edit\n",
-        "concurrent user edit in live checkout must survive pre-gate failure"
+        "# Fixture\nuser unrelated edit\n",
+        "pre-existing unrelated user edit must survive intact without gate appends"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("user-staged.txt")).expect("user-staged.txt"),
+        "keep staged\n"
     );
     assert_eq!(
         std::fs::read_to_string(fixture.root.join("user-notes.txt")).expect("user-notes.txt"),
-        "keep my untracked file\n",
-        "concurrent user untracked file in live checkout must survive pre-gate failure"
+        "keep my untracked file\n"
     );
+    assert!(user_subrepo.join("note.txt").is_file());
+    assert!(fixture.root.join("node_modules/.bin/eslint").is_file());
+    assert!(fixture.root.join(".env.local").is_file());
+    assert!(fixture.root.join("vendor/plugin/check.sh").is_file());
+
     assert_eq!(
         std::fs::read_to_string(fixture.root.join("Cargo.toml")).expect("Cargo.toml"),
         cargo_before
@@ -1667,20 +1802,8 @@ kind = "tag"
         fragment_before
     );
     assert!(!fixture.root.join("staged-by-gate.txt").exists());
+    assert!(!fixture.root.join("generated-by-gate").exists());
     assert!(!fixture.root.join("generated-nested").exists());
-    let worktrees = git(&fixture.root, &["worktree", "list", "--porcelain"]);
-    assert_eq!(
-        worktrees.matches("\nworktree ").count() + usize::from(worktrees.starts_with("worktree ")),
-        1,
-        "isolated pre-gate worktree must be pruned cleanly: {worktrees}"
-    );
-    if let Some(work_dir) = &effects.last_worktree {
-        assert!(
-            !work_dir.exists(),
-            "isolated pre-gate worktree directory still exists at {}",
-            work_dir.display()
-        );
-    }
     assert!(
         fixture
             .root
@@ -1693,7 +1816,7 @@ kind = "tag"
 
 #[cfg(unix)]
 #[test]
-fn a_failed_pre_gate_whose_isolated_worktree_cannot_be_removed_reports_the_residual() {
+fn a_failed_pre_gate_whose_created_directory_cannot_be_removed_reports_the_residual() {
     use std::os::unix::fs::PermissionsExt;
 
     // Verify first whether the current uid enforces 0o555 directory permissions.
@@ -1743,26 +1866,18 @@ kind = "tag"
     let mut effects = TestEffects::new(&fixture.root);
     let outcome = run(&fixture, &mut effects, ReleaseAction::Run, None);
 
-    let work_dir = effects
-        .last_worktree
-        .clone()
-        .expect("isolated pre-gate worktree recorded");
-    let locked = work_dir.join("locked-nested");
+    let locked = fixture.root.join("locked-nested");
     if locked.exists() {
         let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
     }
-    let _ = std::fs::remove_dir_all(&work_dir);
-    let _ = Command::new("git")
-        .args(["worktree", "prune"])
-        .current_dir(&fixture.root)
-        .output();
+    let _ = std::fs::remove_dir_all(&locked);
 
     assert_eq!(outcome.record.status, ReleaseRunStatus::Failed);
     assert!(
         outcome.record.errors.iter().any(|error| error
-            .contains("isolated pre-gate worktree residual remains at")
-            && !error.contains("isolated pre-gate checkout cleaned up")),
-        "expected unremovable worktree residual error, got: {:?}",
+            .contains("pre-gate changes remain dirty after rollback")
+            && !error.contains("working tree rolled back")),
+        "expected unremovable residual error, got: {:?}",
         outcome.record.errors
     );
 }
@@ -2956,14 +3071,10 @@ fn a_gate_proves_the_exact_candidate_commit_the_runner_binds() {
     let fixture = fixture("gate-candidate");
     single_identity_project(&fixture);
     write(&fixture.root, "effigy.toml", GATE_MANIFEST);
-    let source_commit_marker = fixture.home.join("source-commit.txt");
     write(
         &fixture.root,
         "gates/source-commit.sh",
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$EFFIGY_RELEASE_COMMIT\" > '{}'\n",
-            source_commit_marker.display()
-        ),
+        "#!/bin/sh\nprintf '%s\\n' \"$EFFIGY_RELEASE_COMMIT\" > source-commit.txt\n",
     );
     write(
         &fixture.root,
@@ -3003,17 +3114,10 @@ fn a_gate_proves_the_exact_candidate_commit_the_runner_binds() {
         .candidate_commit
         .clone()
         .expect("candidate commit");
-    let pre_gate_commit = std::fs::read_to_string(&source_commit_marker)
-        .expect("pre gate wrote source commit outside repo")
-        .trim()
-        .to_owned();
     assert_eq!(
-        pre_gate_commit, source,
+        read("source-commit.txt"),
+        source,
         "a `pre` gate proves the source commit"
-    );
-    assert!(
-        !fixture.root.join("source-commit.txt").exists(),
-        "a `pre` gate runs isolated from the live checkout"
     );
     assert_eq!(
         read("gate-commit.txt"),
