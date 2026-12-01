@@ -113,42 +113,6 @@ impl<'a> HostGeneration<'a> {
     }
 }
 
-/// The report path one generation's shipped adapter is handed: in the
-/// process's runtime directory, beside its log. Effigy never reads the file; it
-/// is removed with the generation.
-struct ListenerReportPath(PathBuf);
-
-impl ListenerReportPath {
-    fn for_generation(
-        spec: &HostProcessRuntimeSpec,
-        generation: &str,
-    ) -> Result<Self, RunnerError> {
-        let dir = spec
-            .log_file
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .or_else(|| spec.listener_state_file.parent())
-            .ok_or_else(|| {
-                RunnerError::task_invocation("managed listener runtime path has no directory")
-            })?;
-        Ok(Self(dir.join(format!(
-            "{}.{}.listener-report.json",
-            sanitize(&spec.process_name),
-            generation
-        ))))
-    }
-}
-
-impl Drop for ListenerReportPath {
-    fn drop(&mut self) {
-        if let Err(error) = fs::remove_file(&self.0) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("host listener report cleanup failed: {error}");
-            }
-        }
-    }
-}
-
 /// A completed teardown makes no endpoint or child claim: the terminal record
 /// must not retain a generation an explicit start would have to reconcile.
 ///
@@ -222,7 +186,6 @@ pub(super) fn supervise_managed_host_listener(
     // spawning a child. Callers wait for it as the barrier between supervision
     // admission and readiness, so the dependency wait is not charged to it.
     let generation = random_token()?;
-    let report = ListenerReportPath::for_generation(spec, &generation)?;
     let mut state = HostGeneration::new(spec, supervisor_pid, &generation);
     state.write(run, HostLifecycleStatus::Starting)?;
     let dependencies = {
@@ -248,7 +211,7 @@ pub(super) fn supervise_managed_host_listener(
         spec,
         environment,
         &dependency_env,
-        Some((listener.bind.as_str(), &report.0, generation.as_str())),
+        Some(listener.bind.as_str()),
     ) {
         Ok(child) => child,
         Err(error) => {

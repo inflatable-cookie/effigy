@@ -544,7 +544,7 @@ pub(super) fn spawn_generation(
     spec: &HostProcessRuntimeSpec,
     environment: &HostEnvironment,
     dependency_env: &[(String, String)],
-    listener: Option<(&str, &Path, &str)>,
+    listener: Option<&str>,
 ) -> Result<effigy_kernel::custody::OwnedProcess, effigy_kernel::custody::SpawnError> {
     use effigy_kernel::custody::{Custody, Lifetime, ProcessSpec, Terminal};
     let environment = environment.generation(spec, dependency_env, listener)?;
@@ -603,7 +603,7 @@ impl HostEnvironment {
         &self,
         spec: &HostProcessRuntimeSpec,
         generated: &[(String, String)],
-        listener: Option<(&str, &Path, &str)>,
+        listener: Option<&str>,
     ) -> Result<BTreeMap<OsString, EnvValue>, SpawnError> {
         let environment = child_environment(self.values.clone(), spec, generated, listener);
         let mut literals = spec.env.clone();
@@ -622,7 +622,7 @@ pub(super) fn child_environment(
     mut environment: BTreeMap<OsString, EnvValue>,
     spec: &HostProcessRuntimeSpec,
     dependency_env: &[(String, String)],
-    listener: Option<(&str, &Path, &str)>,
+    listener: Option<&str>,
 ) -> BTreeMap<OsString, EnvValue> {
     for (key, value) in dependency_env
         .iter()
@@ -637,15 +637,11 @@ pub(super) fn child_environment(
     {
         environment.insert(key.into(), EnvValue::Plain(value));
     }
-    if let Some((bind, report_path, generation)) = listener {
-        // The report is a write-only courtesy path for shipped adapters.
-        for (key, value) in [
-            (HOST_LISTENER_BIND_ENV, OsString::from(bind)),
-            (HOST_LISTENER_REPORT_ENV, report_path.as_os_str().to_owned()),
-            (HOST_LISTENER_GENERATION_ENV, OsString::from(generation)),
-        ] {
-            environment.insert(key.into(), EnvValue::Plain(value));
-        }
+    if let Some(bind) = listener {
+        environment.insert(
+            HOST_LISTENER_BIND_ENV.into(),
+            EnvValue::Plain(OsString::from(bind)),
+        );
         if let Ok(address) = bind.parse::<SocketAddr>() {
             for (key, value) in [
                 ("HOST", address.ip().to_string()),

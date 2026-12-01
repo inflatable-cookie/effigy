@@ -510,17 +510,11 @@ keeps the declared name. A listener result looks like this:
 
 Effigy sets `EFFIGY_MANAGED_HOST_LISTENER_BIND` to the listener's loopback
 address (the declared one, or the one it chose for a port `0`), `HOST` and
-`PORT` to that address
-and port, and `EFFIGY_HOST_PROCESS_PUBLIC_URL`
-and `EFFIGY_HOST_PROCESS_INTERNAL_URL` to its own route origin and listener
-endpoint. It supplies `EFFIGY_MANAGED_HOST_LISTENER_REPORT_FILE`, a private path
-in the process's runtime directory beside its log, and
-`EFFIGY_MANAGED_HOST_LISTENER_GENERATION`, the current child generation token,
-only for the adapter scripts shipped bundles already carry. Effigy never reads
-that report and removes the file when the generation stops, so a new host
-process needs no adapter. Any ordinary server that listens on `$HOST`/`$PORT`
-is a managed listener: Effigy sends the readiness request to that address and
-publishes the route when it answers.
+`PORT` to that address and port, and `EFFIGY_HOST_PROCESS_PUBLIC_URL` and
+`EFFIGY_HOST_PROCESS_INTERNAL_URL` to its own route origin and listener
+endpoint. Any ordinary server that listens on `$HOST`/`$PORT` is a managed
+listener: Effigy sends the readiness request to that address and publishes the
+route when it answers.
 `run = 'exec effigy profile:api'` is enough. A server that compiles for minutes
 before it serves needs no adapter and no oversized timeout: while its port is
 closed the wait has no deadline, and a cold build's compile time is never spent

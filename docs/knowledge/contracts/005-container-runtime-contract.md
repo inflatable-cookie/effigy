@@ -681,11 +681,7 @@ previous generation is settled under the dependency rules above.
 
 The child receives `EFFIGY_MANAGED_HOST_LISTENER_BIND`, `HOST` and `PORT`, and
 the process's own `EFFIGY_HOST_PROCESS_PUBLIC_URL` and
-`EFFIGY_HOST_PROCESS_INTERNAL_URL`, plus the `EFFIGY_MANAGED_HOST_LISTENER_REPORT_FILE`
-and `EFFIGY_MANAGED_HOST_LISTENER_GENERATION` that shipped adapter scripts
-read. Those two are only for existing adapter scripts; a new host process needs
-no adapter, and Effigy never reads that report back. `HOST`/`PORT` are the
-listener's own address:
+`EFFIGY_HOST_PROCESS_INTERNAL_URL`. `HOST`/`PORT` are the listener's own address:
 they replace an ambient value inherited from the caller's environment, because
 a process reading them must bind the port the published route targets. Only a
 value the manifest declares outranks them.
