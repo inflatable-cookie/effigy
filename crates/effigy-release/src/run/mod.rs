@@ -973,7 +973,7 @@ impl<'a, 's> Runner<'a, 's> {
                 .push(format!("no `{}` gates configured", stage.stage_name()));
             return Ok(());
         }
-        let mut pending = Vec::new();
+        let mut failed = Vec::new();
         for gate in gates {
             if self.record.gate_passed(stage.stage_name(), &gate.name) {
                 // A resumed gate stage continues where it stopped: a gate that
@@ -982,46 +982,13 @@ impl<'a, 's> Runner<'a, 's> {
                     "gate `{}` already passed; it is not run again",
                     gate.name
                 ));
-            } else {
-                pending.push(gate);
+                continue;
             }
-        }
-        if pending.is_empty() {
-            return Ok(());
-        }
-
-        // Snapshot pre-existing checkout state before `pre-gates` run in the
-        // live repository root so passing gates keep checkout context (ignored
-        // local dependencies, submodules, active branch, generated outputs) and
-        // failed gates roll back only gate-introduced changes.
-        let baseline = if stage == GateStage::Pre {
-            Some(self.effects.snapshot_pre_gate(self.run)?)
-        } else {
-            None
-        };
-
-        let mut failed = Vec::new();
-        for gate in pending {
             // A gate is an ordinary command or task. The runner exports the
             // exact commit it gates, so a provider-specific gate task verifies
             // that candidate rather than whatever the work tree holds now
             // (contract 054 §3).
-            let commit = match self.gate_commit(stage) {
-                Ok(commit) => commit,
-                Err(error) => {
-                    if let Some(baseline) = baseline.as_ref() {
-                        if let Err(cleanup_error) =
-                            self.effects.rollback_pre_gate(self.run, baseline)
-                        {
-                            self.messages.push(cleanup_error.to_string());
-                            return Err(ReleaseError::TaskInvocation(format!(
-                                "{error}; {cleanup_error}"
-                            )));
-                        }
-                    }
-                    return Err(error);
-                }
-            };
+            let commit = self.gate_commit(stage)?;
             let report = run_release_gates_with_observer(
                 &self.plan.repo_root,
                 std::slice::from_ref(&gate),
@@ -1046,27 +1013,8 @@ impl<'a, 's> Runner<'a, 's> {
                 failed.push(format!("gate `{}` failed: {detail}", result.name));
             }
         }
-
         if failed.is_empty() {
-            return Ok(());
-        }
-
-        if let Some(baseline) = baseline.as_ref() {
-            match self.effects.rollback_pre_gate(self.run, baseline) {
-                Ok(()) => Err(ReleaseError::TaskInvocation(format!(
-                    "release {} gates failed (working tree rolled back): {}",
-                    stage.stage_name(),
-                    failed.join("; ")
-                ))),
-                Err(cleanup_error) => {
-                    self.messages.push(cleanup_error.to_string());
-                    Err(ReleaseError::TaskInvocation(format!(
-                        "release {} gates failed; {cleanup_error}: {}",
-                        stage.stage_name(),
-                        failed.join("; ")
-                    )))
-                }
-            }
+            Ok(())
         } else {
             Err(ReleaseError::TaskInvocation(format!(
                 "release {} gates failed: {}",

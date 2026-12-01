@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::effects::PreGateBaseline;
 use super::kernel::read_release_observation;
 use super::*;
 
@@ -512,18 +511,6 @@ impl ReleaseEffects for TestEffects {
 
     fn discard_staged(&mut self, run: &mut Run<'_>, paths: &[PathBuf]) -> Result<(), ReleaseError> {
         self.inner.discard_staged(run, paths)
-    }
-
-    fn snapshot_pre_gate(&mut self, run: &mut Run<'_>) -> Result<PreGateBaseline, ReleaseError> {
-        self.inner.snapshot_pre_gate(run)
-    }
-
-    fn rollback_pre_gate(
-        &mut self,
-        run: &mut Run<'_>,
-        baseline: &PreGateBaseline,
-    ) -> Result<(), ReleaseError> {
-        self.inner.rollback_pre_gate(run, baseline)
     }
 
     fn run_task(
@@ -1621,9 +1608,8 @@ kind = "tag"
 }
 
 #[test]
-fn a_failed_pre_gate_rolls_back_gate_changes_and_nested_repos_while_preserving_unrelated_and_local_context(
-) {
-    let fixture = fixture("pre-gate-rollback");
+fn a_failed_pre_gate_preserves_concurrent_user_edits_new_files_local_deps_and_submodules() {
+    let fixture = fixture("pre-gate-concurrent");
     let cargo_before = "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n";
     let changelog_before =
         "# Changelog\n\n## [Unreleased]\n\n## [0.2.4] - 2026-10-01\n\n### Fixed\n- Prior.\n";
@@ -1649,28 +1635,28 @@ fn a_failed_pre_gate_rolls_back_gate_changes_and_nested_repos_while_preserving_u
         ".gitignore",
         "node_modules/\n.env.local\ndist/\n",
     );
+    let gate_started = fixture.home.join("gate-started");
+    let user_edited = fixture.home.join("user-edited");
     write(
         &fixture.root,
-        "gates/pre_dirty.sh",
-        "#!/bin/sh\nset -eu\n\
-         test \"$(git symbolic-ref --short HEAD)\" = \"main\"\n\
-         ./node_modules/.bin/eslint >/dev/null\n\
-         sh ./vendor/plugin/check.sh >/dev/null\n\
-         echo '# edited by pre-gate' >> Cargo.toml\n\
-         git add Cargo.toml\n\
-         echo '# unstaged edit' >> CHANGELOG.md\n\
-         git rm -q changelog.d/1194-pregate.added.md\n\
-         echo 'staged new' > staged-by-gate.txt\n\
-         git add staged-by-gate.txt\n\
-         mkdir -p generated-by-gate\n\
-         echo 'untracked stray' > generated-by-gate/out.txt\n\
-         mkdir -p generated-nested\n\
-         git init -q generated-nested\n\
-         echo 'nested untracked' > generated-nested/sub.txt\n\
-         echo '# gate appended to user-edited file' >> README.md\n\
-         git reset -q HEAD -- user-staged.txt\n\
-         echo 'pre-gate failing after mutating tree' >&2\n\
-         exit 1\n",
+        "gates/pre_concurrent.sh",
+        &format!(
+            "#!/bin/sh\nset -eu\n\
+             test \"$(git symbolic-ref --short HEAD)\" = \"main\"\n\
+             ./node_modules/.bin/eslint >/dev/null\n\
+             sh ./vendor/plugin/check.sh >/dev/null\n\
+             touch '{started}'\n\
+             i=0\n\
+             while [ ! -f '{edited}' ]; do\n\
+               i=$((i + 1))\n\
+               if [ \"$i\" -gt 1500 ]; then echo 'timed out waiting for user edit' >&2; exit 2; fi\n\
+               sleep 0.02\n\
+             done\n\
+             echo 'pre-gate failing while user work is in checkout' >&2\n\
+             exit 1\n",
+            started = gate_started.display(),
+            edited = user_edited.display(),
+        ),
     );
     write(
         &fixture.root,
@@ -1684,7 +1670,7 @@ version-path = "package.version"
 tag-format = "v{version}"
 
 [release.gates]
-pre-dirty = { command = "sh gates/pre_dirty.sh", stage = "pre" }
+pre-concurrent = { command = "sh gates/pre_concurrent.sh", stage = "pre" }
 
 [release.targets.tags]
 kind = "tag"
@@ -1723,35 +1709,50 @@ kind = "tag"
     write(&fixture.root, ".env.local", "SECRET=1\n");
 
     let mut effects = TestEffects::new(&fixture.root);
-    let validated = run(
-        &fixture,
-        &mut effects,
-        ReleaseAction::Run,
-        Some(ReleaseStage::Validate),
+    let release_done = std::sync::atomic::AtomicBool::new(false);
+    let gate_started_ref = &gate_started;
+    let user_edited_ref = &user_edited;
+    let fixture_root = &fixture.root;
+    let outcome = std::thread::scope(|scope| {
+        let release_done = &release_done;
+        let editor = scope.spawn(move || {
+            for _ in 0..1500 {
+                if gate_started_ref.exists()
+                    || release_done.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if !gate_started_ref.exists() {
+                return;
+            }
+            // Concurrent user edits made while the pre-gate runs in the checkout.
+            std::fs::write(
+                fixture_root.join("README.md"),
+                "# Fixture\nuser concurrent edit\n",
+            )
+            .expect("concurrent edit to README.md");
+            std::fs::write(
+                fixture_root.join("user-notes.txt"),
+                "keep my concurrent untracked file\n",
+            )
+            .expect("concurrent untracked user-notes.txt");
+            std::fs::write(user_edited_ref, "done\n").expect("signal user edits finished");
+        });
+        let outcome = run(&fixture, &mut effects, ReleaseAction::Run, None);
+        release_done.store(true, std::sync::atomic::Ordering::Release);
+        editor.join().expect("concurrent editor thread");
+        outcome
+    });
+    assert!(
+        gate_started.exists(),
+        "pre-gate never signaled start; errors: {:?}",
+        outcome.record.errors
     );
-    assert!(validated.succeeded(), "{:?}", validated.record.errors);
-
-    // Unrelated work present before `pre-gates` runs on resume:
-    write(
-        &fixture.root,
-        "README.md",
-        "# Fixture\nuser unrelated edit\n",
-    );
-    write(&fixture.root, "user-staged.txt", "keep staged\n");
-    git(&fixture.root, &["add", "user-staged.txt"]);
-    write(&fixture.root, "user-notes.txt", "keep my untracked file\n");
-    let user_subrepo = fixture.root.join("user-subrepo");
-    std::fs::create_dir_all(&user_subrepo).expect("create user-subrepo");
-    git(&user_subrepo, &["init", "-q"]);
-    write(&user_subrepo, "note.txt", "keep user nested repo\n");
-
-    let outcome = run(
-        &fixture,
-        &mut effects,
-        ReleaseAction::Resume {
-            run: validated.record.run_id.clone(),
-        },
-        None,
+    assert!(
+        user_edited.exists(),
+        "concurrent editor did not finish before pre-gate exited"
     );
 
     assert_eq!(outcome.record.status, ReleaseRunStatus::Failed);
@@ -1761,33 +1762,23 @@ kind = "tag"
             .record
             .errors
             .iter()
-            .any(|error| error.contains("pre-gates gates failed (working tree rolled back)")),
+            .any(|error| error.contains("pre-gates gates failed")),
         "{:?}",
         outcome.record.errors
     );
     assert_eq!(
-        git(&fixture.root, &["diff", "--cached", "--name-only"]),
-        "user-staged.txt",
-        "only pre-existing user-staged.txt may remain staged"
-    );
-    assert_eq!(
         std::fs::read_to_string(fixture.root.join("README.md")).expect("README.md"),
-        "# Fixture\nuser unrelated edit\n",
-        "pre-existing unrelated user edit must survive intact without gate appends"
-    );
-    assert_eq!(
-        std::fs::read_to_string(fixture.root.join("user-staged.txt")).expect("user-staged.txt"),
-        "keep staged\n"
+        "# Fixture\nuser concurrent edit\n",
+        "concurrent user edit in live checkout must survive failed pre-gate"
     );
     assert_eq!(
         std::fs::read_to_string(fixture.root.join("user-notes.txt")).expect("user-notes.txt"),
-        "keep my untracked file\n"
+        "keep my concurrent untracked file\n",
+        "concurrent new file in live checkout must survive failed pre-gate"
     );
-    assert!(user_subrepo.join("note.txt").is_file());
     assert!(fixture.root.join("node_modules/.bin/eslint").is_file());
     assert!(fixture.root.join(".env.local").is_file());
     assert!(fixture.root.join("vendor/plugin/check.sh").is_file());
-
     assert_eq!(
         std::fs::read_to_string(fixture.root.join("Cargo.toml")).expect("Cargo.toml"),
         cargo_before
@@ -1798,50 +1789,50 @@ kind = "tag"
     );
     assert_eq!(
         std::fs::read_to_string(fixture.root.join("changelog.d/1194-pregate.added.md"))
-            .expect("fragment restored"),
+            .expect("fragment untouched"),
         fragment_before
     );
-    assert!(!fixture.root.join("staged-by-gate.txt").exists());
-    assert!(!fixture.root.join("generated-by-gate").exists());
-    assert!(!fixture.root.join("generated-nested").exists());
     assert!(
         fixture
             .root
-            .join(".effigy/reports/release/gates/pre-dirty.log")
+            .join(".effigy/reports/release/gates/pre-concurrent.log")
             .is_file(),
         "ignored gate failure log must stay available for inspection"
     );
     assert!(remote_tags(&fixture).is_empty());
 }
 
-#[cfg(unix)]
 #[test]
-fn a_failed_pre_gate_whose_created_directory_cannot_be_removed_reports_the_residual() {
-    use std::os::unix::fs::PermissionsExt;
-
-    // Verify first whether the current uid enforces 0o555 directory permissions.
-    let probe = tempfile::tempdir().expect("permission probe tempdir");
-    let locked_dir = probe.path().join("locked");
-    std::fs::create_dir_all(&locked_dir).expect("create probe dir");
-    std::fs::write(locked_dir.join("child.txt"), "x").expect("write probe file");
-    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o555))
-        .expect("chmod probe 0555");
-    let enforced = std::fs::remove_dir_all(&locked_dir).is_err();
-    let _ = std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755));
-    if !enforced {
-        return;
-    }
-
-    let fixture = fixture("pre-gate-residual");
+fn a_passing_output_producing_pre_gate_followed_by_a_failed_pre_gate_retains_outputs_for_resume() {
+    let fixture = fixture("pre-gate-resume-outputs");
     single_identity_project(&fixture);
+    write(&fixture.root, ".gitignore", "dist/\n");
+    let gen_count = fixture.home.join("gen-count.txt");
+    let allow_pass = fixture.home.join("allow-pass");
     write(
         &fixture.root,
-        "gates/pre_unremovable.sh",
-        "#!/bin/sh\nset -eu\n\
-         mkdir -p locked-nested\n\
-         echo 'locked' > locked-nested/file.txt\n\
-         chmod 555 locked-nested\n\
-         exit 1\n",
+        "gates/pre_generate.sh",
+        &format!(
+            "#!/bin/sh\nset -eu\n\
+             mkdir -p dist\n\
+             echo 'generated-by-pre-gate-1' > dist/generated-evidence.txt\n\
+             echo ran >> '{}'\n",
+            gen_count.display(),
+        ),
+    );
+    write(
+        &fixture.root,
+        "gates/pre_consume.sh",
+        &format!(
+            "#!/bin/sh\nset -eu\n\
+             test -f dist/generated-evidence.txt\n\
+             grep -qx 'generated-by-pre-gate-1' dist/generated-evidence.txt\n\
+             if [ ! -f '{allow}' ]; then\n\
+               echo 'pre_consume failing cleanly before allow marker' >&2\n\
+               exit 1\n\
+             fi\n",
+            allow = allow_pass.display(),
+        ),
     );
     write(
         &fixture.root,
@@ -1855,7 +1846,8 @@ version-path = "package.version"
 tag-format = "v{version}"
 
 [release.gates]
-pre-locked = { command = "sh gates/pre_unremovable.sh", stage = "pre" }
+pre-generate = { command = "sh gates/pre_generate.sh", stage = "pre" }
+pre-consume = { command = "sh gates/pre_consume.sh", stage = "pre" }
 
 [release.targets.tags]
 kind = "tag"
@@ -1864,21 +1856,66 @@ kind = "tag"
     commit_and_push(&fixture);
 
     let mut effects = TestEffects::new(&fixture.root);
-    let outcome = run(&fixture, &mut effects, ReleaseAction::Run, None);
-
-    let locked = fixture.root.join("locked-nested");
-    if locked.exists() {
-        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
-    }
-    let _ = std::fs::remove_dir_all(&locked);
-
-    assert_eq!(outcome.record.status, ReleaseRunStatus::Failed);
+    let failed = run(&fixture, &mut effects, ReleaseAction::Run, None);
+    assert_eq!(failed.record.status, ReleaseRunStatus::Failed);
+    assert_eq!(failed.record.candidate_commit, None);
     assert!(
-        outcome.record.errors.iter().any(|error| error
-            .contains("pre-gate changes remain dirty after rollback")
-            && !error.contains("working tree rolled back")),
-        "expected unremovable residual error, got: {:?}",
-        outcome.record.errors
+        failed
+            .record
+            .gates
+            .iter()
+            .any(|gate| gate.stage == "pre-gates" && gate.name == "pre-generate" && gate.passed),
+        "expected passing pre-generate recorded: {:?}",
+        failed.record.gates
+    );
+    assert!(
+        failed
+            .record
+            .gates
+            .iter()
+            .any(|gate| gate.stage == "pre-gates" && gate.name == "pre-consume" && !gate.passed),
+        "expected failing pre-consume recorded: {:?}",
+        failed.record.gates
+    );
+    assert!(
+        fixture.root.join("dist/generated-evidence.txt").is_file(),
+        "passing pre-gate output must remain consistent with recorded pass state"
+    );
+
+    std::fs::write(&allow_pass, "ok\n").expect("write allow-pass marker");
+    let resumed = run(
+        &fixture,
+        &mut effects,
+        ReleaseAction::Resume {
+            run: failed.record.run_id.clone(),
+        },
+        Some(ReleaseStage::Prepare),
+    );
+    assert!(
+        resumed.succeeded(),
+        "resume after passing pre-generate failed: {:?}",
+        resumed.record.errors
+    );
+    assert_eq!(
+        std::fs::read_to_string(&gen_count)
+            .expect("gen-count.txt")
+            .lines()
+            .count(),
+        1,
+        "already-passed pre-generate must be skipped on resume rather than re-run"
+    );
+    assert_eq!(
+        resumed
+            .record
+            .gates
+            .iter()
+            .filter(|gate| gate.stage == "pre-gates" && gate.name == "pre-generate" && gate.passed)
+            .count(),
+        1
+    );
+    assert!(
+        resumed.record.candidate_commit.is_some(),
+        "prepare must bind candidate commit after resumed pre-consume reads retained output"
     );
 }
 

@@ -7,45 +7,13 @@
 
 use effigy_kernel::run::Run;
 use effigy_kernel::supervise::Executable;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::ReleaseError;
-
-/// Captured index and working-tree delta before `pre-gates` execute in the
-/// live checkout so failure rollback reverses only gate-introduced changes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PreGateBaseline {
-    raw_entries: BTreeSet<([u8; 2], String, Option<String>)>,
-    tracked_or_staged_paths: BTreeSet<String>,
-    untracked_paths: BTreeSet<String>,
-    index_entries: BTreeMap<String, Option<BaselineIndexEntry>>,
-    worktree_states: BTreeMap<String, BaselineWorktreeState>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BaselineIndexEntry {
-    mode: String,
-    oid: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BaselineWorktreeState {
-    File(Vec<u8>),
-    Symlink(PathBuf),
-    UntrackedDir,
-    Missing,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StatusEntry {
-    xy: [u8; 2],
-    path: String,
-    orig_path: Option<String>,
-}
 
 /// One task invocation from a release stage (contract 054 §6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,16 +201,6 @@ pub trait ReleaseEffects: std::fmt::Debug {
     /// Restore `paths` to HEAD in both the index and the working tree: a
     /// prepared change that never committed leaves nothing behind.
     fn discard_staged(&mut self, run: &mut Run<'_>, paths: &[PathBuf]) -> Result<(), ReleaseError>;
-    /// Snapshot pre-existing checkout dirtiness/untracked paths before
-    /// `pre-gates` run in the repository root.
-    fn snapshot_pre_gate(&mut self, run: &mut Run<'_>) -> Result<PreGateBaseline, ReleaseError>;
-    /// Roll back only gate-introduced changes relative to `baseline` after a
-    /// `pre-gates` failure, preserving unrelated and gitignored local context.
-    fn rollback_pre_gate(
-        &mut self,
-        run: &mut Run<'_>,
-        baseline: &PreGateBaseline,
-    ) -> Result<(), ReleaseError>;
     fn run_task(
         &mut self,
         run: &mut Run<'_>,
@@ -508,195 +466,6 @@ impl GitEffects {
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
-
-    fn git_status_entries(&self, run: &mut Run<'_>) -> Result<Vec<StatusEntry>, ReleaseError> {
-        let output = self.git(
-            run,
-            &[
-                "-c",
-                "core.quotePath=false",
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-            ],
-        )?;
-        if !output.status.success() {
-            return Err(command_error("`git status`", &output));
-        }
-        Ok(parse_porcelain_z(&output.stdout))
-    }
-
-    fn git_stage_entries(
-        &self,
-        run: &mut Run<'_>,
-        paths: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, BaselineIndexEntry>, ReleaseError> {
-        if paths.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let mut args = [
-            "-c",
-            "core.quotePath=false",
-            "ls-files",
-            "--stage",
-            "-z",
-            "--",
-        ]
-        .map(OsString::from)
-        .to_vec();
-        args.extend(paths.iter().map(OsString::from));
-        let output = self.git_args(run, args)?;
-        if !output.status.success() {
-            return Err(command_error("`git ls-files`", &output));
-        }
-        let mut map = BTreeMap::new();
-        for record in output.stdout.split(|byte| *byte == 0) {
-            if record.is_empty() {
-                continue;
-            }
-            let text = String::from_utf8_lossy(record);
-            let Some((meta, path)) = text.split_once('\t') else {
-                continue;
-            };
-            let mut parts = meta.split_whitespace();
-            let (Some(mode), Some(oid), Some(stage)) = (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
-            };
-            if stage == "0" {
-                map.insert(
-                    path.to_owned(),
-                    BaselineIndexEntry {
-                        mode: mode.to_owned(),
-                        oid: oid.to_owned(),
-                    },
-                );
-            }
-        }
-        Ok(map)
-    }
-
-    fn reset_and_restore_paths(
-        &self,
-        run: &mut Run<'_>,
-        rel_paths: &[OsString],
-    ) -> Result<(), ReleaseError> {
-        if rel_paths.is_empty() {
-            return Ok(());
-        }
-        // `git reset` clears both tracked and newly added (`git add`) index
-        // entries without failing on newly created paths that never existed in
-        // HEAD.
-        let mut reset_args = ["reset", "-q", "HEAD", "--"].map(OsString::from).to_vec();
-        reset_args.extend(rel_paths.iter().cloned());
-        let reset_output = self.git_args(run, reset_args)?;
-        if !reset_output.status.success() {
-            return Err(command_error("`git reset`", &reset_output));
-        }
-
-        // Only restore worktree paths that exist in HEAD; newly created files
-        // have no HEAD entry.
-        let mut ls_args = [
-            "-c",
-            "core.quotePath=false",
-            "ls-tree",
-            "-z",
-            "--name-only",
-            "HEAD",
-            "--",
-        ]
-        .map(OsString::from)
-        .to_vec();
-        ls_args.extend(rel_paths.iter().cloned());
-        let ls_output = self.git_args(run, ls_args)?;
-        if !ls_output.status.success() {
-            return Err(command_error("`git ls-tree`", &ls_output));
-        }
-        let head_paths: Vec<OsString> = ls_output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| OsString::from(String::from_utf8_lossy(entry).into_owned()))
-            .collect();
-        if !head_paths.is_empty() {
-            let mut restore_args = ["restore", "--source=HEAD", "--worktree", "--"]
-                .map(OsString::from)
-                .to_vec();
-            restore_args.extend(head_paths);
-            let restore_output = self.git_args(run, restore_args)?;
-            if !restore_output.status.success() {
-                return Err(command_error("`git restore`", &restore_output));
-            }
-        }
-        Ok(())
-    }
-
-    fn restore_baseline_entries(
-        &self,
-        run: &mut Run<'_>,
-        baseline: &PreGateBaseline,
-        errors: &mut Vec<String>,
-    ) -> Result<(), ReleaseError> {
-        if baseline.raw_entries.is_empty() {
-            return Ok(());
-        }
-        for (rel_path, expected) in &baseline.worktree_states {
-            if matches!(expected, BaselineWorktreeState::UntrackedDir) {
-                continue;
-            }
-            let full_path = self.repo_root.join(rel_path);
-            let current = snapshot_worktree_state(&full_path);
-            if current != *expected {
-                if let Err(error) = restore_worktree_state(&full_path, expected) {
-                    errors.push(format!("restore pre-existing `{rel_path}`: {error}"));
-                }
-            }
-        }
-
-        let current_index = self.git_stage_entries(run, &baseline.tracked_or_staged_paths)?;
-        for (rel_path, expected) in &baseline.index_entries {
-            if current_index.get(rel_path) == expected.as_ref() {
-                continue;
-            }
-            match expected {
-                Some(entry) => {
-                    let cacheinfo = format!("{},{},{}", entry.mode, entry.oid, rel_path);
-                    let output = self.git_args(
-                        run,
-                        vec![
-                            "update-index".into(),
-                            "--add".into(),
-                            "--cacheinfo".into(),
-                            cacheinfo.into(),
-                        ],
-                    )?;
-                    if !output.status.success() {
-                        errors.push(
-                            command_error("`git update-index --cacheinfo`", &output).to_string(),
-                        );
-                    }
-                }
-                None => {
-                    let output = self.git_args(
-                        run,
-                        vec![
-                            "rm".into(),
-                            "--cached".into(),
-                            "-q".into(),
-                            "--ignore-unmatch".into(),
-                            "--".into(),
-                            rel_path.into(),
-                        ],
-                    )?;
-                    if !output.status.success() {
-                        errors.push(command_error("`git rm --cached`", &output).to_string());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 impl ReleaseEffects for GitEffects {
@@ -855,7 +624,50 @@ impl ReleaseEffects for GitEffects {
         if rel_paths.is_empty() {
             return Ok(());
         }
-        self.reset_and_restore_paths(run, &rel_paths)?;
+        // `git reset` clears both tracked and newly added (`git add`) index
+        // entries without failing on newly created paths that never existed in
+        // HEAD.
+        let mut reset_args = ["reset", "-q", "HEAD", "--"].map(OsString::from).to_vec();
+        reset_args.extend(rel_paths.iter().cloned());
+        let reset_output = self.git_args(run, reset_args)?;
+        if !reset_output.status.success() {
+            return Err(command_error("`git reset`", &reset_output));
+        }
+
+        // Only restore worktree paths that exist in HEAD; newly created files
+        // have no HEAD entry and are already removed by snapshot restoration.
+        let mut ls_args = [
+            "-c",
+            "core.quotePath=false",
+            "ls-tree",
+            "-z",
+            "--name-only",
+            "HEAD",
+            "--",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        ls_args.extend(rel_paths.iter().cloned());
+        let ls_output = self.git_args(run, ls_args)?;
+        if !ls_output.status.success() {
+            return Err(command_error("`git ls-tree`", &ls_output));
+        }
+        let head_paths: Vec<OsString> = ls_output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| OsString::from(String::from_utf8_lossy(entry).into_owned()))
+            .collect();
+        if !head_paths.is_empty() {
+            let mut restore_args = ["restore", "--source=HEAD", "--worktree", "--"]
+                .map(OsString::from)
+                .to_vec();
+            restore_args.extend(head_paths);
+            let restore_output = self.git_args(run, restore_args)?;
+            if !restore_output.status.success() {
+                return Err(command_error("`git restore`", &restore_output));
+            }
+        }
 
         let mut status_args = [
             "-c",
@@ -878,132 +690,6 @@ impl ReleaseEffects for GitEffects {
             return Err(ReleaseError::TaskInvocation(format!(
                 "prepared paths remain dirty after rollback: {}",
                 remaining.join(", ")
-            )));
-        }
-        Ok(())
-    }
-
-    fn snapshot_pre_gate(&mut self, run: &mut Run<'_>) -> Result<PreGateBaseline, ReleaseError> {
-        let entries = self.git_status_entries(run)?;
-        if entries.is_empty() {
-            return Ok(PreGateBaseline::default());
-        }
-
-        let mut baseline = PreGateBaseline::default();
-        for entry in entries {
-            baseline
-                .raw_entries
-                .insert((entry.xy, entry.path.clone(), entry.orig_path.clone()));
-            if entry.xy == *b"??" {
-                baseline.untracked_paths.insert(entry.path);
-            } else {
-                baseline.tracked_or_staged_paths.insert(entry.path);
-                if let Some(orig_path) = entry.orig_path {
-                    baseline.tracked_or_staged_paths.insert(orig_path);
-                }
-            }
-        }
-
-        let stage_entries = self.git_stage_entries(run, &baseline.tracked_or_staged_paths)?;
-        for path in &baseline.tracked_or_staged_paths {
-            baseline
-                .index_entries
-                .insert(path.clone(), stage_entries.get(path).cloned());
-            let state = snapshot_worktree_state(&self.repo_root.join(path));
-            baseline.worktree_states.insert(path.clone(), state);
-        }
-        for path in &baseline.untracked_paths {
-            let state = if path.ends_with('/') {
-                BaselineWorktreeState::UntrackedDir
-            } else {
-                snapshot_worktree_state(&self.repo_root.join(path))
-            };
-            baseline.worktree_states.insert(path.clone(), state);
-        }
-        Ok(baseline)
-    }
-
-    fn rollback_pre_gate(
-        &mut self,
-        run: &mut Run<'_>,
-        baseline: &PreGateBaseline,
-    ) -> Result<(), ReleaseError> {
-        let mut errors = Vec::new();
-        let initial_entries = self.git_status_entries(run)?;
-
-        let mut gate_tracked = BTreeSet::new();
-        for entry in initial_entries {
-            if entry.xy == *b"??" {
-                continue;
-            }
-            if !baseline.tracked_or_staged_paths.contains(&entry.path)
-                && !baseline.untracked_paths.contains(&entry.path)
-                && !is_inside_baseline_untracked_dir(&entry.path, &baseline.untracked_paths)
-            {
-                gate_tracked.insert(entry.path);
-            }
-            if let Some(orig_path) = entry.orig_path {
-                if !baseline.tracked_or_staged_paths.contains(&orig_path)
-                    && !baseline.untracked_paths.contains(&orig_path)
-                    && !is_inside_baseline_untracked_dir(&orig_path, &baseline.untracked_paths)
-                {
-                    gate_tracked.insert(orig_path);
-                }
-            }
-        }
-        if !gate_tracked.is_empty() {
-            let rel_paths: Vec<OsString> = gate_tracked.iter().map(OsString::from).collect();
-            if let Err(error) = self.reset_and_restore_paths(run, &rel_paths) {
-                errors.push(error.to_string());
-            }
-        }
-
-        // Re-query status after reset/restore so newly staged files (`A`) that
-        // never existed in HEAD now surface as untracked (`??`) and get removed.
-        let post_reset_entries = self.git_status_entries(run)?;
-        for entry in post_reset_entries {
-            if entry.xy != *b"??" {
-                continue;
-            }
-            if baseline.untracked_paths.contains(&entry.path)
-                || baseline.tracked_or_staged_paths.contains(&entry.path)
-                || is_inside_baseline_untracked_dir(&entry.path, &baseline.untracked_paths)
-            {
-                continue;
-            }
-            let rel_trimmed = entry.path.trim_end_matches('/');
-            let full_path = self.repo_root.join(rel_trimmed);
-            if let Err(error) = remove_untracked_path(&self.repo_root, &full_path) {
-                errors.push(format!("remove `{}`: {error}", entry.path));
-            }
-        }
-
-        self.restore_baseline_entries(run, baseline, &mut errors)?;
-
-        let post_entries = self.git_status_entries(run)?;
-        let unexpected: Vec<String> = post_entries
-            .into_iter()
-            .filter(|entry| {
-                !baseline.raw_entries.contains(&(
-                    entry.xy,
-                    entry.path.clone(),
-                    entry.orig_path.clone(),
-                ))
-            })
-            .map(format_status_entry)
-            .collect();
-
-        if !errors.is_empty() || !unexpected.is_empty() {
-            let mut details = Vec::new();
-            if !unexpected.is_empty() {
-                details.push(unexpected.join(", "));
-            }
-            if !errors.is_empty() {
-                details.push(errors.join("; "));
-            }
-            return Err(ReleaseError::TaskInvocation(format!(
-                "pre-gate changes remain dirty after rollback: {}",
-                details.join(" — ")
             )));
         }
         Ok(())
@@ -1069,143 +755,26 @@ fn find_program(name: &str) -> Result<PathBuf, ReleaseError> {
         })
 }
 
-fn parse_porcelain_z(bytes: &[u8]) -> Vec<StatusEntry> {
+fn format_porcelain_z_entries(bytes: &[u8]) -> Vec<String> {
     let mut entries = Vec::new();
     let mut records = bytes.split(|byte| *byte == 0);
     while let Some(record) = records.next() {
         if record.len() < 4 || record[2] != b' ' {
             continue;
         }
-        let xy = [record[0], record[1]];
+        let x = record[0] as char;
+        let y = record[1] as char;
         let path = String::from_utf8_lossy(&record[3..]).into_owned();
-        let orig_path = if matches!(xy[0], b'R' | b'C') || matches!(xy[1], b'R' | b'C') {
-            records
-                .next()
-                .map(|orig| String::from_utf8_lossy(orig).into_owned())
-        } else {
-            None
-        };
-        entries.push(StatusEntry {
-            xy,
-            path,
-            orig_path,
-        });
+        if matches!(record[0], b'R' | b'C') || matches!(record[1], b'R' | b'C') {
+            if let Some(orig) = records.next() {
+                entries.push(format!(
+                    "{x}{y} {path} -> {}",
+                    String::from_utf8_lossy(orig)
+                ));
+                continue;
+            }
+        }
+        entries.push(format!("{x}{y} {path}"));
     }
     entries
-}
-
-fn format_status_entry(entry: StatusEntry) -> String {
-    let x = entry.xy[0] as char;
-    let y = entry.xy[1] as char;
-    match entry.orig_path {
-        Some(orig) => format!("{x}{y} {} -> {orig}", entry.path),
-        None => format!("{x}{y} {}", entry.path),
-    }
-}
-
-fn format_porcelain_z_entries(bytes: &[u8]) -> Vec<String> {
-    parse_porcelain_z(bytes)
-        .into_iter()
-        .map(format_status_entry)
-        .collect()
-}
-
-fn is_inside_baseline_untracked_dir(path: &str, baseline_untracked: &BTreeSet<String>) -> bool {
-    baseline_untracked
-        .iter()
-        .any(|dir| dir.ends_with('/') && path.starts_with(dir.as_str()))
-}
-
-fn snapshot_worktree_state(path: &Path) -> BaselineWorktreeState {
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return BaselineWorktreeState::Missing;
-    };
-    if meta.file_type().is_symlink() {
-        match std::fs::read_link(path) {
-            Ok(target) => BaselineWorktreeState::Symlink(target),
-            Err(_) => BaselineWorktreeState::Missing,
-        }
-    } else if meta.is_dir() {
-        BaselineWorktreeState::UntrackedDir
-    } else {
-        match std::fs::read(path) {
-            Ok(bytes) => BaselineWorktreeState::File(bytes),
-            Err(_) => BaselineWorktreeState::Missing,
-        }
-    }
-}
-
-fn restore_worktree_state(path: &Path, expected: &BaselineWorktreeState) -> std::io::Result<()> {
-    match expected {
-        BaselineWorktreeState::File(bytes) => {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(path) {
-                if meta.file_type().is_symlink() {
-                    std::fs::remove_file(path)?;
-                } else if meta.is_dir() {
-                    std::fs::remove_dir_all(path)?;
-                }
-            }
-            std::fs::write(path, bytes)
-        }
-        BaselineWorktreeState::Symlink(target) => {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(path) {
-                if meta.is_dir() && !meta.file_type().is_symlink() {
-                    std::fs::remove_dir_all(path)?;
-                } else {
-                    std::fs::remove_file(path)?;
-                }
-            }
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(target, path)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = target;
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "symlink restoration unsupported",
-                ))
-            }
-        }
-        BaselineWorktreeState::UntrackedDir => Ok(()),
-        BaselineWorktreeState::Missing => match std::fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-                std::fs::remove_dir_all(path)
-            }
-            Ok(_) => std::fs::remove_file(path),
-        },
-    }
-}
-
-fn remove_untracked_path(repo_root: &Path, full_path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(full_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            std::fs::remove_file(full_path)?;
-        }
-        Ok(_) => {
-            std::fs::remove_dir_all(full_path)?;
-        }
-    }
-    let mut current = full_path.parent();
-    while let Some(dir) = current {
-        if dir == repo_root {
-            break;
-        }
-        if std::fs::remove_dir(dir).is_err() {
-            break;
-        }
-        current = dir.parent();
-    }
-    Ok(())
 }
