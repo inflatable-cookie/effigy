@@ -36,6 +36,12 @@ pub(super) fn run_fallback_route<'a>(
             })
             .or_else(|| {
                 effigy_manifest::nearest_catalog(&preflight.catalogs, &preflight.invocation_cwd)
+            })
+            .or_else(|| {
+                effigy_manifest::nearest_catalog(
+                    &preflight.catalogs,
+                    &preflight.resolved.resolved_root,
+                )
             });
         let platform = task
             .options

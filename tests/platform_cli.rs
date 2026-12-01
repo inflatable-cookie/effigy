@@ -155,3 +155,32 @@ run_in = "host"
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--platform"));
 }
+
+#[test]
+fn platform_builtin_test_uses_repo_default_from_outside_checkout() {
+    let repo = tempfile::tempdir().expect("repository");
+    let outside = tempfile::tempdir().expect("outside directory");
+    std::fs::write(
+        repo.path().join("effigy.toml"),
+        "[task_defaults]\nplatform = 'linux'\n[test.suites]\nprobe = \"printf 'REPO_TEST=%s\\\\n' ${OXIDE_PLATFORM-unset}\"\n",
+    )
+    .expect("manifest");
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .current_dir(outside.path())
+        .env("OXIDE_PLATFORM", "ambient")
+        .arg("--repo")
+        .arg(repo.path())
+        .arg("test")
+        .output()
+        .expect("run");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("REPO_TEST=linux-any"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}

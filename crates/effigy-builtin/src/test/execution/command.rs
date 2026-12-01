@@ -245,6 +245,17 @@ fn render_wrapped_suite_command(suite: &BuiltinTestRunnable) -> String {
     )
 }
 
+/// Carry platform placement into suite shells, including worker and TUI spawns.
+pub(super) fn suite_platform_command(command: &str, platform: Option<&str>) -> String {
+    match platform {
+        Some(value) => format!(
+            "export OXIDE_PLATFORM={}; {command}",
+            effigy_core::shell::shell_quote(value)
+        ),
+        None => format!("unset OXIDE_PLATFORM; {command}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,16 +293,5 @@ mod tests {
             suite_effigy_for(executable, Some(std::ffi::OsStr::new("/opt/effigy"))),
             Some("/opt/effigy".to_owned())
         );
-    }
-}
-
-/// Carry platform placement into suite shells, including worker and TUI spawns.
-pub(super) fn suite_platform_command(command: &str, platform: Option<&str>) -> String {
-    match platform {
-        Some(value) => format!(
-            "export OXIDE_PLATFORM={}; {command}",
-            effigy_core::shell::shell_quote(value)
-        ),
-        None => format!("unset OXIDE_PLATFORM; {command}"),
     }
 }

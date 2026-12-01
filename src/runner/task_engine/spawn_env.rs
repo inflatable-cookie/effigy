@@ -126,6 +126,32 @@ pub(in crate::runner) fn remaining() -> Option<Duration> {
     Some(at.saturating_duration_since(effigy_core::run_deadline::now()))
 }
 
+/// The selected platform, if an execution scope has one.
+pub(in crate::runner) fn platform_override() -> Option<Option<String>> {
+    entries().into_iter().rev().find_map(|(key, value)| {
+        if key != "OXIDE_PLATFORM" {
+            return None;
+        }
+        match value {
+            EnvOverride::Plain(value) => Some(Some(value)),
+            EnvOverride::Remove => Some(None),
+            EnvOverride::Secret(_) => None,
+        }
+    })
+}
+
+pub(in crate::runner) fn apply_platform(command: &mut std::process::Command) {
+    match platform_override() {
+        Some(Some(value)) => {
+            command.env("OXIDE_PLATFORM", value);
+        }
+        Some(None) => {
+            command.env_remove("OXIDE_PLATFORM");
+        }
+        None => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,31 +240,5 @@ mod tests {
             matches!(&SpawnScope::capture().env[0].1, EnvOverride::Secret(value) if value == "parent")
         );
         assert_eq!(SpawnScope::capture().deadline, Some(parent_at));
-    }
-}
-
-/// The selected platform, if an execution scope has one.
-pub(in crate::runner) fn platform_override() -> Option<Option<String>> {
-    entries().into_iter().rev().find_map(|(key, value)| {
-        if key != "OXIDE_PLATFORM" {
-            return None;
-        }
-        match value {
-            EnvOverride::Plain(value) => Some(Some(value)),
-            EnvOverride::Remove => Some(None),
-            EnvOverride::Secret(_) => None,
-        }
-    })
-}
-
-pub(in crate::runner) fn apply_platform(command: &mut std::process::Command) {
-    match platform_override() {
-        Some(Some(value)) => {
-            command.env("OXIDE_PLATFORM", value);
-        }
-        Some(None) => {
-            command.env_remove("OXIDE_PLATFORM");
-        }
-        None => {}
     }
 }

@@ -354,7 +354,9 @@ fn run_raw_exec(request: RawExecRequest<'_>) -> Result<String, RunnerError> {
         None
     };
     let mut scoped_command = Vec::new();
-    if let Some(platform) = crate::runner::task_engine::platform_override() {
+    if let Some(platform) =
+        crate::runner::task_engine::platform_override().filter(|_| !command.is_empty())
+    {
         scoped_command.extend([
             "env".to_owned(),
             "-u".to_owned(),
