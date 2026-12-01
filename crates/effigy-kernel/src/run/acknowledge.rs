@@ -333,8 +333,9 @@ fn record_identity_liveness(
 }
 
 /// Whether a recorded process group belongs to the current boot, so its members
-/// may be inventoried. A different boot's groups are gone. Incomparable boot
-/// evidence cannot place the group, so it is unproven and refuses acknowledgement.
+/// may be inventoried. A group under a proven different boot is gone. Evidence
+/// that cannot place it (incomparable boots, or no readable current boot) is
+/// unproven and refuses acknowledgement, never a silent skip.
 fn group_in_this_boot(
     current: Option<&ident::BootIdentity>,
     recorded: &ident::BootIdentity,
@@ -342,9 +343,13 @@ fn group_in_this_boot(
 ) -> bool {
     match current.map(|boot| boot.compare(recorded)) {
         Some(ident::BootComparison::Same) => true,
-        Some(ident::BootComparison::Different) | None => false,
+        Some(ident::BootComparison::Different) => false,
         Some(ident::BootComparison::Incomparable) => {
             unproven.push("process group boot identity is incomparable with this boot".to_owned());
+            false
+        }
+        None => {
+            unproven.push("process group could not be placed: this boot is unreadable".to_owned());
             false
         }
     }
@@ -1221,5 +1226,29 @@ mod mixed_scheme_tests {
             unproven.is_empty(),
             "a proven different boot's group is gone, not unproven"
         );
+    }
+
+    /// An unreadable current boot cannot place a recorded group. A transient
+    /// boot read failure must refuse acknowledgement, not let the group be
+    /// skipped while its descendants may still be live.
+    #[test]
+    fn group_with_unreadable_current_boot_is_unproven_not_skipped() {
+        let own = own_identity();
+        let recorded = own.boot.clone();
+        let mut unproven = Vec::new();
+        assert!(!group_in_this_boot(None, &recorded, &mut unproven));
+        assert_eq!(
+            unproven.len(),
+            1,
+            "an unreadable current boot must refuse the group"
+        );
+        // The same group, with the current boot readable, is placed normally.
+        let mut unproven = Vec::new();
+        assert!(group_in_this_boot(
+            Some(&recorded),
+            &recorded,
+            &mut unproven
+        ));
+        assert!(unproven.is_empty());
     }
 }
