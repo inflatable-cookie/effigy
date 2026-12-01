@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -225,7 +226,14 @@ pub(in crate::runner) struct RouteHealth {
     next_at: Instant,
     backoff: Duration,
     last: String,
+    /// Selects the listener a probe connects to for a route (`true` for
+    /// HTTPS): `None` is the shared gateway's ordinary resolution.
+    private_listener: PrivateListener,
 }
+
+/// The selection a probe asks for each route. Production asks the gateway;
+/// tests supply the listener they serve.
+type PrivateListener = Box<dyn Fn(bool) -> Result<Option<SocketAddr>, String> + Send>;
 
 /// One poll of [`RouteHealth`].
 pub(in crate::runner) enum Health {
@@ -244,6 +252,9 @@ impl RouteHealth {
             next_at: Instant::now(),
             backoff: Duration::from_millis(250),
             last: String::new(),
+            private_listener: Box::new(
+                crate::runner::gateway_command::private_route_probe_listener,
+            ),
         }
     }
 
@@ -267,8 +278,14 @@ impl RouteHealth {
             return Health::Pending;
         }
         while let Some(url) = self.urls.first() {
+            let private = match (self.private_listener)(url.starts_with("https://")) {
+                Ok(private) => private,
+                Err(reason) => {
+                    return Health::Failed(format!("route {url} cannot be probed: {reason}"));
+                }
+            };
             let observed = match find_program("curl") {
-                Some(curl) => probe_route(&curl, url),
+                Some(curl) => probe_route(&curl, url, private),
                 None => {
                     return Health::Failed(
                         "`health_wait` needs `curl` on PATH to probe routes".to_owned(),
@@ -495,22 +512,28 @@ fn exec_ready(
 }
 
 /// One `health_wait` route probe: any status other than a gateway or
-/// connection failure (000, 502, 503, 504), run under a probe guard.
-fn probe_route(curl: &Path, url: &str) -> Result<(), String> {
+/// connection failure (000, 502, 503, 504), run under a probe guard. A
+/// `private` listener is connected to instead of the name's own resolution.
+fn probe_route(curl: &Path, url: &str, private: Option<SocketAddr>) -> Result<(), String> {
     let observe = task_engine::observe_context(ROUTE_PROBE + Duration::from_secs(1));
+    let mut argv: Vec<OsString> = vec![
+        curl.into(),
+        "-k".into(),
+        "-s".into(),
+        "-o".into(),
+        "/dev/null".into(),
+        "-w".into(),
+        "%{http_code}".into(),
+        "--max-time".into(),
+        ROUTE_PROBE.as_secs().to_string().into(),
+    ];
+    if let Some(listener) = private {
+        argv.push("--connect-to".into());
+        argv.push(connect_to(url, listener).into());
+    }
+    argv.push(url.into());
     let output = observe.probe_process(ProbeCommand {
-        argv: vec![
-            curl.into(),
-            "-k".into(),
-            "-s".into(),
-            "-o".into(),
-            "/dev/null".into(),
-            "-w".into(),
-            "%{http_code}".into(),
-            "--max-time".into(),
-            ROUTE_PROBE.as_secs().to_string().into(),
-            url.into(),
-        ],
+        argv,
         cwd: PathBuf::from("/"),
         // curl needs only these; the kernel refuses its reserved keys.
         env: ["PATH", "HOME"]
@@ -536,6 +559,25 @@ fn probe_route(curl: &Path, url: &str) -> Result<(), String> {
         Observed::Absent(_) => Err("probe produced no observation".to_owned()),
         Observed::Unknown(reason) => Err(format!("unobservable: {reason}")),
     }
+}
+
+/// The `--connect-to` pair for a private listener. curl keeps the URL's host
+/// and port for the `Host` header and TLS SNI, and only the socket moves to
+/// the listener, so the route keeps its identity.
+fn connect_to(url: &str, listener: SocketAddr) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().unwrap_or(default_port)),
+        None => (authority, default_port),
+    };
+    // curl reads an IPv6 literal only inside brackets; `::1:port` is error 49.
+    let address = match listener.ip() {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    format!("{host}:{port}:{address}:{}", listener.port())
 }
 
 /// Retries `attempt` until it succeeds, `deadline` passes or the run stops,
@@ -703,7 +745,54 @@ mod tests {
             next_at: Instant::now(),
             backoff: Duration::from_millis(10),
             last: String::new(),
+            private_listener: Box::new(|_| Ok(None)),
         }
+    }
+
+    /// A route whose probes select their listener through `listener`, the
+    /// same seam production fills with the selected private gateway.
+    fn private_health(
+        url: String,
+        listener: impl Fn(bool) -> Result<Option<SocketAddr>, String> + Send + 'static,
+    ) -> RouteHealth {
+        RouteHealth {
+            private_listener: Box::new(listener),
+            ..health(url, Duration::from_secs(30))
+        }
+    }
+
+    /// Serves one probe on `listener`: records the request it reads and
+    /// answers 200.
+    fn recording_route(listener: std::net::TcpListener) -> std::sync::mpsc::Receiver<String> {
+        use std::io::{Read, Write};
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = [0u8; 2048];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let _ = seen_tx.send(String::from_utf8_lossy(&request[..read]).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        seen_rx
+    }
+
+    /// Records the first bytes of one connection, then closes it: a plain
+    /// peer that cannot finish a TLS handshake.
+    fn hello_listener(listener: std::net::TcpListener) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        use std::io::Read;
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut hello = [0u8; 2048];
+            let read = stream.read(&mut hello).unwrap_or(0);
+            let _ = seen_tx.send(hello[..read].to_vec());
+        });
+        seen_rx
     }
 
     /// A route answers 503 until `serving` is set, then 200.
@@ -756,6 +845,393 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(health.ready_lines.is_empty(), "ready lines print once");
+    }
+
+    /// A private listener answers the probe: curl connects to it while the
+    /// request keeps the route's own `Host`. The name never resolves, so
+    /// ordinary resolution would never reach this listener.
+    #[test]
+    fn the_private_gateway_probe_connects_to_the_listener_and_keeps_the_route() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private listener");
+        let address = listener.local_addr().expect("private address");
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = [0u8; 2048];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let _ = seen_tx.send(String::from_utf8_lossy(&request[..read]).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let curl = find_program("curl").expect("curl on PATH");
+        let result = probe_route(&curl, "http://private-route.invalid", Some(address));
+        assert!(result.is_ok(), "{result:?}");
+        let request = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the private listener saw the probe");
+        assert!(
+            request
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("host: private-route.invalid")),
+            "{request}"
+        );
+    }
+
+    /// The HTTPS listener receives the route's SNI in the ClientHello. A plain
+    /// peer cannot finish the handshake, so the probe reports no answer; the
+    /// proof is the hello that reached the private port.
+    #[test]
+    fn the_private_https_probe_connects_to_the_https_listener_with_the_route_sni() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private listener");
+        let address = listener.local_addr().expect("private address");
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut hello = [0u8; 2048];
+            let read = stream.read(&mut hello).unwrap_or(0);
+            let _ = seen_tx.send(hello[..read].to_vec());
+        });
+        let curl = find_program("curl").expect("curl on PATH");
+        let result = probe_route(&curl, "https://private-route.invalid", Some(address));
+        assert!(result.is_err(), "a plain peer cannot answer: {result:?}");
+        let hello = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the private HTTPS listener saw the probe");
+        assert!(
+            hello
+                .windows(b"private-route.invalid".len())
+                .any(|window| window == b"private-route.invalid"),
+            "the ClientHello names the route for SNI"
+        );
+    }
+
+    /// Without a private selection the probe connects by the name's own
+    /// resolution, so the shared gateway's readiness keeps its meaning.
+    #[test]
+    fn connect_to_names_the_route_port_and_the_private_listener() {
+        let listener: SocketAddr = "127.0.0.1:41234".parse().expect("listener");
+        assert_eq!(
+            connect_to("http://app.test", listener),
+            "app.test:80:127.0.0.1:41234"
+        );
+        assert_eq!(
+            connect_to("https://app.test/api", listener),
+            "app.test:443:127.0.0.1:41234"
+        );
+        assert_eq!(
+            connect_to("https://app.test:8443", listener),
+            "app.test:8443:127.0.0.1:41234"
+        );
+    }
+
+    /// curl reads an IPv6 connect-to address only inside brackets; the
+    /// unbracketed form is curl error 49 and the probe never reaches the
+    /// listener.
+    #[test]
+    fn connect_to_brackets_an_ipv6_private_listener() {
+        let listener: SocketAddr = "[::1]:12345".parse().expect("listener");
+        assert_eq!(
+            connect_to("http://app.test", listener),
+            "app.test:80:[::1]:12345"
+        );
+    }
+
+    /// The managed wait selects the private listener and probes through it:
+    /// the route name never resolves, so the answer can only come from the
+    /// selected listener, and the request keeps the route's `Host`.
+    #[test]
+    fn the_managed_probe_selects_the_private_listener_and_keeps_the_route() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private listener");
+        let address = listener.local_addr().expect("private address");
+        let seen = recording_route(listener);
+        let mut health = private_health("http://private-route.invalid".to_owned(), move |https| {
+            Ok((!https).then_some(address))
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match health.poll() {
+                Health::Ready => break,
+                Health::Pending => assert!(Instant::now() < deadline, "never ready"),
+                Health::Failed(reason) => panic!("{reason}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let request = seen
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the selected listener saw the probe");
+        assert!(
+            request
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("host: private-route.invalid")),
+            "{request}"
+        );
+    }
+
+    /// The HTTPS path through the managed wait: the selected HTTPS listener
+    /// receives the route's SNI. A plain peer cannot answer the handshake, so
+    /// the wait stays pending with `000` rather than claiming the route.
+    #[test]
+    fn the_managed_probe_selects_the_private_https_listener_for_its_sni() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private listener");
+        let address = listener.local_addr().expect("private address");
+        let hello = hello_listener(listener);
+        let mut health = private_health("https://private-route.invalid".to_owned(), move |https| {
+            Ok(https.then_some(address))
+        });
+        assert!(matches!(health.poll(), Health::Pending));
+        assert!(health.last.contains("000"), "{}", health.last);
+        let bytes = hello
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the selected HTTPS listener saw the probe");
+        assert!(
+            bytes
+                .windows(b"private-route.invalid".len())
+                .any(|window| window == b"private-route.invalid"),
+            "the ClientHello names the route for SNI"
+        );
+    }
+
+    /// A selected private gateway with no usable endpoint fails the wait
+    /// with the reason. The route answers 200 through ordinary resolution,
+    /// so a fallback would be visible: the wait fails and never connects.
+    #[test]
+    fn an_unavailable_private_endpoint_fails_without_ordinary_resolution() {
+        let ordinary = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ordinary route");
+        let port = ordinary.local_addr().expect("ordinary address").port();
+        let (connected_tx, connected_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if ordinary.accept().is_ok() {
+                let _ = connected_tx.send(());
+            }
+        });
+        let mut health = private_health(format!("http://127.0.0.1:{port}"), |_| {
+            Err("the private gateway selected by `EFFIGY_GATEWAY_PRIVATE_STATE_ROOT` has no verified state".to_owned())
+        });
+        let Health::Failed(reason) = health.poll() else {
+            panic!("an unavailable private endpoint fails the wait");
+        };
+        assert!(
+            reason.contains("cannot be probed") && reason.contains("no verified state"),
+            "{reason}"
+        );
+        assert!(
+            connected_rx.try_recv().is_err(),
+            "the wait never fell back to ordinary resolution"
+        );
+    }
+
+    /// Selection reads only the gateway the run names: with no private
+    /// selection both schemes keep ordinary resolution, and a selected root
+    /// with no verified state is refused by name instead of falling back.
+    #[test]
+    fn the_private_selection_is_read_from_the_selected_root_only() {
+        use crate::runner::gateway_command::private_route_probe_listener;
+        use effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV as KEY;
+        let previous = std::env::var_os(KEY);
+        std::env::remove_var(KEY);
+        assert_eq!(private_route_probe_listener(false), Ok(None));
+        assert_eq!(private_route_probe_listener(true), Ok(None));
+        let root = tempfile::tempdir().expect("private root");
+        std::env::set_var(KEY, root.path());
+        let refused = private_route_probe_listener(true);
+        let refused_http = private_route_probe_listener(false);
+        match previous {
+            Some(value) => std::env::set_var(KEY, value),
+            None => std::env::remove_var(KEY),
+        }
+        let reason = refused.expect_err("a selected root with no verified state is refused");
+        assert!(reason.contains(KEY), "{reason}");
+        assert!(refused_http.is_err(), "the HTTP listener is refused too");
+    }
+
+    const PRIVATE_FIXTURE_ROOT_ENV: &str = "EFFIGY_TEST_PRIVATE_GATEWAY_FIXTURE_ROOT";
+
+    /// A separate process that publishes its own identity into the private
+    /// root, as a private gateway daemon does, then waits to be killed. It
+    /// runs only when the fixture spawns it; otherwise it returns at once.
+    #[test]
+    fn private_gateway_fixture_process() {
+        let Some(root) = std::env::var_os(PRIVATE_FIXTURE_ROOT_ENV) else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let uid = nix::unistd::Uid::effective().as_raw();
+        effigy_gateway::identity::publish_current_gateway(&root.join("gateway.pid"), uid)
+            .expect("publish the fixture gateway's identity");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// The fixture gateway, killed and reaped when the test ends.
+    struct FixtureGateway(std::process::Child);
+
+    impl Drop for FixtureGateway {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_private_gateway_fixture(root: &Path) -> FixtureGateway {
+        let exe = std::env::current_exe().expect("the test binary");
+        let child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "runner::managed_run::environment::tests::private_gateway_fixture_process",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PRIVATE_FIXTURE_ROOT_ENV, root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start the fixture gateway process");
+        FixtureGateway(child)
+    }
+
+    /// Restores the private selection the test changed.
+    struct SelectedRoot(Option<OsString>);
+
+    impl SelectedRoot {
+        fn select(root: &Path) -> Self {
+            let key = effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV;
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, root);
+            Self(previous)
+        }
+    }
+
+    impl Drop for SelectedRoot {
+        fn drop(&mut self) {
+            let key = effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV;
+            match self.0.take() {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    /// Waits for the fixture to publish its identity, then reads its record.
+    fn published_fixture_gateway(root: &Path) -> effigy_gateway::identity::GatewayRecordSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(Some(snapshot)) =
+                effigy_gateway::identity::read_snapshot(&root.join("gateway.pid"))
+            {
+                if snapshot.digest().is_some() {
+                    return snapshot;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fixture gateway never published its identity"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Writes the verified endpoint receipt the gateway publishes: its
+    /// process identity and the listeners it serves on.
+    fn write_endpoint_receipt(
+        root: &Path,
+        snapshot: &effigy_gateway::identity::GatewayRecordSnapshot,
+        proxy: SocketAddr,
+        https: SocketAddr,
+    ) {
+        let dns = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a DNS stand-in");
+        let receipt = serde_json::json!({
+            "pid": snapshot.pid(),
+            "identity_digest": snapshot.digest().expect("the fixture's identity digest"),
+            "dns_addr": dns.local_addr().expect("DNS address"),
+            "proxy_addr": proxy,
+            "https_addr": https,
+        });
+        std::fs::write(
+            effigy_gateway::private_state::private_endpoint_path(root),
+            receipt.to_string(),
+        )
+        .expect("write the endpoint receipt");
+    }
+
+    /// Managed readiness with the production selector and a verified selected
+    /// private gateway: a separate process holds the gateway identity, its
+    /// receipt names the listeners, and a route that never resolves reaches
+    /// the listener with its Host (HTTP) and SNI (HTTPS) intact.
+    #[test]
+    fn managed_readiness_reaches_a_verified_selected_private_gateway() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().expect("private gateway root");
+        let root_path = root.path().canonicalize().expect("canonical private root");
+        // A private root is owner-only: the gateway refuses any other mode.
+        std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700))
+            .expect("make the private root owner-only");
+        let _fixture = spawn_private_gateway_fixture(&root_path);
+        let snapshot = published_fixture_gateway(&root_path);
+        let http = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private HTTP");
+        let https = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private HTTPS");
+        let http_address = http.local_addr().expect("HTTP address");
+        let https_address = https.local_addr().expect("HTTPS address");
+        write_endpoint_receipt(&root_path, &snapshot, http_address, https_address);
+        let _selected = SelectedRoot::select(&root_path);
+
+        let seen_http = recording_route(http);
+        let mut plan_http = plan(root_path.clone());
+        plan_http.route_urls = vec!["http://private-route.invalid".to_owned()];
+        let mut route = RouteHealth::new(&plan_http);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match route.poll() {
+                Health::Ready => break,
+                Health::Pending => {
+                    assert!(Instant::now() < deadline, "never ready: {}", route.last)
+                }
+                Health::Failed(reason) => panic!("{reason}"),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let request = seen_http
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the selected HTTP listener saw the probe");
+        assert!(
+            request
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("host: private-route.invalid")),
+            "{request}"
+        );
+
+        let seen_https = hello_listener(https);
+        let mut plan_https = plan(root_path.clone());
+        plan_https.route_urls = vec!["https://private-route.invalid".to_owned()];
+        let mut secure = RouteHealth::new(&plan_https);
+        assert!(matches!(secure.poll(), Health::Pending));
+        assert!(secure.last.contains("000"), "{}", secure.last);
+        let hello = seen_https
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the selected HTTPS listener saw the probe");
+        assert!(
+            hello
+                .windows(b"private-route.invalid".len())
+                .any(|window| window == b"private-route.invalid"),
+            "the ClientHello names the route for SNI"
+        );
+
+        // With the receipt gone the same selection fails by name, rather than
+        // probing ordinary resolution.
+        std::fs::remove_file(effigy_gateway::private_state::private_endpoint_path(
+            &root_path,
+        ))
+        .expect("remove the endpoint receipt");
+        let mut unverified = RouteHealth::new(&plan_http);
+        let Health::Failed(reason) = unverified.poll() else {
+            panic!("an unverified selected gateway fails the wait");
+        };
+        assert!(reason.contains("cannot be probed"), "{reason}");
     }
 
     #[test]

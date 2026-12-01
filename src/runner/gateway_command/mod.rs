@@ -2265,6 +2265,40 @@ pub(in crate::runner) fn gateway_ca_file() -> Option<PathBuf> {
     effigy_gateway::tls::mkcert_root_ca_pem()
 }
 
+/// The verified loopback listener a managed `health_wait` probe connects to
+/// when the run selects a private gateway (`GATEWAY_PRIVATE_STATE_ROOT_ENV`).
+/// Without that selection the probe keeps ordinary name resolution, so the
+/// shared gateway's readiness is unchanged. With it, a missing or unverified
+/// listener is an error: the probe never falls back to the operator gateway.
+pub(in crate::runner) fn private_route_probe_listener(
+    https: bool,
+) -> Result<Option<SocketAddr>, String> {
+    if std::env::var_os(GATEWAY_PRIVATE_STATE_ROOT_ENV).is_none() {
+        return Ok(None);
+    }
+    let scheme = if https { "HTTPS" } else { "HTTP" };
+    let config = gateway_config().map_err(|error| {
+        format!(
+            "the private gateway selected by `{GATEWAY_PRIVATE_STATE_ROOT_ENV}` is unusable ({error}); the probe cannot reach its {scheme} listener"
+        )
+    })?;
+    let verified = verified_gateway_status(&config).map_err(|error| {
+        format!(
+            "the private gateway selected by `{GATEWAY_PRIVATE_STATE_ROOT_ENV}` has no verified state ({error}); start it with `effigy gateway up` and rerun"
+        )
+    })?;
+    let listener = if https {
+        verified.status.https_addr
+    } else {
+        Some(verified.status.proxy_addr)
+    };
+    listener.map(Some).ok_or_else(|| {
+        format!(
+            "the private gateway selected by `{GATEWAY_PRIVATE_STATE_ROOT_ENV}` published no {scheme} listener; restart it with `effigy gateway restart`"
+        )
+    })
+}
+
 fn gateway_tls_config(config: &GatewayConfig) -> Result<TlsConfig, RunnerError> {
     config.tls.clone().ok_or_else(|| {
         RunnerError::task_invocation("gateway TLS is not configured for this installation")
