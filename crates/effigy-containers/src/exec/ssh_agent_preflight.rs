@@ -412,6 +412,23 @@ pub fn ssh_agent_bring_up_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn socket_fixture_tempdir() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("repair fixture");
+        let socket = root.path().join("run/host-services/ssh-auth.sock");
+        // Keep below macOS's 104-byte sun_path limit, including room for the
+        // terminating NUL and platform-specific sockaddr metadata.
+        if socket.as_os_str().as_bytes().len() < 100 {
+            return root;
+        }
+
+        drop(root);
+        tempfile::Builder::new()
+            .prefix("effigy-ssh-agent-")
+            .tempdir_in("/tmp")
+            .expect("short socket fixture")
+    }
     use std::cell::Cell;
 
     #[test]
@@ -594,7 +611,7 @@ mod tests {
 
     #[test]
     fn repair_never_replaces_a_live_socket_or_a_non_socket_entry() {
-        let root = tempfile::tempdir().expect("repair fixture");
+        let root = socket_fixture_tempdir();
         let forwarded = root.path().join("run/host-services/ssh-auth.sock");
         std::fs::create_dir_all(forwarded.parent().expect("parent")).expect("forwarded dir");
         let (_live, _agent) = live_guest_agent(root.path());
