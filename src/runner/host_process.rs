@@ -86,12 +86,6 @@ const HOST_PROCESS_DIR: &str = ".effigy/runtime/host-processes";
 const HOST_PROCESS_SPEC_SCHEMA: &str = "effigy.managed.host-process-spec.v1";
 const HOST_LISTENER_STATE_SCHEMA: &str = "effigy.managed.host-listener-state.v1";
 const HOST_LISTENER_BIND_ENV: &str = "EFFIGY_MANAGED_HOST_LISTENER_BIND";
-/// A shipped listener adapter reads these two and may write the report file.
-/// Effigy only supplies them: it never reads the report, and readiness stays
-/// the reserved port answering its probe. Planned removal is tracked in the
-/// lane's lead backlog, once the Underlay bundle drops its adapters.
-const HOST_LISTENER_REPORT_ENV: &str = "EFFIGY_MANAGED_HOST_LISTENER_REPORT_FILE";
-const HOST_LISTENER_GENERATION_ENV: &str = "EFFIGY_MANAGED_HOST_LISTENER_GENERATION";
 /// How often a published listener's reserved port is polled, and how many
 /// consecutive misses withdraw its route. A miss never restarts the child; the
 /// child's own exit does.
@@ -3462,14 +3456,11 @@ while True:
 
     /// The reserved listener port reaches the child as `HOST`/`PORT` even when
     /// the supervisor's own environment exports a value for them; only a value
-    /// the manifest declares outranks the reserved address (effigy#321). A
-    /// shipped adapter's report path and generation token are supplied too
-    /// (effigy#349), and Effigy never reads the report back.
+    /// the manifest declares outranks the reserved address (effigy#321).
     #[test]
     fn reserved_listener_host_and_port_outrank_an_ambient_value() {
         let bind = "127.0.0.1:8311";
-        let report = Path::new("/checkout/api.gen.listener-report.json");
-        let adapter = |bind: &'static str| Some((bind, report, "gen"));
+        let listener = |bind: &'static str| Some(bind);
         let values = |pairs: &[(&str, &str)]| {
             pairs
                 .iter()
@@ -3478,16 +3469,11 @@ while True:
         };
         let ambient = values(&[("HOST", "0.0.0.0"), ("PORT", "9999")]);
         let spec = runtime_spec(&[]);
-        let environment = child_environment(ambient.clone(), &spec, &[], adapter(bind));
+        let environment = child_environment(ambient.clone(), &spec, &[], listener(bind));
         for (key, value) in [
             ("HOST", "127.0.0.1"),
             ("PORT", "8311"),
             (HOST_LISTENER_BIND_ENV, bind),
-            (
-                HOST_LISTENER_REPORT_ENV,
-                "/checkout/api.gen.listener-report.json",
-            ),
-            (HOST_LISTENER_GENERATION_ENV, "gen"),
         ] {
             assert_eq!(
                 plain_env(environment.clone(), key).as_deref(),
@@ -3495,6 +3481,20 @@ while True:
                 "{key}"
             );
         }
+        assert_eq!(
+            plain_env(
+                environment.clone(),
+                concat!("EFFIGY_MANAGED_HOST_LISTENER_", "REPORT_FILE")
+            ),
+            None
+        );
+        assert_eq!(
+            plain_env(
+                environment.clone(),
+                concat!("EFFIGY_MANAGED_HOST_LISTENER_", "GENERATION")
+            ),
+            None
+        );
 
         // A declared value is the process's own decision and wins.
         let declared = runtime_spec(&[("HOST", "0.0.0.0"), ("PORT", "3000")]);
@@ -3502,7 +3502,7 @@ while True:
             values(&[("HOST", "0.0.0.0"), ("PORT", "3000")]),
             &declared,
             &[],
-            adapter(bind),
+            listener(bind),
         );
         assert_eq!(
             plain_env(environment.clone(), "HOST").as_deref(),

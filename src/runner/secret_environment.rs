@@ -65,8 +65,6 @@ fn nonsecret_transport(name: &str) -> bool {
     matches!(
         name,
         "EFFIGY_MANAGED_HOST_LISTENER_BIND"
-            | "EFFIGY_MANAGED_HOST_LISTENER_REPORT_FILE"
-            | "EFFIGY_MANAGED_HOST_LISTENER_GENERATION"
             | "NEXTEST_RUN_ID"
             | "NEXTEST_TEST_GROUP"
             | "NEXTEST_PROFILE"
