@@ -481,10 +481,16 @@ mod tests {
             .expect("the real sentinel acknowledges Finish");
 
         let marker = home.join(FINISH_ACKNOWLEDGED);
-        let mut file = std::fs::File::create(marker).expect("create the acknowledgement marker");
+        let temporary = home.join(".finish-acknowledged.tmp");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .expect("create the temporary acknowledgement marker");
         file.write_all(b"acknowledged")
             .expect("write the acknowledgement marker");
         file.sync_all().expect("publish the acknowledgement marker");
+        std::fs::rename(temporary, marker).expect("atomically publish the acknowledgement marker");
 
         let mut byte = [0];
         let _ = std::io::stdin().read(&mut byte);
@@ -561,7 +567,7 @@ mod tests {
         {
             let reader = match crate::store::Store::read(&observe, &root) {
                 crate::observe::Observed::Verified(reader, _) => reader,
-                other => panic!("initialized terminal journal is readable: {other:?}"),
+                _ => panic!("initialized terminal journal is readable"),
             };
             assert!(matches!(
                 crate::run::terminal_record(&reader, run),
@@ -585,7 +591,7 @@ mod tests {
             let observe = cx.operation().observe().expect("create observer context");
             let reader = match crate::store::Store::read(&observe, &root) {
                 crate::observe::Observed::Verified(reader, _) => reader,
-                other => panic!("initialized terminal journal remains readable: {other:?}"),
+                _ => panic!("initialized terminal journal remains readable"),
             };
             if let crate::observe::Observed::Verified(Some(record), _) =
                 crate::run::terminal_record(&reader, run)
