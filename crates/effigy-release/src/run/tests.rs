@@ -513,6 +513,10 @@ impl ReleaseEffects for TestEffects {
         self.inner.discard_staged(run, paths)
     }
 
+    fn restore_clean_tree(&mut self, run: &mut Run<'_>) -> Result<(), ReleaseError> {
+        self.inner.restore_clean_tree(run)
+    }
+
     fn run_task(
         &mut self,
         _run: &mut Run<'_>,
@@ -1489,6 +1493,109 @@ kind = "tag"
         Some(format!("git reset --keep {source_commit}").as_str())
     );
     assert_eq!(git(&fixture.root, &["rev-parse", "HEAD"]), candidate);
+}
+
+#[test]
+fn a_failed_pre_gate_that_edits_removes_creates_and_stages_files_restores_clean_tree_and_index() {
+    let fixture = fixture("pre-gate-rollback");
+    let cargo_before = "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n";
+    let changelog_before =
+        "# Changelog\n\n## [Unreleased]\n\n## [0.2.4] - 2026-10-01\n\n### Fixed\n- Prior.\n";
+    let fragment_before = "- Add pre-gate rollback proof.\n";
+
+    write(&fixture.root, "Cargo.toml", cargo_before);
+    write(&fixture.root, "CHANGELOG.md", changelog_before);
+    write(
+        &fixture.root,
+        "changelog.d/1194-pregate.added.md",
+        fragment_before,
+    );
+    write(&fixture.root, ".gitignore", "dist/\n");
+    write(
+        &fixture.root,
+        "gates/pre_dirty.sh",
+        "#!/bin/sh\nset -eu\n\
+         echo '# edited by pre-gate' >> Cargo.toml\n\
+         git add Cargo.toml\n\
+         echo '# unstaged edit' >> CHANGELOG.md\n\
+         git rm -q changelog.d/1194-pregate.added.md\n\
+         echo 'staged new' > staged-by-gate.txt\n\
+         git add staged-by-gate.txt\n\
+         mkdir -p generated-by-gate\n\
+         echo 'untracked stray' > generated-by-gate/out.txt\n\
+         echo 'pre-gate failing after mutating tree' >&2\n\
+         exit 1\n",
+    );
+    write(
+        &fixture.root,
+        "effigy.toml",
+        r#"[release]
+changelog = "CHANGELOG.md"
+
+[release.identities.app]
+version-file = "Cargo.toml"
+version-path = "package.version"
+tag-format = "v{version}"
+
+[release.gates]
+pre-dirty = { command = "sh gates/pre_dirty.sh", stage = "pre" }
+
+[release.targets.tags]
+kind = "tag"
+"#,
+    );
+    commit_and_push(&fixture);
+
+    let mut effects = TestEffects::new(&fixture.root);
+    let outcome = run(&fixture, &mut effects, ReleaseAction::Run, None);
+
+    assert_eq!(outcome.record.status, ReleaseRunStatus::Failed);
+    assert_eq!(outcome.record.candidate_commit, None);
+    assert!(
+        outcome
+            .record
+            .errors
+            .iter()
+            .any(|error| error.contains("pre-gates gates failed") && error.contains("rolled back")),
+        "{:?}",
+        outcome.record.errors
+    );
+    assert_eq!(
+        git(&fixture.root, &["diff", "--cached", "--name-only"]),
+        "",
+        "staged files from failed pre-gate must be cleared from git index"
+    );
+    assert_eq!(
+        git(
+            &fixture.root,
+            &["status", "--porcelain=v1", "--untracked-files=all"]
+        ),
+        "",
+        "working tree must be clean after failed pre-gate"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("Cargo.toml")).expect("Cargo.toml"),
+        cargo_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("CHANGELOG.md")).expect("CHANGELOG.md"),
+        changelog_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root.join("changelog.d/1194-pregate.added.md"))
+            .expect("fragment restored"),
+        fragment_before
+    );
+    assert!(!fixture.root.join("staged-by-gate.txt").exists());
+    assert!(!fixture.root.join("generated-by-gate").exists());
+    assert!(
+        fixture
+            .root
+            .join(".effigy/reports/release/gates/pre-dirty.log")
+            .is_file(),
+        "ignored gate failure log must stay available for inspection"
+    );
+    assert!(remote_tags(&fixture).is_empty());
 }
 
 #[test]

@@ -201,6 +201,9 @@ pub trait ReleaseEffects: std::fmt::Debug {
     /// Restore `paths` to HEAD in both the index and the working tree: a
     /// prepared change that never committed leaves nothing behind.
     fn discard_staged(&mut self, run: &mut Run<'_>, paths: &[PathBuf]) -> Result<(), ReleaseError>;
+    /// Restore the repository working tree and index back to clean HEAD (and
+    /// remove non-ignored untracked files created since `validate`).
+    fn restore_clean_tree(&mut self, run: &mut Run<'_>) -> Result<(), ReleaseError>;
     fn run_task(
         &mut self,
         run: &mut Run<'_>,
@@ -670,6 +673,24 @@ impl ReleaseEffects for GitEffects {
             Ok(())
         } else {
             Err(command_error("`git restore`", &restore_output))
+        }
+    }
+
+    fn restore_clean_tree(&mut self, run: &mut Run<'_>) -> Result<(), ReleaseError> {
+        let reset_output = self.git(run, &["reset", "-q", "HEAD"])?;
+        if !reset_output.status.success() {
+            return Err(command_error("`git reset`", &reset_output));
+        }
+        let restore_output =
+            self.git(run, &["restore", "--source=HEAD", "--worktree", "--", "."])?;
+        if !restore_output.status.success() {
+            return Err(command_error("`git restore`", &restore_output));
+        }
+        let clean_output = self.git(run, &["clean", "-fdq"])?;
+        if clean_output.status.success() {
+            Ok(())
+        } else {
+            Err(command_error("`git clean`", &clean_output))
         }
     }
 

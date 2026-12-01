@@ -973,6 +973,11 @@ impl<'a, 's> Runner<'a, 's> {
                 .push(format!("no `{}` gates configured", stage.stage_name()));
             return Ok(());
         }
+        let clean_before_pre_gates = if stage == GateStage::Pre {
+            self.effects.working_tree_clean(self.run)?
+        } else {
+            false
+        };
         let mut failed = Vec::new();
         for gate in gates {
             if self.record.gate_passed(stage.stage_name(), &gate.name) {
@@ -1016,8 +1021,30 @@ impl<'a, 's> Runner<'a, 's> {
         if failed.is_empty() {
             Ok(())
         } else {
+            let rollback_suffix = if clean_before_pre_gates {
+                match self.effects.working_tree_clean(self.run) {
+                    Ok(true) => String::new(),
+                    Ok(false) => match self.effects.restore_clean_tree(self.run) {
+                        Ok(()) => "; the working tree was rolled back".to_owned(),
+                        Err(error) => {
+                            let message =
+                                format!("pre-gate changes could not be rolled back: {error}");
+                            self.messages.push(message.clone());
+                            format!("; {message}")
+                        }
+                    },
+                    Err(error) => {
+                        let message =
+                            format!("pre-gate working tree state could not be checked: {error}");
+                        self.messages.push(message.clone());
+                        format!("; {message}")
+                    }
+                }
+            } else {
+                String::new()
+            };
             Err(ReleaseError::TaskInvocation(format!(
-                "release {} gates failed: {}",
+                "release {} gates failed{rollback_suffix}: {}",
                 stage.stage_name(),
                 failed.join("; ")
             )))
