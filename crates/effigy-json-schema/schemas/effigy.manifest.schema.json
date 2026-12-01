@@ -1136,6 +1136,10 @@
         "group": {
           "type": "string"
         },
+        "platform": {
+          "description": "Platform constraint for Oxide placement.",
+          "type": "string"
+        },
         "rhai": {
           "type": "string"
         },
@@ -1418,6 +1422,10 @@
           "type": "string"
         },
         "id": {
+          "type": "string"
+        },
+        "platform": {
+          "description": "Platform constraint for Oxide placement.",
           "type": "string"
         },
         "rhai": {
@@ -2212,6 +2220,10 @@
         "mode": {
           "type": "string"
         },
+        "platform": {
+          "description": "Platform constraint for Oxide placement.",
+          "type": "string"
+        },
         "profiles": {
           "additionalProperties": {
             "$ref": "#/$defs/ManifestManagedProfile"
@@ -2290,6 +2302,10 @@
     "ManifestTaskDefaultsConfig": {
       "additionalProperties": false,
       "properties": {
+        "platform": {
+          "description": "Platform constraint for Oxide placement.",
+          "type": "string"
+        },
         "run_in": {
           "$ref": "#/$defs/ManifestTaskRunIn"
         }

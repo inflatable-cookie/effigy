@@ -267,7 +267,10 @@ impl ExecutionRuntimeArgsPlan {
         let passed_through_flags = rest
             .iter()
             .take_while(|arg| arg.as_str() != "--")
-            .filter(|arg| effigy_core::task_args::LEADING_ONLY_FLAGS.contains(&arg.as_str()))
+            .filter(|arg| {
+                let flag = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+                effigy_core::task_args::LEADING_ONLY_FLAGS.contains(&flag)
+            })
             .cloned()
             .collect();
         let help = task_help_requested(rest);

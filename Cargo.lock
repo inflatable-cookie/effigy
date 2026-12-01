@@ -211,7 +211,7 @@ dependencies = [
 [[package]]
 name = "barge"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=e1b98907fa92602c2d241636f740016245299b4a#e1b98907fa92602c2d241636f740016245299b4a"
+source = "git+https://github.com/inflatable-cookie/barge?rev=7cccd45172b91de9076465ba2545a5ac3880e548#7cccd45172b91de9076465ba2545a5ac3880e548"
 dependencies = [
  "libc",
  "serde",
@@ -222,10 +222,10 @@ dependencies = [
 [[package]]
 name = "barge-machine"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=e1b98907fa92602c2d241636f740016245299b4a#e1b98907fa92602c2d241636f740016245299b4a"
+source = "git+https://github.com/inflatable-cookie/barge?rev=7cccd45172b91de9076465ba2545a5ac3880e548#7cccd45172b91de9076465ba2545a5ac3880e548"
 dependencies = [
  "barge",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hkdf",
  "hmac",
  "libc",
@@ -1006,6 +1006,7 @@ dependencies = [
 name = "effigy-cli"
 version = "0.16.0"
 dependencies = [
+ "barge",
  "crossterm",
  "effigy-core",
  "effigy-ui",
@@ -1240,6 +1241,7 @@ dependencies = [
 name = "effigy-manifest"
 version = "0.16.0"
 dependencies = [
+ "barge",
  "effigy-core",
  "effigy-json-schema",
  "effigy-kernel",

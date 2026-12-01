@@ -1360,7 +1360,12 @@ pub(in crate::runner) fn record_gateway(run: &mut TaskRun) -> Result<(), RunnerE
 fn workload_environment(spec: &WorkloadSpec) -> Result<BTreeMap<OsString, EnvValue>, String> {
     let mut env = task_engine::spawn_environment(&spec.cwd).map_err(|error| error.to_string())?;
     for (key, value) in &spec.env {
+        if matches!(value, EnvOverride::Remove) {
+            env.remove(std::ffi::OsStr::new(key));
+            continue;
+        }
         let value = match value {
+            EnvOverride::Remove => unreachable!(),
             EnvOverride::Plain(value) => EnvValue::Plain(OsString::from(value)),
             EnvOverride::Secret(value) if value.is_empty() => EnvValue::Plain(OsString::new()),
             EnvOverride::Secret(value) => EnvValue::Secret(

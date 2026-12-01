@@ -149,6 +149,10 @@ impl effigy_builtin::HostSuiteCustody for SuiteCustody {
 }
 
 impl BuiltinRuntimePorts for RunnerBuiltinPorts<'_> {
+    fn test_platform(&self) -> Option<String> {
+        crate::runner::task_engine::platform_override().flatten()
+    }
+
     fn host_scratch_env(&self) -> Vec<(String, std::ffi::OsString)> {
         crate::runner::scratch::temp_env()
             .into_iter()

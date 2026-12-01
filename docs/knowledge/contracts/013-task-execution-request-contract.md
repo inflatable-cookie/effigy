@@ -104,6 +104,11 @@ Rules:
   resolvable target fails before execution instead of silently running on the
   host or choosing a container by location.
 
+A task platform constraint is separate from this route. The CLI override wins
+over the selected task and its manifest default; omission is local. Barge parses
+the constraint and resolves host components at invocation. Child workloads get
+its canonical `OXIDE_PLATFORM`, or have that variable removed for local.
+
 No caller may decide host-versus-container execution by directly probing cwd,
 env vars, or process state after a request has been built.
 
@@ -188,7 +193,7 @@ Effigy's own flags come before the selector; everything after it belongs to
 the task (D1-34):
 
 ```text
-effigy [--json] [--plan] [--repo <PATH>] [--lock-wait-ms <MS>] [--env-schema <PATH>] [--verbose-root] <selector> [task args]
+effigy [--json] [--plan] [--platform <SPEC>] [--repo <PATH>] [--lock-wait-ms <MS>] [--env-schema <PATH>] [--verbose-root] <selector> [task args]
 ```
 
 The CLI joins the two halves with an internal boundary, so the request knows

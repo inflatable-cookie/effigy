@@ -64,6 +64,7 @@ pub(in crate::runner) fn run_handoff_local_shell_command(
 ) -> Result<Output, RunnerError> {
     check_handoff_working_dir(execution)?;
     let mut process = Command::new("sh");
+    crate::runner::task_engine::apply_platform(&mut process);
     process
         .arg("-lc")
         .arg(command)
@@ -170,6 +171,7 @@ pub(in crate::runner) fn run_handoff_local_direct_command_with_options(
         )));
     }
     let mut process = Command::new(program);
+    crate::runner::task_engine::apply_platform(&mut process);
     process.args(args).current_dir(working_dir);
     for (key, value) in env {
         process.env(key, value);

@@ -482,7 +482,12 @@ fn container_env(
 ) -> Result<BTreeMap<OsString, EnvValue>, RunnerError> {
     let mut env = BTreeMap::new();
     for (key, value) in super::spawn_env::entries().into_iter().chain(entries) {
+        if matches!(value, EnvOverride::Remove) {
+            env.remove(std::ffi::OsStr::new(&key));
+            continue;
+        }
         let value = match value {
+            EnvOverride::Remove => unreachable!(),
             EnvOverride::Plain(value) => EnvValue::Plain(OsString::from(value)),
             EnvOverride::Secret(value) if value.is_empty() => EnvValue::Plain(OsString::new()),
             EnvOverride::Secret(value) => {

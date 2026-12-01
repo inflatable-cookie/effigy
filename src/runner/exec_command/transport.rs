@@ -470,7 +470,9 @@ fn run_exec_process_plan(
 
     let resolved_program = resolve_host_program(plan.program.as_os_str());
     let _terminal = effigy_ui::steps::suspend_terminal();
-    let mut child = ProcessCommand::new(&resolved_program)
+    let mut command = ProcessCommand::new(&resolved_program);
+    crate::runner::task_engine::apply_platform(&mut command);
+    let mut child = command
         .current_dir(&plan.repo_root)
         .args(&plan.args)
         .stdin(_terminal.inherit_stdio())

@@ -43,6 +43,10 @@ version = "0.16.0"
 edition = "2021"
 license = "MIT"
 
+[workspace.dependencies]
+barge = { git = "https://github.com/inflatable-cookie/barge", rev = "7cccd45172b91de9076465ba2545a5ac3880e548" }
+barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "7cccd45172b91de9076465ba2545a5ac3880e548" }
+
 [workspace.lints]
 
 [workspace.lints.rust]
@@ -92,8 +96,8 @@ workspace = true
 fault-injection = ["effigy-kernel/fault-injection"]
 
 [dependencies]
-barge = { git = "https://github.com/inflatable-cookie/barge", rev = "e1b98907fa92602c2d241636f740016245299b4a" }
-barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "e1b98907fa92602c2d241636f740016245299b4a" }
+barge.workspace = true
+barge-machine.workspace = true
 base64 = "0.23"
 effigy-bootstrap = { path = "crates/effigy-bootstrap" }
 effigy-builtin = { path = "crates/effigy-builtin" }

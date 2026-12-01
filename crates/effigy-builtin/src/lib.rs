@@ -102,6 +102,17 @@ pub fn try_run_builtin_task(
             task.name
         )));
     }
+    if task
+        .options
+        .as_ref()
+        .is_some_and(|options| options.task_platform.is_some())
+        && selector.task_name != "test"
+    {
+        return Err(BuiltinError::task_invocation(format!(
+            "unknown argument(s) for built-in `{}`: --platform",
+            task.name
+        )));
+    }
     let Some(entry) = registry::builtin_registry_entry(&selector.task_name) else {
         return Ok(None);
     };

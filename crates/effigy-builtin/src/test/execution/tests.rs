@@ -248,7 +248,7 @@ fn a_host_suite_is_dispatched_through_the_callers_run_custody() {
     // A host sweep prefixes `exec 9>>marker || exit 1\n`; the suite text
     // stays. Sweep::begin can also return none, leaving the command bare.
     assert!(
-        fields[1] == "printf suite" || fields[1].ends_with("\nprintf suite"),
+        fields[1].ends_with("printf suite"),
         "the suite runs its own command: {}",
         fields[1]
     );

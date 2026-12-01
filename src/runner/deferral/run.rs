@@ -146,6 +146,7 @@ fn run_deferred_request_locally(
     if let Some(path_override) = preferred_local_deferral_path(command.semantic) {
         process.env("PATH", path_override);
     }
+    crate::runner::task_engine::apply_platform(&mut process);
     with_local_node_bin_path(&mut process, working_dir);
     let status = process
         .status()
@@ -315,6 +316,14 @@ fn run_deferred_request_with_binding(
                 &command,
                 container_secret_runtime_env_path(&policy),
             );
+            let rendered_command = match crate::runner::task_engine::platform_override() {
+                Some(Some(value)) => format!(
+                    "export OXIDE_PLATFORM={}; {rendered_command}",
+                    shell_quote(&value)
+                ),
+                Some(None) => format!("unset OXIDE_PLATFORM; {rendered_command}"),
+                None => rendered_command,
+            };
             validate_running_container_runtime_match(&deferral.working_dir, &policy)?;
             let session_context = current_runtime_session_context();
             let plan = deferral_runtime_activation_plan(

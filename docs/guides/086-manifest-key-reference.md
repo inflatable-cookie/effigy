@@ -246,6 +246,7 @@ At `task_defaults`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
+| `platform` | string | Platform constraint for Oxide placement. |
 | `run_in` | `"host"` or `"container"` or `"either"` |  |
 
 ## ManagedRunStepTable
@@ -299,6 +300,7 @@ At `tasks.<name>`.
 | `health_wait_timeout_secs` | integer |  |
 | `lock` | string |  |
 | `mode` | string |  |
+| `platform` | string | Platform constraint for Oxide placement. |
 | `profiles` | table of table ([ManagedProfile](#managedprofile)) | Alphabetical regardless of TOML declaration order (`preserve_order` is enabled for `[release.gates]`). |
 | `ready_message` | string |  |
 | `run` | string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep)) |  |
@@ -319,6 +321,7 @@ At `tasks.<name>`.
 | `description` | string |  |
 | `durable` | boolean | Declare opaque script/adapter descendants which need retained Effigy authority. The whole declared tree is admitted durably before go. Default `false`. |
 | `group` | string |  |
+| `platform` | string | Platform constraint for Oxide placement. |
 | `rhai` | string |  |
 | `run` | string |  |
 | `run_in` | `"host"` or `"container"` or `"either"` |  |
@@ -337,6 +340,7 @@ At `tasks.<name>`.
 | `env_file` | string or list of string |  |
 | `group` | string |  |
 | `id` | string |  |
+| `platform` | string | Platform constraint for Oxide placement. |
 | `rhai` | string |  |
 | `run` | string |  |
 | `task` | string |  |

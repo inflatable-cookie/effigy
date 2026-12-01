@@ -69,6 +69,15 @@ pub fn strip_global_cli_flags(
                     ))
                 })?);
             }
+            "--platform" => {
+                let value = args.next().ok_or(CliParseError::MissingFlagValue {
+                    flag: "--platform".to_owned(),
+                })?;
+                options.task_platform = Some(parse_platform(&value)?);
+            }
+            other if other.starts_with("--platform=") => {
+                options.task_platform = Some(parse_platform(&other[11..])?);
+            }
             "--plan" => options.task_plan = true,
             "--help" | "-h" => {
                 parsing_leading_globals = false;
@@ -151,6 +160,9 @@ pub fn apply_global_cli_options(
         return Err(CliParseError::InvalidArguments(
             LOCK_WAIT_SUPPORTED_FORMS.to_owned(),
         ));
+    }
+    if options.task_platform.is_some() {
+        return Err(unknown_argument("--platform"));
     }
     if options.task_plan {
         return Err(unknown_argument("--plan"));
@@ -484,5 +496,42 @@ mod lock_wait_flag_tests {
             matches!(error, CliParseError::InvalidArguments(ref message) if message.contains("non-negative")),
             "{error:?}"
         );
+    }
+}
+
+fn parse_platform(value: &str) -> Result<String, CliParseError> {
+    value
+        .parse::<barge::run::PlatformConstraint>()
+        .map(|platform| platform.to_string())
+        .map_err(|error| CliParseError::InvalidArguments(format!("invalid --platform: {error}")))
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn platform_options_validate_and_refuse_non_tasks() {
+        for args in [
+            vec!["--platform", "linux", "build"],
+            vec!["--platform=linux", "build"],
+        ] {
+            let (remaining, options) =
+                strip_global_cli_flags(args.into_iter().map(str::to_owned).collect())
+                    .expect("valid");
+            assert_eq!(remaining, ["build"]);
+            assert_eq!(options.task_platform.as_deref(), Some("linux-any"));
+        }
+        for args in [
+            vec!["--platform"],
+            vec!["--platform", "arm64", "build"],
+            vec!["--platform=bogus", "build"],
+        ] {
+            assert!(strip_global_cli_flags(args.into_iter().map(str::to_owned).collect()).is_err());
+        }
+        let (_, options) =
+            strip_global_cli_flags(vec!["--platform=linux".into(), "--version".into()])
+                .expect("flags");
+        assert!(apply_global_cli_options(Command::Version, &options).is_err());
     }
 }

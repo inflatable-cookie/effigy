@@ -31,6 +31,17 @@ impl SpawnScope {
             })
     }
 
+    pub(in crate::runner) fn platform(value: Option<String>) -> Self {
+        let mut inputs = Self::capture();
+        inputs.env.retain(|(key, _)| key != "OXIDE_PLATFORM");
+        inputs.env.push((
+            "OXIDE_PLATFORM".to_owned(),
+            value.map_or(EnvOverride::Remove, EnvOverride::Plain),
+        ));
+        SCOPES.with(|scopes| scopes.borrow_mut().push(inputs));
+        Self
+    }
+
     pub(in crate::runner) fn inherit(inputs: &LaunchInputs) -> Self {
         SCOPES.with(|scopes| scopes.borrow_mut().push(inputs.clone()));
         Self
@@ -113,6 +124,32 @@ pub(in crate::runner) fn remaining() -> Option<Duration> {
         .chain(effigy_core::run_deadline::workload_ceiling())
         .min()?;
     Some(at.saturating_duration_since(effigy_core::run_deadline::now()))
+}
+
+/// The selected platform, if an execution scope has one.
+pub(in crate::runner) fn platform_override() -> Option<Option<String>> {
+    entries().into_iter().rev().find_map(|(key, value)| {
+        if key != "OXIDE_PLATFORM" {
+            return None;
+        }
+        match value {
+            EnvOverride::Plain(value) => Some(Some(value)),
+            EnvOverride::Remove => Some(None),
+            EnvOverride::Secret(_) => None,
+        }
+    })
+}
+
+pub(in crate::runner) fn apply_platform(command: &mut std::process::Command) {
+    match platform_override() {
+        Some(Some(value)) => {
+            command.env("OXIDE_PLATFORM", value);
+        }
+        Some(None) => {
+            command.env_remove("OXIDE_PLATFORM");
+        }
+        None => {}
+    }
 }
 
 #[cfg(test)]

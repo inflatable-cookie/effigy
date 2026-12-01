@@ -551,7 +551,7 @@ fn builtin_nested_test_selection_executes_in_declared_container() {
 
     let log = docker_log(&fixture);
     assert!(
-        log.contains("native:exec:cattle:sh -lc printf cattle-suite"),
+        log.contains("native:exec:cattle:sh -lc unset OXIDE_PLATFORM; printf cattle-suite"),
         "builtin nested test suite did not exec in the declared cattle container: {log}"
     );
     assert!(
@@ -603,7 +603,7 @@ fn builtin_host_target_suites_stay_on_host_while_container_target_routes() {
     );
     let log = docker_log(&fixture);
     assert!(
-        log.contains("native:exec:cattle:sh -lc printf cattle-suite"),
+        log.contains("native:exec:cattle:sh -lc unset OXIDE_PLATFORM; printf cattle-suite"),
         "cattle suite did not exec in the declared container: {log}"
     );
     assert!(

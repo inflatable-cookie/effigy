@@ -133,6 +133,11 @@ pub trait HostSuiteCustody: Send {
 /// reach-back from the built-in layer into the rest of the runner goes
 /// through this trait.
 pub trait BuiltinRuntimePorts {
+    /// Platform selected by the caller; `None` clears inherited placement.
+    fn test_platform(&self) -> Option<String> {
+        None
+    }
+
     /// The declared/effective backing-service aliases this checkout's host
     /// execution delivers (effigy#431, contract 005). A suite's environment,
     /// its rendered command and its `setup`/`teardown` commands receive the

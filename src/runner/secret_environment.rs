@@ -64,7 +64,8 @@ fn ambient_credential_candidate(value: &[u8]) -> bool {
 fn nonsecret_transport(name: &str) -> bool {
     matches!(
         name,
-        "EFFIGY_MANAGED_HOST_LISTENER_BIND"
+        "OXIDE_PLATFORM"
+            | "EFFIGY_MANAGED_HOST_LISTENER_BIND"
             | "NEXTEST_RUN_ID"
             | "NEXTEST_TEST_GROUP"
             | "NEXTEST_PROFILE"
