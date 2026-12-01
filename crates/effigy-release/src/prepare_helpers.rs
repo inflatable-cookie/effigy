@@ -140,30 +140,39 @@ pub(crate) fn build_sync_mutations(
     root: &Path,
     sync_files: &[ResolvedSyncFile],
     selected_version: &semver::Version,
+    cargo_version_paths: &[PathBuf],
 ) -> Result<Vec<FileMutationPlan>, ReleaseError> {
     let mut mutations = Vec::new();
     for sync in sync_files {
         let mutation = match sync.kind {
             SyncFileKind::CargoLock => {
                 let lockfile = normalize_repo_relative_path(root, &sync.path);
-                // Contract 054 §4.1 also syncs the lockfile of a
-                // workspace-excluded Cargo consumer, which owns its own
-                // workspace below the release root.
-                let nested_workspace = sync.path.parent().map(|directory| {
-                    !directory
-                        .canonicalize()
-                        .ok()
-                        .zip(root.canonicalize().ok())
-                        .is_some_and(|(directory, root)| directory == root)
+                let workspace_label = sync
+                    .path
+                    .parent()
+                    .map(|directory| normalize_repo_relative_path(root, directory))
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or_else(|| ".".to_owned());
+                let is_own_workspace = sync.path.parent().is_some_and(|lockfile_dir| {
+                    same_directory(lockfile_dir, root)
+                        || cargo_version_paths
+                            .iter()
+                            .any(|cargo_path| path_starts_with_dir(cargo_path, lockfile_dir))
                 });
-                let detail_lines = if nested_workspace == Some(true) {
-                    let workspace = sync
-                        .path
-                        .parent()
-                        .map(|directory| normalize_repo_relative_path(root, directory))
-                        .unwrap_or_else(|| ".".to_owned());
+                let detail_lines = if is_own_workspace {
                     vec![
-                        format!("sync workspace: {workspace}"),
+                        format!("sync workspace: {workspace_label}"),
+                        "sync command: cargo update --workspace --quiet".to_owned(),
+                        "third-party dependencies are not re-resolved; only workspace member \
+                         versions move"
+                            .to_owned(),
+                        "refuses to apply unless Cargo metadata identifies each changed package \
+                         as a workspace member recorded at that member's own package version"
+                            .to_owned(),
+                    ]
+                } else {
+                    vec![
+                        format!("sync workspace: {workspace_label}"),
                         "sync command: cargo update --quiet -p <release package>, once per \
                          release package this lockfile records"
                             .to_owned(),
@@ -173,17 +182,6 @@ pub(crate) fn build_sync_mutations(
                         "refuses to apply unless Cargo metadata roots a workspace at the \
                          lockfile's own directory and every recorded release package lands at its \
                          own package version"
-                            .to_owned(),
-                    ]
-                } else {
-                    vec![
-                        "sync workspace: .".to_owned(),
-                        "sync command: cargo update --workspace --quiet".to_owned(),
-                        "third-party dependencies are not re-resolved; only workspace member \
-                         versions move"
-                            .to_owned(),
-                        "refuses to apply unless Cargo metadata identifies each changed package \
-                         as a workspace member recorded at that member's own package version"
                             .to_owned(),
                     ]
                 };
@@ -254,6 +252,36 @@ pub(crate) fn build_sync_mutations(
                     },
                 })
             }
+            SyncFileKind::PackageLockJson => {
+                let (info, after) = crate::version::render_updated_package_lock_contents(
+                    &sync.path,
+                    selected_version,
+                )?;
+                let relative = normalize_repo_relative_path(root, &sync.path);
+                let mut detail_lines = vec![
+                    "format: package-lock.json".to_owned(),
+                    "field path: version".to_owned(),
+                ];
+                if info.has_root_package_version {
+                    detail_lines.push("field path: packages[\"\"] .version".to_owned());
+                }
+                detail_lines.push(format!("selected version: {selected_version}"));
+                (info.raw != after).then(|| FileMutationPlan {
+                    path: sync.path.clone(),
+                    kind: "sync-version-file",
+                    summary: format!(
+                        "sync {relative} version from {} to {selected_version}",
+                        info.current_version
+                    ),
+                    before_preview: format!("\"version\": \"{}\"", info.current_version),
+                    after_preview: format!("\"version\": \"{selected_version}\""),
+                    detail_lines,
+                    diff_preview: build_diff_preview(&info.raw, &after),
+                    apply: FileMutationApply::Write {
+                        after_contents: after,
+                    },
+                })
+            }
         };
         if let Some(mutation) = mutation {
             mutations.push(mutation);
@@ -319,7 +347,15 @@ pub fn restore_mutation_snapshots(snapshots: &BTreeMap<PathBuf, Option<Vec<u8>>>
     let mut unrestored = Vec::new();
     for (path, before) in snapshots {
         let outcome = match before {
-            Some(bytes) => std::fs::write(path, bytes),
+            Some(bytes) => {
+                if let Some(parent) = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(path, bytes)
+            }
             None => match std::fs::remove_file(path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 other => other,
@@ -336,25 +372,38 @@ pub fn apply_release_mutations(
     root: &Path,
     mutations: &[FileMutationPlan],
 ) -> Result<(), ReleaseError> {
+    let snapshots = snapshot_mutation_paths(mutations)?;
+    let cargo_version_dirs: Vec<PathBuf> = mutations
+        .iter()
+        .filter(|mutation| {
+            mutation.kind == "version-file"
+                && mutation.path.file_name().and_then(|name| name.to_str()) == Some("Cargo.toml")
+        })
+        .filter_map(|mutation| mutation.path.parent().map(Path::to_path_buf))
+        .collect();
     for mutation in mutations {
-        match &mutation.apply {
+        let result = match &mutation.apply {
             FileMutationApply::Write { after_contents } => {
                 std::fs::write(&mutation.path, after_contents).map_err(|error| {
                     ReleaseError::TaskInvocation(format!(
                         "failed to write {}: {error}",
                         mutation.path.display()
                     ))
-                })?;
+                })
             }
-            FileMutationApply::SyncCargoLock { .. } => sync_cargo_lock(root, &mutation.path)?,
-            FileMutationApply::Remove => {
-                std::fs::remove_file(&mutation.path).map_err(|error| {
-                    ReleaseError::TaskInvocation(format!(
-                        "failed to remove {}: {error}",
-                        mutation.path.display()
-                    ))
-                })?;
+            FileMutationApply::SyncCargoLock { .. } => {
+                sync_cargo_lock(root, &mutation.path, &cargo_version_dirs)
             }
+            FileMutationApply::Remove => std::fs::remove_file(&mutation.path).map_err(|error| {
+                ReleaseError::TaskInvocation(format!(
+                    "failed to remove {}: {error}",
+                    mutation.path.display()
+                ))
+            }),
+        };
+        if let Err(error) = result {
+            let _ = restore_mutation_snapshots(&snapshots);
+            return Err(error);
         }
     }
     Ok(())
@@ -371,7 +420,11 @@ fn normalize_repo_relative_path(repo_root: &Path, path: &Path) -> String {
     }
 }
 
-fn sync_cargo_lock(root: &Path, lockfile: &Path) -> Result<(), ReleaseError> {
+fn sync_cargo_lock(
+    root: &Path,
+    lockfile: &Path,
+    cargo_version_dirs: &[PathBuf],
+) -> Result<(), ReleaseError> {
     let before = match std::fs::read_to_string(lockfile) {
         Ok(contents) => Some(contents),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -403,32 +456,64 @@ fn sync_cargo_lock(root: &Path, lockfile: &Path) -> Result<(), ReleaseError> {
         )));
     }
 
-    let is_primary = same_directory(workspace_dir, root);
+    let released_workspaces: Vec<PathBuf> = if !cargo_version_dirs.is_empty() {
+        let mut workspaces: Vec<PathBuf> = Vec::new();
+        for dir in cargo_version_dirs {
+            let released = cargo_workspace_root(dir)?;
+            if !workspaces
+                .iter()
+                .any(|existing| same_directory(existing, &released))
+            {
+                workspaces.push(released);
+            }
+        }
+        workspaces
+    } else if same_directory(workspace_dir, root) || !root.join("Cargo.toml").is_file() {
+        vec![workspace_dir.to_path_buf()]
+    } else {
+        vec![root.to_path_buf()]
+    };
+
+    let is_own_workspace = released_workspaces
+        .iter()
+        .any(|released| same_directory(released, workspace_dir));
     let (release_members, lockfile_packages) = if before.is_some() {
+        let members = if is_own_workspace {
+            cargo_workspace_member_versions(workspace_dir)?
+        } else {
+            let mut merged = BTreeMap::new();
+            for released in &released_workspaces {
+                for (name, version) in cargo_workspace_member_versions(released)? {
+                    merged.insert(name, version);
+                }
+            }
+            merged
+        };
         (
-            Some(cargo_workspace_member_versions(root)?),
+            Some(members),
             source_less_package_names(before.as_deref().unwrap_or_default()),
         )
     } else {
         (None, BTreeSet::new())
     };
 
-    if is_primary {
+    if before.is_none() {
         // Nothing to preserve when the lockfile does not exist yet, so a full
         // resolve is the only option there and is not a regression.
-        let (args, label): (&[&str], &str) = if before.is_some() {
-            (
-                &["update", "--workspace", "--quiet"],
-                "cargo update --workspace --quiet",
-            )
-        } else {
-            (
-                &["generate-lockfile", "--quiet"],
-                "cargo generate-lockfile --quiet",
-            )
-        };
-        run_cargo_for_lockfile(workspace_dir, args, label, lockfile)?;
-    } else if before.is_some() {
+        run_cargo_for_lockfile(
+            workspace_dir,
+            &["generate-lockfile", "--quiet"],
+            "cargo generate-lockfile --quiet",
+            lockfile,
+        )?;
+    } else if is_own_workspace {
+        run_cargo_for_lockfile(
+            workspace_dir,
+            &["update", "--workspace", "--quiet"],
+            "cargo update --workspace --quiet",
+            lockfile,
+        )?;
+    } else {
         // A workspace-excluded consumer records the release's own packages as
         // path dependencies, so `--workspace` would not move them. Name each
         // recorded release package explicitly and let cargo re-read its
@@ -449,13 +534,6 @@ fn sync_cargo_lock(root: &Path, lockfile: &Path) -> Result<(), ReleaseError> {
                 lockfile,
             )?;
         }
-    } else {
-        run_cargo_for_lockfile(
-            workspace_dir,
-            &["generate-lockfile", "--quiet"],
-            "cargo generate-lockfile --quiet",
-            lockfile,
-        )?;
     }
 
     let Some(before) = before else {
@@ -473,7 +551,7 @@ fn sync_cargo_lock(root: &Path, lockfile: &Path) -> Result<(), ReleaseError> {
         ));
     };
     if let Some(reason) =
-        unexpected_lockfile_change_with(&before, &after, release_members, is_primary)
+        unexpected_lockfile_change_with(&before, &after, release_members, is_own_workspace)
     {
         // Put the lockfile back before failing: the caller's rollback covers
         // planned mutations, and leaving a surprise resolve on disk would
@@ -491,6 +569,17 @@ fn sync_cargo_lock(root: &Path, lockfile: &Path) -> Result<(), ReleaseError> {
         )));
     }
     Ok(())
+}
+
+/// Whether `path` sits inside `directory`, resolving symlinks where both exist.
+fn path_starts_with_dir(path: &Path, directory: &Path) -> bool {
+    match (
+        std::fs::canonicalize(path),
+        std::fs::canonicalize(directory),
+    ) {
+        (Ok(path), Ok(directory)) => path.starts_with(directory),
+        _ => path.starts_with(directory),
+    }
 }
 
 /// Whether two paths name the same directory, resolving symlinks where both

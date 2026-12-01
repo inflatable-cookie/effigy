@@ -325,8 +325,8 @@ and resolve the failure before continuing.
        in one admitted operation
    - For repos using `[release].sync_files`, the `prepare` stage updates the
      primary version file, moves `[Unreleased]` entries into a dated release
-     heading, and syncs the configured `Cargo.lock` and secondary
-     `package.json` files. The Run keeps its record and checkpoint in
+     heading, and syncs the configured `Cargo.lock`, `package-lock.json`, and
+     secondary `package.json` files. The Run keeps its record and checkpoint in
      `$HOME/.effigy/state`, not in the repo.
    - Review versioned install examples in user-facing docs, especially the root
      `README.md`, and refresh any explicit release tags so the front door does

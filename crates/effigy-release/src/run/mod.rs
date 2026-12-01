@@ -118,10 +118,17 @@ pub(crate) fn plan_prepare_mutations(
                     )));
             }
         }
+        let cargo_version_paths: Vec<PathBuf> = semver
+            .iter()
+            .filter_map(|identity| identity.version_source.as_ref())
+            .filter(|source| matches!(source.kind, crate::VersionFileKind::CargoToml))
+            .map(|source| source.path.clone())
+            .collect();
         mutations.extend(build_sync_mutations(
             &plan.repo_root,
             &sync_files,
             &primary,
+            &cargo_version_paths,
         )?);
     }
     Ok(mutations)
@@ -141,11 +148,6 @@ fn plan_sync_files(plan: &ReleasePipelinePlan) -> Vec<ResolvedSyncFile> {
     plan.files
         .iter()
         .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name == "Cargo.lock" || name == "package.json")
-        })
-        .filter(|path| {
             !plan.identities.iter().any(|identity| {
                 identity
                     .version_source
@@ -154,13 +156,17 @@ fn plan_sync_files(plan: &ReleasePipelinePlan) -> Vec<ResolvedSyncFile> {
             })
         })
         .filter(|path| path != &&plan.changelog_path)
-        .map(|path| ResolvedSyncFile {
-            path: path.clone(),
-            kind: if path.file_name().and_then(|name| name.to_str()) == Some("Cargo.lock") {
-                crate::SyncFileKind::CargoLock
-            } else {
-                crate::SyncFileKind::PackageJson
-            },
+        .filter_map(|path| {
+            let kind = match path.file_name().and_then(|name| name.to_str()) {
+                Some("Cargo.lock") => crate::SyncFileKind::CargoLock,
+                Some("package.json") => crate::SyncFileKind::PackageJson,
+                Some("package-lock.json") => crate::SyncFileKind::PackageLockJson,
+                _ => return None,
+            };
+            Some(ResolvedSyncFile {
+                path: path.clone(),
+                kind,
+            })
         })
         .collect()
 }
@@ -1056,10 +1062,10 @@ impl<'a, 's> Runner<'a, 's> {
             .map(|(path, before)| (path.clone(), before.clone()))
             .collect();
         if let Err(error) = crate::apply_release_mutations(&self.plan.repo_root, &mutations) {
-            let unrestored = self.rollback_prepared();
+            let (unrestored, unstage_error) = self.rollback_prepared();
             return Err(ReleaseError::TaskInvocation(format!(
                 "release prepare failed and the working tree was rolled back: {error}{}",
-                rollback_note(&unrestored)
+                rollback_note(&unrestored, unstage_error.as_deref())
             )));
         }
 
@@ -1091,10 +1097,10 @@ impl<'a, 's> Runner<'a, 's> {
                 self.persist()
             }
             Err(error) => {
-                let unrestored = self.rollback_prepared();
+                let (unrestored, unstage_error) = self.rollback_prepared();
                 Err(ReleaseError::TaskInvocation(format!(
                     "release prepare could not commit the prepared tree: {error}{}",
-                    rollback_note(&unrestored)
+                    rollback_note(&unrestored, unstage_error.as_deref())
                 )))
             }
         }
@@ -1102,17 +1108,20 @@ impl<'a, 's> Runner<'a, 's> {
 
     /// Restore the prepared files and unstage them: a failed prepare leaves the
     /// pre-prepare tree behind (contract 054 §3).
-    fn rollback_prepared(&mut self) -> Vec<PathBuf> {
+    fn rollback_prepared(&mut self) -> (Vec<PathBuf>, Option<String>) {
         let prepared = std::mem::take(&mut self.prepared);
         let restore: Vec<PathBuf> = prepared.iter().map(|(path, _)| path.clone()).collect();
         let snapshots: BTreeMap<PathBuf, Option<Vec<u8>>> = prepared.into_iter().collect();
         let unrestored = crate::restore_mutation_snapshots(&snapshots);
-        if let Err(error) = self.effects.discard_staged(self.run, &restore) {
-            self.messages.push(format!(
-                "prepared release changes could not be unstaged: {error}"
-            ));
-        }
-        unrestored
+        let unstage_error = match self.effects.discard_staged(self.run, &restore) {
+            Ok(()) => None,
+            Err(error) => {
+                let message = format!("prepared release changes could not be unstaged: {error}");
+                self.messages.push(message.clone());
+                Some(message)
+            }
+        };
+        (unrestored, unstage_error)
     }
 
     fn prepare_mutations(&mut self) -> Result<Vec<FileMutationPlan>, ReleaseError> {
@@ -2000,19 +2009,27 @@ fn parse_identity_kind(value: &str) -> Option<IdentityKind> {
     .find(|kind| kind.label() == value.trim())
 }
 
-fn rollback_note(unrestored: &[PathBuf]) -> String {
-    if unrestored.is_empty() {
-        return "; the working tree is back at its pre-prepare state".to_owned();
+fn rollback_note(unrestored: &[PathBuf], unstage_error: Option<&str>) -> String {
+    let mut notes = Vec::new();
+    if !unrestored.is_empty() {
+        let mut paths = unrestored
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        paths.sort();
+        notes.push(format!(
+            "these prepared files could not be restored and remain in the working tree: {}",
+            paths.join(", ")
+        ));
     }
-    let mut paths = unrestored
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>();
-    paths.sort();
-    format!(
-        "; these prepared files could not be restored and remain in the working tree: {}",
-        paths.join(", ")
-    )
+    if let Some(error) = unstage_error {
+        notes.push(error.to_owned());
+    }
+    if notes.is_empty() {
+        "; the working tree is back at its pre-prepare state".to_owned()
+    } else {
+        format!("; {}", notes.join("; "))
+    }
 }
 
 fn sanitize(name: &str) -> String {

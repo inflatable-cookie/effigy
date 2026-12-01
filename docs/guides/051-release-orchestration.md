@@ -242,7 +242,10 @@ Supported `[release]` fields (the hyphenated kebab-case spellings `version-file`
   - optional list of extra files Effigy should keep in sync during prepare
   - supported:
     - `Cargo.lock`
-      - obtains actual workspace package identities from `cargo metadata`
+      - obtains actual workspace package identities from `cargo metadata` in the
+        workspace directory containing the declared `Cargo.lock` (supporting
+        both root Cargo workspaces and nested Cargo workspaces such as
+        `engine/Cargo.lock` without requiring a root `Cargo.toml`)
       - refreshes those member versions without accepting unrelated dependency
         changes, including a third-party move to a workspace member's target
         version. Mixed-version workspaces retain each member's own
@@ -261,6 +264,12 @@ Supported `[release]` fields (the hyphenated kebab-case spellings `version-file`
         preserving file layout
       - may be used when another file, such as `Cargo.toml`, is the primary
         version source
+    - `package-lock.json`
+      - updates top-level `version` and, when present (npm lockfile v2/v3),
+        `packages[""].version` to the selected release version while preserving
+        JSON indentation and trailing newline
+      - supports root and nested paths such as `client/package-lock.json`, and
+        fails closed on invalid JSON or missing expected version structure
 - `tag_format`
   - optional tag template
   - supports `{version}` placeholder

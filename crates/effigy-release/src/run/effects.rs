@@ -614,23 +614,62 @@ impl ReleaseEffects for GitEffects {
     }
 
     fn discard_staged(&mut self, run: &mut Run<'_>, paths: &[PathBuf]) -> Result<(), ReleaseError> {
-        if paths.is_empty() {
+        let rel_paths: Vec<OsString> = paths
+            .iter()
+            .filter_map(|path| {
+                let relative = path.strip_prefix(&self.repo_root).unwrap_or(path);
+                (!relative.as_os_str().is_empty()).then(|| relative.as_os_str().to_owned())
+            })
+            .collect();
+        if rel_paths.is_empty() {
             return Ok(());
         }
-        let mut args = ["restore", "--source=HEAD", "--staged", "--worktree", "--"]
+        // `git reset` clears both tracked and newly added (`git add`) index
+        // entries without failing on newly created paths that never existed in
+        // HEAD.
+        let mut reset_args = ["reset", "-q", "HEAD", "--"].map(OsString::from).to_vec();
+        reset_args.extend(rel_paths.iter().cloned());
+        let reset_output = self.git_args(run, reset_args)?;
+        if !reset_output.status.success() {
+            return Err(command_error("`git reset`", &reset_output));
+        }
+
+        // Only restore worktree paths that exist in HEAD; newly created files
+        // have no HEAD entry and are already removed by snapshot restoration.
+        let mut ls_args = [
+            "-c",
+            "core.quotePath=false",
+            "ls-tree",
+            "-z",
+            "--name-only",
+            "HEAD",
+            "--",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        ls_args.extend(rel_paths);
+        let ls_output = self.git_args(run, ls_args)?;
+        if !ls_output.status.success() {
+            return Err(command_error("`git ls-tree`", &ls_output));
+        }
+        let head_paths: Vec<OsString> = ls_output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| OsString::from(String::from_utf8_lossy(entry).into_owned()))
+            .collect();
+        if head_paths.is_empty() {
+            return Ok(());
+        }
+        let mut restore_args = ["restore", "--source=HEAD", "--worktree", "--"]
             .map(OsString::from)
             .to_vec();
-        args.extend(paths.iter().map(|path| {
-            path.strip_prefix(&self.repo_root)
-                .unwrap_or(path)
-                .as_os_str()
-                .to_owned()
-        }));
-        let output = self.git_args(run, args)?;
-        if output.status.success() {
+        restore_args.extend(head_paths);
+        let restore_output = self.git_args(run, restore_args)?;
+        if restore_output.status.success() {
             Ok(())
         } else {
-            Err(command_error("`git restore`", &output))
+            Err(command_error("`git restore`", &restore_output))
         }
     }
 

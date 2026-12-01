@@ -21,7 +21,7 @@ use effigy_manifest::{load_task_manifest, TASK_MANIFEST_FILE};
 use crate::prepare_helpers::{apply_bump, suggested_bump, unreleased_counts};
 use crate::{
     format_release_tag, git_head_sha, git_tag_exists, git_work_tree_clean, read_current_version,
-    resolve_config_path, resolve_sync_files, resolve_version_source, ReleaseError,
+    resolve_config_path, resolve_sync_files_for_sources, resolve_version_source, ReleaseError,
     ResolvedSyncFile, ResolvedVersionSource,
 };
 
@@ -345,23 +345,23 @@ pub fn resolve_release_pipeline(root: &Path) -> Result<ReleasePipeline, ReleaseE
         }
     };
 
-    let version_source = identities
+    let version_sources: Vec<ResolvedVersionSource> = identities
         .iter()
-        .find(|identity| identity.kind == IdentityKind::Semver)
-        .and_then(|identity| identity.version_source.clone());
-    let sync_files = match version_source.as_ref() {
-        Some(source) => resolve_sync_files(root, config, source)?,
-        None => {
-            if config
-                .map(|config| !config.sync_files.is_empty())
-                .unwrap_or(false)
-            {
-                return Err(ReleaseError::TaskInvocation(
-                    "release.sync-files needs a `semver` identity: there is no version for a lockfile or package manifest to carry".to_owned(),
-                ));
-            }
-            Vec::new()
+        .filter(|identity| identity.kind == IdentityKind::Semver)
+        .filter_map(|identity| identity.version_source.clone())
+        .collect();
+    let sync_files = if version_sources.is_empty() {
+        if config
+            .map(|config| !config.sync_files.is_empty())
+            .unwrap_or(false)
+        {
+            return Err(ReleaseError::TaskInvocation(
+                "release.sync-files needs a `semver` identity: there is no version for a lockfile or package manifest to carry".to_owned(),
+            ));
         }
+        Vec::new()
+    } else {
+        resolve_sync_files_for_sources(root, config, &version_sources)?
     };
 
     Ok(ReleasePipeline {

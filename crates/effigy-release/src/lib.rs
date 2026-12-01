@@ -129,6 +129,7 @@ pub struct ResolvedSyncFile {
 pub enum SyncFileKind {
     CargoLock,
     PackageJson,
+    PackageLockJson,
 }
 
 /// Blockers describing a rollback that could not complete.
@@ -356,10 +357,21 @@ pub fn resolve_sync_files(
     config: Option<&ManifestReleaseConfig>,
     version_source: &ResolvedVersionSource,
 ) -> Result<Vec<ResolvedSyncFile>, ReleaseError> {
+    resolve_sync_files_for_sources(root, config, std::slice::from_ref(version_source))
+}
+
+pub fn resolve_sync_files_for_sources(
+    root: &Path,
+    config: Option<&ManifestReleaseConfig>,
+    version_sources: &[ResolvedVersionSource],
+) -> Result<Vec<ResolvedSyncFile>, ReleaseError> {
     let Some(config) = config else {
         return Ok(Vec::new());
     };
 
+    let has_cargo_version_source = version_sources
+        .iter()
+        .any(|source| matches!(source.kind, VersionFileKind::CargoToml));
     let mut resolved = Vec::new();
     let mut seen = BTreeSet::new();
     for configured in &config.sync_files {
@@ -369,7 +381,7 @@ pub fn resolve_sync_files(
             continue;
         }
         match path.file_name().and_then(|name| name.to_str()) {
-            Some("Cargo.lock") if matches!(version_source.kind, VersionFileKind::CargoToml) => {
+            Some("Cargo.lock") if has_cargo_version_source => {
                 require_cargo_workspace_root(&path)?;
                 resolved.push(ResolvedSyncFile {
                     path,
@@ -381,7 +393,7 @@ pub fn resolve_sync_files(
                     "release.sync-files `Cargo.lock` is only supported when the release version file is Cargo.toml".to_owned(),
                 ));
             }
-            Some("package.json") if path == version_source.path => {
+            Some("package.json") if version_sources.iter().any(|source| source.path == path) => {
                 return Err(ReleaseError::TaskInvocation(
                     "release.sync-files must not repeat the primary release version file"
                         .to_owned(),
@@ -399,9 +411,16 @@ pub fn resolve_sync_files(
                     kind: SyncFileKind::PackageJson,
                 });
             }
+            Some("package-lock.json") => {
+                version::inspect_package_lock_file(&path)?;
+                resolved.push(ResolvedSyncFile {
+                    path,
+                    kind: SyncFileKind::PackageLockJson,
+                });
+            }
             Some(other) => {
                 return Err(ReleaseError::TaskInvocation(format!(
-                    "unsupported release.sync-files entry `{other}`; supported entries are `Cargo.lock` and `package.json`"
+                    "unsupported release.sync-files entry `{other}`; supported entries are `Cargo.lock`, `package.json`, and `package-lock.json`"
                 )));
             }
             None => {
