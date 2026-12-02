@@ -2,6 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::test::planning::apply_cli_platform_override;
+use effigy_manifest::{LoadedCatalog, TaskManifest};
+
 use super::resolve_target_test_plans;
 
 /// Detection reads process-wide state (PATH and the plain-Cargo escape), so
@@ -128,4 +131,78 @@ fn container_target_keeps_the_plain_cargo_route() {
         resolve_target_test_plans(&[], &fixture.root, false, None).expect("test plans");
 
     assert_eq!(plans[0].command, "cargo nextest run --workspace");
+}
+
+#[test]
+fn configured_suite_platform_precedence_is_cli_then_suite_then_task_default_then_local() {
+    let root = tempfile::tempdir().expect("fixture");
+    let manifest: TaskManifest = toml::from_str(
+        r#"
+[task_defaults]
+platform = "linux"
+
+[test.suites.rust]
+run = "printf rust"
+platform = "arm64"
+
+[test.suites.js]
+run = "printf js"
+
+[test.suites.local]
+run = "printf local"
+platform = "local"
+
+[test.suites.host]
+run = "printf host"
+platform = "host"
+"#,
+    )
+    .expect("manifest");
+    let catalog = LoadedCatalog::for_test("fixture", root.path(), manifest, 0);
+    let (mut plans, _, _, _) =
+        resolve_target_test_plans(std::slice::from_ref(&catalog), root.path(), false, None)
+            .expect("test plans");
+    let platform = |suite: &str| {
+        plans
+            .iter()
+            .find(|plan| plan.suite == suite)
+            .expect("suite plan")
+            .platform
+            .as_str()
+    };
+
+    assert_eq!(platform("rust"), "any-aarch64", "suite overrides defaults");
+    assert_eq!(platform("js"), "linux-any", "task default applies");
+    assert_eq!(platform("local"), "local", "suite can select local");
+    assert_eq!(
+        platform("host"),
+        format!(
+            "{}-{}",
+            if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                std::env::consts::OS
+            },
+            std::env::consts::ARCH
+        ),
+        "host resolves to this runner's platform"
+    );
+
+    apply_cli_platform_override(&mut plans, Some("darwin-any"));
+    assert!(
+        plans.iter().all(|plan| plan.platform == "darwin-any"),
+        "CLI platform replaces each suite's resolved value: {plans:?}"
+    );
+
+    let no_default =
+        toml::from_str::<TaskManifest>("[test.suites.local_default]\nrun = 'printf local'\n")
+            .expect("manifest without defaults");
+    let catalog = LoadedCatalog::for_test("fixture", root.path(), no_default, 0);
+    let (plans, _, _, _) =
+        resolve_target_test_plans(std::slice::from_ref(&catalog), root.path(), false, None)
+            .expect("test plans without defaults");
+    assert_eq!(
+        plans[0].platform, "local",
+        "omitted platform defaults local"
+    );
 }

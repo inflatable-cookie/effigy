@@ -27,6 +27,7 @@ pub(super) fn resolve_target_test_plans(
 ) -> Result<ResolvedTargetTestPlans, BuiltinError> {
     let BuiltinTestTargetConfig {
         configured_suites,
+        default_platform,
         package_manager,
         runner_overrides,
         cargo_env,
@@ -41,6 +42,7 @@ pub(super) fn resolve_target_test_plans(
                     |BuiltinConfiguredSuite {
                          suite,
                          command,
+                         platform,
                          env,
                          suite_env,
                          suite_env_files,
@@ -54,6 +56,7 @@ pub(super) fn resolve_target_test_plans(
                      }| BuiltinResolvedPlan {
                         suite: suite.clone(),
                         command,
+                        platform,
                         auto_workspace_scope: false,
                         env,
                         suite_env,
@@ -108,6 +111,7 @@ pub(super) fn resolve_target_test_plans(
                 Ok(BuiltinResolvedPlan {
                     suite: plan.runner.label().to_owned(),
                     command: plan.command,
+                    platform: default_platform.clone(),
                     auto_workspace_scope,
                     env: BTreeMap::new(),
                     suite_env: None,

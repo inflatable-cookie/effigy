@@ -121,6 +121,7 @@ env_file = ".env"
 setup = [{ run = "cargo run -p app-db --bin migrate_test_db" }]
 teardown = [{ run = "cargo run -p app-db --bin reset_test_db" }]
 teardown_policy = "always"
+platform = "linux-x86_64"
 ```
 
 Use this when a suite needs reusable task references, declarative
@@ -134,8 +135,15 @@ Operational notes:
   effigy re-entries keep their own routing
 - `teardown_policy` defaults to `on-success`
 - `teardown_policy = "always"` guarantees cleanup after setup failure or runner failure
+- `platform` sets the suite's Oxide platform constraint; `effigy test --plan` shows the resolved value
 - use `effigy test managed -- --package my-crate --test my_test` when forwarding raw runner args
-- use `effigy test --plan` to inspect `suite-env`, `suite-env-files`, `setup-steps`, `teardown-steps`, and `teardown-policy`
+- use `effigy test --plan` to inspect `platform`, `suite-env`, `suite-env-files`, `setup-steps`, `teardown-steps`, and `teardown-policy`
+
+Platform precedence is per invocation: `--platform <SPEC>` overrides every
+suite; otherwise a suite's `platform` overrides `[task_defaults].platform`;
+with neither configured, the suite uses `local` and clears `OXIDE_PLATFORM`.
+The accepted `<SPEC>` grammar is the same as task platform constraints,
+including `host`, bare OS or architecture names, `any`, and `local`.
 
 Focused suites can stay off the default board:
 

@@ -2432,6 +2432,10 @@
         "env_file": {
           "$ref": "#/$defs/ManifestEnvFileDirective"
         },
+        "platform": {
+          "description": "Platform constraint for Oxide placement.",
+          "type": "string"
+        },
         "run": {
           "$ref": "#/$defs/ManifestManagedRun"
         },

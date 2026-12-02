@@ -686,9 +686,13 @@ teardown = [
   { run = "cargo run -p app-db --bin reset_test_db" },
 ]
 teardown_policy = "always"
+platform = "linux-x86_64"
 ```
 
 Use this to replace custom wrapper scripts while keeping `effigy test` as the only operator entrypoint.
+Suite platform constraints use the same grammar as `[tasks.<name>].platform`.
+`--platform` overrides all suites; otherwise suite `platform` wins over
+`[task_defaults].platform`, and an omitted value resolves to `local`.
 
 ### Minimal Test Runner Override Only
 

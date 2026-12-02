@@ -102,9 +102,10 @@ pub(super) fn render_builtin_test_plan_text(
                     .iter()
                     .map(|suite| {
                         format!(
-                            "{}: default={} suite-env={} suite-env-files={} setup-steps={} teardown-steps={} teardown-policy={}",
+                            "{}: default={} platform={} suite-env={} suite-env-files={} setup-steps={} teardown-steps={} teardown-policy={}",
                             suite.suite,
                             suite.is_default,
+                            suite.platform,
                             suite.suite_env.as_deref().unwrap_or("<none>"),
                             render_suite_env_files(&suite.suite_env_files, ", "),
                             suite.setup_steps,

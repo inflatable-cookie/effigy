@@ -661,6 +661,7 @@ At `test.suites.<name>`.
 | `default` | boolean | Default `true`. |
 | `env` | table of string or string |  |
 | `env_file` | string or list of string |  |
+| `platform` | string | Platform constraint for Oxide placement. |
 | `run` (required) | string or list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep)) |  |
 | `setup` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) |  |
 | `teardown` | list of (string or table ([ManagedRunStepTable](#managedrunsteptable)) or table ([ParallelStep](#parallelstep))) |  |

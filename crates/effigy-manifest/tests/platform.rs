@@ -70,3 +70,46 @@ fn platform_step_shorthand_is_validated() {
     )
     .is_err());
 }
+
+#[test]
+fn test_suite_platform_uses_barge_grammar_and_rejects_invalid_values() {
+    for (input, expected) in [
+        (
+            "host",
+            format!(
+                "{}-{}",
+                if cfg!(target_os = "macos") {
+                    "darwin"
+                } else {
+                    std::env::consts::OS
+                },
+                std::env::consts::ARCH
+            ),
+        ),
+        ("linux", "linux-any".into()),
+        ("darwin", "darwin-any".into()),
+        ("macos", "darwin-any".into()),
+        ("any", "any".into()),
+        ("local", "local".into()),
+        ("arm64", "any-aarch64".into()),
+        ("aarch64", "any-aarch64".into()),
+        ("x86_64", "any-x86_64".into()),
+        ("amd64", "any-x86_64".into()),
+    ] {
+        let text = format!("[test.suites.unit]\nrun = 'true'\nplatform = '{input}'\n");
+        let manifest: TaskManifest = toml::from_str(&text).expect("valid suite platform");
+        let declared = manifest.test.as_ref().expect("test config").suites["unit"]
+            .platform()
+            .expect("suite platform");
+        let actual = declared
+            .parse::<barge::run::PlatformConstraint>()
+            .expect("validated suite platform")
+            .to_string();
+        assert_eq!(actual, expected, "{input}");
+    }
+
+    for invalid in ["bogus", "linux-unknown"] {
+        let text = format!("[test.suites.unit]\nrun = 'true'\nplatform = '{invalid}'\n");
+        assert!(toml::from_str::<TaskManifest>(&text).is_err(), "{text}");
+    }
+}

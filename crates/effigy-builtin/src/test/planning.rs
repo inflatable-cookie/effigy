@@ -38,6 +38,17 @@ pub(super) fn collect_builtin_test_runnable_targets(
     runnable::collect_builtin_test_runnable_targets(targets)
 }
 
+pub(super) fn apply_cli_platform_override(
+    plans: &mut [BuiltinResolvedPlan],
+    platform: Option<&str>,
+) {
+    if let Some(platform) = platform {
+        for plan in plans {
+            plan.platform = platform.to_owned();
+        }
+    }
+}
+
 pub(super) fn apply_passthrough_to_runnable(
     runnable: Vec<BuiltinTestRunnable>,
     passthrough: &[String],

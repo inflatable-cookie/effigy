@@ -19,6 +19,7 @@ use super::cargo_env::resolve_manifest_cargo_env;
 pub(super) struct BuiltinConfiguredSuite {
     pub(super) suite: String,
     pub(super) command: String,
+    pub(super) platform: String,
     pub(super) env: BTreeMap<String, String>,
     pub(super) suite_env: Option<String>,
     pub(super) suite_env_files: Vec<String>,
@@ -36,6 +37,7 @@ pub(super) struct BuiltinConfiguredSuite {
 
 pub(super) struct BuiltinTestTargetConfig {
     pub(super) configured_suites: Vec<BuiltinConfiguredSuite>,
+    pub(super) default_platform: String,
     pub(super) package_manager: Option<ManifestJsPackageManager>,
     pub(super) runner_overrides: BTreeMap<String, String>,
     pub(super) cargo_env: BTreeMap<String, String>,
@@ -48,8 +50,13 @@ pub(super) fn resolve_target_test_config(
     host_ports: Option<&dyn crate::BuiltinRuntimePorts>,
 ) -> Result<BuiltinTestTargetConfig, BuiltinError> {
     let catalog = catalog_for_root(catalogs, target_root);
+    let default_platform = resolved_platform(
+        catalog
+            .and_then(|entry| entry.manifest.task_defaults.as_ref())
+            .and_then(|defaults| defaults.platform.as_deref()),
+    );
     let configured_suites = if let Some(entry) = catalog {
-        resolve_configured_suites(entry, target_root, catalogs, host_ports)?
+        resolve_configured_suites(entry, target_root, catalogs, host_ports, &default_platform)?
     } else {
         Vec::new()
     };
@@ -80,6 +87,7 @@ pub(super) fn resolve_target_test_config(
         .unwrap_or_default();
     Ok(BuiltinTestTargetConfig {
         configured_suites,
+        default_platform,
         package_manager,
         runner_overrides,
         cargo_env,
@@ -105,6 +113,7 @@ fn resolve_configured_suites(
     target_root: &Path,
     catalogs: &[LoadedCatalog],
     host_ports: Option<&dyn crate::BuiltinRuntimePorts>,
+    default_platform: &str,
 ) -> Result<Vec<BuiltinConfiguredSuite>, BuiltinError> {
     let Some(test) = catalog.manifest.test.as_ref() else {
         return Ok(Vec::new());
@@ -165,6 +174,12 @@ fn resolve_configured_suites(
             Ok(BuiltinConfiguredSuite {
                 suite: suite_name,
                 command,
+                platform: resolved_platform(Some(
+                    suite
+                        .platform()
+                        .map(String::as_str)
+                        .unwrap_or(default_platform),
+                )),
                 env: resolved_env,
                 suite_env: render_suite_env_descriptor(suite.env()),
                 suite_env_files: render_suite_env_files(suite.env_file()),
@@ -178,6 +193,10 @@ fn resolve_configured_suites(
             })
         })
         .collect::<Result<Vec<BuiltinConfiguredSuite>, BuiltinError>>()
+}
+
+pub(super) fn resolved_platform(platform: Option<&str>) -> String {
+    effigy_manifest::parse_platform_constraint(platform).to_string()
 }
 
 fn render_suite_run(

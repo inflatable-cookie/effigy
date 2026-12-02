@@ -7,6 +7,7 @@ use effigy_manifest::{ManifestCargoEnvMatchMode, ManifestTestSuiteTeardownPolicy
 pub(crate) struct BuiltinResolvedPlan {
     pub(crate) suite: String,
     pub(crate) command: String,
+    pub(crate) platform: String,
     /// True when the command's `--workspace` flag was added by built-in Rust
     /// detection rather than repo-owned configuration. Only this auto flag
     /// yields when passthrough selects Cargo packages explicitly.
@@ -73,6 +74,7 @@ pub(crate) struct BuiltinTestRunnable {
     pub(crate) runner: String,
     pub(crate) root: PathBuf,
     pub(crate) command: String,
+    pub(crate) platform: String,
     pub(crate) auto_workspace_scope: bool,
     pub(crate) cargo_env: BTreeMap<String, String>,
     pub(crate) cargo_env_match: ManifestCargoEnvMatchMode,
