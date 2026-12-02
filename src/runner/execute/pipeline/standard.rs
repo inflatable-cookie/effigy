@@ -41,6 +41,7 @@ use effigy_env::schema_support::{
     SchemaSupportError,
 };
 use effigy_env::secret::SecretString;
+use effigy_execution::ExecutionOutputMode;
 use effigy_kernel::outcome::WorkloadOutcome;
 use effigy_manifest::{ManifestManagedRun, ManifestTaskRunIn, TaskSelection};
 use effigy_runtime_plan::{RuntimeActivationPlan, RuntimeActivationRoute};
@@ -176,11 +177,13 @@ pub(in crate::runner) fn run_standard_task(
     // workload's success: fail closed with the interrupted outcome, residue
     // and the named retained resources, never a success (effigy#992).
     let settlement_incomplete = effigy_core::run_deadline::take_settlement_incomplete();
-    for warning in &warnings {
-        let _ = effigy_core::output_cap::write(
-            effigy_core::output_cap::Stream::Stderr,
-            format!("warning: {}: {warning}\n", target.label).as_bytes(),
-        );
+    if preflight.output_mode != ExecutionOutputMode::Passthrough {
+        for warning in &warnings {
+            let _ = effigy_core::output_cap::write(
+                effigy_core::output_cap::Stream::Stderr,
+                format!("warning: {}: {warning}\n", target.label).as_bytes(),
+            );
+        }
     }
     // The task JSON is rendered before settlement, so the completed run's
     // full phase readback is written here, after final accounting, from the
