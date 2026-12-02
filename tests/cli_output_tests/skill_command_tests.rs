@@ -1395,6 +1395,56 @@ fn skill_stdio_passthrough_is_byte_exact_and_status_transparent() {
 }
 
 #[test]
+fn skill_stdio_passthrough_suppresses_scratch_retention_warning() {
+    let root = unique_temp_root("passthrough-configured-scratch");
+    let home = root.join("home");
+    let scratch = root.join("scratch");
+    std::fs::create_dir_all(home.join(".effigy")).expect("create private Effigy home");
+    std::fs::write(
+        home.join(".effigy/config.toml"),
+        format!("[scratch]\nroot = {:?}\n", scratch.to_string_lossy()),
+    )
+    .expect("configure scratch root");
+
+    let consumer = root.join("consumer");
+    std::fs::create_dir_all(&consumer).expect("create consumer");
+    std::fs::write(
+        consumer.join("effigy.toml"),
+        "[catalog]\nalias = \"passthrough-consumer\"\n",
+    )
+    .expect("write consumer manifest");
+    let source = fixture_root().join("source");
+    let source = source.to_str().expect("utf8 source");
+
+    for selector in ["raw-exit", "raw-nested-exit"] {
+        let output = run_skill_with_stdio(
+            &consumer,
+            Some(&home),
+            &[
+                "skill",
+                "run",
+                "--path",
+                source,
+                selector,
+                "--stdio",
+                "passthrough",
+            ],
+            b"",
+        );
+        assert_eq!(output.status.code(), Some(23), "{selector}: {output:?}");
+        assert!(output.stdout.is_empty(), "{selector}: {output:?}");
+        assert!(output.stderr.is_empty(), "{selector}: {output:?}");
+    }
+
+    let retained = scratch.join("effigy");
+    let retained_count = std::fs::read_dir(&retained)
+        .expect("configured scratch root was used")
+        .count();
+    assert!(retained_count > 0, "failed runs retain scratch under the configured root");
+    std::fs::remove_dir_all(&root).expect("remove passthrough scratch fixture");
+}
+
+#[test]
 fn skill_stdio_passthrough_json_hook_passes_one_raw_object() {
     let fixtures = fixture_root();
     let source = fixtures.join("source");
