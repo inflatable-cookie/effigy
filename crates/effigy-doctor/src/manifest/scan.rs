@@ -114,7 +114,22 @@ impl<'a, 'b> ScanContext<'a, 'b> {
 
     fn parse_manifest_strict(&mut self, manifest_path: &Path) -> Option<LoadedTaskManifest> {
         match load_task_manifest_with_inspection(manifest_path) {
-            Ok(loaded) => Some(loaded),
+            Ok(loaded) => {
+                for field in &loaded.manifest.unknown_task_fields {
+                    self.state.add_check_error(
+                        check_id::MANIFEST_PARSE,
+                        format!(
+                            "{}: unknown field `{}` in [{}]",
+                            manifest_path.display(),
+                            field.field,
+                            field.section
+                        ),
+                        "Check spelling or upgrade Effigy if this field requires a newer version."
+                            .to_owned(),
+                    );
+                }
+                Some(loaded)
+            }
             Err(error) => {
                 self.push_manifest_parse_error(ManifestParseFinding::strict_parse_failure(
                     manifest_path,
@@ -226,5 +241,24 @@ mod tests {
             findings[0].contains("unknown field `unpublished`"),
             "{findings:#?}"
         );
+    }
+    #[test]
+    fn unknown_fields_in_composed_task_tables_are_errors() {
+        let root = tempfile::tempdir().expect("doctor fixture");
+        std::fs::write(root.path().join("effigy.toml"), "[task_defaults]\nfuture = true\n[tasks.build]\nrun = 'true'\nplatfrom = 'x'\n[test.suites.unit]\nrun = 'true'\nfuture = true\n").expect("write manifest");
+        let mut state = DoctorState::new();
+        collect_manifest_findings(root.path(), &mut state).expect("scan manifest");
+        for section in ["task_defaults", "tasks.build", "test.suites.unit"] {
+            assert!(
+                state
+                    .findings
+                    .iter()
+                    .any(|f| f.severity == crate::DoctorSeverity::Error
+                        && f.evidence.contains(section)
+                        && f.evidence.contains("unknown field")),
+                "missing {section}: {:?}",
+                state.findings
+            );
+        }
     }
 }

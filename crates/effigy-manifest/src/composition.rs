@@ -114,6 +114,14 @@ pub fn load_task_manifest_with_inspection(
         })?;
     manifest.validate(manifest_path)?;
     crate::retired_notice::emit(manifest_path, &manifest.retired_config);
+    for field in &manifest.unknown_task_fields {
+        crate::retired_notice::warn(format!(
+            "[warning] {}: unknown field '{}' in [{}] (ignored; upgrade Effigy or check spelling)",
+            manifest_path.display(),
+            field.field,
+            field.section
+        ));
+    }
     let effective_manifest =
         toml::to_string_pretty(&composed.value).map_err(|error| ManifestError::Render {
             path: manifest_path.to_path_buf(),
