@@ -355,9 +355,13 @@ pub(in crate::runner) fn run_request(
             base: source.base.clone(),
             tree: source.tree.clone(),
             bundle: None,
+            archive: None,
             patch: None,
         },
+        version: Default::default(),
+        prepare: None,
         command: command.to_vec(),
+        command_offline: false,
         env: remote_env(),
         budget: RUN_BUDGET,
         fallback,
@@ -365,6 +369,7 @@ pub(in crate::runner) fn run_request(
         owner,
         outputs: declared_outputs(triple),
         outputs_max_bytes: Some(outputs_cap()),
+        secrets: Vec::new(),
     }
 }
 
@@ -783,6 +788,7 @@ fn output_status_label(status: OutputStatus) -> &'static str {
         OutputStatus::NotRegular => "not_regular",
         OutputStatus::OutsideTree => "outside_tree",
         OutputStatus::Unreadable => "unreadable",
+        OutputStatus::Unknown => "unknown",
     }
 }
 
@@ -791,8 +797,11 @@ fn stage_label(stage: RunStage) -> &'static str {
         RunStage::Connecting => "connecting",
         RunStage::Waking => "waking",
         RunStage::Syncing => "syncing",
+        RunStage::Fetching => "fetching",
+        RunStage::Preparing => "preparing",
         RunStage::Toolchain => "toolchain",
         RunStage::Running => "running",
+        RunStage::Unknown => "unknown",
     }
 }
 
@@ -805,6 +814,7 @@ fn describe(outcome: &RunOutcome) -> String {
         }
         RunOutcome::Cancelled => "the build was cancelled".to_owned(),
         RunOutcome::BudgetExpired => "the build exceeded its budget".to_owned(),
+        RunOutcome::Unknown => "the build ended with an unknown outcome".to_owned(),
     }
 }
 

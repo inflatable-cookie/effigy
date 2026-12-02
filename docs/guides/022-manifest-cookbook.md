@@ -1203,3 +1203,11 @@ host. For non-local constraints Effigy exports Barge's canonical form as
 `OXIDE_PLATFORM`; for
 `local` it removes that variable from the child environment, including any
 inherited value. This controls Oxide placement independently of `run_in`.
+
+Append capability needs with `+`: `+display`, `+gpu`, `+cores=N`,
+`+memory=SIZE`, `+vram=SIZE`, and `+label=NAME`. `N` is a positive whole
+number; `SIZE` is a positive whole number followed by `m` or `g` (binary
+units). Scalar needs can appear once, while labels may repeat. For example,
+`linux-x86_64+gpu+cores=8+memory=16g` selects a Linux x86_64 target with a GPU,
+at least eight cores, and 16 GiB of memory. These suffixes work in task
+defaults, task tables, test suites, and `--platform`.

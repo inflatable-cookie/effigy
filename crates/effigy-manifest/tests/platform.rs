@@ -2,6 +2,15 @@ use effigy_manifest::TaskManifest;
 
 #[test]
 fn platform_manifest_accepts_barge_grammar_and_rejects_invalid_values() {
+    let host_with_needs = format!(
+        "{}-{}+cores=8+memory=16g",
+        if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            std::env::consts::OS
+        },
+        std::env::consts::ARCH
+    );
     for (input, expected) in [
         (
             "host",
@@ -24,6 +33,10 @@ fn platform_manifest_accepts_barge_grammar_and_rejects_invalid_values() {
         ("aarch64", "any-aarch64".into()),
         ("x86_64", "any-x86_64".into()),
         ("amd64", "any-x86_64".into()),
+        ("any+display", "any+display".into()),
+        ("linux-x86_64+gpu", "linux-x86_64+gpu".into()),
+        ("host+cores=8+memory=16g", host_with_needs),
+        ("linux+label=oxide", "linux-any+label=oxide".into()),
     ] {
         let text = format!("[task_defaults]\nplatform = '{input}'\n[tasks.a]\nrun = 'true'\n[tasks.b]\nrun = 'true'\nplatform = 'any-arm64'\n");
         let manifest: TaskManifest = toml::from_str(&text).expect("valid platform");
@@ -37,7 +50,7 @@ fn platform_manifest_accepts_barge_grammar_and_rejects_invalid_values() {
             "any-aarch64"
         );
     }
-    for invalid in ["bogus", "linux-unknown"] {
+    for invalid in ["bogus", "linux-unknown", "linux+dispaly", "any+cores=0"] {
         for text in [
             format!("[task_defaults]\nplatform = '{invalid}'"),
             format!("[tasks.a]\nrun = 'true'\nplatform = '{invalid}'"),
@@ -73,6 +86,15 @@ fn platform_step_shorthand_is_validated() {
 
 #[test]
 fn test_suite_platform_uses_barge_grammar_and_rejects_invalid_values() {
+    let host_with_needs = format!(
+        "{}-{}+cores=8+memory=16g",
+        if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            std::env::consts::OS
+        },
+        std::env::consts::ARCH
+    );
     for (input, expected) in [
         (
             "host",
@@ -95,20 +117,20 @@ fn test_suite_platform_uses_barge_grammar_and_rejects_invalid_values() {
         ("aarch64", "any-aarch64".into()),
         ("x86_64", "any-x86_64".into()),
         ("amd64", "any-x86_64".into()),
+        ("any+display", "any+display".into()),
+        ("linux-x86_64+gpu", "linux-x86_64+gpu".into()),
+        ("host+cores=8+memory=16g", host_with_needs),
+        ("linux+label=oxide", "linux-any+label=oxide".into()),
     ] {
         let text = format!("[test.suites.unit]\nrun = 'true'\nplatform = '{input}'\n");
         let manifest: TaskManifest = toml::from_str(&text).expect("valid suite platform");
         let declared = manifest.test.as_ref().expect("test config").suites["unit"]
             .platform()
             .expect("suite platform");
-        let actual = declared
-            .parse::<barge::run::PlatformConstraint>()
-            .expect("validated suite platform")
-            .to_string();
-        assert_eq!(actual, expected, "{input}");
+        assert_eq!(declared, &expected, "{input}");
     }
 
-    for invalid in ["bogus", "linux-unknown"] {
+    for invalid in ["bogus", "linux-unknown", "linux+dispaly", "any+cores=0"] {
         let text = format!("[test.suites.unit]\nrun = 'true'\nplatform = '{invalid}'\n");
         assert!(toml::from_str::<TaskManifest>(&text).is_err(), "{text}");
     }

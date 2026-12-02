@@ -500,10 +500,14 @@ mod lock_wait_flag_tests {
 }
 
 fn parse_platform(value: &str) -> Result<String, CliParseError> {
-    value
-        .parse::<barge::run::PlatformConstraint>()
-        .map(|platform| platform.to_string())
-        .map_err(|error| CliParseError::InvalidArguments(format!("invalid --platform: {error}")))
+    let requirement = barge::run::PlatformRequirement::parse(value)
+        .map_err(|error| CliParseError::InvalidArguments(format!("invalid --platform: {error}")))?;
+    let mut platform = requirement.platform.to_string();
+    if let Some((_, needs)) = value.split_once('+') {
+        platform.push('+');
+        platform.push_str(needs);
+    }
+    Ok(platform)
 }
 
 #[cfg(test)]
@@ -522,6 +526,28 @@ mod platform_tests {
             assert_eq!(remaining, ["build"]);
             assert_eq!(options.task_platform.as_deref(), Some("linux-any"));
         }
+        for (input, expected) in [
+            ("any+display", "any+display".to_owned()),
+            ("linux-x86_64+gpu", "linux-x86_64+gpu".to_owned()),
+            ("linux+label=oxide", "linux-any+label=oxide".to_owned()),
+            (
+                "host+cores=8+memory=16g",
+                format!(
+                    "{}-{}+cores=8+memory=16g",
+                    if cfg!(target_os = "macos") {
+                        "darwin"
+                    } else {
+                        std::env::consts::OS
+                    },
+                    std::env::consts::ARCH
+                ),
+            ),
+        ] {
+            let args = vec!["--platform".into(), input.into(), "build".into()];
+            let (remaining, options) = strip_global_cli_flags(args).expect("valid requirement");
+            assert_eq!(remaining, ["build"]);
+            assert_eq!(options.task_platform.as_deref(), Some(expected.as_str()));
+        }
         for (architecture, expected) in [
             ("arm64", "any-aarch64"),
             ("aarch64", "any-aarch64"),
@@ -537,6 +563,8 @@ mod platform_tests {
             vec!["--platform"],
             vec!["--platform", "bogus", "build"],
             vec!["--platform=bogus", "build"],
+            vec!["--platform", "linux+dispaly", "build"],
+            vec!["--platform=linux+cores=0", "build"],
         ] {
             assert!(strip_global_cli_flags(args.into_iter().map(str::to_owned).collect()).is_err());
         }

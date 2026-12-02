@@ -18,6 +18,7 @@ pub use lifecycle_date::ManifestLifecycleDate;
 pub mod execution_binding;
 mod loaded_catalog;
 mod manifest_section;
+mod platform;
 pub mod portfolio;
 mod qa_groups;
 mod retired_bootstrap;
@@ -35,6 +36,7 @@ pub mod user_config;
 
 pub use diagnostics::{diagnose_manifest_value, ManifestDiagnostic};
 pub use effigy_core::repo_markers::TASK_MANIFEST_FILE;
+pub use platform::ManifestTaskPlatform;
 /// Longest task `description` Effigy accepts, in characters. A description is
 /// one line of human context, not documentation: the guide and the task's own
 /// `--help` carry the detail.
@@ -359,8 +361,8 @@ impl TaskManifest {
     }
 
     /// Resolve a task's declared platform against its manifest default.
-    pub fn task_platform(&self, task: &ManifestTask) -> barge::run::PlatformConstraint {
-        parse_platform_constraint(task.platform.as_deref().or_else(|| {
+    pub fn task_platform(&self, task: &ManifestTask) -> ManifestTaskPlatform {
+        parse_platform_requirement(task.platform.as_deref().or_else(|| {
             self.task_defaults
                 .as_ref()
                 .and_then(|defaults| defaults.platform.as_deref())
@@ -1623,26 +1625,26 @@ mod task_description_validation_tests {
     }
 }
 
-/// Deserialize a platform string using Barge's grammar.
+/// Deserialize and canonicalize a platform requirement using Barge's grammar.
 pub(crate) fn deserialize_platform<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     use serde::Deserialize;
     let value = Option::<String>::deserialize(deserializer)?;
-    if let Some(ref value) = value {
-        value
-            .parse::<barge::run::PlatformConstraint>()
-            .map_err(serde::de::Error::custom)?;
-    }
-    Ok(value)
-}
-
-/// Parse a manifest platform value, using Barge's local constraint when it is omitted.
-pub fn parse_platform_constraint(value: Option<&str>) -> barge::run::PlatformConstraint {
     value
         .map(|value| {
-            value
-                .parse()
+            ManifestTaskPlatform::parse(&value)
+                .map(|platform| platform.to_string())
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
+}
+
+/// Parse a manifest platform value, using Barge's local requirement when omitted.
+pub fn parse_platform_requirement(value: Option<&str>) -> ManifestTaskPlatform {
+    value
+        .map(|value| {
+            ManifestTaskPlatform::parse(value)
                 .expect("platform was validated during deserialization")
         })
         .unwrap_or_default()

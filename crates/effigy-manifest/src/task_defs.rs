@@ -56,11 +56,15 @@ where
                 .map(toml::Value::try_into)
                 .transpose()
                 .map_err(serde::de::Error::custom)?;
-            if let Some(value) = &task.platform {
-                value
-                    .parse::<barge::run::PlatformConstraint>()
-                    .map_err(serde::de::Error::custom)?;
-            }
+            task.platform = task
+                .platform
+                .take()
+                .map(|value| {
+                    crate::ManifestTaskPlatform::parse(&value)
+                        .map(|platform| platform.to_string())
+                        .map_err(serde::de::Error::custom)
+                })
+                .transpose()?;
             task.durable = durable
                 .map(toml::Value::try_into)
                 .transpose()

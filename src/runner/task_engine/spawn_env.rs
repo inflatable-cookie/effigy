@@ -157,6 +157,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn platform_scope_keeps_need_suffixes_and_removes_local_platforms() {
+        let remote = SpawnScope::platform(Some("linux-any+gpu+cores=8".to_owned()));
+        assert_eq!(
+            platform_override(),
+            Some(Some("linux-any+gpu+cores=8".to_owned()))
+        );
+        drop(remote);
+
+        let local = SpawnScope::platform(None);
+        assert_eq!(platform_override(), Some(None));
+        drop(local);
+        assert_eq!(platform_override(), None);
+    }
+
+    #[test]
     fn the_run_deadline_caps_a_longer_step_and_a_nested_scope() {
         let origin = Instant::now();
         let deadline =

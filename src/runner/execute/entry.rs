@@ -103,13 +103,11 @@ pub(super) fn run_selected_task(
         .as_ref()
         .and_then(|options| options.task_platform.as_deref())
         .map(|value| {
-            value
-                .parse::<barge::run::PlatformConstraint>()
-                .expect("CLI platform was validated")
+            effigy_manifest::ManifestTaskPlatform::parse(value).expect("CLI platform was validated")
         })
         .unwrap_or_else(|| selection.catalog.manifest.task_platform(selection.task));
     let _platform_scope = crate::runner::task_engine::SpawnScope::platform(
-        (!matches!(platform, barge::run::PlatformConstraint::Local)).then(|| platform.to_string()),
+        (!platform.is_local()).then(|| platform.to_string()),
     );
 
     let result = super::pipeline::managed::run_managed_task(preflight, selection, run_key)
