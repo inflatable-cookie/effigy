@@ -15,6 +15,7 @@ pub struct ProjectedRunSequence {
 pub fn project_run_sequence(
     steps: &[ManifestManagedRunStep],
     context: RunSpecContext<'_>,
+    env_overrides: &std::collections::BTreeMap<String, Option<String>>,
 ) -> Result<ProjectedRunSequence, ManagedError> {
     let mut commands = Vec::<String>::with_capacity(steps.len());
     let mut timeouts = Vec::with_capacity(steps.len());
@@ -36,6 +37,16 @@ pub fn project_run_sequence(
         // (effigy#431, contract 005).
         let mut step_env = env_state.chained_env().clone();
         effigy_core::host_alias::resolve_env(&mut step_env, context.host_env_aliases);
+        for (key, value) in env_overrides {
+            match value {
+                Some(value) => {
+                    step_env.insert(key.clone(), value.clone());
+                }
+                None => {
+                    step_env.remove(key);
+                }
+            }
+        }
         // Chained keys persist in every later statement. Only those present
         // from the first statement are delivered throughout this workload.
         if commands.is_empty() {

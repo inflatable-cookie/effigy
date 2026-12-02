@@ -3,8 +3,8 @@ use std::path::Path;
 
 use crate::BuiltinError;
 use effigy_managed::run_spec::{
-    render_run_step_sequence, render_task_run_spec, resolve_run_step_env, wrap_command_with_env,
-    RunSpecContext,
+    render_run_step_sequence_with_env_overrides, render_task_run_spec, resolve_run_step_env,
+    wrap_command_with_env, RunSpecContext,
 };
 use effigy_manifest::config_sections::ManifestJsPackageManager;
 use effigy_manifest::task_runtime::ManifestRunStepEnv;
@@ -166,6 +166,7 @@ fn resolve_configured_suites(
                 &format!("{suite_ref}.setup"),
                 suite.setup(),
                 &resolved_env,
+                suite.env_file(),
                 &catalog.manifest.env,
                 target_root,
                 catalogs,
@@ -175,6 +176,7 @@ fn resolve_configured_suites(
                 &format!("{suite_ref}.teardown"),
                 suite.teardown(),
                 &resolved_env,
+                suite.env_file(),
                 &catalog.manifest.env,
                 target_root,
                 catalogs,
@@ -249,6 +251,7 @@ fn render_suite_lifecycle_sequence(
     owner_label: &str,
     steps: &[ManifestManagedRunStep],
     task_env: &BTreeMap<String, String>,
+    task_env_file: Option<&ManifestEnvFileDirective>,
     env_profiles: &BTreeMap<String, ManifestEnvEntry>,
     target_root: &Path,
     catalogs: &[LoadedCatalog],
@@ -258,12 +261,13 @@ fn render_suite_lifecycle_sequence(
         return Ok(None);
     }
 
-    let rendered = render_run_step_sequence(
+    let env_overrides = BTreeMap::from([("OXIDE_PLATFORM".to_owned(), None)]);
+    let rendered = render_run_step_sequence_with_env_overrides(
         steps,
         effigy_managed::run_spec::RunStepSequenceContext {
             owner_label,
             task_env,
-            task_env_file: None,
+            task_env_file,
             env_profiles,
             repo_root: target_root,
             bundle_root: catalogs
@@ -276,6 +280,7 @@ fn render_suite_lifecycle_sequence(
             host_env_aliases,
             resolver: &effigy_routing::resolve_task_selection,
         },
+        &env_overrides,
     )
     .map_err(BuiltinError::from)?;
     Ok(Some(wrap_command_with_env(rendered, task_env, target_root)))

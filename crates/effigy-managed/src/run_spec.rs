@@ -164,6 +164,20 @@ pub fn render_run_step_sequence<'a>(
     steps: &[ManifestManagedRunStep],
     context: RunStepSequenceContext<'a>,
 ) -> Result<String, ManagedError> {
+    render_run_step_sequence_with_env_overrides(steps, context, &BTreeMap::new())
+}
+
+/// Renders lifecycle steps after applying environment overrides to each step.
+/// `Some(value)` sets a key and `None` removes it after step env resolution.
+///
+/// # Errors
+///
+/// Returns an error when a step's command or environment cannot be resolved.
+pub fn render_run_step_sequence_with_env_overrides<'a>(
+    steps: &[ManifestManagedRunStep],
+    context: RunStepSequenceContext<'a>,
+    env_overrides: &BTreeMap<String, Option<String>>,
+) -> Result<String, ManagedError> {
     let RunStepSequenceContext {
         owner_label,
         task_env,
@@ -177,7 +191,7 @@ pub fn render_run_step_sequence<'a>(
         host_env_aliases,
         resolver,
     } = context;
-    Ok(sequence::render_run_sequence(
+    Ok(sequence::render_run_sequence_with_env_overrides(
         steps,
         RunSpecContext {
             task_name: owner_label,
@@ -196,6 +210,7 @@ pub fn render_run_step_sequence<'a>(
             depth: 1,
             resolver,
         },
+        env_overrides,
     )?
     .command)
 }

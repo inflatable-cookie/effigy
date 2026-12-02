@@ -208,12 +208,12 @@ platform = "host"
 }
 
 #[test]
-fn suite_environment_cannot_override_the_selected_platform_in_any_lifecycle_phase() {
+fn suite_and_step_environments_cannot_override_the_selected_platform() {
     let fixture = fixture("suite-platform-env", POOL_OK);
     let _env = EnvGuard::set_many(&[("OXIDE_PLATFORM", None)]);
     fs::write(
         fixture.root.join(".env.test"),
-        "OXIDE_PLATFORM=darwin-aarch64\nFROM_ENV_FILE=kept\n",
+        "OXIDE_PLATFORM=darwin-aarch64\nREVIEW_UNIQUE_FOO=found\n",
     )
     .expect("write suite env file");
     let manifest: TaskManifest = toml::from_str(
@@ -223,15 +223,15 @@ run = "printf run"
 platform = "linux"
 env_file = ".env.test"
 env = "OXIDE_PLATFORM"
-setup = ["printf setup"]
-teardown = ["printf teardown"]
+setup = [{ run = "printf setup", env = "REVIEW_UNIQUE_FOO" }]
+teardown = [{ run = "printf teardown", env = "REVIEW_UNIQUE_FOO" }]
 
 [test.suites.inline]
 run = "printf run"
 platform = "linux"
 env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_SUITE = "kept" }
-setup = ["printf setup"]
-teardown = ["printf teardown"]
+setup = [{ run = "printf setup", env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_STEP = "kept" } }]
+teardown = [{ run = "printf teardown", env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_STEP = "kept" } }]
 "#,
     )
     .expect("manifest");
@@ -275,6 +275,29 @@ teardown = ["printf teardown"]
         .as_deref()
         .unwrap_or_default()
         .contains("FROM_SUITE=kept"));
+    assert!(plan_for("rust")
+        .setup_command
+        .as_deref()
+        .unwrap_or_default()
+        .contains("REVIEW_UNIQUE_FOO=found"));
+    assert!(plan_for("rust")
+        .teardown_command
+        .as_deref()
+        .unwrap_or_default()
+        .contains("REVIEW_UNIQUE_FOO=found"));
+    for phase in [
+        plan_for("inline")
+            .setup_command
+            .as_deref()
+            .unwrap_or_default(),
+        plan_for("inline")
+            .teardown_command
+            .as_deref()
+            .unwrap_or_default(),
+    ] {
+        assert!(phase.contains("FROM_STEP=kept"));
+        assert!(!phase.contains("OXIDE_PLATFORM"));
+    }
 
     for cli_platform in ["local", "darwin-any"] {
         let mut overridden = plans.clone();

@@ -21,6 +21,14 @@ pub fn render_run_sequence(
     steps: &[ManifestManagedRunStep],
     context: RunSpecContext<'_>,
 ) -> Result<RenderedRun, ManagedError> {
+    render_run_sequence_with_env_overrides(steps, context, &BTreeMap::new())
+}
+
+pub(super) fn render_run_sequence_with_env_overrides(
+    steps: &[ManifestManagedRunStep],
+    context: RunSpecContext<'_>,
+    env_overrides: &BTreeMap<String, Option<String>>,
+) -> Result<RenderedRun, ManagedError> {
     if steps.is_empty() {
         return Err(ManagedError::task_invocation(format!(
             "task `{}` has an empty run array",
@@ -28,7 +36,7 @@ pub fn render_run_sequence(
         )));
     }
 
-    let projected = project_run_sequence(steps, context)?;
+    let projected = project_run_sequence(steps, context, env_overrides)?;
     Ok(RenderedRun {
         env: projected.env,
         command: projected
