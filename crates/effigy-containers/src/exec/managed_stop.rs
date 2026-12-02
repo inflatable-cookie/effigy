@@ -178,6 +178,13 @@ mod tests {
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
     }
 
+    /// Whether `pid` is still a live, non-zombie process. An unreaped zombie
+    /// has exited and holds nothing, but `kill -0` still succeeds on it, and
+    /// its reaping is up to the parent (an init may reap it a moment later).
+    fn live(pid: i32) -> bool {
+        state(pid as u32).is_some_and(|stat| !stat.starts_with('Z') && !stat.starts_with('X'))
+    }
+
     /// The recorded leader has exited and its group lives on: the stop must
     /// reach the group under every shell a container may run, not just bash.
     #[test]
@@ -207,11 +214,11 @@ mod tests {
                 .output()
                 .expect("run stop script");
             let deadline = Instant::now() + Duration::from_secs(5);
-            while members.iter().any(|pid| alive(*pid)) && Instant::now() < deadline {
+            while members.iter().any(|pid| live(*pid)) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
             }
             for pid in members {
-                if alive(*pid) {
+                if live(*pid) {
                     let _ = nix::sys::signal::kill(
                         nix::unistd::Pid::from_raw(*pid),
                         nix::sys::signal::Signal::SIGKILL,
@@ -224,7 +231,7 @@ mod tests {
                 String::from_utf8_lossy(&stop.stderr)
             );
             assert!(
-                members.iter().all(|pid| !alive(*pid)),
+                members.iter().all(|pid| !live(*pid)),
                 "{shell}: the group survived its stop"
             );
         }
