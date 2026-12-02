@@ -144,7 +144,7 @@ suite; otherwise a suite's `platform` overrides `[task_defaults].platform`;
 with neither configured, the suite uses `local` and clears `OXIDE_PLATFORM`.
 The accepted `<SPEC>` grammar is the same as task platform constraints,
 including `host`, bare OS or architecture names, `any`, and `local`, followed
-by optional capability needs such as `+display`, `+gpu`, `+cores=8`,
+by optional capability needs such as `+display`, `+gpu`, `+remote`, `+cores=8`,
 `+memory=16g`, `+vram=512m`, or `+label=oxide`.
 
 Focused suites can stay off the default board:

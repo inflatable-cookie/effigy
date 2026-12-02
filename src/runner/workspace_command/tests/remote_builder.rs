@@ -76,6 +76,7 @@ fn run_result(outcome: RunOutcome, outputs: Vec<OutputRecord>) -> RunResult {
         tree: TREE.into(),
         toolchain: None,
         command: Vec::new(),
+        cwd: None,
         started_ms: 1,
         finished_ms: 2,
         waking_ms: None,

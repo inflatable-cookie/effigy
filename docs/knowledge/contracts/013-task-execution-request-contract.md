@@ -106,7 +106,7 @@ Rules:
 
 A task platform requirement is separate from this route. The CLI override wins
 over the selected task and its manifest default; omission is local. Barge parses
-the platform and optional `+display`, `+gpu`, `+cores=N`, `+memory=SIZE`,
+the platform and optional `+display`, `+gpu`, `+remote`, `+cores=N`, `+memory=SIZE`,
 `+vram=SIZE`, and `+label=NAME` needs, resolving host components at invocation.
 Child workloads get the canonical `OXIDE_PLATFORM`, or have that variable
 removed for local.

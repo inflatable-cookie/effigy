@@ -1204,7 +1204,7 @@ host. For non-local constraints Effigy exports Barge's canonical form as
 `local` it removes that variable from the child environment, including any
 inherited value. This controls Oxide placement independently of `run_in`.
 
-Append capability needs with `+`: `+display`, `+gpu`, `+cores=N`,
+Append capability needs with `+`: `+display`, `+gpu`, `+remote`, `+cores=N`,
 `+memory=SIZE`, `+vram=SIZE`, and `+label=NAME`. `N` is a positive whole
 number; `SIZE` is a positive whole number followed by `m` or `g` (binary
 units). Scalar needs can appear once, while labels may repeat. For example,
