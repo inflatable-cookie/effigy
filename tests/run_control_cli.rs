@@ -1852,3 +1852,19 @@ fn retired_v015_switches_refuse_with_one_actionable_message() {
         "{message}"
     );
 }
+
+#[test]
+fn unknown_field_warns_in_tasks_json() {
+    let fixture = Fixture::new();
+    let manifest = fixture.repo.join("effigy.toml");
+    let mut source = fs::read_to_string(&manifest).expect("manifest");
+    source.push_str("\n[tasks.future]\nrun = 'true'\nfuture_hint = true\n");
+    fs::write(manifest, source).expect("write manifest");
+    let output = fixture.run(&["--json", "tasks"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
+    assert!(
+        json["warnings"].to_string().contains("future_hint"),
+        "{json}"
+    );
+}

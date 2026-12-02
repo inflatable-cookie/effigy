@@ -30,7 +30,9 @@ impl crate::ingress::ManifestInput {
         self.retired_config
             .merge(crate::retired_sections::strip(&mut self.value));
         reject_retired_keys(&self.value).map_err(serde::de::Error::custom)?;
+        let unknown_fields = crate::unknown_fields::strip(&mut self.value);
         let mut manifest = TaskManifest::deserialize(self.value)?;
+        manifest.unknown_task_fields = unknown_fields;
         // Keep legacy delays and use the existing once-per-manifest notice.
         let retired_timers = manifest.retired_start_after_entries();
         if !retired_timers.is_empty() {
@@ -152,7 +154,14 @@ fn reject_retired_keys(value: &Value) -> Result<(), String> {
         ));
     }
     if let Some(tasks) = root.get("tasks").and_then(Value::as_table) {
-        for task in tasks.values() {
+        for (name, task) in tasks {
+            if let Some(table) = task.as_table() {
+                for key in ["depends_on", "retry", "retry_delay_ms", "fail_fast"] {
+                    if table.contains_key(key) {
+                        return Err(format!("`tasks.{name}.{key}` was removed in v0.15: sequences run in declaration order and stop on the first failed step. Delete `{key}`; use separate tasks or the tool's own retry policy when needed"));
+                    }
+                }
+            }
             reject_draft_in_task(task)?;
         }
     }
@@ -186,6 +195,7 @@ fn reject_draft_in_task(value: &Value) -> Result<(), String> {
             }
         }
         Value::Table(body) => {
+            reject_draft_in_step(value)?;
             if let Some(run) = body.get("run") {
                 match run {
                     Value::Array(steps) => {

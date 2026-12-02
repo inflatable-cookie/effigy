@@ -1,4 +1,4 @@
-//! The published schema and the loader agree about real documents.
+//! The published schema remains strict where the runtime accepts future task fields.
 
 use std::path::Path;
 
@@ -272,8 +272,6 @@ fn the_schema_refuses_what_the_loader_refuses() {
     for text in [
         "not_a_table = 1",
         "[catalog]\nunknown = 1",
-        "[tasks.a]\nunknown = 1",
-        "[tasks]\na = { task = \"b\", unknown = 1 }",
         "[tasks]\na = [{ run = \"true\", visibility = \"public\" }]",
         "[tasks]\na = { run = \"true\", visibility = \"private\" }",
         "[drafts.a]\nrun = \"true\"",
@@ -310,6 +308,24 @@ fn the_schema_refuses_what_the_loader_refuses() {
         assert!(
             !schema_errors(&schema, &document).is_empty(),
             "schema accepted:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn unknown_task_fields_load_but_remain_schema_errors() {
+    let schema = published();
+    for text in [
+        "[task_defaults]\nunknown = 1",
+        "[tasks.a]\nrun = 'true'\nunknown = 1",
+        "[tasks]\na = { task = 'b', unknown = 1 }",
+        "[test.suites.a]\nrun = 'true'\nunknown = 1",
+    ] {
+        let document = document(text);
+        loader_result(&document).expect("runtime accepts unknown field");
+        assert!(
+            !schema_errors(&schema, &document).is_empty(),
+            "schema accepted: {text}"
         );
     }
 }

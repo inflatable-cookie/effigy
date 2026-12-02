@@ -30,6 +30,7 @@ pub mod sources;
 mod task_defs;
 pub mod task_runtime;
 mod test_config;
+mod unknown_fields;
 pub mod user_config;
 
 pub use diagnostics::{diagnose_manifest_value, ManifestDiagnostic};
@@ -114,6 +115,7 @@ use test_config::ManifestTestConfig;
 pub use test_config::{
     ManifestCargoEnvMatchMode, ManifestTestSuite, ManifestTestSuiteTeardownPolicy,
 };
+pub use unknown_fields::UnknownManifestField;
 pub use user_config::{
     load_user_config, load_user_config_from, save_user_config, save_user_config_to,
     user_config_path, with_test_user_config_home, LibraryMount, UserBundleConfig, UserConfig,
@@ -221,6 +223,9 @@ pub struct TaskManifest {
     /// notice once per run.
     #[serde(skip)]
     pub retired_config: RetiredConfigDeclaration,
+    /// Fields ignored for forward compatibility during manifest loading.
+    #[serde(skip)]
+    pub unknown_task_fields: Vec<UnknownManifestField>,
     /// Pinned extra sources acquired beside this checkout (contract 020).
     /// Declared as `[sources.<name>]`; replaces the removed
     /// `[bootstrap].children`.

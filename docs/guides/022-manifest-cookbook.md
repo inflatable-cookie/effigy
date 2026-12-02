@@ -152,6 +152,8 @@ section = "Vision Artifacts"
 Use this when one `effigy.toml` has become a dumping ground and the better fix
 is separation by concern instead of more comments or wrapper scripts.
 
+Unknown fields in `[task_defaults]`, `[tasks.<name>]`, and `[test.suites.<name>]` are ignored with a warning during normal runs, so older Effigy versions can read additive hints. `effigy doctor` reports them as errors to catch misspellings. For behavior that requires a newer version, set `[manifest].minimum_effigy_version` instead of relying on an ignored field. Other manifest sections remain strict.
+
 Composition rules:
 - `effigy.toml` stays the canonical entrypoint.
 - included paths are resolved relative to the file that declares them.
