@@ -263,6 +263,7 @@ fn each_suite_and_its_lifecycle_gets_its_own_platform() {
         BuiltinTargetRuntime::Host,
     );
     local.name = "local".to_owned();
+    local.platform = "local+gpu".to_owned();
     local
         .env
         .insert("OXIDE_PLATFORM".to_owned(), "darwin-aarch64".to_owned());
@@ -281,7 +282,7 @@ fn each_suite_and_its_lifecycle_gets_its_own_platform() {
     assert_eq!(
         std::fs::read_to_string(&local_seen).expect("local platform observation"),
         "unset\nunset\nunset\n",
-        "local explicitly clears inherited or suite-declared placement for setup, run, and teardown"
+        "a suffixed local requirement clears inherited or suite-declared placement for setup, run, and teardown"
     );
 }
 

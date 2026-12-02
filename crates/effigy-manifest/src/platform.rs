@@ -61,7 +61,7 @@ fn format_size(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
 
-    if bytes % GIB == 0 {
+    if bytes.is_multiple_of(GIB) {
         format!("{}g", bytes / GIB)
     } else {
         format!("{}m", bytes / MIB)
