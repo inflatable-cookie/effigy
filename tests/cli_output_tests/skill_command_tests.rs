@@ -1440,7 +1440,10 @@ fn skill_stdio_passthrough_suppresses_scratch_retention_warning() {
     let retained_count = std::fs::read_dir(&retained)
         .expect("configured scratch root was used")
         .count();
-    assert!(retained_count > 0, "failed runs retain scratch under the configured root");
+    assert!(
+        retained_count > 0,
+        "failed runs retain scratch under the configured root"
+    );
     std::fs::remove_dir_all(&root).expect("remove passthrough scratch fixture");
 }
 

@@ -35,13 +35,13 @@ use crate::runner::task_engine::{
 };
 use crate::runner::task_secrets::{redact_task_secret_values, resolve_standard_task_secrets};
 use effigy_containers::{load_container_policy, ContainerAction, ContainerComposeInvocationPlan};
-use effigy_execution::ExecutionOutputMode;
 use effigy_env::resolver::ResolvedEnv;
 use effigy_env::schema_support::{
     resolve_catalog_env_schema_with as shared_resolve_env_schema, SchemaSupportConfig,
     SchemaSupportError,
 };
 use effigy_env::secret::SecretString;
+use effigy_execution::ExecutionOutputMode;
 use effigy_kernel::outcome::WorkloadOutcome;
 use effigy_manifest::{ManifestManagedRun, ManifestTaskRunIn, TaskSelection};
 use effigy_runtime_plan::{RuntimeActivationPlan, RuntimeActivationRoute};
