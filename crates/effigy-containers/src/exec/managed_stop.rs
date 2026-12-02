@@ -118,9 +118,6 @@ pub fn end_owned_container_process_group(
 /// busybox read `--` after `-SIG` as an illegal pid, which would otherwise
 /// fall through to the leader alone and leave the group running.
 const GROUP_STOP_SCRIPT: &str = r#"
-signal() {
-  kill -"$1" -- -@PGID@ 2>/dev/null || kill -"$1" -@PGID@ 2>/dev/null || kill -"$1" @PGID@ 2>/dev/null
-}
 observe() {
   if [ -r /proc/self/stat ]; then
     for d in /proc/[0-9]*; do
@@ -153,10 +150,10 @@ check() {
   esac
 }
 check
-signal TERM || true
+kill -TERM -- -@PGID@ 2>/dev/null || kill -TERM -@PGID@ 2>/dev/null || kill -TERM @PGID@ 2>/dev/null || true
 i=0
 while [ "$i" -lt 12 ]; do sleep 0.25; check; i=$((i+1)); done
-signal KILL || true
+kill -KILL -- -@PGID@ 2>/dev/null || kill -KILL -@PGID@ 2>/dev/null || kill -KILL @PGID@ 2>/dev/null || true
 i=0
 while [ "$i" -lt 12 ]; do sleep 0.25; check; i=$((i+1)); done
 printf '%s\n' 'managed exec group @PGID@ survived termination' >&2
