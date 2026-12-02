@@ -6,6 +6,24 @@ During v0.x, MINOR bumps may include breaking changes.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-02
+
+### Added
+- Release `prepare` now supports nested Cargo workspace `Cargo.lock` sync (such as `engine/Cargo.lock` without a root `Cargo.toml`) and root or nested `package-lock.json` entries in `[release].sync_files` (updating top-level `version` and npm lockfile v2/v3 `packages[""].version` while preserving formatting), and cleanly rolls back `prepare` file mutations and staged index entries on pre-commit failure while verifying any remaining dirty residuals.
+- Tasks can declare platform constraints through manifest defaults, per-task settings, or `--platform`; Effigy resolves host components and manages `OXIDE_PLATFORM` for child workloads. Bare architecture aliases are supported: `arm64`/`aarch64` select the canonical `any-aarch64`, and `x86_64`/`amd64` select `any-x86_64`.
+- Built-in test suites can declare per-suite Oxide platform constraints with the same grammar and precedence as tasks.
+
+### Changed
+- Unknown fields in task defaults, task tables, and test suite tables now warn and are ignored during normal runs for forward compatibility. `effigy doctor` reports them as errors, and manifests can require newer behavior with `minimum_effigy_version`.
+
+### Removed
+- Removed the unused managed host listener report file and generation environment variables.
+
+### Fixed
+- Foreground tasks now run inside macOS Seatbelt sandboxes, such as Claude Code's, that refuse the kernel boot session UUID. Effigy previously stopped every such run with `foreground owner identity unavailable`. When the session UUID is refused with a permission error, the boot identity now falls back to PID 1's start time, a value that stays fixed for the life of `launchd`. Unsandboxed runs and persisted UUID records are unchanged, and a sandboxed identity is never compared with an unsandboxed one as the same boot or a different boot, so cross-boot cleanup and deadlines stay refused rather than guessed.
+- Managed `health_wait` probes now reach routes through the private gateway a run selects with `EFFIGY_GATEWAY_PRIVATE_STATE_ROOT`. The probe connects to that gateway's verified HTTP or HTTPS listener while keeping the route's host for the `Host` header and TLS SNI, so it no longer resolves the name to the shared operator gateway and waits out its budget. Shared-gateway readiness is unchanged, and a selected private gateway with no verified listener fails the wait with an actionable error instead of probing the operator gateway.
+- Stopping a managed workspace no longer fails when its exec groups have already exited. Their processes stayed as zombies under the workspace's PID 1 (such as `sleep infinity`), which never reaps them, and the stop counted them as live, so the environment kept its hold and `container up` could not restart the stack on its retained volumes. The stop now counts only live members, leaves a group that cannot be observed in custody, and never signals a group it has already proven gone.
+
 ## [0.16.0] - 2026-12-01
 
 ### Added

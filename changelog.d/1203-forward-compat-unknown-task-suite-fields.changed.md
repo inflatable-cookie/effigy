@@ -1,1 +1,0 @@
-Unknown fields in task defaults, task tables, and test suite tables now warn and are ignored during normal runs for forward compatibility. `effigy doctor` reports them as errors, and manifests can require newer behavior with `minimum_effigy_version`.
