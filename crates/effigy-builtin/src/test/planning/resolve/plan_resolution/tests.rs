@@ -227,7 +227,7 @@ setup = [{ run = "printf setup", env = "REVIEW_UNIQUE_FOO" }]
 teardown = [{ run = "printf teardown", env = "REVIEW_UNIQUE_FOO" }]
 
 [test.suites.inline]
-run = "printf run"
+run = [{ run = "printf run", env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_RUN = "kept" } }]
 platform = "linux"
 env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_SUITE = "kept" }
 setup = [{ run = "printf setup", env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_STEP = "kept" } }]
@@ -275,6 +275,8 @@ teardown = [{ run = "printf teardown", env = { OXIDE_PLATFORM = "darwin-aarch64"
         .as_deref()
         .unwrap_or_default()
         .contains("FROM_SUITE=kept"));
+    assert!(plan_for("inline").command.contains("FROM_RUN=kept"));
+    assert!(!plan_for("inline").command.contains("OXIDE_PLATFORM"));
     assert!(plan_for("rust")
         .setup_command
         .as_deref()
@@ -304,6 +306,11 @@ teardown = [{ run = "printf teardown", env = { OXIDE_PLATFORM = "darwin-aarch64"
         apply_cli_platform_override(&mut overridden, Some(cli_platform));
         for plan in &overridden {
             assert_eq!(plan.platform, cli_platform, "suite={}", plan.suite);
+            assert!(
+                !plan.command.contains("OXIDE_PLATFORM"),
+                "suite={}",
+                plan.suite
+            );
             assert!(
                 !plan.env.contains_key("OXIDE_PLATFORM"),
                 "suite={}",

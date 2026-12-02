@@ -3,8 +3,8 @@ use std::path::Path;
 
 use crate::BuiltinError;
 use effigy_managed::run_spec::{
-    render_run_step_sequence_with_env_overrides, render_task_run_spec, resolve_run_step_env,
-    wrap_command_with_env, RunSpecContext,
+    render_run_step_sequence_with_env_overrides, resolve_run_step_env,
+    resolve_task_run_spec_with_env_overrides, wrap_command_with_env, RunSpecContext,
 };
 use effigy_manifest::config_sections::ManifestJsPackageManager;
 use effigy_manifest::task_runtime::ManifestRunStepEnv;
@@ -220,7 +220,8 @@ fn render_suite_run(
         .managed_run()
         .expect("configured suite has a managed run");
     let empty_env = BTreeMap::new();
-    render_task_run_spec(
+    let env_overrides = BTreeMap::from([("OXIDE_PLATFORM".to_owned(), None)]);
+    resolve_task_run_spec_with_env_overrides(
         run,
         RunSpecContext {
             task_name: suite_ref,
@@ -242,7 +243,9 @@ fn render_suite_run(
             depth: 0,
             resolver: &effigy_routing::resolve_task_selection,
         },
+        &env_overrides,
     )
+    .map(|rendered| rendered.command)
     .map_err(Into::into)
 }
 

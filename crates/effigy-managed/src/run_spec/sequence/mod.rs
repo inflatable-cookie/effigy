@@ -17,13 +17,6 @@ mod projection;
 
 pub use env_resolution::StepEnvAccumulator;
 
-pub fn render_run_sequence(
-    steps: &[ManifestManagedRunStep],
-    context: RunSpecContext<'_>,
-) -> Result<RenderedRun, ManagedError> {
-    render_run_sequence_with_env_overrides(steps, context, &BTreeMap::new())
-}
-
 pub(super) fn render_run_sequence_with_env_overrides(
     steps: &[ManifestManagedRunStep],
     context: RunSpecContext<'_>,

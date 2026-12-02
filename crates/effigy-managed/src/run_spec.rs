@@ -75,6 +75,20 @@ pub fn resolve_task_run_spec(
     run: &ManifestManagedRun,
     context: RunSpecContext<'_>,
 ) -> Result<RenderedRun, ManagedError> {
+    resolve_task_run_spec_with_env_overrides(run, context, &BTreeMap::new())
+}
+
+/// Resolves a run spec after applying environment overrides to each step.
+/// `Some(value)` sets a key and `None` removes it after step env resolution.
+///
+/// # Errors
+///
+/// Returns an error when a step's command or environment cannot be resolved.
+pub fn resolve_task_run_spec_with_env_overrides(
+    run: &ManifestManagedRun,
+    context: RunSpecContext<'_>,
+    env_overrides: &BTreeMap<String, Option<String>>,
+) -> Result<RenderedRun, ManagedError> {
     if context.depth > 12 {
         return Err(ManagedError::task_invocation(format!(
             "task `{}` run expansion exceeded maximum nested task references (12)",
@@ -83,9 +97,11 @@ pub fn resolve_task_run_spec(
     }
     match run {
         ManifestManagedRun::Command(command) => Ok(render_task_command(command, context)),
-        ManifestManagedRun::Sequence(steps) => {
-            sequence::render_run_sequence(steps, context.with_depth(context.depth + 1))
-        }
+        ManifestManagedRun::Sequence(steps) => sequence::render_run_sequence_with_env_overrides(
+            steps,
+            context.with_depth(context.depth + 1),
+            env_overrides,
+        ),
     }
 }
 
