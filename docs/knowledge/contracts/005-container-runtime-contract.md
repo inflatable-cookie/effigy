@@ -2825,8 +2825,11 @@ waits, sweeps, then refuses before any apply, naming the active worker leases
 (project, resolved worktree or checkout owner, and ended reason when retained)
 in both the wait notice and the refusal.
 
-When Barge run targets are configured, the Linux workspace artifact builder
-resolves its target with the checkout-scoped Compose project. With no declared
+Builder placement is Barge's run layer. The Linux workspace artifact builder
+reads the declared run targets through `Barge::run_targets()`, which returns
+`None` only when `run-targets.json` is absent, and resolves its target with
+`Barge::run_resolve`; Effigy does not parse that file. It resolves its target
+with the checkout-scoped Compose project. With no declared
 remote machine, or with no Git identity to reproduce (no `origin` or no HEAD),
 it resolves `local_only`. A matching Linux host builds natively in private
 scratch; otherwise the supported local container is the managed

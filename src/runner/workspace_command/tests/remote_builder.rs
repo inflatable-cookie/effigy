@@ -115,12 +115,15 @@ fn request() -> RunRequest {
 }
 
 /// A transport whose answers the test scripts. `served` is what a fetch writes
-/// for each declared index, which a test may make disagree with its record.
-/// `on_fetch` runs before each fetch, so a test can change the world mid-transfer.
+/// for each declared output, in declaration order. `refuse_fetch` makes the
+/// transport refuse a transfer the way Barge does when bytes do not match the
+/// run record. `on_fetch` runs before each fetch, so a test can change the world
+/// mid-transfer.
 #[derive(Default)]
 struct FakeRemote {
     outcome: RefCell<Option<Result<RunResult, String>>>,
     served: Vec<Vec<u8>>,
+    refuse_fetch: Cell<bool>,
     on_fetch: Option<Box<dyn Fn()>>,
     return_failures: Cell<u32>,
     requests: RefCell<Vec<RunRequest>>,
@@ -157,13 +160,20 @@ impl RemoteTransport for FakeRemote {
         output: OutputSelector<'_>,
         dest: &Path,
     ) -> Result<FetchedOutput, String> {
-        let OutputSelector::Index(index) = output else {
-            panic!("declared outputs are fetched by index");
+        let OutputSelector::Path(path) = output else {
+            panic!("remote builds fetch declared outputs by path");
         };
         if let Some(on_fetch) = &self.on_fetch {
             on_fetch();
         }
         self.fetches.set(self.fetches.get() + 1);
+        if self.refuse_fetch.get() {
+            return Err("remote output does not match its recorded digest".to_owned());
+        }
+        let index = declared_outputs(TRIPLE)
+            .iter()
+            .position(|spec| spec.path == path)
+            .expect("a declared output");
         let bytes = self.served[index].clone();
         std::fs::write(dest, &bytes).map_err(|error| error.to_string())?;
         Ok(FetchedOutput {
@@ -306,10 +316,10 @@ fn workspace_command_remote_build_publishes_verified_outputs_and_returns_the_lea
 }
 
 #[test]
-fn workspace_command_remote_build_digest_mismatch_fails_closed_and_keeps_the_prior_artifact() {
-    let mut fake = successful_fake();
-    // The record names the real bytes; the fetch serves different ones.
-    fake.served[0] = b"tampered binary".to_vec();
+fn workspace_command_remote_build_refused_transfer_fails_closed_and_keeps_the_prior_artifact() {
+    // Barge refuses the transfer because the bytes do not match the record.
+    let fake = successful_fake();
+    fake.refuse_fetch.set(true);
     let checkout = tempfile::tempdir().unwrap();
     let staging = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(published_dir(checkout.path())).unwrap();
@@ -320,7 +330,7 @@ fn workspace_command_remote_build_digest_mismatch_fails_closed_and_keeps_the_pri
     assert!(
         error
             .to_string()
-            .contains("did not match its recorded size and digest"),
+            .contains("does not match its recorded digest"),
         "{error}"
     );
     assert!(error.to_string().contains(MACHINE), "{error}");

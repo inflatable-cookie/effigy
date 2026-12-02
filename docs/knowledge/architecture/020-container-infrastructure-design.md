@@ -789,3 +789,7 @@ Release and provider export remain separate surfaces.
   operations have distinct lifecycle owners.
 - Service and domain names are explicit. No framework detection or
   provider deployment assumption follows from a local catalog declaration.
+- Linux workspace artifact builder placement, remote run, source sync and
+  output collection belong to Barge's run layer (`run_targets`, `run_resolve`,
+  `run_remote`, output records). Effigy keeps its CLI, artifact paths, publish
+  gate and source-closure packaging.
