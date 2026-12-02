@@ -29,6 +29,7 @@ use std::time::Duration;
 use barge::run::{
     Capabilities, Fallback, LogRef, MachineLease, OutputRecord, OutputSpec, OutputStatus,
     PlatformConstraint, RunOutcome, RunOwner, RunRequest, RunResult, RunSource, RunStage,
+    RunTargetsView,
 };
 use barge::Barge;
 use barge_machine::{FetchedOutput, OutputSelector, RunEvent};
@@ -36,7 +37,6 @@ use effigy_containers::{
     ARTIFACT_BINARY_CAP_BYTES, ARTIFACT_RECEIPT_CAP_BYTES, ARTIFACT_SIDECAR_CAP_BYTES,
 };
 use effigy_core::git_exec::{git_capture, git_spawn_piped};
-use effigy_core::git_source::sha256_hex;
 
 use crate::runner::error::RunnerError;
 
@@ -75,19 +75,11 @@ pub(in crate::runner) struct RemotePlacement {
     pub(in crate::runner) source: GitSource,
 }
 
-/// Whether `run-targets.json` declares at least one remote machine. Only then
-/// does a build consider remote placement at all.
-pub(in crate::runner) fn remote_targets_declared(targets: &Path) -> Result<bool, RunnerError> {
-    let text = std::fs::read_to_string(targets).map_err(|error| {
-        RunnerError::task_invocation(format!("cannot read Barge run targets: {error}"))
-    })?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
-        RunnerError::task_invocation(format!("cannot parse Barge run targets: {error}"))
-    })?;
-    Ok(value
-        .get("remote")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|remote| !remote.is_empty()))
+/// Whether the run targets declare at least one remote machine. Only then does a
+/// build consider remote placement at all. A declared machine Barge cannot read
+/// still counts: it is a remote the operator asked for, and Barge reports it.
+pub(in crate::runner) fn remote_targets_declared(targets: &RunTargetsView) -> bool {
+    !targets.remote_targets().is_empty() || !targets.skipped_remote_targets().is_empty()
 }
 
 /// The checkout's Git identity, or `None` when it has no `origin` or no HEAD to
@@ -649,7 +641,10 @@ pub(in crate::runner) fn execute<T: RemoteTransport>(
         RunOutcome::Exited { code: 0 } => {}
         // Only a failure before the command started is an infrastructure fact
         // that another placement may retry. Anything later is not.
-        RunOutcome::Infrastructure { stage: at, reason } if *at != RunStage::Running => {
+        // An unrecognized stage is not a confirmed pre-start failure, so it fails closed.
+        RunOutcome::Infrastructure { stage: at, reason }
+            if !matches!(at, RunStage::Running | RunStage::Unknown) =>
+        {
             return Ok(Settled::FallBackLocal {
                 reason: format!(
                     "`{machine}` did not start the build ({}): {reason}",
@@ -688,25 +683,25 @@ pub(in crate::runner) fn execute<T: RemoteTransport>(
     // Every record is checked before any output is fetched, so one refused
     // record never leaves a partial set of fetched files behind.
     let mut planned = Vec::with_capacity(specs.len());
-    for (index, (spec, record)) in specs.iter().zip(&result.outputs).enumerate() {
-        let (Some(bytes), Some(digest), true) = (
-            record.bytes,
-            record.sha256.as_deref(),
-            record.path == spec.path && record.status == OutputStatus::Collected,
-        ) else {
-            return Err(refused_record(machine, &result, spec, record));
-        };
-        if bytes > spec.max_bytes {
+    for (spec, record) in specs.iter().zip(&result.outputs) {
+        let within_cap = record.bytes.is_some_and(|bytes| bytes <= spec.max_bytes);
+        if !(within_cap
+            && record.sha256.is_some()
+            && record.path == spec.path
+            && record.status == OutputStatus::Collected)
+        {
             return Err(refused_record(machine, &result, spec, record));
         }
-        planned.push((index, spec.path.as_str(), bytes, bare_digest(digest)));
+        planned.push(spec.path.as_str());
     }
     let mut collected = Vec::with_capacity(planned.len());
-    for (index, path, bytes, expected) in planned {
+    for path in planned {
         let name = path.rsplit('/').next().unwrap_or(path);
         let dest = staging.join(name);
-        let fetched = transport
-            .fetch(&result.log, OutputSelector::Index(index), &dest)
+        // Barge checks the transferred bytes against this output's recorded size
+        // and digest, and places the file only once they match.
+        transport
+            .fetch(&result.log, OutputSelector::Path(path), &dest)
             .map_err(|error| {
                 fail(
                     machine,
@@ -723,20 +718,6 @@ pub(in crate::runner) fn execute<T: RemoteTransport>(
                 &format!("cannot read `{name}`: {error}"),
             )
         })?;
-        if fetched.bytes != bytes
-            || contents.len() as u64 != bytes
-            || bare_digest(&fetched.sha256) != expected
-            || sha256_hex(&contents) != expected
-        {
-            return Err(fail(
-                machine,
-                "output verification",
-                Some(&result.log),
-                &format!(
-                    "`{name}` did not match its recorded size and digest; nothing was published"
-                ),
-            ));
-        }
         collected.push(contents);
     }
     // The transfer can run for a long time. The source, host identity and
@@ -774,10 +755,6 @@ pub(in crate::runner) fn execute<T: RemoteTransport>(
     )?;
     eprintln!("[info] Linux workspace artifact built on `{machine}` and published");
     Ok(Settled::Published)
-}
-
-fn bare_digest(digest: &str) -> &str {
-    digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
 fn output_status_label(status: OutputStatus) -> &'static str {

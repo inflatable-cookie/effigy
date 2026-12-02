@@ -171,15 +171,17 @@ fn resolve_builder_with_runtime(
     let Some(barge) = open_wired_barge()? else {
         return Ok(None);
     };
-    let targets = barge.state_dir().join("run-targets.json");
-    if !targets.try_exists().map_err(|error| {
-        RunnerError::task_invocation(format!("cannot inspect Barge run targets: {error}"))
-    })? {
+    // Barge reads run-targets.json; `None` means this account declares no run
+    // targets, so there is no placement to consult and the local builder runs.
+    let Some(targets) = barge.run_targets().map_err(|error| {
+        RunnerError::task_invocation(format!("cannot read Barge run targets: {error}"))
+    })?
+    else {
         return Ok(None);
-    }
+    };
     let checkout = effigy_core::worktree_scope::checkout_root(&policy.repo_root);
     // Git work is only worth doing when a remote machine could take the build.
-    let remote = if allow_remote && remote_build::remote_targets_declared(&targets)? {
+    let remote = if allow_remote && remote_build::remote_targets_declared(&targets) {
         remote_build::git_source(&checkout)?
     } else {
         None

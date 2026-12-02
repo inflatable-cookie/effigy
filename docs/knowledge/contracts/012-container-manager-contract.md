@@ -212,9 +212,13 @@ make a refused artifact current.
 
 ### Remote Linux workspace artifact placement
 
-When `run-targets.json` declares a remote machine and the checkout has an
-`origin` and a HEAD, the Linux workspace artifact builder resolves
+When the run targets from `Barge::run_targets()` declare a remote machine and the
+checkout has an `origin` and a HEAD, the Linux workspace artifact builder resolves
 `local_allowed`. A matching remote machine with a free slot builds the artifact.
+Barge's run layer places the build and carries the run: source sync, the
+remote command, and output collection with its records. Effigy still packages
+the source closure (`git_source`, its tree and its patch), because that closure
+is Effigy's authorization policy and Barge takes the tree and patch as inputs.
 The request names the checkout's `origin`, its base commit, and the expected
 tree of the authorized source closure: the same tracked regular files, at their
 working-tree bytes, that the source digest covers, with submodules at their
@@ -225,8 +229,10 @@ path repeats its committed content, which the base history carries to the
 machine as it always does; the patch adds no content beyond that history. The machine runs the same builder
 script in a private `.effigy-remote-build` tree inside its work tree. The three
 roles (`effigy`, `effigy.receipt`, `effigy.active-version`) are declared outputs
-with the same caps as the local producer. The host verifies each one against the
-size and SHA-256 the machine recorded. It then rechecks the checkout's source
+with the same caps as the local producer. Each one is fetched by its declared
+path. Barge's output fetch checks the transferred bytes against the size and
+SHA-256 the run recorded and places the file only once they match. Effigy then
+rechecks the checkout's source
 closure, its host identity and the interruption flag, both after the transfer
 and before the atomic publish that the native and container builds use. A
 mismatched, missing, over-cap, unverifiable, changed or interrupted build leaves

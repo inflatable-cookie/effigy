@@ -44,8 +44,8 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-barge = { git = "https://github.com/inflatable-cookie/barge", rev = "0aaa8ccb4e85f77ace4034eb57fda89f6144fd89" }
-barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "0aaa8ccb4e85f77ace4034eb57fda89f6144fd89" }
+barge = { git = "https://github.com/inflatable-cookie/barge", rev = "960814e520eb9d9555dbaa281e9a0cb7b718375a" }
+barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "960814e520eb9d9555dbaa281e9a0cb7b718375a" }
 
 [workspace.lints]
 
