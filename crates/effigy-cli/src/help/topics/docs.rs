@@ -91,7 +91,7 @@ const DOCS_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
         "effigy docs check headings docs/guides/024-ci-and-automation-recipes.md --require-heading \"## Vision Alignment\"",
         "effigy docs check paths README.md docs/README.md docs/knowledge/README.md",
         "effigy docs check contains docs/notes/README.md --require \"Vision Target Delta\"",
-        "effigy docs check forbidden AGENTS.md external/setup-effigy/README.md --forbid \"--repo .\"",
+        "effigy docs check forbidden AGENTS.md docs/README.md --forbid \"--repo .\"",
         "effigy docs check json-examples --file docs/guides/026-json-payload-examples.md --section \"Completion Candidates\"",
         "effigy docs check index --dir docs/notes --index docs/notes/README.md",
         "effigy docs check index --policy-index vision",

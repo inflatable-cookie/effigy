@@ -22,7 +22,7 @@ admin = "acme-admin"
 api = "acme-api"
 
 [deploy.providers.render]
-source = { type = "path", dir = "../../external/providers/render" }
+source = { type = "git", url = "git@github.com:inflatable-cookie/effigy-provider-render.git", ref = "main" }
 
 [deploy.uat]
 state = "uat"

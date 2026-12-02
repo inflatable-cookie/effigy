@@ -246,16 +246,8 @@ fn allowed_first_party_process_script(relative: &str, contents: &str) -> bool {
         "scripts/check-release-smoke.rhai" => {
             contents.contains("process::run(program, process_args)")
         }
-        "crates/effigy-manifest/tests/fixtures/workspace-app-bundle/scripts/dev/ui-setup.rhai"
-        | "external/bundles/workspace-app/scripts/dev/ui-setup.rhai"
-        | "external/bundles/underlay/scripts/dev/ui-setup.rhai" => {
+        "crates/effigy-manifest/tests/fixtures/workspace-app-bundle/scripts/dev/ui-setup.rhai" => {
             contents.contains("process::stream(\"sh\", [\"-lc\", shell])")
-        }
-        "external/providers/render/scripts/apply.rhai"
-        | "external/providers/render/scripts/preflight.rhai"
-        | "external/providers/render/scripts/status.rhai" => {
-            contents.contains("process::run(\"curl\",")
-                && contents.contains("process::run(\"curl\", [\"--version\"])")
         }
         "scripts/build-local-bin.rhai" => {
             contents.contains("process::stream(program, process_args, options)")
