@@ -143,7 +143,7 @@ platform = "linux"
 
 [test.suites.rust]
 run = "printf rust"
-platform = "arm64"
+platform = "arm64+gpu"
 
 [test.suites.js]
 run = "printf js"
@@ -171,7 +171,11 @@ platform = "host"
             .as_str()
     };
 
-    assert_eq!(platform("rust"), "any-aarch64", "suite overrides defaults");
+    assert_eq!(
+        platform("rust"),
+        "any-aarch64+gpu",
+        "suite override retains needs"
+    );
     assert_eq!(platform("js"), "linux-any", "task default applies");
     assert_eq!(platform("local"), "local", "suite can select local");
     assert_eq!(
@@ -193,6 +197,11 @@ platform = "host"
         plans.iter().all(|plan| plan.platform == "darwin-any"),
         "CLI platform replaces each suite's resolved value: {plans:?}"
     );
+
+    apply_cli_platform_override(&mut plans, Some("linux+label=oxide+display+memory=1024m"));
+    assert!(plans
+        .iter()
+        .all(|plan| plan.platform == "linux-any+display+memory=1g+label=oxide"));
 
     let no_default =
         toml::from_str::<TaskManifest>("[test.suites.local_default]\nrun = 'printf local'\n")

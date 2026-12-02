@@ -202,7 +202,7 @@ fn resolve_configured_suites(
 }
 
 pub(super) fn resolved_platform(platform: Option<&str>) -> String {
-    effigy_manifest::parse_platform_constraint(platform).to_string()
+    effigy_manifest::parse_platform_requirement(platform).to_string()
 }
 
 fn render_suite_run(

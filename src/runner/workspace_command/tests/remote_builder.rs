@@ -80,12 +80,17 @@ fn run_result(outcome: RunOutcome, outputs: Vec<OutputRecord>) -> RunResult {
         finished_ms: 2,
         waking_ms: None,
         outcome,
+        failed_stage: None,
         log: LogRef {
             digest: "sha256:log".into(),
             location: "/v1/runs/logs/run-1".into(),
         },
         area: None,
         outputs,
+        source_mode: None,
+        image: None,
+        mode: None,
+        labels: Vec::new(),
     }
 }
 

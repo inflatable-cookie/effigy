@@ -249,12 +249,16 @@ fn render_wrapped_suite_command(suite: &BuiltinTestRunnable) -> String {
 
 /// Carry platform placement into suite shells, including worker and TUI spawns.
 pub(super) fn suite_platform_command(command: &str, platform: &str) -> String {
-    match platform {
-        "local" => format!("unset OXIDE_PLATFORM; {command}"),
-        value => format!(
+    if effigy_manifest::ManifestTaskPlatform::parse(platform)
+        .expect("suite platform was validated")
+        .is_local()
+    {
+        format!("unset OXIDE_PLATFORM; {command}")
+    } else {
+        format!(
             "export OXIDE_PLATFORM={}; {command}",
-            effigy_core::shell::shell_quote(value)
-        ),
+            effigy_core::shell::shell_quote(platform)
+        )
     }
 }
 

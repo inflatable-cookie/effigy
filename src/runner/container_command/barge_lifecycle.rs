@@ -209,9 +209,13 @@ fn resolve_builder_with_runtime(
                     base: String::new(),
                     tree: String::new(),
                     bundle: None,
+                    archive: None,
                     patch: None,
                 },
+                version: Default::default(),
+                prepare: None,
                 command: command.to_vec(),
+                command_offline: false,
                 env: Default::default(),
                 budget: Duration::from_secs(3600),
                 fallback: Fallback::LocalOnly,
@@ -219,6 +223,7 @@ fn resolve_builder_with_runtime(
                 owner: owner.clone(),
                 outputs: Vec::new(),
                 outputs_max_bytes: None,
+                secrets: Vec::new(),
             }
         }
     };
@@ -236,7 +241,8 @@ fn resolve_builder_with_runtime(
     let no_local_match = matches!(
         &preview,
         RunPreview::Denied {
-            reason: DenyReason::NoMatchingPlatform
+            reason: DenyReason::NoMatchingPlatform,
+            ..
         }
     );
     let ended_builder_lease = before.iter().find(|lease| {
@@ -248,7 +254,7 @@ fn resolve_builder_with_runtime(
         return Ok(None);
     }
     let mut created = None;
-    if matches!(&preview, RunPreview::LocalContainer { profile } if profile == "effigy-release")
+    if matches!(&preview, RunPreview::LocalContainer { profile, .. } if profile == "effigy-release")
         && (ended_builder_lease.is_some()
             || !before.iter().any(|lease| {
                 lease.profile == policy.profile && lease.project == policy.project_name
@@ -326,7 +332,7 @@ fn resolve_builder_with_runtime(
         }
     };
     let selected_id = match &resolution {
-        Resolution::LocalContainer { lease } => Some(lease.id()),
+        Resolution::LocalContainer { lease, .. } => Some(lease.id()),
         _ => None,
     };
     if let Some(id) = &created {
@@ -339,8 +345,8 @@ fn resolve_builder_with_runtime(
         }
     }
     match resolution {
-        Resolution::LocalNative => Ok(Some(BuilderPlacement::Native)),
-        Resolution::LocalContainer { lease } => {
+        Resolution::LocalNative { .. } => Ok(Some(BuilderPlacement::Native)),
+        Resolution::LocalContainer { lease, .. } => {
             let fresh = !before.iter().any(|existing| existing.id == lease.id());
             if lease.profile() != "effigy-release" {
                 let profile = lease.profile().to_owned();
@@ -376,7 +382,7 @@ fn resolve_builder_with_runtime(
             }
             Ok(Some(BuilderPlacement::Container(reservation)))
         }
-        Resolution::Remote { lease } => {
+        Resolution::Remote { lease, .. } => {
             let Some(source) = remote else {
                 return Err(RunnerError::task_invocation(
                     "Barge placed the Linux builder remotely without a Git source to reproduce",
@@ -390,7 +396,7 @@ fn resolve_builder_with_runtime(
                 source,
             }))))
         }
-        Resolution::Denied { reason } => {
+        Resolution::Denied { reason, .. } => {
             // A declared remote that is full or held is a confirmed refusal of
             // remote placement; the standard local builder takes the build, as
             // it does when no target matches the platform.
@@ -413,6 +419,9 @@ fn resolve_builder_with_runtime(
                 DenyReason::FallbackForbidden => "local placement is forbidden".to_owned(),
                 DenyReason::MachinesFull => "machine capacity is full".to_owned(),
                 DenyReason::MachinesHeld => "machines are held".to_owned(),
+                DenyReason::MachinesFiltered { detail } => {
+                    format!("machines were filtered: {detail}")
+                }
             };
             Err(RunnerError::task_invocation(format!(
                 "Barge builder placement denied: {detail}"

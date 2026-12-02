@@ -43,8 +43,9 @@ pub(super) fn apply_cli_platform_override(
     platform: Option<&str>,
 ) {
     if let Some(platform) = platform {
+        let platform = effigy_manifest::parse_platform_requirement(Some(platform)).to_string();
         for plan in plans {
-            plan.platform = platform.to_owned();
+            plan.platform.clone_from(&platform);
         }
     }
 }
