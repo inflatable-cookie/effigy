@@ -206,3 +206,104 @@ platform = "host"
         "omitted platform defaults local"
     );
 }
+
+#[test]
+fn suite_environment_cannot_override_the_selected_platform_in_any_lifecycle_phase() {
+    let fixture = fixture("suite-platform-env", POOL_OK);
+    let _env = EnvGuard::set_many(&[("OXIDE_PLATFORM", None)]);
+    fs::write(
+        fixture.root.join(".env.test"),
+        "OXIDE_PLATFORM=darwin-aarch64\nFROM_ENV_FILE=kept\n",
+    )
+    .expect("write suite env file");
+    let manifest: TaskManifest = toml::from_str(
+        r#"
+[test.suites.rust]
+run = "printf run"
+platform = "linux"
+env_file = ".env.test"
+env = "OXIDE_PLATFORM"
+setup = ["printf setup"]
+teardown = ["printf teardown"]
+
+[test.suites.inline]
+run = "printf run"
+platform = "linux"
+env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_SUITE = "kept" }
+setup = ["printf setup"]
+teardown = ["printf teardown"]
+"#,
+    )
+    .expect("manifest");
+    let catalog = LoadedCatalog::for_test("fixture", &fixture.root, manifest, 0);
+    let (plans, _, _, _) =
+        resolve_target_test_plans(std::slice::from_ref(&catalog), &fixture.root, false, None)
+            .expect("test plans");
+    let plan_for = |suite: &str| {
+        plans
+            .iter()
+            .find(|plan| plan.suite == suite)
+            .expect("suite plan")
+    };
+    for suite in ["rust", "inline"] {
+        let plan = plan_for(suite);
+        assert_eq!(plan.platform, "linux-any", "suite={suite}");
+        assert!(!plan.env.contains_key("OXIDE_PLATFORM"), "suite={suite}");
+        assert!(
+            !plan
+                .setup_command
+                .as_deref()
+                .unwrap_or_default()
+                .contains("OXIDE_PLATFORM"),
+            "suite={suite}"
+        );
+        assert!(
+            !plan
+                .teardown_command
+                .as_deref()
+                .unwrap_or_default()
+                .contains("OXIDE_PLATFORM"),
+            "suite={suite}"
+        );
+    }
+    assert_eq!(
+        plan_for("inline").env.get("FROM_SUITE").map(String::as_str),
+        Some("kept")
+    );
+    assert!(plan_for("inline")
+        .setup_command
+        .as_deref()
+        .unwrap_or_default()
+        .contains("FROM_SUITE=kept"));
+
+    for cli_platform in ["local", "darwin-any"] {
+        let mut overridden = plans.clone();
+        apply_cli_platform_override(&mut overridden, Some(cli_platform));
+        for plan in &overridden {
+            assert_eq!(plan.platform, cli_platform, "suite={}", plan.suite);
+            assert!(
+                !plan.env.contains_key("OXIDE_PLATFORM"),
+                "suite={}",
+                plan.suite
+            );
+            assert!(
+                !plan
+                    .setup_command
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("OXIDE_PLATFORM"),
+                "suite={}",
+                plan.suite
+            );
+            assert!(
+                !plan
+                    .teardown_command
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("OXIDE_PLATFORM"),
+                "suite={}",
+                plan.suite
+            );
+        }
+    }
+}

@@ -3,7 +3,8 @@ use std::path::Path;
 
 use crate::BuiltinError;
 use effigy_managed::run_spec::{
-    render_run_step_sequence, render_task_run_spec, resolve_run_step_env, RunSpecContext,
+    render_run_step_sequence, render_task_run_spec, resolve_run_step_env, wrap_command_with_env,
+    RunSpecContext,
 };
 use effigy_manifest::config_sections::ManifestJsPackageManager;
 use effigy_manifest::task_runtime::ManifestRunStepEnv;
@@ -133,7 +134,13 @@ fn resolve_configured_suites(
         .map(|(raw_suite, suite)| {
             let suite_name = normalize_suite_key(raw_suite);
             let suite_ref = format!("test.suites.{suite_name}");
-            let resolved_env = resolve_run_step_env(
+            let platform = resolved_platform(Some(
+                suite
+                    .platform()
+                    .map(String::as_str)
+                    .unwrap_or(default_platform),
+            ));
+            let mut resolved_env = resolve_run_step_env(
                 &suite_ref,
                 suite.env(),
                 suite.env_file(),
@@ -143,6 +150,10 @@ fn resolve_configured_suites(
                 None,
                 &host_env_aliases,
             )?;
+            // The suite platform owns OXIDE_PLATFORM. Keep suite env and
+            // env_file values for every other key, but don't let them undo
+            // the placement selected around the suite lifecycle at execution.
+            resolved_env.remove("OXIDE_PLATFORM");
             let command = render_suite_run(
                 &suite_ref,
                 suite,
@@ -155,7 +166,6 @@ fn resolve_configured_suites(
                 &format!("{suite_ref}.setup"),
                 suite.setup(),
                 &resolved_env,
-                suite.env_file(),
                 &catalog.manifest.env,
                 target_root,
                 catalogs,
@@ -165,7 +175,6 @@ fn resolve_configured_suites(
                 &format!("{suite_ref}.teardown"),
                 suite.teardown(),
                 &resolved_env,
-                suite.env_file(),
                 &catalog.manifest.env,
                 target_root,
                 catalogs,
@@ -174,12 +183,7 @@ fn resolve_configured_suites(
             Ok(BuiltinConfiguredSuite {
                 suite: suite_name,
                 command,
-                platform: resolved_platform(Some(
-                    suite
-                        .platform()
-                        .map(String::as_str)
-                        .unwrap_or(default_platform),
-                )),
+                platform,
                 env: resolved_env,
                 suite_env: render_suite_env_descriptor(suite.env()),
                 suite_env_files: render_suite_env_files(suite.env_file()),
@@ -245,7 +249,6 @@ fn render_suite_lifecycle_sequence(
     owner_label: &str,
     steps: &[ManifestManagedRunStep],
     task_env: &BTreeMap<String, String>,
-    task_env_file: Option<&ManifestEnvFileDirective>,
     env_profiles: &BTreeMap<String, ManifestEnvEntry>,
     target_root: &Path,
     catalogs: &[LoadedCatalog],
@@ -255,12 +258,12 @@ fn render_suite_lifecycle_sequence(
         return Ok(None);
     }
 
-    render_run_step_sequence(
+    let rendered = render_run_step_sequence(
         steps,
         effigy_managed::run_spec::RunStepSequenceContext {
             owner_label,
             task_env,
-            task_env_file,
+            task_env_file: None,
             env_profiles,
             repo_root: target_root,
             bundle_root: catalogs
@@ -274,8 +277,8 @@ fn render_suite_lifecycle_sequence(
             resolver: &effigy_routing::resolve_task_selection,
         },
     )
-    .map(Some)
-    .map_err(Into::into)
+    .map_err(BuiltinError::from)?;
+    Ok(Some(wrap_command_with_env(rendered, task_env, target_root)))
 }
 
 fn managed_run_has_nested_invocation(run: Option<&ManifestManagedRun>) -> bool {

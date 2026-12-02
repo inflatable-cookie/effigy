@@ -241,7 +241,7 @@ fn each_suite_and_its_lifecycle_gets_its_own_platform() {
         shell_quote(&linux_seen.display().to_string())
     );
     let record_local_platform = format!(
-        "printf '%s\\n' \"${{OXIDE_PLATFORM-unset}}\" > {}",
+        "printf '%s\\n' \"${{OXIDE_PLATFORM-unset}}\" >> {}",
         shell_quote(&local_seen.display().to_string())
     );
     let mut linux = suite(
@@ -251,6 +251,9 @@ fn each_suite_and_its_lifecycle_gets_its_own_platform() {
     );
     linux.name = "linux".to_owned();
     linux.platform = "linux-x86_64".to_owned();
+    linux
+        .env
+        .insert("OXIDE_PLATFORM".to_owned(), "darwin-aarch64".to_owned());
     linux.setup_command = Some(record_linux_platform.clone());
     linux.teardown_command = Some(record_linux_platform);
 
@@ -260,6 +263,11 @@ fn each_suite_and_its_lifecycle_gets_its_own_platform() {
         BuiltinTargetRuntime::Host,
     );
     local.name = "local".to_owned();
+    local
+        .env
+        .insert("OXIDE_PLATFORM".to_owned(), "darwin-aarch64".to_owned());
+    local.setup_command = Some(record_local_platform.clone());
+    local.teardown_command = Some(record_local_platform);
 
     let results =
         run_builtin_test_targets_parallel(&ports(scratch.path()), vec![linux, local], 2, true)
@@ -272,8 +280,8 @@ fn each_suite_and_its_lifecycle_gets_its_own_platform() {
     );
     assert_eq!(
         std::fs::read_to_string(&local_seen).expect("local platform observation"),
-        "unset\n",
-        "local explicitly clears inherited placement for this suite"
+        "unset\nunset\nunset\n",
+        "local explicitly clears inherited or suite-declared placement for setup, run, and teardown"
     );
 }
 

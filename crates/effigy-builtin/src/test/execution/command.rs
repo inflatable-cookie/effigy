@@ -233,6 +233,8 @@ fn indent_block(block: &str) -> String {
 }
 
 fn render_wrapped_suite_command(suite: &BuiltinTestRunnable) -> String {
+    let mut env = suite.env.clone();
+    env.remove("OXIDE_PLATFORM");
     wrap_command_with_env(
         cargo_env::maybe_wrap_with_cargo_env(
             suite.command.clone(),
@@ -240,7 +242,7 @@ fn render_wrapped_suite_command(suite: &BuiltinTestRunnable) -> String {
             suite.cargo_env_match,
             &suite.root,
         ),
-        &suite.env,
+        &env,
         &suite.root,
     )
 }
