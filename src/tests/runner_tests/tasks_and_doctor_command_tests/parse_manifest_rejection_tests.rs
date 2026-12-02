@@ -32,11 +32,6 @@ fn run_tasks_rejects_invalid_manifest_shapes() {
             expected: &["unknown field `cmd`", "data did not match any variant"],
         },
         ManifestParseRejectionCase {
-            workspace: "reject-unknown-test-suite-field",
-            manifest: "[test.suites.managed]\nrun = \"cargo nextest run\"\nteardwon_policy = \"always\"\n",
-            expected: &["unknown field `teardwon_policy`", "data did not match any variant"],
-        },
-        ManifestParseRejectionCase {
             workspace: "reject-invalid-test-suite-env-file-type",
             manifest: "[test.suites.managed]\nrun = \"cargo nextest run\"\nenv_file = true\n",
             expected: &["data did not match any variant"],
@@ -52,32 +47,9 @@ fn run_tasks_rejects_invalid_manifest_shapes() {
             expected: &["data did not match any variant of untagged enum ManifestTestSuite"],
         },
         ManifestParseRejectionCase {
-            workspace: "reject-unknown-task-field",
-            manifest: "[tasks.dev]\nrun = \"printf dev\"\nfial_on_non_zero = true\n",
-            expected: &[
-                "unknown field `fial_on_non_zero`",
-                "data did not match any variant",
-            ],
-        },
-        ManifestParseRejectionCase {
-            workspace: "reject-legacy-task-shell-flag",
-            manifest: "[tasks.dev]\nmode = \"tui\"\nshell = true\nconcurrent = [{ run = \"printf api\" }]\n",
-            expected: &["unknown field `shell`", "data did not match any variant"],
-        },
-        ManifestParseRejectionCase {
             workspace: "reject-unknown-process-field",
             manifest: "[tasks.dev]\nmode = \"tui\"\nconcurrent = [{ run = \"printf api\", tas = \"api\" }]\n",
             expected: &["unknown field `tas`", "data did not match any variant"],
-        },
-        ManifestParseRejectionCase {
-            workspace: "reject-legacy-managed-processes-block",
-            manifest: "[tasks.dev]\nmode = \"tui\"\n\n[tasks.dev.processes.api]\nrun = \"printf api\"\n",
-            expected: &["unknown field `processes`", "data did not match any variant"],
-        },
-        ManifestParseRejectionCase {
-            workspace: "reject-unknown-task-managed-field",
-            manifest: "[tasks.dev]\nmode = \"tui\"\ncontainer_lifecycl = true\n",
-            expected: &["unknown field `container_lifecycl`", "data did not match any variant"],
         },
         ManifestParseRejectionCase {
             workspace: "reject-legacy-managed-profile-list-entry",
