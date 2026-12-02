@@ -155,9 +155,20 @@ mod tests {
             "[tasks.build]\nrun = [{ draft = 'old' }]\nfuture = true\n"
         )
         .is_err());
-        assert!(
-            toml::from_str::<crate::TaskManifest>("[tasks.build]\nrun = 'true'\nretry = 2\n")
-                .is_err()
-        );
+    }
+    #[test]
+    fn retired_task_fields_are_refused_by_name() {
+        for (field, value) in [
+            ("depends_on", "['other']"),
+            ("retry", "2"),
+            ("retry_delay_ms", "100"),
+            ("fail_fast", "true"),
+            ("draft", "'old'"),
+        ] {
+            let input = format!("[tasks.build]\nrun = 'true'\n{field} = {value}\n");
+            let error = toml::from_str::<crate::TaskManifest>(&input)
+                .expect_err("retired task field must be refused");
+            assert!(error.to_string().contains(field), "{field}: {error}");
+        }
     }
 }
