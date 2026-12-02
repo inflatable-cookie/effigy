@@ -68,15 +68,14 @@ code_ref = "branch:main"
 adapter = "render"
 ```
 
-For Effigy repo development, the first-party provider packages live under
-`external/providers/` as Git submodules:
+First-party provider packages are maintained in standalone repositories. Use
+a Git source pinned to a commit for reproducible Effigy repo examples; a path
+source is useful while developing against a local checkout:
 
 ```toml
 [deploy.providers.render]
-source = { type = "path", dir = "external/providers/render" }
+source = { type = "git", url = "git@github.com:inflatable-cookie/effigy-provider-render.git", ref = "main", rev = "<commit>" }
 ```
-
-Hydrate them with `git submodule update --init --recursive`.
 
 The provider name in `[deploy.<env>]` must resolve to a configured
 `[deploy.providers.<name>]` package. v0.6.0 removes the built-in provider

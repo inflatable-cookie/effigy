@@ -1247,15 +1247,12 @@ os.execv('/bin/sleep', ['sleep', '60'])
         assert!(rows[0].listener.is_none(), "{rows:?}");
     }
 
-    /// Test-only transcription of the bundled Underlay profile follower's
-    /// import contract: `external/bundles/underlay` gitlink `1d79637c`,
-    /// `scripts/dev/profile_env.py` (`LOG_RESTART_MARKER`, `_file_identity`,
-    /// `host_process_log`, `follow_log`), copied verbatim. The bundle's own
-    /// suite (`scripts/dev/profile_env_test.py`, run by the Effigy selector
-    /// `test:managed:output:underlay`) proves the algorithm against the bundle
-    /// source; this transcription keeps Effigy's cutover proof hermetic, so it
-    /// runs against a real custody cutover without requiring the submodule
-    /// checkout (effigy#548). Update it only with the bundle's follower.
+    /// Test-only transcription of the Underlay profile follower's import
+    /// contract: `scripts/dev/profile_env.py` (`LOG_RESTART_MARKER`,
+    /// `_file_identity`, `host_process_log`, `follow_log`), copied verbatim.
+    /// This keeps Effigy's cutover proof hermetic, so it runs against a real
+    /// custody cutover without requiring the bundle checkout (effigy#548).
+    /// Update it only with the upstream follower.
     const FOLLOWER_SCAFFOLD: &str = r#"
 from __future__ import annotations
 

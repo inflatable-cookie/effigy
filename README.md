@@ -370,13 +370,6 @@ local changes or another HEAD is reported as drift and left untouched, and
 `effigy doctor` reports it. Bootstrap never resets a working copy, runs no
 package manager and needs no seed flag — a first seed is a task in `setup`.
 
-Effigy itself keeps adjacent provider, bundle, and action repos under
-`external/` as Git submodules. In a normal checkout, hydrate them with:
-
-```bash
-git submodule update --init --recursive
-```
-
 ### Manifest Composition
 
 Split `effigy.toml` across focused files instead of one dumping ground:
