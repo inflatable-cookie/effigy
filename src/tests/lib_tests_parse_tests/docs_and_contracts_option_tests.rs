@@ -166,10 +166,7 @@ fn parse_docs_check_kinds_map_their_flag_vocabulary() {
             ],
             CheckShape {
                 kind: Some(DocsCheckKind::Forbidden),
-                paths: vec![
-                    PathBuf::from("AGENTS.md"),
-                    PathBuf::from("docs/README.md"),
-                ],
+                paths: vec![PathBuf::from("AGENTS.md"), PathBuf::from("docs/README.md")],
                 forbidden_text: vec!["--repo .".to_owned()],
                 repo_override: Some(PathBuf::from("/tmp/repo")),
                 output_json: true,

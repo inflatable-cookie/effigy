@@ -36,11 +36,12 @@ environment_id = "env-..."
 preflight_scope = "environment"
 ```
 
-Run:
+Run status first to fetch and cache the Git provider; the plan then resolves it
+offline:
 
 ```sh
-effigy deploy plan uat
 effigy deploy status uat
+effigy deploy plan uat
 ```
 
 `deploy apply` and `deploy redeploy` are not yet supported in v0.15, regardless
@@ -64,11 +65,12 @@ skip_domains = true
 services = { front = "srv-..." }
 ```
 
-Run:
+Run status first to fetch and cache the Git provider; the plan then resolves it
+offline:
 
 ```sh
-effigy deploy plan uat
 effigy deploy status uat
+effigy deploy plan uat
 ```
 
 The fixture has no `jobs` task, so the deploy model only expects `front`,
