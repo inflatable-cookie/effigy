@@ -355,19 +355,11 @@ impl TaskManifest {
 
     /// Resolve a task's declared platform against its manifest default.
     pub fn task_platform(&self, task: &ManifestTask) -> barge::run::PlatformConstraint {
-        task.platform
-            .as_deref()
-            .or_else(|| {
-                self.task_defaults
-                    .as_ref()
-                    .and_then(|defaults| defaults.platform.as_deref())
-            })
-            .map(|value| {
-                value
-                    .parse()
-                    .expect("platform was validated during deserialization")
-            })
-            .unwrap_or_default()
+        parse_platform_constraint(task.platform.as_deref().or_else(|| {
+            self.task_defaults
+                .as_ref()
+                .and_then(|defaults| defaults.platform.as_deref())
+        }))
     }
 
     pub fn task_run_in(&self, task: &ManifestTask) -> ManifestTaskRunIn {
@@ -1638,4 +1630,15 @@ pub(crate) fn deserialize_platform<'de, D: serde::Deserializer<'de>>(
             .map_err(serde::de::Error::custom)?;
     }
     Ok(value)
+}
+
+/// Parse a manifest platform value, using Barge's local constraint when it is omitted.
+pub fn parse_platform_constraint(value: Option<&str>) -> barge::run::PlatformConstraint {
+    value
+        .map(|value| {
+            value
+                .parse()
+                .expect("platform was validated during deserialization")
+        })
+        .unwrap_or_default()
 }

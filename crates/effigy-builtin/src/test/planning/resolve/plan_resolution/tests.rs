@@ -2,6 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::test::planning::apply_cli_platform_override;
+use effigy_manifest::{LoadedCatalog, TaskManifest};
+
 use super::resolve_target_test_plans;
 
 /// Detection reads process-wide state (PATH and the plain-Cargo escape), so
@@ -128,4 +131,209 @@ fn container_target_keeps_the_plain_cargo_route() {
         resolve_target_test_plans(&[], &fixture.root, false, None).expect("test plans");
 
     assert_eq!(plans[0].command, "cargo nextest run --workspace");
+}
+
+#[test]
+fn configured_suite_platform_precedence_is_cli_then_suite_then_task_default_then_local() {
+    let root = tempfile::tempdir().expect("fixture");
+    let manifest: TaskManifest = toml::from_str(
+        r#"
+[task_defaults]
+platform = "linux"
+
+[test.suites.rust]
+run = "printf rust"
+platform = "arm64"
+
+[test.suites.js]
+run = "printf js"
+
+[test.suites.local]
+run = "printf local"
+platform = "local"
+
+[test.suites.host]
+run = "printf host"
+platform = "host"
+"#,
+    )
+    .expect("manifest");
+    let catalog = LoadedCatalog::for_test("fixture", root.path(), manifest, 0);
+    let (mut plans, _, _, _) =
+        resolve_target_test_plans(std::slice::from_ref(&catalog), root.path(), false, None)
+            .expect("test plans");
+    let platform = |suite: &str| {
+        plans
+            .iter()
+            .find(|plan| plan.suite == suite)
+            .expect("suite plan")
+            .platform
+            .as_str()
+    };
+
+    assert_eq!(platform("rust"), "any-aarch64", "suite overrides defaults");
+    assert_eq!(platform("js"), "linux-any", "task default applies");
+    assert_eq!(platform("local"), "local", "suite can select local");
+    assert_eq!(
+        platform("host"),
+        format!(
+            "{}-{}",
+            if cfg!(target_os = "macos") {
+                "darwin"
+            } else {
+                std::env::consts::OS
+            },
+            std::env::consts::ARCH
+        ),
+        "host resolves to this runner's platform"
+    );
+
+    apply_cli_platform_override(&mut plans, Some("darwin-any"));
+    assert!(
+        plans.iter().all(|plan| plan.platform == "darwin-any"),
+        "CLI platform replaces each suite's resolved value: {plans:?}"
+    );
+
+    let no_default =
+        toml::from_str::<TaskManifest>("[test.suites.local_default]\nrun = 'printf local'\n")
+            .expect("manifest without defaults");
+    let catalog = LoadedCatalog::for_test("fixture", root.path(), no_default, 0);
+    let (plans, _, _, _) =
+        resolve_target_test_plans(std::slice::from_ref(&catalog), root.path(), false, None)
+            .expect("test plans without defaults");
+    assert_eq!(
+        plans[0].platform, "local",
+        "omitted platform defaults local"
+    );
+}
+
+#[test]
+fn suite_and_step_environments_cannot_override_the_selected_platform() {
+    let fixture = fixture("suite-platform-env", POOL_OK);
+    let _env = EnvGuard::set_many(&[("OXIDE_PLATFORM", None)]);
+    fs::write(
+        fixture.root.join(".env.test"),
+        "OXIDE_PLATFORM=darwin-aarch64\nREVIEW_UNIQUE_FOO=found\n",
+    )
+    .expect("write suite env file");
+    let manifest: TaskManifest = toml::from_str(
+        r#"
+[test.suites.rust]
+run = "printf run"
+platform = "linux"
+env_file = ".env.test"
+env = "OXIDE_PLATFORM"
+setup = [{ run = "printf setup", env = "REVIEW_UNIQUE_FOO" }]
+teardown = [{ run = "printf teardown", env = "REVIEW_UNIQUE_FOO" }]
+
+[test.suites.inline]
+run = [{ run = "printf run", env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_RUN = "kept" } }]
+platform = "linux"
+env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_SUITE = "kept" }
+setup = [{ run = "printf setup", env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_STEP = "kept" } }]
+teardown = [{ run = "printf teardown", env = { OXIDE_PLATFORM = "darwin-aarch64", FROM_STEP = "kept" } }]
+"#,
+    )
+    .expect("manifest");
+    let catalog = LoadedCatalog::for_test("fixture", &fixture.root, manifest, 0);
+    let (plans, _, _, _) =
+        resolve_target_test_plans(std::slice::from_ref(&catalog), &fixture.root, false, None)
+            .expect("test plans");
+    let plan_for = |suite: &str| {
+        plans
+            .iter()
+            .find(|plan| plan.suite == suite)
+            .expect("suite plan")
+    };
+    for suite in ["rust", "inline"] {
+        let plan = plan_for(suite);
+        assert_eq!(plan.platform, "linux-any", "suite={suite}");
+        assert!(!plan.env.contains_key("OXIDE_PLATFORM"), "suite={suite}");
+        assert!(
+            !plan
+                .setup_command
+                .as_deref()
+                .unwrap_or_default()
+                .contains("OXIDE_PLATFORM"),
+            "suite={suite}"
+        );
+        assert!(
+            !plan
+                .teardown_command
+                .as_deref()
+                .unwrap_or_default()
+                .contains("OXIDE_PLATFORM"),
+            "suite={suite}"
+        );
+    }
+    assert_eq!(
+        plan_for("inline").env.get("FROM_SUITE").map(String::as_str),
+        Some("kept")
+    );
+    assert!(plan_for("inline")
+        .setup_command
+        .as_deref()
+        .unwrap_or_default()
+        .contains("FROM_SUITE=kept"));
+    assert!(plan_for("inline").command.contains("FROM_RUN=kept"));
+    assert!(!plan_for("inline").command.contains("OXIDE_PLATFORM"));
+    assert!(plan_for("rust")
+        .setup_command
+        .as_deref()
+        .unwrap_or_default()
+        .contains("REVIEW_UNIQUE_FOO=found"));
+    assert!(plan_for("rust")
+        .teardown_command
+        .as_deref()
+        .unwrap_or_default()
+        .contains("REVIEW_UNIQUE_FOO=found"));
+    for phase in [
+        plan_for("inline")
+            .setup_command
+            .as_deref()
+            .unwrap_or_default(),
+        plan_for("inline")
+            .teardown_command
+            .as_deref()
+            .unwrap_or_default(),
+    ] {
+        assert!(phase.contains("FROM_STEP=kept"));
+        assert!(!phase.contains("OXIDE_PLATFORM"));
+    }
+
+    for cli_platform in ["local", "darwin-any"] {
+        let mut overridden = plans.clone();
+        apply_cli_platform_override(&mut overridden, Some(cli_platform));
+        for plan in &overridden {
+            assert_eq!(plan.platform, cli_platform, "suite={}", plan.suite);
+            assert!(
+                !plan.command.contains("OXIDE_PLATFORM"),
+                "suite={}",
+                plan.suite
+            );
+            assert!(
+                !plan.env.contains_key("OXIDE_PLATFORM"),
+                "suite={}",
+                plan.suite
+            );
+            assert!(
+                !plan
+                    .setup_command
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("OXIDE_PLATFORM"),
+                "suite={}",
+                plan.suite
+            );
+            assert!(
+                !plan
+                    .teardown_command
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("OXIDE_PLATFORM"),
+                "suite={}",
+                plan.suite
+            );
+        }
+    }
 }

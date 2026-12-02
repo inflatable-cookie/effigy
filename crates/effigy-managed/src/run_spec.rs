@@ -75,6 +75,20 @@ pub fn resolve_task_run_spec(
     run: &ManifestManagedRun,
     context: RunSpecContext<'_>,
 ) -> Result<RenderedRun, ManagedError> {
+    resolve_task_run_spec_with_env_overrides(run, context, &BTreeMap::new())
+}
+
+/// Resolves a run spec after applying environment overrides to each step.
+/// `Some(value)` sets a key and `None` removes it after step env resolution.
+///
+/// # Errors
+///
+/// Returns an error when a step's command or environment cannot be resolved.
+pub fn resolve_task_run_spec_with_env_overrides(
+    run: &ManifestManagedRun,
+    context: RunSpecContext<'_>,
+    env_overrides: &BTreeMap<String, Option<String>>,
+) -> Result<RenderedRun, ManagedError> {
     if context.depth > 12 {
         return Err(ManagedError::task_invocation(format!(
             "task `{}` run expansion exceeded maximum nested task references (12)",
@@ -83,9 +97,11 @@ pub fn resolve_task_run_spec(
     }
     match run {
         ManifestManagedRun::Command(command) => Ok(render_task_command(command, context)),
-        ManifestManagedRun::Sequence(steps) => {
-            sequence::render_run_sequence(steps, context.with_depth(context.depth + 1))
-        }
+        ManifestManagedRun::Sequence(steps) => sequence::render_run_sequence_with_env_overrides(
+            steps,
+            context.with_depth(context.depth + 1),
+            env_overrides,
+        ),
     }
 }
 
@@ -164,6 +180,20 @@ pub fn render_run_step_sequence<'a>(
     steps: &[ManifestManagedRunStep],
     context: RunStepSequenceContext<'a>,
 ) -> Result<String, ManagedError> {
+    render_run_step_sequence_with_env_overrides(steps, context, &BTreeMap::new())
+}
+
+/// Renders lifecycle steps after applying environment overrides to each step.
+/// `Some(value)` sets a key and `None` removes it after step env resolution.
+///
+/// # Errors
+///
+/// Returns an error when a step's command or environment cannot be resolved.
+pub fn render_run_step_sequence_with_env_overrides<'a>(
+    steps: &[ManifestManagedRunStep],
+    context: RunStepSequenceContext<'a>,
+    env_overrides: &BTreeMap<String, Option<String>>,
+) -> Result<String, ManagedError> {
     let RunStepSequenceContext {
         owner_label,
         task_env,
@@ -177,7 +207,7 @@ pub fn render_run_step_sequence<'a>(
         host_env_aliases,
         resolver,
     } = context;
-    Ok(sequence::render_run_sequence(
+    Ok(sequence::render_run_sequence_with_env_overrides(
         steps,
         RunSpecContext {
             task_name: owner_label,
@@ -196,6 +226,7 @@ pub fn render_run_step_sequence<'a>(
             depth: 1,
             resolver,
         },
+        env_overrides,
     )?
     .command)
 }

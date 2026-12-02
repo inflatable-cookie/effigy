@@ -149,7 +149,7 @@ pub(super) fn render_suite_execution_command(
         &suite.runtime,
         suite.nested_invocation,
         &suite.root,
-        &suite_platform_command(&lifecycle, ports.test_platform().as_deref()),
+        &suite_platform_command(&lifecycle, &suite.platform),
     )
 }
 
@@ -233,6 +233,8 @@ fn indent_block(block: &str) -> String {
 }
 
 fn render_wrapped_suite_command(suite: &BuiltinTestRunnable) -> String {
+    let mut env = suite.env.clone();
+    env.remove("OXIDE_PLATFORM");
     wrap_command_with_env(
         cargo_env::maybe_wrap_with_cargo_env(
             suite.command.clone(),
@@ -240,19 +242,19 @@ fn render_wrapped_suite_command(suite: &BuiltinTestRunnable) -> String {
             suite.cargo_env_match,
             &suite.root,
         ),
-        &suite.env,
+        &env,
         &suite.root,
     )
 }
 
 /// Carry platform placement into suite shells, including worker and TUI spawns.
-pub(super) fn suite_platform_command(command: &str, platform: Option<&str>) -> String {
+pub(super) fn suite_platform_command(command: &str, platform: &str) -> String {
     match platform {
-        Some(value) => format!(
+        "local" => format!("unset OXIDE_PLATFORM; {command}"),
+        value => format!(
             "export OXIDE_PLATFORM={}; {command}",
             effigy_core::shell::shell_quote(value)
         ),
-        None => format!("unset OXIDE_PLATFORM; {command}"),
     }
 }
 

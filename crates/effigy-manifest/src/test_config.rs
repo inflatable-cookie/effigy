@@ -75,6 +75,9 @@ pub struct ManifestTestSuiteTable {
     pub run: ManifestManagedRun,
     #[serde(default = "default_true")]
     pub default: bool,
+    /// Platform constraint for Oxide placement.
+    #[serde(default, deserialize_with = "crate::deserialize_platform")]
+    pub platform: Option<String>,
     #[serde(default)]
     pub env: Option<ManifestRunStepEnv>,
     #[serde(default)]
@@ -124,6 +127,14 @@ impl ManifestTestSuite {
         match self {
             ManifestTestSuite::Command(command) => Some(command.as_str()),
             ManifestTestSuite::Config(_) => None,
+        }
+    }
+
+    /// The validated platform constraint declared by this suite, if any.
+    pub fn platform(&self) -> Option<&String> {
+        match self {
+            ManifestTestSuite::Command(_) => None,
+            ManifestTestSuite::Config(table) => table.platform.as_ref(),
         }
     }
 

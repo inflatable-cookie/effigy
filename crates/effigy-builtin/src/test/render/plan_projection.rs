@@ -11,6 +11,7 @@ const PACKAGE_SCOPE_NARROWED_EVIDENCE: &str =
 pub(super) struct ProjectedSuitePlan {
     pub(super) suite: String,
     pub(super) command: String,
+    pub(super) platform: String,
     pub(super) evidence: Vec<String>,
     pub(super) suite_env: Option<String>,
     pub(super) suite_env_files: Vec<String>,
@@ -76,6 +77,7 @@ pub(super) fn project_target_plan(
         suite_details.push(ProjectedSuitePlan {
             suite: plan.suite.clone(),
             command,
+            platform: plan.platform.clone(),
             evidence: suite_evidence,
             suite_env: plan.suite_env.clone(),
             suite_env_files: plan.suite_env_files.clone(),

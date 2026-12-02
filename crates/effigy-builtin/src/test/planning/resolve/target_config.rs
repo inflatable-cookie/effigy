@@ -3,7 +3,8 @@ use std::path::Path;
 
 use crate::BuiltinError;
 use effigy_managed::run_spec::{
-    render_run_step_sequence, render_task_run_spec, resolve_run_step_env, RunSpecContext,
+    render_run_step_sequence_with_env_overrides, resolve_run_step_env,
+    resolve_task_run_spec_with_env_overrides, wrap_command_with_env, RunSpecContext,
 };
 use effigy_manifest::config_sections::ManifestJsPackageManager;
 use effigy_manifest::task_runtime::ManifestRunStepEnv;
@@ -19,6 +20,7 @@ use super::cargo_env::resolve_manifest_cargo_env;
 pub(super) struct BuiltinConfiguredSuite {
     pub(super) suite: String,
     pub(super) command: String,
+    pub(super) platform: String,
     pub(super) env: BTreeMap<String, String>,
     pub(super) suite_env: Option<String>,
     pub(super) suite_env_files: Vec<String>,
@@ -36,6 +38,7 @@ pub(super) struct BuiltinConfiguredSuite {
 
 pub(super) struct BuiltinTestTargetConfig {
     pub(super) configured_suites: Vec<BuiltinConfiguredSuite>,
+    pub(super) default_platform: String,
     pub(super) package_manager: Option<ManifestJsPackageManager>,
     pub(super) runner_overrides: BTreeMap<String, String>,
     pub(super) cargo_env: BTreeMap<String, String>,
@@ -48,8 +51,13 @@ pub(super) fn resolve_target_test_config(
     host_ports: Option<&dyn crate::BuiltinRuntimePorts>,
 ) -> Result<BuiltinTestTargetConfig, BuiltinError> {
     let catalog = catalog_for_root(catalogs, target_root);
+    let default_platform = resolved_platform(
+        catalog
+            .and_then(|entry| entry.manifest.task_defaults.as_ref())
+            .and_then(|defaults| defaults.platform.as_deref()),
+    );
     let configured_suites = if let Some(entry) = catalog {
-        resolve_configured_suites(entry, target_root, catalogs, host_ports)?
+        resolve_configured_suites(entry, target_root, catalogs, host_ports, &default_platform)?
     } else {
         Vec::new()
     };
@@ -80,6 +88,7 @@ pub(super) fn resolve_target_test_config(
         .unwrap_or_default();
     Ok(BuiltinTestTargetConfig {
         configured_suites,
+        default_platform,
         package_manager,
         runner_overrides,
         cargo_env,
@@ -105,6 +114,7 @@ fn resolve_configured_suites(
     target_root: &Path,
     catalogs: &[LoadedCatalog],
     host_ports: Option<&dyn crate::BuiltinRuntimePorts>,
+    default_platform: &str,
 ) -> Result<Vec<BuiltinConfiguredSuite>, BuiltinError> {
     let Some(test) = catalog.manifest.test.as_ref() else {
         return Ok(Vec::new());
@@ -124,7 +134,13 @@ fn resolve_configured_suites(
         .map(|(raw_suite, suite)| {
             let suite_name = normalize_suite_key(raw_suite);
             let suite_ref = format!("test.suites.{suite_name}");
-            let resolved_env = resolve_run_step_env(
+            let platform = resolved_platform(Some(
+                suite
+                    .platform()
+                    .map(String::as_str)
+                    .unwrap_or(default_platform),
+            ));
+            let mut resolved_env = resolve_run_step_env(
                 &suite_ref,
                 suite.env(),
                 suite.env_file(),
@@ -134,6 +150,10 @@ fn resolve_configured_suites(
                 None,
                 &host_env_aliases,
             )?;
+            // The suite platform owns OXIDE_PLATFORM. Keep suite env and
+            // env_file values for every other key, but don't let them undo
+            // the placement selected around the suite lifecycle at execution.
+            resolved_env.remove("OXIDE_PLATFORM");
             let command = render_suite_run(
                 &suite_ref,
                 suite,
@@ -165,6 +185,7 @@ fn resolve_configured_suites(
             Ok(BuiltinConfiguredSuite {
                 suite: suite_name,
                 command,
+                platform,
                 env: resolved_env,
                 suite_env: render_suite_env_descriptor(suite.env()),
                 suite_env_files: render_suite_env_files(suite.env_file()),
@@ -178,6 +199,10 @@ fn resolve_configured_suites(
             })
         })
         .collect::<Result<Vec<BuiltinConfiguredSuite>, BuiltinError>>()
+}
+
+pub(super) fn resolved_platform(platform: Option<&str>) -> String {
+    effigy_manifest::parse_platform_constraint(platform).to_string()
 }
 
 fn render_suite_run(
@@ -195,7 +220,8 @@ fn render_suite_run(
         .managed_run()
         .expect("configured suite has a managed run");
     let empty_env = BTreeMap::new();
-    render_task_run_spec(
+    let env_overrides = BTreeMap::from([("OXIDE_PLATFORM".to_owned(), None)]);
+    resolve_task_run_spec_with_env_overrides(
         run,
         RunSpecContext {
             task_name: suite_ref,
@@ -217,7 +243,9 @@ fn render_suite_run(
             depth: 0,
             resolver: &effigy_routing::resolve_task_selection,
         },
+        &env_overrides,
     )
+    .map(|rendered| rendered.command)
     .map_err(Into::into)
 }
 
@@ -236,7 +264,8 @@ fn render_suite_lifecycle_sequence(
         return Ok(None);
     }
 
-    render_run_step_sequence(
+    let env_overrides = BTreeMap::from([("OXIDE_PLATFORM".to_owned(), None)]);
+    let rendered = render_run_step_sequence_with_env_overrides(
         steps,
         effigy_managed::run_spec::RunStepSequenceContext {
             owner_label,
@@ -254,9 +283,10 @@ fn render_suite_lifecycle_sequence(
             host_env_aliases,
             resolver: &effigy_routing::resolve_task_selection,
         },
+        &env_overrides,
     )
-    .map(Some)
-    .map_err(Into::into)
+    .map_err(BuiltinError::from)?;
+    Ok(Some(wrap_command_with_env(rendered, task_env, target_root)))
 }
 
 fn managed_run_has_nested_invocation(run: Option<&ManifestManagedRun>) -> bool {

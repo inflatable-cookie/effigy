@@ -17,9 +17,10 @@ mod projection;
 
 pub use env_resolution::StepEnvAccumulator;
 
-pub fn render_run_sequence(
+pub(super) fn render_run_sequence_with_env_overrides(
     steps: &[ManifestManagedRunStep],
     context: RunSpecContext<'_>,
+    env_overrides: &BTreeMap<String, Option<String>>,
 ) -> Result<RenderedRun, ManagedError> {
     if steps.is_empty() {
         return Err(ManagedError::task_invocation(format!(
@@ -28,7 +29,7 @@ pub fn render_run_sequence(
         )));
     }
 
-    let projected = project_run_sequence(steps, context)?;
+    let projected = project_run_sequence(steps, context, env_overrides)?;
     Ok(RenderedRun {
         env: projected.env,
         command: projected

@@ -36,6 +36,7 @@ pub(super) fn build_builtin_test_plan_payload(
                 "suite_details": projection.suite_details.iter().map(|suite| json!({
                     "suite": suite.suite,
                     "command": suite.command,
+                    "platform": suite.platform,
                     "evidence": suite.evidence,
                     "suite_env": suite.suite_env,
                     "suite_env_files": suite.suite_env_files,

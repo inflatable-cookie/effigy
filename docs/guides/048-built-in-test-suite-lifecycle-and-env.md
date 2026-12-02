@@ -59,6 +59,9 @@ Supported fields on `[test.suites.<name>]`:
 - `teardown_policy`
   - optional; `on-success` or `always`
   - default is `on-success`
+- `platform`
+  - optional Oxide platform constraint using the same grammar as task platforms
+  - precedence is `--platform` > suite `platform` > `[task_defaults].platform` > `local`
 
 The suite still runs through builtin `effigy test`; this is not a separate task system.
 
@@ -156,8 +159,9 @@ Use plan mode to inspect the lifecycle contract without running tests:
 effigy test --plan
 ```
 
-Configured suites now report lifecycle metadata such as:
+Configured suites now report lifecycle and placement metadata such as:
 
+- `platform`
 - `suite-env`
 - `suite-env-files`
 - `setup-steps`
@@ -165,6 +169,10 @@ Configured suites now report lifecycle metadata such as:
 - `teardown-policy`
 
 This makes managed suites inspectable from CLI output instead of requiring users to read `effigy.toml`.
+
+The selected platform applies to setup, the suite command, and teardown. A
+suite with `platform = "local"`, or with no platform after defaults resolve,
+clears inherited `OXIDE_PLATFORM` for its own execution.
 
 ## 8) Failure Patterns
 

@@ -127,6 +127,7 @@ fn suite(root: &Path, command: &str, runtime: BuiltinTargetRuntime) -> BuiltinTe
         runner: "proof".to_owned(),
         root: root.to_path_buf(),
         command: command.to_owned(),
+        platform: "local".to_owned(),
         auto_workspace_scope: false,
         cargo_env: BTreeMap::new(),
         cargo_env_match: ManifestCargoEnvMatchMode::default(),
@@ -226,6 +227,61 @@ fn a_host_suite_runs_in_the_caller_runs_scratch_directory() {
         std::fs::read_to_string(&seen).expect("suite output"),
         scratch.path().display().to_string(),
         "a host suite sees the run's scratch directory as TMPDIR"
+    );
+}
+
+#[test]
+fn each_suite_and_its_lifecycle_gets_its_own_platform() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let linux_seen = fixture.path().join("linux-platform.txt");
+    let local_seen = fixture.path().join("local-platform.txt");
+    let record_linux_platform = format!(
+        "printf '%s\\n' \"${{OXIDE_PLATFORM-unset}}\" >> {}",
+        shell_quote(&linux_seen.display().to_string())
+    );
+    let record_local_platform = format!(
+        "printf '%s\\n' \"${{OXIDE_PLATFORM-unset}}\" >> {}",
+        shell_quote(&local_seen.display().to_string())
+    );
+    let mut linux = suite(
+        fixture.path(),
+        &record_linux_platform,
+        BuiltinTargetRuntime::Host,
+    );
+    linux.name = "linux".to_owned();
+    linux.platform = "linux-x86_64".to_owned();
+    linux
+        .env
+        .insert("OXIDE_PLATFORM".to_owned(), "darwin-aarch64".to_owned());
+    linux.setup_command = Some(record_linux_platform.clone());
+    linux.teardown_command = Some(record_linux_platform);
+
+    let mut local = suite(
+        fixture.path(),
+        &record_local_platform,
+        BuiltinTargetRuntime::Host,
+    );
+    local.name = "local".to_owned();
+    local
+        .env
+        .insert("OXIDE_PLATFORM".to_owned(), "darwin-aarch64".to_owned());
+    local.setup_command = Some(record_local_platform.clone());
+    local.teardown_command = Some(record_local_platform);
+
+    let results =
+        run_builtin_test_targets_parallel(&ports(scratch.path()), vec![linux, local], 2, true)
+            .expect("suites ran");
+    assert!(results.iter().all(BuiltinTestExecResult::success));
+    assert_eq!(
+        std::fs::read_to_string(&linux_seen).expect("linux platform observations"),
+        "linux-x86_64\nlinux-x86_64\nlinux-x86_64\n",
+        "setup, run, and teardown share the suite's placement"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&local_seen).expect("local platform observation"),
+        "unset\nunset\nunset\n",
+        "local explicitly clears inherited or suite-declared placement for setup, run, and teardown"
     );
 }
 

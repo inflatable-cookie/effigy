@@ -35,6 +35,13 @@ pub(super) fn try_run_builtin_test(
     };
     let mut target_set =
         planning::resolve_builtin_test_targets(selector, resolved_root, catalogs, planning_ports)?;
+    let cli_platform = task
+        .options
+        .as_ref()
+        .and_then(|options| options.task_platform.as_deref());
+    for target in &mut target_set.targets {
+        planning::apply_cli_platform_override(&mut target.plans, cli_platform);
+    }
     let runnable = planning::collect_builtin_test_runnable_targets(&target_set.targets);
     if runnable.is_empty() {
         return Ok(None);
@@ -281,6 +288,7 @@ mod hydration_tests {
             runner: "bun".into(),
             root: app,
             command: "bun test".into(),
+            platform: "local".into(),
             auto_workspace_scope: false,
             cargo_env: Default::default(),
             cargo_env_match: Default::default(),
