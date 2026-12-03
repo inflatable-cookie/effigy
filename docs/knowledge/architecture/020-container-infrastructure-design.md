@@ -832,3 +832,25 @@ Lease coordination and sweeps use `barge_containers::leases` with Effigy runtime
 adapters and the existing sweep-lock directory. Checkout records remain gated by
 Effigy. Kernel remote execution retains its own secret-free relay and recovery;
 the Barge process transport does not replace that boundary.
+
+`effigy qa:architecture:barge-container-boundary`, included in
+`effigy qa:architecture`, keeps placement reads behind Barge's
+`run_targets`/`run_resolve` APIs and leaves profile and sweep lock creation to
+Barge. Effigy passes the existing `.effigy-profile-locks` and
+`.effigy-sweep-locks` directories into those adapters; it does not create
+duplicate locks or parse `run-targets.json` itself.
+
+The gate also records the remaining raw runtime command sites and why they stay
+at the runner edge: `doctor_ports.rs` performs bounded Colima health checks and
+reads the user's Docker context; `permissions_gnu_accept.rs` creates and removes
+the explicitly scoped GNU acceptance container; `workspace_artifact_builder.rs`
+reads the Colima VM log after a suspected build OOM; and
+`gateway_registration/mod.rs` performs the confirmed profile restart and
+bounded reachability checks during gateway recovery. The profile and uninstall
+commands retain direct Colima lifecycle and inventory operations, while
+`exec_command/transport/colima.rs` preserves interactive terminal transport and
+`support/runtime_commands.rs` performs bounded guest `du` queries over SSH.
+`effigy-containers::colima` and `effigy-containers::compose` only resolve the
+programs they pass into Barge's Colima and Compose adapters. The gate's
+path-and-count allowances keep these exceptions narrow and require a matching
+reason here when one changes.

@@ -1775,9 +1775,12 @@
   "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-containers -E 'test(status_report_includes_primary_service_exec_ready_state)' --no-fail-fast --retries 0 --no-tests fail --no-capture",
   "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-runtime -E 'test(read::tests::primary_service_exec_readiness_)' --no-fail-fast --retries 0 --no-tests fail --no-capture",
 ] }
-"qa:architecture" = { visibility = "public", group = "Validation", description = "Guard the kernel ratchet, runtime-container drift and container exec readiness.", run = [
+"qa:architecture:barge-container-boundary" = { visibility = "internal", group = "Maintenance", description = "Keep raw container runtime calls, placement reads and lease locks behind the documented Barge adapter seams.", run = "python3 -I -B scripts/check-barge-container-boundary.py" }
+"test:architecture:barge-container-boundary-controls" = { durable = true, visibility = "internal", group = "Maintenance", description = "Prove the Barge container boundary gate passes production source and rejects forbidden fixtures.", run = "python3 -I -B scripts/check-barge-container-boundary.py --self-test" }
+"qa:architecture" = { visibility = "public", group = "Validation", description = "Guard the kernel ratchet, runtime-container drift, Barge container boundary and container exec readiness.", run = [
   { task = "qa:kernel-ratchet" },
   { task = "qa:architecture:runtime-container-drift" },
+  { task = "qa:architecture:barge-container-boundary" },
   { task = "qa:architecture:container-exec-readiness" },
 ] }
 
