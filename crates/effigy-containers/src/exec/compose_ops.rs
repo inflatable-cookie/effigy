@@ -23,7 +23,7 @@ use barge_containers::compose::{
 };
 
 use super::implementation::{
-    take_stale_owned_container, ContainerExecError, CONTAINER_SHUTDOWN_TIMEOUT,
+    name_store_conflict, take_stale_owned_container, ContainerExecError, CONTAINER_SHUTDOWN_TIMEOUT,
 };
 use super::process::{detached_failure, error_is_timeout, DetachedOutputRecord};
 use super::retained::{detached as retained_detached, launch_budget, RetainedComposeOwner};
@@ -179,6 +179,27 @@ pub fn run_compose_exec_for_policy(
         .map_err(|error| map_barge_error("docker compose exec", error))
 }
 
+/// Prepare a Compose logs command via Barge [`Compose::logs_invocation`] so
+/// streaming callers retain terminal stdio/process-group supervision while
+/// sharing Barge's Compose argument builder.
+pub fn prepare_compose_logs_command(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    options: &LogsOptions,
+) -> Result<(OsString, Vec<OsString>), ContainerExecError> {
+    let compose = build_compose(repo_root, policy, "docker compose logs")?;
+    let invocation = compose
+        .logs_invocation(options, DEFAULT_COMPOSE_CAPTURE_TIMEOUT)
+        .map_err(|error| map_barge_error("docker compose logs", error))?;
+    Ok((
+        invocation.program().to_os_string(),
+        invocation
+            .arguments()
+            .map(OsStr::to_os_string)
+            .collect::<Vec<_>>(),
+    ))
+}
+
 /// Read Compose service logs through Barge [`Compose::logs`].
 pub fn run_compose_logs_for_policy(
     repo_root: &Path,
@@ -279,7 +300,6 @@ pub fn run_compose_up_with_env_owner(
         stop_requested,
         on_line,
         deadline,
-        timeout,
         is_colima,
     )
 }
@@ -295,7 +315,6 @@ fn run_barge_compose_up_observed(
     stop_requested: Option<&AtomicBool>,
     on_line: &mut dyn FnMut(&str),
     deadline: Option<Instant>,
-    timeout: Duration,
     is_colima: bool,
 ) -> Result<Output, ContainerExecError> {
     // Re-attach host env into the spec when Docker runs with non-empty secret env.
@@ -327,6 +346,7 @@ fn run_barge_compose_up_observed(
     let compose_ref = compose_with_env.as_ref().unwrap_or(compose);
 
     let attempt = |sink: &mut dyn FnMut(&str)| -> Result<Output, ContainerExecError> {
+        let remaining = timeout_from_deadline(deadline, label)?;
         let record = DetachedOutputRecord::for_project(repo_root, &policy.project_name).map_err(
             |error| ContainerExecError::Launch {
                 command: label.to_owned(),
@@ -361,7 +381,6 @@ fn run_barge_compose_up_observed(
         options.services = request.services.clone();
         options.on_output_line = Some(&callback);
         options.stop_requested = stop_requested;
-        let remaining = timeout_from_deadline(deadline, label).unwrap_or(timeout);
         let result = compose_ref.up(&options, remaining, |_| {});
         let retention_error = record.retain_tail().err();
         match result {
@@ -398,9 +417,12 @@ fn run_barge_compose_up_observed(
             if !is_colima {
                 if let ContainerExecError::Failure { stdout, stderr, .. } = &error {
                     if !error_is_timeout(&error)
-                        && take_stale_owned_container(repo_root, policy, stdout, stderr)?
+                        && name_store_conflict(&format!("{stdout}\n{stderr}")).is_some()
                     {
-                        return attempt(on_line);
+                        let _ = timeout_from_deadline(deadline, label)?;
+                        if take_stale_owned_container(repo_root, policy, stdout, stderr)? {
+                            return attempt(on_line);
+                        }
                     }
                 }
             }
@@ -624,3 +646,7 @@ pub(super) fn run_parsed_compose_via_barge(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "compose_ops_tests.rs"]
+mod tests;

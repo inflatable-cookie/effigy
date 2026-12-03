@@ -2918,18 +2918,26 @@ surfaces:
   `ContainerPolicyError` and `ContainerExecError` (and adding Effigy's
   manifest-marker fallback for `infer_host_working_dir_from_inspect`).
 - **Compose execution, progress, and managed exec-group stop (`barge_containers::compose`):**
-  `ComposeTarget` (`Docker`/`Nerdctl`), `Compose` `up`/`kill`/`down_with_progress`/`ps`/`logs`/`exec`,
+  `ComposeTarget` (`Docker`/`Nerdctl`), `Compose` `up`/`kill`/`down_with_progress`/`ps`/`logs`/`logs_invocation`/`exec`,
   `ProgressEvent`/`parse_progress`, `ComposeContainer`/`PsScope`, and
-  `ManagedStop`/`StopOutcome`/`stop_exec_group`. `effigy-containers::exec::compose_ops`,
-  `effigy-runtime`, and runner lifecycle/teardown callers execute Compose work
-  through Barge (`run_compose_up_with_env_owner`, `shutdown_container_with_progress`,
-  `compose_ps_for_policy`, `run_compose_exec_for_policy`, and
-  `run_compose_logs_for_policy`) while preserving K12 secret-free env handling
-  (`--env` key-only argv, private stdin/relay, and `Compose::up_invocation`
-  retained kernel custody for value-bearing Colima VM interpolation),
-  `DetachedOutputRecord` log tail retention, `effigy_ui::steps` live-step
-  labels (`ComposeSteps`, `ComposeStepEventExt`), and `OwnershipContext`
-  verification before exec-group teardown.
+  `Compose::stop_exec_group`. `effigy-containers::exec::compose_ops`,
+  `effigy-runtime` (`session::run_attached_container_stream` via
+  `Compose::logs_invocation`, `write`, `read`), and runner lifecycle/teardown
+  callers execute Compose work through Barge (`run_compose_up_with_env_owner`
+  enforcing caller deadlines before every attempt including conflict retries,
+  `shutdown_container_with_progress`, `compose_ps_for_policy`,
+  `run_compose_exec_for_policy`, `run_compose_logs_for_policy`, and
+  `prepare_compose_logs_command`) while preserving K12 secret-free env
+  handling (`--env` key-only argv, private stdin/relay, and
+  `Compose::up_invocation` retained kernel custody for value-bearing Colima VM
+  interpolation), `DetachedOutputRecord` log tail retention, `TerminalGuard` /
+  process-group signal teardown on attached sessions, `effigy_ui::steps`
+  live-step labels (`ComposeSteps`, `ComposeStepEventExt`), and
+  `OwnershipContext` verification before exec-group teardown. Whole-project
+  container-preserving `Compose::stop_managed` has no Phase 5A Effigy caller
+  (`shutdown_container_with_progress` removes containers via `Compose::kill` /
+  `Compose::down_with_progress`, and peer data handover stops only selected
+  peer service subsets without caller ownership labels).
 - **Health and readiness probes (`barge_containers::health`):** TCP, HTTP, and
   exec probes and budgeted readiness waits (`run_probe`, `wait_until_ready`,
   `wait_until_ready_with`). When Effigy resolves a non-IP, non-`localhost`

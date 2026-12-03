@@ -1093,7 +1093,7 @@ pub(super) fn take_stale_owned_container(
 
 /// The identifier nerdctl names when a create lost to its own name store:
 /// `name "<container>" is already used by ID <id>`.
-fn name_store_conflict(message: &str) -> Option<String> {
+pub(super) fn name_store_conflict(message: &str) -> Option<String> {
     let marker = "is already used by id";
     let start = message.to_ascii_lowercase().find(marker)? + marker.len();
     message[start..]

@@ -9,8 +9,8 @@ use std::path::Path;
 
 pub use barge_containers::compose::{
     parse_progress, Compose, ComposeContainer, ComposePort, ComposeSpec, ComposeTarget,
-    DownOptions, ExecSpec, KillOptions, LogsOptions, ManagedStop, OutputLineCallback, OutputStream,
-    ProgressEvent, ProgressKind, PsScope, PullPolicy, StopOutcome, UpOptions,
+    DownOptions, ExecSpec, KillOptions, LogsOptions, OutputLineCallback, OutputStream,
+    ProgressEvent, ProgressKind, PsScope, PullPolicy, UpOptions,
 };
 use barge_containers::{Docker, DockerTarget, Nerdctl};
 use effigy_kernel::observe::Observed;

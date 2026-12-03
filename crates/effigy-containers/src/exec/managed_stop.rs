@@ -8,8 +8,6 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-pub use barge_containers::compose::{ManagedStop, StopOutcome};
-
 use super::colima_runtime::run_runtime_command_capture_for_policy_with_absolute_deadline;
 use super::implementation::{owned_service_listing_args, ContainerExecError, OwnershipContext};
 use crate::EffectiveContainerPolicy;

@@ -49,8 +49,9 @@ pub use colima_runtime::{
     HEALTHCHECK_PIDFILE_STALE_MINUTES, HEALTHCHECK_TASK_ROOT,
 };
 pub use compose_ops::{
-    compose_ps_for_policy, run_compose_exec_for_policy, run_compose_logs_for_policy,
-    run_compose_up_with_env_owner, shutdown_container_with_progress, ComposeUpRequest,
+    compose_ps_for_policy, prepare_compose_logs_command, run_compose_exec_for_policy,
+    run_compose_logs_for_policy, run_compose_up_with_env_owner, shutdown_container_with_progress,
+    ComposeUpRequest,
 };
 pub use compose_progress::{
     parse_compose_step_event, parse_progress, service_from_container_name, ComposeStepEvent,
@@ -87,9 +88,7 @@ pub use implementation::{
     RunningComposeContainerInventory, RuntimeInventoryFailure, SharedProjectContainer,
     VerifiedComposeContainer, WorkspaceBuilderPreparation,
 };
-pub use managed_stop::{
-    end_owned_container_process_group, verify_owned_stack_for_shutdown, ManagedStop, StopOutcome,
-};
+pub use managed_stop::{end_owned_container_process_group, verify_owned_stack_for_shutdown};
 pub use mounts::ensure_isolated_mount_host_points;
 pub use parse::{
     compose_status_is_created, compose_status_is_running, parse_running_compose_containers,

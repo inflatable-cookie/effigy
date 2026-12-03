@@ -725,12 +725,16 @@ gateway, data seeding, secrets vault, and CLI/UI contracts:
   `ContainerExecError`.
 - `compose.rs`, `exec/compose_ops.rs`, `exec/compose_progress.rs`,
   `exec/compose_steps.rs`, and `exec/managed_stop.rs` delegate Compose targets,
-  `up`/`kill`/`down`/`ps`/`logs`/`exec` execution, progress parsing, and
-  exec-group teardown to `barge_containers::compose::Compose` across
-  `effigy-containers`, `effigy-runtime`, and runner lifecycle/teardown paths
-  while keeping Effigy's `effigy_ui::steps` presentation, K12 secret-free env
-  handling (`Compose::up_invocation` retained custody for VM values),
-  `DetachedOutputRecord` log tail retention, and `OwnershipContext` guards.
+  `up`/`kill`/`down`/`ps`/`logs`/`logs_invocation`/`exec` execution, progress
+  parsing, and exec-group teardown (`stop_exec_group`) to
+  `barge_containers::compose::Compose` across `effigy-containers`,
+  `effigy-runtime` (`session`, `write`, `read`), and runner lifecycle/teardown
+  paths while keeping Effigy's `effigy_ui::steps` presentation, K12 secret-free
+  env handling (`Compose::up_invocation` retained custody for VM values),
+  deadline enforcement before every `up` attempt/retry, `DetachedOutputRecord`
+  log tail retention, `TerminalGuard` / process-group supervision on attached
+  log streaming, and `OwnershipContext` guards. Whole-project
+  container-preserving `Compose::stop_managed` has no Phase 5A Effigy caller.
 - `health.rs` delegates TCP/HTTP health probes and readiness wait loops to
   `barge_containers::health` (`run_probe`, `wait_until_ready_with`), resolving
   non-`localhost` hostnames per attempt while preserving HTTP `Host` headers

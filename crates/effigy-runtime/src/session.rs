@@ -2,7 +2,6 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use effigy_containers::ContainerAction;
 use effigy_containers::{
     session::{
         attached_session_process_plans, attached_session_tab_order,
@@ -17,7 +16,7 @@ use effigy_process::ProcessSpec;
 use effigy_tui::multiprocess::{run_multiprocess_tui, MultiProcessTuiOptions};
 
 use crate::signals::{
-    install_stop_requested_flag, spawn_compose_plan_inherit, terminate_inherited_child_graceful,
+    install_stop_requested_flag, spawn_compose_logs_inherit, terminate_inherited_child_graceful,
 };
 use crate::EffigyRuntimeError;
 use effigy_ui::steps::ProgressSource;
@@ -149,14 +148,8 @@ where
         "[info] following `{service}` logs; use Ctrl+C to stop the session and apply the configured shutdown policy"
     );
     let flag = install_stop_requested_flag()?;
-    let plan = crate::container_manager::compose_invocation_plan(
-        repo_root,
-        policy,
-        ["logs", "--follow", "--tail", "100", service.as_str()],
-        ContainerAction::Logs,
-        "docker compose logs --follow",
-    )?;
-    let (mut child, _terminal) = spawn_compose_plan_inherit(&plan)?;
+    let (mut child, _terminal) =
+        spawn_compose_logs_inherit(repo_root, policy, service.as_str(), true, Some(100))?;
     let termination_reason = loop {
         if flag.load(std::sync::atomic::Ordering::Relaxed) {
             break "signal";
