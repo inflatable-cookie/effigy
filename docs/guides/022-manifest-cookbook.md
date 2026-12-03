@@ -1211,3 +1211,15 @@ units). Scalar needs can appear once, while labels may repeat. For example,
 `linux-x86_64+gpu+cores=8+memory=16g` selects a Linux x86_64 target with a GPU,
 at least eight cores, and 16 GiB of memory. These suffixes work in task
 defaults, task tables, test suites, and `--platform`.
+
+When the account declares run targets (`run-targets.json`), a task with a
+non-local constraint runs on the Barge target that Barge places it on. Effigy
+sends the checkout's Git tree and its working-tree patch, runs the command with
+`sh -c` in the same checkout-relative directory, and forwards only the task's
+explicit environment, so the host's ambient environment never reaches the
+remote machine. The remote exit status and output come back as the task's own.
+Barge keeps a run here when this host matches and no remote target wins, and
+without run targets the task runs here as before. Commands that invoke `oxide`
+or read `OXIDE_PLATFORM` stay on this host until Oxide runs on remote targets. A
+remote run does not yet get a stop request, stdin, a terminal, or Barge's shared
+cache directories.

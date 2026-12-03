@@ -92,7 +92,7 @@ impl effigy_builtin::HostSuiteCustody for SuiteCustody {
             ));
         };
         let _scope = run.enter();
-        let exit = crate::runner::task_engine::run_plain(
+        let exit = crate::runner::task_engine::run_plain_on_host(
             run,
             crate::runner::task_engine::PlainCommand {
                 command,

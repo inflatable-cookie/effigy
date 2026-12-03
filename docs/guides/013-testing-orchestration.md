@@ -147,6 +147,9 @@ including `host`, bare OS or architecture names, `any`, and `local`, followed
 by optional capability needs such as `+display`, `+gpu`, `+remote`, `+cores=8`,
 `+memory=16g`, `+vram=512m`, or `+label=oxide`.
 
+Suites run on this host whatever their platform selects. Remote suite dispatch
+is pending (effigy#1213); task dispatch in guide 022 is live.
+
 Focused suites can stay off the default board:
 
 ```toml

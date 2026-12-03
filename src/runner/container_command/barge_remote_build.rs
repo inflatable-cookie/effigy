@@ -423,8 +423,8 @@ pub(in crate::runner) trait RemoteTransport {
 }
 
 /// The real transport: the account's lease, run and fetch through `barge-machine`.
-struct BargeTransport<'a> {
-    barge: &'a Barge,
+pub(in crate::runner) struct BargeTransport<'a> {
+    pub(in crate::runner) barge: &'a Barge,
 }
 
 impl RemoteTransport for BargeTransport<'_> {
@@ -484,7 +484,7 @@ impl<'a, T: RemoteTransport> LeaseGuard<'a, T> {
             .unwrap_or_default()
     }
 
-    fn run(
+    pub(in crate::runner) fn run(
         &self,
         request: &RunRequest,
         cancel: &AtomicBool,
@@ -498,7 +498,7 @@ impl<'a, T: RemoteTransport> LeaseGuard<'a, T> {
     }
 
     /// Return the lease, retrying once. Ownership is given up only on success.
-    fn release(&mut self) -> Result<(), String> {
+    pub(in crate::runner) fn release(&mut self) -> Result<(), String> {
         let Some(lease) = self.lease.as_ref() else {
             return Ok(());
         };
@@ -771,7 +771,7 @@ fn output_status_label(status: OutputStatus) -> &'static str {
     }
 }
 
-fn stage_label(stage: RunStage) -> &'static str {
+pub(in crate::runner) fn stage_label(stage: RunStage) -> &'static str {
     match stage {
         RunStage::Connecting => "connecting",
         RunStage::Waking => "waking",
