@@ -2818,6 +2818,17 @@ labels stacks.
 profile is not declared (`NotManaged`), no lease is taken, no label is rendered
 and no Barge state is created. Unreadable Barge state is an error.
 
+Barge's `barge_containers::leases` owns acquisition, wait and sweep coordination.
+Effigy adapts runtime inventory and teardown and retains the existing sweep-lock
+directory for interoperability. Checkout lease records remain under Effigy's
+gated record boundary.
+
+Barge's `ProcessTransport` is non-interactive and accepts buffered stdin with a
+new relative timeout. Effigy's direct Colima exec also inherits terminal and
+TTY streams and carries one absolute deadline through target verification and
+execution, so that path remains in Effigy. The kernel remote adapter retains
+its secret-free relay and sentinel recovery.
+
 **Acquire before apply.** `container up`, a task activation's apply and the
 `effigy-release` builder acquire `(profile, project)` before Compose runs. The
 owner is the Barge worktree lease holding the checkout, else the checkout path.

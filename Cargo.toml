@@ -98,6 +98,7 @@ fault-injection = ["effigy-kernel/fault-injection"]
 
 [dependencies]
 barge.workspace = true
+barge-containers.workspace = true
 barge-machine.workspace = true
 base64 = "0.23"
 effigy-bootstrap = { path = "crates/effigy-bootstrap" }
