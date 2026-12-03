@@ -1021,7 +1021,7 @@ pub fn run_compose_invocation_streaming_with_env(
         // stale one and retry once.
         Err(error) => {
             if let ContainerExecError::Failure { stdout, stderr, .. } = &error {
-                if take_stale_owned_container(repo_root, policy, stdout, stderr)? {
+                if take_stale_owned_container(repo_root, policy, stdout, stderr, None)? {
                     return run_detached_command_streaming_with_env(
                         repo_root,
                         &program,
@@ -1048,14 +1048,28 @@ pub(super) fn take_stale_owned_container(
     policy: &EffectiveContainerPolicy,
     stdout: &str,
     stderr: &str,
+    deadline: Option<Instant>,
 ) -> Result<bool, ContainerExecError> {
     let Some(claimed) = name_store_conflict(&format!("{stdout}\n{stderr}")) else {
         return Ok(false);
     };
-    let Ok(observed) =
-        inspect_containers_for_policy(repo_root, policy, std::slice::from_ref(&claimed), None)
-    else {
-        return Ok(false);
+    if let Some(limit) = deadline {
+        super::process::remaining_until_deadline(limit, "runtime inspect")?;
+    }
+    let observed = match inspect_containers_for_policy(
+        repo_root,
+        policy,
+        std::slice::from_ref(&claimed),
+        deadline,
+    ) {
+        Ok(output) => output,
+        Err(error) if super::process::error_is_timeout(&error) => return Err(error),
+        Err(_) => {
+            if let Some(limit) = deadline {
+                super::process::remaining_until_deadline(limit, "runtime inspect")?;
+            }
+            return Ok(false);
+        }
     };
     let project = serde_json::from_slice::<serde_json::Value>(&observed.stdout)
         .ok()
@@ -1072,13 +1086,25 @@ pub(super) fn take_stale_owned_container(
     // A running container's `rm -f` is a kill the restart manager may undo for
     // `restart: unless-stopped`; stopping first records a user stop, so the
     // removal holds (effigy#376). A stop that finds nothing running is fine.
-    let _ = run_docker_capture(
+    if let Some(limit) = deadline {
+        super::process::remaining_until_deadline(limit, "runtime stop")?;
+    }
+    match capture_runtime_command(
         repo_root,
         policy,
         &[OsString::from("stop"), OsString::from(&claimed)],
         "runtime stop",
-    );
-    let removed = run_docker_capture(
+        Some(CONTAINER_SHUTDOWN_TIMEOUT),
+        deadline,
+    ) {
+        Ok(_) => {}
+        Err(error) if super::process::error_is_timeout(&error) => return Err(error),
+        Err(_) => {}
+    }
+    if let Some(limit) = deadline {
+        super::process::remaining_until_deadline(limit, "runtime rm")?;
+    }
+    let removed = capture_runtime_command(
         repo_root,
         policy,
         &[
@@ -1087,6 +1113,8 @@ pub(super) fn take_stale_owned_container(
             OsString::from(&claimed),
         ],
         "runtime rm",
+        Some(CONTAINER_SHUTDOWN_TIMEOUT),
+        deadline,
     )?;
     Ok(removed.status.success())
 }

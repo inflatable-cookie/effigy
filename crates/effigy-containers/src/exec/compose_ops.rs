@@ -420,7 +420,8 @@ fn run_barge_compose_up_observed(
                         && name_store_conflict(&format!("{stdout}\n{stderr}")).is_some()
                     {
                         let _ = timeout_from_deadline(deadline, label)?;
-                        if take_stale_owned_container(repo_root, policy, stdout, stderr)? {
+                        if take_stale_owned_container(repo_root, policy, stdout, stderr, deadline)?
+                        {
                             return attempt(on_line);
                         }
                     }
