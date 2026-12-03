@@ -287,8 +287,8 @@ fn read_scanned(path: &Path) -> std::io::Result<Vec<u8>> {
 
 /// The `package.json` scripts a package-manager invocation runs, from `cwd`.
 ///
-/// A `run` names one script. Any other first word is taken as a script name too,
-/// since yarn runs scripts by bare name and bun and npm may. Each named script
+/// A `run` names one script. Without `run`, the words are taken as script names
+/// too, since yarn runs scripts by bare name and bun and npm may. Each named script
 /// comes with the `pre` and `post` scripts npm runs around it. An invocation other
 /// than `run` also runs the lifecycle scripts the package defines, which covers
 /// `npm install`, `npm publish` and `npm test`. `bun test` is followed only as far
@@ -300,9 +300,9 @@ fn package_scripts(cwd: &Path, following: &[&str]) -> Result<Vec<Invocation>, Un
         .copied()
         .filter(|word| !word.starts_with('-'))
         .collect();
-    let Some(&first) = words.first() else {
+    if words.is_empty() {
         return Ok(Vec::new());
-    };
+    }
     let manifest = cwd.join("package.json");
     if !manifest.is_file() {
         return Ok(Vec::new());
@@ -312,12 +312,19 @@ fn package_scripts(cwd: &Path, following: &[&str]) -> Result<Vec<Invocation>, Un
     let Some(scripts) = value.get("scripts").and_then(serde_json::Value::as_object) else {
         return Ok(Vec::new());
     };
+    // A flag with a value leaves the value among the words, so the script is the
+    // word after `run` wherever it appears. Without `run`, every word may name a
+    // script, which over-follows rather than mistaking a flag value for the script.
     let mut names: Vec<&str> = Vec::new();
-    if first == "run" || first == "run-script" {
-        names.extend(words.get(1).copied());
-    } else {
-        names.push(first);
-        names.extend(LIFECYCLE.iter().copied());
+    match words
+        .iter()
+        .position(|word| *word == "run" || *word == "run-script")
+    {
+        Some(index) => names.extend(words.get(index + 1).copied()),
+        None => {
+            names.extend(words.iter().copied());
+            names.extend(LIFECYCLE.iter().copied());
+        }
     }
     let mut invoked = Vec::new();
     for name in names {
@@ -1303,6 +1310,12 @@ mod tests {
 
         std::fs::write(&manifest, r#"{"scripts":{"build":"echo build"}}"#).expect("manifest");
         assert!(!uses_oxide_contract("npm run build", dir.path()));
+
+        std::fs::write(&manifest, r#"{"scripts":{"build":"oxide build"}}"#).expect("manifest");
+        assert!(
+            uses_oxide_contract("npm --cache cache run build", dir.path()),
+            "a flag's value is not taken for the script name"
+        );
     }
 
     #[test]
