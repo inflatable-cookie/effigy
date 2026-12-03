@@ -1,13 +1,13 @@
 use std::ffi::OsString;
 use std::path::Path;
 
+use effigy_containers::exec::{shutdown_container_with_progress, ProgressEvent};
 use effigy_containers::{
-    colima::shutdown_compose_commands, EffectiveComposeSource, EffectiveContainerPolicy,
+    BackendId, ContainerAction, EffectiveComposeSource, EffectiveContainerPolicy,
 };
-use effigy_containers::{BackendId, ContainerAction};
 use serde_yaml::{Mapping, Value};
 
-use crate::container_manager::{compose_invocation_plan_from_args, runtime_invocation_plan};
+use crate::container_manager::runtime_invocation_plan;
 use crate::signals::run_runtime_plan_capture;
 use crate::EffigyRuntimeError;
 
@@ -41,44 +41,25 @@ pub(super) fn prepare_shutdown(
     Ok(true)
 }
 
-/// The backend effect of a shutdown: the policy's Compose stop commands.
+/// The backend effect of a shutdown: stop and dismantle the Compose project
+/// through Barge [`Compose`].
 pub(super) fn run_shutdown_compose(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), EffigyRuntimeError> {
-    run_shutdown_compose_watched(repo_root, policy, &mut |_| {})
+    run_shutdown_compose_with_progress(repo_root, policy, &mut |_| {})
 }
 
-/// [`run_shutdown_compose`], reporting each line the runtime prints while it
-/// stops and removes the services, so `container down` can name the service it
-/// is working on as it happens (effigy#313). The output still lands in the
-/// checkout's retained backend record.
-pub(super) fn run_shutdown_compose_watched(
+/// [`run_shutdown_compose`], forwarding typed Barge [`ProgressEvent`] updates
+/// so `container down` can name the service it is working on as it happens
+/// (effigy#313).
+pub(super) fn run_shutdown_compose_with_progress(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
-    on_line: &mut dyn FnMut(&str),
+    progress: &mut dyn FnMut(ProgressEvent),
 ) -> Result<(), EffigyRuntimeError> {
-    for (args, label) in shutdown_compose_commands(policy) {
-        let plan = compose_invocation_plan_from_args(
-            repo_root,
-            policy,
-            args,
-            ContainerAction::Shutdown,
-            label,
-        )?;
-        effigy_containers::exec::run_compose_invocation_streaming_with_env(
-            &plan.repo_root,
-            policy,
-            &plan.program,
-            &plan.args,
-            &plan.label,
-            &[],
-            None,
-            on_line,
-        )
-        .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    }
-    Ok(())
+    shutdown_container_with_progress(repo_root, policy, false, progress)
+        .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))
 }
 
 pub(super) fn remove_generated_service_images(

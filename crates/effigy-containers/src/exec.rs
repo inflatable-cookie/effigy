@@ -1,4 +1,5 @@
 mod colima_runtime;
+mod compose_ops;
 mod compose_progress;
 mod compose_steps;
 mod engine;
@@ -47,8 +48,14 @@ pub use colima_runtime::{
     SshAgentSocketOutcome, SshAgentSymlinkRepair, HEALTHCHECK_PIDFILE_PATTERN,
     HEALTHCHECK_PIDFILE_STALE_MINUTES, HEALTHCHECK_TASK_ROOT,
 };
+pub use compose_ops::{
+    compose_ps_for_policy, prepare_compose_logs_command, run_compose_exec_for_policy,
+    run_compose_logs_for_policy, run_compose_up_with_env_owner, shutdown_container_with_progress,
+    ComposeUpRequest,
+};
 pub use compose_progress::{
-    parse_compose_step_event, service_from_container_name, ComposeStepEvent,
+    parse_compose_step_event, parse_progress, service_from_container_name, ComposeStepEvent,
+    ComposeStepEventExt, ProgressEvent, ProgressKind,
 };
 pub use compose_steps::{runtime_wait, ComposeSteps, TimedStep};
 pub use engine::EngineAbsence;

@@ -11,7 +11,12 @@ use effigy_kernel::observe::Observed;
 use effigy_kernel::store::BackendMetadata;
 use effigy_manifest::ManifestContainerDriver;
 
-use crate::{BackendId, ContainerPolicyError, EffectiveContainerPolicy};
+pub use barge_containers::backend::{
+    BackendId, DockerTarget, EngineAbsence, EngineCapabilities, EngineKind,
+};
+pub use barge_containers::{Docker, Nerdctl};
+
+use crate::{ContainerPolicyError, EffectiveContainerPolicy};
 
 /// The runtime endpoint volume commands use for the Docker engine. Every
 /// other endpoint names a Colima profile.
@@ -59,10 +64,11 @@ impl ExactBackend {
 }
 
 fn from_engine(engine: &str) -> Result<BackendId, String> {
-    match engine {
-        "docker-compose" => Ok(BackendId::docker_compose()),
-        "colima-nerdctl" => Ok(BackendId::colima_nerdctl()),
-        _ => Err(format!("recorded backend `{engine}` is not a known engine")),
+    let id = BackendId::new(engine);
+    if id == BackendId::docker_compose() || id == BackendId::colima_nerdctl() {
+        Ok(id)
+    } else {
+        Err(format!("recorded backend `{engine}` is not a known engine"))
     }
 }
 

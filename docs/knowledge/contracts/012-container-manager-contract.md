@@ -2,7 +2,7 @@
 
 Owner: Platform
 Created: 2026-05-05
-Last Updated: 2026-11-16
+Last Updated: 2026-12-03
 
 ## Purpose
 
@@ -20,10 +20,10 @@ The canonical facade crate is `effigy_containers`.
 
 It owns:
 
-- `ContainerManager`
+- `BackendId` (re-exported from `barge_containers::BackendId`)
 - `ContainerBackend`
 - `ContainerBackendRegistry`
-- `BackendId`
+- `EngineCapabilities` / `ContainerBackendCapabilities`
 - typed runtime state
 - typed operation reports
 - interrupt policy for attached sessions
@@ -91,10 +91,14 @@ Shipped manager-owned surfaces:
 - internal lifecycle operation reports
 - runner-level exec/copy/data/lifecycle backend selection
 
-Remaining compatibility boundary:
+Remaining compatibility and Barge adapter boundaries:
 
-- `effigy-containers::compose` keeps `ComposeBackend` and
-  `resolve_compose_backend()` as temporary lower-level compatibility wrappers
+- `effigy-containers::backend` re-exports `barge_containers::backend::{BackendId, DockerTarget, EngineAbsence, EngineCapabilities, EngineKind}` and `barge_containers::{Docker, Nerdctl}`, while keeping Effigy's store-backed `exact_backend`, `runtime_endpoint`, and `global_endpoint` policy resolution
+- `effigy-containers::mount_spec`, `exec::engine`, and `exec::parse` delegate mount parsing/canonicalization, `EngineAbsence`, and `ps`/`stats`/`inspect` decoding to `barge_containers::{mount_spec, backend, parse}` while keeping Effigy's error mapping and `RunningComposeContainer` / `InspectedContainerIdentity` adapter surface
+- `effigy-containers::compose` re-exports `barge_containers::compose` (`ComposeTarget`, `Compose`, `ComposeSpec`, `ProgressEvent`, `parse_progress`, `ComposeContainer`, `PsScope`) and provides `compose_target_for_repo`, `compose_spec_for_repo`, `compose_for_repo`, and `compose_fileless_for_repo`. Compose execution (`up`, `kill`, `down`, `ps`, captured `logs`, attached-session `logs_invocation`, `exec`, and `stop_exec_group`) across `effigy-containers::exec`, `effigy-runtime`, and runner lifecycle/teardown paths delegates to `barge_containers::compose::Compose`, keeping `ComposeBackend`, `resolve_compose_backend()`, and `compose_args()`/`compose_invocation_for_repo()` only for interactive transport/shell and remaining compatibility callers (with Phase 5B runtime/environment/lease internals deferred)
+- `effigy-containers::exec::compose_progress` and `exec::compose_steps` delegate progress parsing to `barge_containers::compose::parse_progress` while keeping Effigy's `effigy_ui::steps` live progress formatting
+- `effigy-containers::exec::managed_stop` delegates exec-group teardown (`stop_exec_group`) to `barge_containers::compose::Compose` after Effigy `OwnershipContext` verification (whole-project container-preserving `Compose::stop_managed` is not invoked in Phase 5A because Effigy teardown removes containers via `kill`/`down` and peer data handover targets service subsets)
+- `effigy-containers::health` delegates TCP/HTTP probes and budgeted waits to `barge_containers::health` (`run_probe`, `wait_until_ready`, `wait_until_ready_with`), preserving HTTP virtual-host `Host` headers (`with_host_header`), supplying all resolved address candidates (`with_fallback_host`), and re-resolving hostnames per attempt while `health::readiness` retains Compose-inspect per-service readiness diagnostics
 - `effigy-containers::colima` builds Effigy's Barge handle and holds the
   Compose argument builders; `effigy-containers::exec` keeps the Colima adapter
   (`exec/colima_runtime.rs`) and direct exec helpers. Colima lifecycle,

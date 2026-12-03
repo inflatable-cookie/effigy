@@ -85,10 +85,29 @@ pub fn spawn_runtime_plan_inherit(
     .map(|(child, guard)| (child, guard._terminal))
 }
 
-pub fn spawn_compose_plan_inherit(
-    plan: &ContainerComposeInvocationPlan,
+/// Spawn Barge-prepared `compose logs` with inherited terminal stdio and
+/// session/process-group isolation for graceful signal teardown.
+pub fn spawn_compose_logs_inherit(
+    repo_root: &Path,
+    policy: &effigy_containers::EffectiveContainerPolicy,
+    service: &str,
+    follow: bool,
+    tail: Option<u64>,
 ) -> Result<(std::process::Child, effigy_ui::steps::TerminalGuard), EffigyRuntimeError> {
-    spawn_compose_plan_inherit_with_env(plan, &[]).map(|(child, guard)| (child, guard._terminal))
+    let mut options = effigy_containers::compose::LogsOptions::default();
+    options.follow = follow;
+    options.tail = tail;
+    options.services = vec![service.to_owned()];
+    let (program, args) =
+        effigy_containers::exec::prepare_compose_logs_command(repo_root, policy, &options)
+            .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
+    let label = if follow {
+        "docker compose logs --follow"
+    } else {
+        "docker compose logs"
+    };
+    spawn_command_inherit_os(repo_root, &program.to_string_lossy(), &args, label, &[])
+        .map(|(child, guard)| (child, guard._terminal))
 }
 
 /// The child and, when a VM-hosted backend needed interpolation, the file it

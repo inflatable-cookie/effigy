@@ -3,13 +3,15 @@ mod report;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use effigy_containers::{
+    compose::ExecSpec,
     exec::{
-        capture_running_container_stats_for_profile, colima_profile_warnings,
+        capture_compose_ps, capture_running_container_stats_for_profile, colima_profile_warnings,
         compose_status_is_running, list_compose_containers_for_policy_including_stopped,
         list_compose_containers_for_project_including_stopped, observe_runtime_backend,
-        run_compose_invocation_capture, runtime_backend_is_running, selected_backend_label,
+        run_compose_exec_for_policy, runtime_backend_is_running, selected_backend_label,
         ContainerExecError, RuntimeObservation,
     },
     health::probe_health_status,
@@ -23,12 +25,8 @@ use effigy_containers::{
 };
 use effigy_containers::{ContainerAction, ContainerRuntimeState};
 
-use crate::container_manager::{
-    compose_invocation_plan, lifecycle_operation_report, runtime_invocation_plan,
-};
-use crate::signals::{
-    run_compose_plan_capture, run_runtime_plan_capture, spawn_runtime_plan_inherit,
-};
+use crate::container_manager::{lifecycle_operation_report, runtime_invocation_plan};
+use crate::signals::{run_runtime_plan_capture, spawn_runtime_plan_inherit};
 use crate::{Capability, EffigyRuntimeError};
 pub(crate) use discovery::{
     discover_effigy_repos_under, discover_running_environments,
@@ -89,15 +87,10 @@ pub fn run_container_status(
         annotate_service_health(repo_root, &policy, &mut services);
     }
     let compose_ps = if runtime_running && services.is_empty() && policy.render.is_none() {
-        let plan = compose_invocation_plan(
-            repo_root,
-            &policy,
-            ["ps"],
-            ContainerAction::Status,
-            "docker compose ps",
-        )?;
-        let output = run_compose_plan_capture(&plan)?;
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        Some(
+            capture_compose_ps(repo_root, &policy, &[], "docker compose ps")
+                .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?,
+        )
     } else {
         None
     };
@@ -460,23 +453,10 @@ fn probe_primary_service_exec_ready(
 ) -> Result<(Option<bool>, Option<String>), EffigyRuntimeError> {
     let working_dir = load_container_exec_working_dir(repo_root, requested_name)
         .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    let working_dir_str = working_dir.to_string_lossy().into_owned();
-    let plan = compose_invocation_plan(
-        repo_root,
-        policy,
-        [
-            "exec",
-            "-T",
-            "-w",
-            working_dir_str.as_str(),
-            policy.primary_service.as_str(),
-            "true",
-        ],
-        ContainerAction::Status,
-        "docker compose exec readiness status probe",
-    )?;
+    let mut exec_spec = ExecSpec::new(policy.primary_service.as_str(), vec!["true".into()]);
+    exec_spec.workdir = Some(working_dir.clone());
     let exec_ready = classify_exec_probe_result(
-        run_compose_invocation_capture(&plan.repo_root, &plan.program, &plan.args, &plan.label)
+        run_compose_exec_for_policy(repo_root, policy, &exec_spec, Duration::from_secs(30))
             .map(|_| ()),
     )?;
     Ok(primary_service_exec_readiness(

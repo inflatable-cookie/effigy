@@ -2733,6 +2733,7 @@ fn install_fake_container_runtime(
 ) -> (std::path::PathBuf, std::path::PathBuf) {
     let bin_dir = root.join("bin");
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(root.join("home/.colima")).expect("mkdir .colima");
     let colima_state = root.join("colima-running");
     let colima = bin_dir.join("colima");
     let docker = bin_dir.join("docker");
@@ -2819,7 +2820,7 @@ case "$*" in
               race_pending=0
               continue
             fi
-            if [ "$race_arg" = "-f" ]; then race_pending=1; fi
+            if [ "$race_arg" = "-f" ] || [ "$race_arg" = "--file" ]; then race_pending=1; fi
           done
           if [ -n "$race_file" ] && /usr/bin/grep -q "restart:" "$race_file"; then
             printf 'OCI runtime start failed: cannot start a container that has stopped\n' >&2
@@ -2846,7 +2847,7 @@ case "$*" in
                 label=com.docker.compose.project=*)
                   row_project="${arg#label=com.docker.compose.project=}"
                   ;;
-                -p)
+                -p|--project-name)
                   row_project_pending=1
                   ;;
                 *)
@@ -2880,7 +2881,7 @@ case "$*" in
           queried="$arg"
         done
         inspected="${queried#/}"
-        if [ "$inspected" = "fixture-web-dev-app-1" ]; then
+        if [ "$inspected" = "fixture-web-dev-app-1" ] || [ "$inspected" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]; then
           /bin/cat "${EFFIGY_TEST_OWNED_INSPECT_FILE:-$fixture_inspect}"
         else
           row_project="${inspected%-app-1}"
@@ -2970,10 +2971,19 @@ case "$*" in
             ;;
           *)
             if [ -n "${EFFIGY_TEST_EXEC_REMOTE_MODE:-}" ]; then
-              last_arg=""
+              prev1=""
+              prev2=""
+              prev3=""
               for arg in "$@"; do
-                last_arg="$arg"
+                if [ "$prev2" = "barge-stop" ]; then
+                  sh -c "$prev3" "barge-stop" "$prev1" "$arg"
+                  exit $?
+                fi
+                prev3="$prev2"
+                prev2="$prev1"
+                prev1="$arg"
               done
+              last_arg="$prev1"
               case "$last_arg" in
                 kill\ -TERM*|alive\(\)*)
                   sh -c "$last_arg"
@@ -4163,7 +4173,7 @@ fn cli_container_data_pull_production_json_reports_hook_contract() {
     );
     let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
     assert!(
-        colima_invocations.contains(" up -d"),
+        colima_invocations.contains(" up --detach") || colima_invocations.contains(" up -d"),
         "got: {colima_invocations}"
     );
 }
@@ -4349,11 +4359,11 @@ fn cli_container_up_detached_starts_colima_and_reports_ready() {
         .find(|line| line.contains("nerdctl --profile dev -- compose "))
         .unwrap_or_else(|| panic!("no Colima Compose invocation: {colima_invocations}"));
     assert!(
-        compose_up.contains(" -f "),
+        compose_up.contains(" --file ") || compose_up.contains(" -f "),
         "the generated Compose inputs reach the Colima fallback: {compose_up}"
     );
     assert!(
-        compose_up.contains(" up -d"),
+        compose_up.contains(" up --detach") || compose_up.contains(" up -d"),
         "the fallback starts the environment detached: {compose_up}"
     );
 }
@@ -4502,7 +4512,8 @@ fn cli_container_up_null_dns_overlay_reaches_fake_colima_and_keeps_budget_refusa
     let compose_up_calls = under_log
         .lines()
         .filter(|line| {
-            line.contains("nerdctl --profile dev -- compose ") && line.contains(" up -d")
+            line.contains("nerdctl --profile dev -- compose ")
+                && (line.contains(" up --detach") || line.contains(" up -d"))
         })
         .count();
     assert_eq!(
@@ -4534,13 +4545,14 @@ fn cli_container_up_null_dns_overlay_reaches_fake_colima_and_keeps_budget_refusa
     );
     assert!(
         !over_log.lines().any(|line| {
-            line.contains("nerdctl --profile dev -- compose ") && line.contains(" up -d")
+            line.contains("nerdctl --profile dev -- compose ")
+                && (line.contains(" up --detach") || line.contains(" up -d"))
         }),
         "over-budget refusal must happen before fake Colima compose up: {over_log}"
     );
 }
 
-/// The Compose inputs one fake runtime was handed, as `-f` names them.
+/// The Compose inputs one fake runtime was handed, as `-f`/`--file` names them.
 fn compose_inputs(log: &str) -> std::collections::BTreeSet<String> {
     let mut files = std::collections::BTreeSet::new();
     for line in log.lines() {
@@ -4551,7 +4563,7 @@ fn compose_inputs(log: &str) -> std::collections::BTreeSet<String> {
                     files.insert(arg.to_owned());
                 }
                 pending = false;
-            } else if arg == "-f" {
+            } else if arg == "-f" || arg == "--file" {
                 pending = true;
             }
         }
@@ -5454,7 +5466,8 @@ detach_timeout_secs = 1
     let mut runtime_calls = fs::read_to_string(&colima_args).expect("read colima args");
     runtime_calls.push_str(&fs::read_to_string(&docker_args).unwrap_or_default());
     assert!(
-        runtime_calls.contains(&format!("kill -TERM -- -{pgid}")),
+        runtime_calls.contains(&format!("kill -TERM -- -{pgid}"))
+            || runtime_calls.contains(&format!("barge-stop {pgid}")),
         "the exec adapter was asked to end the recorded group: {runtime_calls}"
     );
 
@@ -6016,7 +6029,11 @@ fn cli_container_attached_session_stops_environment_on_sigint() {
     let output = child.wait_with_output().expect("wait output");
     assert!(output.status.success(), "attached up failed: {output:?}");
     let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
-    assert!(colima_invocations.contains("logs --follow"));
+    assert!(
+        colima_invocations.contains("logs --no-color --follow --tail=100 app")
+            || colima_invocations.contains("logs --follow"),
+        "expected compose log stream invocation, got: {colima_invocations}"
+    );
     assert!(colima_invocations.contains("down --remove-orphans"));
 }
 
@@ -6154,8 +6171,9 @@ fn cli_container_attached_session_handles_sigint_during_startup() {
     );
     let docker_invocations = fs::read_to_string(&docker_args).unwrap_or_default();
     assert!(
-        !docker_invocations.contains("logs --follow"),
-        "startup stop should happen before log attach"
+        !docker_invocations.contains("logs --no-color --follow")
+            && !docker_invocations.contains("logs --follow"),
+        "startup stop should happen before log attach: {docker_invocations}"
     );
 }
 

@@ -1,15 +1,29 @@
-//! Container health check probing.
+//! Container health check probing, delegated to [`barge_containers::health`].
 //!
-//! Extracted from `src/runner/container_command.rs` — these are
-//! container-domain health check operations, not CLI shell behavior.
+//! Effigy parses declared `http://` and `tcp://` health check strings,
+//! resolves non-`localhost`/non-IP hostnames per attempt, preserves declared
+//! virtual-host HTTP `Host` headers and multi-address fallback candidates, and
+//! delegates probing and readiness loops to `barge_containers::health`.
 
+use barge_containers::health::readiness::{
+    wait_until_ready_with, ReadinessBudget, ReadinessOutcome,
+};
+pub use barge_containers::health::{
+    run_probe, CommandProbeTransport, HealthError, HealthProbe as BargeHealthProbe, HttpStatus,
+    ProbeFailure, ProbeKind, ProbeOutcome,
+};
+use barge_containers::transport::LocalTransport;
 use effigy_ui::steps::ProgressFrame;
 
 pub mod readiness;
 
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, ToSocketAddrs};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// Per-attempt connect and HTTP status-line timeout.
+const PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(400);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The answer one probe of a declared health check gave.
 ///
@@ -36,17 +50,21 @@ pub fn probe_health(check: &str) -> bool {
 
 /// Probe a health check once, keeping the answer the service gave.
 pub fn probe_health_detail(check: &str) -> HealthProbe {
-    if let Some((host, port, path)) = parse_http_health_check(check) {
-        return probe_http(&host, port, &path);
+    probe_health_detail_with(check, system_lookup)
+}
+
+fn probe_health_detail_with(
+    check: &str,
+    lookup: impl FnMut(&str, u16) -> Result<Vec<IpAddr>, ProbeFailure>,
+) -> HealthProbe {
+    let Ok(probe) = resolve_probe_with(check, lookup) else {
+        return HealthProbe::Unanswered;
+    };
+    match run_probe(&probe, &LocalTransport::new()) {
+        Ok(ProbeOutcome::Ready) => HealthProbe::Ready,
+        Ok(ProbeOutcome::StatusMismatch(status)) => HealthProbe::StatusMismatch(status),
+        _ => HealthProbe::Unanswered,
     }
-    if let Some((host, port)) = parse_tcp_health_check(check) {
-        return if probe_tcp(&host, port) {
-            HealthProbe::Ready
-        } else {
-            HealthProbe::Unanswered
-        };
-    }
-    HealthProbe::Unanswered
 }
 
 /// Quick health status check — returns a label for display.
@@ -161,58 +179,74 @@ pub fn wait_for_ready(
     timeout_secs: u64,
     stop_requested: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Option<&'static str>, HealthWaitError> {
+    wait_for_ready_with_lookup(subject, check, timeout_secs, stop_requested, system_lookup)
+}
+
+fn wait_for_ready_with_lookup(
+    subject: &str,
+    check: Option<&str>,
+    timeout_secs: u64,
+    stop_requested: Option<&std::sync::atomic::AtomicBool>,
+    mut lookup: impl FnMut(&str, u16) -> Result<Vec<IpAddr>, ProbeFailure>,
+) -> Result<Option<&'static str>, HealthWaitError> {
     let Some(check) = check else {
         return Ok(None);
     };
-    let started = Instant::now();
-    let timeout = Duration::from_secs(timeout_secs);
-    // A health wait is exactly the work the operator needs to watch: the frame
-    // names the probe now in flight and its attempt, and keeps the last answer
-    // the check gave, with elapsed time (effigy#460, Q-017).
     let (progress, step) = health_wait_progress(subject, check);
-    let mut attempts = 0_u32;
-    while started.elapsed() <= timeout {
-        if stop_requested.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-            step.finish_clear();
-            return Ok(Some("interrupted"));
+    let cancel = || stop_requested.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    let budget = ReadinessBudget {
+        total: Duration::from_secs(timeout_secs),
+        poll_interval: POLL_INTERVAL,
+    };
+    let mut on_progress = |info: &readiness::ReadinessProgress<'_>| {
+        if info.last_failure.is_some() {
+            progress.blocker(
+                format!("`{check}` did not answer healthy"),
+                "Health check has not answered",
+            );
         }
-        attempts += 1;
+        let attempt = info.attempt;
         progress.update(|previous| {
             ProgressFrame::new(format!(
-                "probing `{check}` for {subject} (attempt {attempts})"
+                "probing `{check}` for {subject} (attempt {attempt})"
             ))
             .label(format!("Checking {subject}"))
             .observations_from(previous)
         });
-        match probe_health_detail(check) {
-            HealthProbe::Ready => {
-                step.succeed(&format!("{subject} reports healthy"));
-                return Ok(Some("ready"));
-            }
-            // The service bound and answered this request with another
-            // status: spending the budget cannot change that answer, so the
-            // wait ends with the status it observed (effigy#455).
-            HealthProbe::StatusMismatch(status) => {
-                let error = HealthWaitError::StatusMismatch {
-                    subject: subject.to_owned(),
-                    check: check.to_owned(),
-                    status,
-                    timeout_secs,
-                };
-                step.fail(&format!(
-                    "{subject} answered HTTP {status} for `{check}`, not a ready status"
-                ));
-                return Err(error);
-            }
-            HealthProbe::Unanswered => {
-                progress.blocker(
-                    format!("`{check}` did not answer healthy"),
-                    "Health check has not answered",
-                );
-            }
+    };
+    let mut resolve = || resolve_probe_with(check, &mut lookup);
+    match wait_until_ready_with(
+        budget,
+        &LocalTransport::new(),
+        &cancel,
+        &mut on_progress,
+        &mut resolve,
+    ) {
+        Ok(ReadinessOutcome::Ready { .. }) => {
+            step.succeed(&format!("{subject} reports healthy"));
+            return Ok(Some("ready"));
         }
-        std::thread::sleep(Duration::from_millis(250));
+        Ok(ReadinessOutcome::Cancelled { .. }) => {
+            step.finish_clear();
+            return Ok(Some("interrupted"));
+        }
+        Ok(ReadinessOutcome::StatusMismatch { status, .. }) => {
+            let error = HealthWaitError::StatusMismatch {
+                subject: subject.to_owned(),
+                check: check.to_owned(),
+                status,
+                timeout_secs,
+            };
+            step.fail(&format!(
+                "{subject} answered HTTP {status} for `{check}`, not a ready status"
+            ));
+            return Err(error);
+        }
+        Ok(_) | Err(_) => {
+            // Timed out or invalid probe specs (e.g., whitespace in HTTP path) cannot pass.
+        }
     }
+
     step.fail(&format!(
         "{subject} did not report healthy within {timeout_secs}s ({check})"
     ));
@@ -275,100 +309,102 @@ pub fn split_host_port(authority: &str, default_port: u16) -> Option<(String, u1
     Some((authority.to_owned(), default_port))
 }
 
-/// How long one complete HTTP status line may take to arrive, and how long its
-/// bytes may be. TCP may split the response, so the whole line is read within
-/// this bound rather than trusting one `read` (effigy#455).
-const STATUS_LINE_DEADLINE: Duration = Duration::from_millis(400);
-const STATUS_LINE_LIMIT: usize = 512;
-
-fn probe_http(host: &str, port: u16, path: &str) -> HealthProbe {
-    let Some(mut stream) = connect_tcp(host, port) else {
-        return HealthProbe::Unanswered;
-    };
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
-        return HealthProbe::Unanswered;
+fn resolve_probe_with(
+    check: &str,
+    lookup: impl FnMut(&str, u16) -> Result<Vec<IpAddr>, ProbeFailure>,
+) -> Result<BargeHealthProbe, ProbeFailure> {
+    if let Some((host, port, path)) = parse_http_health_check(check) {
+        let resolved = resolve_candidate_hosts(&host, port, lookup)?;
+        let (first, rest) = resolved
+            .candidates
+            .split_first()
+            .ok_or(ProbeFailure::Unresolved)?;
+        let mut probe = BargeHealthProbe::new(
+            ProbeKind::Http {
+                host: first.clone(),
+                port,
+                path,
+                status: HttpStatus::Success,
+                host_header: None,
+            },
+            PROBE_ATTEMPT_TIMEOUT,
+        );
+        for candidate in rest {
+            probe = probe.with_fallback_host(candidate.clone());
+        }
+        if let Some(authority) = resolved.http_host_header {
+            probe = probe
+                .with_host_header(authority)
+                .map_err(|_| ProbeFailure::Unresolved)?;
+        }
+        return Ok(probe);
     }
-    // Only a complete, well-formed status line is evidence. A response that is
-    // still arriving, or that a peer closes after a prefix, is not: waiting can
-    // still change it, so it stays in the budgeted wait (effigy#455).
-    let deadline = Instant::now() + STATUS_LINE_DEADLINE;
-    let Some(line) = read_status_line(&mut stream, deadline) else {
-        return HealthProbe::Unanswered;
-    };
-    match http_status(&line) {
-        Some(status) if (200..400).contains(&status) => HealthProbe::Ready,
-        Some(status) => HealthProbe::StatusMismatch(status),
-        None => HealthProbe::Unanswered,
+    if let Some((host, port)) = parse_tcp_health_check(check) {
+        let resolved = resolve_candidate_hosts(&host, port, lookup)?;
+        let (first, rest) = resolved
+            .candidates
+            .split_first()
+            .ok_or(ProbeFailure::Unresolved)?;
+        let mut probe = BargeHealthProbe::new(
+            ProbeKind::Tcp {
+                host: first.clone(),
+                port,
+            },
+            PROBE_ATTEMPT_TIMEOUT,
+        );
+        for candidate in rest {
+            probe = probe.with_fallback_host(candidate.clone());
+        }
+        return Ok(probe);
     }
+    Err(ProbeFailure::Unresolved)
 }
 
-/// Read until the first line break, the response deadline, or the status-line
-/// limit. A response may arrive in any number of writes.
-fn read_status_line(stream: &mut TcpStream, deadline: Instant) -> Option<Vec<u8>> {
-    let mut line = Vec::with_capacity(64);
-    let mut chunk = [0u8; 128];
-    while !line.contains(&b'\n') {
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        stream.set_read_timeout(Some(remaining)).ok()?;
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return None,
-            Ok(count) => {
-                line.extend_from_slice(&chunk[..count]);
-                if line.len() > STATUS_LINE_LIMIT {
-                    return None;
-                }
-            }
+struct ResolvedHosts {
+    candidates: Vec<String>,
+    http_host_header: Option<String>,
+}
+
+/// Barge health probes accept IP literals and `localhost` so attempt
+/// teardown stays exact. Resolve any other hostname to all unique candidate
+/// IP literals and retain the original hostname for the HTTP `Host` header.
+fn resolve_candidate_hosts(
+    host: &str,
+    port: u16,
+    mut lookup: impl FnMut(&str, u16) -> Result<Vec<IpAddr>, ProbeFailure>,
+) -> Result<ResolvedHosts, ProbeFailure> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") || bare.parse::<IpAddr>().is_ok() {
+        return Ok(ResolvedHosts {
+            candidates: vec![bare.to_owned()],
+            http_host_header: None,
+        });
+    }
+    let addrs = lookup(bare, port)?;
+    let mut candidates = Vec::new();
+    for addr in addrs {
+        let rendered = addr.to_string();
+        if !candidates.contains(&rendered) {
+            candidates.push(rendered);
         }
     }
-    let end = line.iter().position(|byte| *byte == b'\n')?;
-    line.truncate(end + 1);
-    Some(line)
+    if candidates.is_empty() {
+        return Err(ProbeFailure::Unresolved);
+    }
+    Ok(ResolvedHosts {
+        candidates,
+        http_host_header: Some(bare.to_owned()),
+    })
 }
 
-/// The status code of a complete HTTP/1.x status line, or `None` when no
-/// definite status line arrived.
-///
-/// `HTTP/1.<digit> <3-digit code> <reason>` with the reason field present even
-/// when empty, per RFC 9112 section 4: a line without its terminator, its
-/// status code, or the space after it is a partial response, not an answer.
-fn http_status(line: &[u8]) -> Option<u16> {
-    let text = line.strip_suffix(b"\n")?;
-    let text = text.strip_suffix(b"\r").unwrap_or(text);
-    let mut parts = text.splitn(3, |byte| *byte == b' ');
-    let version = parts.next()?;
-    if version.len() != 8 || !version.starts_with(b"HTTP/1.") || !version[7].is_ascii_digit() {
-        return None;
-    }
-    let status = parts.next()?;
-    if status.len() != 3 || !status.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let reason = parts.next()?;
-    let reason_is_valid = reason
-        .iter()
-        .all(|&byte| byte == b'\t' || (0x20..=0x7e).contains(&byte) || byte >= 0x80);
-    if !reason_is_valid {
-        return None;
-    }
-    std::str::from_utf8(status).ok()?.parse::<u16>().ok()
-}
-
-fn probe_tcp(host: &str, port: u16) -> bool {
-    connect_tcp(host, port).is_some()
-}
-
-fn connect_tcp(host: &str, port: u16) -> Option<TcpStream> {
-    let addr = format!("{host}:{port}");
-    let addrs = addr.to_socket_addrs().ok()?;
-    for candidate in addrs {
-        if let Ok(stream) = TcpStream::connect_timeout(&candidate, Duration::from_millis(400)) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-            return Some(stream);
-        }
-    }
-    None
+fn system_lookup(host: &str, port: u16) -> Result<Vec<IpAddr>, ProbeFailure> {
+    (host, port)
+        .to_socket_addrs()
+        .map(|iter| iter.map(|addr| addr.ip()).collect())
+        .map_err(|_| ProbeFailure::Unresolved)
 }
 
 #[cfg(test)]

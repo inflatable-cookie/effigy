@@ -34,7 +34,7 @@ use crate::runner::task_engine::{
     resolve_lock_wait_ms_or, RunExec, RunKey, TaskRun, TaskRunRequest, TaskTarget,
 };
 use crate::runner::task_secrets::{redact_task_secret_values, resolve_standard_task_secrets};
-use effigy_containers::{load_container_policy, ContainerAction, ContainerComposeInvocationPlan};
+use effigy_containers::load_container_policy;
 use effigy_env::resolver::ResolvedEnv;
 use effigy_env::schema_support::{
     resolve_catalog_env_schema_with as shared_resolve_env_schema, SchemaSupportConfig,
@@ -594,7 +594,6 @@ fn run_inline_workspace_standard_task(
         .ok_or_else(|| RunnerError::task_invocation("missing inline workspace exec working dir"))?;
     let activation = activate_inline_workspace_container_runtime(repo_root, &policy)?;
     let policy = activation.policy;
-    let teardown_plan = inline_workspace_teardown_plan(repo_root, &policy);
     let request = RoutedTaskExecRequest {
         repo_root,
         invocation_cwd: &preflight.invocation_cwd,
@@ -614,7 +613,7 @@ fn run_inline_workspace_standard_task(
         run,
         preflight.output_json,
     );
-    teardown_inline_workspace_container(teardown_plan.as_ref());
+    let _ = effigy_containers::exec::shutdown_container(repo_root, &policy);
     finish_remote(preflight, context, secret_ref, exit?, workload)
 }
 
@@ -665,28 +664,6 @@ fn finish_remote(
         return Ok(context.render_resolution_trace());
     }
     Ok(String::new())
-}
-
-fn inline_workspace_teardown_plan(
-    repo_root: &Path,
-    policy: &effigy_containers::EffectiveContainerPolicy,
-) -> Option<ContainerComposeInvocationPlan> {
-    effigy_runtime::container_manager::compose_invocation_plan(
-        repo_root,
-        policy,
-        ["down", "--remove-orphans"],
-        ContainerAction::Shutdown,
-        "docker compose down",
-    )
-    .ok()
-}
-
-/// Tear down the container this task activated. The teardown is best
-/// effort; its result never changes the task's outcome.
-fn teardown_inline_workspace_container(plan: Option<&ContainerComposeInvocationPlan>) {
-    if let Some(plan) = plan {
-        let _ = effigy_runtime::signals::run_compose_plan_capture(plan);
-    }
 }
 
 fn standard_runtime_activation_plan(

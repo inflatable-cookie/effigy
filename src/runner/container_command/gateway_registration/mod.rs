@@ -1720,8 +1720,8 @@ fn row_matches_route_service(
         .is_none_or(|service| row.service.as_deref() == Some(service))
 }
 
-fn gateway_route_shape_error(detail: impl Into<String>) -> RunnerError {
-    RunnerError::gateway_route_shape("validation", detail)
+fn gateway_route_shape_error(detail: impl std::fmt::Display) -> RunnerError {
+    RunnerError::gateway_route_shape("validation", detail.to_string())
 }
 
 #[cfg(test)]

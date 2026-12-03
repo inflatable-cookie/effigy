@@ -333,7 +333,10 @@ fn run_manifest_task_run_array_rhai_steps_support_container_helpers() {
     .expect("rhai container helper task should run");
 
     let args_log = fs::read_to_string(&docker_args).expect("read docker args");
-    assert!(args_log.contains(" up -d"), "got: {args_log}");
+    assert!(
+        args_log.contains(" up --detach") || args_log.contains(" up -d"),
+        "got: {args_log}"
+    );
     assert!(args_log.contains("exec -w /workspace"), "got: {args_log}");
     assert!(
         args_log.contains(&format!("{} sh -lc", "a".repeat(64)))

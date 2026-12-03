@@ -2,9 +2,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use effigy_containers::ContainerAction;
 use effigy_containers::{
-    colima::shutdown_compose_commands,
     session::{
         attached_session_process_plans, attached_session_tab_order,
         render_attached_session_closeout as render_attached_session_closeout_text,
@@ -18,7 +16,7 @@ use effigy_process::ProcessSpec;
 use effigy_tui::multiprocess::{run_multiprocess_tui, MultiProcessTuiOptions};
 
 use crate::signals::{
-    install_stop_requested_flag, spawn_compose_plan_inherit, terminate_inherited_child_graceful,
+    install_stop_requested_flag, spawn_compose_logs_inherit, terminate_inherited_child_graceful,
 };
 use crate::EffigyRuntimeError;
 use effigy_ui::steps::ProgressSource;
@@ -150,14 +148,8 @@ where
         "[info] following `{service}` logs; use Ctrl+C to stop the session and apply the configured shutdown policy"
     );
     let flag = install_stop_requested_flag()?;
-    let plan = crate::container_manager::compose_invocation_plan(
-        repo_root,
-        policy,
-        ["logs", "--follow", "--tail", "100", service.as_str()],
-        ContainerAction::Logs,
-        "docker compose logs --follow",
-    )?;
-    let (mut child, _terminal) = spawn_compose_plan_inherit(&plan)?;
+    let (mut child, _terminal) =
+        spawn_compose_logs_inherit(repo_root, policy, service.as_str(), true, Some(100))?;
     let termination_reason = loop {
         if flag.load(std::sync::atomic::Ordering::Relaxed) {
             break "signal";
@@ -231,16 +223,6 @@ fn shutdown_container_with_manager_plan(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), EffigyRuntimeError> {
-    for (args, label) in shutdown_compose_commands(policy) {
-        let plan = crate::container_manager::compose_invocation_plan_from_args(
-            repo_root,
-            policy,
-            args,
-            ContainerAction::Shutdown,
-            label,
-        )?;
-        crate::signals::run_compose_plan_capture(&plan)?;
-    }
-    effigy_containers::exec::release_colima_virtiofs_references_after_teardown(repo_root, policy);
-    Ok(())
+    effigy_containers::exec::shutdown_container(repo_root, policy)
+        .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))
 }
