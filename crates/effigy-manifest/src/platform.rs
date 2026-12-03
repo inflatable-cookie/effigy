@@ -41,6 +41,9 @@ impl fmt::Display for ManifestTaskPlatform {
         if needs.gpu {
             formatter.write_str("+gpu")?;
         }
+        if self.0.remote {
+            formatter.write_str("+remote")?;
+        }
         if let Some(cores) = needs.min_cores {
             write!(formatter, "+cores={cores}")?;
         }

@@ -353,6 +353,7 @@ pub(in crate::runner) fn run_request(
         version: Default::default(),
         prepare: None,
         command: command.to_vec(),
+        cwd: None,
         command_offline: false,
         env: remote_env(),
         budget: RUN_BUDGET,
@@ -362,6 +363,7 @@ pub(in crate::runner) fn run_request(
         outputs: declared_outputs(triple),
         outputs_max_bytes: Some(outputs_cap()),
         secrets: Vec::new(),
+        submodules: None,
     }
 }
 
