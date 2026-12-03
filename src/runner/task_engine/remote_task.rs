@@ -2,18 +2,20 @@
 //! (effigy#1213, Barge v2).
 //!
 //! A command with a non-local platform in its scope is a placement candidate.
-//! Barge decides where it runs. A remote placement sends the checkout to that
-//! machine and returns its exit status and output. Otherwise the command runs on
-//! this host only when this host natively satisfies the requirement. A container
-//! match is refused: this dispatcher does not run tasks in containers. A checkout
-//! the machine cannot receive takes the same host rule.
+//! Barge decides where it runs. The checkout's working directory and submodule
+//! needs are part of the placement request, so Barge only chooses a machine that
+//! can take them. A remote placement sends the checkout to that machine and
+//! returns its exit status and output. Otherwise the command runs on this host
+//! only when this host natively satisfies the requirement. A container match is
+//! refused: this dispatcher does not run tasks in containers. A checkout the
+//! machine cannot receive takes the same host rule.
 //!
 //! A stop that arrives before the remote run starts sends nothing. A stop that
 //! arrives during the run cancels it through Barge's cancellation flag.
 //!
-//! Commands that invoke Oxide, or reach a file that does (directly, through a
-//! script, or through a package or task manifest), never leave this host yet.
-//! Task 2 retires that guard once Oxide runs on the remote targets.
+//! Commands that invoke Oxide, or reach one through a file, package script, make
+//! or just recipe, or effigy task, never leave this host yet. Task 2 retires that
+//! guard once Oxide runs on the remote targets.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -51,26 +53,14 @@ const OXIDE_PLATFORM: &str = "OXIDE_PLATFORM";
 /// A file the Oxide guard reads up to this size. A larger file counts as
 /// Oxide-capable, so an unread script keeps the command on this host.
 const SCRIPT_SCAN_LIMIT: u64 = 4 * 1024 * 1024;
-/// How many files a reference chain is followed through. Past this depth a
-/// further reference keeps the command on this host.
+/// How many references deep the Oxide guard follows. Past this depth a further
+/// reference keeps the command on this host.
 const SCAN_DEPTH: usize = 4;
-/// How many distinct files one guard decision may read before it keeps the
+/// How many distinct files one Oxide decision may read before it keeps the
 /// command on this host.
 const SCAN_FILES: usize = 128;
-/// Commands that run a script or task a manifest defines.
-const INVOKERS: &[&str] = &[
-    "bun", "bunx", "npm", "npx", "pnpm", "yarn", "make", "just", "effigy", "turbo", "nx",
-];
-/// The manifests an invoker's scripts and tasks are defined in.
-const INVOKER_MANIFESTS: &[&str] = &[
-    "package.json",
-    "Makefile",
-    "makefile",
-    "justfile",
-    "Justfile",
-    "effigy.toml",
-    "config/tasks.toml",
-];
+/// Package managers that run a script from `package.json`.
+const PACKAGE_RUNNERS: &[&str] = &["bun", "npm", "pnpm", "yarn"];
 
 /// A stop the run observed: its exit status and the workload it settles as.
 type StopState = (i32, WorkloadOutcome);
@@ -85,6 +75,10 @@ enum Placement {
     /// Barge refused the placement.
     Refused { why: String },
 }
+
+/// A reference the Oxide guard cannot resolve or read. The command stays local.
+#[derive(Debug)]
+struct Unresolved;
 
 /// Run `command` on the Barge target its scope selects. `None` means the caller
 /// runs it on this host. `label` names the run whose stop state governs it.
@@ -120,59 +114,77 @@ fn remote_candidate(scope: Option<Option<String>>, command: &str, cwd: &Path) ->
     Some(platform)
 }
 
-/// Whether a command invokes Oxide, reads `OXIDE_PLATFORM`, or reaches a file
-/// that does. The text match is deliberately wide: any word containing `oxide`
-/// keeps the command here. File references are followed through script and
-/// manifest contents up to `SCAN_DEPTH`, and a reference the guard cannot follow
-/// keeps the command here too.
+/// Whether a command invokes Oxide, reads `OXIDE_PLATFORM`, or reaches Oxide
+/// through what it names. Only the invocation's own references are followed, so
+/// an unrelated Oxide task in the same manifest does not taint it.
 fn uses_oxide_contract(command: &str, cwd: &Path) -> bool {
-    if command.to_ascii_lowercase().contains("oxide") {
+    reaches_oxide(command, cwd, 0, &mut HashSet::new())
+}
+
+/// Whether `text`, run from `cwd`, reaches Oxide. The text is a command or a
+/// script body. A file it names, a package script it runs, a make or just recipe
+/// it runs, and an effigy task it runs are each followed in turn. A reference the
+/// guard cannot resolve counts as reaching Oxide.
+fn reaches_oxide(text: &str, cwd: &Path, depth: usize, read: &mut HashSet<PathBuf>) -> bool {
+    if depth > SCAN_DEPTH || text.to_ascii_lowercase().contains("oxide") {
         return true;
     }
-    let words: Vec<&str> = command_words(command).collect();
-    let mut pending: Vec<(PathBuf, usize)> = words.iter().map(|word| (cwd.join(word), 1)).collect();
-    if words.iter().any(|word| INVOKERS.contains(word)) {
-        pending.extend(INVOKER_MANIFESTS.iter().map(|name| (cwd.join(name), 1)));
-    }
-    let mut seen = HashSet::new();
-    while let Some((path, depth)) = pending.pop() {
-        if !path.is_file() || !seen.insert(path.clone()) {
-            continue;
-        }
-        if seen.len() > SCAN_FILES {
-            return true;
-        }
-        let Ok(bytes) = read_scanned(&path) else {
-            return true;
+    let words: Vec<&str> = command_words(text).collect();
+    for (index, word) in words.iter().enumerate() {
+        let following = &words[index + 1..];
+        let invoked = if PACKAGE_RUNNERS.contains(word) {
+            package_script(cwd, word, following)
+        } else if *word == "make" || *word == "just" {
+            recipe(cwd, word, following)
+        } else if *word == "effigy" {
+            effigy_task(cwd, following)
+        } else {
+            Ok(None)
         };
-        if bytes
-            .windows(5)
-            .any(|window| window.eq_ignore_ascii_case(b"oxide"))
-        {
-            return true;
-        }
-        let text = String::from_utf8_lossy(&bytes);
-        let base = path.parent().unwrap_or(cwd);
-        for word in command_words(&text) {
-            for candidate in [base.join(word), cwd.join(word)] {
-                if candidate.is_file() {
-                    if depth >= SCAN_DEPTH {
-                        return true;
-                    }
-                    pending.push((candidate, depth + 1));
+        match invoked {
+            Ok(Some((dir, body))) => {
+                if reaches_oxide(&body, &dir, depth + 1, read) {
+                    return true;
                 }
             }
+            Ok(None) => {}
+            Err(Unresolved) => return true,
+        }
+        match take_file(&cwd.join(word), read) {
+            Ok(Some(body)) => {
+                if reaches_oxide(&body, cwd, depth + 1, read) {
+                    return true;
+                }
+            }
+            Ok(None) => {}
+            Err(Unresolved) => return true,
         }
     }
     false
 }
 
 /// The words of a command or a script, split on whitespace and shell punctuation.
+/// `:` stays inside a word, because effigy task names such as `test:unit` contain it.
 fn command_words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|character: char| {
-        character.is_whitespace() || ";&|()<>\"'`${}[],:=".contains(character)
+        character.is_whitespace() || ";&|()<>\"'`${}[],=".contains(character)
     })
     .filter(|word| !word.is_empty())
+}
+
+/// The text of a file the guard has not read yet. `Ok(None)` for anything that is
+/// not an unread file. `Err` when the file cannot be read, or when the decision
+/// has read its file budget, so the command stays local.
+fn take_file(path: &Path, read: &mut HashSet<PathBuf>) -> Result<Option<String>, Unresolved> {
+    if !path.is_file() || read.contains(path) {
+        return Ok(None);
+    }
+    if read.len() >= SCAN_FILES {
+        return Err(Unresolved);
+    }
+    read.insert(path.to_path_buf());
+    let bytes = read_scanned(path).map_err(|_| Unresolved)?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 fn read_scanned(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -182,9 +194,207 @@ fn read_scanned(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
-/// The stop a run has observed, if any: a routed signal, an interrupt, a stop the
-/// run recorded, or an exhausted budget. This reads the calling thread's run state,
-/// so it is only called from the thread that owns the run.
+/// The script a package-manager invocation runs, when it runs one. Bun runs a
+/// script only after `run`, which keeps `bun test` and `bun build` as the tool's
+/// own commands. npm and pnpm also run their lifecycle scripts bare, and yarn
+/// runs any script by its bare name.
+fn invoked_script<'a>(runner: &str, following: &[&'a str]) -> Option<&'a str> {
+    let mut words = following
+        .iter()
+        .copied()
+        .filter(|word| !word.starts_with('-'));
+    let first = words.next()?;
+    if first == "run" {
+        return words.next();
+    }
+    match runner {
+        "yarn" => Some(first),
+        "npm" | "pnpm" if matches!(first, "test" | "start" | "stop" | "restart") => Some(first),
+        _ => None,
+    }
+}
+
+/// The body of the `package.json` script a package-manager invocation runs.
+fn package_script(
+    cwd: &Path,
+    runner: &str,
+    following: &[&str],
+) -> Result<Option<(PathBuf, String)>, Unresolved> {
+    let Some(name) = invoked_script(runner, following) else {
+        return Ok(None);
+    };
+    let manifest = cwd.join("package.json");
+    if !manifest.is_file() {
+        return Ok(None);
+    }
+    let bytes = read_scanned(&manifest).map_err(|_| Unresolved)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Unresolved)?;
+    Ok(value
+        .get("scripts")
+        .and_then(|scripts| scripts.get(name))
+        .and_then(serde_json::Value::as_str)
+        .map(|body| (cwd.to_path_buf(), body.to_owned())))
+}
+
+/// The recipe a make or just invocation runs. Its prerequisites run first, so
+/// each is included as an invocation of the same tool.
+fn recipe(
+    cwd: &Path,
+    runner: &str,
+    following: &[&str],
+) -> Result<Option<(PathBuf, String)>, Unresolved> {
+    let Some(target) = following.first() else {
+        return Err(Unresolved);
+    };
+    if target.starts_with('-') {
+        return Err(Unresolved);
+    }
+    let names: &[&str] = if runner == "make" {
+        &["GNUmakefile", "Makefile", "makefile"]
+    } else {
+        &["justfile", "Justfile"]
+    };
+    let Some(path) = names
+        .iter()
+        .map(|name| cwd.join(name))
+        .find(|path| path.is_file())
+    else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&path).map_err(|_| Unresolved)?;
+    Ok(recipe_text(&text, runner, target).map(|body| (cwd.to_path_buf(), body)))
+}
+
+/// The recipe lines of `target` in a Makefile or justfile, preceded by a line for
+/// each prerequisite. `None` when the manifest does not define the target.
+fn recipe_text(manifest: &str, runner: &str, target: &str) -> Option<String> {
+    let mut found = false;
+    let mut body = String::new();
+    for line in manifest.lines() {
+        let indented = line.starts_with(char::is_whitespace);
+        if found && indented && !line.trim().is_empty() {
+            body.push_str(line.trim());
+            body.push('\n');
+            continue;
+        }
+        if indented || line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if found {
+            break;
+        }
+        if line.contains(":=") {
+            continue;
+        }
+        let Some((head, prerequisites)) = line.split_once(':') else {
+            continue;
+        };
+        if head.split_whitespace().next() != Some(target) {
+            continue;
+        }
+        found = true;
+        for prerequisite in prerequisites
+            .split_whitespace()
+            .filter(|word| *word != "|" && !word.starts_with('#'))
+        {
+            body.push_str(&format!("{runner} {prerequisite}\n"));
+        }
+    }
+    found.then_some(body)
+}
+
+/// The text an effigy task invocation runs, from the manifest that defines it.
+/// A task the manifests do not define keeps the command local.
+fn effigy_task(cwd: &Path, following: &[&str]) -> Result<Option<(PathBuf, String)>, Unresolved> {
+    let Some(name) = following.first() else {
+        return Err(Unresolved);
+    };
+    if name.starts_with('-') {
+        return Err(Unresolved);
+    }
+    let Some(manifest) = cwd
+        .ancestors()
+        .map(|dir| dir.join("effigy.toml"))
+        .find(|path| path.is_file())
+    else {
+        return Err(Unresolved);
+    };
+    let tasks = effigy_tasks(&manifest)?;
+    let Some(task) = tasks.get(*name) else {
+        return Err(Unresolved);
+    };
+    let mut text = String::new();
+    task_text(task, &mut text);
+    let dir = manifest.parent().unwrap_or(cwd).to_path_buf();
+    Ok(Some((dir, text)))
+}
+
+/// The tasks an effigy manifest defines, including those its includes define.
+/// Includes sit under `[manifest]` and resolve against the file that declares
+/// them. A missing include defines nothing, so a task it would have held is
+/// unresolved.
+fn effigy_tasks(manifest: &Path) -> Result<BTreeMap<String, toml::Value>, Unresolved> {
+    let mut tasks = BTreeMap::new();
+    let mut pending = vec![manifest.to_path_buf()];
+    let mut seen = HashSet::new();
+    while let Some(path) = pending.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) if path != manifest => continue,
+            Err(_) => return Err(Unresolved),
+        };
+        let table: toml::Table = text.parse().map_err(|_| Unresolved)?;
+        let base = path.parent().unwrap_or(Path::new("."));
+        if let Some(toml::Value::Array(includes)) = table
+            .get("manifest")
+            .and_then(|section| section.get("include"))
+        {
+            pending.extend(
+                includes
+                    .iter()
+                    .filter_map(toml::Value::as_str)
+                    .map(|include| base.join(include)),
+            );
+        }
+        if let Some(toml::Value::Table(entries)) = table.get("tasks") {
+            for (name, value) in entries {
+                tasks.entry(name.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+    Ok(tasks)
+}
+
+/// The text an effigy task runs: its strings, and an `effigy` line for each task
+/// it references.
+fn task_text(value: &toml::Value, out: &mut String) {
+    match value {
+        toml::Value::String(text) => {
+            out.push_str(text);
+            out.push('\n');
+        }
+        toml::Value::Table(table) => {
+            if let Some(toml::Value::String(task)) = table.get("task") {
+                out.push_str("effigy ");
+                out.push_str(task);
+                out.push('\n');
+            }
+            for value in table.values() {
+                task_text(value, out);
+            }
+        }
+        toml::Value::Array(values) => {
+            for value in values {
+                task_text(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn pending_stop(label: &str) -> Option<StopState> {
     super::pending_stop(label)
 }
@@ -199,6 +409,49 @@ fn stopped_exit((code, workload): StopState) -> PlainExit {
     }
 }
 
+/// The checkout's needs, computed before Barge chooses a machine. A machine must
+/// be able to take the working directory and any submodule checkout.
+#[derive(Debug, PartialEq, Eq)]
+struct Requirements {
+    cwd: Option<String>,
+    submodules: Option<SubmoduleMode>,
+}
+
+/// The checkout's requirements from its read-only Git state. Its error is the
+/// reason a remote machine cannot receive the checkout.
+fn preflight(checkout: &Path, cwd: &Path) -> Result<Requirements, String> {
+    let origin = git(checkout, &["remote", "get-url", "origin"])
+        .ok()
+        .filter(|url| !url.trim().is_empty());
+    if origin.is_none()
+        || git(
+            checkout,
+            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        )
+        .is_err()
+    {
+        return Err("the checkout has no `origin` or HEAD to reproduce".to_owned());
+    }
+    let closure = workspace_artifact_source::authorized_source(checkout)
+        .map_err(|error| error.to_string())?;
+    if let Some(problem) = submodule_problem(checkout)? {
+        return Err(problem);
+    }
+    Ok(Requirements {
+        cwd: relative_cwd(checkout, cwd).map_err(|error| error.to_string())?,
+        submodules: (!closure.submodules.is_empty()).then_some(SubmoduleMode::Checkout),
+    })
+}
+
+/// Put the checkout's requirements on the placement request.
+fn require(request: &mut RunRequest, requirements: &Requirements) -> Result<(), RunnerError> {
+    request
+        .set_cwd(requirements.cwd.as_deref())
+        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
+    request.submodules = requirements.submodules;
+    Ok(())
+}
+
 fn place_and_run(
     barge: &Barge,
     label: &str,
@@ -207,23 +460,50 @@ fn place_and_run(
 ) -> Result<Option<PlainExit>, RunnerError> {
     let checkout = effigy_core::worktree_scope::checkout_root(command.cwd);
     let owner = barge_leases::resolve_container_owner(barge, &checkout, command.cwd)?;
-    let request = placement_request(platform, command, owner)?;
+    let mut request = placement_request(platform, command, owner)?;
     let wait = barge_leases::lease_wait_budget_for(None)?;
+    // A checkout that cannot be shipped is placed on this host only, so Barge
+    // never chooses a remote machine for it.
+    let note = match preflight(&checkout, command.cwd) {
+        Ok(requirements) => {
+            require(&mut request, &requirements)?;
+            None
+        }
+        Err(reason) => {
+            request.fallback = Fallback::LocalOnly;
+            Some(reason)
+        }
+    };
     let resolution =
         barge_machine::run_resolve(barge, &request, Some(wait), &mut |_| {}).map_err(|error| {
             RunnerError::task_invocation(format!("Barge task placement failed: {error}"))
         })?;
-    match resolution {
-        Resolution::Remote { lease, .. } => {
+    match (resolution, note) {
+        (Resolution::Remote { lease, .. }, None) => {
             dispatch_remote(barge, label, lease, request, wait, command)
         }
-        other => host_run(barge, placement_of(other), command.command, None),
+        // A local-only placement cannot be remote. A lease that arrives anyway is returned.
+        (Resolution::Remote { lease, .. }, Some(reason)) => {
+            let id = lease.id().to_owned();
+            drop(lease);
+            barge.machine_return(&id).map_err(|error| {
+                RunnerError::task_invocation(format!(
+                    "cannot return machine lease `{id}` after a refused placement: {error}"
+                ))
+            })?;
+            Err(refusal(
+                command.command,
+                Some(&reason),
+                "a remote placement was not allowed",
+            ))
+        }
+        (other, note) => host_run(barge, placement_of(other), command.command, note.as_deref()),
     }
 }
 
 /// The request placement judges: platform, needs, budget and the command. The
-/// source, working directory, environment and patch are added only once a remote
-/// machine is chosen, so a local placement never reads the Git state.
+/// source, environment and patch are added only once a remote machine is chosen,
+/// so a local placement never reads the Git state.
 fn placement_request(
     platform: &str,
     command: &PlainCommand<'_>,
@@ -276,9 +556,8 @@ fn budget(timeout_ms: Option<u64>) -> Duration {
         .unwrap_or(DEFAULT_BUDGET)
 }
 
-/// Finish a chosen remote placement. A checkout the machine cannot receive takes
-/// the host rule. Otherwise the command is sent, watched for a stop, and its
-/// lease returned.
+/// Run the command on the machine Barge chose. A checkout that cannot be read
+/// into a source takes the host rule.
 fn dispatch_remote(
     barge: &Barge,
     label: &str,
@@ -292,26 +571,24 @@ fn dispatch_remote(
     // below that happen before the machine is asked to run anything.
     let mut held = LeaseGuard::hold(&transport, lease);
     let checkout = effigy_core::worktree_scope::checkout_root(command.cwd);
-    let shipment = match shipment(&checkout) {
-        Ok(shipment) => shipment,
-        Err(reason) => {
-            release(&mut held, command.command)?;
-            request.fallback = Fallback::LocalOnly;
-            let resolution = barge_machine::run_resolve(barge, &request, Some(wait), &mut |_| {})
-                .map_err(|error| {
-                RunnerError::task_invocation(format!("Barge host placement failed: {error}"))
-            })?;
-            return host_run(
+    let source = match remote_build::git_source(&checkout) {
+        Ok(Some(source)) => source,
+        Ok(None) => {
+            return fall_back(
                 barge,
-                placement_of(resolution),
-                command.command,
-                Some(&reason),
-            );
+                &mut held,
+                request,
+                wait,
+                command,
+                "the checkout has no `origin` or HEAD to reproduce",
+            )
+        }
+        Err(error) => {
+            return fall_back(barge, &mut held, request, wait, command, &error.to_string())
         }
     };
-    request.submodules = shipment.submodules;
     // Scratch holds the patch until the run has finished.
-    let _scratch = request_source(&mut request, &shipment.source, &checkout, command)?;
+    let _scratch = request_source(&mut request, &source, &checkout, command)?;
     let launch = launch(
         &held,
         &mut || pending_stop(label),
@@ -320,6 +597,29 @@ fn dispatch_remote(
     );
     release(&mut held, command.command)?;
     finish(launch, command.command).map(Some)
+}
+
+/// Return the remote lease and apply the host rule to a local-only placement.
+fn fall_back(
+    barge: &Barge,
+    held: &mut LeaseGuard<'_, BargeTransport<'_>>,
+    mut request: RunRequest,
+    wait: Duration,
+    command: &PlainCommand<'_>,
+    reason: &str,
+) -> Result<Option<PlainExit>, RunnerError> {
+    release(held, command.command)?;
+    request.fallback = Fallback::LocalOnly;
+    let resolution =
+        barge_machine::run_resolve(barge, &request, Some(wait), &mut |_| {}).map_err(|error| {
+            RunnerError::task_invocation(format!("Barge host placement failed: {error}"))
+        })?;
+    host_run(
+        barge,
+        placement_of(resolution),
+        command.command,
+        Some(reason),
+    )
 }
 
 /// The placement's host rule. Only a native match runs here. A container match
@@ -371,10 +671,14 @@ fn host_refusal(placement: &Placement, command: &str, note: Option<&str>) -> Opt
         }
         Placement::Refused { why } => why.clone(),
     };
+    Some(refusal(command, note, &detail))
+}
+
+fn refusal(command: &str, note: Option<&str>, detail: &str) -> RunnerError {
     let note = note.map(|note| format!("{note}; ")).unwrap_or_default();
-    Some(RunnerError::task_invocation(format!(
+    RunnerError::task_invocation(format!(
         "`{command}` cannot run on this host or a Barge target: {note}{detail}"
-    )))
+    ))
 }
 
 fn release(
@@ -385,44 +689,6 @@ fn release(
         RunnerError::task_invocation(format!(
             "the Barge machine lease was not returned after `{command}`: {error}"
         ))
-    })
-}
-
-/// What a remote run is given: the checkout's source and the submodule policy the
-/// machine needs for it.
-#[derive(Debug)]
-struct Shipment {
-    source: GitSource,
-    submodules: Option<SubmoduleMode>,
-}
-
-/// The checkout's Git source, or the reason the remote machine cannot receive it.
-fn shipment(checkout: &Path) -> Result<Shipment, String> {
-    let source = remote_build::git_source(checkout).map_err(|error| error.to_string());
-    let closure_submodules = workspace_artifact_source::authorized_source(checkout)
-        .map(|closure| !closure.submodules.is_empty())
-        .map_err(|error| error.to_string());
-    let submodules = submodule_problem(checkout);
-    verdict(source, closure_submodules, submodules)
-}
-
-/// The source the machine can be given. A checkout with no `origin` or HEAD, or
-/// with a submodule the machine would not receive as it is here, is unshippable.
-/// A clean, checked-out submodule ships, and the machine materialises it.
-fn verdict(
-    source: Result<Option<GitSource>, String>,
-    closure_submodules: Result<bool, String>,
-    submodules: Result<Option<String>, String>,
-) -> Result<Shipment, String> {
-    let source =
-        source?.ok_or_else(|| "the checkout has no `origin` or HEAD to reproduce".to_owned())?;
-    let has_submodules = closure_submodules?;
-    if let Some(problem) = submodules? {
-        return Err(problem);
-    }
-    Ok(Shipment {
-        source,
-        submodules: has_submodules.then_some(SubmoduleMode::Checkout),
     })
 }
 
@@ -473,8 +739,8 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Fill the request with the checkout's source, working directory, explicit
-/// environment and, for a dirty tree, the patch that completes it.
+/// Fill the request with the checkout's source, explicit environment and, for a
+/// dirty tree, the patch that completes it.
 fn request_source(
     request: &mut RunRequest,
     source: &GitSource,
@@ -489,9 +755,6 @@ fn request_source(
         archive: None,
         patch: None,
     };
-    request
-        .set_cwd(relative_cwd(checkout, command.cwd)?.as_deref())
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
     request.env = remote_env(command)?;
     if !source.dirty {
         return Ok(None);
@@ -728,8 +991,11 @@ mod tests {
     use std::cell::Cell;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
 
-    use barge::run::{LogRef, Platform, RunOwner, RunStage};
+    use barge::run::{
+        LogRef, Platform, RemoteLiveState, RemoteStateProbe, RunOwner, RunPreview, RunStage,
+    };
     use barge_machine::{FetchedOutput, OutputSelector};
 
     use super::*;
@@ -905,10 +1171,86 @@ mod tests {
     }
 
     #[test]
-    fn remote_task_oxide_guard_follows_make_targets() {
+    fn remote_task_oxide_guard_reaches_a_package_script_through_a_shell_script() {
         let dir = tempfile::tempdir().expect("checkout");
-        std::fs::write(dir.path().join("Makefile"), "ci:\n\toxide check\n").expect("makefile");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).expect("scripts");
+        std::fs::write(scripts.join("build.sh"), "#!/bin/sh\nbun run build\n").expect("script");
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"build":"oxide build"}}"#,
+        )
+        .expect("manifest");
+        assert!(
+            uses_oxide_contract("sh scripts/build.sh", dir.path()),
+            "the shell script's bun invocation reaches the Oxide package script"
+        );
+    }
+
+    #[test]
+    fn remote_task_an_unrelated_oxide_task_does_not_taint_a_bun_test() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"test":"bun test"}}"#,
+        )
+        .expect("manifest");
+        std::fs::create_dir_all(dir.path().join("config")).expect("config");
+        std::fs::write(
+            dir.path().join("config/tasks.toml"),
+            "[tasks]\n\"check:oxide\" = { run = \"sh scripts/oxide-selector.sh check\" }\n",
+        )
+        .expect("tasks");
+        assert!(
+            !uses_oxide_contract("bun run test", dir.path()),
+            "a Bun test that does not reach the Oxide task stays eligible"
+        );
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_follows_make_and_just_recipes() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::write(
+            dir.path().join("Makefile"),
+            "ci: build\n\ttest\nbuild:\n\toxide build\ntest:\n\tbun test\n",
+        )
+        .expect("makefile");
         assert!(uses_oxide_contract("make ci", dir.path()));
+        assert!(
+            !uses_oxide_contract("make test", dir.path()),
+            "the test recipe does not reach Oxide"
+        );
+
+        std::fs::write(dir.path().join("justfile"), "check:\n    oxide check\n").expect("justfile");
+        assert!(uses_oxide_contract("just check", dir.path()));
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_follows_effigy_tasks_and_their_references() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::create_dir_all(dir.path().join("config")).expect("config");
+        std::fs::write(
+            dir.path().join("effigy.toml"),
+            "[manifest]\ninclude = [\"config/tasks.toml\"]\n",
+        )
+        .expect("manifest");
+        std::fs::write(
+            dir.path().join("config/tasks.toml"),
+            concat!(
+                "[tasks]\n",
+                "\"check:oxide\" = { run = \"sh scripts/oxide-selector.sh check\" }\n",
+                "\"test:unit\" = { run = \"bun test\" }\n",
+                "wrapper = { task = \"check:oxide\" }\n",
+            ),
+        )
+        .expect("tasks");
+        assert!(uses_oxide_contract("effigy check:oxide", dir.path()));
+        assert!(uses_oxide_contract("effigy wrapper", dir.path()));
+        assert!(!uses_oxide_contract("effigy test:unit", dir.path()));
+        assert!(
+            uses_oxide_contract("effigy not-defined", dir.path()),
+            "a task the manifests do not define stays local"
+        );
     }
 
     #[test]
@@ -954,7 +1296,7 @@ mod tests {
         assert_eq!(request.fallback, Fallback::LocalAllowed);
         assert_eq!(
             request.submodules, None,
-            "no submodule policy until a checkout ships"
+            "no submodule policy until a checkout needs one"
         );
 
         let source = GitSource {
@@ -963,19 +1305,6 @@ mod tests {
             tree: "b".repeat(40),
             dirty: false,
         };
-        request_env_fixture(&mut request, &source, root, &spec);
-        assert_eq!(request.cwd.as_deref(), Some("web/app"));
-        assert_eq!(request.env.get("CI").map(String::as_str), Some("1"));
-        assert!(!request.env.contains_key("GONE"));
-        assert!(request.source.patch.is_none());
-    }
-
-    fn request_env_fixture(
-        request: &mut RunRequest,
-        source: &GitSource,
-        root: &Path,
-        spec: &PlainCommand<'_>,
-    ) {
         request.source = RunSource {
             repo: source.repo.clone(),
             base: source.base.clone(),
@@ -984,10 +1313,19 @@ mod tests {
             archive: None,
             patch: None,
         };
-        request
-            .set_cwd(relative_cwd(root, spec.cwd).expect("cwd").as_deref())
-            .expect("set cwd");
-        request.env = remote_env(spec).expect("env");
+        require(
+            &mut request,
+            &Requirements {
+                cwd: relative_cwd(root, &app).expect("cwd"),
+                submodules: None,
+            },
+        )
+        .expect("requirements");
+        request.env = remote_env(&spec).expect("env");
+        assert_eq!(request.cwd.as_deref(), Some("web/app"));
+        assert_eq!(request.env.get("CI").map(String::as_str), Some("1"));
+        assert!(!request.env.contains_key("GONE"));
+        assert!(request.source.patch.is_none());
     }
 
     #[test]
@@ -1032,123 +1370,212 @@ mod tests {
         assert!(text.contains("the checkout cannot be sent"), "{text}");
     }
 
-    fn source(dirty: bool) -> GitSource {
-        GitSource {
-            repo: "git@example.com:org/repo.git".to_owned(),
-            base: "a".repeat(40),
-            tree: "b".repeat(40),
-            dirty,
-        }
-    }
-
     #[test]
-    fn remote_task_unshippable_checkouts_are_named_by_reason() {
-        let missing = verdict(Ok(None), Ok(false), Ok(None)).expect_err("no origin");
-        assert!(missing.contains("no `origin`"), "{missing}");
-
-        let closure = verdict(
-            Err("authorized source refused".to_owned()),
-            Ok(false),
-            Ok(None),
-        )
-        .expect_err("closure refusal");
-        assert_eq!(closure, "authorized source refused");
-
-        let dirty = verdict(
-            Ok(Some(source(false))),
-            Ok(true),
-            Ok(Some(
-                "submodule `vendor/x` has uncommitted changes".to_owned(),
-            )),
-        )
-        .expect_err("dirty submodule");
-        assert!(dirty.contains("uncommitted changes"), "{dirty}");
-
-        let plain = verdict(Ok(Some(source(false))), Ok(false), Ok(None)).expect("ships");
-        assert_eq!(plain.submodules, None);
-        let with_submodule =
-            verdict(Ok(Some(source(false))), Ok(true), Ok(None)).expect("ships a submodule");
-        assert_eq!(with_submodule.submodules, Some(SubmoduleMode::Checkout));
-        assert!(
-            verdict(Ok(Some(source(true))), Ok(false), Ok(None)).is_ok(),
-            "dirty trees ship as a patch"
+    fn remote_task_preflight_names_a_plain_checkout_and_its_cwd() {
+        let dir = tempfile::tempdir().expect("fixtures");
+        let app = plain_checkout(dir.path());
+        std::fs::create_dir_all(app.join("web/app")).expect("nested");
+        assert_eq!(
+            preflight(&app, &app).expect("ships"),
+            Requirements {
+                cwd: None,
+                submodules: None
+            }
+        );
+        assert_eq!(
+            preflight(&app, &app.join("web/app")).expect("ships"),
+            Requirements {
+                cwd: Some("web/app".to_owned()),
+                submodules: None
+            }
         );
     }
 
     #[test]
-    fn remote_task_ships_a_clean_submodule_with_checkout_mode() {
+    fn remote_task_preflight_refuses_a_checkout_without_origin() {
+        let dir = tempfile::tempdir().expect("fixtures");
+        let app = dir.path().join("app");
+        std::fs::create_dir_all(&app).expect("app");
+        git_fixture(&app, &["init", "-q"]);
+        std::fs::write(app.join("README"), "app\n").expect("file");
+        git_fixture(&app, &["add", "."]);
+        git_fixture(&app, &["commit", "-q", "-m", "app"]);
+        let refused = preflight(&app, &app).expect_err("no origin");
+        assert!(refused.contains("no `origin`"), "{refused}");
+    }
+
+    #[test]
+    fn remote_task_preflight_ships_a_clean_submodule_with_checkout_mode() {
         let dir = tempfile::tempdir().expect("fixtures");
         let app = checkout_with_submodule(dir.path());
-        let shipment = shipment(&app).expect("a clean submodule ships");
-        assert_eq!(shipment.submodules, Some(SubmoduleMode::Checkout));
+        let requirements = preflight(&app, &app).expect("a clean submodule ships");
+        assert_eq!(requirements.submodules, Some(SubmoduleMode::Checkout));
     }
 
     #[test]
-    fn remote_task_ships_a_plain_checkout_without_submodule_mode() {
-        let dir = tempfile::tempdir().expect("fixtures");
-        let app = plain_checkout(dir.path());
-        let shipment = shipment(&app).expect("a plain checkout ships");
-        assert_eq!(shipment.submodules, None);
-    }
-
-    #[test]
-    fn remote_task_refuses_a_dirty_submodule_before_dispatch() {
+    fn remote_task_preflight_refuses_a_dirty_submodule() {
         let dir = tempfile::tempdir().expect("fixtures");
         let app = checkout_with_submodule(dir.path());
         std::fs::write(app.join("vendor/lib/README"), "changed\n").expect("edit submodule");
-        let refused = shipment(&app)
-            .err()
-            .expect("a dirty submodule is unshippable");
+        let refused = preflight(&app, &app).expect_err("a dirty submodule is unshippable");
         assert!(refused.contains("uncommitted changes"), "{refused}");
     }
 
     #[test]
-    fn remote_task_refuses_an_uninitialized_submodule_before_dispatch() {
+    fn remote_task_preflight_refuses_an_uninitialized_submodule() {
         let dir = tempfile::tempdir().expect("fixtures");
         let app = checkout_with_submodule(dir.path());
         git_fixture(
             &app,
             &["submodule", "deinit", "-q", "-f", "--", "vendor/lib"],
         );
-        let refused = shipment(&app)
-            .err()
-            .expect("an uninitialized submodule is unshippable");
+        let refused = preflight(&app, &app).expect_err("an uninitialized submodule is unshippable");
         assert!(refused.contains("not checked out"), "{refused}");
     }
 
-    #[test]
-    fn remote_task_exit_status_propagates_from_the_machine() {
-        let machine = "bazzite";
-        let exited = exit_of(&RunOutcome::Exited { code: 0 }, machine).expect("exit");
-        assert_eq!(
-            (exited.0, exited.1, exited.2),
-            (0, WorkloadOutcome::Succeeded, false)
-        );
-
-        let failed = exit_of(&RunOutcome::Exited { code: 3 }, machine).expect("failure");
-        assert_eq!(
-            (failed.0, failed.1),
-            (3, WorkloadOutcome::Failed { code: 3 })
-        );
-
-        let signalled = exit_of(&RunOutcome::Signalled { signal: 9 }, machine).expect("signal");
-        assert_eq!(signalled.0, 137);
-
-        let timed_out = exit_of(&RunOutcome::BudgetExpired, machine).expect("budget");
-        assert_eq!(timed_out.0, TIMED_OUT_CODE);
-        assert!(matches!(timed_out.1, WorkloadOutcome::TimedOut { .. }));
-
-        let stopped = exit_of(&RunOutcome::Cancelled, machine).expect("cancelled");
-        assert!(stopped.2, "a stop the run recorded is a stopped workload");
-
-        assert!(exit_of(
-            &RunOutcome::Infrastructure {
-                stage: RunStage::Syncing,
-                reason: "no route".to_owned(),
-            },
-            machine,
+    /// A Barge account whose remote targets all run linux-x86_64, in the order named.
+    fn barge_with_targets(root: &Path, machines: &[&str]) -> Barge {
+        let state = root.join("state");
+        std::fs::create_dir_all(&state).expect("state");
+        let remotes: Vec<serde_json::Value> = machines
+            .iter()
+            .map(|machine| {
+                serde_json::json!({"machine": machine, "platform": "linux-x86_64", "max": 1})
+            })
+            .collect();
+        std::fs::write(
+            state.join("run-targets.json"),
+            serde_json::json!({ "remote": remotes }).to_string(),
         )
-        .is_err());
+        .expect("targets");
+        Barge::open_with(
+            state,
+            barge::os::platform(),
+            Arc::new(barge::SystemClock::new()),
+        )
+        .expect("account")
+    }
+
+    /// Reports each machine's run capabilities, as its daemon would.
+    struct TargetCapabilities(BTreeMap<String, Vec<String>>);
+
+    impl TargetCapabilities {
+        fn new(machines: &[(&str, &[&str])]) -> Self {
+            Self(
+                machines
+                    .iter()
+                    .map(|(machine, capabilities)| {
+                        (
+                            (*machine).to_owned(),
+                            capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    impl RemoteStateProbe for TargetCapabilities {
+        fn probe(&self, machine: &str) -> RemoteLiveState {
+            RemoteLiveState::Awake {
+                load: None,
+                labels: Vec::new(),
+                run_capabilities: self.0.get(machine).cloned().unwrap_or_default(),
+            }
+        }
+    }
+
+    /// The machine Barge would choose for `request`, or `None` when no remote wins.
+    fn chosen_machine(
+        barge: &Barge,
+        request: &RunRequest,
+        probe: &TargetCapabilities,
+    ) -> Option<String> {
+        match barge
+            .run_preview_with_probe(request, probe)
+            .expect("preview")
+        {
+            RunPreview::Remote { machine, .. } => Some(machine),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn remote_task_placement_chooses_only_a_target_that_can_take_the_checkout() {
+        let dir = tempfile::tempdir().expect("account");
+        // `old` is listed first, so it wins any tie that the requirements do not break.
+        let barge = barge_with_targets(dir.path(), &["old", "new"]);
+        let probe = TargetCapabilities::new(&[("old", &[]), ("new", &["cwd", "submodules"])]);
+        let spec = command("bun run test", Path::new("/repo"));
+        let owner = || RunOwner::Checkout(PathBuf::from("/repo"));
+        let cwd_needs = Requirements {
+            cwd: Some("web/app".to_owned()),
+            submodules: None,
+        };
+        let submodule_needs = Requirements {
+            cwd: None,
+            submodules: Some(SubmoduleMode::Checkout),
+        };
+
+        let mut plain = placement_request("linux-x86_64", &spec, owner()).expect("request");
+        require(
+            &mut plain,
+            &Requirements {
+                cwd: None,
+                submodules: None,
+            },
+        )
+        .expect("no needs");
+        assert_eq!(
+            chosen_machine(&barge, &plain, &probe).as_deref(),
+            Some("old"),
+            "without a need, the first target wins: the choice the requirements must change"
+        );
+
+        let mut in_subdirectory =
+            placement_request("linux-x86_64", &spec, owner()).expect("request");
+        require(&mut in_subdirectory, &cwd_needs).expect("cwd need");
+        assert_eq!(
+            chosen_machine(&barge, &in_subdirectory, &probe).as_deref(),
+            Some("new"),
+            "a working directory skips the target that cannot take it"
+        );
+
+        let mut with_submodules =
+            placement_request("linux-x86_64", &spec, owner()).expect("request");
+        require(&mut with_submodules, &submodule_needs).expect("submodule need");
+        assert_eq!(
+            chosen_machine(&barge, &with_submodules, &probe).as_deref(),
+            Some("new"),
+            "a submodule checkout skips the target that cannot take it"
+        );
+    }
+
+    #[test]
+    fn remote_task_placement_refuses_when_no_target_can_take_the_checkout() {
+        let dir = tempfile::tempdir().expect("account");
+        let barge = barge_with_targets(dir.path(), &["old"]);
+        let probe = TargetCapabilities::new(&[("old", &[])]);
+        let spec = command("bun run test", Path::new("/repo"));
+        let mut request = placement_request(
+            "linux-x86_64",
+            &spec,
+            RunOwner::Checkout(PathBuf::from("/repo")),
+        )
+        .expect("request");
+        require(
+            &mut request,
+            &Requirements {
+                cwd: Some("web/app".to_owned()),
+                submodules: Some(SubmoduleMode::Checkout),
+            },
+        )
+        .expect("needs");
+        assert_eq!(
+            chosen_machine(&barge, &request, &probe),
+            None,
+            "a target that lacks the needs is never chosen"
+        );
     }
 
     /// A transport whose run lives until it is cancelled, as Barge's own does.
@@ -1256,6 +1683,41 @@ mod tests {
                 signal: None,
             },
         )
+    }
+
+    #[test]
+    fn remote_task_exit_status_propagates_from_the_machine() {
+        let machine = "bazzite";
+        let exited = exit_of(&RunOutcome::Exited { code: 0 }, machine).expect("exit");
+        assert_eq!(
+            (exited.0, exited.1, exited.2),
+            (0, WorkloadOutcome::Succeeded, false)
+        );
+
+        let failed = exit_of(&RunOutcome::Exited { code: 3 }, machine).expect("failure");
+        assert_eq!(
+            (failed.0, failed.1),
+            (3, WorkloadOutcome::Failed { code: 3 })
+        );
+
+        let signalled = exit_of(&RunOutcome::Signalled { signal: 9 }, machine).expect("signal");
+        assert_eq!(signalled.0, 137);
+
+        let timed_out = exit_of(&RunOutcome::BudgetExpired, machine).expect("budget");
+        assert_eq!(timed_out.0, TIMED_OUT_CODE);
+        assert!(matches!(timed_out.1, WorkloadOutcome::TimedOut { .. }));
+
+        let stopped = exit_of(&RunOutcome::Cancelled, machine).expect("cancelled");
+        assert!(stopped.2, "a stop the run recorded is a stopped workload");
+
+        assert!(exit_of(
+            &RunOutcome::Infrastructure {
+                stage: RunStage::Syncing,
+                reason: "no route".to_owned(),
+            },
+            machine,
+        )
+        .is_err());
     }
 
     #[test]

@@ -1222,10 +1222,18 @@ Barge keeps a run here only when this host natively satisfies the platform and
 no remote target wins. A container-only match is refused, because tasks do not
 run in containers yet. A checkout the remote machine cannot receive (no
 `origin`, a dirty or unchecked-out submodule) takes the same host rule. Clean
-submodules ship, and the machine checks them out at their recorded commits. A
-stop before the remote run starts sends nothing; a stop during it cancels the
-run. Commands that invoke `oxide`, read `OXIDE_PLATFORM`, or reach a script or
-manifest that does (through package scripts, Make targets, or chained script
-calls, within a bounded depth) stay on this host until Oxide runs on remote
-targets. A remote run does not yet get stdin, a terminal, or Barge's shared cache
-directories.
+submodules ship, and the machine checks them out at their recorded commits. The
+checkout and submodule needs are worked out before Barge picks a target, so only
+a target that can take them is chosen. A stop before the remote run starts sends
+nothing; a stop during it cancels the run.
+
+Commands that invoke `oxide`, read `OXIDE_PLATFORM`, or reach one stay on this
+host until Oxide runs on remote targets. Effigy follows the invocations a command
+makes: a script file it names, a `package.json` script it runs (`bun run`, `npm
+test`, `yarn <name>`; bare `bun test` is the tool's own command), a Make or just
+recipe and its prerequisites, and an `effigy` task from the manifests. It follows
+these within a bounded depth, so `sh scripts/build.sh` that runs
+`bun run build` into `"build": "oxide build"` stays local. A reference it cannot
+resolve also stays local. Unrelated tasks, such as `bun run test` beside a
+separate Oxide task, remain remote-eligible. A remote run does not yet get stdin,
+a terminal, or Barge's shared cache directories.
