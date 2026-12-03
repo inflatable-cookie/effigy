@@ -713,8 +713,11 @@ repo-owned Compose volumes stay unless labelled mutable.
 
 Engine primitives and Colima lifecycle live in the pinned `barge-containers`
 crate (`barge_containers::{backend, docker, nerdctl, mount_spec, parse, compose,
-health, colima, leases}`), while Effigy owns policy, workspace transport,
-gateway, data seeding, secrets vault, and CLI/UI contracts:
+health, colima, leases, environment}`), including scope and label primitives.
+Phase 5B completes the substrate cutover. Effigy retains kernel environment
+custody, pinned-directory store-gated record and lease publication, checkout
+retirement, policy, workspace provisioning, DNS, gateway, data seeding, secrets
+vault, and CLI/UI contracts:
 
 - `colima.rs` declares Effigy's two managed profiles (`effigy`, `effigy-release`)
   and builds the one Barge handle, with `exec/colima_runtime.rs` mapping Barge
