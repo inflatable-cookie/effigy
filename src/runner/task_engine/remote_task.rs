@@ -253,19 +253,13 @@ fn reaches_oxide(text: &str, cwd: &Path, depth: usize, walk: &mut Walk) -> Reach
     let complex = has_complex_shell(text);
     let mut dir = cwd.to_path_buf();
     let mut found = Reach::Clean;
-    for segment in text.split(|character: char| matches!(character, '\n' | ';' | '&' | '|')) {
+    for segment in text.split(['\n', ';', '&', '|']) {
         let words: Vec<&str> = command_words(segment).collect();
         if words.is_empty() {
             continue;
         }
         // Expansion in the segment means its words are not what the shell runs.
-        let opaque = complex
-            || segment.contains(|character: char| {
-                matches!(
-                    character,
-                    '$' | '~' | '*' | '?' | '[' | '{' | '"' | '\'' | '`'
-                )
-            });
+        let opaque = complex || segment.contains(['$', '~', '*', '?', '[', '{', '"', '\'', '`']);
         let raw: Vec<&str> = segment.split_whitespace().collect();
         if matches!(raw.as_slice(), [word, _] if DIRECTORY_WORDS.contains(word)) && !opaque {
             match literal_dir(&dir, raw[1]) {
@@ -323,7 +317,7 @@ fn reaches_oxide(text: &str, cwd: &Path, depth: usize, walk: &mut Walk) -> Reach
 /// subshell, a command substitution or backgrounding. A directory change inside one
 /// of them does not reach the commands after it, so the guard reads none of it.
 fn has_complex_shell(text: &str) -> bool {
-    if text.contains(|character: char| matches!(character, '|' | '(' | ')' | '`')) {
+    if text.contains(['|', '(', ')', '`']) {
         return true;
     }
     text.replace("&&", "")
@@ -385,9 +379,7 @@ fn take_selectors<'a>(
 /// directory inside `dir`. Absolute paths, parent steps, and anything a shell would
 /// expand are not literal, so they return `None`.
 fn literal_dir(dir: &Path, value: &str) -> Option<PathBuf> {
-    if value.contains(|character: char| {
-        matches!(character, '$' | '~' | '*' | '?' | '[' | '{' | '"' | '\'')
-    }) {
+    if value.contains(['$', '~', '*', '?', '[', '{', '"', '\'']) {
         return None;
     }
     let mut next = dir.to_path_buf();
@@ -485,7 +477,7 @@ fn pnpm_packages(text: &str) -> Option<Vec<String>> {
 fn pattern_dirs(dir: &Path, pattern: &str) -> Option<Vec<PathBuf>> {
     let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
     if let Some(prefix) = pattern.strip_suffix("/*") {
-        if prefix.contains(|character: char| matches!(character, '*' | '?' | '[' | '{' | '!')) {
+        if prefix.contains(['*', '?', '[', '{', '!']) {
             return None;
         }
         let base = literal_dir(dir, prefix)?;
@@ -498,7 +490,7 @@ fn pattern_dirs(dir: &Path, pattern: &str) -> Option<Vec<PathBuf>> {
         }
         return Some(found);
     }
-    if pattern.contains(|character: char| matches!(character, '*' | '?' | '[' | '{' | '!')) {
+    if pattern.contains(['*', '?', '[', '{', '!']) {
         return None;
     }
     Some(vec![literal_dir(dir, pattern)?])
@@ -1197,11 +1189,16 @@ fn remote_env(command: &PlainCommand<'_>) -> Result<BTreeMap<String, String>, Ru
 /// the run itself with any stop observed while it was in flight.
 enum Launch {
     Stopped(StopState),
-    Ran {
-        result: Result<RunResult, String>,
-        collected: Collected,
-        stop: Option<StopState>,
-    },
+    // Boxed: a run's result and captured output are far larger than a stop.
+    Ran(Box<Ran>),
+}
+
+/// A run the machine carried out: its result, the output the caller captured, and
+/// any stop observed while it was in flight.
+struct Ran {
+    result: Result<RunResult, String>,
+    collected: Collected,
+    stop: Option<StopState>,
 }
 
 /// Ask the machine to run, while the caller watches for a stop. The stop is
@@ -1240,11 +1237,11 @@ where
         let (result, collected) = worker
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        Launch::Ran {
+        Launch::Ran(Box::new(Ran {
             result,
             collected,
             stop,
-        }
+        }))
     })
 }
 
@@ -1253,25 +1250,28 @@ where
 fn finish(launch: Launch, command: &str) -> Result<PlainExit, RunnerError> {
     match launch {
         Launch::Stopped(stop) => Ok(stopped_exit(stop)),
-        Launch::Ran {
-            result: Err(error), ..
-        } => Err(RunnerError::task_invocation(format!(
-            "`{command}` has no confirmed outcome on the remote machine: {error}"
-        ))),
-        Launch::Ran {
-            result: Ok(result),
-            collected,
-            stop,
-        } => match (&result.outcome, stop) {
-            (RunOutcome::Cancelled, Some((code, workload))) => Ok(PlainExit {
-                code,
-                workload,
-                stopped: true,
-                stdout: collected.stdout,
-                stderr: collected.stderr,
-            }),
-            _ => collected.settle(&result),
-        },
+        Launch::Ran(run) => {
+            let Ran {
+                result,
+                collected,
+                stop,
+            } = *run;
+            match result {
+                Err(error) => Err(RunnerError::task_invocation(format!(
+                    "`{command}` has no confirmed outcome on the remote machine: {error}"
+                ))),
+                Ok(result) => match (&result.outcome, stop) {
+                    (RunOutcome::Cancelled, Some((code, workload))) => Ok(PlainExit {
+                        code,
+                        workload,
+                        stopped: true,
+                        stdout: collected.stdout,
+                        stderr: collected.stderr,
+                    }),
+                    _ => collected.settle(&result),
+                },
+            }
+        }
     }
 }
 
