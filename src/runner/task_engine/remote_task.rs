@@ -3,27 +3,28 @@
 //!
 //! A command with a non-local platform in its scope is a placement candidate.
 //! Barge decides where it runs. A remote placement sends the checkout to that
-//! machine and returns its exit status and output. A checkout the machine cannot
-//! receive runs on this host when the host satisfies the requirement, and is
-//! refused otherwise. An account without run targets runs the command here, as
-//! it always has.
+//! machine and returns its exit status and output. Otherwise the command runs on
+//! this host only when this host natively satisfies the requirement. A container
+//! match is refused: this dispatcher does not run tasks in containers. A checkout
+//! the machine cannot receive takes the same host rule.
 //!
 //! A stop that arrives before the remote run starts sends nothing. A stop that
 //! arrives during the run cancels it through Barge's cancellation flag.
 //!
-//! Commands that invoke Oxide, or name a file that does, never leave this host
-//! yet. Task 2 retires that guard once Oxide runs on the remote targets.
+//! Commands that invoke Oxide, or reach a file that does (directly, through a
+//! script, or through a package or task manifest), never leave this host yet.
+//! Task 2 retires that guard once Oxide runs on the remote targets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use barge::run::{
     Capabilities, Fallback, MachineLease, PlatformConstraint, PlatformRequirement, Resolution,
-    RunOutcome, RunRequest, RunResult, RunSource, RunVersion,
+    RunOutcome, RunRequest, RunResult, RunSource, RunVersion, SubmoduleMode,
 };
 use barge::Barge;
 use barge_machine::{RunEvent, RunOutputStream};
@@ -35,6 +36,7 @@ use super::process::{workload, EnvOverride, PlainCommand, PlainExit};
 use crate::runner::container_command::barge_remote_build::{
     self as remote_build, BargeTransport, GitSource, LeaseGuard, RemoteTransport,
 };
+use crate::runner::container_command::workspace_artifact_source;
 use crate::runner::container_command::{barge_leases, barge_lifecycle};
 use crate::runner::error::RunnerError;
 
@@ -46,12 +48,43 @@ const TIMED_OUT_CODE: i32 = 124;
 const POLL: Duration = Duration::from_millis(20);
 /// The scope variable Oxide reads; it never reaches a remote command.
 const OXIDE_PLATFORM: &str = "OXIDE_PLATFORM";
-/// A file a command names is read for `oxide` up to this size. A larger file
-/// counts as Oxide-capable, so an unread script keeps the command on this host.
+/// A file the Oxide guard reads up to this size. A larger file counts as
+/// Oxide-capable, so an unread script keeps the command on this host.
 const SCRIPT_SCAN_LIMIT: u64 = 4 * 1024 * 1024;
+/// How many files a reference chain is followed through. Past this depth a
+/// further reference keeps the command on this host.
+const SCAN_DEPTH: usize = 4;
+/// How many distinct files one guard decision may read before it keeps the
+/// command on this host.
+const SCAN_FILES: usize = 128;
+/// Commands that run a script or task a manifest defines.
+const INVOKERS: &[&str] = &[
+    "bun", "bunx", "npm", "npx", "pnpm", "yarn", "make", "just", "effigy", "turbo", "nx",
+];
+/// The manifests an invoker's scripts and tasks are defined in.
+const INVOKER_MANIFESTS: &[&str] = &[
+    "package.json",
+    "Makefile",
+    "makefile",
+    "justfile",
+    "Justfile",
+    "effigy.toml",
+    "config/tasks.toml",
+];
 
 /// A stop the run observed: its exit status and the workload it settles as.
 type StopState = (i32, WorkloadOutcome);
+
+/// Where Barge placed a command that does not reach a remote machine.
+#[derive(Debug, PartialEq, Eq)]
+enum Placement {
+    /// This host natively satisfies the requirement.
+    Host,
+    /// Only a container profile matches. The container lease is returned.
+    Container { lease_id: String },
+    /// Barge refused the placement.
+    Refused { why: String },
+}
 
 /// Run `command` on the Barge target its scope selects. `None` means the caller
 /// runs it on this host. `label` names the run whose stop state governs it.
@@ -66,17 +99,10 @@ pub(super) fn try_run(
     ) else {
         return Ok(None);
     };
+    // Accounts with no Barge state keep their existing local behavior.
     let Some(barge) = barge_lifecycle::open_wired_barge()? else {
         return Ok(None);
     };
-    // Placement is asked only when the account declares run targets. Without
-    // them the command runs here, exactly as it did before remote placement.
-    let targets = barge.run_targets().map_err(|error| {
-        RunnerError::task_invocation(format!("cannot read Barge run targets: {error}"))
-    })?;
-    if targets.is_none() {
-        return Ok(None);
-    }
     // A stop already pending means the command does not start, here or elsewhere.
     if let Some(stop) = pending_stop(label) {
         return Ok(Some(stopped_exit(stop)));
@@ -94,34 +120,66 @@ fn remote_candidate(scope: Option<Option<String>>, command: &str, cwd: &Path) ->
     Some(platform)
 }
 
-/// Whether a command invokes Oxide, reads `OXIDE_PLATFORM`, or names a file that
-/// does. The text match is deliberately wide: any word containing `oxide` keeps
-/// the command here, so `sh scripts/oxide-selector.sh` cannot slip past it.
+/// Whether a command invokes Oxide, reads `OXIDE_PLATFORM`, or reaches a file
+/// that does. The text match is deliberately wide: any word containing `oxide`
+/// keeps the command here. File references are followed through script and
+/// manifest contents up to `SCAN_DEPTH`, and a reference the guard cannot follow
+/// keeps the command here too.
 fn uses_oxide_contract(command: &str, cwd: &Path) -> bool {
     if command.to_ascii_lowercase().contains("oxide") {
         return true;
     }
-    command
-        .split(|character: char| character.is_whitespace() || ";&|()<>\"'`$".contains(character))
-        .filter(|word| !word.is_empty())
-        .any(|word| file_mentions_oxide(&cwd.join(word)))
-}
-
-fn file_mentions_oxide(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
+    let words: Vec<&str> = command_words(command).collect();
+    let mut pending: Vec<(PathBuf, usize)> = words.iter().map(|word| (cwd.join(word), 1)).collect();
+    if words.iter().any(|word| INVOKERS.contains(word)) {
+        pending.extend(INVOKER_MANIFESTS.iter().map(|name| (cwd.join(name), 1)));
     }
-    if metadata.len() > SCRIPT_SCAN_LIMIT {
-        return true;
-    }
-    std::fs::read(path).is_ok_and(|bytes| {
-        bytes
+    let mut seen = HashSet::new();
+    while let Some((path, depth)) = pending.pop() {
+        if !path.is_file() || !seen.insert(path.clone()) {
+            continue;
+        }
+        if seen.len() > SCAN_FILES {
+            return true;
+        }
+        let Ok(bytes) = read_scanned(&path) else {
+            return true;
+        };
+        if bytes
             .windows(5)
             .any(|window| window.eq_ignore_ascii_case(b"oxide"))
+        {
+            return true;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let base = path.parent().unwrap_or(cwd);
+        for word in command_words(&text) {
+            for candidate in [base.join(word), cwd.join(word)] {
+                if candidate.is_file() {
+                    if depth >= SCAN_DEPTH {
+                        return true;
+                    }
+                    pending.push((candidate, depth + 1));
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The words of a command or a script, split on whitespace and shell punctuation.
+fn command_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|character: char| {
+        character.is_whitespace() || ";&|()<>\"'`${}[],:=".contains(character)
     })
+    .filter(|word| !word.is_empty())
+}
+
+fn read_scanned(path: &Path) -> std::io::Result<Vec<u8>> {
+    if std::fs::metadata(path)?.len() > SCRIPT_SCAN_LIMIT {
+        return Err(std::io::Error::other("too large to scan"));
+    }
+    std::fs::read(path)
 }
 
 /// The stop a run has observed, if any: a routed signal, an interrupt, a stop the
@@ -156,30 +214,10 @@ fn place_and_run(
             RunnerError::task_invocation(format!("Barge task placement failed: {error}"))
         })?;
     match resolution {
-        // The local placement's reservation, if any, is released as it drops.
-        Resolution::LocalNative { .. } | Resolution::LocalDisplay { .. } => Ok(None),
         Resolution::Remote { lease, .. } => {
             dispatch_remote(barge, label, lease, request, wait, command)
         }
-        // A container placement is a build's workspace, not a place for this
-        // task. Return its lease, and the command runs here as it always has.
-        Resolution::LocalContainer { lease, .. } => {
-            let id = lease.id().to_owned();
-            drop(lease);
-            barge.container_return(&id).map_err(|error| {
-                RunnerError::task_invocation(format!(
-                    "cannot return container lease `{id}` after a task placement: {error}"
-                ))
-            })?;
-            Ok(None)
-        }
-        Resolution::Denied { why, .. } => Err(RunnerError::task_invocation(format!(
-            "Barge cannot place `{}` on platform `{platform}`: {why}",
-            command.command
-        ))),
-        _ => Err(RunnerError::task_invocation(
-            "Barge returned an unsupported task placement",
-        )),
+        other => host_run(barge, placement_of(other), command.command, None),
     }
 }
 
@@ -238,9 +276,9 @@ fn budget(timeout_ms: Option<u64>) -> Duration {
         .unwrap_or(DEFAULT_BUDGET)
 }
 
-/// Finish a chosen remote placement. A checkout the machine cannot receive falls
-/// back to this host when the host satisfies the requirement. Otherwise the
-/// command is sent, watched for a stop, and its lease returned.
+/// Finish a chosen remote placement. A checkout the machine cannot receive takes
+/// the host rule. Otherwise the command is sent, watched for a stop, and its
+/// lease returned.
 fn dispatch_remote(
     barge: &Barge,
     label: &str,
@@ -254,16 +292,26 @@ fn dispatch_remote(
     // below that happen before the machine is asked to run anything.
     let mut held = LeaseGuard::hold(&transport, lease);
     let checkout = effigy_core::worktree_scope::checkout_root(command.cwd);
-    let source = match shipment(&checkout) {
-        Ok(source) => source,
+    let shipment = match shipment(&checkout) {
+        Ok(shipment) => shipment,
         Err(reason) => {
             release(&mut held, command.command)?;
             request.fallback = Fallback::LocalOnly;
-            return host_fallback(barge, &request, wait, command.command, &reason);
+            let resolution = barge_machine::run_resolve(barge, &request, Some(wait), &mut |_| {})
+                .map_err(|error| {
+                RunnerError::task_invocation(format!("Barge host placement failed: {error}"))
+            })?;
+            return host_run(
+                barge,
+                placement_of(resolution),
+                command.command,
+                Some(&reason),
+            );
         }
     };
+    request.submodules = shipment.submodules;
     // Scratch holds the patch until the run has finished.
-    let _scratch = request_source(&mut request, &source, &checkout, command)?;
+    let _scratch = request_source(&mut request, &shipment.source, &checkout, command)?;
     let launch = launch(
         &held,
         &mut || pending_stop(label),
@@ -274,34 +322,59 @@ fn dispatch_remote(
     finish(launch, command.command).map(Some)
 }
 
-/// The host's verdict for a command whose checkout cannot reach a remote machine.
-/// The host runs it only when it satisfies the requirement.
-fn host_fallback(
-    barge: &Barge,
-    request: &RunRequest,
-    wait: Duration,
-    command: &str,
-    reason: &str,
-) -> Result<Option<PlainExit>, RunnerError> {
-    match barge_machine::run_resolve(barge, request, Some(wait), &mut |_| {}) {
-        Ok(Resolution::LocalNative { .. } | Resolution::LocalDisplay { .. }) => Ok(None),
-        Ok(Resolution::LocalContainer { lease, .. }) => {
-            let id = lease.id().to_owned();
-            drop(lease);
-            barge.container_return(&id).map_err(|error| {
-                RunnerError::task_invocation(format!(
-                    "cannot return container lease `{id}` after a task placement: {error}"
-                ))
-            })?;
-            Ok(None)
-        }
-        Ok(_) => Err(RunnerError::task_invocation(format!(
-            "`{command}` needs a remote target, and this host does not satisfy its platform: {reason}"
-        ))),
-        Err(error) => Err(RunnerError::task_invocation(format!(
-            "Barge host placement failed: {error}"
-        ))),
+/// The placement's host rule. Only a native match runs here. A container match
+/// is refused, and its lease is returned. Any other placement is refused with
+/// Barge's reason.
+fn placement_of(resolution: Resolution) -> Placement {
+    match resolution {
+        Resolution::LocalNative { .. } | Resolution::LocalDisplay { .. } => Placement::Host,
+        Resolution::LocalContainer { lease, .. } => Placement::Container {
+            lease_id: lease.id().to_owned(),
+        },
+        Resolution::Denied { why, .. } => Placement::Refused {
+            why: why.to_string(),
+        },
+        _ => Placement::Refused {
+            why: "Barge did not place the command on this host or a remote target".to_owned(),
+        },
     }
+}
+
+/// Run the command here when the placement is a native host match. Otherwise
+/// return any container lease and refuse with the reason.
+fn host_run(
+    barge: &Barge,
+    placement: Placement,
+    command: &str,
+    note: Option<&str>,
+) -> Result<Option<PlainExit>, RunnerError> {
+    let Some(error) = host_refusal(&placement, command, note) else {
+        return Ok(None);
+    };
+    if let Placement::Container { lease_id } = &placement {
+        barge.container_return(lease_id).map_err(|error| {
+            RunnerError::task_invocation(format!(
+                "cannot return container lease `{lease_id}` after a task placement: {error}"
+            ))
+        })?;
+    }
+    Err(error)
+}
+
+/// The refusal for a placement that does not run on this host, or `None` when
+/// this host natively satisfies it.
+fn host_refusal(placement: &Placement, command: &str, note: Option<&str>) -> Option<RunnerError> {
+    let detail = match placement {
+        Placement::Host => return None,
+        Placement::Container { .. } => {
+            "its only match is a container placement, which this dispatcher does not run".to_owned()
+        }
+        Placement::Refused { why } => why.clone(),
+    };
+    let note = note.map(|note| format!("{note}; ")).unwrap_or_default();
+    Some(RunnerError::task_invocation(format!(
+        "`{command}` cannot run on this host or a Barge target: {note}{detail}"
+    )))
 }
 
 fn release(
@@ -315,25 +388,42 @@ fn release(
     })
 }
 
+/// What a remote run is given: the checkout's source and the submodule policy the
+/// machine needs for it.
+#[derive(Debug)]
+struct Shipment {
+    source: GitSource,
+    submodules: Option<SubmoduleMode>,
+}
+
 /// The checkout's Git source, or the reason the remote machine cannot receive it.
-fn shipment(checkout: &Path) -> Result<GitSource, String> {
+fn shipment(checkout: &Path) -> Result<Shipment, String> {
     let source = remote_build::git_source(checkout).map_err(|error| error.to_string());
+    let closure_submodules = workspace_artifact_source::authorized_source(checkout)
+        .map(|closure| !closure.submodules.is_empty())
+        .map_err(|error| error.to_string());
     let submodules = submodule_problem(checkout);
-    verdict(source, submodules)
+    verdict(source, closure_submodules, submodules)
 }
 
 /// The source the machine can be given. A checkout with no `origin` or HEAD, or
 /// with a submodule the machine would not receive as it is here, is unshippable.
+/// A clean, checked-out submodule ships, and the machine materialises it.
 fn verdict(
     source: Result<Option<GitSource>, String>,
+    closure_submodules: Result<bool, String>,
     submodules: Result<Option<String>, String>,
-) -> Result<GitSource, String> {
+) -> Result<Shipment, String> {
     let source =
         source?.ok_or_else(|| "the checkout has no `origin` or HEAD to reproduce".to_owned())?;
+    let has_submodules = closure_submodules?;
     if let Some(problem) = submodules? {
         return Err(problem);
     }
-    Ok(source)
+    Ok(Shipment {
+        source,
+        submodules: has_submodules.then_some(SubmoduleMode::Checkout),
+    })
 }
 
 /// The first submodule the machine would not receive as it is here: not checked
@@ -658,6 +748,64 @@ mod tests {
         Some(Some("linux-x86_64".to_owned()))
     }
 
+    fn git_fixture(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                "user.name=effigy-test",
+                "-c",
+                "user.email=effigy-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} in {}", dir.display());
+    }
+
+    /// A plain checkout with an origin, so the Git source is named.
+    fn plain_checkout(root: &Path) -> PathBuf {
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).expect("app");
+        git_fixture(&app, &["init", "-q"]);
+        std::fs::write(app.join("README"), "app\n").expect("app file");
+        git_fixture(&app, &["add", "."]);
+        git_fixture(&app, &["commit", "-q", "-m", "app"]);
+        git_fixture(
+            &app,
+            &["remote", "add", "origin", "https://example.invalid/app.git"],
+        );
+        app
+    }
+
+    /// A checkout that tracks `vendor/lib` as a clean, checked-out submodule.
+    fn checkout_with_submodule(root: &Path) -> PathBuf {
+        let lib = root.join("lib");
+        std::fs::create_dir_all(&lib).expect("lib");
+        git_fixture(&lib, &["init", "-q"]);
+        std::fs::write(lib.join("README"), "lib\n").expect("lib file");
+        git_fixture(&lib, &["add", "."]);
+        git_fixture(&lib, &["commit", "-q", "-m", "lib"]);
+
+        let app = plain_checkout(root);
+        git_fixture(
+            &app,
+            &[
+                "submodule",
+                "add",
+                "-q",
+                lib.to_str().expect("utf-8 path"),
+                "vendor/lib",
+            ],
+        );
+        git_fixture(&app, &["commit", "-q", "-m", "add submodule"]);
+        app
+    }
+
     #[test]
     fn remote_task_scope_selects_only_non_local_commands_off_the_oxide_contract() {
         let cwd = Path::new("/nonexistent-checkout");
@@ -725,6 +873,67 @@ mod tests {
     }
 
     #[test]
+    fn remote_task_oxide_guard_follows_a_script_that_calls_another_script() {
+        let dir = tempfile::tempdir().expect("checkout");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).expect("scripts");
+        std::fs::write(scripts.join("build.sh"), "sh scripts/inner.sh\n").expect("outer");
+        std::fs::write(scripts.join("inner.sh"), "exec oxide build\n").expect("inner");
+        assert!(uses_oxide_contract("sh scripts/build.sh", dir.path()));
+
+        std::fs::write(scripts.join("inner.sh"), "exec bun run build\n").expect("plain");
+        assert!(!uses_oxide_contract("sh scripts/build.sh", dir.path()));
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_follows_package_scripts_for_package_manager_commands() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"build":"oxide build"}}"#,
+        )
+        .expect("manifest");
+        assert!(uses_oxide_contract("bun run build", dir.path()));
+        assert!(uses_oxide_contract("npm run build", dir.path()));
+
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"build":"bun build src/index.ts"}}"#,
+        )
+        .expect("manifest");
+        assert!(!uses_oxide_contract("bun run build", dir.path()));
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_follows_make_targets() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::write(dir.path().join("Makefile"), "ci:\n\toxide check\n").expect("makefile");
+        assert!(uses_oxide_contract("make ci", dir.path()));
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_stays_local_past_its_bounds() {
+        let dir = tempfile::tempdir().expect("checkout");
+        let scripts = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).expect("scripts");
+        // A chain deeper than the scan depth: the guard cannot follow it, so it
+        // keeps the command on this host.
+        for index in 1..=5 {
+            std::fs::write(
+                scripts.join(format!("s{index}.sh")),
+                format!("sh scripts/s{}.sh\n", index + 1),
+            )
+            .expect("chain");
+        }
+        assert!(uses_oxide_contract("sh scripts/s1.sh", dir.path()));
+
+        // A large script is not read, so it counts as Oxide-capable.
+        let big = vec![b'#'; SCRIPT_SCAN_LIMIT as usize + 1];
+        std::fs::write(dir.path().join("big.sh"), big).expect("large script");
+        assert!(uses_oxide_contract("sh big.sh", dir.path()));
+    }
+
+    #[test]
     fn remote_task_request_is_v2_with_cwd_and_explicit_env_only() {
         let root = Path::new("/repo");
         let app = root.join("web/app");
@@ -743,6 +952,10 @@ mod tests {
         );
         assert!(request.needs.display);
         assert_eq!(request.fallback, Fallback::LocalAllowed);
+        assert_eq!(
+            request.submodules, None,
+            "no submodule policy until a checkout ships"
+        );
 
         let source = GitSource {
             repo: "git@example.com:org/repo.git".to_owned(),
@@ -788,6 +1001,37 @@ mod tests {
         assert!(relative_cwd(root, Path::new("/elsewhere")).is_err());
     }
 
+    #[test]
+    fn remote_task_a_container_match_is_not_a_host_match() {
+        let command = "bun run test";
+        assert!(host_refusal(&Placement::Host, command, None).is_none());
+
+        let container = host_refusal(
+            &Placement::Container {
+                lease_id: "lease-1".to_owned(),
+            },
+            command,
+            None,
+        )
+        .expect("a container-only match is refused");
+        assert!(
+            container.to_string().contains("container placement"),
+            "{container}"
+        );
+
+        let refused = host_refusal(
+            &Placement::Refused {
+                why: "no target matches".to_owned(),
+            },
+            command,
+            Some("the checkout cannot be sent"),
+        )
+        .expect("a refused placement is refused");
+        let text = refused.to_string();
+        assert!(text.contains("no target matches"), "{text}");
+        assert!(text.contains("the checkout cannot be sent"), "{text}");
+    }
+
     fn source(dirty: bool) -> GitSource {
         GitSource {
             repo: "git@example.com:org/repo.git".to_owned(),
@@ -799,15 +1043,20 @@ mod tests {
 
     #[test]
     fn remote_task_unshippable_checkouts_are_named_by_reason() {
-        let missing = verdict(Ok(None), Ok(None)).expect_err("no origin");
+        let missing = verdict(Ok(None), Ok(false), Ok(None)).expect_err("no origin");
         assert!(missing.contains("no `origin`"), "{missing}");
 
-        let closure = verdict(Err("authorized source refused".to_owned()), Ok(None))
-            .expect_err("closure refusal");
+        let closure = verdict(
+            Err("authorized source refused".to_owned()),
+            Ok(false),
+            Ok(None),
+        )
+        .expect_err("closure refusal");
         assert_eq!(closure, "authorized source refused");
 
         let dirty = verdict(
             Ok(Some(source(false))),
+            Ok(true),
             Ok(Some(
                 "submodule `vendor/x` has uncommitted changes".to_owned(),
             )),
@@ -815,11 +1064,56 @@ mod tests {
         .expect_err("dirty submodule");
         assert!(dirty.contains("uncommitted changes"), "{dirty}");
 
-        assert!(verdict(Ok(Some(source(false))), Ok(None)).is_ok());
+        let plain = verdict(Ok(Some(source(false))), Ok(false), Ok(None)).expect("ships");
+        assert_eq!(plain.submodules, None);
+        let with_submodule =
+            verdict(Ok(Some(source(false))), Ok(true), Ok(None)).expect("ships a submodule");
+        assert_eq!(with_submodule.submodules, Some(SubmoduleMode::Checkout));
         assert!(
-            verdict(Ok(Some(source(true))), Ok(None)).is_ok(),
+            verdict(Ok(Some(source(true))), Ok(false), Ok(None)).is_ok(),
             "dirty trees ship as a patch"
         );
+    }
+
+    #[test]
+    fn remote_task_ships_a_clean_submodule_with_checkout_mode() {
+        let dir = tempfile::tempdir().expect("fixtures");
+        let app = checkout_with_submodule(dir.path());
+        let shipment = shipment(&app).expect("a clean submodule ships");
+        assert_eq!(shipment.submodules, Some(SubmoduleMode::Checkout));
+    }
+
+    #[test]
+    fn remote_task_ships_a_plain_checkout_without_submodule_mode() {
+        let dir = tempfile::tempdir().expect("fixtures");
+        let app = plain_checkout(dir.path());
+        let shipment = shipment(&app).expect("a plain checkout ships");
+        assert_eq!(shipment.submodules, None);
+    }
+
+    #[test]
+    fn remote_task_refuses_a_dirty_submodule_before_dispatch() {
+        let dir = tempfile::tempdir().expect("fixtures");
+        let app = checkout_with_submodule(dir.path());
+        std::fs::write(app.join("vendor/lib/README"), "changed\n").expect("edit submodule");
+        let refused = shipment(&app)
+            .err()
+            .expect("a dirty submodule is unshippable");
+        assert!(refused.contains("uncommitted changes"), "{refused}");
+    }
+
+    #[test]
+    fn remote_task_refuses_an_uninitialized_submodule_before_dispatch() {
+        let dir = tempfile::tempdir().expect("fixtures");
+        let app = checkout_with_submodule(dir.path());
+        git_fixture(
+            &app,
+            &["submodule", "deinit", "-q", "-f", "--", "vendor/lib"],
+        );
+        let refused = shipment(&app)
+            .err()
+            .expect("an uninitialized submodule is unshippable");
+        assert!(refused.contains("not checked out"), "{refused}");
     }
 
     #[test]

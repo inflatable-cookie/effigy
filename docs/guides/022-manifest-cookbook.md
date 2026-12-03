@@ -1212,17 +1212,20 @@ units). Scalar needs can appear once, while labels may repeat. For example,
 at least eight cores, and 16 GiB of memory. These suffixes work in task
 defaults, task tables, test suites, and `--platform`.
 
-When the account declares run targets (`run-targets.json`), a task with a
-non-local constraint runs on the Barge target that Barge places it on. Effigy
+On an account with Barge state, a task with a non-local constraint is placed by
+Barge. It runs on the remote target Barge chooses when one wins. Effigy
 sends the checkout's Git tree and its working-tree patch, runs the command with
 `sh -c` in the same checkout-relative directory, and forwards only the task's
 explicit environment, so the host's ambient environment never reaches the
 remote machine. The remote exit status and output come back as the task's own.
-Barge keeps a run here when this host matches and no remote target wins, and
-without run targets the task runs here as before. A checkout the remote machine
-cannot receive (no `origin`, a dirty or unchecked-out submodule) runs here only
-when this host satisfies the platform, and is refused otherwise. A stop before
-the remote run starts sends nothing; a stop during it cancels the run. Commands
-that invoke `oxide`, read `OXIDE_PLATFORM`, or name a script that does stay on
-this host until Oxide runs on remote targets. A remote run does not yet get
-stdin, a terminal, or Barge's shared cache directories.
+Barge keeps a run here only when this host natively satisfies the platform and
+no remote target wins. A container-only match is refused, because tasks do not
+run in containers yet. A checkout the remote machine cannot receive (no
+`origin`, a dirty or unchecked-out submodule) takes the same host rule. Clean
+submodules ship, and the machine checks them out at their recorded commits. A
+stop before the remote run starts sends nothing; a stop during it cancels the
+run. Commands that invoke `oxide`, read `OXIDE_PLATFORM`, or reach a script or
+manifest that does (through package scripts, Make targets, or chained script
+calls, within a bounded depth) stay on this host until Oxide runs on remote
+targets. A remote run does not yet get stdin, a terminal, or Barge's shared cache
+directories.
