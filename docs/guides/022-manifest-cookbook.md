@@ -1219,7 +1219,10 @@ sends the checkout's Git tree and its working-tree patch, runs the command with
 explicit environment, so the host's ambient environment never reaches the
 remote machine. The remote exit status and output come back as the task's own.
 Barge keeps a run here when this host matches and no remote target wins, and
-without run targets the task runs here as before. Commands that invoke `oxide`
-or read `OXIDE_PLATFORM` stay on this host until Oxide runs on remote targets. A
-remote run does not yet get a stop request, stdin, a terminal, or Barge's shared
-cache directories.
+without run targets the task runs here as before. A checkout the remote machine
+cannot receive (no `origin`, a dirty or unchecked-out submodule) runs here only
+when this host satisfies the platform, and is refused otherwise. A stop before
+the remote run starts sends nothing; a stop during it cancels the run. Commands
+that invoke `oxide`, read `OXIDE_PLATFORM`, or name a script that does stay on
+this host until Oxide runs on remote targets. A remote run does not yet get
+stdin, a terminal, or Barge's shared cache directories.

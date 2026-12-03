@@ -3,19 +3,22 @@
 //!
 //! A command with a non-local platform in its scope is a placement candidate.
 //! Barge decides where it runs. A remote placement sends the checkout to that
-//! machine and returns its exit status and output. Every local placement, and
-//! an account without run targets, returns `None` and the caller runs the
-//! command here, as it always has.
+//! machine and returns its exit status and output. A checkout the machine cannot
+//! receive runs on this host when the host satisfies the requirement, and is
+//! refused otherwise. An account without run targets runs the command here, as
+//! it always has.
 //!
-//! Commands that invoke Oxide, or read the `OXIDE_PLATFORM` contract, never
-//! leave this host yet. They keep that contract until Oxide's in-slot binary is
-//! deployed on the remote targets; Task 2 retires this guard.
+//! A stop that arrives before the remote run starts sends nothing. A stop that
+//! arrives during the run cancels it through Barge's cancellation flag.
+//!
+//! Commands that invoke Oxide, or name a file that does, never leave this host
+//! yet. Task 2 retires that guard once Oxide runs on the remote targets.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use barge::run::{
@@ -30,7 +33,7 @@ use effigy_manifest::ManifestTaskPlatform;
 
 use super::process::{workload, EnvOverride, PlainCommand, PlainExit};
 use crate::runner::container_command::barge_remote_build::{
-    self as remote_build, BargeTransport, GitSource, LeaseGuard,
+    self as remote_build, BargeTransport, GitSource, LeaseGuard, RemoteTransport,
 };
 use crate::runner::container_command::{barge_leases, barge_lifecycle};
 use crate::runner::error::RunnerError;
@@ -39,60 +42,108 @@ use crate::runner::error::RunnerError;
 const DEFAULT_BUDGET: Duration = Duration::from_secs(3600);
 /// The exit status of a remote run that outlived its budget, as `timeout(1)` reports it.
 const TIMED_OUT_CODE: i32 = 124;
-/// The one scope variable Oxide reads; it never reaches a remote command.
+/// How often the waiting caller reads the stop state while the remote run is in flight.
+const POLL: Duration = Duration::from_millis(20);
+/// The scope variable Oxide reads; it never reaches a remote command.
 const OXIDE_PLATFORM: &str = "OXIDE_PLATFORM";
+/// A file a command names is read for `oxide` up to this size. A larger file
+/// counts as Oxide-capable, so an unread script keeps the command on this host.
+const SCRIPT_SCAN_LIMIT: u64 = 4 * 1024 * 1024;
 
-/// Run `command` on the Barge target its scope selects. `None` means the
-/// caller runs it on this host.
-pub(super) fn try_run(command: &PlainCommand<'_>) -> Result<Option<PlainExit>, RunnerError> {
-    let Some(platform) = remote_candidate(super::spawn_env::platform_override(), command.command)
-    else {
+/// A stop the run observed: its exit status and the workload it settles as.
+type StopState = (i32, WorkloadOutcome);
+
+/// Run `command` on the Barge target its scope selects. `None` means the caller
+/// runs it on this host. `label` names the run whose stop state governs it.
+pub(super) fn try_run(
+    label: &str,
+    command: &PlainCommand<'_>,
+) -> Result<Option<PlainExit>, RunnerError> {
+    let Some(platform) = remote_candidate(
+        super::spawn_env::platform_override(),
+        command.command,
+        command.cwd,
+    ) else {
         return Ok(None);
     };
     let Some(barge) = barge_lifecycle::open_wired_barge()? else {
         return Ok(None);
     };
-    place_when_targeted(&barge, &platform, command)
-}
-
-/// Placement is asked only when the account declares run targets. Without
-/// them the command runs here, exactly as it did before remote placement.
-fn place_when_targeted(
-    barge: &Barge,
-    platform: &str,
-    command: &PlainCommand<'_>,
-) -> Result<Option<PlainExit>, RunnerError> {
+    // Placement is asked only when the account declares run targets. Without
+    // them the command runs here, exactly as it did before remote placement.
     let targets = barge.run_targets().map_err(|error| {
         RunnerError::task_invocation(format!("cannot read Barge run targets: {error}"))
     })?;
     if targets.is_none() {
         return Ok(None);
     }
-    place_and_run(barge, platform, command)
+    // A stop already pending means the command does not start, here or elsewhere.
+    if let Some(stop) = pending_stop(label) {
+        return Ok(Some(stopped_exit(stop)));
+    }
+    place_and_run(&barge, label, &platform, command)
 }
 
 /// The platform a command's scope names, when that command may leave the host.
-fn remote_candidate(scope: Option<Option<String>>, command: &str) -> Option<String> {
+fn remote_candidate(scope: Option<Option<String>>, command: &str, cwd: &Path) -> Option<String> {
     let platform = scope.flatten()?;
-    if ManifestTaskPlatform::parse(&platform).ok()?.is_local() || uses_oxide_contract(command) {
+    if ManifestTaskPlatform::parse(&platform).ok()?.is_local() || uses_oxide_contract(command, cwd)
+    {
         return None;
     }
     Some(platform)
 }
 
-/// Whether a shell command invokes `oxide` or reads `OXIDE_PLATFORM`. Both
-/// stay on this host until Task 2 retires the contract.
-fn uses_oxide_contract(command: &str) -> bool {
-    command.contains(OXIDE_PLATFORM)
-        || command
-            .split(|character: char| {
-                character.is_whitespace() || ";&|()<>\"'`$/".contains(character)
-            })
-            .any(|word| word == "oxide")
+/// Whether a command invokes Oxide, reads `OXIDE_PLATFORM`, or names a file that
+/// does. The text match is deliberately wide: any word containing `oxide` keeps
+/// the command here, so `sh scripts/oxide-selector.sh` cannot slip past it.
+fn uses_oxide_contract(command: &str, cwd: &Path) -> bool {
+    if command.to_ascii_lowercase().contains("oxide") {
+        return true;
+    }
+    command
+        .split(|character: char| character.is_whitespace() || ";&|()<>\"'`$".contains(character))
+        .filter(|word| !word.is_empty())
+        .any(|word| file_mentions_oxide(&cwd.join(word)))
+}
+
+fn file_mentions_oxide(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    if metadata.len() > SCRIPT_SCAN_LIMIT {
+        return true;
+    }
+    std::fs::read(path).is_ok_and(|bytes| {
+        bytes
+            .windows(5)
+            .any(|window| window.eq_ignore_ascii_case(b"oxide"))
+    })
+}
+
+/// The stop a run has observed, if any: a routed signal, an interrupt, a stop the
+/// run recorded, or an exhausted budget. This reads the calling thread's run state,
+/// so it is only called from the thread that owns the run.
+fn pending_stop(label: &str) -> Option<StopState> {
+    super::pending_stop(label)
+}
+
+fn stopped_exit((code, workload): StopState) -> PlainExit {
+    PlainExit {
+        code,
+        workload,
+        stopped: true,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    }
 }
 
 fn place_and_run(
     barge: &Barge,
+    label: &str,
     platform: &str,
     command: &PlainCommand<'_>,
 ) -> Result<Option<PlainExit>, RunnerError> {
@@ -107,7 +158,9 @@ fn place_and_run(
     match resolution {
         // The local placement's reservation, if any, is released as it drops.
         Resolution::LocalNative { .. } | Resolution::LocalDisplay { .. } => Ok(None),
-        Resolution::Remote { lease, .. } => run_on_lease(barge, lease, request, command).map(Some),
+        Resolution::Remote { lease, .. } => {
+            dispatch_remote(barge, label, lease, request, wait, command)
+        }
         // A container placement is a build's workspace, not a place for this
         // task. Return its lease, and the command runs here as it always has.
         Resolution::LocalContainer { lease, .. } => {
@@ -131,8 +184,8 @@ fn place_and_run(
 }
 
 /// The request placement judges: platform, needs, budget and the command. The
-/// source, working directory, environment and patch are added only once a
-/// remote machine is chosen, so a local placement never reads the Git state.
+/// source, working directory, environment and patch are added only once a remote
+/// machine is chosen, so a local placement never reads the Git state.
 fn placement_request(
     platform: &str,
     command: &PlainCommand<'_>,
@@ -185,44 +238,149 @@ fn budget(timeout_ms: Option<u64>) -> Duration {
         .unwrap_or(DEFAULT_BUDGET)
 }
 
-/// Finish a chosen remote placement: describe the checkout to the machine,
-/// run the command, return the lease, and report the outcome.
-fn run_on_lease(
+/// Finish a chosen remote placement. A checkout the machine cannot receive falls
+/// back to this host when the host satisfies the requirement. Otherwise the
+/// command is sent, watched for a stop, and its lease returned.
+fn dispatch_remote(
     barge: &Barge,
+    label: &str,
     lease: MachineLease,
     mut request: RunRequest,
+    wait: Duration,
     command: &PlainCommand<'_>,
-) -> Result<PlainExit, RunnerError> {
+) -> Result<Option<PlainExit>, RunnerError> {
     let transport = BargeTransport { barge };
     // The guard returns the lease on every path out, including the failures
     // below that happen before the machine is asked to run anything.
     let mut held = LeaseGuard::hold(&transport, lease);
     let checkout = effigy_core::worktree_scope::checkout_root(command.cwd);
-    let Some(source) = remote_build::git_source(&checkout)? else {
-        return Err(RunnerError::task_invocation(format!(
-            "`{}` needs a remote target, but the checkout has no `origin` or HEAD to reproduce",
-            command.command
-        )));
+    let source = match shipment(&checkout) {
+        Ok(source) => source,
+        Err(reason) => {
+            release(&mut held, command.command)?;
+            request.fallback = Fallback::LocalOnly;
+            return host_fallback(barge, &request, wait, command.command, &reason);
+        }
     };
-    // The chosen machine receives the checkout. Scratch holds the patch until
-    // the run has finished.
+    // Scratch holds the patch until the run has finished.
     let _scratch = request_source(&mut request, &source, &checkout, command)?;
-    let mut collected = Collected::new(command.capture);
-    let cancel = AtomicBool::new(false);
-    let run = held.run(&request, &cancel, &mut |event| collected.event(event));
-    if let Err(error) = held.release() {
-        return Err(RunnerError::task_invocation(format!(
-            "the Barge machine lease was not returned after `{}`: {error}",
-            command.command
-        )));
+    let launch = launch(
+        &held,
+        &mut || pending_stop(label),
+        &request,
+        command.capture,
+    );
+    release(&mut held, command.command)?;
+    finish(launch, command.command).map(Some)
+}
+
+/// The host's verdict for a command whose checkout cannot reach a remote machine.
+/// The host runs it only when it satisfies the requirement.
+fn host_fallback(
+    barge: &Barge,
+    request: &RunRequest,
+    wait: Duration,
+    command: &str,
+    reason: &str,
+) -> Result<Option<PlainExit>, RunnerError> {
+    match barge_machine::run_resolve(barge, request, Some(wait), &mut |_| {}) {
+        Ok(Resolution::LocalNative { .. } | Resolution::LocalDisplay { .. }) => Ok(None),
+        Ok(Resolution::LocalContainer { lease, .. }) => {
+            let id = lease.id().to_owned();
+            drop(lease);
+            barge.container_return(&id).map_err(|error| {
+                RunnerError::task_invocation(format!(
+                    "cannot return container lease `{id}` after a task placement: {error}"
+                ))
+            })?;
+            Ok(None)
+        }
+        Ok(_) => Err(RunnerError::task_invocation(format!(
+            "`{command}` needs a remote target, and this host does not satisfy its platform: {reason}"
+        ))),
+        Err(error) => Err(RunnerError::task_invocation(format!(
+            "Barge host placement failed: {error}"
+        ))),
     }
-    let result = run.map_err(|error| {
+}
+
+fn release(
+    held: &mut LeaseGuard<'_, BargeTransport<'_>>,
+    command: &str,
+) -> Result<(), RunnerError> {
+    held.release().map_err(|error| {
         RunnerError::task_invocation(format!(
-            "`{}` has no confirmed outcome on the remote machine: {error}",
-            command.command
+            "the Barge machine lease was not returned after `{command}`: {error}"
         ))
-    })?;
-    collected.settle(&result)
+    })
+}
+
+/// The checkout's Git source, or the reason the remote machine cannot receive it.
+fn shipment(checkout: &Path) -> Result<GitSource, String> {
+    let source = remote_build::git_source(checkout).map_err(|error| error.to_string());
+    let submodules = submodule_problem(checkout);
+    verdict(source, submodules)
+}
+
+/// The source the machine can be given. A checkout with no `origin` or HEAD, or
+/// with a submodule the machine would not receive as it is here, is unshippable.
+fn verdict(
+    source: Result<Option<GitSource>, String>,
+    submodules: Result<Option<String>, String>,
+) -> Result<GitSource, String> {
+    let source =
+        source?.ok_or_else(|| "the checkout has no `origin` or HEAD to reproduce".to_owned())?;
+    if let Some(problem) = submodules? {
+        return Err(problem);
+    }
+    Ok(source)
+}
+
+/// The first submodule the machine would not receive as it is here: not checked
+/// out, at a commit the superproject does not record, in conflict, or with
+/// uncommitted changes.
+fn submodule_problem(checkout: &Path) -> Result<Option<String>, String> {
+    let status = git(checkout, &["submodule", "status", "--recursive"])?;
+    for line in status.lines() {
+        let Some(marker) = line.chars().next() else {
+            continue;
+        };
+        let path = line[marker.len_utf8()..]
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_default();
+        let problem = match marker {
+            ' ' => {
+                let dirty = git(&checkout.join(path), &["status", "--porcelain"])?;
+                (!dirty.trim().is_empty())
+                    .then(|| format!("submodule `{path}` has uncommitted changes"))
+            }
+            '-' => Some(format!("submodule `{path}` is not checked out")),
+            '+' => Some(format!(
+                "submodule `{path}` is checked out at a commit the superproject does not record"
+            )),
+            'U' => Some(format!("submodule `{path}` has a merge conflict")),
+            _ => None,
+        };
+        if problem.is_some() {
+            return Ok(problem);
+        }
+    }
+    Ok(None)
+}
+
+/// Stdout of a Git command that succeeds.
+fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let output = effigy_core::git_exec::git_capture(Some(cwd), &[], args)
+        .map_err(|error| format!("cannot run git for a remote task: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Fill the request with the checkout's source, working directory, explicit
@@ -277,8 +435,8 @@ fn relative_cwd(checkout: &Path, cwd: &Path) -> Result<Option<String>, RunnerErr
 }
 
 /// The remote command's environment: the scope's explicit entries and the
-/// command's own, never this host's ambient environment. Barge's place
-/// variables are its own, and Oxide's selector never leaves this host.
+/// command's own, never this host's ambient environment. Oxide's selector never
+/// leaves this host.
 fn remote_env(command: &PlainCommand<'_>) -> Result<BTreeMap<String, String>, RunnerError> {
     let mut env = BTreeMap::new();
     let scoped = super::spawn_env::entries()
@@ -305,6 +463,88 @@ fn remote_env(command: &PlainCommand<'_>) -> Result<BTreeMap<String, String>, Ru
         }
     }
     Ok(env)
+}
+
+/// The outcome of asking the machine to run: the stop that prevented the run, or
+/// the run itself with any stop observed while it was in flight.
+enum Launch {
+    Stopped(StopState),
+    Ran {
+        result: Result<RunResult, String>,
+        collected: Collected,
+        stop: Option<StopState>,
+    },
+}
+
+/// Ask the machine to run, while the caller watches for a stop. The stop is
+/// probed on this thread, which owns the run state. A stop before launch sends
+/// nothing. A stop during the run sets the flag Barge checks, and the run settles
+/// as cancelled.
+fn launch<T: RemoteTransport + Sync>(
+    held: &LeaseGuard<'_, T>,
+    probe: &mut dyn FnMut() -> Option<StopState>,
+    request: &RunRequest,
+    capture: bool,
+) -> Launch
+where
+    T::Lease: Sync,
+{
+    if let Some(stop) = probe() {
+        return Launch::Stopped(stop);
+    }
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut collected = Collected::new(capture);
+            let result = held.run(request, &cancel, &mut |event| collected.event(event));
+            (result, collected)
+        });
+        let mut stop = None;
+        while !worker.is_finished() {
+            if stop.is_none() {
+                stop = probe();
+                if stop.is_some() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            std::thread::sleep(POLL);
+        }
+        let (result, collected) = worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        Launch::Ran {
+            result,
+            collected,
+            stop,
+        }
+    })
+}
+
+/// The caller's exit for a launch: the stop that prevented the run, a run that a
+/// stop cancelled and settles as that stop, or the machine's own outcome.
+fn finish(launch: Launch, command: &str) -> Result<PlainExit, RunnerError> {
+    match launch {
+        Launch::Stopped(stop) => Ok(stopped_exit(stop)),
+        Launch::Ran {
+            result: Err(error), ..
+        } => Err(RunnerError::task_invocation(format!(
+            "`{command}` has no confirmed outcome on the remote machine: {error}"
+        ))),
+        Launch::Ran {
+            result: Ok(result),
+            collected,
+            stop,
+        } => match (&result.outcome, stop) {
+            (RunOutcome::Cancelled, Some((code, workload))) => Ok(PlainExit {
+                code,
+                workload,
+                stopped: true,
+                stdout: collected.stdout,
+                stderr: collected.stderr,
+            }),
+            _ => collected.settle(&result),
+        },
+    }
 }
 
 /// One remote run's streams, relayed or kept for the caller.
@@ -334,8 +574,8 @@ impl Collected {
                 _ => {}
             }
         } else {
-            // Output the caller does not keep goes straight to the operator.
-            // A closed terminal never changes the run's outcome.
+            // Output the caller does not keep goes straight to the operator. A
+            // closed terminal never changes the run's outcome.
             let _ = match stream {
                 RunOutputStream::Stdout => std::io::stdout().write_all(&data),
                 RunOutputStream::Stderr => std::io::stderr().write_all(&data),
@@ -395,6 +635,13 @@ fn exit_of(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+
+    use barge::run::{LogRef, Platform, RunOwner, RunStage};
+    use barge_machine::{FetchedOutput, OutputSelector};
+
     use super::*;
 
     fn command<'a>(command: &'a str, cwd: &'a Path) -> PlainCommand<'a> {
@@ -407,40 +654,74 @@ mod tests {
         }
     }
 
+    fn linux() -> Option<Option<String>> {
+        Some(Some("linux-x86_64".to_owned()))
+    }
+
     #[test]
     fn remote_task_scope_selects_only_non_local_commands_off_the_oxide_contract() {
-        let linux = Some(Some("linux-x86_64".to_owned()));
+        let cwd = Path::new("/nonexistent-checkout");
         assert_eq!(
-            remote_candidate(linux.clone(), "bun run test"),
+            remote_candidate(linux(), "bun run test", cwd),
             Some("linux-x86_64".to_owned())
         );
-        assert_eq!(remote_candidate(linux.clone(), "oxide test"), None);
+        assert_eq!(remote_candidate(linux(), "oxide test", cwd), None);
         assert_eq!(
-            remote_candidate(linux.clone(), "cd web && oxide check"),
+            remote_candidate(linux(), "cd web && oxide check", cwd),
             None
         );
         assert_eq!(
-            remote_candidate(linux.clone(), "printf '%s' ${OXIDE_PLATFORM-unset}"),
+            remote_candidate(linux(), "printf '%s' ${OXIDE_PLATFORM-unset}", cwd),
             None
         );
-        assert_eq!(remote_candidate(Some(None), "bun run test"), None);
-        assert_eq!(remote_candidate(None, "bun run test"), None);
+        assert_eq!(remote_candidate(Some(None), "bun run test", cwd), None);
+        assert_eq!(remote_candidate(None, "bun run test", cwd), None);
         assert_eq!(
-            remote_candidate(Some(Some("local".to_owned())), "bun run test"),
+            remote_candidate(Some(Some("local".to_owned())), "bun run test", cwd),
             None
         );
     }
 
     #[test]
-    fn remote_task_oxide_contract_detection_matches_the_executable_only() {
-        assert!(uses_oxide_contract("oxide test"));
+    fn remote_task_oxide_guard_covers_wrappers_and_the_repository_selectors() {
+        let cwd = Path::new("/nonexistent-checkout");
+        assert!(uses_oxide_contract("oxide test", cwd));
         assert!(uses_oxide_contract(
-            "bun run build && /usr/local/bin/oxide build"
+            "bun run build && /usr/local/bin/oxide build",
+            cwd
         ));
-        assert!(uses_oxide_contract("(oxide run -- x)"));
-        assert!(uses_oxide_contract("echo $OXIDE_PLATFORM"));
-        assert!(!uses_oxide_contract("echo oxidefront"));
-        assert!(!uses_oxide_contract("bun run oxide-lint"));
+        assert!(uses_oxide_contract("(oxide run -- x)", cwd));
+        assert!(uses_oxide_contract("echo $OXIDE_PLATFORM", cwd));
+        // The repository's own wrappers: `oxide` only inside a script path.
+        assert!(uses_oxide_contract(
+            "sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run",
+            cwd
+        ));
+        assert!(uses_oxide_contract(
+            "sh scripts/oxide-selector.sh clippy -p effigy-changelog",
+            cwd
+        ));
+        // Conservative by design: any word containing `oxide` stays local.
+        assert!(uses_oxide_contract("bun run oxide-lint", cwd));
+        assert!(!uses_oxide_contract("bun run test", cwd));
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_follows_a_named_script_into_the_checkout() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::create_dir_all(dir.path().join("scripts")).expect("scripts");
+        std::fs::write(
+            dir.path().join("scripts/build.sh"),
+            "#!/bin/sh\nexec oxide build\n",
+        )
+        .expect("script");
+        std::fs::write(
+            dir.path().join("scripts/plain.sh"),
+            "#!/bin/sh\nbun run test\n",
+        )
+        .expect("plain script");
+        assert!(uses_oxide_contract("sh scripts/build.sh", dir.path()));
+        assert!(!uses_oxide_contract("sh scripts/plain.sh", dir.path()));
     }
 
     #[test]
@@ -452,7 +733,7 @@ mod tests {
             ("CI".to_owned(), EnvOverride::Plain("1".to_owned())),
             ("GONE".to_owned(), EnvOverride::Remove),
         ];
-        let owner = barge::run::RunOwner::Checkout(root.to_path_buf());
+        let owner = RunOwner::Checkout(root.to_path_buf());
         let mut request = placement_request("linux-x86_64+display", &spec, owner).expect("request");
         assert_eq!(request.version, RunVersion::V2);
         assert_eq!(
@@ -507,18 +788,54 @@ mod tests {
         assert!(relative_cwd(root, Path::new("/elsewhere")).is_err());
     }
 
+    fn source(dirty: bool) -> GitSource {
+        GitSource {
+            repo: "git@example.com:org/repo.git".to_owned(),
+            base: "a".repeat(40),
+            tree: "b".repeat(40),
+            dirty,
+        }
+    }
+
+    #[test]
+    fn remote_task_unshippable_checkouts_are_named_by_reason() {
+        let missing = verdict(Ok(None), Ok(None)).expect_err("no origin");
+        assert!(missing.contains("no `origin`"), "{missing}");
+
+        let closure = verdict(Err("authorized source refused".to_owned()), Ok(None))
+            .expect_err("closure refusal");
+        assert_eq!(closure, "authorized source refused");
+
+        let dirty = verdict(
+            Ok(Some(source(false))),
+            Ok(Some(
+                "submodule `vendor/x` has uncommitted changes".to_owned(),
+            )),
+        )
+        .expect_err("dirty submodule");
+        assert!(dirty.contains("uncommitted changes"), "{dirty}");
+
+        assert!(verdict(Ok(Some(source(false))), Ok(None)).is_ok());
+        assert!(
+            verdict(Ok(Some(source(true))), Ok(None)).is_ok(),
+            "dirty trees ship as a patch"
+        );
+    }
+
     #[test]
     fn remote_task_exit_status_propagates_from_the_machine() {
         let machine = "bazzite";
         let exited = exit_of(&RunOutcome::Exited { code: 0 }, machine).expect("exit");
         assert_eq!(
-            (exited.0, exited.1.clone(), exited.2),
+            (exited.0, exited.1, exited.2),
             (0, WorkloadOutcome::Succeeded, false)
         );
 
         let failed = exit_of(&RunOutcome::Exited { code: 3 }, machine).expect("failure");
-        assert_eq!(failed.0, 3);
-        assert_eq!(failed.1, WorkloadOutcome::Failed { code: 3 });
+        assert_eq!(
+            (failed.0, failed.1),
+            (3, WorkloadOutcome::Failed { code: 3 })
+        );
 
         let signalled = exit_of(&RunOutcome::Signalled { signal: 9 }, machine).expect("signal");
         assert_eq!(signalled.0, 137);
@@ -532,11 +849,151 @@ mod tests {
 
         assert!(exit_of(
             &RunOutcome::Infrastructure {
-                stage: barge::run::RunStage::Syncing,
+                stage: RunStage::Syncing,
                 reason: "no route".to_owned(),
             },
             machine,
         )
         .is_err());
+    }
+
+    /// A transport whose run lives until it is cancelled, as Barge's own does.
+    struct Fake {
+        runs: AtomicUsize,
+        saw_cancel: AtomicBool,
+    }
+
+    impl Fake {
+        fn new() -> Self {
+            Self {
+                runs: AtomicUsize::new(0),
+                saw_cancel: AtomicBool::new(false),
+            }
+        }
+    }
+
+    fn run_result(outcome: RunOutcome) -> RunResult {
+        RunResult {
+            machine: "bazzite".into(),
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            repo: "https://example.invalid/effigy.git".into(),
+            base: "a".repeat(40),
+            patch_digest: None,
+            tree: "b".repeat(40),
+            toolchain: None,
+            command: Vec::new(),
+            cwd: None,
+            started_ms: 1,
+            finished_ms: 2,
+            waking_ms: None,
+            outcome,
+            failed_stage: None,
+            log: LogRef {
+                digest: "sha256:log".into(),
+                location: "/v1/runs/logs/run-1".into(),
+            },
+            area: None,
+            outputs: Vec::new(),
+            source_mode: None,
+            image: None,
+            mode: None,
+            labels: Vec::new(),
+        }
+    }
+
+    impl RemoteTransport for Fake {
+        type Lease = ();
+
+        fn lease_id(&self, _lease: &()) -> String {
+            "fake".to_owned()
+        }
+
+        fn run(
+            &self,
+            _lease: &(),
+            _request: &RunRequest,
+            cancel: &AtomicBool,
+            _events: &mut dyn FnMut(RunEvent),
+        ) -> Result<RunResult, String> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let started = std::time::Instant::now();
+            while !cancel.load(Ordering::SeqCst) {
+                if started.elapsed() > Duration::from_secs(10) {
+                    return Err("the run was never cancelled".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.saw_cancel.store(true, Ordering::SeqCst);
+            Ok(run_result(RunOutcome::Cancelled))
+        }
+
+        fn fetch(
+            &self,
+            _log: &LogRef,
+            _output: OutputSelector<'_>,
+            _dest: &Path,
+        ) -> Result<FetchedOutput, String> {
+            Err("unused by these tests".to_owned())
+        }
+
+        fn return_lease(&self, _lease: &()) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn fake_request() -> RunRequest {
+        let spec = command("bun run test", Path::new("/repo"));
+        placement_request(
+            "linux-x86_64",
+            &spec,
+            RunOwner::Checkout(PathBuf::from("/repo")),
+        )
+        .expect("request")
+    }
+
+    fn cancelled(code: i32) -> StopState {
+        (
+            code,
+            WorkloadOutcome::Cancelled {
+                cause: StopCause::Requested,
+                signal: None,
+            },
+        )
+    }
+
+    #[test]
+    fn remote_task_stop_before_launch_sends_nothing_to_the_machine() {
+        let fake = Fake::new();
+        let held = LeaseGuard::hold(&fake, ());
+        let launch = launch(&held, &mut || Some(cancelled(1)), &fake_request(), true);
+        let exit = finish(launch, "bun run test").expect("stopped exit");
+        assert!(exit.stopped);
+        assert_eq!(exit.workload, cancelled(1).1);
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "no run was sent");
+    }
+
+    #[test]
+    fn remote_task_stop_during_the_run_cancels_the_machine_and_settles_as_stopped() {
+        let fake = Fake::new();
+        let held = LeaseGuard::hold(&fake, ());
+        // Quiet before launch, then a stop observed while the run is in flight.
+        let probes = Cell::new(0);
+        let mut probe = || {
+            probes.set(probes.get() + 1);
+            (probes.get() >= 2).then(|| cancelled(1))
+        };
+        let launch = launch(&held, &mut probe, &fake_request(), true);
+        let exit = finish(launch, "bun run test").expect("cancelled exit");
+        assert!(
+            fake.saw_cancel.load(Ordering::SeqCst),
+            "Barge observed the cancellation"
+        );
+        assert!(exit.stopped);
+        assert_eq!(exit.workload, cancelled(1).1);
+        assert_eq!(exit.code, 1);
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
     }
 }

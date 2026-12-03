@@ -120,7 +120,7 @@ fn run_plain_inner(
     // A command under a non-local platform may run on a Barge target instead.
     // Effigy's own child processes and host-bound suites stay on this host.
     if may_place && !effigy_child {
-        if let Some(exit) = super::remote_task::try_run(&command)? {
+        if let Some(exit) = super::remote_task::try_run(&run.target().label, &command)? {
             return Ok(exit);
         }
     }
