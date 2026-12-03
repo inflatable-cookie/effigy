@@ -95,9 +95,11 @@ Remaining compatibility boundary:
 
 - `effigy-containers::compose` keeps `ComposeBackend` and
   `resolve_compose_backend()` as temporary lower-level compatibility wrappers
-- `effigy-containers::exec` and `effigy-containers::colima` still contain
-  backend-local implementation details for Colima repair, runtime probing, and
-  direct exec helpers
+- `effigy-containers::colima` builds Effigy's Barge handle and holds the
+  Compose argument builders; `effigy-containers::exec` keeps the Colima adapter
+  (`exec/colima_runtime.rs`) and direct exec helpers. Colima lifecycle,
+  recovery, PID-verified hostagent cleanup, SSH-agent repair and guest
+  maintenance live in `barge_containers::colima`, not here
 - those wrappers must not leak back into runner command code
 - runner command code takes backend correlation from compose invocation plans
   (`detect_backend` with policy/env detection). `operation_report` /

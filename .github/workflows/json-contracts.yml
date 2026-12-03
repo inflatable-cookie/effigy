@@ -52,11 +52,12 @@ jobs:
       - name: Validate JSON contracts
         run: |
           set -o pipefail
-          cargo run --bin effigy -- contracts check-json --print-selected=json | tee json-contracts.log
+          # The testing feature lets the fake-colima fixtures run on Linux; product builds leave it off.
+          cargo run --bin effigy --features effigy-containers/testing -- contracts check-json --print-selected=json | tee json-contracts.log
           grep -m1 '^{"selected":' json-contracts.log > json-contracts-selected.json
 
       - name: Validate selection artifact contract
-        run: cargo run --bin effigy -- contracts check-json --validate-selection --artifact ./json-contracts-selected.json
+        run: cargo run --bin effigy --features effigy-containers/testing -- contracts check-json --validate-selection --artifact ./json-contracts-selected.json
 
       - name: Validator smoke check (negative path)
         run: cargo test -p effigy-contracts --lib tests::artifact_selection_validation_reads_the_artifact_file -- --exact --nocapture

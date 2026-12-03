@@ -6,9 +6,8 @@ use std::time::Instant;
 
 use effigy_cli::ContainerProfileSubcommand;
 use effigy_containers::colima::{
-    colima_start_command_for_profile_with_disk, managed_colima_profile_resources,
-    managed_colima_profile_resources_with_disk, prepare_managed_colima_profile_name,
-    prepare_managed_colima_profile_name_with_disk,
+    managed_colima_profile_resources, managed_colima_profile_resources_with_disk,
+    prepare_managed_colima_profile_name, prepare_managed_colima_profile_name_with_disk,
 };
 use effigy_containers::exec::{
     recover_colima_runtime_with_progress, reset_colima_runtime_with_progress, ColimaRecoveryPhase,
@@ -388,6 +387,10 @@ fn recovery_phase_labels(profile: &str, phase: ColimaRecoveryPhase) -> (String, 
             format!("verifying Colima profile `{profile}`'s runtime health"),
             format!("`colima status` to report profile `{profile}` healthy"),
         ),
+        _ => (
+            format!("recovering Colima profile `{profile}`"),
+            format!("the recovery step for profile `{profile}` to finish"),
+        ),
     }
 }
 
@@ -506,9 +509,7 @@ fn run_container_profile_recreate(
             format!("starting Colima profile `{profile}` with the managed sizing"),
             Some(if existed { (3, 3) } else { (1, 1) }),
         );
-        let start = colima_start_command_for_profile_with_disk(&profile, disk_gib);
-        let start_args = start.args.iter().map(String::as_str).collect::<Vec<_>>();
-        run_command(&start.program, &start_args, &start.label, false)?;
+        start_colima_profile(&profile, disk_gib)?;
 
         progress.reading_state(format!(
             "reading the state Colima reports for profile `{profile}`"
@@ -633,9 +634,7 @@ fn run_container_profile_resize(
             before.row.as_ref().map(|row| row.disk),
             resources.disk_gib,
         );
-        let start = colima_start_command_for_profile_with_disk(&profile, disk_gib);
-        let start_args = start.args.iter().map(String::as_str).collect::<Vec<_>>();
-        run_command(&start.program, &start_args, &start.label, false)?;
+        start_colima_profile(&profile, disk_gib)?;
 
         progress.reading_state(format!(
             "reading the state Colima reports for profile `{profile}`"
@@ -997,6 +996,12 @@ fn run_colima(args: &[&str], label: &str) -> Result<Output, RunnerError> {
 
 fn run_colima_allow_failure(args: &[&str], label: &str) -> Result<Output, RunnerError> {
     run_command("colima", args, label, true)
+}
+
+/// `colima start` for a managed profile, through Barge's bounded start.
+fn start_colima_profile(profile: &str, disk_gib: Option<u64>) -> Result<(), RunnerError> {
+    effigy_containers::colima::start_colima_profile(profile, disk_gib)
+        .map_err(RunnerError::task_invocation)
 }
 
 fn run_command(

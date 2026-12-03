@@ -44,8 +44,9 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-barge = { git = "https://github.com/inflatable-cookie/barge", rev = "d6020d06b65f82477a94135259ace271de397e72" }
-barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "d6020d06b65f82477a94135259ace271de397e72" }
+barge = { git = "https://github.com/inflatable-cookie/barge", rev = "4210f5ced255bf9c60074e48790d2c8a4b2328f7" }
+barge-containers = { git = "https://github.com/inflatable-cookie/barge", rev = "4210f5ced255bf9c60074e48790d2c8a4b2328f7" }
+barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "4210f5ced255bf9c60074e48790d2c8a4b2328f7" }
 
 [workspace.lints]
 
@@ -168,7 +169,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1", features = ["net"] }
-effigy-containers = { path = "crates/effigy-containers", features = ["test-support"] }
+effigy-containers = { path = "crates/effigy-containers", features = ["test-support", "testing"] }
 # The managed gateway auto-start PTY proof uses a real private pseudo-terminal.
 nix = { version = "0.32", default-features = false, features = ["term"] }
 # A run-control proof writes the fixture journal in a loop to show a read

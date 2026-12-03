@@ -36,15 +36,6 @@ pub struct RunningContainerStatsCapture {
     pub warning: Option<String>,
 }
 
-pub(super) fn docker_failure_looks_like_colima_runtime_state_loss(
-    stdout: &str,
-    stderr: &str,
-) -> bool {
-    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-    combined.contains("error retrieving current runtime: empty value")
-        || (combined.contains("current runtime") && combined.contains("empty value"))
-}
-
 /// Lifecycle is independent of health: a health-starting container can publish
 /// ports, while callers requiring readiness still wait for health to settle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -850,7 +841,7 @@ mod tests {
         ];
         for (name, stderr, expected) in cases {
             assert_eq!(
-                docker_failure_looks_like_colima_runtime_state_loss("", stderr),
+                barge_containers::colima::colima_output_looks_like_runtime_state_loss("", stderr),
                 expected,
                 "{name}"
             );

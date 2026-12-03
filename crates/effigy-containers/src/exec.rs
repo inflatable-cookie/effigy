@@ -1,12 +1,7 @@
-mod colima_cache_drop;
-mod colima_cleanup;
 mod colima_runtime;
-#[cfg(any(target_os = "macos", test))]
-mod colima_virtiofs_handles;
 mod compose_progress;
 mod compose_steps;
 mod engine;
-mod healthcheck_pidfiles;
 mod implementation;
 mod managed_stop;
 mod mounts;
@@ -31,34 +26,32 @@ mod retained_tests;
 pub use process::capture_test_clock;
 pub(crate) use process::error_is_timeout;
 pub use retained::RetainedComposeOwner;
-mod ssh_agent_preflight;
 
-pub use colima_cache_drop::{
-    drop_colima_virtiofs_dentry_caches, release_colima_virtiofs_references_after_teardown,
-};
 pub use colima_runtime::{
     acquire_colima_profile_bringup_guard, colima_advice_mode, colima_is_running,
     colima_is_running_with_deadline, colima_profile_force_stop_advice, colima_profile_info,
-    colima_profile_recovery_advice, colima_profile_warnings, ensure_colima_running,
-    ensure_colima_running_report, ensure_runtime_backend_running,
+    colima_profile_recovery_advice, colima_profile_warnings, drop_colima_virtiofs_dentry_caches,
+    ensure_colima_running, ensure_colima_running_report, ensure_runtime_backend_running,
     ensure_runtime_backend_running_for_bringup, ensure_runtime_backend_running_report,
-    ensure_runtime_backend_running_report_for_bringup, observe_runtime_backend,
-    recover_colima_runtime, recover_colima_runtime_with_progress, reset_colima_runtime,
-    reset_colima_runtime_with_progress, run_runtime_command_capture_for_policy_with_timeout,
-    running_colima_profiles, runtime_backend_is_running, runtime_backend_is_running_with_deadline,
-    selected_backend_label, verify_runtime_backend_no_change, ColimaAdviceMode, ColimaEnsureReport,
-    ColimaProfileBringupGuard, ColimaProfileInfo, ColimaRecoveryPhase, ColimaRecoveryReport,
-    RuntimeObservation,
+    ensure_runtime_backend_running_report_for_bringup, format_timeout_duration,
+    inspect_colima_ssh_agent_socket, inspect_colima_ssh_agent_socket_for_profile,
+    inspect_colima_ssh_agent_socket_for_profile_with_deadline, observe_runtime_backend,
+    policy_mounts_host_ssh_agent, prune_stale_health_check_pidfiles, recover_colima_runtime,
+    recover_colima_runtime_with_progress, release_colima_virtiofs_references_after_teardown,
+    repair_colima_ssh_agent_symlink, reset_colima_runtime, reset_colima_runtime_with_progress,
+    run_runtime_command_capture_for_policy_with_timeout, running_colima_profiles,
+    runtime_backend_is_running, runtime_backend_is_running_with_deadline, selected_backend_label,
+    ssh_agent_bring_up_decision, verify_runtime_backend_no_change, ColimaAdviceMode,
+    ColimaEnsureReport, ColimaProfileBringupGuard, ColimaProfileInfo, ColimaRecoveryPhase,
+    ColimaRecoveryReport, HealthCheckPidFilePrune, RuntimeObservation, SshAgentSocketHealth,
+    SshAgentSocketOutcome, SshAgentSymlinkRepair, HEALTHCHECK_PIDFILE_PATTERN,
+    HEALTHCHECK_PIDFILE_STALE_MINUTES, HEALTHCHECK_TASK_ROOT,
 };
 pub use compose_progress::{
     parse_compose_step_event, service_from_container_name, ComposeStepEvent,
 };
 pub use compose_steps::{runtime_wait, ComposeSteps, TimedStep};
 pub use engine::EngineAbsence;
-pub use healthcheck_pidfiles::{
-    parse_health_check_pidfile_prune, prune_stale_health_check_pidfiles, HealthCheckPidFilePrune,
-    HEALTHCHECK_PIDFILE_PATTERN, HEALTHCHECK_PIDFILE_STALE_MINUTES, HEALTHCHECK_TASK_ROOT,
-};
 pub use implementation::{
     capture_compose_ps, capture_running_container_stats,
     capture_running_container_stats_for_profile, compose_stack_is_running,
@@ -99,10 +92,4 @@ pub use parse::{
 pub use process::{
     no_containers_diagnostic, retained_backend_log_path, run_command_capture,
     run_command_capture_allow_failure, run_input_capture_until,
-};
-pub use ssh_agent_preflight::{
-    inspect_colima_ssh_agent_socket, inspect_colima_ssh_agent_socket_for_profile,
-    inspect_colima_ssh_agent_socket_for_profile_with_deadline, policy_mounts_host_ssh_agent,
-    repair_colima_ssh_agent_symlink, ssh_agent_bring_up_decision, SshAgentSocketHealth,
-    SshAgentSocketOutcome, SshAgentSymlinkRepair,
 };

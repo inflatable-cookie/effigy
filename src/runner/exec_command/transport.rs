@@ -46,7 +46,7 @@ pub(in crate::runner) fn runtime_backend_is_running_bounded(
     if effigy_containers::compose::resolve_compose_backend_for_repo(repo_root, policy)
         == effigy_containers::compose::ComposeBackend::ColimaNerdctl
     {
-        let command = effigy_containers::colima::colima_status_command(policy);
+        let command = effigy_containers::colima::colima_status_command(&policy.profile);
         let args = command
             .args
             .into_iter()

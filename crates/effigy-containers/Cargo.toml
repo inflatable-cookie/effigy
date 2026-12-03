@@ -8,10 +8,14 @@ description = "Container policy contracts for Effigy"
 
 [features]
 test-support = ["dep:tempfile"]
+# Forwards Barge's test seam (`Colima::with_host_os`). Enabled only by
+# dev-dependencies, so product builds never see it.
+testing = ["barge-containers/testing"]
 # Engine proofs at kernel crossings; absent from ordinary builds.
 fault-injection = ["effigy-kernel/fault-injection"]
 
 [dependencies]
+barge-containers.workspace = true
 effigy-kernel = { path = "../effigy-kernel" }
 tempfile = { version = "3", optional = true }
 effigy-catalog = { path = "../effigy-catalog" }
@@ -32,6 +36,8 @@ toml_edit = "0.25.21"
 
 [dev-dependencies]
 nix = { version = "0.32", default-features = false, features = ["socket", "uio"] }
+# Fake-colima tests call `Colima::with_host_os("macos")`, so they run on Linux CI.
+barge-containers = { workspace = true, features = ["testing"] }
 effigy-test-support = { path = "../effigy-test-support" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 tempfile = "3"
