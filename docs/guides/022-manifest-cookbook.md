@@ -1234,10 +1234,14 @@ makes: a script file it names; a `package.json` script it runs, with the `pre` a
 `postbuild`); the lifecycle scripts an `npm install` or `npm test` runs; a Make or
 just recipe and its prerequisites; and an `effigy` task from the manifests. It
 follows these within a bounded depth, so `sh scripts/build.sh` that runs
-`bun run build` into `"build": "oxide build"` stays local. A command that changes
-directory (`cd`, `pushd`, `--prefix`, `-C`) or selects a workspace or package
-(`npm -w`, `yarn workspace`, `pnpm --filter`) also stays local, because the guard
-does not follow the directory or package it selects. A reference it cannot resolve stays local too.
+`bun run build` into `"build": "oxide build"` stays local. A literal directory
+change (`cd web`, `pushd web`, `--prefix web`, `-C web`) and a workspace selection
+(`npm -w web`, `yarn workspace web`, `pnpm --filter web`) are followed into that
+package, so `cd web && bun test` stays remote-eligible when `web` is not Oxide. A
+directory or workspace the guard cannot read, such as `cd $DIR`, `cd ..`, `popd`,
+a subshell, or a workspace no package declares, is never sent to a remote machine:
+it runs here only when this host natively satisfies the platform, and is refused
+otherwise. A reference the guard cannot resolve stays local too.
 Unrelated tasks, such as `bun run test` beside a separate Oxide task, remain
 remote-eligible. A remote run does not yet get stdin, a terminal, or Barge's
 shared cache directories.

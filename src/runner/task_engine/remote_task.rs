@@ -15,12 +15,15 @@
 //!
 //! Commands that invoke Oxide, or reach one through a file, package script, make
 //! or just recipe, or effigy task, never leave this host yet. Task 2 retires that
-//! guard once Oxide runs on the remote targets.
+//! guard once Oxide runs on the remote targets. A literal directory or workspace
+//! the command selects is followed, so a non-Oxide package stays remote-eligible.
+//! A selection the guard cannot read may run only where this host natively
+//! satisfies the platform, so it is never sent to a remote target.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -61,26 +64,16 @@ const SCAN_DEPTH: usize = 4;
 const SCAN_FILES: usize = 128;
 /// Package managers that run a script from `package.json`.
 const PACKAGE_RUNNERS: &[&str] = &["bun", "npm", "pnpm", "yarn"];
-/// Words that change directory, or select a workspace or package for a tool. The
-/// guard does not follow the package they select, so a command that names one
-/// stays on this host.
-const DIRECTORY_CHANGES: &[&str] = &[
-    "cd",
-    "pushd",
-    "popd",
-    "-C",
-    "--cwd",
-    "--prefix",
-    "--dir",
-    "--working-directory",
-    "-w",
-    "-ws",
-    "--workspace",
-    "--workspaces",
-    "-F",
-    "--filter",
-    "workspace",
-];
+/// Shell words that change the directory a chain runs in. `cd` and `pushd` name
+/// the directory; `popd` returns to one the guard does not track.
+const DIRECTORY_WORDS: &[&str] = &["cd", "pushd", "popd"];
+/// Flags whose value is the directory a tool runs in.
+const DIRECTORY_FLAGS: &[&str] = &["-C", "--cwd", "--prefix", "--dir", "--working-directory"];
+/// Flags whose value names a workspace or package, by name or by path. A yarn
+/// `workspace <name>` names one the same way.
+const WORKSPACE_FLAGS: &[&str] = &["-w", "--workspace", "-F", "--filter"];
+/// Flags that select every workspace or package, which the guard does not read.
+const ALL_WORKSPACES_FLAGS: &[&str] = &["-ws", "--workspaces", "-r", "--recursive"];
 /// The lifecycle scripts npm runs by name around install, publish, version and
 /// test commands. An invocation other than `run` may run any of them.
 const LIFECYCLE: &[&str] = &[
@@ -138,7 +131,7 @@ pub(super) fn try_run(
     label: &str,
     command: &PlainCommand<'_>,
 ) -> Result<Option<PlainExit>, RunnerError> {
-    let Some(platform) = remote_candidate(
+    let Some(candidate) = remote_candidate(
         super::spawn_env::platform_override(),
         command.command,
         command.cwd,
@@ -153,23 +146,65 @@ pub(super) fn try_run(
     if let Some(stop) = pending_stop(label) {
         return Ok(Some(stopped_exit(stop)));
     }
-    place_and_run(&barge, label, &platform, command)
+    place_and_run(&barge, label, &candidate, command)
 }
 
 /// The platform a command's scope names, when that command may leave the host.
-fn remote_candidate(scope: Option<Option<String>>, command: &str, cwd: &Path) -> Option<String> {
+fn remote_candidate(scope: Option<Option<String>>, command: &str, cwd: &Path) -> Option<Candidate> {
     let platform = scope.flatten()?;
-    if ManifestTaskPlatform::parse(&platform).ok()?.is_local() || uses_oxide_contract(command, cwd)
-    {
+    if ManifestTaskPlatform::parse(&platform).ok()?.is_local() {
         return None;
     }
-    Some(platform)
+    match reach(command, cwd) {
+        Reach::Oxide => None,
+        Reach::Clean => Some(Candidate {
+            platform,
+            unresolved: None,
+        }),
+        Reach::Selection => Some(Candidate {
+            platform,
+            unresolved: Some(UNRESOLVED_SELECTION),
+        }),
+    }
+}
+
+/// A command that may leave the host, with the platform its scope names. A
+/// `Some` `unresolved` reason means the guard could not read a directory or
+/// workspace the command selects, so it may run only where this host natively
+/// satisfies the platform.
+#[derive(Debug, PartialEq, Eq)]
+struct Candidate {
+    platform: String,
+    unresolved: Option<&'static str>,
+}
+
+const UNRESOLVED_SELECTION: &str = "the command selects a directory or workspace this guard cannot read, so it runs only on a host that natively satisfies the platform";
+
+/// What the Oxide guard found a command reaching. The variants are ordered by how
+/// strongly they keep the command on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    /// Nothing the command reaches invokes Oxide, and every directory and workspace it
+    /// selects was read.
+    Clean,
+    /// A directory or workspace selection the guard could not read. Nothing it read
+    /// invokes Oxide, but the command may run in a package the guard did not read.
+    Selection,
+    /// The command invokes Oxide, reads `OXIDE_PLATFORM`, or reaches a reference the
+    /// guard could not read. It stays on this host.
+    Oxide,
 }
 
 /// Whether a command invokes Oxide, reads `OXIDE_PLATFORM`, or reaches Oxide
 /// through what it names. Only the invocation's own references are followed, so
 /// an unrelated Oxide task in the same manifest does not taint it.
+#[cfg(test)]
 fn uses_oxide_contract(command: &str, cwd: &Path) -> bool {
+    reach(command, cwd) == Reach::Oxide
+}
+
+/// What a command reaches, from `cwd`.
+fn reach(command: &str, cwd: &Path) -> Reach {
     reaches_oxide(command, cwd, 0, &mut Walk::default())
 }
 
@@ -201,57 +236,279 @@ impl Walk {
 /// key that names it in the walk, and its text.
 type Invocation = (PathBuf, String, String);
 
-/// Whether `text`, run from `cwd`, reaches Oxide. The text is a command or a
-/// script body. A file it names, a package script it runs, a make or just recipe
-/// it runs, and an effigy task it runs are each followed in turn. A command that
-/// changes directory counts as reaching Oxide, because the guard does not track
-/// the new directory. A reference the guard cannot resolve counts as reaching
-/// Oxide too.
-fn reaches_oxide(text: &str, cwd: &Path, depth: usize, walk: &mut Walk) -> bool {
+/// What `text`, run from `cwd`, reaches. The text is a command or a script body.
+/// A file it names, a package script it runs, a make or just recipe it runs, and
+/// an effigy task it runs are each followed in turn, in the directory the command
+/// runs them in.
+///
+/// The text is split into chain segments on newlines and `;`, `&`, `|`. A plain
+/// `cd` or `pushd` moves the directory for the rest of the chain. Anything the guard
+/// does not follow keeps a result from being `Clean`: a directory it cannot read,
+/// `popd`, a subshell, a pipeline, or a workspace selection it cannot resolve. A
+/// reference that cannot be read is `Oxide`, as before.
+fn reaches_oxide(text: &str, cwd: &Path, depth: usize, walk: &mut Walk) -> Reach {
     if depth > SCAN_DEPTH || text.to_ascii_lowercase().contains("oxide") {
+        return Reach::Oxide;
+    }
+    let complex = has_complex_shell(text);
+    let mut dir = cwd.to_path_buf();
+    let mut found = Reach::Clean;
+    for segment in text.split(|character: char| matches!(character, '\n' | ';' | '&' | '|')) {
+        let words: Vec<&str> = command_words(segment).collect();
+        if words.is_empty() {
+            continue;
+        }
+        // Expansion in the segment means its words are not what the shell runs.
+        let opaque = complex
+            || segment.contains(|character: char| {
+                matches!(
+                    character,
+                    '$' | '~' | '*' | '?' | '[' | '{' | '"' | '\'' | '`'
+                )
+            });
+        let raw: Vec<&str> = segment.split_whitespace().collect();
+        if matches!(raw.as_slice(), [word, _] if DIRECTORY_WORDS.contains(word)) && !opaque {
+            match literal_dir(&dir, raw[1]) {
+                Some(next) if raw[0] != "popd" => dir = next,
+                _ => found = found.max(Reach::Selection),
+            }
+            continue;
+        }
+        if words.iter().any(|word| DIRECTORY_WORDS.contains(word)) {
+            found = found.max(Reach::Selection);
+        }
+        let (invocation_dir, unresolved, words) = take_selectors(&dir, &words, opaque);
+        if unresolved {
+            found = found.max(Reach::Selection);
+        }
+        for (index, word) in words.iter().enumerate() {
+            let following = &words[index + 1..];
+            let invoked = if PACKAGE_RUNNERS.contains(word) {
+                package_scripts(&invocation_dir, following)
+            } else if *word == "make" || *word == "just" {
+                recipe(&invocation_dir, word, following)
+            } else if *word == "effigy" {
+                effigy_task(&invocation_dir, following)
+            } else {
+                Ok(Vec::new())
+            };
+            let invoked = match invoked {
+                Ok(invoked) => invoked,
+                Err(Unresolved) => return Reach::Oxide,
+            };
+            for (script_dir, key, body) in invoked {
+                match walk.follow(&script_dir, key) {
+                    Ok(true) => match reaches_oxide(&body, &script_dir, depth + 1, walk) {
+                        Reach::Oxide => return Reach::Oxide,
+                        below => found = found.max(below),
+                    },
+                    Ok(false) => {}
+                    Err(Unresolved) => return Reach::Oxide,
+                }
+            }
+            match take_file(&invocation_dir.join(word), walk) {
+                Ok(Some(body)) => match reaches_oxide(&body, &invocation_dir, depth + 1, walk) {
+                    Reach::Oxide => return Reach::Oxide,
+                    below => found = found.max(below),
+                },
+                Ok(None) => {}
+                Err(Unresolved) => return Reach::Oxide,
+            }
+        }
+    }
+    found
+}
+
+/// Whether a chain uses shell syntax the guard does not follow: a pipeline, a
+/// subshell, a command substitution or backgrounding. A directory change inside one
+/// of them does not reach the commands after it, so the guard reads none of it.
+fn has_complex_shell(text: &str) -> bool {
+    if text.contains(|character: char| matches!(character, '|' | '(' | ')' | '`')) {
         return true;
     }
-    let words: Vec<&str> = command_words(text).collect();
-    for (index, word) in words.iter().enumerate() {
-        if DIRECTORY_CHANGES.contains(word) {
-            return true;
+    text.replace("&&", "")
+        .replace(">&", "")
+        .replace("<&", "")
+        .replace("&>", "")
+        .contains('&')
+}
+
+/// Takes the directory and workspace selectors out of one chain segment's words.
+/// The directory a tool runs in is the one its flag names, or the workspace's
+/// directory. The rest of the words are returned, with the selectors removed. A
+/// selector the guard cannot read, or a selector in an opaque segment, reports
+/// `unresolved` and leaves the directory unchanged.
+fn take_selectors<'a>(
+    dir: &Path,
+    words: &[&'a str],
+    opaque: bool,
+) -> (PathBuf, bool, Vec<&'a str>) {
+    let mut selected: Option<PathBuf> = None;
+    let mut unresolved = false;
+    let mut remaining = Vec::new();
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+        let value = words.get(index + 1).copied();
+        let yarn_workspace = word == "workspace" && index > 0 && words[index - 1] == "yarn";
+        if ALL_WORKSPACES_FLAGS.contains(&word) {
+            unresolved = true;
+            index += 1;
+            continue;
         }
-        let following = &words[index + 1..];
-        let invoked = if PACKAGE_RUNNERS.contains(word) {
-            package_scripts(cwd, following)
-        } else if *word == "make" || *word == "just" {
-            recipe(cwd, word, following)
-        } else if *word == "effigy" {
-            effigy_task(cwd, following)
-        } else {
-            Ok(Vec::new())
-        };
-        let invoked = match invoked {
-            Ok(invoked) => invoked,
-            Err(Unresolved) => return true,
-        };
-        for (dir, key, body) in invoked {
-            match walk.follow(&dir, key) {
-                Ok(true) => {
-                    if reaches_oxide(&body, &dir, depth + 1, walk) {
-                        return true;
-                    }
+        if DIRECTORY_FLAGS.contains(&word) || WORKSPACE_FLAGS.contains(&word) || yarn_workspace {
+            let target = value.and_then(|value| {
+                if DIRECTORY_FLAGS.contains(&word) {
+                    literal_dir(dir, value)
+                } else {
+                    resolve_workspace(dir, value)
                 }
-                Ok(false) => {}
-                Err(Unresolved) => return true,
+            });
+            match target {
+                Some(target) if selected.is_none() && !opaque => selected = Some(target),
+                _ => unresolved = true,
             }
+            index += if value.is_some() { 2 } else { 1 };
+            continue;
         }
-        match take_file(&cwd.join(word), walk) {
-            Ok(Some(body)) => {
-                if reaches_oxide(&body, cwd, depth + 1, walk) {
-                    return true;
-                }
-            }
-            Ok(None) => {}
-            Err(Unresolved) => return true,
+        remaining.push(word);
+        index += 1;
+    }
+    (
+        selected.unwrap_or_else(|| dir.to_path_buf()),
+        unresolved,
+        remaining,
+    )
+}
+
+/// The directory a literal relative path names from `dir`, when it names a
+/// directory inside `dir`. Absolute paths, parent steps, and anything a shell would
+/// expand are not literal, so they return `None`.
+fn literal_dir(dir: &Path, value: &str) -> Option<PathBuf> {
+    if value.contains(|character: char| {
+        matches!(character, '$' | '~' | '*' | '?' | '[' | '{' | '"' | '\'')
+    }) {
+        return None;
+    }
+    let mut next = dir.to_path_buf();
+    for part in Path::new(value).components() {
+        match part {
+            Component::Normal(name) => next.push(name),
+            Component::CurDir => {}
+            _ => return None,
         }
     }
-    false
+    next.is_dir().then_some(next)
+}
+
+/// The workspace or package a workspace selector names, from the root at `dir`: a
+/// literal directory that has a `package.json`, or the one package whose name is
+/// the value among the workspaces the root declares. `None` when the guard cannot
+/// tell which package is meant.
+fn resolve_workspace(dir: &Path, value: &str) -> Option<PathBuf> {
+    if let Some(path) = literal_dir(dir, value).filter(|path| path.join("package.json").is_file()) {
+        return Some(path);
+    }
+    let mut matches: Vec<PathBuf> = Vec::new();
+    let mut candidates = vec![dir.to_path_buf()];
+    for pattern in workspace_patterns(dir)? {
+        candidates.extend(pattern_dirs(dir, &pattern)?);
+    }
+    for candidate in candidates {
+        if package_name(&candidate).as_deref() == Some(value) {
+            matches.push(candidate);
+        }
+    }
+    (matches.len() == 1).then(|| matches.swap_remove(0))
+}
+
+/// The workspace patterns the root declares: `workspaces` in its `package.json`,
+/// and `packages` in a `pnpm-workspace.yaml`. `None` when a file cannot be read.
+fn workspace_patterns(dir: &Path) -> Option<Vec<String>> {
+    let mut patterns = Vec::new();
+    let manifest = dir.join("package.json");
+    if manifest.is_file() {
+        let value: serde_json::Value =
+            serde_json::from_slice(&read_scanned(&manifest).ok()?).ok()?;
+        if let Some(workspaces) = value.get("workspaces") {
+            let list: Vec<serde_json::Value> = match workspaces {
+                serde_json::Value::Array(list) => list.clone(),
+                serde_json::Value::Object(object) => object
+                    .get("packages")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                _ => return None,
+            };
+            for entry in list {
+                patterns.push(entry.as_str()?.to_owned());
+            }
+        }
+    }
+    let pnpm = dir.join("pnpm-workspace.yaml");
+    if pnpm.is_file() {
+        patterns.extend(pnpm_packages(&std::fs::read_to_string(&pnpm).ok()?)?);
+    }
+    Some(patterns)
+}
+
+/// The `packages` list of a `pnpm-workspace.yaml`, read as block-style items. `None`
+/// for any other layout.
+fn pnpm_packages(text: &str) -> Option<Vec<String>> {
+    let mut patterns = Vec::new();
+    let mut in_packages = false;
+    for line in text.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            if line.starts_with("packages") {
+                if line.trim_end() != "packages:" {
+                    return None;
+                }
+                in_packages = true;
+            } else {
+                in_packages = false;
+            }
+            continue;
+        }
+        if in_packages {
+            let item = line.trim().strip_prefix("- ")?;
+            patterns.push(item.trim().trim_matches(['"', '\'']).to_owned());
+        }
+    }
+    Some(patterns)
+}
+
+/// The package directories one workspace pattern names. Only a literal directory or
+/// `dir/*` is read; any other glob is `None`.
+fn pattern_dirs(dir: &Path, pattern: &str) -> Option<Vec<PathBuf>> {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        if prefix.contains(|character: char| matches!(character, '*' | '?' | '[' | '{' | '!')) {
+            return None;
+        }
+        let base = literal_dir(dir, prefix)?;
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&base).ok()? {
+            let path = entry.ok()?.path();
+            if path.join("package.json").is_file() {
+                found.push(path);
+            }
+        }
+        return Some(found);
+    }
+    if pattern.contains(|character: char| matches!(character, '*' | '?' | '[' | '{' | '!')) {
+        return None;
+    }
+    Some(vec![literal_dir(dir, pattern)?])
+}
+
+/// The `name` of the package at `path`, when its `package.json` names one.
+fn package_name(path: &Path) -> Option<String> {
+    let bytes = read_scanned(&path.join("package.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value.get("name")?.as_str().map(str::to_owned)
 }
 
 /// The words of a command or a script, split on whitespace and shell punctuation.
@@ -555,25 +812,29 @@ fn require(request: &mut RunRequest, requirements: &Requirements) -> Result<(), 
 fn place_and_run(
     barge: &Barge,
     label: &str,
-    platform: &str,
+    candidate: &Candidate,
     command: &PlainCommand<'_>,
 ) -> Result<Option<PlainExit>, RunnerError> {
     let checkout = effigy_core::worktree_scope::checkout_root(command.cwd);
     let owner = barge_leases::resolve_container_owner(barge, &checkout, command.cwd)?;
-    let mut request = placement_request(platform, command, owner)?;
+    let mut request = placement_request_for(candidate, command, owner)?;
     let wait = barge_leases::lease_wait_budget_for(None)?;
-    // A checkout that cannot be shipped is placed on this host only, so Barge
-    // never chooses a remote machine for it.
-    let note = match preflight(&checkout, command.cwd) {
-        Ok(requirements) => {
+    // A checkout that cannot be shipped, or a selection the guard could not read, is
+    // placed on this host only, so Barge never chooses a remote machine for it.
+    let note = match (preflight(&checkout, command.cwd), candidate.unresolved) {
+        (Ok(requirements), None) => {
             require(&mut request, &requirements)?;
             None
         }
-        Err(reason) => {
-            request.fallback = Fallback::LocalOnly;
-            Some(reason)
+        (Ok(requirements), Some(reason)) => {
+            require(&mut request, &requirements)?;
+            Some(reason.to_owned())
         }
+        (Err(reason), _) => Some(reason),
     };
+    if note.is_some() {
+        request.fallback = Fallback::LocalOnly;
+    }
     let resolution =
         barge_machine::run_resolve(barge, &request, Some(wait), &mut |_| {}).map_err(|error| {
             RunnerError::task_invocation(format!("Barge task placement failed: {error}"))
@@ -632,6 +893,20 @@ fn placement_request(
         submodules: None,
     };
     request.set_platform(requirement);
+    Ok(request)
+}
+
+/// The placement request for a candidate. A selection the guard could not read is
+/// placed local-only, so Barge can only keep the command on this host.
+fn placement_request_for(
+    candidate: &Candidate,
+    command: &PlainCommand<'_>,
+    owner: barge::run::RunOwner,
+) -> Result<RunRequest, RunnerError> {
+    let mut request = placement_request(&candidate.platform, command, owner)?;
+    if candidate.unresolved.is_some() {
+        request.fallback = Fallback::LocalOnly;
+    }
     Ok(request)
 }
 
@@ -1176,7 +1451,7 @@ mod tests {
     fn remote_task_scope_selects_only_non_local_commands_off_the_oxide_contract() {
         let cwd = Path::new("/nonexistent-checkout");
         assert_eq!(
-            remote_candidate(linux(), "bun run test", cwd),
+            remote_candidate(linux(), "bun run test", cwd).map(|candidate| candidate.platform),
             Some("linux-x86_64".to_owned())
         );
         assert_eq!(remote_candidate(linux(), "oxide test", cwd), None);
@@ -1319,47 +1594,238 @@ mod tests {
     }
 
     #[test]
-    fn remote_task_oxide_guard_keeps_a_directory_change_local() {
+    fn remote_task_oxide_guard_follows_a_plain_directory_change_into_a_nested_package() {
         let dir = tempfile::tempdir().expect("checkout");
         std::fs::create_dir_all(dir.path().join("web")).expect("web");
         std::fs::write(
             dir.path().join("package.json"),
-            r#"{"scripts":{"build":"echo build"}}"#,
+            r#"{"scripts":{"build":"echo root"}}"#,
         )
         .expect("root manifest");
         std::fs::write(
             dir.path().join("web/package.json"),
-            r#"{"scripts":{"build":"oxide build"}}"#,
+            r#"{"scripts":{"build":"oxide build","test":"bun test"}}"#,
         )
         .expect("web manifest");
-        assert!(
-            uses_oxide_contract("cd web && npm run build", dir.path()),
+        let root = dir.path();
+        assert_eq!(
+            reach("cd web && npm run build", root),
+            Reach::Oxide,
             "the nested package's Oxide build is reached after cd"
         );
-        assert!(uses_oxide_contract(
-            "npm --prefix web run build",
-            dir.path()
-        ));
-        assert!(
-            uses_oxide_contract("pushd web && npm run build", dir.path()),
-            "a directory change the guard does not track stays local"
+        assert_eq!(
+            reach("cd web && bun test", root),
+            Reach::Clean,
+            "a non-Oxide nested package stays eligible for remote placement"
         );
+        assert_eq!(reach("pushd web && bun test", root), Reach::Clean);
+        assert_eq!(reach("cd web; bun test", root), Reach::Clean);
+        assert_eq!(
+            reach("npm run build && cd web && bun test", root),
+            Reach::Clean,
+            "the root build runs before the directory change, so it is read in the root"
+        );
+    }
 
+    #[test]
+    fn remote_task_oxide_guard_keeps_an_unresolved_directory_selection_out_of_clean() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::create_dir_all(dir.path().join("web")).expect("web");
         std::fs::write(
             dir.path().join("web/package.json"),
-            r#"{"scripts":{"build":"echo web"}}"#,
+            r#"{"scripts":{"test":"bun test"}}"#,
         )
         .expect("web manifest");
-        assert!(
-            uses_oxide_contract("cd web && npm run build", dir.path()),
-            "a directory change stays local even when the nested package is not Oxide"
+        let root = dir.path();
+        for command in [
+            "cd missing && bun test",
+            "cd ../elsewhere && bun test",
+            "cd $HOME && bun test",
+            "cd $web && bun test",
+            "cd web && popd && bun test",
+            "(cd web && bun test)",
+            "cd web | cat",
+            "cd web && cd ..",
+        ] {
+            assert_eq!(
+                reach(command, root),
+                Reach::Selection,
+                "`{command}` selects a directory the guard cannot read"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_follows_workspace_selections_it_can_read() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"workspaces":["packages/*"],"scripts":{"build":"echo root"}}"#,
+        )
+        .expect("root manifest");
+        for (name, body) in [
+            (
+                "web",
+                r#"{"name":"web","scripts":{"build":"oxide build","test":"bun test"}}"#,
+            ),
+            ("api", r#"{"name":"api","scripts":{"test":"bun test"}}"#),
+        ] {
+            let package = dir.path().join("packages").join(name);
+            std::fs::create_dir_all(&package).expect("package");
+            std::fs::write(package.join("package.json"), body).expect("manifest");
+        }
+        let root = dir.path();
+        assert_eq!(reach("npm -w web run build", root), Reach::Oxide);
+        assert_eq!(reach("npm --workspace api run test", root), Reach::Clean);
+        assert_eq!(reach("yarn workspace api test", root), Reach::Clean);
+        assert_eq!(reach("yarn workspace web build", root), Reach::Oxide);
+        assert_eq!(reach("pnpm --filter web test", root), Reach::Clean);
+        assert_eq!(
+            reach("pnpm --filter ./packages/api test", root),
+            Reach::Clean
         );
-        assert!(
-            uses_oxide_contract("npm -w web run build", dir.path()),
-            "a workspace flag selects a package the guard does not follow"
+        assert_eq!(
+            reach("npm -w missing run build", root),
+            Reach::Selection,
+            "a workspace no package declares is a selection the guard cannot read"
         );
-        assert!(uses_oxide_contract("yarn workspace web build", dir.path()));
-        assert!(uses_oxide_contract("pnpm --filter web build", dir.path()));
+        assert_eq!(reach("npm --workspaces run test", root), Reach::Selection);
+        assert_eq!(
+            reach("npm run build", root),
+            Reach::Clean,
+            "without a selection the root is read as before"
+        );
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_reads_pnpm_workspace_packages() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - \"apps/*\"\n",
+        )
+        .expect("workspace");
+        let web = dir.path().join("apps/web");
+        std::fs::create_dir_all(&web).expect("web");
+        std::fs::write(
+            web.join("package.json"),
+            r#"{"name":"web","scripts":{"build":"oxide build","test":"bun test"}}"#,
+        )
+        .expect("manifest");
+        let root = dir.path();
+        assert_eq!(reach("pnpm --filter web test", root), Reach::Clean);
+        assert_eq!(reach("pnpm --filter web build", root), Reach::Oxide);
+        assert_eq!(reach("pnpm --filter nobody test", root), Reach::Selection);
+    }
+
+    #[test]
+    fn remote_task_placement_sends_a_non_oxide_nested_package_to_a_remote_target() {
+        let checkout = tempfile::tempdir().expect("checkout");
+        std::fs::create_dir_all(checkout.path().join("web")).expect("web");
+        std::fs::write(
+            checkout.path().join("package.json"),
+            r#"{"workspaces":["web"]}"#,
+        )
+        .expect("root manifest");
+        std::fs::write(
+            checkout.path().join("web/package.json"),
+            r#"{"name":"web","scripts":{"test":"bun test"}}"#,
+        )
+        .expect("web manifest");
+        let account = tempfile::tempdir().expect("account");
+        let barge = barge_with_targets(account.path(), &["old"]);
+        let probe = TargetCapabilities::new(&[("old", &[])]);
+        for text in ["cd web && bun test", "pnpm --filter web test"] {
+            let spec = command(text, checkout.path());
+            let candidate = remote_candidate(
+                Some(Some("linux-x86_64".to_owned())),
+                spec.command,
+                spec.cwd,
+            )
+            .expect("a non-Oxide nested package may leave the host");
+            assert_eq!(candidate.unresolved, None, "`{text}` is fully resolved");
+            let request = placement_request_for(
+                &candidate,
+                &spec,
+                RunOwner::Checkout(PathBuf::from("/repo")),
+            )
+            .expect("request");
+            assert_eq!(
+                chosen_machine(&barge, &request, &probe).as_deref(),
+                Some("old"),
+                "`{text}` is placed on the remote target that matches its platform"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_task_placement_keeps_an_oxide_nested_package_on_this_host() {
+        let checkout = tempfile::tempdir().expect("checkout");
+        std::fs::create_dir_all(checkout.path().join("web")).expect("web");
+        std::fs::write(
+            checkout.path().join("package.json"),
+            r#"{"workspaces":["web"]}"#,
+        )
+        .expect("root manifest");
+        std::fs::write(
+            checkout.path().join("web/package.json"),
+            r#"{"name":"web","scripts":{"build":"oxide build"}}"#,
+        )
+        .expect("web manifest");
+        let spec = command("cd web && npm run build", checkout.path());
+        assert_eq!(
+            remote_candidate(
+                Some(Some("linux-x86_64".to_owned())),
+                spec.command,
+                spec.cwd
+            ),
+            None,
+            "an Oxide nested package is never a remote candidate during the transition"
+        );
+    }
+
+    #[test]
+    fn remote_task_placement_never_sends_an_unresolved_selection_to_a_remote_target() {
+        let checkout = tempfile::tempdir().expect("checkout");
+        std::fs::write(
+            checkout.path().join("package.json"),
+            r#"{"scripts":{"test":"bun test"}}"#,
+        )
+        .expect("root manifest");
+        let account = tempfile::tempdir().expect("account");
+        let barge = barge_with_targets(account.path(), &["old"]);
+        let probe = TargetCapabilities::new(&[("old", &[])]);
+        let spec = command("npm -w missing run test", checkout.path());
+        let candidate = remote_candidate(
+            Some(Some("linux-x86_64".to_owned())),
+            spec.command,
+            spec.cwd,
+        )
+        .expect("an unresolved selection is still a candidate");
+        assert_eq!(candidate.unresolved, Some(UNRESOLVED_SELECTION));
+
+        let allowed = placement_request(
+            "linux-x86_64",
+            &spec,
+            RunOwner::Checkout(PathBuf::from("/repo")),
+        )
+        .expect("request");
+        assert_eq!(
+            chosen_machine(&barge, &allowed, &probe).as_deref(),
+            Some("old"),
+            "without the local-only fallback the remote target would win"
+        );
+        let local = placement_request_for(
+            &candidate,
+            &spec,
+            RunOwner::Checkout(PathBuf::from("/repo")),
+        )
+        .expect("request");
+        assert_eq!(
+            chosen_machine(&barge, &local, &probe),
+            None,
+            "a local-only placement is never sent to a remote target"
+        );
     }
 
     #[test]
