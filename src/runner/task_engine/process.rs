@@ -80,7 +80,17 @@ pub(in crate::runner) fn run_plain(
     run: &mut TaskRun,
     command: PlainCommand<'_>,
 ) -> Result<PlainExit, RunnerError> {
-    run_plain_inner(run, command, None, false, false)
+    run_plain_inner(run, command, None, false, false, true)
+}
+
+/// A plain command that stays on this host whatever its scope selects. A
+/// suite's custody runs its command so: the environment it carries is the
+/// run's host scratch, which a remote machine must never receive.
+pub(in crate::runner) fn run_plain_on_host(
+    run: &mut TaskRun,
+    command: PlainCommand<'_>,
+) -> Result<PlainExit, RunnerError> {
+    run_plain_inner(run, command, None, false, false, false)
 }
 
 /// A plain command that is Effigy's own child process (a builtin or a script
@@ -95,7 +105,7 @@ pub(in crate::runner) fn run_effigy_child(
     stream: bool,
 ) -> Result<PlainExit, RunnerError> {
     let _scope = super::spawn_env::SpawnScope::inherit(launch);
-    run_plain_inner(run, command, Some(argv), true, stream)
+    run_plain_inner(run, command, Some(argv), true, stream, false)
 }
 
 fn run_plain_inner(
@@ -104,8 +114,16 @@ fn run_plain_inner(
     argv: Option<Vec<OsString>>,
     effigy_child: bool,
     stream: bool,
+    may_place: bool,
 ) -> Result<PlainExit, RunnerError> {
     let _waiting = CustodyWait::enter();
+    // A command under a non-local platform may run on a Barge target instead.
+    // Effigy's own child processes and host-bound suites stay on this host.
+    if may_place && !effigy_child {
+        if let Some(exit) = super::remote_task::try_run(&run.target().label, &command)? {
+            return Ok(exit);
+        }
+    }
     // A step of a sequence keeps a record of what it relays, so a failure has
     // the output the operator watched (effigy#937). A host command whose
     // output is not a terminal passes through the runner for that record, with

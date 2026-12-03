@@ -41,7 +41,7 @@ pub(in crate::runner) use shared_data::{
     resolve_shared_data_binding, run_shared_data_command, verify_shared_data_target,
 };
 
-mod barge_leases;
+pub(in crate::runner) mod barge_leases;
 pub(in crate::runner) mod barge_lifecycle;
 pub(in crate::runner) mod barge_remote_build;
 mod bounded_exec;

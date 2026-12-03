@@ -22,6 +22,7 @@ mod legacy;
 mod pool;
 mod process;
 mod remote;
+mod remote_task;
 mod run;
 mod spawn_env;
 mod status;
@@ -43,7 +44,7 @@ pub(in crate::runner) use pool::{
 };
 pub(in crate::runner) use process::environment as process_environment;
 pub(in crate::runner) use process::{
-    run_effigy_child, run_plain, EnvOverride, PlainCommand, PlainExit, RunExec,
+    run_effigy_child, run_plain, run_plain_on_host, EnvOverride, PlainCommand, PlainExit, RunExec,
 };
 pub(in crate::runner) use remote::{remote_tty, run_remote, RemoteTask};
 pub(in crate::runner) use run::{

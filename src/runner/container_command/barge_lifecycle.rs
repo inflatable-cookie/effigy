@@ -98,7 +98,7 @@ fn held_lease_id(
 
 /// The Barge account the lifecycle uses, or `None` when this machine has no
 /// container leases. It never creates an account on a machine without one.
-fn open_wired_barge() -> Result<Option<Barge>, RunnerError> {
+pub(in crate::runner) fn open_wired_barge() -> Result<Option<Barge>, RunnerError> {
     if inside_guest() {
         return Ok(None);
     }

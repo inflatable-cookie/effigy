@@ -1211,3 +1211,37 @@ units). Scalar needs can appear once, while labels may repeat. For example,
 `linux-x86_64+gpu+cores=8+memory=16g` selects a Linux x86_64 target with a GPU,
 at least eight cores, and 16 GiB of memory. These suffixes work in task
 defaults, task tables, test suites, and `--platform`.
+
+On an account with Barge state, a task with a non-local constraint is placed by
+Barge. It runs on the remote target Barge chooses when one wins. Effigy
+sends the checkout's Git tree and its working-tree patch, runs the command with
+`sh -c` in the same checkout-relative directory, and forwards only the task's
+explicit environment, so the host's ambient environment never reaches the
+remote machine. The remote exit status and output come back as the task's own.
+Barge keeps a run here only when this host natively satisfies the platform and
+no remote target wins. A container-only match is refused, because tasks do not
+run in containers yet. A checkout the remote machine cannot receive (no
+`origin`, a dirty or unchecked-out submodule) takes the same host rule. Clean
+submodules ship, and the machine checks them out at their recorded commits. The
+checkout and submodule needs are worked out before Barge picks a target, so only
+a target that can take them is chosen. A stop before the remote run starts sends
+nothing; a stop during it cancels the run.
+
+Commands that invoke `oxide`, read `OXIDE_PLATFORM`, or reach one stay on this
+host until Oxide runs on remote targets. Effigy follows the invocations a command
+makes: a script file it names; a `package.json` script it runs, with the `pre` and
+`post` hooks npm runs around it (`npm run build` also follows `prebuild` and
+`postbuild`); the lifecycle scripts an `npm install` or `npm test` runs; a Make or
+just recipe and its prerequisites; and an `effigy` task from the manifests. It
+follows these within a bounded depth, so `sh scripts/build.sh` that runs
+`bun run build` into `"build": "oxide build"` stays local. A literal directory
+change (`cd web`, `pushd web`, `--prefix web`, `-C web`) and a workspace selection
+(`npm -w web`, `yarn workspace web`, `pnpm --filter web`) are followed into that
+package, so `cd web && bun test` stays remote-eligible when `web` is not Oxide. A
+directory or workspace the guard cannot read, such as `cd $DIR`, `cd ..`, `popd`,
+a subshell, or a workspace no package declares, is never sent to a remote machine:
+it runs here only when this host natively satisfies the platform, and is refused
+otherwise. A reference the guard cannot resolve stays local too.
+Unrelated tasks, such as `bun run test` beside a separate Oxide task, remain
+remote-eligible. A remote run does not yet get stdin, a terminal, or Barge's
+shared cache directories.
