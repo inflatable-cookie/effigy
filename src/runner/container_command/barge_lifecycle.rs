@@ -312,9 +312,14 @@ fn resolve_builder_with_runtime(
             barge_leases::DEFAULT_LEASE_WAIT_SLICE,
         )? {
             LeaseAcquireOutcome::Leased(lease) => created = Some(lease.id().to_owned()),
-            _ => {
+            LeaseAcquireOutcome::NotManaged => {
                 return Err(RunnerError::task_invocation(
                     "Barge builder profile is no longer managed",
+                ))
+            }
+            _ => {
+                return Err(RunnerError::task_invocation(
+                    "Barge returned an unsupported builder lease outcome",
                 ))
             }
         }

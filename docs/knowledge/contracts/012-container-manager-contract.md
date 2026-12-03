@@ -115,6 +115,12 @@ Effigy's runtime adapter. Effigy preserves its sweep-lock directory and gated
 checkout records. Barge transport does not replace Effigy's kernel remote
 execution boundary.
 
+Barge's `ProcessTransport` is non-interactive and accepts buffered stdin with a
+new relative timeout. Effigy's direct Colima exec also inherits terminal and
+TTY streams and carries one absolute deadline through target verification and
+execution, so that path remains in Effigy. The kernel remote adapter retains
+its secret-free relay and sentinel recovery.
+
 ## Operation Reports
 
 Internal operation reports must include at least:

@@ -922,7 +922,14 @@ mod tests {
             Duration::from_millis(15),
         )
         .expect_err("full pool times out cleanly while sweep lock is held");
-        assert!(err.to_string().contains("2/2"), "{err}");
+        let message = err.to_string();
+        assert!(message.contains("2/2"), "{message}");
+        assert!(message.contains("active holders:"), "{message}");
+        assert!(message.contains("proj-free"), "{message}");
+        assert!(
+            message.contains("effigy container prune --profile effigy"),
+            "{message}"
+        );
         assert_eq!(runtime.running_profiles_count(), 0);
         assert_eq!(runtime.list_containers_count(), 0);
         assert!(runtime.teardown_calls().is_empty());
@@ -934,5 +941,123 @@ mod tests {
             "Barge container_status must ignore .effigy-sweep-locks"
         );
         drop(held_lock);
+    }
+
+    #[test]
+    fn barge_prune_waits_for_held_sweep_lock_and_rereads_status_before_full_sweep() {
+        let fixture = BargeFixture::new();
+        fixture.declare_profiles(&[("effigy", 4)]);
+        let checkout = fixture._temp.path().join("wt-prune-lock");
+        std::fs::create_dir_all(&checkout).expect("mkdir");
+
+        // Lease 1: will be returned by the active lock holder before releasing the lock.
+        let already_handled_req = worker_request("effigy", "proj-already-handled", &checkout, true);
+        let already_handled_lease = match fixture
+            .barge
+            .container_lease(&already_handled_req)
+            .expect("lease 1")
+        {
+            ContainerLeaseOutcome::Leased(lease) => lease,
+            _ => panic!("expected lease 1"),
+        };
+        let already_handled_id = already_handled_lease.id().to_owned();
+        drop(already_handled_lease);
+
+        // Lease 2: remains ended when prune acquires the lock.
+        let still_ended_req = worker_request("effigy", "proj-still-ended", &checkout, true);
+        let still_ended_lease = match fixture
+            .barge
+            .container_lease(&still_ended_req)
+            .expect("lease 2")
+        {
+            ContainerLeaseOutcome::Leased(lease) => lease,
+            _ => panic!("expected lease 2"),
+        };
+        drop(still_ended_lease);
+
+        let runtime = FakeLeaseRuntime::new(&["effigy"]);
+        runtime.set_teardown_result(
+            "effigy",
+            "proj-still-ended",
+            Ok(ok_outcome("effigy", "proj-still-ended-app-1")),
+        );
+        runtime.set_containers(
+            "effigy",
+            vec![ContainerRow {
+                name: "orphan-app-1".to_owned(),
+                project: Some("orphan-proj".to_owned()),
+                effigy_project: Some("orphan-proj".to_owned()),
+                checkout: Some(checkout.display().to_string()),
+                repo_root: None,
+                scope: None,
+                managed: true,
+                barge_lease: Some("orphan-lease-id".to_owned()),
+            }],
+        );
+        runtime.set_teardown_result(
+            "effigy",
+            "orphan-proj",
+            Ok(ok_outcome("effigy", "orphan-app-1")),
+        );
+
+        let dir = fixture.state_dir.join(".effigy-sweep-locks");
+        std::fs::create_dir_all(&dir).expect("create old lock directory");
+        let held_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("effigy.lock"))
+            .expect("open old sweep lock");
+        held_lock.lock().expect("hold old sweep lock");
+
+        let rendered = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                run_container_prune_command_with(
+                    Some(&fixture.barge),
+                    &runtime,
+                    Some("effigy"),
+                    true,
+                )
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            // Prune must wait on the held lock and not touch Colima yet.
+            assert_eq!(runtime.running_profiles_count(), 0);
+            assert_eq!(runtime.list_containers_count(), 0);
+            assert!(runtime.teardown_calls().is_empty());
+
+            // Simulate the first sweeper finishing lease 1 before releasing the lock.
+            fixture
+                .barge
+                .container_return(&already_handled_id)
+                .expect("return lease 1");
+            drop(held_lock);
+
+            handle
+                .join()
+                .expect("prune thread")
+                .expect("prune json output")
+        });
+
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["returned_leases"].as_array().map(Vec::len), Some(1));
+        assert_eq!(parsed["returned_leases"][0]["project"], "proj-still-ended");
+        assert_eq!(
+            parsed["orphans_torn_down"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(parsed["orphans_torn_down"][0]["project"], "orphan-proj");
+
+        let teardowns = runtime.teardown_calls();
+        assert_eq!(teardowns.len(), 2);
+        assert!(
+            !teardowns
+                .iter()
+                .any(|c| c.project == "proj-already-handled"),
+            "prune must re-read container_status after acquiring lock and skip returned leases"
+        );
+        assert_eq!(runtime.running_profiles_count(), 1);
+        assert_eq!(runtime.list_containers_count(), 1);
     }
 }
