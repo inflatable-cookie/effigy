@@ -1229,11 +1229,14 @@ nothing; a stop during it cancels the run.
 
 Commands that invoke `oxide`, read `OXIDE_PLATFORM`, or reach one stay on this
 host until Oxide runs on remote targets. Effigy follows the invocations a command
-makes: a script file it names, a `package.json` script it runs (`bun run`, `npm
-test`, `yarn <name>`; bare `bun test` is the tool's own command), a Make or just
-recipe and its prerequisites, and an `effigy` task from the manifests. It follows
-these within a bounded depth, so `sh scripts/build.sh` that runs
-`bun run build` into `"build": "oxide build"` stays local. A reference it cannot
-resolve also stays local. Unrelated tasks, such as `bun run test` beside a
-separate Oxide task, remain remote-eligible. A remote run does not yet get stdin,
-a terminal, or Barge's shared cache directories.
+makes: a script file it names; a `package.json` script it runs, with the `pre` and
+`post` hooks npm runs around it (`npm run build` also follows `prebuild` and
+`postbuild`); the lifecycle scripts an `npm install` or `npm test` runs; a Make or
+just recipe and its prerequisites; and an `effigy` task from the manifests. It
+follows these within a bounded depth, so `sh scripts/build.sh` that runs
+`bun run build` into `"build": "oxide build"` stays local. A command that changes
+directory (`cd`, `pushd`, `--prefix`, `-C`) also stays local, because the guard
+does not follow the new directory. A reference it cannot resolve stays local too.
+Unrelated tasks, such as `bun run test` beside a separate Oxide task, remain
+remote-eligible. A remote run does not yet get stdin, a terminal, or Barge's
+shared cache directories.

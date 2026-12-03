@@ -61,6 +61,50 @@ const SCAN_DEPTH: usize = 4;
 const SCAN_FILES: usize = 128;
 /// Package managers that run a script from `package.json`.
 const PACKAGE_RUNNERS: &[&str] = &["bun", "npm", "pnpm", "yarn"];
+/// Words that change directory, or name one for a tool. The guard does not track
+/// the new directory, so a command that names one stays on this host.
+const DIRECTORY_CHANGES: &[&str] = &[
+    "cd",
+    "pushd",
+    "popd",
+    "-C",
+    "--cwd",
+    "--prefix",
+    "--dir",
+    "--working-directory",
+];
+/// The lifecycle scripts npm runs by name around install, publish, version and
+/// test commands. An invocation other than `run` may run any of them.
+const LIFECYCLE: &[&str] = &[
+    "prepare",
+    "preinstall",
+    "install",
+    "postinstall",
+    "preuninstall",
+    "uninstall",
+    "postuninstall",
+    "prepublish",
+    "prepublishOnly",
+    "prepack",
+    "postpack",
+    "publish",
+    "postpublish",
+    "preversion",
+    "version",
+    "postversion",
+    "pretest",
+    "test",
+    "posttest",
+    "prestart",
+    "start",
+    "poststart",
+    "prestop",
+    "stop",
+    "poststop",
+    "prerestart",
+    "restart",
+    "postrestart",
+];
 
 /// A stop the run observed: its exit status and the workload it settles as.
 type StopState = (i32, WorkloadOutcome);
@@ -118,41 +162,80 @@ fn remote_candidate(scope: Option<Option<String>>, command: &str, cwd: &Path) ->
 /// through what it names. Only the invocation's own references are followed, so
 /// an unrelated Oxide task in the same manifest does not taint it.
 fn uses_oxide_contract(command: &str, cwd: &Path) -> bool {
-    reaches_oxide(command, cwd, 0, &mut HashSet::new())
+    reaches_oxide(command, cwd, 0, &mut Walk::default())
 }
+
+/// What one Oxide decision has read and followed. A script, recipe or task is
+/// followed once, and a file is read once. A reference reached again was already
+/// checked by its first visit, so a cycle ends without counting as Oxide.
+#[derive(Default)]
+struct Walk {
+    files: HashSet<PathBuf>,
+    scripts: HashSet<(PathBuf, String)>,
+}
+
+impl Walk {
+    /// Marks a script, recipe or task as followed. `Ok(false)` when it already was.
+    fn follow(&mut self, dir: &Path, key: String) -> Result<bool, Unresolved> {
+        let entry = (dir.to_path_buf(), key);
+        if self.scripts.contains(&entry) {
+            return Ok(false);
+        }
+        if self.scripts.len() >= SCAN_FILES {
+            return Err(Unresolved);
+        }
+        self.scripts.insert(entry);
+        Ok(true)
+    }
+}
+
+/// A script, recipe or effigy task a command runs: the directory it runs in, the
+/// key that names it in the walk, and its text.
+type Invocation = (PathBuf, String, String);
 
 /// Whether `text`, run from `cwd`, reaches Oxide. The text is a command or a
 /// script body. A file it names, a package script it runs, a make or just recipe
-/// it runs, and an effigy task it runs are each followed in turn. A reference the
-/// guard cannot resolve counts as reaching Oxide.
-fn reaches_oxide(text: &str, cwd: &Path, depth: usize, read: &mut HashSet<PathBuf>) -> bool {
+/// it runs, and an effigy task it runs are each followed in turn. A command that
+/// changes directory counts as reaching Oxide, because the guard does not track
+/// the new directory. A reference the guard cannot resolve counts as reaching
+/// Oxide too.
+fn reaches_oxide(text: &str, cwd: &Path, depth: usize, walk: &mut Walk) -> bool {
     if depth > SCAN_DEPTH || text.to_ascii_lowercase().contains("oxide") {
         return true;
     }
     let words: Vec<&str> = command_words(text).collect();
     for (index, word) in words.iter().enumerate() {
+        if DIRECTORY_CHANGES.contains(word) {
+            return true;
+        }
         let following = &words[index + 1..];
         let invoked = if PACKAGE_RUNNERS.contains(word) {
-            package_script(cwd, word, following)
+            package_scripts(cwd, following)
         } else if *word == "make" || *word == "just" {
             recipe(cwd, word, following)
         } else if *word == "effigy" {
             effigy_task(cwd, following)
         } else {
-            Ok(None)
+            Ok(Vec::new())
         };
-        match invoked {
-            Ok(Some((dir, body))) => {
-                if reaches_oxide(&body, &dir, depth + 1, read) {
-                    return true;
-                }
-            }
-            Ok(None) => {}
+        let invoked = match invoked {
+            Ok(invoked) => invoked,
             Err(Unresolved) => return true,
+        };
+        for (dir, key, body) in invoked {
+            match walk.follow(&dir, key) {
+                Ok(true) => {
+                    if reaches_oxide(&body, &dir, depth + 1, walk) {
+                        return true;
+                    }
+                }
+                Ok(false) => {}
+                Err(Unresolved) => return true,
+            }
         }
-        match take_file(&cwd.join(word), read) {
+        match take_file(&cwd.join(word), walk) {
             Ok(Some(body)) => {
-                if reaches_oxide(&body, cwd, depth + 1, read) {
+                if reaches_oxide(&body, cwd, depth + 1, walk) {
                     return true;
                 }
             }
@@ -175,14 +258,14 @@ fn command_words(text: &str) -> impl Iterator<Item = &str> {
 /// The text of a file the guard has not read yet. `Ok(None)` for anything that is
 /// not an unread file. `Err` when the file cannot be read, or when the decision
 /// has read its file budget, so the command stays local.
-fn take_file(path: &Path, read: &mut HashSet<PathBuf>) -> Result<Option<String>, Unresolved> {
-    if !path.is_file() || read.contains(path) {
+fn take_file(path: &Path, walk: &mut Walk) -> Result<Option<String>, Unresolved> {
+    if !path.is_file() || walk.files.contains(path) {
         return Ok(None);
     }
-    if read.len() >= SCAN_FILES {
+    if walk.files.len() >= SCAN_FILES {
         return Err(Unresolved);
     }
-    read.insert(path.to_path_buf());
+    walk.files.insert(path.to_path_buf());
     let bytes = read_scanned(path).map_err(|_| Unresolved)?;
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
@@ -194,55 +277,54 @@ fn read_scanned(path: &Path) -> std::io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
-/// The script a package-manager invocation runs, when it runs one. Bun runs a
-/// script only after `run`, which keeps `bun test` and `bun build` as the tool's
-/// own commands. npm and pnpm also run their lifecycle scripts bare, and yarn
-/// runs any script by its bare name.
-fn invoked_script<'a>(runner: &str, following: &[&'a str]) -> Option<&'a str> {
-    let mut words = following
+/// The `package.json` scripts a package-manager invocation runs, from `cwd`.
+///
+/// A `run` names one script. Any other first word is taken as a script name too,
+/// since yarn runs scripts by bare name and bun and npm may. Each named script
+/// comes with the `pre` and `post` scripts npm runs around it. An invocation other
+/// than `run` also runs the lifecycle scripts the package defines, which covers
+/// `npm install`, `npm publish` and `npm test`. `bun test` is followed only as far
+/// as the package defines a `test` script, so the tool's own commands do not
+/// count as Oxide.
+fn package_scripts(cwd: &Path, following: &[&str]) -> Result<Vec<Invocation>, Unresolved> {
+    let words: Vec<&str> = following
         .iter()
         .copied()
-        .filter(|word| !word.starts_with('-'));
-    let first = words.next()?;
-    if first == "run" {
-        return words.next();
-    }
-    match runner {
-        "yarn" => Some(first),
-        "npm" | "pnpm" if matches!(first, "test" | "start" | "stop" | "restart") => Some(first),
-        _ => None,
-    }
-}
-
-/// The body of the `package.json` script a package-manager invocation runs.
-fn package_script(
-    cwd: &Path,
-    runner: &str,
-    following: &[&str],
-) -> Result<Option<(PathBuf, String)>, Unresolved> {
-    let Some(name) = invoked_script(runner, following) else {
-        return Ok(None);
+        .filter(|word| !word.starts_with('-'))
+        .collect();
+    let Some(&first) = words.first() else {
+        return Ok(Vec::new());
     };
     let manifest = cwd.join("package.json");
     if !manifest.is_file() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let bytes = read_scanned(&manifest).map_err(|_| Unresolved)?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| Unresolved)?;
-    Ok(value
-        .get("scripts")
-        .and_then(|scripts| scripts.get(name))
-        .and_then(serde_json::Value::as_str)
-        .map(|body| (cwd.to_path_buf(), body.to_owned())))
+    let Some(scripts) = value.get("scripts").and_then(serde_json::Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    let mut names: Vec<&str> = Vec::new();
+    if first == "run" || first == "run-script" {
+        names.extend(words.get(1).copied());
+    } else {
+        names.push(first);
+        names.extend(LIFECYCLE.iter().copied());
+    }
+    let mut invoked = Vec::new();
+    for name in names {
+        for key in [format!("pre{name}"), name.to_owned(), format!("post{name}")] {
+            if let Some(body) = scripts.get(&key).and_then(serde_json::Value::as_str) {
+                invoked.push((cwd.to_path_buf(), format!("script {key}"), body.to_owned()));
+            }
+        }
+    }
+    Ok(invoked)
 }
 
 /// The recipe a make or just invocation runs. Its prerequisites run first, so
 /// each is included as an invocation of the same tool.
-fn recipe(
-    cwd: &Path,
-    runner: &str,
-    following: &[&str],
-) -> Result<Option<(PathBuf, String)>, Unresolved> {
+fn recipe(cwd: &Path, runner: &str, following: &[&str]) -> Result<Vec<Invocation>, Unresolved> {
     let Some(target) = following.first() else {
         return Err(Unresolved);
     };
@@ -259,10 +341,13 @@ fn recipe(
         .map(|name| cwd.join(name))
         .find(|path| path.is_file())
     else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let text = std::fs::read_to_string(&path).map_err(|_| Unresolved)?;
-    Ok(recipe_text(&text, runner, target).map(|body| (cwd.to_path_buf(), body)))
+    Ok(recipe_text(&text, runner, target)
+        .map(|body| (cwd.to_path_buf(), format!("recipe {runner} {target}"), body))
+        .into_iter()
+        .collect())
 }
 
 /// The recipe lines of `target` in a Makefile or justfile, preceded by a line for
@@ -305,7 +390,7 @@ fn recipe_text(manifest: &str, runner: &str, target: &str) -> Option<String> {
 
 /// The text an effigy task invocation runs, from the manifest that defines it.
 /// A task the manifests do not define keeps the command local.
-fn effigy_task(cwd: &Path, following: &[&str]) -> Result<Option<(PathBuf, String)>, Unresolved> {
+fn effigy_task(cwd: &Path, following: &[&str]) -> Result<Vec<Invocation>, Unresolved> {
     let Some(name) = following.first() else {
         return Err(Unresolved);
     };
@@ -326,7 +411,7 @@ fn effigy_task(cwd: &Path, following: &[&str]) -> Result<Option<(PathBuf, String
     let mut text = String::new();
     task_text(task, &mut text);
     let dir = manifest.parent().unwrap_or(cwd).to_path_buf();
-    Ok(Some((dir, text)))
+    Ok(vec![(dir, format!("effigy {name}"), text)])
 }
 
 /// The tasks an effigy manifest defines, including those its includes define.
@@ -1168,6 +1253,101 @@ mod tests {
         )
         .expect("manifest");
         assert!(!uses_oxide_contract("bun run build", dir.path()));
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_follows_npm_pre_and_post_hooks_and_lifecycle_scripts() {
+        let dir = tempfile::tempdir().expect("checkout");
+        let manifest = dir.path().join("package.json");
+        std::fs::write(
+            &manifest,
+            r#"{"scripts":{"build":"echo build","prebuild":"oxide check"}}"#,
+        )
+        .expect("manifest");
+        assert!(
+            uses_oxide_contract("npm run build", dir.path()),
+            "npm runs prebuild before build, so an Oxide prebuild keeps the command local"
+        );
+
+        std::fs::write(
+            &manifest,
+            r#"{"scripts":{"build":"echo build","postbuild":"oxide check"}}"#,
+        )
+        .expect("manifest");
+        assert!(
+            uses_oxide_contract("npm run build", dir.path()),
+            "npm runs postbuild after build"
+        );
+
+        std::fs::write(
+            &manifest,
+            r#"{"scripts":{"build":"echo build","postinstall":"oxide check"}}"#,
+        )
+        .expect("manifest");
+        assert!(
+            uses_oxide_contract("npm install", dir.path()),
+            "npm install runs the package's own postinstall"
+        );
+        assert!(
+            !uses_oxide_contract("npm run build", dir.path()),
+            "a lifecycle script that a run does not reach stays out of its decision"
+        );
+
+        std::fs::write(&manifest, r#"{"scripts":{"build":"echo build"}}"#).expect("manifest");
+        assert!(!uses_oxide_contract("npm run build", dir.path()));
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_keeps_a_directory_change_local() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::create_dir_all(dir.path().join("web")).expect("web");
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"build":"echo build"}}"#,
+        )
+        .expect("root manifest");
+        std::fs::write(
+            dir.path().join("web/package.json"),
+            r#"{"scripts":{"build":"oxide build"}}"#,
+        )
+        .expect("web manifest");
+        assert!(
+            uses_oxide_contract("cd web && npm run build", dir.path()),
+            "the nested package's Oxide build is reached after cd"
+        );
+        assert!(uses_oxide_contract(
+            "npm --prefix web run build",
+            dir.path()
+        ));
+        assert!(
+            uses_oxide_contract("pushd web && npm run build", dir.path()),
+            "a directory change the guard does not track stays local"
+        );
+
+        std::fs::write(
+            dir.path().join("web/package.json"),
+            r#"{"scripts":{"build":"echo web"}}"#,
+        )
+        .expect("web manifest");
+        assert!(
+            uses_oxide_contract("cd web && npm run build", dir.path()),
+            "a directory change stays local even when the nested package is not Oxide"
+        );
+    }
+
+    #[test]
+    fn remote_task_oxide_guard_ends_a_script_that_runs_itself() {
+        let dir = tempfile::tempdir().expect("checkout");
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"test":"npm test"}}"#,
+        )
+        .expect("manifest");
+        assert!(
+            !uses_oxide_contract("npm test", dir.path()),
+            "a script that runs itself ends without counting as Oxide"
+        );
+        assert!(!uses_oxide_contract("bun run test", dir.path()));
     }
 
     #[test]
