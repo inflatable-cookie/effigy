@@ -7,7 +7,7 @@
 use super::*;
 use crate::policy::model::test_policy;
 
-    const MANAGED_PROFILE_FAKE_COLIMA: &str = r#"#!/bin/sh
+const MANAGED_PROFILE_FAKE_COLIMA: &str = r#"#!/bin/sh
 set -eu
 root="$EFFIGY_MANAGED_PROFILE_FIXTURE"
 printf '%s\n' "$*" >> "$root/colima-calls"
@@ -96,350 +96,348 @@ case "$1" in
 esac
 "#;
 
-    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
-    impl EnvRestore {
-        fn set(vars: &[(&'static str, std::ffi::OsString)]) -> Self {
-            let saved = vars
-                .iter()
-                .map(|(key, _)| (*key, std::env::var_os(key)))
-                .collect();
-            for (key, value) in vars {
-                unsafe {
+impl EnvRestore {
+    fn set(vars: &[(&'static str, std::ffi::OsString)]) -> Self {
+        let saved = vars
+            .iter()
+            .map(|(key, _)| (*key, std::env::var_os(key)))
+            .collect();
+        for (key, value) in vars {
+            unsafe {
+                std::env::set_var(key, value);
+            }
+        }
+        Self(saved)
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (key, value) in self.0.drain(..) {
+            match value {
+                Some(value) => unsafe {
                     std::env::set_var(key, value);
-                }
-            }
-            Self(saved)
-        }
-    }
-
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            for (key, value) in self.0.drain(..) {
-                match value {
-                    Some(value) => unsafe {
-                        std::env::set_var(key, value);
-                    },
-                    None => unsafe {
-                        std::env::remove_var(key);
-                    },
-                }
+                },
+                None => unsafe {
+                    std::env::remove_var(key);
+                },
             }
         }
     }
+}
 
-    struct ManagedProfileFixture {
-        _dir: tempfile::TempDir,
-        root: std::path::PathBuf,
-        home: std::path::PathBuf,
-        _env: EnvRestore,
+struct ManagedProfileFixture {
+    _dir: tempfile::TempDir,
+    root: std::path::PathBuf,
+    home: std::path::PathBuf,
+    _env: EnvRestore,
+}
+
+impl ManagedProfileFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical fixture");
+        let bin = root.join("bin");
+        let home = root.join("home");
+        std::fs::create_dir_all(&bin).expect("mkdir bin");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        let colima = bin.join("colima");
+        std::fs::write(&colima, MANAGED_PROFILE_FAKE_COLIMA).expect("write fake colima");
+        let mut permissions = std::fs::metadata(&colima).expect("metadata").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&colima, permissions).expect("chmod fake colima");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let env = EnvRestore::set(&[
+            ("PATH", path.into()),
+            ("HOME", home.clone().into_os_string()),
+            ("COLIMA_HOME", home.join(".colima").into_os_string()),
+            ("SSH_AUTH_SOCK", "fixture-agent".into()),
+            ("TMPDIR", root.clone().into_os_string()),
+            ("TMP", root.clone().into_os_string()),
+            ("TEMP", root.clone().into_os_string()),
+            ("EFFIGY_COMPOSE_BACKEND", "colima".into()),
+            (
+                "EFFIGY_MANAGED_PROFILE_FIXTURE",
+                root.clone().into_os_string(),
+            ),
+            ("EFFIGY_INTERNAL_HOST_MEMORY_BYTES", "137438953472".into()),
+        ]);
+        Self {
+            _dir: dir,
+            root,
+            home,
+            _env: env,
+        }
     }
 
-    impl ManagedProfileFixture {
-        fn new() -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let root = dir.path().canonicalize().expect("canonical fixture");
-            let bin = root.join("bin");
-            let home = root.join("home");
-            std::fs::create_dir_all(&bin).expect("mkdir bin");
-            std::fs::create_dir_all(&home).expect("mkdir home");
-            let colima = bin.join("colima");
-            std::fs::write(&colima, MANAGED_PROFILE_FAKE_COLIMA).expect("write fake colima");
-            let mut permissions = std::fs::metadata(&colima).expect("metadata").permissions();
-            std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-            std::fs::set_permissions(&colima, permissions).expect("chmod fake colima");
-            let path = format!(
-                "{}:{}",
-                bin.display(),
-                std::env::var("PATH").unwrap_or_default()
+    fn policy(&self) -> EffectiveContainerPolicy {
+        let mut policy = test_policy(&self.root);
+        policy.repo_root = self.root.clone();
+        policy
+    }
+
+    fn state(&self, name: &str) {
+        std::fs::write(self.root.join(name), "").expect("fixture state");
+    }
+
+    fn has_state(&self, name: &str) -> bool {
+        self.root.join(name).is_file()
+    }
+
+    fn write_colima_config(&self, body: &str) {
+        self.write_colima_profile_config("effigy", body);
+    }
+
+    fn write_colima_profile_config(&self, name: &str, body: &str) {
+        let profile = self.root.join("home/.colima").join(name);
+        std::fs::create_dir_all(&profile).expect("mkdir profile");
+        std::fs::write(profile.join("colima.yaml"), body).expect("write colima config");
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("colima-calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+#[test]
+fn managed_profile_lifecycle_creates_starts_warns_then_reuses() {
+    let _lock = crate::test_env_lock();
+    let fixture = ManagedProfileFixture::new();
+    let policy = fixture.policy();
+    const MANAGED_START: &str = "start --profile effigy --runtime containerd --ssh-agent --memory 32 --mount-inotify=false --dns 1.1.1.1 --dns 8.8.8.8";
+
+    // Phase 1: an absent profile is created with the managed arguments.
+    let report = ensure_colima_running_report(&policy, &fixture.root).expect("create profile");
+    assert!(report.started);
+    assert!(report.profile_created_or_restarted);
+    assert!(fixture.has_state("running"));
+    let calls = fixture.calls();
+    assert!(
+        calls.contains(&MANAGED_START.to_owned()),
+        "the create start carries the managed runtime, memory and dns arguments: {calls:#?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.starts_with("stop ")),
+        "a missing profile is created, never stopped: {calls:#?}"
+    );
+
+    // Phase 2: a stopped profile is started, not recreated.
+    std::fs::remove_file(fixture.root.join("running")).expect("stop the profile");
+    let report = ensure_colima_running_report(&policy, &fixture.root).expect("start profile");
+    assert!(report.started);
+    assert!(!report.profile_created_or_restarted);
+    assert!(fixture.has_state("running"));
+    let calls = fixture.calls();
+    let starts: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("start "))
+        .collect();
+    assert_eq!(starts, [MANAGED_START, MANAGED_START], "{calls:#?}");
+    assert!(
+        !calls.iter().any(|call| call.starts_with("stop ")),
+        "a stopped profile is started, never stopped or recreated: {calls:#?}"
+    );
+
+    // Phase 3: a drifted running profile is never stopped or restarted,
+    // and its config is rewritten to the managed settings so the
+    // operator's own `colima restart effigy` applies them.
+    fixture.write_colima_config("forwardAgent: false\n");
+    let report = ensure_colima_running_report(&policy, &fixture.root).expect("reuse profile");
+    assert!(!report.started);
+    assert!(!report.profile_created_or_restarted);
+    let config = std::fs::read_to_string(fixture.home.join(".colima/effigy/colima.yaml"))
+        .expect("managed config");
+    assert!(config.contains("forwardAgent: true"), "{config}");
+
+    // Phase 4: with the config now aligned, a further ensure reuses the
+    // running profile without a restart.
+    let report = ensure_colima_running_report(&policy, &fixture.root).expect("reuse profile");
+    assert!(!report.started);
+    assert!(!report.profile_created_or_restarted);
+
+    // Across the whole lifecycle only the two starts ran: create, then
+    // the stopped-profile start. Nothing was ever stopped or restarted.
+    let calls = fixture.calls();
+    let starts: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("start "))
+        .collect();
+    assert_eq!(starts, [MANAGED_START, MANAGED_START], "{calls:#?}");
+    assert!(
+        !calls.iter().any(|call| call.starts_with("stop ")),
+        "the shared profile is never stopped: {calls:#?}"
+    );
+}
+
+#[test]
+fn colima_runtime_repair_and_reset_stop_gracefully_and_report_phases() {
+    let _lock = crate::test_env_lock();
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("listed");
+    fixture.state("running");
+    let policy = fixture.policy();
+
+    // Phase 1: explicit repair and reset stop gracefully, never forced.
+    recover_colima_runtime(&policy, &fixture.root).expect("repair profile");
+    reset_colima_runtime(&policy, &fixture.root).expect("reset profile");
+    let calls = fixture.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| *call == "stop --profile effigy")
+            .count(),
+        2,
+        "{calls:#?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.contains("--force")),
+        "{calls:#?}"
+    );
+    assert!(!fixture.has_state("running"));
+
+    // Phase 2: the same flows report each phase they put in flight.
+    fixture.state("running");
+    let mut recovered = Vec::new();
+    recover_colima_runtime_with_progress(&policy, &fixture.root, &mut |phase| {
+        recovered.push(phase)
+    })
+    .expect("repair profile");
+    assert_eq!(
+        recovered,
+        vec![
+            ColimaRecoveryPhase::Stopping,
+            ColimaRecoveryPhase::TerminatingProcesses,
+            ColimaRecoveryPhase::VerifyingStopped,
+            ColimaRecoveryPhase::Configuring,
+            ColimaRecoveryPhase::Restarting,
+            ColimaRecoveryPhase::VerifyingHealth,
+        ],
+        "configuration preparation is its own phase, before the start"
+    );
+    fixture.state("running");
+    let mut reset = Vec::new();
+    reset_colima_runtime_with_progress(&policy, &fixture.root, &mut |phase| reset.push(phase))
+        .expect("reset profile");
+    assert_eq!(
+        reset,
+        vec![
+            ColimaRecoveryPhase::Stopping,
+            ColimaRecoveryPhase::TerminatingProcesses,
+            ColimaRecoveryPhase::VerifyingStopped,
+        ]
+    );
+}
+
+#[test]
+fn no_change_verifies_without_touching_anything() {
+    use crate::exec::ContainerExecError;
+    let _lock = crate::test_env_lock();
+    let fixture = ManagedProfileFixture::new();
+    let policy = fixture.policy();
+    let no_change_refusal = |error: ContainerExecError, reason: &str| match error {
+        ContainerExecError::Failure {
+            command,
+            code,
+            stdout,
+            stderr,
+        } => {
+            assert_eq!(command, "Colima profile no-change check");
+            assert_eq!(code, None);
+            assert!(stdout.is_empty());
+            assert!(
+                stderr.starts_with(&format!("Colima profile `effigy` {reason}\n")),
+                "expected summary line first, got: {stderr}"
             );
-            let env = EnvRestore::set(&[
-                ("PATH", path.into()),
-                ("HOME", home.clone().into_os_string()),
-                ("COLIMA_HOME", home.join(".colima").into_os_string()),
-                ("SSH_AUTH_SOCK", "fixture-agent".into()),
-                ("TMPDIR", root.clone().into_os_string()),
-                ("TMP", root.clone().into_os_string()),
-                ("TEMP", root.clone().into_os_string()),
-                ("EFFIGY_COMPOSE_BACKEND", "colima".into()),
-                (
-                    "EFFIGY_MANAGED_PROFILE_FIXTURE",
-                    root.clone().into_os_string(),
-                ),
-                ("EFFIGY_INTERNAL_HOST_MEMORY_BYTES", "137438953472".into()),
-            ]);
-            Self {
-                _dir: dir,
-                root,
-                home,
-                _env: env,
-            }
-        }
-
-        fn policy(&self) -> EffectiveContainerPolicy {
-            let mut policy = test_policy(&self.root);
-            policy.repo_root = self.root.clone();
-            policy
-        }
-
-        fn state(&self, name: &str) {
-            std::fs::write(self.root.join(name), "").expect("fixture state");
-        }
-
-        fn has_state(&self, name: &str) -> bool {
-            self.root.join(name).is_file()
-        }
-
-        fn write_colima_config(&self, body: &str) {
-            self.write_colima_profile_config("effigy", body);
-        }
-
-        fn write_colima_profile_config(&self, name: &str, body: &str) {
-            let profile = self.root.join("home/.colima").join(name);
-            std::fs::create_dir_all(&profile).expect("mkdir profile");
-            std::fs::write(profile.join("colima.yaml"), body).expect("write colima config");
-        }
-
-        fn calls(&self) -> Vec<String> {
-            std::fs::read_to_string(self.root.join("colima-calls"))
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_owned)
-                .collect()
-        }
-
-    }
-
-    #[test]
-    fn managed_profile_lifecycle_creates_starts_warns_then_reuses() {
-        let _lock = crate::test_env_lock();
-        let fixture = ManagedProfileFixture::new();
-        let policy = fixture.policy();
-        const MANAGED_START: &str = "start --profile effigy --runtime containerd --ssh-agent --memory 32 --mount-inotify=false --dns 1.1.1.1 --dns 8.8.8.8";
-
-        // Phase 1: an absent profile is created with the managed arguments.
-        let report = ensure_colima_running_report(&policy, &fixture.root).expect("create profile");
-        assert!(report.started);
-        assert!(report.profile_created_or_restarted);
-        assert!(fixture.has_state("running"));
-        let calls = fixture.calls();
-        assert!(
-            calls.contains(&MANAGED_START.to_owned()),
-            "the create start carries the managed runtime, memory and dns arguments: {calls:#?}"
-        );
-        assert!(
-            !calls.iter().any(|call| call.starts_with("stop ")),
-            "a missing profile is created, never stopped: {calls:#?}"
-        );
-
-        // Phase 2: a stopped profile is started, not recreated.
-        std::fs::remove_file(fixture.root.join("running")).expect("stop the profile");
-        let report = ensure_colima_running_report(&policy, &fixture.root).expect("start profile");
-        assert!(report.started);
-        assert!(!report.profile_created_or_restarted);
-        assert!(fixture.has_state("running"));
-        let calls = fixture.calls();
-        let starts: Vec<_> = calls
-            .iter()
-            .filter(|call| call.starts_with("start "))
-            .collect();
-        assert_eq!(starts, [MANAGED_START, MANAGED_START], "{calls:#?}");
-        assert!(
-            !calls.iter().any(|call| call.starts_with("stop ")),
-            "a stopped profile is started, never stopped or recreated: {calls:#?}"
-        );
-
-        // Phase 3: a drifted running profile is never stopped or restarted,
-        // and its config is rewritten to the managed settings so the
-        // operator's own `colima restart effigy` applies them.
-        fixture.write_colima_config("forwardAgent: false\n");
-        let report = ensure_colima_running_report(&policy, &fixture.root).expect("reuse profile");
-        assert!(!report.started);
-        assert!(!report.profile_created_or_restarted);
-        let config = std::fs::read_to_string(fixture.home.join(".colima/effigy/colima.yaml"))
-            .expect("managed config");
-        assert!(config.contains("forwardAgent: true"), "{config}");
-
-        // Phase 4: with the config now aligned, a further ensure reuses the
-        // running profile without a restart.
-        let report = ensure_colima_running_report(&policy, &fixture.root).expect("reuse profile");
-        assert!(!report.started);
-        assert!(!report.profile_created_or_restarted);
-
-        // Across the whole lifecycle only the two starts ran: create, then
-        // the stopped-profile start. Nothing was ever stopped or restarted.
-        let calls = fixture.calls();
-        let starts: Vec<_> = calls
-            .iter()
-            .filter(|call| call.starts_with("start "))
-            .collect();
-        assert_eq!(starts, [MANAGED_START, MANAGED_START], "{calls:#?}");
-        assert!(
-            !calls.iter().any(|call| call.starts_with("stop ")),
-            "the shared profile is never stopped: {calls:#?}"
-        );
-    }
-
-    #[test]
-    fn colima_runtime_repair_and_reset_stop_gracefully_and_report_phases() {
-        let _lock = crate::test_env_lock();
-        let fixture = ManagedProfileFixture::new();
-        fixture.state("listed");
-        fixture.state("running");
-        let policy = fixture.policy();
-
-        // Phase 1: explicit repair and reset stop gracefully, never forced.
-        recover_colima_runtime(&policy, &fixture.root).expect("repair profile");
-        reset_colima_runtime(&policy, &fixture.root).expect("reset profile");
-        let calls = fixture.calls();
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|call| *call == "stop --profile effigy")
-                .count(),
-            2,
-            "{calls:#?}"
-        );
-        assert!(
-            !calls.iter().any(|call| call.contains("--force")),
-            "{calls:#?}"
-        );
-        assert!(!fixture.has_state("running"));
-
-        // Phase 2: the same flows report each phase they put in flight.
-        fixture.state("running");
-        let mut recovered = Vec::new();
-        recover_colima_runtime_with_progress(&policy, &fixture.root, &mut |phase| {
-            recovered.push(phase)
-        })
-        .expect("repair profile");
-        assert_eq!(
-            recovered,
-            vec![
-                ColimaRecoveryPhase::Stopping,
-                ColimaRecoveryPhase::TerminatingProcesses,
-                ColimaRecoveryPhase::VerifyingStopped,
-                ColimaRecoveryPhase::Configuring,
-                ColimaRecoveryPhase::Restarting,
-                ColimaRecoveryPhase::VerifyingHealth,
-            ],
-            "configuration preparation is its own phase, before the start"
-        );
-        fixture.state("running");
-        let mut reset = Vec::new();
-        reset_colima_runtime_with_progress(&policy, &fixture.root, &mut |phase| reset.push(phase))
-            .expect("reset profile");
-        assert_eq!(
-            reset,
-            vec![
-                ColimaRecoveryPhase::Stopping,
-                ColimaRecoveryPhase::TerminatingProcesses,
-                ColimaRecoveryPhase::VerifyingStopped,
-            ]
-        );
-    }
-
-    #[test]
-    fn no_change_verifies_without_touching_anything() {
-        use crate::exec::ContainerExecError;
-        let _lock = crate::test_env_lock();
-        let fixture = ManagedProfileFixture::new();
-        let policy = fixture.policy();
-        let no_change_refusal = |error: ContainerExecError, reason: &str| match error {
-            ContainerExecError::Failure {
-                command,
-                code,
-                stdout,
-                stderr,
-            } => {
-                assert_eq!(command, "Colima profile no-change check");
-                assert_eq!(code, None);
-                assert!(stdout.is_empty());
-                assert!(
-                    stderr.starts_with(&format!("Colima profile `effigy` {reason}\n")),
-                    "expected summary line first, got: {stderr}"
-                );
-                assert!(
+            assert!(
                     stderr.contains("no-change mode refuses to start, create, restart, rewrite or unit-start the shared profile"),
                     "expected refusal explanation, got: {stderr}"
                 );
-                assert!(
-                    stderr.contains("\nnext: "),
-                    "expected next line, got: {stderr}"
-                );
-            }
-            other => panic!("expected the no-change refusal, got {other}"),
-        };
+            assert!(
+                stderr.contains("\nnext: "),
+                "expected next line, got: {stderr}"
+            );
+        }
+        other => panic!("expected the no-change refusal, got {other}"),
+    };
 
-        // Phase 1: an absent profile is refused without starting it.
-        let absent = verify_runtime_backend_no_change(&policy, &fixture.root)
-            .expect_err("absent profile refuses");
-        no_change_refusal(absent, "is not running");
+    // Phase 1: an absent profile is refused without starting it.
+    let absent = verify_runtime_backend_no_change(&policy, &fixture.root)
+        .expect_err("absent profile refuses");
+    no_change_refusal(absent, "is not running");
 
-        // Phase 2: a listed-but-stopped profile is refused the same way.
-        fixture.state("listed");
-        let stopped = verify_runtime_backend_no_change(&policy, &fixture.root)
-            .expect_err("stopped profile refuses");
-        no_change_refusal(stopped, "is not running");
-        assert!(!fixture.has_state("running"));
+    // Phase 2: a listed-but-stopped profile is refused the same way.
+    fixture.state("listed");
+    let stopped = verify_runtime_backend_no_change(&policy, &fixture.root)
+        .expect_err("stopped profile refuses");
+    no_change_refusal(stopped, "is not running");
+    assert!(!fixture.has_state("running"));
 
-        // Phase 3: a configured running profile is reused without any write.
-        fixture.state("running");
-        fixture.write_colima_config("forwardAgent: true\n");
-        let report =
-            verify_runtime_backend_no_change(&policy, &fixture.root).expect("reuse profile");
-        assert_eq!(report, ColimaEnsureReport::default());
-        let config = std::fs::read_to_string(fixture.home.join(".colima/effigy/colima.yaml"))
-            .expect("managed config");
-        assert_eq!(config, "forwardAgent: true\n");
+    // Phase 3: a configured running profile is reused without any write.
+    fixture.state("running");
+    fixture.write_colima_config("forwardAgent: true\n");
+    let report = verify_runtime_backend_no_change(&policy, &fixture.root).expect("reuse profile");
+    assert_eq!(report, ColimaEnsureReport::default());
+    let config = std::fs::read_to_string(fixture.home.join(".colima/effigy/colima.yaml"))
+        .expect("managed config");
+    assert_eq!(config, "forwardAgent: true\n");
 
-        // Phase 4: drifted managed settings are refused without rewriting them.
-        fixture.write_colima_config("forwardAgent: false\n");
-        let error = verify_runtime_backend_no_change(&policy, &fixture.root)
-            .expect_err("drifted settings refuse");
-        no_change_refusal(error, "has managed settings that differ from the declared plan");
-        let config = std::fs::read_to_string(fixture.home.join(".colima/effigy/colima.yaml"))
-            .expect("unchanged config");
-        assert_eq!(
-            config, "forwardAgent: false\n",
-            "no-change never rewrites settings"
-        );
+    // Phase 4: drifted managed settings are refused without rewriting them.
+    fixture.write_colima_config("forwardAgent: false\n");
+    let error = verify_runtime_backend_no_change(&policy, &fixture.root)
+        .expect_err("drifted settings refuse");
+    no_change_refusal(
+        error,
+        "has managed settings that differ from the declared plan",
+    );
+    let config = std::fs::read_to_string(fixture.home.join(".colima/effigy/colima.yaml"))
+        .expect("unchanged config");
+    assert_eq!(
+        config, "forwardAgent: false\n",
+        "no-change never rewrites settings"
+    );
 
-        // Across all four phases nothing was started, stopped, restarted or deleted.
-        let calls = fixture.calls();
-        assert!(
-            !calls.iter().any(|call| call.starts_with("start ")
-                || call.starts_with("stop ")
-                || call.starts_with("restart ")
-                || call.starts_with("delete ")),
-            "no-change never starts or creates the profile: {calls:#?}"
-        );
-    }
+    // Across all four phases nothing was started, stopped, restarted or deleted.
+    let calls = fixture.calls();
+    assert!(
+        !calls.iter().any(|call| call.starts_with("start ")
+            || call.starts_with("stop ")
+            || call.starts_with("restart ")
+            || call.starts_with("delete ")),
+        "no-change never starts or creates the profile: {calls:#?}"
+    );
+}
 
-    /// A fake Docker CLI double that records the arguments it receives and
-    /// answers the liveness probe from a fixture marker file.
+/// A fake Docker CLI double that records the arguments it receives and
+/// answers the liveness probe from a fixture marker file.
 
-    #[test]
-    fn interactive_idle_running_managed_profile_migrates_mount_inotify_false() {
-        let _lock = crate::test_env_lock();
-        let fixture = ManagedProfileFixture::new();
-        fixture.state("listed");
-        fixture.state("running");
-        fixture.write_colima_config("memory: 32\nforwardAgent: true\nmountInotify: true\n");
-        let policy = fixture.policy();
+#[test]
+fn interactive_idle_running_managed_profile_migrates_mount_inotify_false() {
+    let _lock = crate::test_env_lock();
+    let fixture = ManagedProfileFixture::new();
+    fixture.state("listed");
+    fixture.state("running");
+    fixture.write_colima_config("memory: 32\nforwardAgent: true\nmountInotify: true\n");
+    let policy = fixture.policy();
 
-        let (report, _guard) = ensure_colima_profile(
-            &policy,
-            &fixture.root,
-            ColimaAdviceMode::Interactive,
-        )
-        .expect("idle running profile should migrate");
+    let (report, _guard) =
+        ensure_colima_profile(&policy, &fixture.root, ColimaAdviceMode::Interactive)
+            .expect("idle running profile should migrate");
 
-        assert!(report.started);
-        assert!(!report.profile_created_or_restarted);
-        let calls = fixture.calls();
-        assert_eq!(calls.len(), 7, "{calls:#?}");
-        assert_eq!(
+    assert!(report.started);
+    assert!(!report.profile_created_or_restarted);
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 7, "{calls:#?}");
+    assert_eq!(
             &calls[..6],
             [
                 "status --profile effigy",
@@ -451,20 +449,20 @@ esac
             ],
             "{calls:#?}"
         );
-        assert!(
-            calls[6].starts_with("ssh --profile effigy -- sudo -n sh -c "),
-            "{calls:#?}"
-        );
-        assert_eq!(
-            crate::colima_profile_mount_inotify("effigy"),
-            Some(false),
-            "colima.yaml must be rewritten to mountInotify: false"
-        );
-        let recorded = std::fs::read_to_string(fixture.root.join("start-env"))
-            .expect("recorded start environment");
-        assert_eq!(
-            recorded.lines().next(),
-            Some(fixture.home.to_str().unwrap()),
-            "migrated start must use neutral $HOME"
-        );
-    }
+    assert!(
+        calls[6].starts_with("ssh --profile effigy -- sudo -n sh -c "),
+        "{calls:#?}"
+    );
+    assert_eq!(
+        crate::colima_profile_mount_inotify("effigy"),
+        Some(false),
+        "colima.yaml must be rewritten to mountInotify: false"
+    );
+    let recorded = std::fs::read_to_string(fixture.root.join("start-env"))
+        .expect("recorded start environment");
+    assert_eq!(
+        recorded.lines().next(),
+        Some(fixture.home.to_str().unwrap()),
+        "migrated start must use neutral $HOME"
+    );
+}

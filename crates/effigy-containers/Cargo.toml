@@ -8,6 +8,9 @@ description = "Container policy contracts for Effigy"
 
 [features]
 test-support = ["dep:tempfile"]
+# Forwards Barge's test seam (`Colima::with_host_os`). Enabled only by
+# dev-dependencies, so product builds never see it.
+testing = ["barge-containers/testing"]
 # Engine proofs at kernel crossings; absent from ordinary builds.
 fault-injection = ["effigy-kernel/fault-injection"]
 

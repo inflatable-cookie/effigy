@@ -16,7 +16,7 @@ use std::ffi::OsString;
 
 pub use barge_containers::colima::{
     classify_colima_observation, classify_colima_profile_state, colima_profile_creation_notice,
-    colima_profile_recreated_notice, colima_profile_start_notice, colima_profile_mounts_in_config,
+    colima_profile_mounts_in_config, colima_profile_recreated_notice, colima_profile_start_notice,
     colima_status_command, configure_colima_start, parse_colima_running, ColimaObservation,
     ColimaObservationDetail, ColimaProfileMount, ColimaProfileState, ColimaResourcePlan,
     CommandSpec, ManagedColimaProfileDrift,
@@ -75,7 +75,11 @@ pub(crate) fn colima_handle() -> Result<Colima, String> {
     if let Some(bytes) = host_memory_override_bytes() {
         colima = colima.with_host_memory_bytes(bytes);
     }
-    #[cfg(test)]
+    // Test builds, including the spawned CLI binary that integration tests run,
+    // treat the host as macOS so fake-colima proofs also run on Linux CI. Barge
+    // exposes this seam only under its `testing` feature, which the `testing`
+    // feature here forwards and only dev-dependencies enable.
+    #[cfg(any(test, feature = "testing"))]
     {
         colima = colima.with_host_os("macos");
     }
@@ -319,7 +323,10 @@ mod adapter_tests {
             assert_eq!((plan.memory_gib, plan.swap_gib, plan.disk_gib), (8, 8, 50));
             let colima = colima_handle().expect("handle");
             let start = colima.start_command(EFFIGY_RELEASE_PROFILE, None).args;
-            assert!(start.windows(2).any(|pair| pair == ["--cpu", "4"]), "{start:?}");
+            assert!(
+                start.windows(2).any(|pair| pair == ["--cpu", "4"]),
+                "{start:?}"
+            );
         });
     }
 
@@ -330,7 +337,10 @@ mod adapter_tests {
             assert!(managed_colima_profile_resources_with_disk("work", None).is_none());
             let colima = colima_handle().expect("handle");
             let start = colima.start_command("work", None).args;
-            assert!(!start.iter().any(|arg| arg == "--mount-inotify=false"), "{start:?}");
+            assert!(
+                !start.iter().any(|arg| arg == "--mount-inotify=false"),
+                "{start:?}"
+            );
         });
     }
 
@@ -342,8 +352,14 @@ mod adapter_tests {
                 .start_command(DEFAULT_COLIMA_PROFILE, None)
                 .args;
             assert!(start.iter().any(|arg| arg == "--ssh-agent"), "{start:?}");
-            assert!(start.windows(2).any(|pair| pair == ["--dns", "1.1.1.1"]), "{start:?}");
-            assert!(start.iter().any(|arg| arg == "--mount-inotify=false"), "{start:?}");
+            assert!(
+                start.windows(2).any(|pair| pair == ["--dns", "1.1.1.1"]),
+                "{start:?}"
+            );
+            assert!(
+                start.iter().any(|arg| arg == "--mount-inotify=false"),
+                "{start:?}"
+            );
         });
     }
 
@@ -351,13 +367,18 @@ mod adapter_tests {
     fn lock_directory_is_effigys_profile_lock_dir_under_colima_home() {
         with_host_memory(16 * GIB, |home| {
             let colima = colima_handle().expect("handle");
-            assert_eq!(colima.lock_dir(), Some(home.join(".effigy-profile-locks").as_path()));
+            assert_eq!(
+                colima.lock_dir(),
+                Some(home.join(".effigy-profile-locks").as_path())
+            );
         });
     }
 
     #[test]
     fn advice_carries_effigys_branding() {
-        assert!(colima_profile_force_stop_advice("effigy", ColimaAdviceMode::Automated)
-            .ends_with("Effigy did not run it."));
+        assert!(
+            colima_profile_force_stop_advice("effigy", ColimaAdviceMode::Automated)
+                .ends_with("Effigy did not run it.")
+        );
     }
 }

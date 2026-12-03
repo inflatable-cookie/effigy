@@ -6,9 +6,8 @@ use std::time::Instant;
 
 use effigy_cli::ContainerProfileSubcommand;
 use effigy_containers::colima::{
-    managed_colima_profile_resources,
-    managed_colima_profile_resources_with_disk, prepare_managed_colima_profile_name,
-    prepare_managed_colima_profile_name_with_disk,
+    managed_colima_profile_resources, managed_colima_profile_resources_with_disk,
+    prepare_managed_colima_profile_name, prepare_managed_colima_profile_name_with_disk,
 };
 use effigy_containers::exec::{
     recover_colima_runtime_with_progress, reset_colima_runtime_with_progress, ColimaRecoveryPhase,

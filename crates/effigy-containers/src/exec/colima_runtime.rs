@@ -10,16 +10,17 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
+use barge_containers::colima::compose_service_mounts_host_ssh_agent;
 use barge_containers::colima::{
     colima_profile_force_stop_advice_for, colima_profile_recovery_advice as barge_recovery_advice,
     nerdctl_profile_names_for_all_states, ssh_agent_bring_up_decision_for, CallerContext,
     ColimaError, ColimaProfileBringupGuard as BargeBringupGuard,
 };
-use barge_containers::colima::compose_service_mounts_host_ssh_agent;
 
 pub use barge_containers::colima::{
-    format_timeout_duration, ColimaAdviceMode, ColimaProfileEntry, ColimaRecoveryPhase, ColimaRecoveryProgress, ColimaRecoveryReport, HealthCheckPidFilePrune,
-    SshAgentSocketHealth, SshAgentSocketOutcome, SshAgentSymlinkRepair, HEALTHCHECK_PIDFILE_PATTERN,
+    format_timeout_duration, ColimaAdviceMode, ColimaProfileEntry, ColimaRecoveryPhase,
+    ColimaRecoveryProgress, ColimaRecoveryReport, HealthCheckPidFilePrune, SshAgentSocketHealth,
+    SshAgentSocketOutcome, SshAgentSymlinkRepair, HEALTHCHECK_PIDFILE_PATTERN,
     HEALTHCHECK_PIDFILE_STALE_MINUTES, HEALTHCHECK_TASK_ROOT,
 };
 
@@ -117,8 +118,7 @@ pub fn colima_advice_mode() -> ColimaAdviceMode {
     context.json_output = flag("--json");
     context.in_ci = std::env::var_os("CI").is_some();
     context.in_managed_pane = effigy_ui::steps::in_managed_pane();
-    context.prompt_allowed =
-        !flag("--no-prompt") && effigy_ui::steps::interactive_prompt_allowed();
+    context.prompt_allowed = !flag("--no-prompt") && effigy_ui::steps::interactive_prompt_allowed();
     ColimaAdviceMode::for_caller(context)
 }
 
@@ -303,7 +303,10 @@ pub fn ensure_runtime_backend_running_report_for_bringup(
                 &[OsString::from("ps")],
             )?;
             if output.status.success() {
-                Ok((ColimaEnsureReport::default(), ColimaProfileBringupGuard::none()))
+                Ok((
+                    ColimaEnsureReport::default(),
+                    ColimaProfileBringupGuard::none(),
+                ))
             } else {
                 let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
                 let raw_stderr = String::from_utf8_lossy(&output.stderr).into_owned();
