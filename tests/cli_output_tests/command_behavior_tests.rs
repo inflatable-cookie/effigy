@@ -2881,7 +2881,7 @@ case "$*" in
           queried="$arg"
         done
         inspected="${queried#/}"
-        if [ "$inspected" = "fixture-web-dev-app-1" ]; then
+        if [ "$inspected" = "fixture-web-dev-app-1" ] || [ "$inspected" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]; then
           /bin/cat "${EFFIGY_TEST_OWNED_INSPECT_FILE:-$fixture_inspect}"
         else
           row_project="${inspected%-app-1}"
@@ -2971,10 +2971,19 @@ case "$*" in
             ;;
           *)
             if [ -n "${EFFIGY_TEST_EXEC_REMOTE_MODE:-}" ]; then
-              last_arg=""
+              prev1=""
+              prev2=""
+              prev3=""
               for arg in "$@"; do
-                last_arg="$arg"
+                if [ "$prev2" = "barge-stop" ]; then
+                  sh -c "$prev3" "barge-stop" "$prev1" "$arg"
+                  exit $?
+                fi
+                prev3="$prev2"
+                prev2="$prev1"
+                prev1="$arg"
               done
+              last_arg="$prev1"
               case "$last_arg" in
                 kill\ -TERM*|alive\(\)*)
                   sh -c "$last_arg"
@@ -5457,7 +5466,8 @@ detach_timeout_secs = 1
     let mut runtime_calls = fs::read_to_string(&colima_args).expect("read colima args");
     runtime_calls.push_str(&fs::read_to_string(&docker_args).unwrap_or_default());
     assert!(
-        runtime_calls.contains(&format!("kill -TERM -- -{pgid}")),
+        runtime_calls.contains(&format!("kill -TERM -- -{pgid}"))
+            || runtime_calls.contains(&format!("barge-stop {pgid}")),
         "the exec adapter was asked to end the recorded group: {runtime_calls}"
     );
 
