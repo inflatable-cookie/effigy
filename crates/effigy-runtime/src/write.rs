@@ -5,21 +5,23 @@ use std::path::Path;
 
 use effigy_catalog::volumes::classify_for_reset;
 use effigy_containers::{
-    down_noop_report, down_report, exec::runtime_backend_is_running, load_container_policy,
-    reset_report, validate_compose_backend_runtime, validate_container_policy,
-    EffectiveComposeSource, EffectiveContainerPolicy,
+    down_noop_report, down_report,
+    exec::{
+        runtime_backend_is_running, shutdown_container_with_progress, ComposeStepEventExt as _,
+    },
+    load_container_policy, reset_report, validate_compose_backend_runtime,
+    validate_container_policy, EffectiveComposeSource, EffectiveContainerPolicy,
 };
 use effigy_containers::{ContainerAction, ContainerCleanupResult, ContainerRuntimeState};
 use effigy_ui::steps::{ProgressFrame, ProgressSource};
 
-use crate::container_manager::{compose_invocation_plan, lifecycle_operation_report};
+use crate::container_manager::lifecycle_operation_report;
 use crate::read::{discover_running_environments, filter_running_environments_for_scope};
-use crate::signals::run_compose_plan_capture;
 use crate::EffigyRuntimeError;
 pub use planning::select_generated_service_image_refs;
 use planning::{
     can_prepare_shutdown, prepare_shutdown, remove_generated_service_images, run_shutdown_compose,
-    run_shutdown_compose_watched,
+    run_shutdown_compose_with_progress,
 };
 
 /// The caller's environment transition around one shutdown: it receives the
@@ -78,10 +80,8 @@ where
         if prepared {
             let started = std::time::Instant::now();
             let project = policy.project_name.clone();
-            run_shutdown_compose_watched(repo_root, &policy, &mut |line| {
-                if let Some(sub_step) = shutdown_sub_step(&project, line) {
-                    progress.update(|_| ProgressFrame::new(sub_step));
-                }
+            run_shutdown_compose_with_progress(repo_root, &policy, &mut |event| {
+                progress.update(|_| ProgressFrame::new(event.label(&project)));
             })?;
             // A teardown the runtime reports as done is only done when its
             // containers are gone. Survivors warn on the operation, never a
@@ -314,23 +314,13 @@ where
             if !runtime_running {
                 return Ok(());
             }
-            let tail: &[&str] = if preserve_persistent_data {
-                &["down", "--remove-orphans"]
-            } else {
-                &["down", "-v", "--remove-orphans"]
-            };
-            let plan = compose_invocation_plan(
+            shutdown_container_with_progress(
                 repo_root,
                 &policy,
-                tail.iter().copied(),
-                ContainerAction::Shutdown,
-                if preserve_persistent_data {
-                    "docker compose down"
-                } else {
-                    "docker compose down -v"
-                },
-            )?;
-            run_compose_plan_capture(&plan)?;
+                !preserve_persistent_data,
+                &mut |_| {},
+            )
+            .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
             let volume_cleanup = match volume_actions.as_ref() {
                 Some(classification) if preserve_persistent_data => {
                     remove_reset_volumes(repo_root, &policy, classification)
@@ -368,6 +358,7 @@ where
 /// Pure over recognised lines, so the mapping is testable without a terminal
 /// or a runtime: each recognised line replaces the transition's sub-step,
 /// and an unrecognised line leaves the transition's own sub-step alone.
+#[cfg(test)]
 fn shutdown_sub_step(project: &str, line: &str) -> Option<String> {
     use effigy_containers::exec::ComposeStepEventExt as _;
     effigy_containers::exec::parse_compose_step_event(line).map(|event| event.label(project))

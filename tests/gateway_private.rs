@@ -4398,9 +4398,8 @@ elif [ "${1-}" = compose ]; then
   # would strand its value here and never reach the `up` case.
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      -p) project=$2; shift 2 ;;
-      -f) shift 2 ;;
-      --project-directory|--env-file|--profile) shift 2 ;;
+      -p|--project-name) project=$2; shift 2 ;;
+      -f|--file|--project-directory|--env-file|--profile) shift 2 ;;
       --*) shift ;;
       *) break ;;
     esac
@@ -7127,11 +7126,13 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
         "the handover never removes volumes: {log}"
     );
     assert!(
-        log.contains(&format!("-p {stack_project}")),
+        log.contains(&format!("-p {stack_project}"))
+            || log.contains(&format!("--project-name {stack_project}")),
         "the stack project was torn down in its own project: {log}"
     );
     assert!(
-        log.contains(&format!("-p {hybrid_project}")),
+        log.contains(&format!("-p {hybrid_project}"))
+            || log.contains(&format!("--project-name {hybrid_project}")),
         "the hybrid project was torn down in its own project: {log}"
     );
 
@@ -9100,8 +9101,7 @@ elif [ "${1-}" = compose ]; then
   # would strand its value here and never reach the `up` case.
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      -f|-p) shift 2 ;;
-      --project-directory|--env-file|--profile) shift 2 ;;
+      -f|-p|--file|--project-name|--project-directory|--env-file|--profile) shift 2 ;;
       --*) shift ;;
       *) break ;;
     esac
@@ -9446,9 +9446,8 @@ elif [ "${1-}" = compose ]; then
   # would strand its value here and never reach the `up` case.
   while [ "$#" -gt 1 ]; do
     case "$1" in
-      -f) shift 2 ;;
-      -p) project="$2"; shift 2 ;;
-      --project-directory|--env-file|--profile) shift 2 ;;
+      -f|--file|--project-directory|--env-file|--profile) shift 2 ;;
+      -p|--project-name) project="$2"; shift 2 ;;
       --*) shift ;;
       *) break ;;
     esac

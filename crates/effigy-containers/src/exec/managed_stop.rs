@@ -91,35 +91,7 @@ pub fn end_owned_container_process_group(
     })?;
     compose
         .stop_exec_group(&id, pgid, remaining)
-        .map_err(map_barge_stop_error)
-}
-
-fn map_barge_stop_error(error: barge_containers::Error) -> ContainerExecError {
-    match error {
-        barge_containers::Error::Io { operation, source } => ContainerExecError::Launch {
-            command: operation.to_owned(),
-            error: source,
-        },
-        barge_containers::Error::InvalidSpec(reason)
-        | barge_containers::Error::InvalidOutput(reason) => ContainerExecError::Failure {
-            command: "end managed exec group".to_owned(),
-            code: None,
-            stdout: String::new(),
-            stderr: reason.to_owned(),
-        },
-        barge_containers::Error::Deadline(operation) => ContainerExecError::Failure {
-            command: operation.to_owned(),
-            code: None,
-            stdout: String::new(),
-            stderr: format!("{operation} exceeded its deadline"),
-        },
-        barge_containers::Error::Failed { operation, status } => ContainerExecError::Failure {
-            command: operation.to_owned(),
-            code: status.code(),
-            stdout: String::new(),
-            stderr: String::new(),
-        },
-    }
+        .map_err(|error| super::compose_ops::map_barge_error("end managed exec group", error))
 }
 
 #[cfg(test)]

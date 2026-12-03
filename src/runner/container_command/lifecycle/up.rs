@@ -22,8 +22,8 @@ use crate::runner::container_command::{
 use crate::runner::environment;
 use effigy_containers::environment::{BackendError, Retention};
 use effigy_containers::exec::{
-    parse_compose_step_event, run_compose_invocation_streaming_with_env_owner,
-    ColimaProfileBringupGuard, ComposeStepEventExt, RetainedComposeOwner,
+    parse_compose_step_event, run_compose_up_with_env_owner, ColimaProfileBringupGuard,
+    ComposeStepEventExt, ComposeUpRequest, RetainedComposeOwner,
 };
 use effigy_containers::{
     ContainerAction, ContainerComposeInvocationPlan, EffectiveAttachMode, EffectiveContainerPolicy,
@@ -258,21 +258,24 @@ fn run_container_up_inner(
                         |mounts| {
                             crate::runner::environment::ensure_mount_repair_unheld(&plan.policy)?;
                             eprintln!("[info] detached named-volume mount(s) {}; recreating service `{}` to reattach them while preserving named volumes", mounts.join(", "), plan.policy.primary_service);
-                            let args = detached_recreate_args(&plan.policy)?;
-                            let invocation = effigy_runtime::container_manager::compose_invocation_plan_from_args(
-                            repo_root, &plan.policy, args, ContainerAction::Activate, "docker compose recreate detached volume",
-                        ).map_err(RunnerError::from)?;
-                            run_compose_invocation_streaming_with_env_owner(
+                            let recreate_request = ComposeUpRequest {
+                                detached: true,
+                                build: false,
+                                remove_orphans: false,
+                                force_recreate: true,
+                                no_deps: true,
+                                services: vec![plan.policy.primary_service.clone()],
+                            };
+                            run_compose_up_with_env_owner(
                                 repo_root,
                                 &plan.policy,
-                                &invocation.program,
-                                &invocation.args,
-                                &invocation.label,
+                                &recreate_request,
+                                "docker compose recreate detached volume",
                                 &plan.compose_secret_env,
                                 Some(&plan.stop_flag),
                                 &mut |_| {},
-                                deadline,
-                                &mut RetainedComposeOwner::new(run, effect),
+                                Some(deadline),
+                                Some(&mut RetainedComposeOwner::new(run, effect)),
                             )
                             .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
                             observation.set(if unbounded_test_observation_budget() {
@@ -537,21 +540,24 @@ fn run_container_up_compose(
             compose_steps.observe(&event);
         }
     };
-    let mut args = plan.up_plan.args.clone();
-    if recreate {
-        args.push("--force-recreate".into());
-    }
-    let output = run_compose_invocation_streaming_with_env_owner(
+    let up_request = ComposeUpRequest {
+        detached: true,
+        build: true,
+        remove_orphans: true,
+        force_recreate: recreate,
+        no_deps: false,
+        services: Vec::new(),
+    };
+    let output = run_compose_up_with_env_owner(
         &plan.policy.repo_root,
         &plan.policy,
-        &plan.up_plan.program,
-        &args,
+        &up_request,
         &plan.up_plan.label,
         &plan.compose_secret_env,
         Some(&plan.stop_flag),
         &mut observe,
-        deadline,
-        &mut RetainedComposeOwner::new(run, effect),
+        Some(deadline),
+        Some(&mut RetainedComposeOwner::new(run, effect)),
     );
     match output {
         Ok(_) => {

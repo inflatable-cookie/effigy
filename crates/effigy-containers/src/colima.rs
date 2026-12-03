@@ -66,6 +66,7 @@ fn managed_profiles() -> Vec<ManagedProfile> {
 pub(crate) fn colima_handle() -> Result<Colima, String> {
     let home = crate::runtime::dns::colima_home_dir().unwrap_or_default();
     let mut colima = Colima::new(home.clone(), colima_start_runtime_for_policy())
+        .with_program(crate::resolve_host_cli_program("colima"))
         .with_caller_name("Effigy")
         .with_dns(FALLBACK_COLIMA_DNS_SERVERS)
         .with_platform(colima_arch_override(), colima_vm_type_override());

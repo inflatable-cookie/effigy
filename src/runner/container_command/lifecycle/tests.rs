@@ -1425,11 +1425,12 @@ fn up_of_borrower_hands_over_whole_owner_environment() {
         "the owner's volume name is ensured: {log}"
     );
     assert!(
-        log.contains("-p acowtancy-dev") && log.contains(" down"),
+        (log.contains("-p acowtancy-dev") || log.contains("--project-name acowtancy-dev"))
+            && log.contains(" down"),
         "the owner environment comes down whole in its own project: {log}"
     );
     assert!(
-        !log.contains(" down -v"),
+        !log.contains(" down -v") && !log.contains("down --volumes"),
         "the handover never removes volumes: {log}"
     );
     let downs = log
@@ -1438,7 +1439,9 @@ fn up_of_borrower_hands_over_whole_owner_environment() {
         .collect::<Vec<_>>();
     assert_eq!(downs.len(), 1, "one peer environment transition: {log}");
     assert!(
-        !downs[0].split_whitespace().any(|arg| arg == "-v"),
+        !downs[0]
+            .split_whitespace()
+            .any(|arg| arg == "-v" || arg == "--volumes"),
         "peer volumes stay: {log}"
     );
 }
@@ -1464,7 +1467,8 @@ fn up_of_owner_takes_back_whole_borrower_environment() {
         "the owner borrows nothing and creates no volumes: {log}"
     );
     assert!(
-        log.contains("-p acowtancy-hybrid") && log.contains(" down"),
+        (log.contains("-p acowtancy-hybrid") || log.contains("--project-name acowtancy-hybrid"))
+            && log.contains(" down"),
         "the borrower environment comes down whole in its own project: {log}"
     );
     let downs = log

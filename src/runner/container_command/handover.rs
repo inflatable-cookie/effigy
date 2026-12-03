@@ -855,9 +855,9 @@ shared = true
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{log}'
 case " $* " in
-  *' volume rm '*|*' down -v '*|*' rm -f -v '*) rm -rf '{volume}' ;;
+  *' volume rm '*|*' down -v '*|*' down --volumes '*|*' rm -f -v '*) rm -rf '{volume}' ;;
   *com.effigy.shared-render*) printf 'shared-db\tUp 1 minute\t%s\t{project}\tmysql\n' "$(cat '{digest}')" ;;
-  *' up '*) case " $* " in *' -p {project} '*) printf '%s' '{render}' > '{digest}' ;; esac ;;
+  *' up '*) case " $* " in *' -p {project} '*|*' --project-name {project} '*) printf '%s' '{render}' > '{digest}' ;; esac ;;
 esac
 "#,
             log = fixture.parent.join("docker.log").display(),
@@ -915,10 +915,11 @@ esac
             assert_eq!(notes.len(), 1);
             assert!(notes[0].contains(&format!("stopping environment `{}`", loser.name)));
             assert!(
-                fixture
-                    .docker_log()
-                    .lines()
-                    .any(|line| line.contains(&format!("-p {} down", loser.project_name))),
+                fixture.docker_log().lines().any(|line| {
+                    line.contains(&format!("-p {} down", loser.project_name))
+                        || (line.contains(&format!("--project-name {}", loser.project_name))
+                            && line.contains(" down"))
+                }),
                 "handover must actually stop {}",
                 loser.name
             );
@@ -976,11 +977,12 @@ esac
         );
         let log = fixture.docker_log();
         assert!(
-            log.contains("-p acme-web") && log.contains(" down"),
+            (log.contains("-p acme-web") || log.contains("--project-name acme-web"))
+                && log.contains(" down"),
             "the sibling's containers stop in its own project: {log}"
         );
         assert!(
-            !log.contains(" down -v"),
+            !log.contains(" down -v") && !log.contains("down --volumes"),
             "the handover keeps volumes: {log}"
         );
         assert_eq!(

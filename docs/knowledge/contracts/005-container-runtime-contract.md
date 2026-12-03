@@ -2918,16 +2918,25 @@ surfaces:
   `ContainerPolicyError` and `ContainerExecError` (and adding Effigy's
   manifest-marker fallback for `infer_host_working_dir_from_inspect`).
 - **Compose execution, progress, and managed exec-group stop (`barge_containers::compose`):**
-  `ComposeTarget` (`Docker`/`Nerdctl`), `Compose` `up`/`down`/`ps`/`logs`/`exec`,
+  `ComposeTarget` (`Docker`/`Nerdctl`), `Compose` `up`/`kill`/`down_with_progress`/`ps`/`logs`/`exec`,
   `ProgressEvent`/`parse_progress`, `ComposeContainer`/`PsScope`, and
-  `ManagedStop`/`StopOutcome`/`stop_exec_group`. Effigy preserves K12
-  secret-free env handling (`--env` key-only argv, private stdin/relay, and
-  retained kernel custody for value-bearing VM interpolation), its
-  `effigy_ui::steps` live-step labels (`ComposeSteps`, `ComposeStepEventExt`),
-  and `OwnershipContext` verification before exec-group teardown.
+  `ManagedStop`/`StopOutcome`/`stop_exec_group`. `effigy-containers::exec::compose_ops`,
+  `effigy-runtime`, and runner lifecycle/teardown callers execute Compose work
+  through Barge (`run_compose_up_with_env_owner`, `shutdown_container_with_progress`,
+  `compose_ps_for_policy`, `run_compose_exec_for_policy`, and
+  `run_compose_logs_for_policy`) while preserving K12 secret-free env handling
+  (`--env` key-only argv, private stdin/relay, and `Compose::up_invocation`
+  retained kernel custody for value-bearing Colima VM interpolation),
+  `DetachedOutputRecord` log tail retention, `effigy_ui::steps` live-step
+  labels (`ComposeSteps`, `ComposeStepEventExt`), and `OwnershipContext`
+  verification before exec-group teardown.
 - **Health and readiness probes (`barge_containers::health`):** TCP, HTTP, and
-  exec probes and budgeted readiness waits (`run_probe`, `wait_until_ready`).
-  Barge accepts IP literals and `localhost` only so attempt teardown is exact;
-  Effigy's `health` adapter resolves other hostnames beforehand while retaining
-  Effigy's `effigy_ui::steps` frames and Compose-inspect per-service readiness
-  diagnostics (`health::readiness`).
+  exec probes and budgeted readiness waits (`run_probe`, `wait_until_ready`,
+  `wait_until_ready_with`). When Effigy resolves a non-IP, non-`localhost`
+  hostname before handing targets to Barge, it preserves the declared URI
+  authority (`Host[:port]`) via `HealthProbe::with_host_header`, supplies every
+  resolved candidate IP via `HealthProbe::with_fallback_host` so multi-address
+  targets (including IPv6/IPv4 localhost resolution) try every address, and
+  re-resolves hostnames per readiness attempt through `wait_until_ready_with`,
+  while retaining Effigy's `effigy_ui::steps` frames and Compose-inspect
+  per-service readiness diagnostics (`health::readiness`).

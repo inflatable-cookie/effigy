@@ -1250,7 +1250,7 @@ mod tests {
         let volume = EffectiveMount {
             kind: "volume".to_owned(),
             source:
-                "/var/lib/nerdctl/1935db59/volumes/default/effigy-shared-mariadb-0721de3e-mysql-data/_data"
+                "/var/lib/nerdctl/00000000/volumes/default/effigy-shared-mariadb-0721de3e-mysql-data/_data"
                     .to_owned(),
             name: Some("effigy-shared-mariadb-0721de3e-mysql-data".to_owned()),
             target: "/var/lib/mysql".to_owned(),
@@ -1271,7 +1271,7 @@ mod tests {
         ];
         assert_eq!(
             rows[0],
-            "{\"Type\":\"volume\",\"Name\":\"effigy-shared-mariadb-0721de3e-mysql-data\",\"Source\":\"/var/lib/nerdctl/1935db59/volumes/default/effigy-shared-mariadb-0721de3e-mysql-data/_data\",\"Destination\":\"/var/lib/mysql\",\"Driver\":\"local\",\"Mode\":\"\",\"RW\":true,\"Propagation\":\"\"}"
+            "{\"Type\":\"volume\",\"Name\":\"effigy-shared-mariadb-0721de3e-mysql-data\",\"Source\":\"/var/lib/nerdctl/00000000/volumes/default/effigy-shared-mariadb-0721de3e-mysql-data/_data\",\"Destination\":\"/var/lib/mysql\",\"Driver\":\"local\",\"Mode\":\"\",\"RW\":true,\"Propagation\":\"\"}"
         );
         assert_eq!(
             rows[1],

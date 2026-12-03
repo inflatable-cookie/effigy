@@ -13,7 +13,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub use barge_containers::health::readiness::{
-    wait_until_ready, ReadinessBudget, ReadinessConfig, ReadinessOutcome, ReadinessProgress,
+    wait_until_ready, wait_until_ready_with, ReadinessBudget, ReadinessConfig, ReadinessOutcome,
+    ReadinessProgress,
 };
 
 use crate::exec::{

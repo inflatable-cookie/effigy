@@ -1482,26 +1482,14 @@ pub(in crate::runner) fn release_inline_managed_environment(
             "task `{task}` no longer resolves to an inline workspace container"
         ))
     })?;
-    let plan = effigy_runtime::container_manager::compose_invocation_plan_from_tail_args(
-        repo,
-        &policy,
-        compose_args(&policy, ["down", "--remove-orphans"]),
-        effigy_containers::ContainerAction::Shutdown,
-        "inline managed environment down",
-    )
-    .map_err(RunnerError::from)?;
-    let output =
-        effigy_runtime::signals::run_compose_plan_capture(&plan).map_err(RunnerError::from)?;
-    if output.status.success() {
-        Ok(format!("inline environment `{}` is down", policy.name))
-    } else {
-        Err(RunnerError::task_invocation(format!(
-            "inline environment `{}` down exited {:?}: {}",
-            policy.name,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )))
-    }
+    effigy_containers::exec::shutdown_container(repo, &policy)
+        .map(|()| format!("inline environment `{}` is down", policy.name))
+        .map_err(|error| {
+            RunnerError::task_invocation(format!(
+                "inline environment `{}` down failed: {error}",
+                policy.name
+            ))
+        })
 }
 
 /// The inline workspace container policy of `task` under `repo`.

@@ -9,8 +9,8 @@ use std::path::Path;
 
 pub use barge_containers::compose::{
     parse_progress, Compose, ComposeContainer, ComposePort, ComposeSpec, ComposeTarget,
-    DownOptions, ExecSpec, LogsOptions, ManagedStop, ProgressEvent, ProgressKind, PsScope,
-    PullPolicy, StopOutcome, UpOptions,
+    DownOptions, ExecSpec, KillOptions, LogsOptions, ManagedStop, OutputLineCallback, OutputStream,
+    ProgressEvent, ProgressKind, PsScope, PullPolicy, StopOutcome, UpOptions,
 };
 use barge_containers::{Docker, DockerTarget, Nerdctl};
 use effigy_kernel::observe::Observed;
@@ -200,8 +200,8 @@ pub fn compose_target_for_repo(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<ComposeTarget, String> {
-    let exact = crate::backend::exact_backend(repo_root, &policy.name, policy.driver);
-    if exact.id == BackendId::docker_compose() {
+    let backend_id = resolve_compose_backend_id(repo_root, policy);
+    if backend_id == BackendId::docker_compose() {
         let mut docker = Docker::new().with_program(resolve_host_cli_program("docker"));
         if let Observed::Verified(Some(record), _) =
             crate::policy::render::recorded_backend(repo_root, &policy.name)
@@ -227,13 +227,22 @@ pub fn compose_spec_for_repo(
 ) -> Result<ComposeSpec, String> {
     let target = compose_target_for_repo(repo_root, policy)?;
     let mut spec = ComposeSpec::new(target, &policy.project_name, policy.compose_files.clone());
-    if policy.render.is_some() {
-        spec.working_dir = policy
+    spec.working_dir = if policy.render.is_some() {
+        policy
             .compose_files
             .first()
             .and_then(|file| file.parent())
-            .map(Path::to_path_buf);
-    }
+            .filter(|dir| dir.is_dir())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                (!repo_root.as_os_str().is_empty() && repo_root.is_dir())
+                    .then(|| repo_root.to_path_buf())
+            })
+    } else if !repo_root.as_os_str().is_empty() && repo_root.is_dir() {
+        Some(repo_root.to_path_buf())
+    } else {
+        None
+    };
     Ok(spec)
 }
 
@@ -243,6 +252,27 @@ pub fn compose_for_repo(
     policy: &EffectiveContainerPolicy,
 ) -> Result<Compose, String> {
     Compose::new(compose_spec_for_repo(repo_root, policy)?).map_err(|error| error.to_string())
+}
+
+/// Build a validated fileless Barge [`Compose`] handle for project-scoped `ps`
+/// queries without opening compose files.
+pub fn compose_fileless_for_repo(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<Compose, String> {
+    let target = compose_target_for_repo(repo_root, policy)?;
+    let spec = ComposeSpec::new(target, &policy.project_name, Vec::new());
+    Compose::new(spec).map_err(|error| error.to_string())
+}
+
+fn resolve_compose_backend_id(repo_root: &Path, policy: &EffectiveContainerPolicy) -> BackendId {
+    #[cfg(test)]
+    if let Some(backend) = tests::test_compose_backend_override() {
+        if environment_backend_override().is_none() {
+            return backend.backend_id();
+        }
+    }
+    crate::backend::exact_backend(repo_root, &policy.name, policy.driver).id
 }
 
 fn colima_nerdctl_args(policy: &EffectiveContainerPolicy, args: &[OsString]) -> Vec<OsString> {

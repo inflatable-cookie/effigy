@@ -1339,7 +1339,7 @@ mod legacy_admission_tests {
             .expect_err("an incomplete inspect record is not proof of identity");
         assert_eq!(
             error.to_string(),
-            "inspect owned binding refused: binding unavailable: canonical container identity is unverified: inspect record missing State.Status"
+            "inspect owned binding refused: binding unavailable: canonical container identity is unverified: invalid inspect output: inspect record missing State.Status"
         );
     }
 

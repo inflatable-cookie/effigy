@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use effigy_containers::ContainerAction;
 use effigy_containers::{
-    colima::shutdown_compose_commands,
     session::{
         attached_session_process_plans, attached_session_tab_order,
         render_attached_session_closeout as render_attached_session_closeout_text,
@@ -231,16 +230,6 @@ fn shutdown_container_with_manager_plan(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), EffigyRuntimeError> {
-    for (args, label) in shutdown_compose_commands(policy) {
-        let plan = crate::container_manager::compose_invocation_plan_from_args(
-            repo_root,
-            policy,
-            args,
-            ContainerAction::Shutdown,
-            label,
-        )?;
-        crate::signals::run_compose_plan_capture(&plan)?;
-    }
-    effigy_containers::exec::release_colima_virtiofs_references_after_teardown(repo_root, policy);
-    Ok(())
+    effigy_containers::exec::shutdown_container(repo_root, policy)
+        .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))
 }

@@ -723,14 +723,19 @@ gateway, data seeding, secrets vault, and CLI/UI contracts:
   `barge_containers::{backend, docker, nerdctl, mount_spec, parse}` into
   Effigy's store-backed backend selection, `ContainerPolicyError`, and
   `ContainerExecError`.
-- `compose.rs`, `exec/compose_progress.rs`, `exec/compose_steps.rs`, and
-  `exec/managed_stop.rs` delegate Compose targets, progress parsing, and
-  exec-group teardown to `barge_containers::compose` while keeping Effigy's
-  `effigy_ui::steps` presentation, K12 secret-free env handling, and
-  `OwnershipContext` guards.
+- `compose.rs`, `exec/compose_ops.rs`, `exec/compose_progress.rs`,
+  `exec/compose_steps.rs`, and `exec/managed_stop.rs` delegate Compose targets,
+  `up`/`kill`/`down`/`ps`/`logs`/`exec` execution, progress parsing, and
+  exec-group teardown to `barge_containers::compose::Compose` across
+  `effigy-containers`, `effigy-runtime`, and runner lifecycle/teardown paths
+  while keeping Effigy's `effigy_ui::steps` presentation, K12 secret-free env
+  handling (`Compose::up_invocation` retained custody for VM values),
+  `DetachedOutputRecord` log tail retention, and `OwnershipContext` guards.
 - `health.rs` delegates TCP/HTTP health probes and readiness wait loops to
-  `barge_containers::health` (resolving non-`localhost` hostnames in Effigy's
-  adapter beforehand), while `health/readiness.rs` retains Compose-inspect
+  `barge_containers::health` (`run_probe`, `wait_until_ready_with`), resolving
+  non-`localhost` hostnames per attempt while preserving HTTP `Host` headers
+  (`with_host_header`) and trying every resolved candidate address
+  (`with_fallback_host`), while `health/readiness.rs` retains Compose-inspect
   per-service readiness diagnostics.
 
 The current runner module locations are in the [package map](010-package-map.md).
