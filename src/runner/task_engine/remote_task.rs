@@ -61,8 +61,9 @@ const SCAN_DEPTH: usize = 4;
 const SCAN_FILES: usize = 128;
 /// Package managers that run a script from `package.json`.
 const PACKAGE_RUNNERS: &[&str] = &["bun", "npm", "pnpm", "yarn"];
-/// Words that change directory, or name one for a tool. The guard does not track
-/// the new directory, so a command that names one stays on this host.
+/// Words that change directory, or select a workspace or package for a tool. The
+/// guard does not follow the package they select, so a command that names one
+/// stays on this host.
 const DIRECTORY_CHANGES: &[&str] = &[
     "cd",
     "pushd",
@@ -72,6 +73,13 @@ const DIRECTORY_CHANGES: &[&str] = &[
     "--prefix",
     "--dir",
     "--working-directory",
+    "-w",
+    "-ws",
+    "--workspace",
+    "--workspaces",
+    "-F",
+    "--filter",
+    "workspace",
 ];
 /// The lifecycle scripts npm runs by name around install, publish, version and
 /// test commands. An invocation other than `run` may run any of them.
@@ -1333,6 +1341,12 @@ mod tests {
             uses_oxide_contract("cd web && npm run build", dir.path()),
             "a directory change stays local even when the nested package is not Oxide"
         );
+        assert!(
+            uses_oxide_contract("npm -w web run build", dir.path()),
+            "a workspace flag selects a package the guard does not follow"
+        );
+        assert!(uses_oxide_contract("yarn workspace web build", dir.path()));
+        assert!(uses_oxide_contract("pnpm --filter web build", dir.path()));
     }
 
     #[test]

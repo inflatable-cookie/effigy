@@ -1235,8 +1235,9 @@ makes: a script file it names; a `package.json` script it runs, with the `pre` a
 just recipe and its prerequisites; and an `effigy` task from the manifests. It
 follows these within a bounded depth, so `sh scripts/build.sh` that runs
 `bun run build` into `"build": "oxide build"` stays local. A command that changes
-directory (`cd`, `pushd`, `--prefix`, `-C`) also stays local, because the guard
-does not follow the new directory. A reference it cannot resolve stays local too.
+directory (`cd`, `pushd`, `--prefix`, `-C`) or selects a workspace or package
+(`npm -w`, `yarn workspace`, `pnpm --filter`) also stays local, because the guard
+does not follow the directory or package it selects. A reference it cannot resolve stays local too.
 Unrelated tasks, such as `bun run test` beside a separate Oxide task, remain
 remote-eligible. A remote run does not yet get stdin, a terminal, or Barge's
 shared cache directories.
