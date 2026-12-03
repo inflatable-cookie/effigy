@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _RAW_STRING_START = re.compile(r"(?:br|r)(?P<hashes>#{0,})\"")
 _CHAR_LITERAL = re.compile(r"'(?:\\.|[^'\\])'")
-_CFG_TEST = re.compile(r"#\s*\[\s*cfg\s*\((?=[^\]]*\btest\b)[^\]]*\)\s*\]")
+_CFG_ATTRIBUTE = re.compile(r"#\s*\[\s*cfg\s*\(")
 _RUST_STRING = r'(?:br|r)?#*"(?:[^"\\]|\\.)*"'
 
 
@@ -112,6 +112,72 @@ def _matching_brace_end(source: str, opening: int) -> int:
     return index
 
 
+def _matching_paren_end(source: str, opening: int) -> int:
+    depth = 1
+    index = opening + 1
+    while index < len(source) and depth:
+        if source[index] == "(":
+            depth += 1
+        elif source[index] == ")":
+            depth -= 1
+        index += 1
+    return index
+
+
+def _cfg_arguments(expression: str) -> list[str]:
+    arguments: list[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(expression):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and depth == 0:
+            arguments.append(expression[start:index].strip())
+            start = index + 1
+    tail = expression[start:].strip()
+    if tail:
+        arguments.append(tail)
+    return arguments
+
+
+def _cfg_value_without_test(expression: str) -> bool | None:
+    """Evaluate a cfg predicate with `test` false and other predicates unknown."""
+    predicate = expression.strip()
+    if predicate == "test":
+        return False
+
+    call = re.fullmatch(r"(all|any|not)\s*\((.*)\)", predicate, flags=re.DOTALL)
+    if call:
+        operator, contents = call.groups()
+        arguments = _cfg_arguments(contents)
+        if operator == "not":
+            if len(arguments) != 1:
+                return None
+            value = _cfg_value_without_test(arguments[0])
+            return None if value is None else not value
+        values = [_cfg_value_without_test(argument) for argument in arguments]
+        if operator == "all":
+            if False in values:
+                return False
+            return True if all(value is True for value in values) else None
+        if True in values:
+            return True
+        return False if all(value is False for value in values) else None
+
+    return None
+
+
+def _cfg_is_disabled_without_test(expression: str) -> bool:
+    """Return whether a cfg predicate cannot match a production build.
+
+    Only a definitely false result is safe to mask; unknown expressions can
+    still be enabled in production.
+    """
+    return _cfg_value_without_test(expression) is False
+
+
 def _cfg_item_end(source: str, index: int) -> int:
     parens = 0
     brackets = 0
@@ -138,19 +204,39 @@ def _cfg_item_end(source: str, index: int) -> int:
 
 
 def _production_view(source: str) -> str:
-    """Mask comments and cfg(test) items while keeping source line numbers."""
+    """Mask comments and guaranteed test-only cfg items, preserving line numbers."""
     visible = _mask_comments(source)
     while True:
         syntax = _mask_literals(visible)
-        match = _CFG_TEST.search(syntax)
-        if not match:
+        search_at = 0
+        masked_item = False
+        while match := _CFG_ATTRIBUTE.search(syntax, search_at):
+            opening = match.end() - 1
+            closing = _matching_paren_end(syntax, opening)
+            if closing <= opening or closing > len(syntax) or syntax[closing - 1] != ")":
+                search_at = match.end()
+                continue
+            attribute_end = closing
+            while attribute_end < len(syntax) and syntax[attribute_end].isspace():
+                attribute_end += 1
+            if attribute_end >= len(syntax) or syntax[attribute_end] != "]":
+                search_at = match.end()
+                continue
+            attribute_end += 1
+            expression = syntax[opening + 1 : closing - 1]
+            if not _cfg_is_disabled_without_test(expression):
+                search_at = attribute_end
+                continue
+            end = _cfg_item_end(visible, attribute_end)
+            visible = (
+                visible[: match.start()]
+                + "".join("\n" if char == "\n" else " " for char in visible[match.start() : end])
+                + visible[end:]
+            )
+            masked_item = True
+            break
+        if not masked_item:
             return visible
-        end = _cfg_item_end(visible, match.end())
-        visible = (
-            visible[: match.start()]
-            + "".join("\n" if char == "\n" else " " for char in visible[match.start() : end])
-            + visible[end:]
-        )
 
 
 def _is_fixture(path: Path) -> bool:
@@ -427,12 +513,20 @@ def _self_test() -> int:
         (fixture_root / "crates/rogue/src/sweep.rs").write_text(
             'fn bypass() { let path = ".effigy-sweep-locks"; let _ = std::fs::OpenOptions::new().create(true).open(path); }\n'
         )
-        (fixture_root / "src/runner/fixture_tests.rs").write_text(
-            '#[cfg(test)]\nmod tests { fn ignored() { let _ = std::process::Command::new("docker"); } }\n'
+        (fixture_root / "src/runner/configuration_cases.rs").write_text(
+            '#[cfg(test)]\n'
+            'fn test_only_fixture() { let _ = std::process::Command::new("docker"); }\n'
+            '#[cfg(all(test, feature = "fixture"))]\n'
+            'fn compound_test_fixture() { let _ = std::process::Command::new("colima"); }\n'
+            '#[cfg(not(test))]\n'
+            'fn not_test_bypass() { let _ = std::process::Command::new("docker"); }\n'
+            '#[cfg(any(test, feature = "fixture"))]\n'
+            'fn mixed_bypass() { let _ = std::process::Command::new("nerdctl"); }\n'
         )
         fixture_findings = scan_tree(fixture_root)
         required = (
             "raw nerdctl invocation",
+            "raw docker invocation",
             "run-targets.json",
             "direct run-target file reads/parsing",
             ".effigy-sweep-locks",
@@ -446,11 +540,20 @@ def _self_test() -> int:
             for finding in fixture_findings:
                 print(finding, file=sys.stderr)
             return 1
-        if any("fixture_tests.rs" in finding for finding in fixture_findings):
-            print("[fail] cfg(test) fixture code was scanned as production", file=sys.stderr)
+        production_cfg_findings = [
+            finding for finding in fixture_findings if "configuration_cases.rs" in finding
+        ]
+        if not any("raw docker invocation" in finding for finding in production_cfg_findings):
+            print("[fail] cfg(not(test)) production code escaped the boundary scan", file=sys.stderr)
+            return 1
+        if not any("raw nerdctl invocation" in finding for finding in production_cfg_findings):
+            print("[fail] cfg(any(test, feature = ...)) production-capable code escaped the boundary scan", file=sys.stderr)
+            return 1
+        if any("raw colima invocation" in finding for finding in production_cfg_findings):
+            print("[fail] cfg(all(test, ...)) test-only code was scanned as production", file=sys.stderr)
             return 1
         print("[ok] negative fixture rejects raw CLI, placement parsing and lock creation")
-        print("[ok] cfg(test) fixture code is excluded")
+        print("[ok] test-only cfg items are excluded; production-capable cfg items are scanned")
     return 0
 
 
