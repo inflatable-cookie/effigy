@@ -217,9 +217,8 @@ fn resolve_builder_with_runtime(
                 version: Default::default(),
                 prepare: None,
                 command: command.to_vec(),
-                command_offline: false,
                 cwd: None,
-                submodules: None,
+                command_offline: false,
                 env: Default::default(),
                 budget: Duration::from_secs(3600),
                 fallback: Fallback::LocalOnly,
@@ -228,6 +227,7 @@ fn resolve_builder_with_runtime(
                 outputs: Vec::new(),
                 outputs_max_bytes: None,
                 secrets: Vec::new(),
+                submodules: None,
             }
         }
     };
