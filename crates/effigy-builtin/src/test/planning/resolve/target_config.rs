@@ -25,8 +25,10 @@ pub(super) struct BuiltinConfiguredSuite {
     pub(super) suite_env: Option<String>,
     pub(super) suite_env_files: Vec<String>,
     pub(super) setup_command: Option<String>,
+    pub(super) remote_setup_command: Option<String>,
     pub(super) setup_steps: usize,
     pub(super) teardown_command: Option<String>,
+    pub(super) remote_teardown_command: Option<String>,
     pub(super) teardown_steps: usize,
     pub(super) teardown_policy: ManifestTestSuiteTeardownPolicy,
     pub(super) is_default: bool,
@@ -42,6 +44,7 @@ pub(super) struct BuiltinTestTargetConfig {
     pub(super) package_manager: Option<ManifestJsPackageManager>,
     pub(super) runner_overrides: BTreeMap<String, String>,
     pub(super) cargo_env: BTreeMap<String, String>,
+    pub(super) remote_cargo_env: BTreeMap<String, String>,
     pub(super) cargo_env_match: ManifestCargoEnvMatchMode,
 }
 
@@ -76,7 +79,11 @@ pub(super) fn resolve_target_test_config(
                 .collect::<BTreeMap<String, String>>()
         })
         .unwrap_or_default();
-    let cargo_env = catalog.map(resolve_manifest_cargo_env).unwrap_or_default();
+    let resolved_cargo_env = catalog.map(resolve_manifest_cargo_env);
+    let (cargo_env, remote_cargo_env) = match resolved_cargo_env {
+        Some(resolved) => (resolved.host, resolved.explicit),
+        None => (BTreeMap::new(), BTreeMap::new()),
+    };
     let cargo_env_match = catalog
         .and_then(|entry| {
             entry
@@ -92,6 +99,7 @@ pub(super) fn resolve_target_test_config(
         package_manager,
         runner_overrides,
         cargo_env,
+        remote_cargo_env,
         cargo_env_match,
     })
 }
@@ -162,7 +170,7 @@ fn resolve_configured_suites(
                 catalogs,
                 &host_env_aliases,
             )?;
-            let setup_command = render_suite_lifecycle_sequence(
+            let (setup_command, remote_setup_command) = render_suite_lifecycle_sequence(
                 &format!("{suite_ref}.setup"),
                 suite.setup(),
                 &resolved_env,
@@ -172,7 +180,7 @@ fn resolve_configured_suites(
                 catalogs,
                 &host_env_aliases,
             )?;
-            let teardown_command = render_suite_lifecycle_sequence(
+            let (teardown_command, remote_teardown_command) = render_suite_lifecycle_sequence(
                 &format!("{suite_ref}.teardown"),
                 suite.teardown(),
                 &resolved_env,
@@ -190,8 +198,10 @@ fn resolve_configured_suites(
                 suite_env: render_suite_env_descriptor(suite.env()),
                 suite_env_files: render_suite_env_files(suite.env_file()),
                 setup_command,
+                remote_setup_command,
                 setup_steps: suite.setup().len(),
                 teardown_command,
+                remote_teardown_command,
                 teardown_steps: suite.teardown().len(),
                 teardown_policy: suite.teardown_policy(),
                 is_default: suite.is_default(),
@@ -259,9 +269,9 @@ fn render_suite_lifecycle_sequence(
     target_root: &Path,
     catalogs: &[LoadedCatalog],
     host_env_aliases: &[effigy_managed::run_spec::HostAlias],
-) -> Result<Option<String>, BuiltinError> {
+) -> Result<(Option<String>, Option<String>), BuiltinError> {
     if steps.is_empty() {
-        return Ok(None);
+        return Ok((None, None));
     }
 
     let env_overrides = BTreeMap::from([("OXIDE_PLATFORM".to_owned(), None)]);
@@ -286,7 +296,8 @@ fn render_suite_lifecycle_sequence(
         &env_overrides,
     )
     .map_err(BuiltinError::from)?;
-    Ok(Some(wrap_command_with_env(rendered, task_env, target_root)))
+    let host_wrapped = wrap_command_with_env(rendered.clone(), task_env, target_root);
+    Ok((Some(host_wrapped), Some(rendered)))
 }
 
 fn managed_run_has_nested_invocation(run: Option<&ManifestManagedRun>) -> bool {

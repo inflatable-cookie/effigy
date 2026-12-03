@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use effigy_core::shell::with_local_node_bin_path;
 
 use super::command::{
-    begin_sweep, finish_sweep, render_remote_suite_command, render_suite_execution_command,
-    runs_on_host, suite_host_env,
+    begin_sweep, finish_sweep, remote_suite_env, render_remote_suite_command,
+    render_suite_execution_command, runs_on_host, suite_host_env,
 };
 use crate::ports::{BuiltinTestChildEvidence, HostSuiteRun};
 use crate::test::planning::BuiltinTestRunnable;
@@ -74,6 +74,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
         .map(|job| {
             let routed_command = render_suite_execution_command(ports, &job)?;
             let remote_command = render_remote_suite_command(&job);
+            let remote_env = remote_suite_env(&job);
             let host = runs_on_host(&job);
             let execution_command = match &sweep {
                 Some(sweep) if host => sweep.command(&routed_command),
@@ -98,7 +99,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                 execution_command,
                 remote_command,
                 job.platform,
-                job.env,
+                remote_env,
                 host,
                 custody,
             ))

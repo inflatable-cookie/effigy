@@ -130,10 +130,13 @@ fn suite(root: &Path, command: &str, runtime: BuiltinTargetRuntime) -> BuiltinTe
         platform: "local".to_owned(),
         auto_workspace_scope: false,
         cargo_env: BTreeMap::new(),
+        remote_cargo_env: BTreeMap::new(),
         cargo_env_match: ManifestCargoEnvMatchMode::default(),
         env: BTreeMap::new(),
         setup_command: None,
+        remote_setup_command: None,
         teardown_command: None,
+        remote_teardown_command: None,
         teardown_policy: ManifestTestSuiteTeardownPolicy::Always,
         is_default: true,
         runtime,
@@ -287,7 +290,7 @@ fn local_suite_execution_clears_inherited_oxide_platform_for_setup_run_and_teard
 }
 
 #[test]
-fn remote_suite_command_preserves_lifecycle_without_host_wrappers() {
+fn remote_suite_command_preserves_lifecycle_without_host_wrappers_or_env_reapplication() {
     let fixture = tempfile::tempdir().expect("fixture");
     let mut runnable = suite(
         fixture.path(),
@@ -298,11 +301,19 @@ fn remote_suite_command_preserves_lifecycle_without_host_wrappers() {
     runnable
         .cargo_env
         .insert("CARGO_HOME".to_owned(), "/host/cargo".to_owned());
+    runnable.env.insert(
+        "FROM_SUITE".to_owned(),
+        "${BARGE_CACHE_DIR}/suite".to_owned(),
+    );
     runnable
         .env
-        .insert("FROM_SUITE".to_owned(), "kept".to_owned());
-    runnable.setup_command = Some("printf setup".to_owned());
-    runnable.teardown_command = Some("printf teardown".to_owned());
+        .insert("DATA_DIR".to_owned(), "{project}/fixtures".to_owned());
+    runnable.setup_command =
+        Some("env 'FROM_SUITE=${BARGE_CACHE_DIR}/suite' sh -c 'printf setup'".to_owned());
+    runnable.remote_setup_command = Some("printf setup".to_owned());
+    runnable.teardown_command =
+        Some("env 'FROM_SUITE=${BARGE_CACHE_DIR}/suite' sh -c 'printf teardown'".to_owned());
+    runnable.remote_teardown_command = Some("printf teardown".to_owned());
 
     let remote_cmd = super::command::render_remote_suite_command(&runnable);
     assert!(remote_cmd.contains("printf setup"));
@@ -313,9 +324,88 @@ fn remote_suite_command_preserves_lifecycle_without_host_wrappers() {
         "remote suite command must not bake host cargo_env paths: {remote_cmd}"
     );
     assert!(
+        !remote_cmd.contains("BARGE_CACHE_DIR"),
+        "remote suite command must not re-wrap unexpanded suite env: {remote_cmd}"
+    );
+    assert!(
+        !remote_cmd.contains(&fixture.path().display().to_string()),
+        "remote suite command must not bake host checkout paths: {remote_cmd}"
+    );
+    assert!(
         !remote_cmd.contains("OXIDE_PLATFORM"),
         "remote suite command must not carry OXIDE_PLATFORM: {remote_cmd}"
     );
+}
+
+#[test]
+fn remote_suite_env_applies_cargo_env_match_and_precedence() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let mut cargo_suite = suite(
+        fixture.path(),
+        "sh -c 'env RUST_BACKTRACE=1 cargo nextest run'",
+        BuiltinTargetRuntime::Host,
+    );
+    cargo_suite.cargo_env_match = ManifestCargoEnvMatchMode::ShellAware;
+    cargo_suite
+        .cargo_env
+        .insert("CARGO_HOME".to_owned(), "/host/ambient/cargo".to_owned());
+    cargo_suite.remote_cargo_env.insert(
+        "CARGO_BUILD_TARGET".to_owned(),
+        "x86_64-unknown-linux-gnu".to_owned(),
+    );
+    cargo_suite.remote_cargo_env.insert(
+        "CARGO_REGISTRIES_CRATES_IO_PROTOCOL".to_owned(),
+        "sparse".to_owned(),
+    );
+    cargo_suite.env.insert(
+        "CARGO_BUILD_TARGET".to_owned(),
+        "aarch64-unknown-linux-gnu".to_owned(),
+    );
+    cargo_suite
+        .env
+        .insert("OXIDE_PLATFORM".to_owned(), "ambient".to_owned());
+
+    let matched = super::command::remote_suite_env(&cargo_suite);
+    assert_eq!(
+        matched.get("CARGO_BUILD_TARGET").map(String::as_str),
+        Some("aarch64-unknown-linux-gnu"),
+        "suite env overrides manifest cargo_env"
+    );
+    assert_eq!(
+        matched
+            .get("CARGO_REGISTRIES_CRATES_IO_PROTOCOL")
+            .map(String::as_str),
+        Some("sparse"),
+        "matched manifest cargo_env survives onto remote suite"
+    );
+    assert!(
+        !matched.contains_key("CARGO_HOME"),
+        "host ambient cargo fallback is excluded so env_places default survives"
+    );
+    assert!(!matched.contains_key("OXIDE_PLATFORM"));
+
+    // A non-Cargo suite must not receive manifest cargo_env.
+    let mut js_suite = suite(fixture.path(), "vitest run", BuiltinTargetRuntime::Host);
+    js_suite.cargo_env_match = ManifestCargoEnvMatchMode::ShellAware;
+    js_suite.remote_cargo_env.insert(
+        "CARGO_BUILD_TARGET".to_owned(),
+        "x86_64-unknown-linux-gnu".to_owned(),
+    );
+    let non_cargo = super::command::remote_suite_env(&js_suite);
+    assert!(!non_cargo.contains_key("CARGO_BUILD_TARGET"));
+
+    // Executable-only matching refuses env-prefixed cargo invocations.
+    let mut prefixed = suite(
+        fixture.path(),
+        "env RUST_BACKTRACE=1 cargo test",
+        BuiltinTargetRuntime::Host,
+    );
+    prefixed.cargo_env_match = ManifestCargoEnvMatchMode::ExecutableOnly;
+    prefixed.remote_cargo_env.insert(
+        "CARGO_BUILD_TARGET".to_owned(),
+        "x86_64-unknown-linux-gnu".to_owned(),
+    );
+    assert!(!super::command::remote_suite_env(&prefixed).contains_key("CARGO_BUILD_TARGET"));
 }
 
 #[test]

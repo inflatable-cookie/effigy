@@ -153,16 +153,47 @@ pub(super) fn render_suite_execution_command(
     )
 }
 
-/// One remote-eligible host suite lifecycle command without host Cargo env
-/// wrapping, `unset OXIDE_PLATFORM`, or host process sweep wrappers.
+/// One remote-eligible host suite lifecycle command without host env/Cargo env
+/// wrapping, `unset OXIDE_PLATFORM`, or host process sweep wrappers. Suite and
+/// applicable Cargo environment variables are forwarded in `RunRequest.env`
+/// instead so Barge expands place variables against the remote checkout
+/// without being overwritten by shell-level `env` wrappers.
 pub(super) fn render_remote_suite_command(suite: &BuiltinTestRunnable) -> String {
-    let wrapped = render_wrapped_suite_command(suite, false);
     lifecycle_execution_command_from_parts(
-        &wrapped,
-        suite.setup_command.as_deref(),
-        suite.teardown_command.as_deref(),
+        &suite.command,
+        suite
+            .remote_setup_command
+            .as_deref()
+            .or(suite.setup_command.as_deref()),
+        suite
+            .remote_teardown_command
+            .as_deref()
+            .or(suite.teardown_command.as_deref()),
         suite.teardown_policy,
     )
+}
+
+/// Environment forwarded in `RunRequest.env` for a remote suite: applicable
+/// explicit manifest `CARGO_*` entries (honoring `cargo_env_match`, omitting
+/// host ambient `CARGO_HOME` / `CARGO_TARGET_DIR` fallbacks) overridden by
+/// explicit `suite.env`, never forwarding `OXIDE_PLATFORM`.
+pub(super) fn remote_suite_env(suite: &BuiltinTestRunnable) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if !suite.remote_cargo_env.is_empty()
+        && cargo_env::is_cargo_command_for_mode(&suite.command, suite.cargo_env_match)
+    {
+        for (key, value) in &suite.remote_cargo_env {
+            if key != "OXIDE_PLATFORM" {
+                env.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for (key, value) in &suite.env {
+        if key != "OXIDE_PLATFORM" {
+            env.insert(key.clone(), value.clone());
+        }
+    }
+    env
 }
 
 fn lifecycle_execution_command_from_parts(

@@ -479,8 +479,9 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
 
 /// Fill the request with the checkout's source, explicit environment (plus
 /// persistent cache defaults when the target advertises `"env_places"`),
-/// ecosystem `prepare` command when lockfiles are present, and for a dirty
-/// tree, the patch that completes it.
+/// remote command `PATH` setup (`node_modules/.bin` after `prepare`, or explicit
+/// `PATH` override), ecosystem `prepare` command when lockfiles are present, and
+/// for a dirty tree, the patch that completes it.
 fn request_source(
     request: &mut RunRequest,
     source: &GitSource,
@@ -496,7 +497,17 @@ fn request_source(
         archive: None,
         patch: None,
     };
-    request.env = remote_env_with_defaults(command, supports_env_places)?;
+    let env_plan = remote_env_for_request(checkout, command, supports_env_places)?;
+    request.env = env_plan.env;
+    let rel_cwd = relative_cwd(checkout, command.cwd)?;
+    let script = remote_command_script(
+        command.command,
+        rel_cwd.as_deref(),
+        supports_env_places,
+        &env_plan.explicit_path,
+        &env_plan.deferred_shell_env,
+    );
+    request.command = vec!["sh".to_owned(), "-c".to_owned(), script];
     request.prepare = prepare_command(checkout, command.cwd, command.command)?;
     if !source.dirty {
         return Ok(None);
@@ -525,8 +536,7 @@ fn live_state_supports_env_places(state: &RemoteLiveState) -> bool {
         } => run_capabilities
             .iter()
             .any(|cap| cap == ENV_PLACES_CAPABILITY),
-        RemoteLiveState::Asleep => true,
-        RemoteLiveState::Unknown => false,
+        RemoteLiveState::Asleep | RemoteLiveState::Unknown => false,
     }
 }
 
@@ -546,15 +556,57 @@ fn relative_cwd(checkout: &Path, cwd: &Path) -> Result<Option<String>, RunnerErr
     Ok((!parts.is_empty()).then(|| parts.join("/")))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExplicitPath {
+    Default,
+    Set(String),
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteEnvPlan {
+    env: BTreeMap<String, String>,
+    explicit_path: ExplicitPath,
+    deferred_shell_env: Vec<(String, String)>,
+}
+
+const REMOTE_PLACE_VARS: [&str; 4] = [
+    "BARGE_WORK_DIR",
+    "BARGE_SCRATCH_DIR",
+    "BARGE_CACHE_DIR",
+    "BARGE_SHARED_CACHE_DIR",
+];
+
+fn remote_project_root_place(rel_cwd: Option<&str>) -> String {
+    match rel_cwd {
+        Some(rel) => format!("${{BARGE_WORK_DIR}}/{rel}"),
+        None => "${BARGE_WORK_DIR}".to_owned(),
+    }
+}
+
+fn contains_project_placeholder(value: &str) -> bool {
+    value.contains("{project}") || value.contains("{repo}")
+}
+
 /// The remote command's environment: the scope's explicit entries and the
 /// command's own, never this host's ambient environment, plus persistent cache
 /// defaults when the target supports `env_places`.
-fn remote_env_with_defaults(
+///
+/// `PATH` is reserved by `barged` and never sent in `RunRequest.env`; instead
+/// any explicit `PATH` override is captured for the shell preamble, while
+/// default runs prepend remote `node_modules/.bin` after `prepare`.
+fn remote_env_for_request(
+    checkout: &Path,
     command: &PlainCommand<'_>,
     supports_env_places: bool,
-) -> Result<BTreeMap<String, String>, RunnerError> {
+) -> Result<RemoteEnvPlan, RunnerError> {
     let mut env = BTreeMap::new();
     let mut removed = HashSet::new();
+    let mut explicit_path = ExplicitPath::Default;
+    let mut deferred_shell_env = Vec::<(String, String)>::new();
+    let rel_cwd = relative_cwd(checkout, command.cwd)?;
+    let remote_project_place = remote_project_root_place(rel_cwd.as_deref());
+
     let scoped = super::spawn_env::entries()
         .into_iter()
         .chain(command.env.iter().cloned());
@@ -564,13 +616,39 @@ fn remote_env_with_defaults(
         {
             continue;
         }
+        if key == "PATH" {
+            match value {
+                EnvOverride::Plain(path) => explicit_path = ExplicitPath::Set(path),
+                EnvOverride::Remove => explicit_path = ExplicitPath::Remove,
+                EnvOverride::Secret(_) => {
+                    return Err(RunnerError::task_invocation(
+                        "secret `PATH` cannot be sent to a remote task yet".to_owned(),
+                    ));
+                }
+            }
+            continue;
+        }
         match value {
             EnvOverride::Plain(value) => {
                 removed.remove(&key);
-                env.insert(key, value);
+                deferred_shell_env.retain(|(existing, _)| existing != &key);
+                if contains_project_placeholder(&value) {
+                    if supports_env_places {
+                        let rendered = value
+                            .replace("{project}", &remote_project_place)
+                            .replace("{repo}", &remote_project_place);
+                        env.insert(key, rendered);
+                    } else {
+                        env.remove(&key);
+                        deferred_shell_env.push((key, value));
+                    }
+                } else {
+                    env.insert(key, value);
+                }
             }
             EnvOverride::Remove => {
                 env.remove(&key);
+                deferred_shell_env.retain(|(existing, _)| existing != &key);
                 removed.insert(key);
             }
             EnvOverride::Secret(_) => {
@@ -588,7 +666,141 @@ fn remote_env_with_defaults(
             }
         }
     }
-    Ok(env)
+    Ok(RemoteEnvPlan {
+        env,
+        explicit_path,
+        deferred_shell_env,
+    })
+}
+
+fn remote_command_script(
+    command: &str,
+    rel_cwd: Option<&str>,
+    supports_env_places: bool,
+    explicit_path: &ExplicitPath,
+    deferred_shell_env: &[(String, String)],
+) -> String {
+    let mut preamble = Vec::new();
+    for (key, raw_value) in deferred_shell_env {
+        if is_valid_shell_var_name(key) {
+            let expr = shell_expr_with_remote_tokens(raw_value, "\"$PWD\"", supports_env_places);
+            preamble.push(format!("{key}={expr}\nexport {key}"));
+        }
+    }
+
+    match explicit_path {
+        ExplicitPath::Default => {
+            if let Some(rel) = rel_cwd {
+                let depth = rel.split('/').filter(|part| !part.is_empty()).count();
+                for up in (1..=depth).rev() {
+                    let parents = std::iter::repeat("..")
+                        .take(up)
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let bin_dir = format!("\"$PWD/{parents}/node_modules/.bin\"");
+                    preamble.push(format!(
+                        "if [ -d {bin_dir} ]; then\n  PATH=\"$(CDPATH= cd -- {bin_dir} && pwd)${{PATH:+:$PATH}}\"\n  export PATH\nfi"
+                    ));
+                }
+            }
+            preamble.push(
+                "if [ -d \"$PWD/node_modules/.bin\" ]; then\n  PATH=\"$PWD/node_modules/.bin${PATH:+:$PATH}\"\n  export PATH\nfi"
+                    .to_owned(),
+            );
+        }
+        ExplicitPath::Set(raw_path) => {
+            let project_expr = if supports_env_places {
+                match rel_cwd {
+                    Some(rel) => format!("\"${{BARGE_WORK_DIR}}\"/{}", shell_quote(rel)),
+                    None => "\"${BARGE_WORK_DIR}\"".to_owned(),
+                }
+            } else {
+                "\"$PWD\"".to_owned()
+            };
+            let expr = shell_expr_with_remote_tokens(raw_path, &project_expr, supports_env_places);
+            preamble.push(format!("PATH={expr}\nexport PATH"));
+        }
+        ExplicitPath::Remove => {
+            preamble.push("unset PATH".to_owned());
+        }
+    }
+
+    if preamble.is_empty() {
+        return command.to_owned();
+    }
+    let mut script = preamble.join("\n");
+    script.push('\n');
+    script.push_str(command);
+    script
+}
+
+fn is_valid_shell_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn shell_expr_with_remote_tokens(raw: &str, project_expr: &str, expand_place_vars: bool) -> String {
+    if raw.is_empty() {
+        return "''".to_owned();
+    }
+    let mut parts = Vec::<String>::new();
+    let mut literal_start = 0;
+    let mut index = 0;
+    while index < raw.len() {
+        let rest = &raw[index..];
+        if let Some(token) = rest
+            .strip_prefix("{project}")
+            .map(|_| "{project}")
+            .or_else(|| rest.strip_prefix("{repo}").map(|_| "{repo}"))
+        {
+            if index > literal_start {
+                parts.push(shell_quote(&raw[literal_start..index]));
+            }
+            parts.push(project_expr.to_owned());
+            index += token.len();
+            literal_start = index;
+            continue;
+        }
+        if expand_place_vars {
+            if let Some((var, len)) = match_remote_place_var(rest) {
+                if index > literal_start {
+                    parts.push(shell_quote(&raw[literal_start..index]));
+                }
+                parts.push(format!("\"${{{var}}}\""));
+                index += len;
+                literal_start = index;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        index += ch.len_utf8();
+    }
+    if literal_start < raw.len() {
+        parts.push(shell_quote(&raw[literal_start..]));
+    }
+    parts.concat()
+}
+
+fn match_remote_place_var(rest: &str) -> Option<(&'static str, usize)> {
+    if let Some(braced) = rest.strip_prefix("${") {
+        return REMOTE_PLACE_VARS.iter().find_map(|name| {
+            braced
+                .strip_prefix(name)
+                .filter(|after| after.starts_with('}'))
+                .map(|_| (*name, name.len() + 3))
+        });
+    }
+    let after_dollar = rest.strip_prefix('$')?;
+    REMOTE_PLACE_VARS.iter().find_map(|name| {
+        let after_name = after_dollar.strip_prefix(name)?;
+        let next = after_name.as_bytes().first().copied();
+        (next.is_none_or(|byte| !byte.is_ascii_alphanumeric() && byte != b'_'))
+            .then_some((*name, name.len() + 1))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -636,7 +848,7 @@ fn prepare_command(
                 "if command -v bun >/dev/null 2>&1; then (cd {dir_expr} && bun install --frozen-lockfile); fi"
             ),
             JsLockfile::Pnpm => format!(
-                "if command -v pnpm >/dev/null 2>&1; then (cd {dir_expr} && if [ -n \"${{BARGE_SHARED_CACHE_DIR:-}}\" ]; then pnpm install --frozen-lockfile --store-dir \"$BARGE_SHARED_CACHE_DIR/pnpm\"; else pnpm install --frozen-lockfile; fi); elif command -v corepack >/dev/null 2>&1; then (cd {dir_expr} && if [ -n \"${{BARGE_SHARED_CACHE_DIR:-}}\" ]; then corepack pnpm install --frozen-lockfile --store-dir \"$BARGE_SHARED_CACHE_DIR/pnpm\"; else corepack pnpm install --frozen-lockfile; fi); fi"
+                "if command -v pnpm >/dev/null 2>&1; then (cd {dir_expr} && pnpm install --frozen-lockfile); elif command -v corepack >/dev/null 2>&1; then (cd {dir_expr} && corepack pnpm install --frozen-lockfile); fi"
             ),
             JsLockfile::Npm => format!(
                 "if command -v npm >/dev/null 2>&1; then (cd {dir_expr} && npm ci --prefer-offline); fi"
@@ -1256,7 +1468,10 @@ mod tests {
             labels: Vec::new(),
             run_capabilities: vec!["cwd".into(), "submodules".into()],
         }));
-        assert!(live_state_supports_env_places(&RemoteLiveState::Asleep));
+        assert!(
+            !live_state_supports_env_places(&RemoteLiveState::Asleep),
+            "sleeping or unreachable targets must not be assumed to support env_places before wake"
+        );
         assert!(!live_state_supports_env_places(&RemoteLiveState::Unknown));
 
         let root = Path::new("/repo");
@@ -1272,42 +1487,294 @@ mod tests {
                 "OXIDE_PLATFORM".to_owned(),
                 EnvOverride::Plain("linux-x86_64".to_owned()),
             ),
+            (
+                "PATH".to_owned(),
+                EnvOverride::Plain("/custom/bin:/usr/bin".to_owned()),
+            ),
         ];
 
-        let with_places = remote_env_with_defaults(&spec, true).expect("env with defaults");
+        let with_places = remote_env_for_request(root, &spec, true).expect("env with defaults");
         assert_eq!(
-            with_places.get("BUN_INSTALL_CACHE_DIR").map(String::as_str),
+            with_places
+                .env
+                .get("BUN_INSTALL_CACHE_DIR")
+                .map(String::as_str),
             Some("${BARGE_SHARED_CACHE_DIR}/bun")
         );
         assert_eq!(
-            with_places.get("npm_config_cache").map(String::as_str),
+            with_places.env.get("npm_config_cache").map(String::as_str),
             Some("${BARGE_SHARED_CACHE_DIR}/npm")
         );
         assert_eq!(
-            with_places.get("pnpm_config_store_dir").map(String::as_str),
+            with_places
+                .env
+                .get("pnpm_config_store_dir")
+                .map(String::as_str),
             Some("${BARGE_SHARED_CACHE_DIR}/pnpm")
         );
         assert_eq!(
-            with_places.get("CARGO_HOME").map(String::as_str),
+            with_places.env.get("CARGO_HOME").map(String::as_str),
             Some("${BARGE_SHARED_CACHE_DIR}/cargo")
         );
         assert_eq!(
-            with_places.get("CARGO_TARGET_DIR").map(String::as_str),
+            with_places.env.get("CARGO_TARGET_DIR").map(String::as_str),
             Some("/custom/target"),
             "explicit task/suite env must win over env_places default"
         );
         assert!(
-            !with_places.contains_key("COREPACK_HOME"),
+            !with_places.env.contains_key("COREPACK_HOME"),
             "explicit EnvOverride::Remove must not be re-inserted"
         );
-        assert!(!with_places.contains_key("OXIDE_PLATFORM"));
-
-        let without_places = remote_env_with_defaults(&spec, false).expect("env without defaults");
-        assert!(!without_places.contains_key("BUN_INSTALL_CACHE_DIR"));
-        assert!(!without_places.contains_key("CARGO_HOME"));
+        assert!(!with_places.env.contains_key("OXIDE_PLATFORM"));
+        assert!(
+            !with_places.env.contains_key("PATH"),
+            "PATH is reserved by barged and handled in the remote command script"
+        );
         assert_eq!(
-            without_places.get("CARGO_TARGET_DIR").map(String::as_str),
+            with_places.explicit_path,
+            ExplicitPath::Set("/custom/bin:/usr/bin".to_owned())
+        );
+
+        let without_places =
+            remote_env_for_request(root, &spec, false).expect("env without defaults");
+        assert!(!without_places.env.contains_key("BUN_INSTALL_CACHE_DIR"));
+        assert!(!without_places.env.contains_key("CARGO_HOME"));
+        assert_eq!(
+            without_places
+                .env
+                .get("CARGO_TARGET_DIR")
+                .map(String::as_str),
             Some("/custom/target")
+        );
+    }
+
+    #[test]
+    fn remote_task_sleeping_or_older_target_receives_no_place_cache_defaults() {
+        let dir = tempfile::tempdir().expect("checkout");
+        let root = dir.path();
+        let mut spec = command("vitest run", root);
+        spec.env = vec![("CI".to_owned(), EnvOverride::Plain("1".to_owned()))];
+        let mut request = placement_request(
+            "linux-x86_64",
+            &spec,
+            RunOwner::Checkout(root.to_path_buf()),
+        )
+        .expect("request");
+        let source = GitSource {
+            repo: "git@example.com:org/repo.git".to_owned(),
+            base: "a".repeat(40),
+            tree: "b".repeat(40),
+            dirty: false,
+        };
+        let sleeping_supports = live_state_supports_env_places(&RemoteLiveState::Asleep);
+        assert!(!sleeping_supports);
+        request_source(&mut request, &source, root, &spec, sleeping_supports)
+            .expect("request source");
+
+        assert_eq!(request.env.get("CI").map(String::as_str), Some("1"));
+        for (key, _) in CACHE_ENV_DEFAULTS {
+            assert!(
+                !request.env.contains_key(key),
+                "sleeping/older target must not receive unexpanded `{key}`: {:?}",
+                request.env
+            );
+        }
+    }
+
+    #[test]
+    fn remote_task_env_renders_project_placeholders_for_remote_checkout() {
+        let dir = tempfile::tempdir().expect("checkout");
+        let root = dir.path();
+        let nested = root.join("packages/web");
+        let mut spec = command("vitest run", &nested);
+        spec.env = vec![
+            (
+                "DATA_DIR".to_owned(),
+                EnvOverride::Plain("{project}/fixtures".to_owned()),
+            ),
+            (
+                "REPO_DIR".to_owned(),
+                EnvOverride::Plain("{repo}/shared".to_owned()),
+            ),
+            (
+                "CUSTOM_CACHE".to_owned(),
+                EnvOverride::Plain("${BARGE_CACHE_DIR}/vitest".to_owned()),
+            ),
+        ];
+
+        let with_places = remote_env_for_request(root, &spec, true).expect("env with env_places");
+        assert_eq!(
+            with_places.env.get("DATA_DIR").map(String::as_str),
+            Some("${BARGE_WORK_DIR}/packages/web/fixtures")
+        );
+        assert_eq!(
+            with_places.env.get("REPO_DIR").map(String::as_str),
+            Some("${BARGE_WORK_DIR}/packages/web/shared")
+        );
+        assert_eq!(
+            with_places.env.get("CUSTOM_CACHE").map(String::as_str),
+            Some("${BARGE_CACHE_DIR}/vitest")
+        );
+
+        let without_places =
+            remote_env_for_request(root, &spec, false).expect("env without env_places");
+        assert!(!without_places.env.contains_key("DATA_DIR"));
+        assert!(!without_places.env.contains_key("REPO_DIR"));
+        let script = remote_command_script(
+            spec.command,
+            Some("packages/web"),
+            false,
+            &without_places.explicit_path,
+            &without_places.deferred_shell_env,
+        );
+        assert!(script.contains("DATA_DIR=\"$PWD\"'/fixtures'"), "{script}");
+        assert!(script.contains("REPO_DIR=\"$PWD\"'/shared'"), "{script}");
+    }
+
+    #[test]
+    fn remote_task_path_prepends_node_modules_after_prepare_and_respects_explicit_override() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("checkout");
+        let root = dir.path();
+        let remote_work = tempfile::tempdir().expect("simulated remote work dir");
+        let remote_checkout = remote_work.path().join("checkout");
+        let remote_pkg = remote_checkout.join("packages/web");
+        std::fs::create_dir_all(&remote_pkg).expect("remote pkg");
+        let shared_bin = tempfile::tempdir().expect("custom bin");
+        let log_file = remote_work.path().join("invocations.log");
+
+        // Local bare executable created by `prepare` at workspace root and package cwd.
+        let install_bins = || {
+            for bin_dir in [
+                remote_checkout.join("node_modules/.bin"),
+                remote_pkg.join("node_modules/.bin"),
+            ] {
+                std::fs::create_dir_all(&bin_dir).expect("bin dir");
+            }
+            let root_tool = remote_checkout.join("node_modules/.bin/workspace-tool");
+            std::fs::write(
+                &root_tool,
+                format!(
+                    "#!/bin/sh\nprintf 'root:%s\\n' \"$*\" >> '{}'\n",
+                    log_file.display()
+                ),
+            )
+            .expect("write root tool");
+            std::fs::set_permissions(&root_tool, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod root tool");
+
+            let pkg_vitest = remote_pkg.join("node_modules/.bin/vitest");
+            std::fs::write(
+                &pkg_vitest,
+                format!(
+                    "#!/bin/sh\nprintf 'pkg:%s\\n' \"$*\" >> '{}'\n",
+                    log_file.display()
+                ),
+            )
+            .expect("write vitest");
+            std::fs::set_permissions(&pkg_vitest, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod vitest");
+
+            let custom_vitest = shared_bin.path().join("vitest");
+            std::fs::write(
+                &custom_vitest,
+                format!(
+                    "#!/bin/sh\nprintf 'custom:%s\\n' \"$*\" >> '{}'\n",
+                    log_file.display()
+                ),
+            )
+            .expect("write custom vitest");
+            std::fs::set_permissions(&custom_vitest, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod custom vitest");
+        };
+        install_bins();
+
+        let source = GitSource {
+            repo: "git@example.com:org/repo.git".to_owned(),
+            base: "a".repeat(40),
+            tree: "b".repeat(40),
+            dirty: false,
+        };
+        let nested = root.join("packages/web");
+        std::fs::create_dir_all(&nested).expect("local nested dir");
+
+        // Case 1: Default PATH finds bare local `vitest` (cwd) and hoisted `workspace-tool` (root).
+        let default_spec = command("vitest run && workspace-tool --ok", &nested);
+        let mut default_req = placement_request(
+            "linux-x86_64",
+            &default_spec,
+            RunOwner::Checkout(root.to_path_buf()),
+        )
+        .expect("req");
+        require(
+            &mut default_req,
+            &Requirements {
+                cwd: relative_cwd(root, &nested).expect("rel"),
+                submodules: None,
+            },
+        )
+        .expect("require");
+        request_source(&mut default_req, &source, root, &default_spec, true).expect("source");
+        assert!(!default_req.env.contains_key("PATH"));
+
+        let out = std::process::Command::new(&default_req.command[0])
+            .args(&default_req.command[1..])
+            .current_dir(&remote_pkg)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run default script");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_file).expect("log"),
+            "pkg:run\nroot:--ok\n"
+        );
+
+        // Case 2: Explicit PATH override does NOT prepend node_modules/.bin.
+        std::fs::write(&log_file, "").expect("truncate");
+        let mut override_spec = command("vitest run", &nested);
+        override_spec.env = vec![(
+            "PATH".to_owned(),
+            EnvOverride::Plain(format!("{}:/usr/bin:/bin", shared_bin.path().display())),
+        )];
+        let mut override_req = placement_request(
+            "linux-x86_64",
+            &override_spec,
+            RunOwner::Checkout(root.to_path_buf()),
+        )
+        .expect("req");
+        require(
+            &mut override_req,
+            &Requirements {
+                cwd: relative_cwd(root, &nested).expect("rel"),
+                submodules: None,
+            },
+        )
+        .expect("require");
+        request_source(&mut override_req, &source, root, &override_spec, true).expect("source");
+        assert!(
+            !override_req.env.contains_key("PATH"),
+            "PATH stays out of RunRequest.env"
+        );
+        let out = std::process::Command::new(&override_req.command[0])
+            .args(&override_req.command[1..])
+            .current_dir(&remote_pkg)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run override script");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_file).expect("log"),
+            "custom:run\n",
+            "explicit PATH override wins over node_modules/.bin"
         );
     }
 
@@ -1337,13 +1804,17 @@ mod tests {
         assert!(bunb_prep[2].contains("bun install --frozen-lockfile"));
         std::fs::remove_file(root.join("bun.lockb")).expect("rm");
 
-        // pnpm lockfile at root.
+        // pnpm lockfile at root: uses env pnpm_config_store_dir instead of forcing --store-dir.
         std::fs::write(root.join("pnpm-lock.yaml"), "").expect("pnpm");
         let pnpm_prep = prepare_command(root, root, "pnpm test")
             .expect("pnpm prep")
             .expect("some");
         assert!(pnpm_prep[2].contains("pnpm install --frozen-lockfile"));
-        assert!(pnpm_prep[2].contains("BARGE_SHARED_CACHE_DIR/pnpm"));
+        assert!(
+            !pnpm_prep[2].contains("--store-dir"),
+            "pnpm prepare must rely on pnpm_config_store_dir env precedence: {}",
+            pnpm_prep[2]
+        );
         std::fs::remove_file(root.join("pnpm-lock.yaml")).expect("rm");
 
         // npm lockfile at root.
@@ -1406,6 +1877,89 @@ mod tests {
     }
 
     #[test]
+    fn remote_task_pnpm_prepare_honors_default_and_explicit_store_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("checkout");
+        let root = dir.path();
+        std::fs::write(root.join("pnpm-lock.yaml"), "").expect("pnpm lock");
+
+        let bin_dir = tempfile::tempdir().expect("bin");
+        let recorded = root.join("pnpm-args-store.txt");
+        let fake_pnpm = bin_dir.path().join("pnpm");
+        std::fs::write(
+            &fake_pnpm,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"${{pnpm_config_store_dir-unset}}\" > '{}'\n",
+                recorded.display()
+            ),
+        )
+        .expect("write fake pnpm");
+        std::fs::set_permissions(&fake_pnpm, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod pnpm");
+
+        let prep = prepare_command(root, root, "pnpm test")
+            .expect("prep")
+            .expect("some");
+
+        // Simulated Barge env_places expansion for default vs explicit pnpm_config_store_dir.
+        let default_spec = command("pnpm test", root);
+        let default_plan = remote_env_for_request(root, &default_spec, true).expect("default env");
+        let expanded_default_store = default_plan
+            .env
+            .get("pnpm_config_store_dir")
+            .expect("default store")
+            .replace("${BARGE_SHARED_CACHE_DIR}", "/remote/shared-cache");
+
+        let out_default = std::process::Command::new(&prep[0])
+            .args(&prep[1..])
+            .env("BARGE_WORK_DIR", root)
+            .env("BARGE_SHARED_CACHE_DIR", "/remote/shared-cache")
+            .env("pnpm_config_store_dir", &expanded_default_store)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", bin_dir.path().display()),
+            )
+            .output()
+            .expect("run default pnpm prep");
+        assert!(out_default.status.success());
+        assert_eq!(
+            std::fs::read_to_string(&recorded).expect("recorded default"),
+            "install --frozen-lockfile|/remote/shared-cache/pnpm\n"
+        );
+
+        let mut override_spec = command("pnpm test", root);
+        override_spec.env = vec![(
+            "pnpm_config_store_dir".to_owned(),
+            EnvOverride::Plain("/custom/explicit/pnpm-store".to_owned()),
+        )];
+        let override_plan =
+            remote_env_for_request(root, &override_spec, true).expect("override env");
+        let out_override = std::process::Command::new(&prep[0])
+            .args(&prep[1..])
+            .env("BARGE_WORK_DIR", root)
+            .env("BARGE_SHARED_CACHE_DIR", "/remote/shared-cache")
+            .env(
+                "pnpm_config_store_dir",
+                override_plan
+                    .env
+                    .get("pnpm_config_store_dir")
+                    .expect("override"),
+            )
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", bin_dir.path().display()),
+            )
+            .output()
+            .expect("run override pnpm prep");
+        assert!(out_override.status.success());
+        assert_eq!(
+            std::fs::read_to_string(&recorded).expect("recorded override"),
+            "install --frozen-lockfile|/custom/explicit/pnpm-store\n"
+        );
+    }
+
+    #[test]
     fn remote_task_request_is_v2_with_cwd_and_explicit_env_only() {
         let root = Path::new("/repo");
         let app = root.join("web/app");
@@ -1451,7 +2005,7 @@ mod tests {
             },
         )
         .expect("requirements");
-        request.env = remote_env_with_defaults(&spec, false).expect("env");
+        request.env = remote_env_for_request(root, &spec, false).expect("env").env;
         assert_eq!(request.cwd.as_deref(), Some("web/app"));
         assert_eq!(request.env.get("CI").map(String::as_str), Some("1"));
         assert!(!request.env.contains_key("GONE"));

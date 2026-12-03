@@ -163,7 +163,10 @@ impl CommandLine {
     }
 }
 
-fn is_cargo_command_for_mode(command: &str, mode: ManifestCargoEnvMatchMode) -> bool {
+pub(in crate::test) fn is_cargo_command_for_mode(
+    command: &str,
+    mode: ManifestCargoEnvMatchMode,
+) -> bool {
     match mode {
         ManifestCargoEnvMatchMode::ExecutableOnly => {
             CommandLine::literal(command).is_some_and(|line| line.program == Program::Cargo)

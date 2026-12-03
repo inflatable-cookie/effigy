@@ -8,7 +8,12 @@ use effigy_manifest::ManifestEnvEntry;
 
 const BUILTIN_CARGO_ENV_FALLBACK_KEYS: [&str; 2] = ["CARGO_HOME", "CARGO_TARGET_DIR"];
 
-pub(super) fn resolve_manifest_cargo_env(catalog: &LoadedCatalog) -> BTreeMap<String, String> {
+pub(super) struct ResolvedManifestCargoEnv {
+    pub(super) host: BTreeMap<String, String>,
+    pub(super) explicit: BTreeMap<String, String>,
+}
+
+pub(super) fn resolve_manifest_cargo_env(catalog: &LoadedCatalog) -> ResolvedManifestCargoEnv {
     let mut from_profiles = BTreeMap::<String, String>::new();
     let mut from_values = BTreeMap::<String, String>::new();
     for (entry_name, entry) in &catalog.manifest.env {
@@ -29,8 +34,12 @@ pub(super) fn resolve_manifest_cargo_env(catalog: &LoadedCatalog) -> BTreeMap<St
         }
     }
     from_profiles.extend(from_values);
+    let explicit = from_profiles.clone();
     apply_builtin_cargo_env_fallback(&catalog.catalog_root, &mut from_profiles);
-    from_profiles
+    ResolvedManifestCargoEnv {
+        host: from_profiles,
+        explicit,
+    }
 }
 
 fn apply_builtin_cargo_env_fallback(catalog_root: &Path, cargo_env: &mut BTreeMap<String, String>) {

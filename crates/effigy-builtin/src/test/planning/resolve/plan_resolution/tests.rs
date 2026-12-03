@@ -108,7 +108,7 @@ fn host_target_routes_the_detected_rust_suite_through_oxide() {
     let fixture = fixture("host", POOL_OK);
     let _env = with_fixture_path(&fixture);
 
-    let (plans, _, _, _) =
+    let (plans, _, _, _, _) =
         resolve_target_test_plans(&[], &fixture.root, true, None).expect("test plans");
 
     assert_eq!(plans[0].command, "oxide nextest run --workspace");
@@ -127,7 +127,7 @@ fn container_target_keeps_the_plain_cargo_route() {
     let fixture = fixture("container", POOL_OK);
     let _env = with_fixture_path(&fixture);
 
-    let (plans, _, _, _) =
+    let (plans, _, _, _, _) =
         resolve_target_test_plans(&[], &fixture.root, false, None).expect("test plans");
 
     assert_eq!(plans[0].command, "cargo nextest run --workspace");
@@ -159,7 +159,7 @@ platform = "host"
     )
     .expect("manifest");
     let catalog = LoadedCatalog::for_test("fixture", root.path(), manifest, 0);
-    let (mut plans, _, _, _) =
+    let (mut plans, _, _, _, _) =
         resolve_target_test_plans(std::slice::from_ref(&catalog), root.path(), false, None)
             .expect("test plans");
     let platform = |suite: &str| {
@@ -207,7 +207,7 @@ platform = "host"
         toml::from_str::<TaskManifest>("[test.suites.local_default]\nrun = 'printf local'\n")
             .expect("manifest without defaults");
     let catalog = LoadedCatalog::for_test("fixture", root.path(), no_default, 0);
-    let (plans, _, _, _) =
+    let (plans, _, _, _, _) =
         resolve_target_test_plans(std::slice::from_ref(&catalog), root.path(), false, None)
             .expect("test plans without defaults");
     assert_eq!(
@@ -245,7 +245,7 @@ teardown = [{ run = "printf teardown", env = { OXIDE_PLATFORM = "darwin-aarch64"
     )
     .expect("manifest");
     let catalog = LoadedCatalog::for_test("fixture", &fixture.root, manifest, 0);
-    let (plans, _, _, _) =
+    let (plans, _, _, _, _) =
         resolve_target_test_plans(std::slice::from_ref(&catalog), &fixture.root, false, None)
             .expect("test plans");
     let plan_for = |suite: &str| {
@@ -345,4 +345,56 @@ teardown = [{ run = "printf teardown", env = { OXIDE_PLATFORM = "darwin-aarch64"
             );
         }
     }
+}
+
+#[test]
+fn remote_cargo_env_preserves_manifest_entries_and_excludes_host_fallbacks() {
+    let fixture = fixture("remote-cargo-env", POOL_OK);
+    let _env = EnvGuard::set_many(&[
+        ("CARGO_HOME", Some("/ambient/host/cargo".to_owned())),
+        ("CARGO_TARGET_DIR", Some("/ambient/host/target".to_owned())),
+    ]);
+    let manifest: TaskManifest = toml::from_str(
+        r#"
+[env]
+CARGO_BUILD_TARGET = "x86_64-unknown-linux-gnu"
+CARGO_REGISTRIES_CRATES_IO_PROTOCOL = "sparse"
+CARGO_HOME = "{project}/.effigy/cargo-home"
+
+[test.suites.rust]
+run = "cargo test"
+"#,
+    )
+    .expect("manifest");
+    let catalog = LoadedCatalog::for_test("fixture", &fixture.root, manifest, 0);
+    let (_, _, host_cargo_env, remote_cargo_env, _) =
+        resolve_target_test_plans(std::slice::from_ref(&catalog), &fixture.root, false, None)
+            .expect("plans");
+
+    // Host fallback picks up host ambient CARGO_TARGET_DIR when manifest omits it.
+    assert_eq!(
+        host_cargo_env.get("CARGO_TARGET_DIR").map(String::as_str),
+        Some("/ambient/host/target")
+    );
+    // Remote cargo_env keeps explicit manifest settings and omits host ambient fallbacks.
+    assert_eq!(
+        remote_cargo_env
+            .get("CARGO_BUILD_TARGET")
+            .map(String::as_str),
+        Some("x86_64-unknown-linux-gnu")
+    );
+    assert_eq!(
+        remote_cargo_env
+            .get("CARGO_REGISTRIES_CRATES_IO_PROTOCOL")
+            .map(String::as_str),
+        Some("sparse")
+    );
+    assert_eq!(
+        remote_cargo_env.get("CARGO_HOME").map(String::as_str),
+        Some("{project}/.effigy/cargo-home")
+    );
+    assert!(
+        !remote_cargo_env.contains_key("CARGO_TARGET_DIR"),
+        "host ambient fallback must not enter remote_cargo_env: {remote_cargo_env:?}"
+    );
 }

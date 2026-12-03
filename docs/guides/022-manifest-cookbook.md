@@ -1246,7 +1246,7 @@ access and Barge's Git credential relay before `command`) when the working
 directory or checkout carries known lockfiles:
 
 - `bun.lock` / `bun.lockb`: `bun install --frozen-lockfile`
-- `pnpm-lock.yaml`: `pnpm install --frozen-lockfile` (using `--store-dir "$BARGE_SHARED_CACHE_DIR/pnpm"` when present)
+- `pnpm-lock.yaml`: `pnpm install --frozen-lockfile` (honoring resolved `pnpm_config_store_dir`)
 - `package-lock.json`: `npm ci --prefer-offline`
 - `Cargo.lock`: `cargo fetch --locked` (passing `--manifest-path` when nested)
 
