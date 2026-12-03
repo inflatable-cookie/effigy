@@ -180,6 +180,18 @@ fn colima_error(error: ColimaError) -> ContainerExecError {
     }
 }
 
+/// Barge refuses Colima probes off macOS. A host with no macOS Colima has no
+/// managed runtime to observe, so the probe reports it unavailable, as a missing
+/// `colima` binary always did, instead of a failed command.
+fn unsupported_platform_observation(error: &ColimaError) -> Option<RuntimeObservation> {
+    match error {
+        ColimaError::UnsupportedPlatform { .. } => Some(RuntimeObservation::Unavailable {
+            detail: error.to_string(),
+        }),
+        _ => None,
+    }
+}
+
 /// Take the bring-up lock for a Colima-backed repository; other backends hold none.
 pub fn acquire_colima_profile_bringup_guard(
     policy: &EffectiveContainerPolicy,
@@ -400,21 +412,25 @@ pub fn observe_runtime_backend(
         }
         ComposeBackend::ColimaNerdctl => {
             use barge_containers::colima::ColimaObservationDetail;
-            Ok(
-                match colima_for()?
-                    .observe_detail(&policy.profile)
-                    .map_err(colima_error)?
-                {
-                    ColimaObservationDetail::Running => RuntimeObservation::Running,
-                    ColimaObservationDetail::Stopped => RuntimeObservation::Stopped,
-                    ColimaObservationDetail::Unavailable { detail } => {
-                        RuntimeObservation::Unavailable { detail }
-                    }
-                    _ => RuntimeObservation::Unavailable {
-                        detail: "colima status produced no usable observation".to_owned(),
-                    },
+            let observed = match colima_for()?.observe_detail(&policy.profile) {
+                Ok(observed) => observed,
+                Err(error) => {
+                    return match unsupported_platform_observation(&error) {
+                        Some(observation) => Ok(observation),
+                        None => Err(colima_error(error)),
+                    };
+                }
+            };
+            Ok(match observed {
+                ColimaObservationDetail::Running => RuntimeObservation::Running,
+                ColimaObservationDetail::Stopped => RuntimeObservation::Stopped,
+                ColimaObservationDetail::Unavailable { detail } => {
+                    RuntimeObservation::Unavailable { detail }
+                }
+                _ => RuntimeObservation::Unavailable {
+                    detail: "colima status produced no usable observation".to_owned(),
                 },
-            )
+            })
         }
     }
 }
@@ -431,9 +447,13 @@ pub fn colima_is_running_with_deadline(
     _repo_root: &Path,
     deadline: Option<Instant>,
 ) -> Result<bool, ContainerExecError> {
-    colima_for()?
-        .is_running_with_deadline(&policy.profile, deadline)
-        .map_err(colima_error)
+    match colima_for()?.is_running_with_deadline(&policy.profile, deadline) {
+        Ok(running) => Ok(running),
+        // No managed Colima on this host: nothing is running (see
+        // `unsupported_platform_observation`).
+        Err(ColimaError::UnsupportedPlatform { .. }) => Ok(false),
+        Err(error) => Err(colima_error(error)),
+    }
 }
 
 /// Warnings about the policy's managed Colima profile: the shared `default`
@@ -895,5 +915,28 @@ mod error_mapping_tests {
             timeout: std::time::Duration::from_secs(3),
         });
         assert!(error_is_timeout(&error), "{error}");
+    }
+
+    #[test]
+    fn a_platform_refusal_observes_unavailable_not_a_failed_command() {
+        use super::{unsupported_platform_observation, RuntimeObservation};
+
+        let observed = unsupported_platform_observation(&ColimaError::UnsupportedPlatform {
+            operation: "colima status",
+        });
+        assert_eq!(
+            observed,
+            Some(RuntimeObservation::Unavailable {
+                detail: "colima status is only supported on macOS".to_owned(),
+            })
+        );
+        assert_eq!(
+            unsupported_platform_observation(&ColimaError::Refused {
+                operation: "colima status",
+                message: "refused".to_owned(),
+            }),
+            None,
+            "only a platform refusal reads as unavailable"
+        );
     }
 }
