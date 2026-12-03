@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use crate::record_file;
 
 /// Container label naming the Barge lease that reserves a stack's slot.
-pub const BARGE_LEASE_LABEL: &str = "barge.lease";
+pub use barge_containers::leases::BARGE_LEASE_LABEL;
 
 const DIRECTORY: &str = ".effigy/runtime/barge-lease";
 

@@ -801,3 +801,8 @@ Release and provider export remain separate surfaces.
   output collection belong to Barge's run layer (`run_targets`, `run_resolve`,
   `run_remote`, output records). Effigy keeps its CLI, artifact paths, publish
   gate and source-closure packaging.
+
+Lease coordination and sweeps use `barge_containers::leases` with Effigy runtime
+adapters and the existing sweep-lock directory. Checkout records remain gated by
+Effigy. Kernel remote execution retains its own secret-free relay and recovery;
+the Barge process transport does not replace that boundary.

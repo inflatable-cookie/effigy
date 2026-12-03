@@ -312,7 +312,7 @@ fn resolve_builder_with_runtime(
             barge_leases::DEFAULT_LEASE_WAIT_SLICE,
         )? {
             LeaseAcquireOutcome::Leased(lease) => created = Some(lease.id().to_owned()),
-            LeaseAcquireOutcome::NotManaged => {
+            _ => {
                 return Err(RunnerError::task_invocation(
                     "Barge builder profile is no longer managed",
                 ))
@@ -803,9 +803,8 @@ pub(in crate::runner) fn await_handoff(path: &Path, reaper: &mut Child) {
 #[cfg(test)]
 pub(in crate::runner) mod tests {
     use super::super::barge_leases::LeaseRuntime;
-    use super::super::profile_inventory::ContainerRow;
     use super::*;
-    use effigy_containers::RetireOutcome;
+    use barge_containers::leases::{LeaseError, ObservedContainer, TeardownOutcome};
 
     /// A runtime with no profile, for unit tests that reach the lifecycle.
     pub(super) struct NoProfiles;
@@ -835,12 +834,13 @@ pub(in crate::runner) mod tests {
         super::resolve_builder_with_runtime(policy, triple, command, &NoProfiles, true)
     }
 
-    impl LeaseRuntime for SweepFake {
-        fn running_profiles(&self) -> Result<Vec<String>, RunnerError> {
+    impl LeaseRuntime for SweepFake {}
+    impl barge_containers::leases::LeaseRuntime for SweepFake {
+        fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
             Ok(vec!["effigy-release".to_owned()])
         }
 
-        fn list_containers(&self, _profile: &str) -> Result<Vec<ContainerRow>, RunnerError> {
+        fn list_containers(&self, _profile: &str) -> Result<Vec<ObservedContainer>, LeaseError> {
             Ok(Vec::new())
         }
 
@@ -849,21 +849,22 @@ pub(in crate::runner) mod tests {
             _profile: &str,
             project: &str,
             _remove_volumes: bool,
-        ) -> Result<RetireOutcome, RunnerError> {
+        ) -> Result<TeardownOutcome, LeaseError> {
             self.torn_down
                 .lock()
                 .expect("sweep test lock")
                 .push(project.to_owned());
-            Ok(RetireOutcome::default())
+            Ok(TeardownOutcome::default())
         }
     }
 
-    impl LeaseRuntime for NoProfiles {
-        fn running_profiles(&self) -> Result<Vec<String>, RunnerError> {
+    impl LeaseRuntime for NoProfiles {}
+    impl barge_containers::leases::LeaseRuntime for NoProfiles {
+        fn running_profiles(&self) -> Result<Vec<String>, LeaseError> {
             Ok(Vec::new())
         }
 
-        fn list_containers(&self, _profile: &str) -> Result<Vec<ContainerRow>, RunnerError> {
+        fn list_containers(&self, _profile: &str) -> Result<Vec<ObservedContainer>, LeaseError> {
             Ok(Vec::new())
         }
 
@@ -872,8 +873,8 @@ pub(in crate::runner) mod tests {
             _profile: &str,
             _project: &str,
             _remove_volumes: bool,
-        ) -> Result<RetireOutcome, RunnerError> {
-            Ok(RetireOutcome::default())
+        ) -> Result<TeardownOutcome, LeaseError> {
+            Ok(TeardownOutcome::default())
         }
     }
 }

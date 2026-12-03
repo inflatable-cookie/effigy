@@ -110,6 +110,11 @@ Remaining compatibility boundary:
   the [package map](../architecture/010-package-map.md) and
   [contract 015](015-runtime-operation-pipeline-contract.md)
 
+Lease acquisition and sweeps delegate to `barge_containers::leases` through
+Effigy's runtime adapter. Effigy preserves its sweep-lock directory and gated
+checkout records. Barge transport does not replace Effigy's kernel remote
+execution boundary.
+
 ## Operation Reports
 
 Internal operation reports must include at least:
