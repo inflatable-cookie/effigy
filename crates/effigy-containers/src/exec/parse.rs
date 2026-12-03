@@ -140,9 +140,13 @@ pub(super) fn inspected_identity_from_value(
     } else {
         InspectMode::Standard
     };
-    parse_inspected_container(&encoded, mode)
+    let identity = parse_inspected_container(&encoded, mode)
         .map(InspectedContainerIdentity::from)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    if never_started && (!identity.status.is_empty() || identity.running) {
+        return Err("inspect State is not the exact never-started shape".to_owned());
+    }
+    Ok(identity)
 }
 
 pub fn parse_running_compose_containers(

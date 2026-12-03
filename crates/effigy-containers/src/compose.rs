@@ -226,8 +226,9 @@ pub fn compose_spec_for_repo(
     policy: &EffectiveContainerPolicy,
 ) -> Result<ComposeSpec, String> {
     let target = compose_target_for_repo(repo_root, policy)?;
+    let is_nerdctl = matches!(target, ComposeTarget::Nerdctl(_));
     let mut spec = ComposeSpec::new(target, &policy.project_name, policy.compose_files.clone());
-    spec.working_dir = if policy.render.is_some() {
+    spec.working_dir = if is_nerdctl && policy.render.is_some() {
         policy
             .compose_files
             .first()

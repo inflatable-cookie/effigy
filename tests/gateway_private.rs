@@ -4366,6 +4366,7 @@ fi
 # The environment view's own reads prefix the backend's global `--context`
 # before the subcommand; a fixture dispatches on what follows it.
 if [ "${1-}" = --context ]; then shift 2; fi
+if [ "${1-}" = container ] && [ "${2-}" = inspect ]; then shift 2; set -- inspect "$@"; fi
 if [ "${1-}" = ps ]; then
   [ -f "${FAKE_OWNED_ACTIVE-}" ] || exit 0
   python3 - "$FAKE_OWNED_CONTAINER" <<'PYOWNED'
@@ -9065,6 +9066,7 @@ printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
 # The environment view's own reads prefix the backend's global `--context`
 # before the subcommand; a fixture dispatches on what follows it.
 if [ "${1-}" = --context ]; then shift 2; fi
+if [ "${1-}" = container ] && [ "${2-}" = inspect ]; then shift 2; set -- inspect "$@"; fi
 if [ "${1-}" = ps ]; then
   [ -f "${FAKE_OWNED_ACTIVE-}" ] || exit 0
   python3 - "$FAKE_OWNED_CONTAINER" <<'PYOWNED'
@@ -9385,6 +9387,7 @@ printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
 # The environment view's own reads prefix the backend's global `--context`
 # before the subcommand; a fixture dispatches on what follows it.
 if [ "${1-}" = --context ]; then shift 2; fi
+if [ "${1-}" = container ] && [ "${2-}" = inspect ]; then shift 2; set -- inspect "$@"; fi
 state="$FAKE_OWNED_STATE"
 project_from_filters() {
   requested=""
@@ -9403,6 +9406,15 @@ if [ "${1-}" = ps ]; then
   fi
   if [ -n "$requested" ] && [ -f "$state/active-$requested" ]; then
     case "$*" in
+        *"--format {{.ID}}"*) python3 - "$state" "$requested" <<'LABELS'
+import sys,json,pathlib
+state=pathlib.Path(sys.argv[1]);project=sys.argv[2]
+for row in (state/('ps-'+project+'.txt')).read_text().splitlines():
+ name=row.split('\t')[0]
+ proof=json.loads((state/('inspect-'+name+'.json')).read_text())[0]
+ print(proof['Id'])
+LABELS
+          ;;
         *"{{.ID}}"*) python3 - "$state" "$requested" "$*" <<'LABELS'
 import sys,json,pathlib
 state=pathlib.Path(sys.argv[1]);project=sys.argv[2];args=sys.argv[3]

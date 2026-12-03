@@ -90,7 +90,11 @@ fn reset_publishes_fresh_and_changed_compose_and_keeps_sibling_files() {
     let kept = f.run(&["container", "one", "reset", "--keep-data"]);
     assert_eq!(kept["result"]["schema"], "effigy.container.reset.v1");
     let first = f.calls().last().unwrap().clone();
-    assert!(!first["args"].as_array().unwrap().iter().any(|a| a == "-v"));
+    assert!(!first["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a == "-v" || a == "--volumes"));
     fs::write(
         f.repo
             .join("infra/dev/catalog/one-app/compose.fragment.yml"),
@@ -106,7 +110,11 @@ fn reset_publishes_fresh_and_changed_compose_and_keeps_sibling_files() {
         .as_str()
         .unwrap()
         .contains("example:changed"));
-    assert!(last["args"].as_array().unwrap().iter().any(|a| a == "-v"));
+    assert!(last["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a == "-v" || a == "--volumes"));
     assert_eq!(fs::read(sibling).unwrap(), sibling_bytes);
     assert!(Path::new(first["files"][0].as_str().unwrap()).is_file());
 }
@@ -139,11 +147,12 @@ const BACKEND: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
+if len(args) >= 2 and args[0] == '--context': args = args[2:]
 if args[0] in ['ps', 'info', 'version', 'context']: sys.exit(0)
 if args[0] not in ['compose', 'image', 'volume']: sys.exit('unexpected backend call: '+repr(args))
 entry = {'args':args}
 if args[0] == 'compose':
- files = [Path(args[i+1]) for i, arg in enumerate(args[:-1]) if arg == '-f']
+ files = [Path(args[i+1]) for i, arg in enumerate(args[:-1]) if arg in ('-f', '--file')]
  assert files and all(p.is_file() for p in files), 'unpublished Compose generation: '+repr(files)
  roots = [p for p in files[0].parents if len(p.name)==64 and p.parent.name=='objects']
  assert len(roots)==1, 'not one published generation: '+repr(roots)

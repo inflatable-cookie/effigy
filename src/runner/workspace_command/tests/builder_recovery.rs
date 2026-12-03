@@ -1078,7 +1078,7 @@ fn assert_staged_compose_inputs(
     for args in fixture.calls() {
         let compose_inputs = args
             .windows(2)
-            .filter(|pair| pair[0] == "-f")
+            .filter(|pair| matches!(pair[0].as_str(), "-f" | "--file"))
             .map(|pair| pair[1].clone())
             .collect::<Vec<_>>();
         let project_directory = args
@@ -1090,11 +1090,18 @@ fn assert_staged_compose_inputs(
         }
         if args.iter().any(|arg| arg == "up") {
             activations += 1;
-            let directory = project_directory.expect("activation names its project directory");
-            assert!(
-                Path::new(&directory).starts_with(&render_root),
-                "the activation project directory is the owned render: {directory}"
-            );
+            if args.iter().any(|arg| arg == "nerdctl") {
+                let directory = project_directory.expect("activation names its project directory");
+                assert!(
+                    Path::new(&directory).starts_with(&render_root),
+                    "the activation project directory is the owned render: {directory}"
+                );
+            } else if let Some(directory) = project_directory {
+                assert!(
+                    Path::new(&directory).starts_with(&render_root),
+                    "the activation project directory is the owned render: {directory}"
+                );
+            }
         }
         if args.iter().any(|arg| arg == "exec") {
             execs += 1;

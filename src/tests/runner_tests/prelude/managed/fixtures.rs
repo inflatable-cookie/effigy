@@ -21,6 +21,9 @@ pub(in crate::runner::tests) fn install_fake_container_runtime(root: &Path) -> E
 log=@LOG@
 proof=@PROOF@
 printf 'docker:%s\n' "$*" >> "$log"
+if [ "$1" = --context ]; then
+  shift 2
+fi
 if [ "$1" = ps ]; then
   case "$*" in
     *--format*) python3 - "$proof" "$@" <<'PYPROOF'
@@ -44,6 +47,10 @@ PYPROOF
       ;;
   esac
   exit 0
+fi
+if [ "$1" = container ] && [ "${2:-}" = inspect ]; then
+  shift 2
+  set -- inspect "$@"
 fi
 if [ "$1" = inspect ]; then
   python3 - "$proof" "$2" <<'PYPROOF'

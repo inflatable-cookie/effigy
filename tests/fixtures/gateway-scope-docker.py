@@ -12,6 +12,10 @@ state = root / 'fake-runtime.json'
 records = json.loads(state.read_text()) if state.exists() else {}
 with open(os.environ['FAKE_DOCKER_LOG'], 'a') as log:
     log.write(repr(args) + '\n')
+if len(args) >= 2 and args[0] == '--context':
+    args = args[2:]
+if len(args) >= 2 and args[0] == 'container' and args[1] == 'inspect':
+    args = ['inspect'] + args[2:]
 
 def save():
     state.write_text(json.dumps(records))
@@ -24,7 +28,9 @@ def selected():
 if args and args[0] == 'ps':
     fmt = args[args.index('--format') + 1] if '--format' in args else ''
     for r in selected():
-        if 'shared-render' in fmt:
+        if fmt.strip() == '{{.ID}}':
+            fields = [r['id']]
+        elif 'shared-render' in fmt:
             fields = [r['name'], 'Up 1 minute', r.get('render', ''), r['project'], r['service']]
         elif '{{.ID}}' in fmt and '{{.Status}}' in fmt:
             fields = [r['id'], 'Up 1 minute', 'False', r['checkout'], r['checkout'], r.get('scope', '')]
@@ -35,7 +41,7 @@ if args and args[0] == 'ps':
             fields = [r['name'], 'Up 1 minute', ports, r['project'], r['checkout'], r['service'], 'False']
         print('\t'.join(fields))
 elif args and args[0] == 'inspect':
-    r = next((r for r in records.values() if args[1] in (r['id'], r['name'])), None)
+    r = next((r for r in records.values() if args[-1] in (r['id'], r['name'])), None)
     if r is None:
         sys.exit(1)
     labels = {'com.docker.compose.project': r['project'], 'com.docker.compose.service': r['service'], 'com.docker.compose.oneoff': 'False', 'com.effigy.checkout': r['checkout']}
@@ -44,8 +50,11 @@ elif args and args[0] == 'inspect':
     ports = {'3306/tcp': [{'HostIp': '127.0.0.1', 'HostPort': (root / 'fake-db-port').read_text().strip()}]} if r['service'] in ('db', 'client') else {}
     print(json.dumps([{'Id': r['id'], 'Name': '/' + r['name'], 'State': {'Status': 'running', 'Running': True}, 'Config': {'Labels': labels}, 'NetworkSettings': {'Ports': ports}}]))
 elif args and args[0] == 'compose':
-    project = args[args.index('-p') + 1]
-    files = [args[i + 1] for i, value in enumerate(args[:-1]) if value == '-f']
+    if '-p' in args:
+        project = args[args.index('-p') + 1]
+    else:
+        project = args[args.index('--project-name') + 1]
+    files = [args[i + 1] for i, value in enumerate(args[:-1]) if value in ('-f', '--file')]
     action = next((x for x in args if x in ('up', 'down', 'ps', 'exec')), '')
     if action == 'up':
         shared = project.startswith('effigy-shared-')

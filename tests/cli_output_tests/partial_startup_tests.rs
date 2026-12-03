@@ -1104,6 +1104,7 @@ if pathlib.Path(sys.argv[0]).name=='colima':
  else: print('private inert colima transport')
  sys.exit(0)
 with open(cwd/'commands.jsonl','a') as f: f.write(json.dumps(args)+'\n')
+if len(args)>=2 and args[0]=='--context': args=args[2:]
 import atexit
 observation={'pid':os.getpid(),'args':args,'started':time.monotonic(),'result':'exit'}
 def observed():
@@ -1170,7 +1171,7 @@ if args and args[0]=='compose':
  sub=next((a for a in args if a in ['up','exec','restart','down','ps']),None)
  if sub=='up':
   if state['active']: state['collateral_recreation']=True
-  state['project']=args[args.index('-p')+1];state['active']=True;save()
+  state['project']=args[args.index('-p')+1] if '-p' in args else args[args.index('--project-name')+1];state['active']=True;save()
   if state.get('wait_for_other_publish'):
    (cwd/'compose-up-ready').write_text('healthy Compose completed')
    deadline=time.monotonic()+10
