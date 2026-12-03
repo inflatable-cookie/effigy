@@ -702,7 +702,7 @@ repo-owned Compose volumes stay unless labelled mutable.
 | --- | --- |
 | `effigy-catalog` | fragment schema, layered lookup, template rendering, compose assembly, volume classification and identity, catalog sources and fragment requirements |
 | `effigy-manifest` | systems, workspaces, containers, DNS routes, services, lifecycle, host, data, and alias grammar |
-| `effigy-containers` | effective policy, generated Compose, manager facade, backend operations, workspace transport |
+| `effigy-containers` | effective policy, generated Compose, manager facade, Barge container-engine adapters, workspace transport |
 | `effigy-exec` | host/container route decision, cwd translation, aliases, capability detection, readiness model |
 | `effigy-runtime-plan` | typed activation stages and policy |
 | `effigy-runtime` | runtime read/write/data/shell adapters |
@@ -711,13 +711,36 @@ repo-owned Compose volumes stay unless labelled mutable.
 | `effigy-managed` / `effigy-tui` | managed task process and tabbed operator session |
 | runner | CLI dispatch, prompts, side effects, output, cleanup, and gateway reconciliation |
 
-Colima is the exception to the Effigy-owned backend layer. Its lifecycle,
-observation, recovery, SSH-agent repair, PID-verified hostagent cleanup, virtiofs
-maintenance and profile drift live in Barge's `barge_containers::colima`, pinned
-in the workspace. Effigy declares its two managed profiles (`effigy`,
-`effigy-release`), builds the one Barge handle in `colima.rs`, and maps Barge
-errors to exec failures in `exec/colima_runtime.rs`. Policy, workspace
-transport, gateway, Compose and CLI contracts stay Effigy's.
+Engine primitives and Colima lifecycle live in the pinned `barge-containers`
+crate (`barge_containers::{backend, docker, nerdctl, mount_spec, parse, compose,
+health, colima, leases}`), while Effigy owns policy, workspace transport,
+gateway, data seeding, secrets vault, and CLI/UI contracts:
+
+- `colima.rs` declares Effigy's two managed profiles (`effigy`, `effigy-release`)
+  and builds the one Barge handle, with `exec/colima_runtime.rs` mapping Barge
+  errors to exec failures.
+- `backend.rs`, `mount_spec.rs`, `exec/engine.rs`, and `exec/parse.rs` adapt
+  `barge_containers::{backend, docker, nerdctl, mount_spec, parse}` into
+  Effigy's store-backed backend selection, `ContainerPolicyError`, and
+  `ContainerExecError`.
+- `compose.rs`, `exec/compose_ops.rs`, `exec/compose_progress.rs`,
+  `exec/compose_steps.rs`, and `exec/managed_stop.rs` delegate Compose targets,
+  `up`/`kill`/`down`/`ps`/`logs`/`logs_invocation`/`exec` execution, progress
+  parsing, and exec-group teardown (`stop_exec_group`) to
+  `barge_containers::compose::Compose` across `effigy-containers`,
+  `effigy-runtime` (`session`, `write`, `read`), and runner lifecycle/teardown
+  paths while keeping Effigy's `effigy_ui::steps` presentation, K12 secret-free
+  env handling (`Compose::up_invocation` retained custody for VM values),
+  deadline enforcement before every `up` attempt/retry, `DetachedOutputRecord`
+  log tail retention, `TerminalGuard` / process-group supervision on attached
+  log streaming, and `OwnershipContext` guards. Whole-project
+  container-preserving `Compose::stop_managed` has no Phase 5A Effigy caller.
+- `health.rs` delegates TCP/HTTP health probes and readiness wait loops to
+  `barge_containers::health` (`run_probe`, `wait_until_ready_with`), resolving
+  non-`localhost` hostnames per attempt while preserving HTTP `Host` headers
+  (`with_host_header`) and trying every resolved candidate address
+  (`with_fallback_host`), while `health/readiness.rs` retains Compose-inspect
+  per-service readiness diagnostics.
 
 The current runner module locations are in the [package map](010-package-map.md).
 The [runtime operation contract](../contracts/015-runtime-operation-pipeline-contract.md)

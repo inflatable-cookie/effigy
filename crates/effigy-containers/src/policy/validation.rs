@@ -899,14 +899,31 @@ fn nerdctl_mount_json_bytes(mount: &EffectiveMount) -> usize {
 /// is refused before this point. Go's encoder also escapes HTML-sensitive
 /// characters, so every string is escaped the same way.
 fn nerdctl_mount_row_json(mount: &EffectiveMount) -> String {
-    let (mode, read_only) = if mount.kind == "tmpfs" {
-        ("noexec,nosuid,nodev".to_owned(), false)
-    } else if mount.read_only {
-        ("ro".to_owned(), true)
-    } else {
-        (String::new(), false)
+    use barge_containers::mount_spec::{MountOption, MountSpec};
+    use barge_containers::nerdctl::{
+        nerdctl_mount_row_json as barge_mount_row, nerdctl_tmpfs_row_json,
     };
-    let rw = !read_only;
+
+    if mount.kind == "tmpfs" {
+        return nerdctl_tmpfs_row_json(&mount.target);
+    }
+    let spec = match mount.kind.as_str() {
+        "bind" => MountSpec::bind(&mount.source, &mount.target),
+        "volume" => MountSpec::volume(mount.name.as_deref().unwrap_or_default(), &mount.target),
+        _ => Err(barge_containers::mount_spec::MountSpecError::EmptySpec),
+    };
+    if let Ok(spec) = spec {
+        let spec = if mount.read_only {
+            spec.with_option(MountOption::ReadOnly).ok()
+        } else {
+            Some(spec)
+        };
+        if let Some(spec) = spec {
+            return barge_mount_row(&spec);
+        }
+    }
+    let mode = if mount.read_only { "ro" } else { "" };
+    let rw = !mount.read_only;
     let mut encoded = format!("{{\"Type\":{}", go_json_string(&mount.kind));
     if let Some(name) = mount.name.as_deref() {
         encoded.push_str(&format!(",\"Name\":{}", go_json_string(name)));
@@ -921,7 +938,7 @@ fn nerdctl_mount_row_json(mount: &EffectiveMount) -> String {
     }
     encoded.push_str(&format!(
         ",\"Mode\":{},\"RW\":{rw},\"Propagation\":\"\"}}",
-        go_json_string(&mode)
+        go_json_string(mode)
     ));
     encoded
 }
@@ -934,11 +951,11 @@ fn nerdctl_mounts_label_size(entries: &[MountBudgetEntry]) -> usize {
 }
 
 fn nerdctl_mounts_label_fits(size: usize) -> bool {
-    size < NERDCTL_MOUNTS_LABEL_BUDGET_BYTES
+    barge_containers::nerdctl::nerdctl_mounts_label_fits(size)
 }
 
 fn nerdctl_mounts_safety_margin(size: usize) -> usize {
-    size.div_ceil(50)
+    barge_containers::nerdctl::nerdctl_mounts_safety_margin(size)
 }
 
 fn go_json_string(value: &str) -> String {
@@ -1233,7 +1250,7 @@ mod tests {
         let volume = EffectiveMount {
             kind: "volume".to_owned(),
             source:
-                "/var/lib/nerdctl/1935db59/volumes/default/effigy-shared-mariadb-0721de3e-mysql-data/_data"
+                "/var/lib/nerdctl/00000000/volumes/default/effigy-shared-mariadb-0721de3e-mysql-data/_data"
                     .to_owned(),
             name: Some("effigy-shared-mariadb-0721de3e-mysql-data".to_owned()),
             target: "/var/lib/mysql".to_owned(),
@@ -1254,7 +1271,7 @@ mod tests {
         ];
         assert_eq!(
             rows[0],
-            "{\"Type\":\"volume\",\"Name\":\"effigy-shared-mariadb-0721de3e-mysql-data\",\"Source\":\"/var/lib/nerdctl/1935db59/volumes/default/effigy-shared-mariadb-0721de3e-mysql-data/_data\",\"Destination\":\"/var/lib/mysql\",\"Driver\":\"local\",\"Mode\":\"\",\"RW\":true,\"Propagation\":\"\"}"
+            "{\"Type\":\"volume\",\"Name\":\"effigy-shared-mariadb-0721de3e-mysql-data\",\"Source\":\"/var/lib/nerdctl/00000000/volumes/default/effigy-shared-mariadb-0721de3e-mysql-data/_data\",\"Destination\":\"/var/lib/mysql\",\"Driver\":\"local\",\"Mode\":\"\",\"RW\":true,\"Propagation\":\"\"}"
         );
         assert_eq!(
             rows[1],

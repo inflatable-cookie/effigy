@@ -4366,6 +4366,7 @@ fi
 # The environment view's own reads prefix the backend's global `--context`
 # before the subcommand; a fixture dispatches on what follows it.
 if [ "${1-}" = --context ]; then shift 2; fi
+if [ "${1-}" = container ] && [ "${2-}" = inspect ]; then shift 2; set -- inspect "$@"; fi
 if [ "${1-}" = ps ]; then
   [ -f "${FAKE_OWNED_ACTIVE-}" ] || exit 0
   python3 - "$FAKE_OWNED_CONTAINER" <<'PYOWNED'
@@ -4398,9 +4399,8 @@ elif [ "${1-}" = compose ]; then
   # would strand its value here and never reach the `up` case.
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      -p) project=$2; shift 2 ;;
-      -f) shift 2 ;;
-      --project-directory|--env-file|--profile) shift 2 ;;
+      -p|--project-name) project=$2; shift 2 ;;
+      -f|--file|--project-directory|--env-file|--profile) shift 2 ;;
       --*) shift ;;
       *) break ;;
     esac
@@ -7127,11 +7127,13 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
         "the handover never removes volumes: {log}"
     );
     assert!(
-        log.contains(&format!("-p {stack_project}")),
+        log.contains(&format!("-p {stack_project}"))
+            || log.contains(&format!("--project-name {stack_project}")),
         "the stack project was torn down in its own project: {log}"
     );
     assert!(
-        log.contains(&format!("-p {hybrid_project}")),
+        log.contains(&format!("-p {hybrid_project}"))
+            || log.contains(&format!("--project-name {hybrid_project}")),
         "the hybrid project was torn down in its own project: {log}"
     );
 
@@ -9064,6 +9066,7 @@ printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
 # The environment view's own reads prefix the backend's global `--context`
 # before the subcommand; a fixture dispatches on what follows it.
 if [ "${1-}" = --context ]; then shift 2; fi
+if [ "${1-}" = container ] && [ "${2-}" = inspect ]; then shift 2; set -- inspect "$@"; fi
 if [ "${1-}" = ps ]; then
   [ -f "${FAKE_OWNED_ACTIVE-}" ] || exit 0
   python3 - "$FAKE_OWNED_CONTAINER" <<'PYOWNED'
@@ -9100,8 +9103,7 @@ elif [ "${1-}" = compose ]; then
   # would strand its value here and never reach the `up` case.
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      -f|-p) shift 2 ;;
-      --project-directory|--env-file|--profile) shift 2 ;;
+      -f|-p|--file|--project-name|--project-directory|--env-file|--profile) shift 2 ;;
       --*) shift ;;
       *) break ;;
     esac
@@ -9385,6 +9387,7 @@ printf '%s\n' "$*" >> "$FAKE_DOCKER_LOG"
 # The environment view's own reads prefix the backend's global `--context`
 # before the subcommand; a fixture dispatches on what follows it.
 if [ "${1-}" = --context ]; then shift 2; fi
+if [ "${1-}" = container ] && [ "${2-}" = inspect ]; then shift 2; set -- inspect "$@"; fi
 state="$FAKE_OWNED_STATE"
 project_from_filters() {
   requested=""
@@ -9403,6 +9406,15 @@ if [ "${1-}" = ps ]; then
   fi
   if [ -n "$requested" ] && [ -f "$state/active-$requested" ]; then
     case "$*" in
+        *"--format {{.ID}}"*) python3 - "$state" "$requested" <<'LABELS'
+import sys,json,pathlib
+state=pathlib.Path(sys.argv[1]);project=sys.argv[2]
+for row in (state/('ps-'+project+'.txt')).read_text().splitlines():
+ name=row.split('\t')[0]
+ proof=json.loads((state/('inspect-'+name+'.json')).read_text())[0]
+ print(proof['Id'])
+LABELS
+          ;;
         *"{{.ID}}"*) python3 - "$state" "$requested" "$*" <<'LABELS'
 import sys,json,pathlib
 state=pathlib.Path(sys.argv[1]);project=sys.argv[2];args=sys.argv[3]
@@ -9446,9 +9458,8 @@ elif [ "${1-}" = compose ]; then
   # would strand its value here and never reach the `up` case.
   while [ "$#" -gt 1 ]; do
     case "$1" in
-      -f) shift 2 ;;
-      -p) project="$2"; shift 2 ;;
-      --project-directory|--env-file|--profile) shift 2 ;;
+      -f|--file|--project-directory|--env-file|--profile) shift 2 ;;
+      -p|--project-name) project="$2"; shift 2 ;;
       --*) shift ;;
       *) break ;;
     esac

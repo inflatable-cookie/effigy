@@ -117,6 +117,7 @@ print(json.dumps([record]))
         &format!(
             r#"#!/bin/sh
 printf '%s\n' "$*" >> '{}'
+if [ "${{1:-}}" = --context ]; then shift 2; fi
 if [ "$1" = inspect ]; then python3 '{}' "$2" '{}'; exit $?; fi
 project_file='{}'
 saw_id=
@@ -230,7 +231,7 @@ fi
 if [ "$1" = compose ]; then
   previous=
   for arg in "$@"; do
-    if [ "$previous" = -p ]; then printf '%s\n' "$arg" > "$project_file"; fi
+    if [ "$previous" = -p ] || [ "$previous" = --project-name ]; then printf '%s\n' "$arg" > "$project_file"; fi
     previous=$arg
   done
   for arg in "$@"; do

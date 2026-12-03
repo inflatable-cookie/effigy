@@ -585,6 +585,11 @@ pub(super) struct DetachedOutputRecord {
 
 impl DetachedOutputRecord {
     pub(super) fn for_invocation(repo_root: &Path, args: &[OsString]) -> std::io::Result<Self> {
+        let project = compose_project(args).unwrap_or("compose");
+        Self::for_project(repo_root, project)
+    }
+
+    pub(super) fn for_project(repo_root: &Path, project: &str) -> std::io::Result<Self> {
         use effigy_kernel::{
             fs::{DirFd, FileName},
             gate::{Gate, Wait},
@@ -603,7 +608,6 @@ impl DetachedOutputRecord {
         let location = crate::environment::location(repo_root);
         let root =
             StateRoot::foreground_effects(&cx, &location).map_err(|e| error(e.to_string()))?;
-        let project = compose_project(args).unwrap_or("compose");
         let path = retained_backend_log_path(repo_root, project);
         let resource = ResourceId::store(
             Scope::Checkout(

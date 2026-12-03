@@ -34,7 +34,7 @@ case "$subcmd" in
     previous=""
     : > "$state/up-compose"
     for arg in "$@"; do
-      if [ "$previous" = -f ]; then cat "$arg" >> "$state/up-compose"; fi
+      if [ "$previous" = -f ] || [ "$previous" = --file ]; then cat "$arg" >> "$state/up-compose"; fi
       previous="$arg"
     done
     label=$(grep -o 'barge.lease: .*' "$state/up-compose" | head -n 1)

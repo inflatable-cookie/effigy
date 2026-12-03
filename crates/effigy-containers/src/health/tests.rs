@@ -171,34 +171,6 @@ fn probe_readings_distinguish_answers_prefixes_and_silence() {
     assert!(!probe_health("tcp://127.0.0.1:9"));
 }
 
-#[test]
-fn an_http_health_check_keeps_the_status_it_read() {
-    assert_eq!(http_status(b"HTTP/1.1 200 OK\r\n"), Some(200));
-    assert_eq!(http_status(b"HTTP/1.0 302 Found\r\n"), Some(302));
-    assert_eq!(http_status(b"HTTP/1.1 404 Not Found\n"), Some(404));
-    assert_eq!(
-        http_status(b"HTTP/1.1 500 Internal Server Error\r\n"),
-        Some(500)
-    );
-    // An empty reason phrase is still a complete line (RFC 9112 requires the
-    // space after the code and allows an empty reason).
-    assert_eq!(http_status(b"HTTP/1.1 204 \r\n"), Some(204));
-    // No complete status line: an incomplete or foreign answer stays in the
-    // budgeted wait instead of becoming a refusal or a false readiness.
-    assert_eq!(http_status(b"HTTP/1.1"), None);
-    assert_eq!(http_status(b"HTTP/1.1 50"), None);
-    assert_eq!(http_status(b"HTTP/1.1 abc nope\r\n"), None);
-    assert_eq!(http_status(b"SSH-2.0-OpenSSH_9.0\r\n"), None);
-    // A prefix without its terminator, or without the space and reason after
-    // the code, is a partial response even when the three digits are there.
-    assert_eq!(http_status(b"HTTP/1.1 500"), None);
-    assert_eq!(http_status(b"HTTP/1.1 500 Internal Server Error"), None);
-    assert_eq!(http_status(b"HTTP/1.1 200"), None);
-    assert_eq!(http_status(b"HTTP/1.1 200\r\n"), None);
-    // A line with a control byte in its reason is malformed.
-    assert_eq!(http_status(b"HTTP/1.1 200 OK\x00\r\n"), None);
-}
-
 /// A loopback server that answers `responses.len()` connections. Each response
 /// is written in parts with a short pause between them, so a fragmented status
 /// line and a peer that closes after a prefix are both exercised.
@@ -240,4 +212,165 @@ fn a_truncated_ready_prefix_is_not_readiness() {
         .expect_err("an incomplete 200 prefix never reports readiness");
     assert_eq!(error.observed_status(), Some(500));
     assert_eq!(error.outcome(), "status_mismatch");
+}
+
+#[test]
+fn hostname_http_health_check_preserves_virtual_host_header() {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut request = [0u8; 1024];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let text = String::from_utf8_lossy(&request[..read]);
+            let has_expected_host = text
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("host: app.example.test"));
+            let response = if has_expected_host {
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let resolve_loopback = |host: &str, _: u16| {
+        assert_eq!(host, "app.example.test");
+        Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    };
+    let resolve_wrong_host = |host: &str, _: u16| {
+        assert_eq!(host, "other.example.test");
+        Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    };
+
+    let expected_check = format!("http://app.example.test:{port}/health");
+    assert_eq!(
+        probe_health_detail_with(&expected_check, resolve_loopback),
+        HealthProbe::Ready,
+        "virtual-hosted endpoint must see original hostname in Host header"
+    );
+    assert_eq!(
+        wait_for_ready_with_lookup(
+            "container `web`",
+            Some(&expected_check),
+            5,
+            None,
+            resolve_loopback
+        )
+        .expect("virtual-hosted readiness must succeed"),
+        Some("ready")
+    );
+
+    let wrong_check = format!("http://other.example.test:{port}/health");
+    let error = wait_for_ready_with_lookup(
+        "container `web`",
+        Some(&wrong_check),
+        5,
+        None,
+        resolve_wrong_host,
+    )
+    .expect_err("virtual host returning 404 must still fail immediately");
+    assert_eq!(error.observed_status(), Some(404));
+    assert_eq!(error.outcome(), "status_mismatch");
+    let _ = handle.join();
+}
+
+#[test]
+fn multi_address_health_check_tries_every_resolved_candidate() {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ipv4 loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let handle = std::thread::spawn(move || {
+        // One connection for TCP probe, one for HTTP probe.
+        if let Ok((stream, _)) = listener.accept() {
+            drop(stream);
+        }
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = [0u8; 1024];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let text = String::from_utf8_lossy(&request[..read]);
+            let ok = text
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("host: multi.example.test"));
+            let response = if ok {
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let resolve_multi = |_: &str, _: u16| {
+        Ok(vec![
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ])
+    };
+    assert_eq!(
+        probe_health_detail_with(&format!("tcp://multi.example.test:{port}"), resolve_multi),
+        HealthProbe::Ready,
+        "TCP probe must fall back past unreachable first address on one attempt"
+    );
+    assert_eq!(
+        probe_health_detail_with(
+            &format!("http://multi.example.test:{port}/ready"),
+            resolve_multi,
+        ),
+        HealthProbe::Ready,
+        "HTTP probe must fall back to reachable second address while keeping original Host header"
+    );
+    let _ = handle.join();
+}
+
+#[test]
+fn readiness_re_resolves_hostname_on_each_attempt() {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ipv4 loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = [0u8; 1024];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let text = String::from_utf8_lossy(&request[..read]);
+            let ok = text
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("host: shifting.example.test"));
+            let response = if ok {
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let calls = AtomicUsize::new(0);
+    let outcome = wait_for_ready_with_lookup(
+        "container `web`",
+        Some(&format!("http://shifting.example.test:{port}/health")),
+        10,
+        None,
+        |_, _| match calls.fetch_add(1, Ordering::Relaxed) {
+            0 => Err(ProbeFailure::Unresolved),
+            1 => Ok(vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]),
+            _ => Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        },
+    )
+    .expect("readiness wait must re-resolve across attempts");
+    assert_eq!(outcome, Some("ready"));
+    assert!(calls.load(Ordering::Relaxed) >= 3);
+    let _ = handle.join();
 }

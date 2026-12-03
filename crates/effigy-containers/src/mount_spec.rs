@@ -6,24 +6,17 @@
 //! - Structured tables — opt into out-of-repo sources via `external = true`,
 //!   and support `${VAR}` (process env) and `~` expansion in `host`.
 //!
-//! Both forms are resolved here into a single canonical mount-spec string
-//! (`<absolute-host-path>:<container>[:options]`) before being handed to the
-//! compose / docker-run layer downstream.
-//!
-//! Policy:
-//!
-//! - Without `external = true`, the host source must canonicalise under the
-//!   repo root (preserves the long-standing isolation guarantee).
-//! - With `external = true`, the source may live anywhere on disk. Absolute
-//!   paths are accepted directly; relative paths resolve from the repo root and
-//!   may escape it. The source must still exist (we canonicalise to fail fast
-//!   on misconfigured machines).
-//!
-//! `${VAR}` is the only interpolation form. `$VAR` (no braces) is left
-//! intentionally unsupported to avoid shell-style ambiguity.
+//! Both forms delegate grammar parsing, `${VAR}`/`~` expansion, validation,
+//! and scope-checked bind canonicalization to [`barge_containers::mount_spec`],
+//! mapping failures into [`ContainerPolicyError`].
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::str::FromStr;
 
+pub use barge_containers::mount_spec::{
+    expand_host_path, looks_like_bind_mount_source, parse_mount_parts, BindScope, MountOption,
+    MountSpec, MountSpecError,
+};
 use effigy_manifest::{ManifestContainerHostMount, ManifestContainerHostMountTable};
 
 use crate::ContainerPolicyError;
@@ -56,14 +49,36 @@ fn resolve_legacy_spec(
             "container `{container_name}` has invalid mount `{raw}`; expected `<source>:<target>[:options]`"
         )));
     };
-    let source_path = Path::new(source);
-    if source_path.is_absolute() {
+    if Path::new(source).is_absolute() {
         return Err(ContainerPolicyError::TaskInvocation(format!(
             "container `{container_name}` mount `{raw}` must use a repo-relative source path; declare `external = true` in the structured form to source from outside the repo"
         )));
     }
-    let canonical = canonicalize_under_repo(repo_root, container_name, source, raw)?;
-    Ok(render(&canonical, target, options))
+    let parsed_options = options
+        .map(|raw_opts| {
+            raw_opts
+                .split(',')
+                .map(MountOption::from_str)
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()
+        .map_err(|error| {
+            ContainerPolicyError::TaskInvocation(format!(
+                "container `{container_name}` has invalid mount `{raw}`: {error}"
+            ))
+        })?
+        .unwrap_or_default();
+    let spec = MountSpec::bind(source, target)
+        .and_then(|spec| spec.with_options(parsed_options))
+        .map_err(|error| {
+            ContainerPolicyError::TaskInvocation(format!(
+                "container `{container_name}` has invalid mount `{raw}`: {error}"
+            ))
+        })?;
+    let normalized = spec
+        .normalize_bind_source(repo_root, BindScope::WithinRoot)
+        .map_err(|error| map_bind_error(repo_root, container_name, source, raw, false, error))?;
+    Ok(normalized.to_string())
 }
 
 fn resolve_structured(
@@ -91,166 +106,86 @@ fn resolve_structured(
     })?;
 
     let expanded_path = Path::new(&expanded);
-    let canonical = if table.external {
-        let resolved = if expanded_path.is_absolute() {
-            expanded_path.to_path_buf()
-        } else {
-            repo_root.join(expanded_path)
-        };
-        canonicalize_anywhere(container_name, &resolved, raw_host)?
-    } else {
-        if expanded_path.is_absolute() {
-            return Err(ContainerPolicyError::TaskInvocation(format!(
-                "container `{container_name}` mount `host` value `{raw_host}` resolved to an absolute path `{expanded}`; declare `external = true` to source from outside the repo"
-            )));
-        }
-        canonicalize_under_repo(repo_root, container_name, &expanded, raw_host)?
-    };
-
-    let options = if table.options.is_empty() {
-        None
-    } else {
-        Some(table.options.join(","))
-    };
-    Ok(render(&canonical, target, options.as_deref()))
-}
-
-fn render(canonical: &Path, target: &str, options: Option<&str>) -> String {
-    match options {
-        Some(options) if !options.is_empty() => {
-            format!("{}:{target}:{options}", canonical.display())
-        }
-        _ => format!("{}:{target}", canonical.display()),
+    if !table.external && expanded_path.is_absolute() {
+        return Err(ContainerPolicyError::TaskInvocation(format!(
+            "container `{container_name}` mount `host` value `{raw_host}` resolved to an absolute path `{expanded}`; declare `external = true` to source from outside the repo"
+        )));
     }
+
+    let parsed_options = table
+        .options
+        .iter()
+        .map(|raw_opt| MountOption::from_str(raw_opt))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            ContainerPolicyError::TaskInvocation(format!(
+                "container `{container_name}` mount has invalid option: {error}"
+            ))
+        })?;
+    let spec = MountSpec::bind(&expanded, target)
+        .and_then(|spec| spec.with_options(parsed_options))
+        .map_err(|error| {
+            ContainerPolicyError::TaskInvocation(format!(
+                "container `{container_name}` mount `{raw_host}` is invalid: {error}"
+            ))
+        })?;
+    let scope = if table.external {
+        BindScope::External
+    } else {
+        BindScope::WithinRoot
+    };
+    let normalized = spec
+        .normalize_bind_source(repo_root, scope)
+        .map_err(|error| {
+            map_bind_error(
+                repo_root,
+                container_name,
+                &expanded,
+                raw_host,
+                table.external,
+                error,
+            )
+        })?;
+    Ok(normalized.to_string())
 }
 
-fn canonicalize_under_repo(
+fn map_bind_error(
     repo_root: &Path,
     container_name: &str,
     source: &str,
     raw_for_error: &str,
-) -> Result<PathBuf, ContainerPolicyError> {
-    let canonical_root = repo_root
-        .canonicalize()
-        .map_err(|error| ContainerPolicyError::Read {
+    external: bool,
+    error: MountSpecError,
+) -> ContainerPolicyError {
+    match error {
+        MountSpecError::Io {
+            operation: "canonicalize mount root",
+            source,
+        } => ContainerPolicyError::Read {
             path: repo_root.to_path_buf(),
-            error,
-        })?;
-    let resolved = canonical_root.join(source);
-    let canonical = resolved.canonicalize().map_err(|error| {
-        ContainerPolicyError::TaskInvocation(format!(
-            "container `{container_name}` mount source `{source}` is invalid: {error}"
-        ))
-    })?;
-    if canonical.strip_prefix(&canonical_root).is_err() {
-        return Err(ContainerPolicyError::TaskInvocation(format!(
+            error: source,
+        },
+        MountSpecError::Io { source: io_err, .. } if external => {
+            let resolved = if Path::new(source).is_absolute() {
+                Path::new(source).to_path_buf()
+            } else {
+                repo_root.join(source)
+            };
+            ContainerPolicyError::TaskInvocation(format!(
+                "container `{container_name}` external mount source `{raw_for_error}` (resolved to `{}`) is invalid: {io_err}",
+                resolved.display()
+            ))
+        }
+        MountSpecError::Io { source: io_err, .. } => ContainerPolicyError::TaskInvocation(format!(
+            "container `{container_name}` mount source `{source}` is invalid: {io_err}"
+        )),
+        MountSpecError::EscapesRoot => ContainerPolicyError::TaskInvocation(format!(
             "container `{container_name}` mount `{raw_for_error}` escapes the repo root"
-        )));
+        )),
+        other => ContainerPolicyError::TaskInvocation(format!(
+            "container `{container_name}` mount `{raw_for_error}` is invalid: {other}"
+        )),
     }
-    Ok(canonical)
-}
-
-fn canonicalize_anywhere(
-    container_name: &str,
-    resolved: &Path,
-    raw_for_error: &str,
-) -> Result<PathBuf, ContainerPolicyError> {
-    resolved.canonicalize().map_err(|error| {
-        ContainerPolicyError::TaskInvocation(format!(
-            "container `{container_name}` external mount source `{raw_for_error}` (resolved to `{}`) is invalid: {error}",
-            resolved.display()
-        ))
-    })
-}
-
-/// Expand `${VAR}` references (against process env) and a leading `~`
-/// (against `$HOME`) in a host path. `$VAR` without braces is left as-is
-/// so dollar-bearing path segments don't get reinterpreted.
-pub(crate) fn expand_host_path(raw: &str) -> Result<String, MountInterpolationError> {
-    let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut idx = 0;
-    while idx < bytes.len() {
-        let byte = bytes[idx];
-        if byte == b'$' && idx + 1 < bytes.len() && bytes[idx + 1] == b'{' {
-            let close = raw[idx + 2..]
-                .find('}')
-                .ok_or_else(|| MountInterpolationError::UnterminatedVar(raw.to_owned()))?;
-            let var_name = &raw[idx + 2..idx + 2 + close];
-            if var_name.is_empty() {
-                return Err(MountInterpolationError::EmptyVarName(raw.to_owned()));
-            }
-            let value = std::env::var(var_name)
-                .map_err(|_| MountInterpolationError::MissingVar(var_name.to_owned()))?;
-            out.push_str(&value);
-            idx += 2 + close + 1;
-        } else {
-            out.push(byte as char);
-            idx += 1;
-        }
-    }
-
-    if let Some(rest) = out.strip_prefix('~') {
-        if rest.is_empty() || rest.starts_with('/') {
-            let home = std::env::var("HOME")
-                .map_err(|_| MountInterpolationError::MissingVar("HOME".to_owned()))?;
-            let mut expanded = String::with_capacity(home.len() + rest.len());
-            expanded.push_str(&home);
-            expanded.push_str(rest);
-            return Ok(expanded);
-        }
-    }
-
-    Ok(out)
-}
-
-#[derive(Debug)]
-pub(crate) enum MountInterpolationError {
-    UnterminatedVar(String),
-    EmptyVarName(String),
-    MissingVar(String),
-}
-
-impl std::fmt::Display for MountInterpolationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::UnterminatedVar(raw) => {
-                write!(f, "unterminated `${{...}}` reference in `{raw}`")
-            }
-            Self::EmptyVarName(raw) => write!(f, "empty `${{}}` reference in `{raw}`"),
-            Self::MissingVar(name) => write!(f, "environment variable `{name}` is not set"),
-        }
-    }
-}
-
-impl std::error::Error for MountInterpolationError {}
-
-/// Split one `source:target[:options]` mount string. This is the single
-/// owner of the mount grammar; `compose_rewrite`, `ownership`,
-/// `inline_workspace` and `container_runtime_prep` all project through it.
-/// Empty sources or targets are refused as `None` so callers skip
-/// malformed entries instead of rendering a half-mount.
-pub fn parse_mount_parts(mount: &str) -> Option<(&str, &str, Option<&str>)> {
-    let mut parts = mount.splitn(3, ':');
-    let source = parts.next()?.trim();
-    let target = parts.next()?.trim();
-    if source.is_empty() || target.is_empty() {
-        return None;
-    }
-    let options = parts.next().map(str::trim);
-    Some((source, target, options))
-}
-
-/// True when a mount source names a filesystem path rather than a named
-/// volume: absolute, `./`/`../`-relative, bare `.`/`..`, or containing a
-/// slash. Single owner beside `parse_mount_parts`.
-pub fn looks_like_bind_mount_source(source: &str) -> bool {
-    source.starts_with('/')
-        || source.starts_with("./")
-        || source.starts_with("../")
-        || source == "."
-        || source == ".."
-        || source.contains('/')
 }
 
 /// Resolve every host mount on a container into a `Vec<String>` of
@@ -500,37 +435,6 @@ mod tests {
                 }
             }
             drop(case.keep);
-        }
-    }
-
-    /// `expand_host_path` expands `~` and `${VAR}` and leaves anything else
-    /// alone, refusing a malformed brace rather than guessing.
-    #[test]
-    fn expand_host_path_cases() {
-        let _lock = crate::test_env_lock();
-        let home = std::env::var("HOME").ok();
-        if let Some(home) = &home {
-            assert_eq!(
-                expand_host_path("~/some/sub/path").unwrap(),
-                format!("{home}/some/sub/path")
-            );
-            assert_eq!(expand_host_path("~").unwrap(), *home);
-        }
-        // A bare `$` needs its braces to be a variable.
-        assert_eq!(expand_host_path("/home/$USER/x").unwrap(), "/home/$USER/x");
-        for (raw, empty) in [("${UNCLOSED", false), ("${}", true)] {
-            let error = expand_host_path(raw).expect_err(raw);
-            if empty {
-                assert!(
-                    matches!(error, MountInterpolationError::EmptyVarName(_)),
-                    "{raw}: {error:?}"
-                );
-            } else {
-                assert!(
-                    matches!(error, MountInterpolationError::UnterminatedVar(_)),
-                    "{raw}: {error:?}"
-                );
-            }
         }
     }
 }

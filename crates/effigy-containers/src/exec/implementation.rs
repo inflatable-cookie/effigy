@@ -12,6 +12,10 @@ use super::colima_runtime::{
     run_runtime_command_capture_for_policy_with_absolute_deadline,
     run_runtime_command_capture_for_policy_with_timeout, running_colima_profiles,
 };
+use super::compose_ops::{
+    compose_ps_for_policy, parse_compose_subcommand, run_parsed_compose_via_barge,
+    shutdown_container_with_progress, ParsedComposeSubcommand,
+};
 use super::parse::{
     infer_host_working_dir_from_inspect, parse_running_compose_containers,
     parse_running_container_stats, RunningComposeContainer, RunningComposeContainerProfiled,
@@ -22,18 +26,17 @@ use super::participation::{
 };
 use super::process::{
     run_command_capture_os, run_command_capture_os_with_env,
-    run_command_capture_with_timeout_and_env, run_detached_command_streaming_with_env,
-    run_detached_command_with_env,
+    run_detached_command_streaming_with_env, run_detached_command_with_env,
 };
 
 use crate::{
-    colima::shutdown_compose_commands, compose::compose_invocation_for_repo, BackendId,
-    ContainerBackendDetection, ContainerManager, ContainerManagerError, EffectiveContainerPolicy,
+    compose::compose_invocation_for_repo, BackendId, ContainerBackendDetection, ContainerManager,
+    ContainerManagerError, EffectiveContainerPolicy,
 };
 
 const DOCKER_PS_FORMAT: &str = "{{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.service\"}}\t{{.Label \"com.docker.compose.oneoff\"}}";
 const DOCKER_STATS_FORMAT: &str = "{{ json . }}";
-const CONTAINER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const CONTAINER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPOSE_PS_TIMEOUT: Duration = Duration::from_secs(30);
 /// One bounded retry for the stopped-inclusive project inventory. The read is
 /// a pure observation, so a retry cannot duplicate an effect, and a second
@@ -218,36 +221,25 @@ pub fn capture_compose_ps(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     args: &[OsString],
-    label: &str,
+    _label: &str,
 ) -> Result<String, ContainerExecError> {
-    let output = run_docker_capture(repo_root, policy, args, label)?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    let scope = match parse_compose_subcommand(args) {
+        Some(ParsedComposeSubcommand::Ps { scope }) => scope,
+        _ => barge_containers::compose::PsScope::Running,
+    };
+    let rows = compose_ps_for_policy(repo_root, policy, scope, COMPOSE_PS_TIMEOUT)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| format!("{}\t{}\t{}", row.name, row.service, row.state.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 pub fn shutdown_container(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), ContainerExecError> {
-    for (args, label) in shutdown_compose_commands(policy) {
-        let (program, invocation_args) = compose_invocation_for_repo(repo_root, policy, &args);
-        let rendered_args = invocation_args
-            .iter()
-            .map(|value| value.to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        run_command_capture_with_timeout_and_env(
-            repo_root,
-            program,
-            &rendered_args
-                .iter()
-                .map(|value| value.as_str())
-                .collect::<Vec<_>>(),
-            label,
-            CONTAINER_SHUTDOWN_TIMEOUT,
-            &[],
-        )?;
-    }
-    super::colima_runtime::release_colima_virtiofs_references_after_teardown(repo_root, policy);
-    Ok(())
+    shutdown_container_with_progress(repo_root, policy, false, &mut |_| {})
 }
 
 pub fn run_docker_capture(
@@ -305,6 +297,19 @@ pub fn run_compose_capture_with_env(
     label: &str,
     env: &[(String, OsString)],
 ) -> Result<Output, ContainerExecError> {
+    if let Some(parsed) = parse_compose_subcommand(args) {
+        return run_parsed_compose_via_barge(
+            repo_root,
+            policy,
+            parsed,
+            label,
+            env,
+            None,
+            &mut |_| {},
+            None,
+            None,
+        );
+    }
     let _bringup_guard =
         super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
     let (program, args) = compose_invocation_for_repo(repo_root, policy, args);
@@ -854,6 +859,19 @@ pub fn run_compose_capture_with_env_owner(
     deadline: Instant,
     owner: &mut super::retained::RetainedComposeOwner<'_, '_>,
 ) -> Result<Output, ContainerExecError> {
+    if let Some(parsed) = parse_compose_subcommand(args) {
+        return run_parsed_compose_via_barge(
+            repo_root,
+            policy,
+            parsed,
+            label,
+            env,
+            None,
+            &mut |_| {},
+            Some(deadline),
+            Some(owner),
+        );
+    }
     let _bringup_guard =
         super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
     let (program, args) = compose_invocation_for_repo(repo_root, policy, args);
@@ -911,6 +929,19 @@ pub fn run_compose_invocation_streaming_with_env_owner(
     deadline: Instant,
     owner: &mut super::retained::RetainedComposeOwner<'_, '_>,
 ) -> Result<Output, ContainerExecError> {
+    if let Some(parsed) = parse_compose_subcommand(args) {
+        return run_parsed_compose_via_barge(
+            repo_root,
+            policy,
+            parsed,
+            label,
+            env,
+            stop_requested,
+            on_line,
+            Some(deadline),
+            Some(owner),
+        );
+    }
     let _bringup_guard =
         super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
     if crate::policy::render::vm_interpolation_required(program, env) {
@@ -959,6 +990,19 @@ pub fn run_compose_invocation_streaming_with_env(
     stop_requested: Option<&std::sync::atomic::AtomicBool>,
     on_line: &mut dyn FnMut(&str),
 ) -> Result<Output, ContainerExecError> {
+    if let Some(parsed) = parse_compose_subcommand(args) {
+        return run_parsed_compose_via_barge(
+            repo_root,
+            policy,
+            parsed,
+            label,
+            env,
+            stop_requested,
+            on_line,
+            None,
+            None,
+        );
+    }
     let _bringup_guard =
         super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
     let program = program.to_string_lossy();
@@ -977,7 +1021,7 @@ pub fn run_compose_invocation_streaming_with_env(
         // stale one and retry once.
         Err(error) => {
             if let ContainerExecError::Failure { stdout, stderr, .. } = &error {
-                if take_stale_owned_container(repo_root, policy, stdout, stderr)? {
+                if take_stale_owned_container(repo_root, policy, stdout, stderr, None)? {
                     return run_detached_command_streaming_with_env(
                         repo_root,
                         &program,
@@ -999,19 +1043,33 @@ pub fn run_compose_invocation_streaming_with_env(
 ///
 /// A container that carries another project's `com.docker.compose.project`
 /// label is never touched: its name conflict is reported as it stands.
-fn take_stale_owned_container(
+pub(super) fn take_stale_owned_container(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     stdout: &str,
     stderr: &str,
+    deadline: Option<Instant>,
 ) -> Result<bool, ContainerExecError> {
     let Some(claimed) = name_store_conflict(&format!("{stdout}\n{stderr}")) else {
         return Ok(false);
     };
-    let Ok(observed) =
-        inspect_containers_for_policy(repo_root, policy, std::slice::from_ref(&claimed), None)
-    else {
-        return Ok(false);
+    if let Some(limit) = deadline {
+        super::process::remaining_until_deadline(limit, "runtime inspect")?;
+    }
+    let observed = match inspect_containers_for_policy(
+        repo_root,
+        policy,
+        std::slice::from_ref(&claimed),
+        deadline,
+    ) {
+        Ok(output) => output,
+        Err(error) if super::process::error_is_timeout(&error) => return Err(error),
+        Err(_) => {
+            if let Some(limit) = deadline {
+                super::process::remaining_until_deadline(limit, "runtime inspect")?;
+            }
+            return Ok(false);
+        }
     };
     let project = serde_json::from_slice::<serde_json::Value>(&observed.stdout)
         .ok()
@@ -1028,13 +1086,25 @@ fn take_stale_owned_container(
     // A running container's `rm -f` is a kill the restart manager may undo for
     // `restart: unless-stopped`; stopping first records a user stop, so the
     // removal holds (effigy#376). A stop that finds nothing running is fine.
-    let _ = run_docker_capture(
+    if let Some(limit) = deadline {
+        super::process::remaining_until_deadline(limit, "runtime stop")?;
+    }
+    match capture_runtime_command(
         repo_root,
         policy,
         &[OsString::from("stop"), OsString::from(&claimed)],
         "runtime stop",
-    );
-    let removed = run_docker_capture(
+        Some(CONTAINER_SHUTDOWN_TIMEOUT),
+        deadline,
+    ) {
+        Ok(_) => {}
+        Err(error) if super::process::error_is_timeout(&error) => return Err(error),
+        Err(_) => {}
+    }
+    if let Some(limit) = deadline {
+        super::process::remaining_until_deadline(limit, "runtime rm")?;
+    }
+    let removed = capture_runtime_command(
         repo_root,
         policy,
         &[
@@ -1043,13 +1113,15 @@ fn take_stale_owned_container(
             OsString::from(&claimed),
         ],
         "runtime rm",
+        Some(CONTAINER_SHUTDOWN_TIMEOUT),
+        deadline,
     )?;
     Ok(removed.status.success())
 }
 
 /// The identifier nerdctl names when a create lost to its own name store:
 /// `name "<container>" is already used by ID <id>`.
-fn name_store_conflict(message: &str) -> Option<String> {
+pub(super) fn name_store_conflict(message: &str) -> Option<String> {
     let marker = "is already used by id";
     let start = message.to_ascii_lowercase().find(marker)? + marker.len();
     message[start..]

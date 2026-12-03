@@ -166,7 +166,9 @@ if [ "$1" = compose ]; then
   saw_exec=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      -f|-p) printf 'flag:%s:%s\n' "$1" "$2" >> "$log"; shift 2 ;;
+      -f|--file) printf 'flag:-f:%s\n' "$2" >> "$log"; shift 2 ;;
+      -p|--project-name) printf 'flag:-p:%s\n' "$2" >> "$log"; shift 2 ;;
+      --project-directory|--env-file|--profile) shift 2 ;;
       exec)
         saw_exec=1
         shift

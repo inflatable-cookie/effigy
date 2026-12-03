@@ -1502,15 +1502,17 @@ shared = true
         // Prior behaviour: the seed's activation brings the stopped local
         // stack up. The fake runtime starts nothing, so the seed then fails at
         // readiness, which is the point: it was never refused for sharing.
+        let is_project_up = |line: &str| {
+            line.contains(&format!("-p {} up -d", stack.project_name))
+                || (line.contains(&format!("--project-name {}", stack.project_name))
+                    && (line.contains(" up --detach") || line.contains(" up -d")))
+        };
         assert!(
-            calls.contains(&format!("-p {} up -d", stack.project_name)),
+            calls.lines().any(is_project_up),
             "the seed must activate the stopped local environment: {calls}"
         );
         assert_eq!(
-            calls
-                .lines()
-                .filter(|line| line.contains(&format!("-p {} up -d", stack.project_name)))
-                .count(),
+            calls.lines().filter(|line| is_project_up(line)).count(),
             1,
             "{calls}"
         );

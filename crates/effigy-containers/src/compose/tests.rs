@@ -242,3 +242,54 @@ fn normalize_compose_command_args_wraps_bare_exec_tail() {
         ]
     );
 }
+
+#[test]
+fn compose_for_repo_selects_barge_target_and_keeps_exec_env_out_of_argv() {
+    let _lock = env_lock();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join(".effigy");
+    let colima_home = temp.path().join(".colima");
+    std::fs::create_dir_all(&home).expect("mkdir home");
+    std::fs::create_dir_all(&colima_home).expect("mkdir colima_home");
+    let policy = test_policy(EffectiveComposeSource::Direct);
+
+    with_test_compose_backend(ComposeBackend::Docker, || {
+        effigy_manifest::with_test_user_config_home(&home, || {
+            crate::with_test_effigy_home(&home, || {
+                let _env = effigy_test_support::env::ScopedEnv::set_many(&[(
+                    "EFFIGY_COMPOSE_BACKEND",
+                    "docker".into(),
+                )]);
+                let compose = compose_for_repo(temp.path(), &policy).expect("docker compose");
+                let mut spec = ExecSpec::new("app", vec![OsString::from("env")]);
+                spec.env = std::collections::BTreeMap::from([(
+                    "API_SECRET".to_owned(),
+                    "super-secret-value".to_owned(),
+                )])
+                .into();
+                let invocation = compose
+                    .exec_invocation(&spec, std::time::Duration::from_secs(5))
+                    .expect("exec invocation");
+                let argv: Vec<String> = invocation
+                    .arguments()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect();
+                assert!(
+                    argv.windows(2).any(|pair| pair == ["--env", "API_SECRET"]),
+                    "only key passes through argv: {argv:?}"
+                );
+                assert!(
+                    !argv.iter().any(|arg| arg.contains("super-secret-value")),
+                    "secret value never enters argv: {argv:?}"
+                );
+            });
+        });
+    });
+
+    let _env = effigy_test_support::env::ScopedEnv::set_many(&[
+        ("COLIMA_HOME", colima_home.as_os_str().to_owned()),
+        ("EFFIGY_COMPOSE_BACKEND", "colima".into()),
+    ]);
+    let target = compose_target_for_repo(temp.path(), &policy).expect("colima target");
+    assert!(matches!(target, ComposeTarget::Nerdctl(_)));
+}

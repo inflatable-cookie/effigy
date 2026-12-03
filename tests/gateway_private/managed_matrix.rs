@@ -188,7 +188,12 @@ impl<'a> Case<'a> {
             manifest.push_str(&format!("[containers.{environment}]\ndriver = \"colima\"\nstartup = \"detached\"\nprofile = \"matrix\"\ncompose_file = \"compose.yml\"\nproject_name = \"matrix-{environment}\"\nprimary_service = \"app\"\nworking_dir = {}\n[containers.{environment}.host]\nports = [\"{port}:8080\"]\n[containers.{environment}.dns]\nroutes = [{{ domain = \"{domain}\", tls = false, service = \"app\", port = {port} }}]\n[containers.{environment}.lifecycle]\non_task_exit = \"stop\"\ndetach_timeout_secs = 1\n", toml_quote(&root.display().to_string())));
             let project = format!("matrix-{environment}");
             let mut rows = String::new();
-            for (service, id) in [("app", "a".repeat(64)), ("db", "b".repeat(64))] {
+            let ids = if environment == "stack" {
+                [("app", "a".repeat(64)), ("db", "b".repeat(64))]
+            } else {
+                [("app", "c".repeat(64)), ("db", "d".repeat(64))]
+            };
+            for (service, id) in ids {
                 let name = format!("{project}-{service}-1");
                 let ports = if service == "app" {
                     format!("127.0.0.1:{port}->8080/tcp")
@@ -210,6 +215,8 @@ impl<'a> Case<'a> {
                     proof.to_string(),
                 )
                 .expect("owned proof");
+                fs::write(state.join(format!("inspect-{id}.json")), proof.to_string())
+                    .expect("owned proof by id");
             }
             fs::write(state.join(format!("ps-{project}.txt")), rows).expect("owned inventory");
         }
@@ -1110,7 +1117,10 @@ if op=='exec':
  if args[-1].startswith('alive()'): sys.exit(subprocess.call(['sh','-c',args[-1]]))
  sys.exit(0)
 if op=='inspect':
- proof=json.loads((state/('inspect-'+args[-1]+'.json')).read_text());project=proof[0]['Config']['Labels']['com.docker.compose.project']
+ inspect_file=state/('inspect-'+args[-1]+'.json')
+ if not inspect_file.exists(): sys.exit(1)
+ proof=json.loads(inspect_file.read_text());project=proof[0]['Config']['Labels']['com.docker.compose.project']
+ if not (state/('active-'+project)).exists(): sys.exit(1)
  if (state/('stopped-'+project)).exists(): proof[0]['State']={'Status':'exited','Running':False}
  print(json.dumps(proof));sys.exit(0)
 if op=='ps':
@@ -1125,7 +1135,9 @@ if op=='ps':
   if (service and service!=svc) or ((state/('missing-'+project)).exists() and svc=='app'): continue
   if stopped: status='Exited (1)'
   proof=json.loads((state/('inspect-'+name+'.json')).read_text())[0];labels=proof['Config']['Labels']
-  if '{{.ID}}' in fmt:
+  if fmt=='{{.ID}}':
+   values=[proof['Id']]
+  elif '{{.ID}}' in fmt:
    values=[proof['Id'],status,oneoff,'',labels['com.effigy.checkout'],''] if '{{.Status}}' in fmt else [proof['Id'],proj,'',labels['com.effigy.checkout'],'']
   else: values=[name,status,ports,proj,wd,svc,oneoff]
   print('\t'.join(values))

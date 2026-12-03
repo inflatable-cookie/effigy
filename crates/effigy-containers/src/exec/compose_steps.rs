@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use super::compose_progress::ComposeStepEvent;
+use super::compose_progress::{ComposeStepEvent, ComposeStepEventExt, ProgressKind};
 use effigy_ui::steps::{ProgressSource, Step};
 
 /// A step that remembers when it started and whether it has ended.
@@ -153,11 +153,11 @@ impl ComposeSteps {
 
     fn key(&self, event: &ComposeStepEvent) -> String {
         let service = event.service(&self.project);
-        match event {
-            ComposeStepEvent::Pulling { .. } | ComposeStepEvent::Pulled { .. } => {
+        match event.kind {
+            ProgressKind::EnsuringImage | ProgressKind::Pulling | ProgressKind::Pulled => {
                 format!("image:{service}")
             }
-            ComposeStepEvent::Building { .. } | ComposeStepEvent::Built { .. } => {
+            ProgressKind::Building | ProgressKind::Built => {
                 format!("build:{service}")
             }
             _ => format!("container:{service}"),
