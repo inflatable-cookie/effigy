@@ -95,7 +95,7 @@ Remaining compatibility and Barge adapter boundaries:
 
 - `effigy-containers::backend` re-exports `barge_containers::backend::{BackendId, DockerTarget, EngineAbsence, EngineCapabilities, EngineKind}` and `barge_containers::{Docker, Nerdctl}`, while keeping Effigy's store-backed `exact_backend`, `runtime_endpoint`, and `global_endpoint` policy resolution
 - `effigy-containers::mount_spec`, `exec::engine`, and `exec::parse` delegate mount parsing/canonicalization, `EngineAbsence`, and `ps`/`stats`/`inspect` decoding to `barge_containers::{mount_spec, backend, parse}` while keeping Effigy's error mapping and `RunningComposeContainer` / `InspectedContainerIdentity` adapter surface
-- `effigy-containers::compose` re-exports `barge_containers::compose` (`ComposeTarget`, `Compose`, `ComposeSpec`, `ProgressEvent`, `parse_progress`, `ComposeContainer`, `PsScope`) and provides `compose_target_for_repo`, `compose_spec_for_repo`, `compose_for_repo`, and `compose_fileless_for_repo`. Compose execution (`up`, `kill`, `down`, `ps`, captured `logs`, attached-session `logs_invocation`, `exec`, and `stop_exec_group`) across `effigy-containers::exec`, `effigy-runtime`, and runner lifecycle/teardown paths delegates to `barge_containers::compose::Compose`, keeping `ComposeBackend`, `resolve_compose_backend()`, and `compose_args()`/`compose_invocation_for_repo()` only for interactive transport/shell and remaining compatibility callers (with Phase 5B runtime/environment/lease internals deferred)
+- `effigy-containers::compose` re-exports `barge_containers::compose` (`ComposeTarget`, `Compose`, `ComposeSpec`, `ProgressEvent`, `parse_progress`, `ComposeContainer`, `PsScope`) and provides `compose_target_for_repo`, `compose_spec_for_repo`, `compose_for_repo`, and `compose_fileless_for_repo`. Compose execution (`up`, `kill`, `down`, `ps`, captured `logs`, attached-session `logs_invocation`, `exec`, and `stop_exec_group`) across `effigy-containers::exec`, `effigy-runtime`, and runner lifecycle/teardown paths delegates to `barge_containers::compose::Compose`, keeping `ComposeBackend`, `resolve_compose_backend()`, and `compose_args()`/`compose_invocation_for_repo()` only for interactive transport/shell and remaining compatibility callers
 - `effigy-containers::exec::compose_progress` and `exec::compose_steps` delegate progress parsing to `barge_containers::compose::parse_progress` while keeping Effigy's `effigy_ui::steps` live progress formatting
 - `effigy-containers::exec::managed_stop` delegates exec-group teardown (`stop_exec_group`) to `barge_containers::compose::Compose` after Effigy `OwnershipContext` verification (whole-project container-preserving `Compose::stop_managed` is not invoked in Phase 5A because Effigy teardown removes containers via `kill`/`down` and peer data handover targets service subsets)
 - `effigy-containers::health` delegates TCP/HTTP probes and budgeted waits to `barge_containers::health` (`run_probe`, `wait_until_ready`, `wait_until_ready_with`), preserving HTTP virtual-host `Host` headers (`with_host_header`), supplying all resolved address candidates (`with_fallback_host`), and re-resolving hostnames per attempt while `health::readiness` retains Compose-inspect per-service readiness diagnostics
@@ -113,6 +113,12 @@ Remaining compatibility and Barge adapter boundaries:
   path-scoped in `scripts/check-runtime-container-drift.rhai` and are owned by
   the [package map](../architecture/010-package-map.md) and
   [contract 015](015-runtime-operation-pipeline-contract.md)
+
+Phase 5B completes the generic substrate cutover: Barge owns Colima lifecycle,
+engine and Compose adapters, health probes, lease coordination, and scope and
+label primitives. Effigy retains Contract 052 environment custody, pinned
+`DirFd` store-gated record and lease publication, checkout retirement, policy,
+workspace provisioning, DNS, gateway, secrets, data seeding, and CLI.
 
 Lease acquisition and sweeps delegate to `barge_containers::leases` through
 Effigy's runtime adapter. Effigy preserves its sweep-lock directory and gated

@@ -34,22 +34,24 @@ fn apply_runtime_scope_labels(
     project_name: &str,
     checkout: &Path,
 ) -> Result<(), ContainerPolicyError> {
-    let checkout_label = checkout.display().to_string();
+    let labels = crate::runtime::scope::labels(project_name, checkout, token).map_err(|error| {
+        ContainerPolicyError::TaskInvocation(format!("invalid runtime scope: {error}"))
+    })?;
+    let labels =
+        [CHECKOUT_LABEL, SCOPE_LABEL, MANAGED_LABEL, PROJECT_LABEL].map(|key| (key, &labels[key]));
     for service in document.services.values_mut() {
-        upsert_yaml_label(&mut service.extra, CHECKOUT_LABEL, &checkout_label);
-        upsert_yaml_label(&mut service.extra, SCOPE_LABEL, token);
-        upsert_yaml_label(&mut service.extra, MANAGED_LABEL, "true");
-        upsert_yaml_label(&mut service.extra, PROJECT_LABEL, project_name);
+        for (key, value) in &labels {
+            upsert_yaml_label(&mut service.extra, key, value);
+        }
     }
     if let Some(YamlValue::Mapping(volumes)) = document.extra.get_mut("volumes") {
         for volume in volumes.values_mut() {
             let YamlValue::Mapping(volume_map) = volume else {
                 continue;
             };
-            upsert_mapping_label(volume_map, CHECKOUT_LABEL, &checkout_label);
-            upsert_mapping_label(volume_map, SCOPE_LABEL, token);
-            upsert_mapping_label(volume_map, MANAGED_LABEL, "true");
-            upsert_mapping_label(volume_map, PROJECT_LABEL, project_name);
+            for (key, value) in &labels {
+                upsert_mapping_label(volume_map, key, value);
+            }
         }
     }
     let networks = document
@@ -61,10 +63,9 @@ fn apply_runtime_scope_labels(
             .entry(YamlValue::String("default".to_owned()))
             .or_insert_with(|| YamlValue::Mapping(serde_yaml::Mapping::new()));
         if let YamlValue::Mapping(network_map) = default_network {
-            upsert_mapping_label(network_map, CHECKOUT_LABEL, &checkout_label);
-            upsert_mapping_label(network_map, SCOPE_LABEL, token);
-            upsert_mapping_label(network_map, MANAGED_LABEL, "true");
-            upsert_mapping_label(network_map, PROJECT_LABEL, project_name);
+            for (key, value) in &labels {
+                upsert_mapping_label(network_map, key, value);
+            }
         }
     }
     Ok(())

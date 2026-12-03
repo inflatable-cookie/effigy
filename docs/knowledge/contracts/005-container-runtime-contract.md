@@ -2903,7 +2903,14 @@ builder apply nothing: their containers stay, labelled with the returned ID,
 and the live `(profile, project)` lease keeps the orphan sweep off them. A live
 lease keeps its ID on every re-acquire.
 
-## Barge Phase 5A backend, compose, mount/parse, and health delegation
+## Barge container substrate delegation
+
+Phase 5B completes the substrate boundary: Barge owns Colima lifecycle,
+Docker, nerdctl and Podman adapters, Compose operations and progress, health
+probes, lease waits and sweeps, and scope and label primitives. Effigy owns
+Contract 052 environment custody, pinned `DirFd` store-gated record and lease
+publication, checkout retirement, policy, workspace provisioning, DNS, gateway,
+secrets, data seeding, and CLI. Existing scope labels use `com.effigy`.
 
 Pinned `barge-containers` owns the engine-level container primitives underneath
 Effigy's policy, workspace, kernel-custody, gateway, data, secrets, and CLI
