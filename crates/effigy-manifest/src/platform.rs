@@ -7,7 +7,7 @@ use barge::run::{PlatformConstraint, PlatformRequirement};
 ///
 /// Barge parses the full requirement, while its `Display` implementation is
 /// currently on `PlatformConstraint`. This wrapper keeps need suffixes when
-/// producing the canonical `OXIDE_PLATFORM` value.
+/// formatting the canonical platform constraint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ManifestTaskPlatform(PlatformRequirement);
 

@@ -316,13 +316,10 @@ fn run_deferred_request_with_binding(
                 &command,
                 container_secret_runtime_env_path(&policy),
             );
-            let rendered_command = match crate::runner::task_engine::platform_override() {
-                Some(Some(value)) => format!(
-                    "export OXIDE_PLATFORM={}; {rendered_command}",
-                    shell_quote(&value)
-                ),
-                Some(None) => format!("unset OXIDE_PLATFORM; {rendered_command}"),
-                None => rendered_command,
+            let rendered_command = if crate::runner::task_engine::platform_override().is_some() {
+                format!("unset OXIDE_PLATFORM; {rendered_command}")
+            } else {
+                rendered_command
             };
             validate_running_container_runtime_match(&deferral.working_dir, &policy)?;
             let session_context = current_runtime_session_context();

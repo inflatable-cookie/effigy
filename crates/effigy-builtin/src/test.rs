@@ -121,9 +121,15 @@ pub(super) fn try_run_builtin_test(
     }
     let max_parallel = planning::builtin_test_max_parallel(catalogs, resolved_root);
     // The TUI spawns its own processes, so it cannot put suites behind the
-    // caller's process custody. A caller that owns host suites runs them
-    // through that custody instead, and streams their output.
-    let should_tui = (!ports.custody_holds_host_suites() || ports.has_test_tui_source())
+    // caller's process custody or dispatch non-local suites through Barge.
+    // A caller that owns host suites runs them through that custody instead.
+    let has_non_local_host_suite = runnable.iter().any(|suite| {
+        execution::runs_on_host(suite)
+            && !effigy_manifest::ManifestTaskPlatform::parse(&suite.platform)
+                .is_ok_and(|platform| platform.is_local())
+    });
+    let should_tui = !has_non_local_host_suite
+        && (!ports.custody_holds_host_suites() || ports.has_test_tui_source())
         && execution::should_run_builtin_test_tui(flags.tui, runnable.len(), flags.output_json);
     // The noninteractive path has no operator session to stop, so only the
     // interactive one can contribute the session-level cancellation fact.
@@ -173,6 +179,11 @@ fn check_js_hydration(
 ) -> Result<(), BuiltinError> {
     let mut missing = Vec::new();
     for suite in runnable {
+        let is_local = effigy_manifest::ManifestTaskPlatform::parse(&suite.platform)
+            .is_ok_and(|platform| platform.is_local());
+        if !is_local && execution::runs_on_host(suite) {
+            continue;
+        }
         if !suite.command.contains("bun ")
             || !suite.root.join("package.json").is_file()
             || suite

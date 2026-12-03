@@ -126,7 +126,7 @@ fn suite_effigy_for(
 
 /// Whether this suite runs as a host process of the calling run: a host-scoped
 /// target that is not already a nested invocation inside someone else's scope.
-pub(super) fn runs_on_host(suite: &BuiltinTestRunnable) -> bool {
+pub(in crate::test) fn runs_on_host(suite: &BuiltinTestRunnable) -> bool {
     matches!(suite.runtime, BuiltinTargetRuntime::Host) && !suite.nested_invocation
 }
 
@@ -137,7 +137,7 @@ pub(super) fn render_suite_execution_command(
     ports: &dyn BuiltinRuntimePorts,
     suite: &BuiltinTestRunnable,
 ) -> Result<String, BuiltinError> {
-    let wrapped = render_wrapped_suite_command(suite);
+    let wrapped = render_wrapped_suite_command(suite, true);
     let lifecycle = lifecycle_execution_command_from_parts(
         &wrapped,
         suite.setup_command.as_deref(),
@@ -150,6 +150,18 @@ pub(super) fn render_suite_execution_command(
         suite.nested_invocation,
         &suite.root,
         &suite_platform_command(&lifecycle, &suite.platform),
+    )
+}
+
+/// One remote-eligible host suite lifecycle command without host Cargo env
+/// wrapping, `unset OXIDE_PLATFORM`, or host process sweep wrappers.
+pub(super) fn render_remote_suite_command(suite: &BuiltinTestRunnable) -> String {
+    let wrapped = render_wrapped_suite_command(suite, false);
+    lifecycle_execution_command_from_parts(
+        &wrapped,
+        suite.setup_command.as_deref(),
+        suite.teardown_command.as_deref(),
+        suite.teardown_policy,
     )
 }
 
@@ -232,34 +244,29 @@ fn indent_block(block: &str) -> String {
     indented
 }
 
-fn render_wrapped_suite_command(suite: &BuiltinTestRunnable) -> String {
+fn render_wrapped_suite_command(suite: &BuiltinTestRunnable, include_cargo_env: bool) -> String {
     let mut env = suite.env.clone();
     env.remove("OXIDE_PLATFORM");
-    wrap_command_with_env(
+    let command = if include_cargo_env {
         cargo_env::maybe_wrap_with_cargo_env(
             suite.command.clone(),
             &suite.cargo_env,
             suite.cargo_env_match,
             &suite.root,
-        ),
-        &env,
-        &suite.root,
-    )
+        )
+    } else {
+        suite.command.clone()
+    };
+    wrap_command_with_env(command, &env, &suite.root)
 }
 
-/// Carry platform placement into suite shells, including worker and TUI spawns.
+/// Clear inherited `OXIDE_PLATFORM` when a suite runs locally on the host or
+/// inside a container target so local `oxide` uses the local pool without
+/// double-placement. Non-local placement goes through Barge v2 instead.
 pub(super) fn suite_platform_command(command: &str, platform: &str) -> String {
-    if effigy_manifest::ManifestTaskPlatform::parse(platform)
-        .expect("suite platform was validated")
-        .is_local()
-    {
-        format!("unset OXIDE_PLATFORM; {command}")
-    } else {
-        format!(
-            "export OXIDE_PLATFORM={}; {command}",
-            effigy_core::shell::shell_quote(platform)
-        )
-    }
+    let _ = effigy_manifest::ManifestTaskPlatform::parse(platform)
+        .expect("suite platform was validated");
+    format!("unset OXIDE_PLATFORM; {command}")
 }
 
 #[cfg(test)]

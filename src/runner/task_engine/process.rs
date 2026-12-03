@@ -670,6 +670,12 @@ pub(in crate::runner) fn environment(
     // A declared override cannot hand session access back to a workload
     // either: the route is Effigy's own descriptor, not a name.
     env.retain(|key, _| !crate::runner::secret_session::is_session_access_key(key));
+    // When Effigy executes locally (whether `platform = "local"` or Barge
+    // placement chose this host), clear any inherited `OXIDE_PLATFORM` so
+    // host `oxide` uses the local pool without double-placement.
+    if super::spawn_env::platform_override().is_some() {
+        env.remove(std::ffi::OsStr::new("OXIDE_PLATFORM"));
+    }
     Ok(env)
 }
 

@@ -231,7 +231,7 @@ fn a_host_suite_runs_in_the_caller_runs_scratch_directory() {
 }
 
 #[test]
-fn each_suite_and_its_lifecycle_gets_its_own_platform() {
+fn local_suite_execution_clears_inherited_oxide_platform_for_setup_run_and_teardown() {
     let fixture = tempfile::tempdir().expect("fixture");
     let scratch = tempfile::tempdir().expect("scratch");
     let linux_seen = fixture.path().join("linux-platform.txt");
@@ -276,13 +276,45 @@ fn each_suite_and_its_lifecycle_gets_its_own_platform() {
     assert!(results.iter().all(BuiltinTestExecResult::success));
     assert_eq!(
         std::fs::read_to_string(&linux_seen).expect("linux platform observations"),
-        "linux-x86_64\nlinux-x86_64\nlinux-x86_64\n",
-        "setup, run, and teardown share the suite's placement"
+        "unset\nunset\nunset\n",
+        "local execution clears OXIDE_PLATFORM across setup, run, and teardown even for non-local suite specs"
     );
     assert_eq!(
         std::fs::read_to_string(&local_seen).expect("local platform observation"),
         "unset\nunset\nunset\n",
         "a suffixed local requirement clears inherited or suite-declared placement for setup, run, and teardown"
+    );
+}
+
+#[test]
+fn remote_suite_command_preserves_lifecycle_without_host_wrappers() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let mut runnable = suite(
+        fixture.path(),
+        "oxide nextest run",
+        BuiltinTargetRuntime::Host,
+    );
+    runnable.platform = "linux-x86_64".to_owned();
+    runnable
+        .cargo_env
+        .insert("CARGO_HOME".to_owned(), "/host/cargo".to_owned());
+    runnable
+        .env
+        .insert("FROM_SUITE".to_owned(), "kept".to_owned());
+    runnable.setup_command = Some("printf setup".to_owned());
+    runnable.teardown_command = Some("printf teardown".to_owned());
+
+    let remote_cmd = super::command::render_remote_suite_command(&runnable);
+    assert!(remote_cmd.contains("printf setup"));
+    assert!(remote_cmd.contains("oxide nextest run"));
+    assert!(remote_cmd.contains("printf teardown"));
+    assert!(
+        !remote_cmd.contains("/host/cargo"),
+        "remote suite command must not bake host cargo_env paths: {remote_cmd}"
+    );
+    assert!(
+        !remote_cmd.contains("OXIDE_PLATFORM"),
+        "remote suite command must not carry OXIDE_PLATFORM: {remote_cmd}"
     );
 }
 

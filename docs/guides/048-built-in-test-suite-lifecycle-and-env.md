@@ -170,9 +170,10 @@ Configured suites now report lifecycle and placement metadata such as:
 
 This makes managed suites inspectable from CLI output instead of requiring users to read `effigy.toml`.
 
-The selected platform applies to setup, the suite command, and teardown. A
-suite with `platform = "local"`, or with no platform after defaults resolve,
-clears inherited `OXIDE_PLATFORM` for its own execution.
+The selected platform applies to setup, the suite command, and teardown. Non-local
+suites dispatch through Barge v2 when run targets are configured; when a suite
+runs locally (either `platform = "local"` or Barge placement chose the local
+host), Effigy clears any inherited `OXIDE_PLATFORM` for its execution.
 
 ## 8) Failure Patterns
 

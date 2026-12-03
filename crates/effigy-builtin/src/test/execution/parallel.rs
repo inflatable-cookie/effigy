@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use effigy_core::shell::with_local_node_bin_path;
 
 use super::command::{
-    begin_sweep, finish_sweep, render_suite_execution_command, runs_on_host, suite_host_env,
+    begin_sweep, finish_sweep, render_remote_suite_command, render_suite_execution_command,
+    runs_on_host, suite_host_env,
 };
-use crate::ports::BuiltinTestChildEvidence;
+use crate::ports::{BuiltinTestChildEvidence, HostSuiteRun};
 use crate::test::planning::BuiltinTestRunnable;
 use crate::test::{BuiltinError, BuiltinTestExecResult, BuiltinTestOutcome};
 use crate::{BuiltinRuntimePorts, HostSuiteCustody};
@@ -72,6 +73,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
         .into_iter()
         .map(|job| {
             let routed_command = render_suite_execution_command(ports, &job)?;
+            let remote_command = render_remote_suite_command(&job);
             let host = runs_on_host(&job);
             let execution_command = match &sweep {
                 Some(sweep) if host => sweep.command(&routed_command),
@@ -94,6 +96,9 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                 job.runner,
                 job.command,
                 execution_command,
+                remote_command,
+                job.platform,
+                job.env,
                 host,
                 custody,
             ))
@@ -105,6 +110,9 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                 String,
                 String,
                 String,
+                String,
+                String,
+                std::collections::BTreeMap<String, String>,
                 bool,
                 Option<Box<dyn HostSuiteCustody>>,
             )>,
@@ -132,7 +140,18 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                         let mut queue = queue_ref.lock().expect("test queue lock poisoned");
                         queue.pop_front()
                     };
-                    let Some((name, root, runner, command, execution_command, host, custody)) = job
+                    let Some((
+                        name,
+                        root,
+                        runner,
+                        command,
+                        execution_command,
+                        remote_command,
+                        platform,
+                        suite_env,
+                        host,
+                        custody,
+                    )) = job
                     else {
                         break;
                     };
@@ -142,26 +161,31 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                         0
                     };
                     if let Some(mut custody) = custody {
-                        // The suite stays in this run's process group, so
-                        // custody still settles it.
-                        let suite =
-                            match custody.run(&execution_command, &root, &host_env, capture_output)
-                            {
-                                Ok(suite) => suite,
-                                Err(error) => {
-                                    // The attempt never reported: close its run as
-                                    // a failed attempt before the outer run
-                                    // concludes.
-                                    custody.settle(&crate::HostSuiteOutcome {
-                                        code: None,
-                                        stopped: false,
-                                    });
-                                    return Err(BuiltinError::TaskCommandLaunch {
-                                        command: execution_command.clone(),
-                                        error: std::io::Error::other(error.to_string()),
-                                    });
-                                }
-                            };
+                        // The suite stays in this run's process group when
+                        // running locally, or dispatches via Barge v2 when its
+                        // resolved platform selects a remote target.
+                        let suite = match custody.run_suite(HostSuiteRun {
+                            command: &remote_command,
+                            host_command: &execution_command,
+                            cwd: &root,
+                            platform: &platform,
+                            remote_eligible: host,
+                            suite_env: &suite_env,
+                            host_env: &host_env,
+                            capture: capture_output,
+                        }) {
+                            Ok(suite) => suite,
+                            Err(error) => {
+                                // The attempt never reported: close its run as
+                                // a failed attempt before the outer run
+                                // concludes.
+                                custody.settle(&crate::HostSuiteOutcome {
+                                    code: None,
+                                    stopped: false,
+                                });
+                                return Err(error);
+                            }
+                        };
                         // The attempt's own outcome is recorded and its whole
                         // process group stopped here, before the run that owns
                         // the scratch directory concludes. The record is what
