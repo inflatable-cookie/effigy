@@ -1642,6 +1642,10 @@ fn map_engine_absence_failure(
             "Docker daemon is not running".to_owned(),
             "start Docker Desktop or the Docker daemon, then retry".to_owned(),
         ),
+        other => (
+            format!("{other} is not running"),
+            "start the container runtime, then retry".to_owned(),
+        ),
     };
     let mut message = format!("{headline}\ncommand: `{command}`");
     effigy_ui::human::push_non_empty_streams(&mut message, stdout, stderr);

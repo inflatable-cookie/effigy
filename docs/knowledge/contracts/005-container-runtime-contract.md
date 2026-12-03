@@ -2902,3 +2902,32 @@ and recreates the services, keeping volumes. An exec and a reused release
 builder apply nothing: their containers stay, labelled with the returned ID,
 and the live `(profile, project)` lease keeps the orphan sweep off them. A live
 lease keeps its ID on every re-acquire.
+
+## Barge Phase 5A backend, compose, mount/parse, and health delegation
+
+Pinned `barge-containers` owns the engine-level container primitives underneath
+Effigy's policy, workspace, kernel-custody, gateway, data, secrets, and CLI
+surfaces:
+
+- **Backend, engine, mount spec, and parsers (`barge_containers::{backend, docker, nerdctl, mount_spec, parse}`):**
+  `BackendId`, `EngineCapabilities`, `EngineAbsence`, `Docker`, `Nerdctl`
+  (including the `nerdctl/mounts` v2.3.1 label-size estimator), `MountSpec`
+  parsing/`${VAR}`/`~` expansion/scope normalization, and container
+  `ps`/`stats`/`inspect` decoders. Effigy's `backend`, `mount_spec`,
+  `exec::engine`, and `exec::parse` modules remain thin adapters mapping into
+  `ContainerPolicyError` and `ContainerExecError` (and adding Effigy's
+  manifest-marker fallback for `infer_host_working_dir_from_inspect`).
+- **Compose execution, progress, and managed exec-group stop (`barge_containers::compose`):**
+  `ComposeTarget` (`Docker`/`Nerdctl`), `Compose` `up`/`down`/`ps`/`logs`/`exec`,
+  `ProgressEvent`/`parse_progress`, `ComposeContainer`/`PsScope`, and
+  `ManagedStop`/`StopOutcome`/`stop_exec_group`. Effigy preserves K12
+  secret-free env handling (`--env` key-only argv, private stdin/relay, and
+  retained kernel custody for value-bearing VM interpolation), its
+  `effigy_ui::steps` live-step labels (`ComposeSteps`, `ComposeStepEventExt`),
+  and `OwnershipContext` verification before exec-group teardown.
+- **Health and readiness probes (`barge_containers::health`):** TCP, HTTP, and
+  exec probes and budgeted readiness waits (`run_probe`, `wait_until_ready`).
+  Barge accepts IP literals and `localhost` only so attempt teardown is exact;
+  Effigy's `health` adapter resolves other hostnames beforehand while retaining
+  Effigy's `effigy_ui::steps` frames and Compose-inspect per-service readiness
+  diagnostics (`health::readiness`).

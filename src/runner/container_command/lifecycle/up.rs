@@ -23,7 +23,7 @@ use crate::runner::environment;
 use effigy_containers::environment::{BackendError, Retention};
 use effigy_containers::exec::{
     parse_compose_step_event, run_compose_invocation_streaming_with_env_owner,
-    ColimaProfileBringupGuard, RetainedComposeOwner,
+    ColimaProfileBringupGuard, ComposeStepEventExt, RetainedComposeOwner,
 };
 use effigy_containers::{
     ContainerAction, ContainerComposeInvocationPlan, EffectiveAttachMode, EffectiveContainerPolicy,

@@ -1259,7 +1259,10 @@ fn parse_runtime_port_binding_range_uses_typed_route_shape_error() {
     match error {
         RunnerError::GatewayRouteShape { phase, detail } => {
             assert_eq!(phase, "validation");
-            assert!(detail.contains("missing a published-port segment"));
+            assert!(
+                detail.contains("published-port"),
+                "unexpected detail: {detail}"
+            );
         }
         other => panic!("unexpected error variant: {other}"),
     }

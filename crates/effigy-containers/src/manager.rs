@@ -2,35 +2,8 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(transparent)]
-pub struct BackendId(String);
-
-impl BackendId {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn docker_compose() -> Self {
-        Self::new("docker-compose")
-    }
-
-    pub fn colima_nerdctl() -> Self {
-        Self::new("colima-nerdctl")
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for BackendId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+pub use barge_containers::BackendId;
+use barge_containers::EngineKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ContainerInterruptPolicy {
@@ -249,6 +222,17 @@ pub struct ContainerBackendCapabilities {
     pub can_stream_logs: bool,
 }
 
+impl From<barge_containers::EngineCapabilities> for ContainerBackendCapabilities {
+    fn from(caps: barge_containers::EngineCapabilities) -> Self {
+        Self {
+            can_attach: caps.can_attach,
+            can_repair_runtime: caps.can_repair_runtime,
+            can_copy: caps.can_copy,
+            can_stream_logs: caps.can_stream_logs,
+        }
+    }
+}
+
 pub trait ContainerBackend: Send + Sync {
     fn id(&self) -> BackendId;
     fn capabilities(&self) -> ContainerBackendCapabilities;
@@ -269,12 +253,7 @@ impl ContainerBackend for DockerComposeBackend {
     }
 
     fn capabilities(&self) -> ContainerBackendCapabilities {
-        ContainerBackendCapabilities {
-            can_attach: true,
-            can_repair_runtime: false,
-            can_copy: true,
-            can_stream_logs: true,
-        }
+        EngineKind::Docker.capabilities().into()
     }
 
     fn compose_process_invocation(
@@ -295,12 +274,7 @@ impl ContainerBackend for ColimaNerdctlBackend {
     }
 
     fn capabilities(&self) -> ContainerBackendCapabilities {
-        ContainerBackendCapabilities {
-            can_attach: true,
-            can_repair_runtime: true,
-            can_copy: true,
-            can_stream_logs: true,
-        }
+        EngineKind::ColimaNerdctl.capabilities().into()
     }
 
     fn compose_process_invocation(

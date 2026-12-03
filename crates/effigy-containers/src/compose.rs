@@ -1,4 +1,4 @@
-//! Docker Compose backend resolution and command building.
+//! Docker Compose backend resolution, command building, and Barge compose delegation.
 //!
 //! Extracted from `src/runner/container_command.rs` — these are
 //! container-domain decisions about how to invoke Docker/Colima,
@@ -7,14 +7,21 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use crate::EffectiveContainerPolicy;
+pub use barge_containers::compose::{
+    parse_progress, Compose, ComposeContainer, ComposePort, ComposeSpec, ComposeTarget,
+    DownOptions, ExecSpec, LogsOptions, ManagedStop, ProgressEvent, ProgressKind, PsScope,
+    PullPolicy, StopOutcome, UpOptions,
+};
+use barge_containers::{Docker, DockerTarget, Nerdctl};
+use effigy_kernel::observe::Observed;
+use effigy_manifest::{
+    ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
+};
 
+use crate::EffectiveContainerPolicy;
 use crate::{
     resolve_host_cli_program as manager_resolve_host_cli_program, BackendId,
     ContainerBackendDetection, ContainerManager,
-};
-use effigy_manifest::{
-    ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
 };
 
 /// The backend used to run Docker Compose commands.
@@ -185,6 +192,57 @@ pub fn on_task_exit_label(mode: ManifestContainerOnTaskExit) -> &'static str {
 
 pub fn resolve_host_cli_program(program: &str) -> OsString {
     manager_resolve_host_cli_program(program)
+}
+
+/// Build a Barge [`ComposeTarget`] for `policy` using Effigy's resolved backend
+/// and recorded Docker target or Colima handle.
+pub fn compose_target_for_repo(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<ComposeTarget, String> {
+    let exact = crate::backend::exact_backend(repo_root, &policy.name, policy.driver);
+    if exact.id == BackendId::docker_compose() {
+        let mut docker = Docker::new().with_program(resolve_host_cli_program("docker"));
+        if let Observed::Verified(Some(record), _) =
+            crate::policy::render::recorded_backend(repo_root, &policy.name)
+        {
+            if record.engine == BackendId::docker_compose().as_str()
+                && !record.context.trim().is_empty()
+            {
+                docker = docker.with_target(DockerTarget::parse(&record.context));
+            }
+        }
+        return Ok(ComposeTarget::from(docker));
+    }
+    let colima = crate::colima::colima_handle()?;
+    Nerdctl::colima(colima, &policy.profile)
+        .map(ComposeTarget::from)
+        .map_err(|error| error.to_string())
+}
+
+/// Build a Barge [`ComposeSpec`] for `policy`.
+pub fn compose_spec_for_repo(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<ComposeSpec, String> {
+    let target = compose_target_for_repo(repo_root, policy)?;
+    let mut spec = ComposeSpec::new(target, &policy.project_name, policy.compose_files.clone());
+    if policy.render.is_some() {
+        spec.working_dir = policy
+            .compose_files
+            .first()
+            .and_then(|file| file.parent())
+            .map(Path::to_path_buf);
+    }
+    Ok(spec)
+}
+
+/// Build a validated Barge [`Compose`] handle for `policy`.
+pub fn compose_for_repo(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<Compose, String> {
+    Compose::new(compose_spec_for_repo(repo_root, policy)?).map_err(|error| error.to_string())
 }
 
 fn colima_nerdctl_args(policy: &EffectiveContainerPolicy, args: &[OsString]) -> Vec<OsString> {

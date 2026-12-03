@@ -346,9 +346,10 @@ fn activation_frames_name_the_compose_call_and_the_last_runtime_line() {
             "starting the `web` stack; waiting for docker compose up to return for stack `web`; 12s elapsed"
         );
     // The runtime's own line, mapped through the same label production uses.
-    let started = effigy_containers::exec::ComposeStepEvent::Starting {
-        subject: "demo-web-1".to_owned(),
-    };
+    use effigy_containers::exec::ComposeStepEventExt as _;
+    let started =
+        effigy_containers::exec::parse_compose_step_event("Container demo-web-1 Starting")
+            .expect("parse compose step");
     progress.event(started.label("demo"));
     // The event never replaces the call still awaited: the frame
     // keeps `docker compose up` and the elapsed wait.

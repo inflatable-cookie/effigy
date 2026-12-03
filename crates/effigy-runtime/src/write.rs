@@ -369,6 +369,7 @@ where
 /// or a runtime: each recognised line replaces the transition's sub-step,
 /// and an unrecognised line leaves the transition's own sub-step alone.
 fn shutdown_sub_step(project: &str, line: &str) -> Option<String> {
+    use effigy_containers::exec::ComposeStepEventExt as _;
     effigy_containers::exec::parse_compose_step_event(line).map(|event| event.label(project))
 }
 

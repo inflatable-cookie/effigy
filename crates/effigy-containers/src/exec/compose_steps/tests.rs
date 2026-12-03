@@ -1,5 +1,5 @@
 use super::{ComposeSteps, TimedStep};
-use crate::exec::{parse_compose_step_event, ComposeStepEvent};
+use crate::exec::{parse_compose_step_event, ComposeStepEventExt};
 use effigy_ui::steps::ProgressSource;
 
 #[test]
@@ -22,38 +22,21 @@ fn an_activation_draws_one_finished_line_per_service_move() {
     let (_, lines) = effigy_ui::steps::capture_lines(|| {
         let mut steps = ComposeSteps::new("demo-web-dev");
         let events = [
-            ComposeStepEvent::Pulling {
-                subject: "postgres:16".to_owned(),
-            },
-            ComposeStepEvent::Pulled {
-                subject: "postgres:16".to_owned(),
-            },
-            ComposeStepEvent::Building {
-                subject: "demo-web-dev-web-1".to_owned(),
-            },
-            ComposeStepEvent::Built {
-                subject: "demo-web-dev-web-1".to_owned(),
-            },
-            ComposeStepEvent::Creating {
-                subject: "demo-web-dev-web-1".to_owned(),
-            },
-            ComposeStepEvent::Created {
-                subject: "demo-web-dev-web-1".to_owned(),
-            },
-            ComposeStepEvent::Starting {
-                subject: "demo-web-dev-web-1".to_owned(),
-            },
-            ComposeStepEvent::Started {
-                subject: "demo-web-dev-web-1".to_owned(),
-            },
+            "Image postgres:16 Pulling",
+            "Image postgres:16 Pulled",
+            "Service demo-web-dev-web-1 Building",
+            "Service demo-web-dev-web-1 Built",
+            "Container demo-web-dev-web-1 Creating",
+            "Container demo-web-dev-web-1 Created",
+            "Container demo-web-dev-web-1 Starting",
+            "Container demo-web-dev-web-1 Started",
             // A container the runtime reports but never started is still
             // finished, so no spinner is left behind.
-            ComposeStepEvent::Creating {
-                subject: "demo-web-dev-pma-1".to_owned(),
-            },
+            "Container demo-web-dev-pma-1 Creating",
         ];
-        for event in &events {
-            steps.observe(event);
+        for line in events {
+            let event = parse_compose_step_event(line).expect(line);
+            steps.observe(&event);
         }
         steps.finish_unfinished(true, "the runtime reported the stack as reconciled");
     });
@@ -77,29 +60,18 @@ fn an_activation_draws_one_finished_line_per_service_move() {
 }
 
 /// `container down` draws the runtime's own stopping and removing, one step per
-/// service, while it happens (effigy#313). The reviewer's finding was that down
-/// opened every step before the teardown and closed them after it, so a slow
-/// stop could never name the service holding it up.
+/// service, while it happens (effigy#313).
 #[test]
 fn a_teardown_draws_stopping_and_removing_as_the_runtime_reports_them() {
     let (_, lines) = effigy_ui::steps::capture_lines(|| {
         let mut steps = ComposeSteps::new("demo-web-dev");
-        for event in [
-            ComposeStepEvent::Stopping {
-                subject: "demo-web-dev-web-1".to_owned(),
-            },
-            ComposeStepEvent::Stopped {
-                subject: "demo-web-dev-web-1".to_owned(),
-            },
-            ComposeStepEvent::Removing {
-                subject: "demo-web-dev-web-1".to_owned(),
-            },
-            ComposeStepEvent::Removed {
-                subject: "demo-web-dev-web-1".to_owned(),
-            },
+        for line in [
+            "Container demo-web-dev-web-1 Stopping",
+            "Container demo-web-dev-web-1 Stopped",
+            "Container demo-web-dev-web-1 Removing",
+            "Container demo-web-dev-web-1 Removed",
         ] {
-            // The label moves while the service is stopping; nothing is
-            // finished until the runtime says so.
+            let event = parse_compose_step_event(line).expect(line);
             steps.observe(&event);
             if !event.is_final() {
                 assert_eq!(steps.touched(), 1);
@@ -122,11 +94,8 @@ fn a_teardown_draws_stopping_and_removing_as_the_runtime_reports_them() {
 fn a_teardown_step_the_runtime_did_not_narrate_still_says_what_happened() {
     let (_, lines) = effigy_ui::steps::capture_lines(|| {
         let mut steps = ComposeSteps::new("demo-web-dev");
-        steps.observe(&ComposeStepEvent::Stopping {
-            subject: "demo-web-dev-web-1".to_owned(),
-        });
-        // The service is still there afterwards: the step says so instead of
-        // claiming a removal the runtime did not report.
+        let stopping = parse_compose_step_event("Container demo-web-dev-web-1 Stopping").unwrap();
+        steps.observe(&stopping);
         steps.finish_unfinished_teardown(Some(&["demo-web-dev-web-1".to_owned()]));
     });
     assert_eq!(lines.len(), 1);
@@ -142,26 +111,19 @@ fn a_teardown_step_the_runtime_did_not_narrate_still_says_what_happened() {
 
 #[test]
 fn compose_steps_stay_distinct_and_finished_steps_are_never_rewritten() {
-    // Distinct runtime phases touch distinct steps.
     let mut steps = ComposeSteps::new("demo");
-    steps.observe(&ComposeStepEvent::Pulling {
-        subject: "postgres:16".to_owned(),
-    });
-    steps.observe(&ComposeStepEvent::Building {
-        subject: "demo-web-1".to_owned(),
-    });
-    steps.observe(&ComposeStepEvent::Creating {
-        subject: "demo-web-1".to_owned(),
-    });
+    for line in [
+        "Image postgres:16 Pulling",
+        "Service demo-web-1 Building",
+        "Container demo-web-1 Creating",
+    ] {
+        steps.observe(&parse_compose_step_event(line).unwrap());
+    }
     assert_eq!(steps.touched(), 3);
 
-    // A finished step is never rewritten by a repeated runtime line, and a
-    // second ending is the only one drawn.
     let (_, lines) = effigy_ui::steps::capture_lines(|| {
         let mut steps = ComposeSteps::new("demo-web-dev");
-        let removed = ComposeStepEvent::Removed {
-            subject: "demo-web-dev-web-1".to_owned(),
-        };
+        let removed = parse_compose_step_event("Container demo-web-dev-web-1 Removed").unwrap();
         steps.observe(&removed);
         steps.observe(&removed);
         let step = TimedStep::live(ProgressSource::waiting_for("the stack check"));
@@ -179,9 +141,6 @@ fn compose_steps_stay_distinct_and_finished_steps_are_never_rewritten() {
 
 #[test]
 fn reconstructed_build_lines_do_not_accumulate_fake_steps() {
-    // The first line reconstructs screenshot text; the remaining changing
-    // build rows model the same class of output. Raw runtime output was not
-    // retained, so these are parser regressions, not captured fixtures.
     let lines = [
         "#10 31.29 invoke-rc.d: policy-rc.d denied execution of start.",
         "#13 [web build 7/9] compiling source files",
@@ -215,12 +174,10 @@ fn a_runtime_step_frame_moves_with_the_runtime_and_names_its_wait() {
     let step = super::runtime_wait("pulling postgres:16", "the runtime's next report");
     let frame = step.frame_at(std::time::Duration::from_secs(2));
     assert_eq!(frame, "pulling postgres:16 · 2s");
-    // The clock moves the frame without any new runtime line.
     assert_eq!(
         step.frame_at(std::time::Duration::from_secs(45)),
         "pulling postgres:16 · 45s"
     );
-    // A new runtime line replaces the label; nothing waits on a fixed one.
     step.set_label("starting web");
     assert_eq!(
         step.frame_at(std::time::Duration::from_secs(46)),

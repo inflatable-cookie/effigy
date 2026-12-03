@@ -171,34 +171,6 @@ fn probe_readings_distinguish_answers_prefixes_and_silence() {
     assert!(!probe_health("tcp://127.0.0.1:9"));
 }
 
-#[test]
-fn an_http_health_check_keeps_the_status_it_read() {
-    assert_eq!(http_status(b"HTTP/1.1 200 OK\r\n"), Some(200));
-    assert_eq!(http_status(b"HTTP/1.0 302 Found\r\n"), Some(302));
-    assert_eq!(http_status(b"HTTP/1.1 404 Not Found\n"), Some(404));
-    assert_eq!(
-        http_status(b"HTTP/1.1 500 Internal Server Error\r\n"),
-        Some(500)
-    );
-    // An empty reason phrase is still a complete line (RFC 9112 requires the
-    // space after the code and allows an empty reason).
-    assert_eq!(http_status(b"HTTP/1.1 204 \r\n"), Some(204));
-    // No complete status line: an incomplete or foreign answer stays in the
-    // budgeted wait instead of becoming a refusal or a false readiness.
-    assert_eq!(http_status(b"HTTP/1.1"), None);
-    assert_eq!(http_status(b"HTTP/1.1 50"), None);
-    assert_eq!(http_status(b"HTTP/1.1 abc nope\r\n"), None);
-    assert_eq!(http_status(b"SSH-2.0-OpenSSH_9.0\r\n"), None);
-    // A prefix without its terminator, or without the space and reason after
-    // the code, is a partial response even when the three digits are there.
-    assert_eq!(http_status(b"HTTP/1.1 500"), None);
-    assert_eq!(http_status(b"HTTP/1.1 500 Internal Server Error"), None);
-    assert_eq!(http_status(b"HTTP/1.1 200"), None);
-    assert_eq!(http_status(b"HTTP/1.1 200\r\n"), None);
-    // A line with a control byte in its reason is malformed.
-    assert_eq!(http_status(b"HTTP/1.1 200 OK\x00\r\n"), None);
-}
-
 /// A loopback server that answers `responses.len()` connections. Each response
 /// is written in parts with a short pause between them, so a fragmented status
 /// line and a peer that closes after a prefix are both exercised.
