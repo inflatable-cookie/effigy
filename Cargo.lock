@@ -228,7 +228,7 @@ dependencies = [
 [[package]]
 name = "barge"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=960814e520eb9d9555dbaa281e9a0cb7b718375a#960814e520eb9d9555dbaa281e9a0cb7b718375a"
+source = "git+https://github.com/inflatable-cookie/barge?rev=4210f5ced255bf9c60074e48790d2c8a4b2328f7#4210f5ced255bf9c60074e48790d2c8a4b2328f7"
 dependencies = [
  "libc",
  "serde",
@@ -237,9 +237,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "barge-containers"
+version = "0.1.0"
+source = "git+https://github.com/inflatable-cookie/barge?rev=4210f5ced255bf9c60074e48790d2c8a4b2328f7#4210f5ced255bf9c60074e48790d2c8a4b2328f7"
+dependencies = [
+ "barge",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "yaml_serde",
+]
+
+[[package]]
 name = "barge-machine"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=960814e520eb9d9555dbaa281e9a0cb7b718375a#960814e520eb9d9555dbaa281e9a0cb7b718375a"
+source = "git+https://github.com/inflatable-cookie/barge?rev=4210f5ced255bf9c60074e48790d2c8a4b2328f7#4210f5ced255bf9c60074e48790d2c8a4b2328f7"
 dependencies = [
  "barge",
  "chacha20poly1305 0.10.1",
@@ -1080,6 +1093,7 @@ dependencies = [
 name = "effigy-containers"
 version = "0.17.0"
 dependencies = [
+ "barge-containers",
  "effigy-catalog",
  "effigy-core",
  "effigy-gateway",

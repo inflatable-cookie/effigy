@@ -559,7 +559,9 @@ watcher, and it writes `<container>.json` beside it.
   interrupts running containers and never restarts a running profile from
   non-interactive or CI callers. A per-profile advisory `flock` serializes the
   idle `ps -q` check and `colima stop` against concurrent cooperating Effigy
-  admissions and bring-ups; Colima offers no atomic stop-if-idle primitive, so
+  admissions and bring-ups. Barge's Colima module holds that lock in
+  `$COLIMA_HOME/.effigy-profile-locks`, and it owns the managed-profile
+  lifecycle these rules describe. Colima offers no atomic stop-if-idle primitive, so
   non-cooperating external invocations (such as direct `colima nerdctl` or
   pre-upgrade Effigy processes) during that brief window are an accepted
   limitation.

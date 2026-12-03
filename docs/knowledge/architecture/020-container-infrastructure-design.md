@@ -711,6 +711,14 @@ repo-owned Compose volumes stay unless labelled mutable.
 | `effigy-managed` / `effigy-tui` | managed task process and tabbed operator session |
 | runner | CLI dispatch, prompts, side effects, output, cleanup, and gateway reconciliation |
 
+Colima is the exception to the Effigy-owned backend layer. Its lifecycle,
+observation, recovery, SSH-agent repair, PID-verified hostagent cleanup, virtiofs
+maintenance and profile drift live in Barge's `barge_containers::colima`, pinned
+in the workspace. Effigy declares its two managed profiles (`effigy`,
+`effigy-release`), builds the one Barge handle in `colima.rs`, and maps Barge
+errors to exec failures in `exec/colima_runtime.rs`. Policy, workspace
+transport, gateway, Compose and CLI contracts stay Effigy's.
+
 The current runner module locations are in the [package map](010-package-map.md).
 The [runtime operation contract](../contracts/015-runtime-operation-pipeline-contract.md)
 defines request, plan, adapter, and report responsibilities. Pure decisions

@@ -218,6 +218,8 @@ fn resolve_builder_with_runtime(
                 prepare: None,
                 command: command.to_vec(),
                 command_offline: false,
+                cwd: None,
+                submodules: None,
                 env: Default::default(),
                 budget: Duration::from_secs(3600),
                 fallback: Fallback::LocalOnly,

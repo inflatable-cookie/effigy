@@ -242,5 +242,12 @@ fn emit_ssh_agent_socket_warning(
                 stderr: message,
             }))
         }
+        _ => Err(RunnerError::from(ContainerExecError::Failure {
+            command: "container up SSH-agent preflight".to_owned(),
+            code: None,
+            stdout: String::new(),
+            stderr: "the SSH-agent preflight produced an outcome this build does not recognise"
+                .to_owned(),
+        })),
     }
 }

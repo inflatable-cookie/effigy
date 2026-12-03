@@ -687,6 +687,7 @@ fn append_ssh_agent_socket_warning(
         SshAgentSocketHealth::Stale => "is stale (host SSH-agent socket rotated)",
         SshAgentSocketHealth::Absent => "is not set up",
         SshAgentSocketHealth::Healthy | SshAgentSocketHealth::Unknown => return,
+        _ => return,
     };
     diagnostics.warnings.push(format!(
         "colima profile `{profile}`: workspace SSH-agent forwarding {detail}; `effigy container \

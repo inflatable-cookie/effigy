@@ -354,6 +354,8 @@ pub(in crate::runner) fn run_request(
         prepare: None,
         command: command.to_vec(),
         command_offline: false,
+        cwd: None,
+        submodules: None,
         env: remote_env(),
         budget: RUN_BUDGET,
         fallback,
