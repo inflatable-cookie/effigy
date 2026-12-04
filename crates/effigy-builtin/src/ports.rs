@@ -123,8 +123,8 @@ pub struct HostSuiteRun<'a> {
     pub cwd: &'a Path,
     /// Resolved `PlatformRequirement` string for this suite.
     pub platform: &'a str,
-    /// Whether this suite is eligible for remote Barge placement (host-runtime,
-    /// non-nested suites).
+    /// Whether this suite is eligible for remote Barge placement (host-runtime
+    /// suites, including nested invocations).
     pub remote_eligible: bool,
     /// Suite's own resolved environment (from `[test.suites.<name>].env` / `env_file`).
     pub suite_env: &'a std::collections::BTreeMap<String, String>,

@@ -130,6 +130,17 @@ pub(in crate::test) fn runs_on_host(suite: &BuiltinTestRunnable) -> bool {
     matches!(suite.runtime, BuiltinTargetRuntime::Host) && !suite.nested_invocation
 }
 
+/// Whether this suite participates in host-runtime Barge platform placement
+/// instead of being wrapped in a repo container runtime.
+///
+/// Nested `task:`/`draft:` invocations inside a host-runtime suite skip outer
+/// host sweep wrappers (`runs_on_host`), but they still route through suite
+/// platform placement first and refuse unsupported remote steps only if Barge
+/// selects a remote target.
+pub(in crate::test) fn is_remote_placement_eligible(suite: &BuiltinTestRunnable) -> bool {
+    matches!(suite.runtime, BuiltinTargetRuntime::Host)
+}
+
 /// One suite command: env wrap, then setup/command/teardown, then container
 /// routing. Lifecycle is assembled before routing so a named-container target
 /// runs those hooks inside the selected container (CHANGELOG, guide 022).

@@ -11,7 +11,7 @@ mod command;
 mod parallel;
 mod session;
 
-pub(super) use command::runs_on_host;
+pub(super) use command::is_remote_placement_eligible;
 pub(super) use parallel::run_builtin_test_targets_parallel;
 pub(super) use session::{run_builtin_test_targets_tui, BuiltinTestSession};
 

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use effigy_core::shell::with_local_node_bin_path;
 
 use super::command::{
-    begin_sweep, finish_sweep, remote_suite_env, render_remote_suite_command,
-    render_suite_execution_command, runs_on_host, suite_host_env,
+    begin_sweep, finish_sweep, is_remote_placement_eligible, remote_suite_env,
+    render_remote_suite_command, render_suite_execution_command, runs_on_host, suite_host_env,
 };
 use crate::ports::{BuiltinTestChildEvidence, HostSuiteRun};
 use crate::test::planning::BuiltinTestRunnable;
@@ -79,6 +79,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
             };
             let remote_env = remote_suite_env(&job);
             let host = runs_on_host(&job);
+            let remote_eligible = is_remote_placement_eligible(&job);
             let execution_command = match &sweep {
                 Some(sweep) if host => sweep.command(&routed_command),
                 _ => routed_command,
@@ -105,6 +106,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                 job.platform,
                 remote_env,
                 host,
+                remote_eligible,
                 custody,
             ))
         })
@@ -119,6 +121,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                 Option<String>,
                 String,
                 std::collections::BTreeMap<String, String>,
+                bool,
                 bool,
                 Option<Box<dyn HostSuiteCustody>>,
             )>,
@@ -157,6 +160,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                         platform,
                         suite_env,
                         host,
+                        remote_eligible,
                         custody,
                     )) = job
                     else {
@@ -177,7 +181,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                             host_command: &execution_command,
                             cwd: &root,
                             platform: &platform,
-                            remote_eligible: host,
+                            remote_eligible,
                             suite_env: &suite_env,
                             host_env: &host_env,
                             capture: capture_output,

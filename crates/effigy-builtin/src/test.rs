@@ -124,7 +124,7 @@ pub(super) fn try_run_builtin_test(
     // caller's process custody or dispatch non-local suites through Barge.
     // A caller that owns host suites runs them through that custody instead.
     let has_non_local_host_suite = runnable.iter().any(|suite| {
-        execution::runs_on_host(suite)
+        execution::is_remote_placement_eligible(suite)
             && !effigy_manifest::ManifestTaskPlatform::parse(&suite.platform)
                 .is_ok_and(|platform| platform.is_local())
     });
@@ -181,7 +181,7 @@ fn check_js_hydration(
     for suite in runnable {
         let is_local = effigy_manifest::ManifestTaskPlatform::parse(&suite.platform)
             .is_ok_and(|platform| platform.is_local());
-        if !is_local && execution::runs_on_host(suite) {
+        if !is_local && execution::is_remote_placement_eligible(suite) {
             continue;
         }
         if !suite.command.contains("bun ")

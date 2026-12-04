@@ -217,6 +217,29 @@ fn place_and_run(
         barge_machine::run_resolve(barge, &request, Some(wait), &mut |_| {}).map_err(|error| {
             RunnerError::task_invocation(format!("Barge task placement failed: {error}"))
         })?;
+    resolve_placement_outcome(
+        barge,
+        label,
+        command,
+        request,
+        wait,
+        resolution,
+        note,
+        remote_error,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_placement_outcome(
+    barge: &Barge,
+    label: &str,
+    command: &PlainCommand<'_>,
+    request: RunRequest,
+    wait: Duration,
+    resolution: Resolution,
+    note: Option<String>,
+    remote_error: Option<&str>,
+) -> Result<Option<PlainExit>, RunnerError> {
     match (resolution, note) {
         (Resolution::Remote { lease, .. }, None) => {
             if let Some(reason) = remote_error {
@@ -2585,5 +2608,79 @@ mod tests {
         assert_eq!(exit.workload, cancelled(1).1);
         assert_eq!(exit.code, 1);
         assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn remote_error_refuses_only_when_barge_selects_remote_and_returns_lease() {
+        let dir = tempfile::tempdir().expect("account");
+        let barge = barge_with_targets(dir.path(), &["bazzite"]);
+        let spec = command("printf unused", dir.path());
+        let request = placement_request(
+            "linux-x86_64",
+            &spec,
+            RunOwner::Checkout(dir.path().to_path_buf()),
+        )
+        .expect("request");
+        let probe = TargetCapabilities::new(&[("bazzite", &[])]);
+        let resolution = barge
+            .run_resolve_with_probe(&request, Some(Duration::ZERO), &mut |_| {}, &probe)
+            .expect("resolve remote");
+        assert!(
+            matches!(resolution, Resolution::Remote { .. }),
+            "expected remote selection, got {resolution:?}"
+        );
+
+        let err = resolve_placement_outcome(
+            &barge,
+            "test:integration",
+            &spec,
+            request,
+            Duration::ZERO,
+            resolution,
+            None,
+            Some("remote suite step task reference `check` is not supported for remote execution"),
+        )
+        .expect_err("remote selection must refuse unsupported remote step");
+        assert!(
+            err.to_string()
+                .contains("is not supported for remote execution"),
+            "{err}"
+        );
+        assert!(
+            barge.machine_status().expect("status").leases.is_empty(),
+            "refused remote selection must return the acquired machine lease"
+        );
+
+        // When placement falls back to the local host (for instance the remote
+        // target is held and `"any"` falls back to the host), remote_error must
+        // NOT prevent local execution.
+        barge
+            .machine_hold("bazzite", Some("busy".to_owned()))
+            .expect("hold remote target");
+        let local_request =
+            placement_request("any", &spec, RunOwner::Checkout(dir.path().to_path_buf()))
+                .expect("local fallback request");
+        let local_resolution = barge
+            .run_resolve_with_probe(&local_request, Some(Duration::ZERO), &mut |_| {}, &probe)
+            .expect("resolve local fallback");
+        assert!(
+            !matches!(local_resolution, Resolution::Remote { .. }),
+            "expected local fallback resolution, got {local_resolution:?}"
+        );
+        let fallback_outcome = resolve_placement_outcome(
+            &barge,
+            "test:integration",
+            &spec,
+            local_request,
+            Duration::ZERO,
+            local_resolution,
+            None,
+            Some("remote suite step task reference `check` is not supported for remote execution"),
+        )
+        .expect("local fallback must not refuse remote_error");
+        assert!(
+            fallback_outcome.is_none(),
+            "local fallback returns None so the host suite runs locally"
+        );
     }
 }
