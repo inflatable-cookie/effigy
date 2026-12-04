@@ -220,6 +220,7 @@ fn resolve_builder_with_runtime(
                 cwd: None,
                 command_offline: false,
                 env: Default::default(),
+                env_place_defaults: Default::default(),
                 budget: Duration::from_secs(3600),
                 fallback: Fallback::LocalOnly,
                 container_project: Some(policy.project_name.clone()),
