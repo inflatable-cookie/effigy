@@ -45,7 +45,7 @@ pub use effigy_core::host_alias::HostAlias as BuiltinHostAlias;
 pub use error::BuiltinError;
 pub use ports::{
     BuiltinContainerSuiteTarget, BuiltinLockGuards, BuiltinRuntimePorts, BuiltinTestChildEvidence,
-    HostSuiteCustody, HostSuiteOutcome, LockScope,
+    HostSuiteCustody, HostSuiteOutcome, HostSuiteRun, LockScope,
 };
 pub use prompt_policy::{PromptDecision, PromptPolicy};
 pub use test::{test_run_requirement, TestRunRequirement, TestRunSource};

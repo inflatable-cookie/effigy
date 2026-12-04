@@ -108,7 +108,7 @@ fn host_target_routes_the_detected_rust_suite_through_oxide() {
     let fixture = fixture("host", POOL_OK);
     let _env = with_fixture_path(&fixture);
 
-    let (plans, _, _, _) =
+    let (plans, _, _, _, _) =
         resolve_target_test_plans(&[], &fixture.root, true, None).expect("test plans");
 
     assert_eq!(plans[0].command, "oxide nextest run --workspace");
@@ -127,7 +127,7 @@ fn container_target_keeps_the_plain_cargo_route() {
     let fixture = fixture("container", POOL_OK);
     let _env = with_fixture_path(&fixture);
 
-    let (plans, _, _, _) =
+    let (plans, _, _, _, _) =
         resolve_target_test_plans(&[], &fixture.root, false, None).expect("test plans");
 
     assert_eq!(plans[0].command, "cargo nextest run --workspace");
@@ -159,7 +159,7 @@ platform = "host"
     )
     .expect("manifest");
     let catalog = LoadedCatalog::for_test("fixture", root.path(), manifest, 0);
-    let (mut plans, _, _, _) =
+    let (mut plans, _, _, _, _) =
         resolve_target_test_plans(std::slice::from_ref(&catalog), root.path(), false, None)
             .expect("test plans");
     let platform = |suite: &str| {
@@ -207,7 +207,7 @@ platform = "host"
         toml::from_str::<TaskManifest>("[test.suites.local_default]\nrun = 'printf local'\n")
             .expect("manifest without defaults");
     let catalog = LoadedCatalog::for_test("fixture", root.path(), no_default, 0);
-    let (plans, _, _, _) =
+    let (plans, _, _, _, _) =
         resolve_target_test_plans(std::slice::from_ref(&catalog), root.path(), false, None)
             .expect("test plans without defaults");
     assert_eq!(
@@ -245,7 +245,7 @@ teardown = [{ run = "printf teardown", env = { OXIDE_PLATFORM = "darwin-aarch64"
     )
     .expect("manifest");
     let catalog = LoadedCatalog::for_test("fixture", &fixture.root, manifest, 0);
-    let (plans, _, _, _) =
+    let (plans, _, _, _, _) =
         resolve_target_test_plans(std::slice::from_ref(&catalog), &fixture.root, false, None)
             .expect("test plans");
     let plan_for = |suite: &str| {
@@ -345,4 +345,239 @@ teardown = [{ run = "printf teardown", env = { OXIDE_PLATFORM = "darwin-aarch64"
             );
         }
     }
+}
+
+#[test]
+fn remote_cargo_env_preserves_manifest_entries_and_excludes_host_fallbacks() {
+    let fixture = fixture("remote-cargo-env", POOL_OK);
+    let _env = EnvGuard::set_many(&[
+        ("CARGO_HOME", Some("/ambient/host/cargo".to_owned())),
+        ("CARGO_TARGET_DIR", Some("/ambient/host/target".to_owned())),
+    ]);
+    let manifest: TaskManifest = toml::from_str(
+        r#"
+[env]
+CARGO_BUILD_TARGET = "x86_64-unknown-linux-gnu"
+CARGO_REGISTRIES_CRATES_IO_PROTOCOL = "sparse"
+CARGO_HOME = "{project}/.effigy/cargo-home"
+
+[test.suites.rust]
+run = "cargo test"
+"#,
+    )
+    .expect("manifest");
+    let catalog = LoadedCatalog::for_test("fixture", &fixture.root, manifest, 0);
+    let (_, _, host_cargo_env, remote_cargo_env, _) =
+        resolve_target_test_plans(std::slice::from_ref(&catalog), &fixture.root, false, None)
+            .expect("plans");
+
+    // Host fallback picks up host ambient CARGO_TARGET_DIR when manifest omits it.
+    assert_eq!(
+        host_cargo_env.get("CARGO_TARGET_DIR").map(String::as_str),
+        Some("/ambient/host/target")
+    );
+    // Remote cargo_env keeps explicit manifest settings and omits host ambient fallbacks.
+    assert_eq!(
+        remote_cargo_env
+            .get("CARGO_BUILD_TARGET")
+            .map(String::as_str),
+        Some("x86_64-unknown-linux-gnu")
+    );
+    assert_eq!(
+        remote_cargo_env
+            .get("CARGO_REGISTRIES_CRATES_IO_PROTOCOL")
+            .map(String::as_str),
+        Some("sparse")
+    );
+    assert_eq!(
+        remote_cargo_env.get("CARGO_HOME").map(String::as_str),
+        Some("{project}/.effigy/cargo-home")
+    );
+    assert!(
+        !remote_cargo_env.contains_key("CARGO_TARGET_DIR"),
+        "host ambient fallback must not enter remote_cargo_env: {remote_cargo_env:?}"
+    );
+}
+
+#[test]
+fn remote_lifecycle_steps_render_step_env_against_remote_checkout_and_places() {
+    let host_root = tempfile::tempdir().expect("host checkout");
+    let manifest: TaskManifest = toml::from_str(
+        r#"
+[test.suites.lifecycle]
+platform = "linux"
+env = { SUITE_CACHE = "${BARGE_CACHE_DIR}/suite", SHARED_VAL = "suite" }
+setup = [
+  { run = "printf 'setup=%s|%s|%s|%s\\n' \"$SUITE_CACHE\" \"$SHARED_VAL\" \"$STEP_DATA\" \"$STEP_CACHE\" >> \"$LOG_FILE\"", env = { STEP_DATA = "{project}/fixtures", STEP_CACHE = "${BARGE_CACHE_DIR}/setup-step", SHARED_VAL = "from-setup" } }
+]
+run = "printf 'run=%s|%s\\n' \"$SUITE_CACHE\" \"$SHARED_VAL\" >> \"$LOG_FILE\""
+teardown = [
+  { run = "printf 'teardown=%s|%s|%s\\n' \"$SUITE_CACHE\" \"$TD_REPO\" \"$TD_CACHE\" >> \"$LOG_FILE\"", env = { TD_REPO = "{repo}/cleanup", TD_CACHE = "${BARGE_CACHE_DIR}/td-step" } }
+]
+"#,
+    )
+    .expect("manifest");
+    let catalog = LoadedCatalog::for_test("fixture", host_root.path(), manifest, 0);
+    let (plans, _, _, _, _) = resolve_target_test_plans(
+        std::slice::from_ref(&catalog),
+        host_root.path(),
+        false,
+        None,
+    )
+    .expect("plans");
+    let plan = &plans[0];
+    let host_root_str = host_root.path().display().to_string();
+
+    // Host lifecycle sequences keep host checkout rendering unchanged.
+    let host_setup = plan.setup_command.as_deref().expect("host setup");
+    assert!(host_setup.contains(&host_root_str));
+
+    // Remote lifecycle sequences must never embed the host checkout path or
+    // re-wrap suite-level place values as literals.
+    let remote_setup = plan.remote_setup_command.as_deref().expect("remote setup");
+    let remote_teardown = plan
+        .remote_teardown_command
+        .as_deref()
+        .expect("remote teardown");
+    for script in [remote_setup, remote_teardown] {
+        assert!(
+            !script.contains(&host_root_str),
+            "remote lifecycle must not contain host root: {script}"
+        );
+        assert!(
+            !script.contains("SUITE_CACHE="),
+            "remote lifecycle must not overwrite suite-level env: {script}"
+        );
+    }
+
+    // Execute the rendered remote setup + teardown in a separate remote dir
+    // with simulated Barge-expanded RunRequest.env (`SUITE_CACHE`) and place var.
+    let remote_checkout = tempfile::tempdir().expect("remote checkout");
+    let remote_checkout_dir = remote_checkout
+        .path()
+        .canonicalize()
+        .expect("canonicalize remote checkout");
+    let remote_cache = tempfile::tempdir().expect("remote cache");
+    let log_file = remote_checkout_dir.join("lifecycle.log");
+
+    for script in [remote_setup, remote_teardown] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&remote_checkout_dir)
+            .env(
+                "SUITE_CACHE",
+                format!("{}/suite", remote_cache.path().display()),
+            )
+            .env("SHARED_VAL", "suite")
+            .env("BARGE_CACHE_DIR", remote_cache.path())
+            .env("LOG_FILE", &log_file)
+            .output()
+            .expect("run remote step");
+        assert!(
+            out.status.success(),
+            "script={script} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let expected = format!(
+        "setup={cache}/suite|from-setup|{remote}/fixtures|{cache}/setup-step\nteardown={cache}/suite|{remote}/cleanup|{cache}/td-step\n",
+        cache = remote_cache.path().display(),
+        remote = remote_checkout_dir.display(),
+    );
+    assert_eq!(std::fs::read_to_string(&log_file).expect("log"), expected);
+}
+
+#[test]
+fn remote_lifecycle_quoted_placeholders_and_unsupported_steps_behave_safely() {
+    let fixture = fixture("remote-lifecycle-checks", POOL_OK);
+    let manifest: TaskManifest = toml::from_str(
+        r#"
+[tasks.helper]
+run = "printf helper"
+
+[test.suites.quoted]
+platform = "linux"
+setup = [
+  { run = "printf 's=%s\\n' '{project}' >> \"$LOG_FILE\"" }
+]
+run = "printf ok"
+teardown = [
+  { run = "printf \"t=%s\\n\" \"{repo}/td\" >> \"$LOG_FILE\"" }
+]
+
+[test.suites.task_ref]
+platform = "linux"
+setup = [{ task = "helper" }]
+run = "printf ok"
+
+[test.suites.rhai_step]
+platform = "linux"
+run = "printf ok"
+teardown = [{ rhai = "scripts/cleanup.rhai" }]
+"#,
+    )
+    .expect("manifest");
+    let catalog = LoadedCatalog::for_test("fixture", &fixture.root, manifest, 0);
+    let (plans, _, _, _, _) =
+        resolve_target_test_plans(std::slice::from_ref(&catalog), &fixture.root, false, None)
+            .expect("plans");
+    let plan_for = |name: &str| {
+        plans
+            .iter()
+            .find(|plan| plan.suite == name)
+            .expect("suite plan")
+    };
+
+    // Quoted {project} and {repo} expand in remote lifecycle commands.
+    let quoted = plan_for("quoted");
+    assert!(quoted.remote_render_error.is_none());
+    let remote_checkout = tempfile::tempdir().expect("remote checkout");
+    let remote_checkout_dir = remote_checkout
+        .path()
+        .canonicalize()
+        .expect("canonicalize remote checkout");
+    let log_file = remote_checkout_dir.join("quoted.log");
+    for script in [
+        quoted.remote_setup_command.as_deref().expect("setup"),
+        quoted.remote_teardown_command.as_deref().expect("teardown"),
+    ] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&remote_checkout_dir)
+            .env("LOG_FILE", &log_file)
+            .output()
+            .expect("run quoted lifecycle");
+        assert!(
+            out.status.success(),
+            "script={script} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let remote = remote_checkout_dir.display();
+    assert_eq!(
+        std::fs::read_to_string(&log_file).expect("log"),
+        format!("s={remote}\nt={remote}/td\n")
+    );
+
+    // Task reference and Rhai lifecycle steps still render for local host
+    // execution, but record explicit refusal errors for remote dispatch.
+    let task_ref = plan_for("task_ref");
+    assert!(task_ref.setup_command.is_some());
+    assert!(task_ref.remote_setup_command.is_none());
+    assert!(task_ref
+        .remote_render_error
+        .as_deref()
+        .is_some_and(
+            |err| err.contains("task reference") && err.contains("not supported for remote")
+        ));
+
+    let rhai_step = plan_for("rhai_step");
+    assert!(rhai_step.teardown_command.is_some());
+    assert!(rhai_step.remote_teardown_command.is_none());
+    assert!(
+        rhai_step.remote_render_error.as_deref().is_some_and(
+            |err| err.contains("Rhai script") && err.contains("not supported for remote")
+        )
+    );
 }

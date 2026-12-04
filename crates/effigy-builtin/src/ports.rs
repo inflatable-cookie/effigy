@@ -110,6 +110,29 @@ pub struct HostSuiteOutcome {
     pub stopped: bool,
 }
 
+/// One host suite's execution request under the caller's process custody.
+pub struct HostSuiteRun<'a> {
+    /// Clean lifecycle command without host sweep or local-host Cargo env wrapping.
+    pub command: &'a str,
+    /// Error recorded while projecting a remote lifecycle command (such as an
+    /// unsupported `task` reference or `rhai` step). Refused only if Barge
+    /// actually places the suite remotely.
+    pub remote_error: Option<&'a str>,
+    /// Host-routed lifecycle command with any host sweep and `unset OXIDE_PLATFORM`.
+    pub host_command: &'a str,
+    pub cwd: &'a Path,
+    /// Resolved `PlatformRequirement` string for this suite.
+    pub platform: &'a str,
+    /// Whether this suite is eligible for remote Barge placement (host-runtime
+    /// suites, including nested invocations).
+    pub remote_eligible: bool,
+    /// Suite's own resolved environment (from `[test.suites.<name>].env` / `env_file`).
+    pub suite_env: &'a std::collections::BTreeMap<String, String>,
+    /// Host scratch / `EFFIGY_EXECUTABLE` / sweep environment for local execution.
+    pub host_env: &'a std::collections::BTreeMap<String, String>,
+    pub capture: bool,
+}
+
 /// One host suite's process custody, owned by the caller's run. The suite runs
 /// as a process group of that run, so the run's settle stops its tree before
 /// the run's scratch directory is released, and the sentinel's settle does the
@@ -122,6 +145,17 @@ pub trait HostSuiteCustody: Send {
         env: &std::collections::BTreeMap<String, String>,
         capture: bool,
     ) -> Result<HostSuiteOutcome, BuiltinError>;
+
+    /// Execute a suite with its resolved platform and clean remote command,
+    /// falling back to local host custody when placement stays local.
+    fn run_suite(&mut self, request: HostSuiteRun<'_>) -> Result<HostSuiteOutcome, BuiltinError> {
+        self.run(
+            request.host_command,
+            request.cwd,
+            request.host_env,
+            request.capture,
+        )
+    }
 
     /// Records this attempt's own outcome in the run that owns it and stops
     /// its process group. A suite the run stopped closes as cancelled, and a

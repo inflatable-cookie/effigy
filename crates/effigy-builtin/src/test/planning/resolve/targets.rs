@@ -36,12 +36,13 @@ fn resolve_prefixed_target(
         });
     };
     let runtime = resolve_target_runtime(&catalog.manifest, &catalog.catalog_root);
-    let (plans, suite_source, cargo_env, cargo_env_match) = resolve_target_test_plans(
-        catalogs,
-        &catalog.catalog_root,
-        matches!(runtime, BuiltinTargetRuntime::Host),
-        ports,
-    )?;
+    let (plans, suite_source, cargo_env, remote_cargo_env, cargo_env_match) =
+        resolve_target_test_plans(
+            catalogs,
+            &catalog.catalog_root,
+            matches!(runtime, BuiltinTargetRuntime::Host),
+            ports,
+        )?;
     if plans.is_empty() {
         return Ok(BuiltinTestTargetSet {
             targets: Vec::new(),
@@ -58,6 +59,7 @@ fn resolve_prefixed_target(
             plans,
             suite_source,
             cargo_env,
+            remote_cargo_env,
             cargo_env_match,
             runtime,
         }],
@@ -82,12 +84,13 @@ fn collect_workspace_targets(
             .find(|catalog| catalog.catalog_root == root)
             .map(|catalog| resolve_target_runtime(&catalog.manifest, &root))
             .unwrap_or(BuiltinTargetRuntime::Host);
-        let (plans, suite_source, cargo_env, cargo_env_match) = resolve_target_test_plans(
-            catalogs,
-            &root,
-            matches!(runtime, BuiltinTargetRuntime::Host),
-            ports,
-        )?;
+        let (plans, suite_source, cargo_env, remote_cargo_env, cargo_env_match) =
+            resolve_target_test_plans(
+                catalogs,
+                &root,
+                matches!(runtime, BuiltinTargetRuntime::Host),
+                ports,
+            )?;
         if plans.is_empty() {
             continue;
         }
@@ -98,6 +101,7 @@ fn collect_workspace_targets(
             plans,
             suite_source,
             cargo_env,
+            remote_cargo_env,
             cargo_env_match,
             runtime,
         });

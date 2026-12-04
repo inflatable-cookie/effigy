@@ -37,6 +37,66 @@ pub fn render_step_command(command: &str, context: RunSpecContext<'_>) -> String
     )
 }
 
+pub fn render_remote_step_command(command: &str, context: RunSpecContext<'_>) -> String {
+    let args_rendered = render_template_args(context.args_raw);
+    let rendered = replace_remote_project_tokens(command).replace("{args}", &args_rendered);
+    render_bundle_template_tokens(&rendered, context.bundle_root)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellQuoteContext {
+    Unquoted,
+    SingleQuoted,
+    DoubleQuoted,
+}
+
+fn replace_remote_project_tokens(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut quote = ShellQuoteContext::Unquoted;
+    let mut escaped = false;
+    let mut index = 0;
+
+    while index < command.len() {
+        let rest = &command[index..];
+        if !escaped {
+            if let Some(token) = rest
+                .strip_prefix("{project}")
+                .map(|_| "{project}")
+                .or_else(|| rest.strip_prefix("{repo}").map(|_| "{repo}"))
+            {
+                match quote {
+                    ShellQuoteContext::Unquoted => out.push_str("\"${PWD}\""),
+                    ShellQuoteContext::DoubleQuoted => out.push_str("${PWD}"),
+                    ShellQuoteContext::SingleQuoted => out.push_str("'\"${PWD}\"'"),
+                }
+                index += token.len();
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        index += ch.len_utf8();
+
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (ShellQuoteContext::Unquoted, '\\') | (ShellQuoteContext::DoubleQuoted, '\\') => {
+                escaped = true;
+            }
+            (ShellQuoteContext::Unquoted, '\'') => quote = ShellQuoteContext::SingleQuoted,
+            (ShellQuoteContext::SingleQuoted, '\'') => quote = ShellQuoteContext::Unquoted,
+            (ShellQuoteContext::Unquoted, '"') => quote = ShellQuoteContext::DoubleQuoted,
+            (ShellQuoteContext::DoubleQuoted, '"') => quote = ShellQuoteContext::Unquoted,
+            _ => {}
+        }
+    }
+
+    out
+}
+
 pub fn render_rhai_step_invocation(
     context: RunSpecContext<'_>,
     script_path: &str,
@@ -145,6 +205,95 @@ pub fn wrap_command_with_task_env(
     format!("env {env_args} sh -c {}", shell_quote(&command))
 }
 
+/// Wraps one remote lifecycle step with only the step-level additions or
+/// overrides missing or differing from `suite_env`, expanding `{project}` /
+/// `{repo}` via `"$PWD"` and preserving Barge place variables for shell
+/// expansion on the remote host instead of quoting literal values.
+pub fn wrap_remote_command_with_task_env(
+    command: String,
+    step_env: &BTreeMap<String, String>,
+    suite_env: &BTreeMap<String, String>,
+) -> String {
+    let env_args = step_env
+        .iter()
+        .filter(|(key, value)| suite_env.get(*key) != Some(*value))
+        .map(|(key, value)| {
+            let prefix = shell_quote(&format!("{key}="));
+            let expr = shell_expr_with_remote_env_tokens(value);
+            format!("{prefix}{expr}")
+        })
+        .collect::<Vec<String>>();
+    if env_args.is_empty() {
+        return command;
+    }
+    format!("env {} sh -c {}", env_args.join(" "), shell_quote(&command))
+}
+
+const REMOTE_PLACE_VARS: [&str; 4] = [
+    "BARGE_WORK_DIR",
+    "BARGE_SCRATCH_DIR",
+    "BARGE_CACHE_DIR",
+    "BARGE_SHARED_CACHE_DIR",
+];
+
+fn shell_expr_with_remote_env_tokens(raw: &str) -> String {
+    if raw.is_empty() {
+        return "''".to_owned();
+    }
+    let mut parts = Vec::<String>::new();
+    let mut literal_start = 0;
+    let mut index = 0;
+    while index < raw.len() {
+        let rest = &raw[index..];
+        if let Some(token) = rest
+            .strip_prefix("{project}")
+            .map(|_| "{project}")
+            .or_else(|| rest.strip_prefix("{repo}").map(|_| "{repo}"))
+        {
+            if index > literal_start {
+                parts.push(shell_quote(&raw[literal_start..index]));
+            }
+            parts.push("\"$PWD\"".to_owned());
+            index += token.len();
+            literal_start = index;
+            continue;
+        }
+        if let Some((var, len)) = match_remote_place_var(rest) {
+            if index > literal_start {
+                parts.push(shell_quote(&raw[literal_start..index]));
+            }
+            parts.push(format!("\"${{{var}:-}}\""));
+            index += len;
+            literal_start = index;
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        index += ch.len_utf8();
+    }
+    if literal_start < raw.len() {
+        parts.push(shell_quote(&raw[literal_start..]));
+    }
+    parts.concat()
+}
+
+fn match_remote_place_var(rest: &str) -> Option<(&'static str, usize)> {
+    if let Some(braced) = rest.strip_prefix("${") {
+        return REMOTE_PLACE_VARS.iter().find_map(|name| {
+            braced
+                .strip_prefix(name)
+                .filter(|after| after.starts_with('}'))
+                .map(|_| (*name, name.len() + 3))
+        });
+    }
+    let after_dollar = rest.strip_prefix('$')?;
+    REMOTE_PLACE_VARS.iter().find_map(|name| {
+        let after_name = after_dollar.strip_prefix(name)?;
+        let next = after_name.as_bytes().first().copied();
+        (next.is_none_or(|byte| !byte.is_ascii_alphanumeric() && byte != b'_'))
+            .then_some((*name, name.len() + 1))
+    })
+}
+
 fn render_task_env_value(value: &str, project_root: &Path) -> String {
     let project_rendered = project_root.display().to_string();
     value
@@ -190,7 +339,7 @@ mod tests {
 
     use super::{
         render_builtin_task_reference_invocation, render_command_template,
-        render_rhai_step_invocation,
+        render_remote_step_command, render_rhai_step_invocation, wrap_remote_command_with_task_env,
     };
     use crate::RunSpecContext;
 
@@ -306,5 +455,59 @@ mod tests {
 
         assert!(rendered.contains("/usr/local/bin/effigy"));
         assert!(rendered.contains("script run --file"));
+    }
+
+    #[test]
+    fn remote_step_command_preserves_project_placeholder_inside_single_and_double_quotes() {
+        let env = BTreeMap::<String, String>::new();
+        let env_profiles = BTreeMap::<String, ManifestEnvEntry>::new();
+        let catalogs = Vec::new();
+        let args = Vec::new();
+        let ctx = RunSpecContext {
+            task_name: "lifecycle",
+            task_env: &env,
+            task_env_file: None,
+            env_profiles: &env_profiles,
+            args_rendered: "",
+            args_raw: &args,
+            repo_root: Path::new("/host/checkout"),
+            bundle_root: None,
+            catalogs: &catalogs,
+            task_scope_cwd: Path::new("/host/checkout"),
+            invocation_cwd: Path::new("/host/checkout"),
+            runtime_env_schema_override: None,
+            host_env_aliases: &[],
+            depth: 0,
+            resolver: &|_, _, _| unreachable!("resolver"),
+        };
+
+        let template = r#"printf '%s|%s|%s|%s|%s\n' '{project}' 'prefix-{repo}/sub' "{project}" "{repo}_dir" {project}/raw"#;
+        let rendered = render_remote_step_command(template, ctx);
+        let wrapped = wrap_remote_command_with_task_env(
+            rendered,
+            &BTreeMap::from([("STEP".to_owned(), "{project}/step".to_owned())]),
+            &env,
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work_dir = dir.path().join("remote with spaces");
+        std::fs::create_dir_all(&work_dir).expect("create work dir");
+        let work_dir = work_dir.canonicalize().expect("canonicalize work dir");
+
+        let out = std::process::Command::new("sh")
+            .args(["-c", &wrapped])
+            .current_dir(&work_dir)
+            .output()
+            .expect("run rendered command");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let p = work_dir.display().to_string();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{p}|prefix-{p}/sub|{p}|{p}_dir|{p}/raw\n")
+        );
     }
 }

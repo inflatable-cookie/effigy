@@ -1199,10 +1199,10 @@ A constraint is `local`, `any`, `host`, a bare OS (`linux`, `darwin`, or
 architectures are `arm64`/`aarch64` and `x86_64`/`amd64`. A bare `arm64` or
 `aarch64` selects `any-aarch64`; bare `x86_64` or `amd64` selects `any-x86_64`.
 Unknown single words are invalid. `host` components resolve to the invoking
-host. For non-local constraints Effigy exports Barge's canonical form as
-`OXIDE_PLATFORM`; for
-`local` it removes that variable from the child environment, including any
-inherited value. This controls Oxide placement independently of `run_in`.
+host. This controls Barge platform placement independently of `run_in`; Effigy
+no longer exports `OXIDE_PLATFORM` for non-local platforms, and clears any
+inherited `OXIDE_PLATFORM` when a task or suite runs locally so host `oxide`
+always uses the local pool.
 
 Append capability needs with `+`: `+display`, `+gpu`, `+remote`, `+cores=N`,
 `+memory=SIZE`, `+vram=SIZE`, and `+label=NAME`. `N` is a positive whole
@@ -1212,36 +1212,43 @@ units). Scalar needs can appear once, while labels may repeat. For example,
 at least eight cores, and 16 GiB of memory. These suffixes work in task
 defaults, task tables, test suites, and `--platform`.
 
-On an account with Barge state, a task with a non-local constraint is placed by
-Barge. It runs on the remote target Barge chooses when one wins. Effigy
-sends the checkout's Git tree and its working-tree patch, runs the command with
-`sh -c` in the same checkout-relative directory, and forwards only the task's
-explicit environment, so the host's ambient environment never reaches the
-remote machine. The remote exit status and output come back as the task's own.
-Barge keeps a run here only when this host natively satisfies the platform and
-no remote target wins. A container-only match is refused, because tasks do not
-run in containers yet. A checkout the remote machine cannot receive (no
-`origin`, a dirty or unchecked-out submodule) takes the same host rule. Clean
-submodules ship, and the machine checks them out at their recorded commits. The
-checkout and submodule needs are worked out before Barge picks a target, so only
-a target that can take them is chosen. A stop before the remote run starts sends
-nothing; a stop during it cancels the run.
+On an account with Barge state, a task or `[test.suites.<name>]` suite with a
+non-local constraint is placed by Barge through the unified v2 execution path
+across all languages (including Svelte/TS/Bun/Vitest, Python, shell, and
+Rust/Oxide commands). It runs on the remote target Barge chooses when one wins.
+Effigy sends the checkout's Git tree and its working-tree patch, runs the command
+with `sh -c` in the same checkout-relative directory, and forwards only the
+task or suite's explicit environment, so the host's ambient environment never
+reaches the remote machine. The remote exit status and output come back as the
+task or suite's own. Barge keeps a run here only when this host natively
+satisfies the platform and no remote target wins. A container-only match is
+refused, because tasks do not run in containers via Barge placement. A checkout
+the remote machine cannot receive (no `origin`, a dirty or unchecked-out
+submodule) takes the same host rule. Clean submodules ship, and the machine
+checks them out at their recorded commits. The checkout and submodule needs are
+worked out before Barge picks a target, so only a target that can take them is
+chosen. A stop before the remote run starts sends nothing; a stop during it
+cancels the run.
 
-Commands that invoke `oxide`, read `OXIDE_PLATFORM`, or reach one stay on this
-host until Oxide runs on remote targets. Effigy follows the invocations a command
-makes: a script file it names; a `package.json` script it runs, with the `pre` and
-`post` hooks npm runs around it (`npm run build` also follows `prebuild` and
-`postbuild`); the lifecycle scripts an `npm install` or `npm test` runs; a Make or
-just recipe and its prerequisites; and an `effigy` task from the manifests. It
-follows these within a bounded depth, so `sh scripts/build.sh` that runs
-`bun run build` into `"build": "oxide build"` stays local. A literal directory
-change (`cd web`, `pushd web`, `--prefix web`, `-C web`) and a workspace selection
-(`npm -w web`, `yarn workspace web`, `pnpm --filter web`) are followed into that
-package, so `cd web && bun test` stays remote-eligible when `web` is not Oxide. A
-directory or workspace the guard cannot read, such as `cd $DIR`, `cd ..`, `popd`,
-a subshell, or a workspace no package declares, is never sent to a remote machine:
-it runs here only when this host natively satisfies the platform, and is refused
-otherwise. A reference the guard cannot resolve stays local too.
-Unrelated tasks, such as `bun run test` beside a separate Oxide task, remain
-remote-eligible. A remote run does not yet get stdin, a terminal, or Barge's
-shared cache directories.
+When the chosen remote target advertises Barge's `env_places` capability, Effigy
+injects persistent cache defaults without overriding explicit task or suite
+environment entries:
+
+- `BUN_INSTALL_CACHE_DIR=${BARGE_SHARED_CACHE_DIR}/bun`
+- `npm_config_cache=${BARGE_SHARED_CACHE_DIR}/npm`
+- `pnpm_config_store_dir=${BARGE_SHARED_CACHE_DIR}/pnpm`
+- `COREPACK_HOME=${BARGE_SHARED_CACHE_DIR}/corepack`
+- `CARGO_HOME=${BARGE_SHARED_CACHE_DIR}/cargo`
+- `CARGO_TARGET_DIR=${BARGE_CACHE_DIR}/target`
+
+Remote v2 runs also supply an automatic `prepare` step (running with network
+access and Barge's Git credential relay before `command`) when the working
+directory or checkout carries known lockfiles:
+
+- `bun.lock` / `bun.lockb`: `bun install --frozen-lockfile`
+- `pnpm-lock.yaml`: `pnpm install --frozen-lockfile` (honoring resolved `pnpm_config_store_dir`)
+- `package-lock.json`: `npm ci --prefer-offline`
+- `Cargo.lock`: `cargo fetch --locked` (passing `--manifest-path` when nested)
+
+Compound repositories with both Rust and JS lockfiles run the matching `prepare`
+steps for their scope. A remote run still does not get stdin or a terminal.

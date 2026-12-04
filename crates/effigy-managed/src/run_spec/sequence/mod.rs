@@ -7,7 +7,7 @@ use effigy_manifest::{
 };
 
 use super::{RenderedRun, RunSpecContext};
-use projection::project_run_sequence;
+use projection::{project_remote_run_sequence, project_run_sequence};
 
 mod dotenv;
 mod env_files;
@@ -22,6 +22,23 @@ pub(super) fn render_run_sequence_with_env_overrides(
     context: RunSpecContext<'_>,
     env_overrides: &BTreeMap<String, Option<String>>,
 ) -> Result<RenderedRun, ManagedError> {
+    render_sequence(steps, context, env_overrides, false)
+}
+
+pub(super) fn render_remote_run_sequence_with_env_overrides(
+    steps: &[ManifestManagedRunStep],
+    context: RunSpecContext<'_>,
+    env_overrides: &BTreeMap<String, Option<String>>,
+) -> Result<RenderedRun, ManagedError> {
+    render_sequence(steps, context, env_overrides, true)
+}
+
+fn render_sequence(
+    steps: &[ManifestManagedRunStep],
+    context: RunSpecContext<'_>,
+    env_overrides: &BTreeMap<String, Option<String>>,
+    remote: bool,
+) -> Result<RenderedRun, ManagedError> {
     if steps.is_empty() {
         return Err(ManagedError::task_invocation(format!(
             "task `{}` has an empty run array",
@@ -29,7 +46,11 @@ pub(super) fn render_run_sequence_with_env_overrides(
         )));
     }
 
-    let projected = project_run_sequence(steps, context, env_overrides)?;
+    let projected = if remote {
+        project_remote_run_sequence(steps, context, env_overrides)?
+    } else {
+        project_run_sequence(steps, context, env_overrides)?
+    };
     Ok(RenderedRun {
         env: projected.env,
         command: projected

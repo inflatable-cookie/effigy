@@ -86,48 +86,61 @@ impl effigy_builtin::HostSuiteCustody for SuiteCustody {
         env: &std::collections::BTreeMap<String, String>,
         capture: bool,
     ) -> Result<effigy_builtin::HostSuiteOutcome, BuiltinError> {
-        let Some(run) = self.run.as_mut() else {
-            return Err(BuiltinError::task_invocation(
-                "the suite's run was already settled",
-            ));
-        };
-        let _scope = run.enter();
-        let exit = crate::runner::task_engine::run_plain_on_host(
-            run,
-            crate::runner::task_engine::PlainCommand {
-                command,
-                cwd,
-                env: env
-                    .iter()
-                    .map(|(key, value)| {
-                        (
-                            key.clone(),
-                            crate::runner::task_engine::EnvOverride::Plain(value.clone()),
-                        )
-                    })
-                    .collect(),
-                capture,
+        self.run_host_command(command, cwd, env, capture)
+    }
+
+    fn run_suite(
+        &mut self,
+        request: effigy_builtin::HostSuiteRun<'_>,
+    ) -> Result<effigy_builtin::HostSuiteOutcome, BuiltinError> {
+        let parsed =
+            effigy_manifest::ManifestTaskPlatform::parse(request.platform).map_err(|error| {
+                BuiltinError::task_invocation(format!(
+                    "invalid suite platform `{}`: {error}",
+                    request.platform
+                ))
+            })?;
+        if request.remote_eligible && !parsed.is_local() {
+            let Some(run) = self.run.as_mut() else {
+                return Err(BuiltinError::task_invocation(
+                    "the suite's run was already settled",
+                ));
+            };
+            let _scope = run.enter();
+            let suite_env = request
+                .suite_env
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        crate::runner::task_engine::EnvOverride::Plain(value.clone()),
+                    )
+                })
+                .collect();
+            let remote_command = crate::runner::task_engine::PlainCommand {
+                command: request.command,
+                cwd: request.cwd,
+                env: suite_env,
+                capture: request.capture,
                 timeout_ms: None,
-            },
-        )
-        .map_err(|error| BuiltinError::task_invocation(error.to_string()))?;
-        let stopped = exit.stopped;
-        self.attempt = Some(
-            if !stopped
-                && matches!(
-                    exit.workload,
-                    effigy_kernel::outcome::WorkloadOutcome::Cancelled { .. }
-                )
+            };
+            if let Some(exit) = crate::runner::task_engine::try_run_for_platform_checked(
+                &run.target().label,
+                request.platform,
+                &remote_command,
+                request.remote_error,
+            )
+            .map_err(|error| BuiltinError::task_invocation(error.to_string()))?
             {
-                effigy_kernel::outcome::WorkloadOutcome::Failed { code: exit.code }
-            } else {
-                exit.workload
-            },
-        );
-        Ok(effigy_builtin::HostSuiteOutcome {
-            code: Some(exit.code),
-            stopped,
-        })
+                return Ok(self.record_exit(exit));
+            }
+        }
+        self.run_host_command(
+            request.host_command,
+            request.cwd,
+            request.host_env,
+            request.capture,
+        )
     }
 
     fn settle(mut self: Box<Self>, outcome: &effigy_builtin::HostSuiteOutcome) {
@@ -144,6 +157,71 @@ impl effigy_builtin::HostSuiteCustody for SuiteCustody {
         });
         for warning in run.close(workload) {
             eprintln!("warning: {}: {warning}", self.label);
+        }
+    }
+}
+
+impl SuiteCustody {
+    fn run_host_command(
+        &mut self,
+        command: &str,
+        cwd: &Path,
+        env: &std::collections::BTreeMap<String, String>,
+        capture: bool,
+    ) -> Result<effigy_builtin::HostSuiteOutcome, BuiltinError> {
+        let Some(run) = self.run.as_mut() else {
+            return Err(BuiltinError::task_invocation(
+                "the suite's run was already settled",
+            ));
+        };
+        let _scope = run.enter();
+        let mut plain_env: Vec<(String, crate::runner::task_engine::EnvOverride)> = env
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.clone(),
+                    crate::runner::task_engine::EnvOverride::Plain(value.clone()),
+                )
+            })
+            .collect();
+        plain_env.push((
+            "OXIDE_PLATFORM".to_owned(),
+            crate::runner::task_engine::EnvOverride::Remove,
+        ));
+        let exit = crate::runner::task_engine::run_plain_on_host(
+            run,
+            crate::runner::task_engine::PlainCommand {
+                command,
+                cwd,
+                env: plain_env,
+                capture,
+                timeout_ms: None,
+            },
+        )
+        .map_err(|error| BuiltinError::task_invocation(error.to_string()))?;
+        Ok(self.record_exit(exit))
+    }
+
+    fn record_exit(
+        &mut self,
+        exit: crate::runner::task_engine::PlainExit,
+    ) -> effigy_builtin::HostSuiteOutcome {
+        let stopped = exit.stopped;
+        self.attempt = Some(
+            if !stopped
+                && matches!(
+                    exit.workload,
+                    effigy_kernel::outcome::WorkloadOutcome::Cancelled { .. }
+                )
+            {
+                effigy_kernel::outcome::WorkloadOutcome::Failed { code: exit.code }
+            } else {
+                exit.workload
+            },
+        );
+        effigy_builtin::HostSuiteOutcome {
+            code: Some(exit.code),
+            stopped,
         }
     }
 }

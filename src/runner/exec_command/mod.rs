@@ -354,17 +354,15 @@ fn run_raw_exec(request: RawExecRequest<'_>) -> Result<String, RunnerError> {
         None
     };
     let mut scoped_command = Vec::new();
-    if let Some(platform) =
-        crate::runner::task_engine::platform_override().filter(|_| !command.is_empty())
+    if crate::runner::task_engine::platform_override()
+        .filter(|_| !command.is_empty())
+        .is_some()
     {
         scoped_command.extend([
             "env".to_owned(),
             "-u".to_owned(),
             "OXIDE_PLATFORM".to_owned(),
         ]);
-        if let Some(value) = platform {
-            scoped_command.push(format!("OXIDE_PLATFORM={value}"));
-        }
     }
     scoped_command.extend_from_slice(command);
     let args = build_raw_exec_args(

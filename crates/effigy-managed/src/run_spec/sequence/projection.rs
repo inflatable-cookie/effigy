@@ -1,8 +1,8 @@
 use crate::ManagedError;
 use effigy_manifest::ManifestManagedRunStep;
 
-use super::super::command::wrap_command_with_task_env;
-use super::super::run_step::resolve_task_run_step;
+use super::super::command::{wrap_command_with_task_env, wrap_remote_command_with_task_env};
+use super::super::run_step::{resolve_remote_task_run_step, resolve_task_run_step};
 use super::super::RunSpecContext;
 use super::env_resolution::StepEnvAccumulator;
 
@@ -16,6 +16,23 @@ pub fn project_run_sequence(
     steps: &[ManifestManagedRunStep],
     context: RunSpecContext<'_>,
     env_overrides: &std::collections::BTreeMap<String, Option<String>>,
+) -> Result<ProjectedRunSequence, ManagedError> {
+    project_run_sequence_for_target(steps, context, env_overrides, false)
+}
+
+pub fn project_remote_run_sequence(
+    steps: &[ManifestManagedRunStep],
+    context: RunSpecContext<'_>,
+    env_overrides: &std::collections::BTreeMap<String, Option<String>>,
+) -> Result<ProjectedRunSequence, ManagedError> {
+    project_run_sequence_for_target(steps, context, env_overrides, true)
+}
+
+fn project_run_sequence_for_target(
+    steps: &[ManifestManagedRunStep],
+    context: RunSpecContext<'_>,
+    env_overrides: &std::collections::BTreeMap<String, Option<String>>,
+    remote: bool,
 ) -> Result<ProjectedRunSequence, ManagedError> {
     let mut commands = Vec::<String>::with_capacity(steps.len());
     let mut timeouts = Vec::with_capacity(steps.len());
@@ -31,7 +48,11 @@ pub fn project_run_sequence(
             context.repo_root,
             context.catalogs,
         )?;
-        let command = resolve_task_run_step(step, context)?;
+        let command = if remote {
+            resolve_remote_task_run_step(step, context)?
+        } else {
+            resolve_task_run_step(step, context)?
+        };
         // A host run in a runtime-scoped checkout resolves the canonical
         // declared backing-service alias in the value each step receives
         // (effigy#431, contract 005).
@@ -52,11 +73,12 @@ pub fn project_run_sequence(
         if commands.is_empty() {
             env = step_env.clone();
         }
-        commands.push(wrap_command_with_task_env(
-            command,
-            &step_env,
-            context.repo_root,
-        ));
+        let wrapped = if remote {
+            wrap_remote_command_with_task_env(command, &step_env, context.task_env)
+        } else {
+            wrap_command_with_task_env(command, &step_env, context.repo_root)
+        };
+        commands.push(wrapped);
         timeouts.push(step.timeout_ms());
     }
 

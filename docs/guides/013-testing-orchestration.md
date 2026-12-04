@@ -135,20 +135,26 @@ Operational notes:
   effigy re-entries keep their own routing
 - `teardown_policy` defaults to `on-success`
 - `teardown_policy = "always"` guarantees cleanup after setup failure or runner failure
-- `platform` sets the suite's Oxide platform constraint; `effigy test --plan` shows the resolved value
+- `platform` sets the suite's Barge platform constraint; `effigy test --plan` shows the resolved value
 - use `effigy test managed -- --package my-crate --test my_test` when forwarding raw runner args
 - use `effigy test --plan` to inspect `platform`, `suite-env`, `suite-env-files`, `setup-steps`, `teardown-steps`, and `teardown-policy`
 
 Platform precedence is per invocation: `--platform <SPEC>` overrides every
 suite; otherwise a suite's `platform` overrides `[task_defaults].platform`;
-with neither configured, the suite uses `local` and clears `OXIDE_PLATFORM`.
-The accepted `<SPEC>` grammar is the same as task platform constraints,
-including `host`, bare OS or architecture names, `any`, and `local`, followed
-by optional capability needs such as `+display`, `+gpu`, `+remote`, `+cores=8`,
-`+memory=16g`, `+vram=512m`, or `+label=oxide`.
+with neither configured, the suite uses `local`. The accepted `<SPEC>` grammar
+is the same as task platform constraints, including `host`, bare OS or
+architecture names, `any`, and `local`, followed by optional capability needs
+such as `+display`, `+gpu`, `+remote`, `+cores=8`, `+memory=16g`, `+vram=512m`,
+or `+label=oxide`.
 
-Suites run on this host whatever their platform selects. Remote suite dispatch
-is pending (effigy#1213); task dispatch in guide 022 is live.
+Portable host-runtime suites (`[test.suites.<name>]` as well as detected Rust
+and JavaScript suites) dispatch through the unified Barge v2 remote execution
+path (see [guide 022](022-manifest-cookbook.md#task-platform-constraints)),
+preserving `setup`, `run`, and `teardown` lifecycle semantics, injecting
+`env_places` cache defaults, and running lockfile-aware ecosystem `prepare`
+steps before the suite command. Suites that resolve to `local`, or that Barge
+places on the invoking host, run locally and clear any inherited
+`OXIDE_PLATFORM` so host `oxide` uses the local pool without double-placement.
 
 Focused suites can stay off the default board:
 

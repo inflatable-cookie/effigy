@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub(in crate::runner) struct LaunchInputs {
     env: Vec<(String, EnvOverride)>,
+    platform: Option<Option<String>>,
     capture: bool,
     deadline: Option<Instant>,
 }
@@ -26,6 +27,7 @@ impl SpawnScope {
             .with(|scopes| scopes.borrow().last().cloned())
             .unwrap_or_else(|| LaunchInputs {
                 env: Vec::new(),
+                platform: None,
                 capture: false,
                 deadline: effigy_core::run_deadline::workload_ceiling(),
             })
@@ -34,10 +36,7 @@ impl SpawnScope {
     pub(in crate::runner) fn platform(value: Option<String>) -> Self {
         let mut inputs = Self::capture();
         inputs.env.retain(|(key, _)| key != "OXIDE_PLATFORM");
-        inputs.env.push((
-            "OXIDE_PLATFORM".to_owned(),
-            value.map_or(EnvOverride::Remove, EnvOverride::Plain),
-        ));
+        inputs.platform = Some(value);
         SCOPES.with(|scopes| scopes.borrow_mut().push(inputs));
         Self
     }
@@ -128,27 +127,17 @@ pub(in crate::runner) fn remaining() -> Option<Duration> {
 
 /// The selected platform, if an execution scope has one.
 pub(in crate::runner) fn platform_override() -> Option<Option<String>> {
-    entries().into_iter().rev().find_map(|(key, value)| {
-        if key != "OXIDE_PLATFORM" {
-            return None;
-        }
-        match value {
-            EnvOverride::Plain(value) => Some(Some(value)),
-            EnvOverride::Remove => Some(None),
-            EnvOverride::Secret(_) => None,
-        }
+    SCOPES.with(|scopes| {
+        scopes
+            .borrow()
+            .last()
+            .and_then(|inputs| inputs.platform.clone())
     })
 }
 
 pub(in crate::runner) fn apply_platform(command: &mut std::process::Command) {
-    match platform_override() {
-        Some(Some(value)) => {
-            command.env("OXIDE_PLATFORM", value);
-        }
-        Some(None) => {
-            command.env_remove("OXIDE_PLATFORM");
-        }
-        None => {}
+    if platform_override().is_some() {
+        command.env_remove("OXIDE_PLATFORM");
     }
 }
 
@@ -157,16 +146,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn platform_scope_keeps_need_suffixes_and_removes_local_platforms() {
+    fn platform_scope_keeps_need_suffixes_and_clears_oxide_platform_for_local_exec() {
         let remote = SpawnScope::platform(Some("linux-any+gpu+cores=8".to_owned()));
         assert_eq!(
             platform_override(),
             Some(Some("linux-any+gpu+cores=8".to_owned()))
         );
+        assert!(spawn_plain_env().is_empty());
         drop(remote);
 
         let local = SpawnScope::platform(None);
         assert_eq!(platform_override(), Some(None));
+        assert!(spawn_plain_env().is_empty());
         drop(local);
         assert_eq!(platform_override(), None);
     }
@@ -223,6 +214,7 @@ mod tests {
         let parent_at = Instant::now() + Duration::from_secs(10);
         let parent = LaunchInputs {
             env: vec![("KEY".into(), EnvOverride::Secret("parent".into()))],
+            platform: None,
             capture: true,
             deadline: Some(parent_at),
         };

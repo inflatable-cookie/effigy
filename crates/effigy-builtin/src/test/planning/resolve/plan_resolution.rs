@@ -16,6 +16,7 @@ type ResolvedTargetTestPlans = (
     Vec<BuiltinResolvedPlan>,
     String,
     BTreeMap<String, String>,
+    BTreeMap<String, String>,
     ManifestCargoEnvMatchMode,
 );
 
@@ -31,6 +32,7 @@ pub(super) fn resolve_target_test_plans(
         package_manager,
         runner_overrides,
         cargo_env,
+        remote_cargo_env,
         cargo_env_match,
     } = resolve_target_test_config(catalogs, target_root, host_runtime.then_some(()).and(ports))?;
 
@@ -42,13 +44,17 @@ pub(super) fn resolve_target_test_plans(
                     |BuiltinConfiguredSuite {
                          suite,
                          command,
+                         remote_command,
+                         remote_render_error,
                          platform,
                          env,
                          suite_env,
                          suite_env_files,
                          setup_command,
+                         remote_setup_command,
                          setup_steps,
                          teardown_command,
+                         remote_teardown_command,
                          teardown_steps,
                          teardown_policy,
                          is_default,
@@ -56,14 +62,18 @@ pub(super) fn resolve_target_test_plans(
                      }| BuiltinResolvedPlan {
                         suite: suite.clone(),
                         command,
+                        remote_command,
+                        remote_render_error,
                         platform,
                         auto_workspace_scope: false,
                         env,
                         suite_env,
                         suite_env_files,
                         setup_command,
+                        remote_setup_command,
                         setup_steps,
                         teardown_command,
+                        remote_teardown_command,
                         teardown_steps,
                         teardown_policy,
                         is_default,
@@ -74,6 +84,7 @@ pub(super) fn resolve_target_test_plans(
                 .collect::<Vec<BuiltinResolvedPlan>>(),
             "configured".to_owned(),
             cargo_env,
+            remote_cargo_env,
             cargo_env_match,
         ));
     }
@@ -111,14 +122,18 @@ pub(super) fn resolve_target_test_plans(
                 Ok(BuiltinResolvedPlan {
                     suite: plan.runner.label().to_owned(),
                     command: plan.command,
+                    remote_command: None,
+                    remote_render_error: None,
                     platform: default_platform.clone(),
                     auto_workspace_scope,
                     env: BTreeMap::new(),
                     suite_env: None,
                     suite_env_files: Vec::new(),
                     setup_command: None,
+                    remote_setup_command: None,
                     setup_steps: 0,
                     teardown_command: None,
+                    remote_teardown_command: None,
                     teardown_steps: 0,
                     teardown_policy: effigy_manifest::ManifestTestSuiteTeardownPolicy::OnSuccess,
                     is_default: true,
@@ -129,6 +144,7 @@ pub(super) fn resolve_target_test_plans(
             .collect::<Result<Vec<BuiltinResolvedPlan>, BuiltinError>>()?,
         "auto-detected".to_owned(),
         cargo_env,
+        remote_cargo_env,
         cargo_env_match,
     ))
 }

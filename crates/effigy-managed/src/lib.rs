@@ -38,8 +38,9 @@ pub use profiles::{
     select_concurrent_profile, ResolvedConcurrentProfile, DEFAULT_MANAGED_PROFILE,
 };
 pub use run_spec::{
-    render_builtin_reference_invocation, render_run_step_sequence, render_step_command_template,
-    render_task_run_spec, resolve_run_step_env, wrap_command_with_env,
+    render_builtin_reference_invocation, render_remote_run_step_sequence_with_env_overrides,
+    render_run_step_sequence, render_step_command_template, render_task_run_spec,
+    resolve_remote_task_run_spec_with_env_overrides, resolve_run_step_env, wrap_command_with_env,
     wrap_reference_command_in_cwd, RunSpecContext, StepEnvAccumulator,
 };
 

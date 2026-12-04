@@ -104,12 +104,16 @@ Rules:
   resolvable target fails before execution instead of silently running on the
   host or choosing a container by location.
 
-A task platform requirement is separate from this route. The CLI override wins
-over the selected task and its manifest default; omission is local. Barge parses
-the platform and optional `+display`, `+gpu`, `+remote`, `+cores=N`, `+memory=SIZE`,
-`+vram=SIZE`, and `+label=NAME` needs, resolving host components at invocation.
-Child workloads get the canonical `OXIDE_PLATFORM`, or have that variable
-removed for local.
+A task or test-suite platform requirement is separate from this route. The CLI
+override wins over the selected task/suite and its manifest default; omission is
+local. Barge parses the platform and optional `+display`, `+gpu`, `+remote`,
+`+cores=N`, `+memory=SIZE`, `+vram=SIZE`, and `+label=NAME` needs, resolving
+host components at invocation. All non-local tasks and host-runtime test suites
+(including Rust/Oxide, JS/TS, Python, and shell commands) dispatch through the
+unified Barge v2 placement and execution path, with `env_places` cache defaults
+and lockfile-aware ecosystem `prepare` steps. Effigy no longer exports
+`OXIDE_PLATFORM`, and clears any inherited `OXIDE_PLATFORM` whenever execution
+stays local.
 
 No caller may decide host-versus-container execution by directly probing cwd,
 env vars, or process state after a request has been built.
