@@ -527,21 +527,27 @@ fn request_source(
         archive: None,
         patch: None,
     };
-    // The live daemon capability is only known after Barge wakes and connects
-    // to it, so keep explicit place-dependent values in the shell preamble.
+    // Barge only learns the live daemon capability after wake, so keep explicit
+    // place-dependent values in preambles that select a path at execution time.
     let env_plan = remote_env_for_request(checkout, command, false)?;
-    request.env = env_plan.env;
-    request.env_place_defaults = if request.version == RunVersion::V2 {
-        env_plan.env_place_defaults
+    let env_places_marker = if request.version == RunVersion::V2 {
+        env_places_marker_key(&env_plan)
     } else {
-        BTreeMap::new()
+        None
     };
+    request.env = env_plan.env;
+    request.env_place_defaults = env_plan.env_place_defaults.clone();
+    if let Some(marker) = &env_places_marker {
+        request
+            .env_place_defaults
+            .insert(marker.clone(), "1".to_owned());
+    }
     let rel_cwd = relative_cwd(checkout, command.cwd)?;
     let command_preamble = remote_effective_env_preamble(
         &env_plan.explicit_path,
         &env_plan.deferred_shell_env,
         rel_cwd.as_deref(),
-        false,
+        env_places_marker.as_deref(),
         true,
     );
     let script = join_shell_preamble(&command_preamble, command.command);
@@ -550,7 +556,7 @@ fn request_source(
         &env_plan.explicit_path,
         &env_plan.deferred_shell_env,
         rel_cwd.as_deref(),
-        false,
+        env_places_marker.as_deref(),
         false,
     );
     request.prepare =
@@ -613,6 +619,33 @@ fn remote_project_root_place(rel_cwd: Option<&str>) -> String {
         Some(rel) => format!("${{BARGE_WORK_DIR}}/{rel}"),
         None => "${BARGE_WORK_DIR}".to_owned(),
     }
+}
+
+fn env_places_marker_key(env_plan: &RemoteEnvPlan) -> Option<String> {
+    let needs_marker = !env_plan.deferred_shell_env.is_empty()
+        || match &env_plan.explicit_path {
+            ExplicitPath::Set(path) => {
+                let place_expr =
+                    shell_expr_with_remote_tokens(path, "\"${BARGE_WORK_DIR:-}\"", true);
+                let fallback_expr = shell_expr_with_remote_tokens(path, "\"$PWD\"", false);
+                place_expr != fallback_expr
+            }
+            ExplicitPath::Default | ExplicitPath::Remove => false,
+        };
+    if !needs_marker {
+        return None;
+    }
+
+    let mut marker = "EFFIGY_INTERNAL_ENV_PLACES".to_owned();
+    while env_plan.env.contains_key(&marker)
+        || env_plan
+            .deferred_shell_env
+            .iter()
+            .any(|(key, _)| key == &marker)
+    {
+        marker.push('_');
+    }
+    Some(marker)
 }
 
 fn contains_project_placeholder(value: &str) -> bool {
@@ -704,14 +737,21 @@ fn remote_effective_env_preamble(
     explicit_path: &ExplicitPath,
     deferred_shell_env: &[(String, String)],
     rel_cwd: Option<&str>,
-    supports_env_places: bool,
+    env_places_marker: Option<&str>,
     include_local_node_bin: bool,
 ) -> Vec<String> {
     let mut preamble = Vec::new();
     for (key, raw_value) in deferred_shell_env {
         if is_valid_shell_var_name(key) {
-            let expr = shell_expr_with_remote_tokens(raw_value, "\"$PWD\"", supports_env_places);
-            preamble.push(format!("{key}={expr}\nexport {key}"));
+            let place_value =
+                shell_expr_with_remote_tokens(raw_value, &shell_project_place_expr(rel_cwd), true);
+            let fallback_value = shell_expr_with_remote_tokens(raw_value, "\"$PWD\"", false);
+            preamble.push(env_assignment(
+                key,
+                place_value,
+                fallback_value,
+                env_places_marker,
+            ));
         }
     }
 
@@ -734,22 +774,46 @@ fn remote_effective_env_preamble(
         }
         ExplicitPath::Default => {}
         ExplicitPath::Set(raw_path) => {
-            let project_expr = if supports_env_places {
-                match rel_cwd {
-                    Some(rel) => format!("\"${{BARGE_WORK_DIR:-}}\"/{}", shell_quote(rel)),
-                    None => "\"${BARGE_WORK_DIR:-}\"".to_owned(),
-                }
-            } else {
-                "\"$PWD\"".to_owned()
-            };
-            let expr = shell_expr_with_remote_tokens(raw_path, &project_expr, supports_env_places);
-            preamble.push(format!("PATH={expr}\nexport PATH"));
+            let place_value =
+                shell_expr_with_remote_tokens(raw_path, &shell_project_place_expr(rel_cwd), true);
+            let fallback_value = shell_expr_with_remote_tokens(raw_path, "\"$PWD\"", false);
+            preamble.push(env_assignment(
+                "PATH",
+                place_value,
+                fallback_value,
+                env_places_marker,
+            ));
         }
         ExplicitPath::Remove => {
             preamble.push("unset PATH".to_owned());
         }
     }
+    if let Some(marker) = env_places_marker {
+        preamble.push(format!("unset {marker}"));
+    }
     preamble
+}
+
+fn shell_project_place_expr(rel_cwd: Option<&str>) -> String {
+    match rel_cwd {
+        Some(rel) => format!("\"${{BARGE_WORK_DIR:-}}\"/{}", shell_quote(rel)),
+        None => "\"${BARGE_WORK_DIR:-}\"".to_owned(),
+    }
+}
+
+fn env_assignment(
+    key: &str,
+    place_value: String,
+    fallback_value: String,
+    env_places_marker: Option<&str>,
+) -> String {
+    if let Some(marker) = env_places_marker {
+        format!(
+            "if [ \"${{{marker}:-}}\" = 1 ]; then\n  {key}={place_value}\nelse\n  {key}={fallback_value}\nfi\nexport {key}"
+        )
+    } else {
+        format!("{key}={fallback_value}\nexport {key}")
+    }
 }
 
 fn join_shell_preamble(preamble: &[String], command: &str) -> String {
@@ -766,17 +830,11 @@ fn join_shell_preamble(preamble: &[String], command: &str) -> String {
 fn remote_command_script(
     command: &str,
     rel_cwd: Option<&str>,
-    supports_env_places: bool,
     explicit_path: &ExplicitPath,
     deferred_shell_env: &[(String, String)],
 ) -> String {
-    let preamble = remote_effective_env_preamble(
-        explicit_path,
-        deferred_shell_env,
-        rel_cwd,
-        supports_env_places,
-        true,
-    );
+    let preamble =
+        remote_effective_env_preamble(explicit_path, deferred_shell_env, rel_cwd, None, true);
     join_shell_preamble(&preamble, command)
 }
 
@@ -1708,7 +1766,9 @@ mod tests {
             ),
             (
                 "CARGO_HOME".to_owned(),
-                EnvOverride::Plain("{project}/.effigy/cargo-home".to_owned()),
+                EnvOverride::Plain(
+                    "{project}/.effigy/${BARGE_SHARED_CACHE_DIR}/cargo-home".to_owned(),
+                ),
             ),
         ];
         let mut request = placement_request(
@@ -1732,6 +1792,8 @@ mod tests {
             .args(&prepare[1..])
             .current_dir(root)
             .env("BARGE_WORK_DIR", root)
+            .env("BARGE_CACHE_DIR", "/remote/cache")
+            .env("BARGE_SHARED_CACHE_DIR", "/remote/shared-cache")
             .env("PATH", "/usr/bin:/bin")
             .env_remove("CARGO_HOME")
             .output()
@@ -1743,10 +1805,128 @@ mod tests {
         );
 
         let expected = format!(
-            "cargo:fetch --locked|CARGO_HOME={}/.effigy/cargo-home\npnpm:install --frozen-lockfile\n",
+            "cargo:fetch --locked|CARGO_HOME={}/.effigy/${{BARGE_SHARED_CACHE_DIR}}/cargo-home\npnpm:install --frozen-lockfile\n",
             root.display()
         );
         assert_eq!(std::fs::read_to_string(&log_file).expect("log"), expected);
+    }
+
+    #[test]
+    fn remote_task_expands_places_for_explicit_env_in_command_and_prepare_after_wake() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("checkout");
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
+        std::fs::write(root.join("pnpm-lock.yaml"), "").expect("pnpm lock");
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").expect("Cargo.toml");
+        std::fs::write(root.join("Cargo.lock"), "").expect("Cargo.lock");
+
+        let cache = tempfile::tempdir().expect("remote cache");
+        let bin_dir = cache.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("cache bin");
+        let shared_cache = tempfile::tempdir().expect("shared cache");
+        let log_file = root.join("run.log");
+        for tool in ["cargo", "pnpm"] {
+            let path = bin_dir.join(tool);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\nprintf '{tool}:%s|CARGO_HOME=%s|ENV_PLACES=%s\\n' \"$*\" \"${{CARGO_HOME-unset}}\" \"${{EFFIGY_INTERNAL_ENV_PLACES-unset}}\" >> '{}'\n",
+                    log_file.display()
+                ),
+            )
+            .expect("write fake tool");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake tool");
+        }
+
+        let mut spec = command("cargo test && pnpm test", root);
+        spec.env = vec![
+            (
+                "PATH".to_owned(),
+                EnvOverride::Plain("${BARGE_CACHE_DIR}/bin:/usr/bin:/bin".to_owned()),
+            ),
+            (
+                "CARGO_HOME".to_owned(),
+                EnvOverride::Plain("{project}/.effigy/${BARGE_SHARED_CACHE_DIR}/cargo".to_owned()),
+            ),
+        ];
+        let mut request = placement_request(
+            "linux-x86_64",
+            &spec,
+            RunOwner::Checkout(root.to_path_buf()),
+        )
+        .expect("request");
+        let source = GitSource {
+            repo: "git@example.com:org/repo.git".to_owned(),
+            base: "a".repeat(40),
+            tree: "b".repeat(40),
+            dirty: false,
+        };
+        request_source(&mut request, &source, root, &spec).expect("request source");
+        assert_eq!(
+            request
+                .env_place_defaults
+                .get("EFFIGY_INTERNAL_ENV_PLACES")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let mut remote_env = request.env.clone();
+        for (key, value) in &request.env_place_defaults {
+            remote_env
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+
+        let prepare = request.prepare.as_ref().expect("prepare present");
+        let prep_out = std::process::Command::new(&prepare[0])
+            .args(&prepare[1..])
+            .current_dir(root)
+            .envs(&remote_env)
+            .env("BARGE_WORK_DIR", root)
+            .env("BARGE_CACHE_DIR", cache.path())
+            .env("BARGE_SHARED_CACHE_DIR", shared_cache.path())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run prepare");
+        assert!(
+            prep_out.status.success(),
+            "prepare stderr={}",
+            String::from_utf8_lossy(&prep_out.stderr)
+        );
+
+        let command_out = std::process::Command::new(&request.command[0])
+            .args(&request.command[1..])
+            .current_dir(root)
+            .envs(&remote_env)
+            .env("BARGE_WORK_DIR", root)
+            .env("BARGE_CACHE_DIR", cache.path())
+            .env("BARGE_SHARED_CACHE_DIR", shared_cache.path())
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run command");
+        assert!(
+            command_out.status.success(),
+            "command stderr={}",
+            String::from_utf8_lossy(&command_out.stderr)
+        );
+
+        let expected_cargo_home = format!(
+            "{}/.effigy/{}/cargo",
+            root.display(),
+            shared_cache.path().display()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_file).expect("tool log"),
+            format!(
+                "cargo:fetch --locked|CARGO_HOME={expected_cargo_home}|ENV_PLACES=unset\
+                 \npnpm:install --frozen-lockfile|CARGO_HOME={expected_cargo_home}|ENV_PLACES=unset\
+                 \ncargo:test|CARGO_HOME={expected_cargo_home}|ENV_PLACES=unset\
+                 \npnpm:test|CARGO_HOME={expected_cargo_home}|ENV_PLACES=unset\n"
+            )
+        );
     }
 
     #[test]
@@ -1792,7 +1972,6 @@ mod tests {
         let script = remote_command_script(
             spec.command,
             Some("packages/web"),
-            false,
             &without_places.explicit_path,
             &without_places.deferred_shell_env,
         );
