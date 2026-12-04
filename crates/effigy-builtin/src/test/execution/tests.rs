@@ -134,6 +134,7 @@ fn suite(root: &Path, command: &str, runtime: BuiltinTargetRuntime) -> BuiltinTe
         cargo_env_match: ManifestCargoEnvMatchMode::default(),
         env: BTreeMap::new(),
         remote_command: None,
+        remote_render_error: None,
         setup_command: None,
         remote_setup_command: None,
         teardown_command: None,
@@ -316,7 +317,8 @@ fn remote_suite_command_preserves_lifecycle_without_host_wrappers_or_env_reappli
         Some("env 'FROM_SUITE=${BARGE_CACHE_DIR}/suite' sh -c 'printf teardown'".to_owned());
     runnable.remote_teardown_command = Some("printf teardown".to_owned());
 
-    let remote_cmd = super::command::render_remote_suite_command(&runnable);
+    let remote_cmd =
+        super::command::render_remote_suite_command(&runnable).expect("remote command");
     assert!(remote_cmd.contains("printf setup"));
     assert!(remote_cmd.contains("oxide nextest run"));
     assert!(remote_cmd.contains("printf teardown"));
@@ -424,13 +426,43 @@ fn remote_suite_command_uses_remote_command_and_remote_lifecycle_steps() {
     runnable.teardown_command = Some("host-teardown".to_owned());
     runnable.remote_teardown_command = Some("remote-teardown".to_owned());
 
-    let cmd = super::command::render_remote_suite_command(&runnable);
+    let cmd = super::command::render_remote_suite_command(&runnable).expect("remote command");
     assert!(!cmd.contains("host-cmd"));
     assert!(!cmd.contains("host-setup"));
     assert!(!cmd.contains("host-teardown"));
     assert!(cmd.contains("remote-setup"));
     assert!(cmd.contains("remote-cmd"));
     assert!(cmd.contains("remote-teardown"));
+}
+
+#[test]
+fn remote_suite_passthrough_and_unsupported_lifecycle_steps_are_enforced() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let mut configured = suite(fixture.path(), "vitest run", BuiltinTargetRuntime::Host);
+    configured.remote_command = Some("vitest run".to_owned());
+    configured.auto_workspace_scope = false;
+    let scoped = crate::test::planning::apply_passthrough_to_runnable(
+        vec![configured],
+        &["src/Button.test.ts".to_owned()],
+    );
+    let rendered =
+        super::command::render_remote_suite_command(&scoped[0]).expect("remote with passthrough");
+    assert_eq!(rendered, scoped[0].command);
+    assert_eq!(rendered, "vitest run 'src/Button.test.ts'");
+
+    let mut unsupported = suite(fixture.path(), "vitest run", BuiltinTargetRuntime::Host);
+    unsupported.remote_render_error = Some(
+        "remote suite step task reference `db:reset` is not supported for remote execution"
+            .to_owned(),
+    );
+    let error =
+        super::command::render_remote_suite_command(&unsupported).expect_err("unsupported refused");
+    assert!(
+        error
+            .to_string()
+            .contains("is not supported for remote execution"),
+        "{error}"
+    );
 }
 
 #[test]

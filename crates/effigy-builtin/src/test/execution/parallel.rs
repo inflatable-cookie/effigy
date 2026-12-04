@@ -73,7 +73,10 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
         .into_iter()
         .map(|job| {
             let routed_command = render_suite_execution_command(ports, &job)?;
-            let remote_command = render_remote_suite_command(&job);
+            let (remote_command, remote_error) = match render_remote_suite_command(&job) {
+                Ok(cmd) => (cmd, None),
+                Err(error) => (String::new(), Some(error.to_string())),
+            };
             let remote_env = remote_suite_env(&job);
             let host = runs_on_host(&job);
             let execution_command = match &sweep {
@@ -98,6 +101,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                 job.command,
                 execution_command,
                 remote_command,
+                remote_error,
                 job.platform,
                 remote_env,
                 host,
@@ -112,6 +116,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                 String,
                 String,
                 String,
+                Option<String>,
                 String,
                 std::collections::BTreeMap<String, String>,
                 bool,
@@ -148,6 +153,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                         command,
                         execution_command,
                         remote_command,
+                        remote_error,
                         platform,
                         suite_env,
                         host,
@@ -167,6 +173,7 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                         // resolved platform selects a remote target.
                         let suite = match custody.run_suite(HostSuiteRun {
                             command: &remote_command,
+                            remote_error: remote_error.as_deref(),
                             host_command: &execution_command,
                             cwd: &root,
                             platform: &platform,

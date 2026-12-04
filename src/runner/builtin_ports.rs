@@ -124,10 +124,11 @@ impl effigy_builtin::HostSuiteCustody for SuiteCustody {
                 capture: request.capture,
                 timeout_ms: None,
             };
-            if let Some(exit) = crate::runner::task_engine::try_run_for_platform(
+            if let Some(exit) = crate::runner::task_engine::try_run_for_platform_checked(
                 &run.target().label,
                 request.platform,
                 &remote_command,
+                request.remote_error,
             )
             .map_err(|error| BuiltinError::task_invocation(error.to_string()))?
             {

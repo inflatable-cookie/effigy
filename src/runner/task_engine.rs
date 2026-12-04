@@ -47,7 +47,7 @@ pub(in crate::runner) use process::{
     run_effigy_child, run_plain, run_plain_on_host, EnvOverride, PlainCommand, PlainExit, RunExec,
 };
 pub(in crate::runner) use remote::{remote_tty, run_remote, RemoteTask};
-pub(in crate::runner) use remote_task::try_run_for_platform;
+pub(in crate::runner) use remote_task::try_run_for_platform_checked;
 pub(in crate::runner) use run::{
     resolve_lock_wait_ms, resolve_lock_wait_ms_or, RunKey, TaskRun, TaskRunRequest,
     MANAGED_RUN_PROVENANCE,

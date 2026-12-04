@@ -300,6 +300,7 @@ mod hydration_tests {
             root: app,
             command: "bun test".into(),
             remote_command: None,
+            remote_render_error: None,
             platform: "local".into(),
             auto_workspace_scope: false,
             cargo_env: Default::default(),

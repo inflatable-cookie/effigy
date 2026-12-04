@@ -92,6 +92,9 @@ fn resolve_selected_run_or_task(
     match selection {
         RunOrTaskRef::Run(run) if remote => Ok(render_remote_step_command(run, context)),
         RunOrTaskRef::Run(run) => Ok(render_step_command(run, context)),
+        RunOrTaskRef::Task(task_ref) if remote => Err(ManagedError::task_invocation(format!(
+            "remote suite step task reference `{task_ref}` is not supported for remote execution"
+        ))),
         RunOrTaskRef::Task(task_ref) => references::resolve_task_reference_step(
             context.task_name,
             task_ref,
@@ -108,7 +111,9 @@ fn resolve_selected_run_or_task(
                 host_launched: true,
             },
         ),
-
+        RunOrTaskRef::RhaiFile(path) if remote => Err(ManagedError::task_invocation(format!(
+            "remote suite step Rhai script `{path}` is not supported for remote execution"
+        ))),
         RunOrTaskRef::RhaiFile(path) => render_rhai_step_invocation(context, path),
         RunOrTaskRef::Noop => Ok(":".to_owned()),
     }

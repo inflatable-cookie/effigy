@@ -158,8 +158,13 @@ pub(super) fn render_suite_execution_command(
 /// applicable Cargo environment variables are forwarded in `RunRequest.env`
 /// instead so Barge expands place variables against the remote checkout
 /// without being overwritten by shell-level `env` wrappers.
-pub(super) fn render_remote_suite_command(suite: &BuiltinTestRunnable) -> String {
-    lifecycle_execution_command_from_parts(
+pub(super) fn render_remote_suite_command(
+    suite: &BuiltinTestRunnable,
+) -> Result<String, BuiltinError> {
+    if let Some(reason) = suite.remote_render_error.as_deref() {
+        return Err(BuiltinError::task_invocation(reason));
+    }
+    Ok(lifecycle_execution_command_from_parts(
         suite.remote_command.as_deref().unwrap_or(&suite.command),
         suite
             .remote_setup_command
@@ -170,7 +175,7 @@ pub(super) fn render_remote_suite_command(suite: &BuiltinTestRunnable) -> String
             .as_deref()
             .or(suite.teardown_command.as_deref()),
         suite.teardown_policy,
-    )
+    ))
 }
 
 /// Environment forwarded in `RunRequest.env` for a remote suite: applicable

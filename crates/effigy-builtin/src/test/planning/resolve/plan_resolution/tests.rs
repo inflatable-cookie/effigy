@@ -483,3 +483,93 @@ teardown = [
     );
     assert_eq!(std::fs::read_to_string(&log_file).expect("log"), expected);
 }
+
+#[test]
+fn remote_lifecycle_quoted_placeholders_and_unsupported_steps_behave_safely() {
+    let fixture = fixture("remote-lifecycle-checks", POOL_OK);
+    let manifest: TaskManifest = toml::from_str(
+        r#"
+[tasks.helper]
+run = "printf helper"
+
+[test.suites.quoted]
+platform = "linux"
+setup = [
+  { run = "printf 's=%s\\n' '{project}' >> \"$LOG_FILE\"" }
+]
+run = "printf ok"
+teardown = [
+  { run = "printf \"t=%s\\n\" \"{repo}/td\" >> \"$LOG_FILE\"" }
+]
+
+[test.suites.task_ref]
+platform = "linux"
+setup = [{ task = "helper" }]
+run = "printf ok"
+
+[test.suites.rhai_step]
+platform = "linux"
+run = "printf ok"
+teardown = [{ rhai = "scripts/cleanup.rhai" }]
+"#,
+    )
+    .expect("manifest");
+    let catalog = LoadedCatalog::for_test("fixture", &fixture.root, manifest, 0);
+    let (plans, _, _, _, _) =
+        resolve_target_test_plans(std::slice::from_ref(&catalog), &fixture.root, false, None)
+            .expect("plans");
+    let plan_for = |name: &str| {
+        plans
+            .iter()
+            .find(|plan| plan.suite == name)
+            .expect("suite plan")
+    };
+
+    // Quoted {project} and {repo} expand in remote lifecycle commands.
+    let quoted = plan_for("quoted");
+    assert!(quoted.remote_render_error.is_none());
+    let remote_checkout = tempfile::tempdir().expect("remote checkout");
+    let log_file = remote_checkout.path().join("quoted.log");
+    for script in [
+        quoted.remote_setup_command.as_deref().expect("setup"),
+        quoted.remote_teardown_command.as_deref().expect("teardown"),
+    ] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(remote_checkout.path())
+            .env("LOG_FILE", &log_file)
+            .output()
+            .expect("run quoted lifecycle");
+        assert!(
+            out.status.success(),
+            "script={script} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let remote = remote_checkout.path().display();
+    assert_eq!(
+        std::fs::read_to_string(&log_file).expect("log"),
+        format!("s={remote}\nt={remote}/td\n")
+    );
+
+    // Task reference and Rhai lifecycle steps still render for local host
+    // execution, but record explicit refusal errors for remote dispatch.
+    let task_ref = plan_for("task_ref");
+    assert!(task_ref.setup_command.is_some());
+    assert!(task_ref.remote_setup_command.is_none());
+    assert!(task_ref
+        .remote_render_error
+        .as_deref()
+        .is_some_and(
+            |err| err.contains("task reference") && err.contains("not supported for remote")
+        ));
+
+    let rhai_step = plan_for("rhai_step");
+    assert!(rhai_step.teardown_command.is_some());
+    assert!(rhai_step.remote_teardown_command.is_none());
+    assert!(
+        rhai_step.remote_render_error.as_deref().is_some_and(
+            |err| err.contains("Rhai script") && err.contains("not supported for remote")
+        )
+    );
+}

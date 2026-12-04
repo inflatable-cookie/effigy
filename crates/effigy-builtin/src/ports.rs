@@ -114,6 +114,10 @@ pub struct HostSuiteOutcome {
 pub struct HostSuiteRun<'a> {
     /// Clean lifecycle command without host sweep or local-host Cargo env wrapping.
     pub command: &'a str,
+    /// Error recorded while projecting a remote lifecycle command (such as an
+    /// unsupported `task` reference or `rhai` step). Refused only if Barge
+    /// actually places the suite remotely.
+    pub remote_error: Option<&'a str>,
     /// Host-routed lifecycle command with any host sweep and `unset OXIDE_PLATFORM`.
     pub host_command: &'a str,
     pub cwd: &'a Path,

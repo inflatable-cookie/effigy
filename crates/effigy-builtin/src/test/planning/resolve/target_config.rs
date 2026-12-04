@@ -23,6 +23,7 @@ pub(super) struct BuiltinConfiguredSuite {
     pub(super) suite: String,
     pub(super) command: String,
     pub(super) remote_command: Option<String>,
+    pub(super) remote_render_error: Option<String>,
     pub(super) platform: String,
     pub(super) env: BTreeMap<String, String>,
     pub(super) suite_env: Option<String>,
@@ -165,7 +166,7 @@ fn resolve_configured_suites(
             // env_file values for every other key, but don't let them undo
             // the placement selected around the suite lifecycle at execution.
             resolved_env.remove("OXIDE_PLATFORM");
-            let (command, remote_command) = render_suite_run(
+            let (command, remote_command, command_remote_err) = render_suite_run(
                 &suite_ref,
                 suite,
                 &resolved_env,
@@ -174,30 +175,36 @@ fn resolve_configured_suites(
                 catalogs,
                 &host_env_aliases,
             )?;
-            let (setup_command, remote_setup_command) = render_suite_lifecycle_sequence(
-                &format!("{suite_ref}.setup"),
-                suite.setup(),
-                &resolved_env,
-                suite.env_file(),
-                &catalog.manifest.env,
-                target_root,
-                catalogs,
-                &host_env_aliases,
-            )?;
-            let (teardown_command, remote_teardown_command) = render_suite_lifecycle_sequence(
-                &format!("{suite_ref}.teardown"),
-                suite.teardown(),
-                &resolved_env,
-                suite.env_file(),
-                &catalog.manifest.env,
-                target_root,
-                catalogs,
-                &host_env_aliases,
-            )?;
+            let (setup_command, remote_setup_command, setup_remote_err) =
+                render_suite_lifecycle_sequence(
+                    &format!("{suite_ref}.setup"),
+                    suite.setup(),
+                    &resolved_env,
+                    suite.env_file(),
+                    &catalog.manifest.env,
+                    target_root,
+                    catalogs,
+                    &host_env_aliases,
+                )?;
+            let (teardown_command, remote_teardown_command, teardown_remote_err) =
+                render_suite_lifecycle_sequence(
+                    &format!("{suite_ref}.teardown"),
+                    suite.teardown(),
+                    &resolved_env,
+                    suite.env_file(),
+                    &catalog.manifest.env,
+                    target_root,
+                    catalogs,
+                    &host_env_aliases,
+                )?;
+            let remote_render_error = command_remote_err
+                .or(setup_remote_err)
+                .or(teardown_remote_err);
             Ok(BuiltinConfiguredSuite {
                 suite: suite_name,
                 command,
                 remote_command,
+                remote_render_error,
                 platform,
                 env: resolved_env,
                 suite_env: render_suite_env_descriptor(suite.env()),
@@ -220,6 +227,7 @@ pub(super) fn resolved_platform(platform: Option<&str>) -> String {
     effigy_manifest::parse_platform_requirement(platform).to_string()
 }
 
+#[allow(clippy::type_complexity)]
 fn render_suite_run(
     suite_ref: &str,
     suite: &effigy_manifest::ManifestTestSuite,
@@ -228,9 +236,9 @@ fn render_suite_run(
     target_root: &Path,
     catalogs: &[LoadedCatalog],
     host_env_aliases: &[effigy_managed::run_spec::HostAlias],
-) -> Result<(String, Option<String>), BuiltinError> {
+) -> Result<(String, Option<String>, Option<String>), BuiltinError> {
     if let Some(command) = suite.command() {
-        return Ok((command.to_owned(), None));
+        return Ok((command.to_owned(), None, None));
     }
     let run = suite
         .managed_run()
@@ -263,7 +271,7 @@ fn render_suite_run(
         &env_overrides,
     )?
     .command;
-    let remote_rendered = resolve_remote_task_run_spec_with_env_overrides(
+    let (remote_rendered, remote_err) = match resolve_remote_task_run_spec_with_env_overrides(
         run,
         RunSpecContext {
             task_name: suite_ref,
@@ -283,12 +291,14 @@ fn render_suite_run(
             resolver: &effigy_routing::resolve_task_selection,
         },
         &env_overrides,
-    )?
-    .command;
-    Ok((host_rendered, Some(remote_rendered)))
+    ) {
+        Ok(rendered) => (Some(rendered.command), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    Ok((host_rendered, remote_rendered, remote_err))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn render_suite_lifecycle_sequence(
     owner_label: &str,
     steps: &[ManifestManagedRunStep],
@@ -298,9 +308,9 @@ fn render_suite_lifecycle_sequence(
     target_root: &Path,
     catalogs: &[LoadedCatalog],
     host_env_aliases: &[effigy_managed::run_spec::HostAlias],
-) -> Result<(Option<String>, Option<String>), BuiltinError> {
+) -> Result<(Option<String>, Option<String>, Option<String>), BuiltinError> {
     if steps.is_empty() {
-        return Ok((None, None));
+        return Ok((None, None, None));
     }
 
     let env_overrides = BTreeMap::from([("OXIDE_PLATFORM".to_owned(), None)]);
@@ -324,10 +334,15 @@ fn render_suite_lifecycle_sequence(
     let rendered = render_run_step_sequence_with_env_overrides(steps, sequence_ctx, &env_overrides)
         .map_err(BuiltinError::from)?;
     let host_wrapped = wrap_command_with_env(rendered, task_env, target_root);
-    let remote_rendered =
-        render_remote_run_step_sequence_with_env_overrides(steps, sequence_ctx, &env_overrides)
-            .map_err(BuiltinError::from)?;
-    Ok((Some(host_wrapped), Some(remote_rendered)))
+    let (remote_rendered, remote_err) = match render_remote_run_step_sequence_with_env_overrides(
+        steps,
+        sequence_ctx,
+        &env_overrides,
+    ) {
+        Ok(remote) => (Some(remote), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    Ok((Some(host_wrapped), remote_rendered, remote_err))
 }
 
 fn managed_run_has_nested_invocation(run: Option<&ManifestManagedRun>) -> bool {

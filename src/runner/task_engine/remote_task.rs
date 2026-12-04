@@ -21,18 +21,14 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use barge::run::{
     Capabilities, Fallback, MachineLease, PlatformConstraint, PlatformRequirement, RemoteLiveState,
     Resolution, RunOutcome, RunRequest, RunResult, RunSource, RunVersion, SubmoduleMode,
 };
 use barge::Barge;
-use barge_machine::{
-    wake_configured, DaemonClient, DaemonStateProbe, ErrorKind as BargeMachineErrorKind,
-    MachineLink, PowerState, Registry, RunEvent, RunOutputStream, State as BargeMachineState,
-    UdpSender,
-};
+use barge_machine::{DaemonStateProbe, RunEvent, RunOutputStream};
 use effigy_core::shell::shell_quote;
 use effigy_kernel::ctx::StopCause;
 use effigy_kernel::outcome::WorkloadOutcome;
@@ -88,23 +84,31 @@ pub(super) fn try_run(
     label: &str,
     command: &PlainCommand<'_>,
 ) -> Result<Option<PlainExit>, RunnerError> {
-    try_run_with_scope(label, super::spawn_env::platform_override(), command)
+    try_run_with_scope(label, super::spawn_env::platform_override(), command, None)
 }
 
 /// Run `command` on the Barge target `platform` selects. Used by `[test.suites]`
-/// so each suite's own resolved platform goes through the unified v2 path.
-pub(in crate::runner) fn try_run_for_platform(
+/// so each suite's own resolved platform goes through the unified v2 path, and
+/// refuses unsupported remote lifecycle steps only if placed on a remote target.
+pub(in crate::runner) fn try_run_for_platform_checked(
     label: &str,
     platform: &str,
     command: &PlainCommand<'_>,
+    remote_error: Option<&str>,
 ) -> Result<Option<PlainExit>, RunnerError> {
-    try_run_with_scope(label, Some(Some(platform.to_owned())), command)
+    try_run_with_scope(
+        label,
+        Some(Some(platform.to_owned())),
+        command,
+        remote_error,
+    )
 }
 
 fn try_run_with_scope(
     label: &str,
     scope: Option<Option<String>>,
     command: &PlainCommand<'_>,
+    remote_error: Option<&str>,
 ) -> Result<Option<PlainExit>, RunnerError> {
     let Some(platform) = remote_platform(scope) else {
         return Ok(None);
@@ -117,7 +121,7 @@ fn try_run_with_scope(
     if let Some(stop) = pending_stop(label) {
         return Ok(Some(stopped_exit(stop)));
     }
-    place_and_run(&barge, label, &platform, command)
+    place_and_run(&barge, label, &platform, command, remote_error)
 }
 
 /// The non-local platform a scope names, or `None` when the command stays local.
@@ -191,6 +195,7 @@ fn place_and_run(
     label: &str,
     platform: &str,
     command: &PlainCommand<'_>,
+    remote_error: Option<&str>,
 ) -> Result<Option<PlainExit>, RunnerError> {
     let checkout = effigy_core::worktree_scope::checkout_root(command.cwd);
     let owner = barge_leases::resolve_container_owner(barge, &checkout, command.cwd)?;
@@ -214,6 +219,16 @@ fn place_and_run(
         })?;
     match (resolution, note) {
         (Resolution::Remote { lease, .. }, None) => {
+            if let Some(reason) = remote_error {
+                let id = lease.id().to_owned();
+                drop(lease);
+                barge.machine_return(&id).map_err(|error| {
+                    RunnerError::task_invocation(format!(
+                        "cannot return machine lease `{id}` after an unsupported remote step refusal: {error}"
+                    ))
+                })?;
+                return Err(RunnerError::task_invocation(reason));
+            }
             dispatch_remote(barge, label, lease, request, wait, command)
         }
         // A local-only placement cannot be remote. A lease that arrives anyway is returned.
@@ -322,10 +337,7 @@ fn dispatch_remote(
             return fall_back(barge, &mut held, request, wait, command, &error.to_string())
         }
     };
-    let supports_env_places = match resolve_machine_env_places(barge, label, &machine)? {
-        WakeCapability::SupportsEnvPlaces(supported) => supported,
-        WakeCapability::Stopped(stop) => return Ok(Some(stopped_exit(stop))),
-    };
+    let supports_env_places = machine_supports_env_places(barge, &machine);
     // Scratch holds the patch until the run has finished.
     let _scratch = request_source(
         &mut request,
@@ -540,136 +552,9 @@ fn request_source(
     Ok(Some(scratch))
 }
 
-#[derive(Debug)]
-enum WakeCapability {
-    SupportsEnvPlaces(bool),
-    Stopped(StopState),
-}
-
-const DEFAULT_WAKE_TIMEOUT: Duration = Duration::from_secs(60);
-
-fn resolve_machine_env_places(
-    barge: &Barge,
-    label: &str,
-    machine: &str,
-) -> Result<WakeCapability, RunnerError> {
+fn machine_supports_env_places(barge: &Barge, machine: &str) -> bool {
     let probe = DaemonStateProbe::new(barge.state_dir());
-    let live = barge::run::RemoteStateProbe::probe(&probe, machine);
-    match live {
-        RemoteLiveState::Awake { .. } | RemoteLiveState::Unknown => Ok(
-            WakeCapability::SupportsEnvPlaces(live_state_supports_env_places(&live)),
-        ),
-        RemoteLiveState::Asleep => wake_and_probe_env_places(barge.state_dir(), label, machine),
-    }
-}
-
-fn wake_and_probe_env_places(
-    state_dir: &Path,
-    label: &str,
-    machine: &str,
-) -> Result<WakeCapability, RunnerError> {
-    if let Some(stop) = pending_stop(label) {
-        return Ok(WakeCapability::Stopped(stop));
-    }
-    let Ok(registry) = Registry::open_read_only(state_dir) else {
-        return Ok(WakeCapability::SupportsEnvPlaces(false));
-    };
-    let Ok(record) = registry.get(machine) else {
-        return Ok(WakeCapability::SupportsEnvPlaces(false));
-    };
-    let credentials = registry.credentials(record.name()).map_err(|error| {
-        RunnerError::task_invocation(format!(
-            "cannot read Barge machine `{machine}` credentials: {error}"
-        ))
-    })?;
-    let link = MachineLink::for_machine(&record, credentials);
-    match link.run(DaemonClient::state_with_runs) {
-        Ok(reached) if reached.value.power == PowerState::Awake => {
-            return Ok(WakeCapability::SupportsEnvPlaces(
-                daemon_state_supports_env_places(&reached.value),
-            ));
-        }
-        Ok(reached) if reached.value.power == PowerState::Unknown => {
-            return Ok(WakeCapability::SupportsEnvPlaces(false));
-        }
-        Err(error) if error.kind() != BargeMachineErrorKind::Unreachable => {
-            return Err(RunnerError::task_invocation(format!(
-                "cannot inspect Barge target `{machine}` capabilities: {error}"
-            )));
-        }
-        _ => {}
-    }
-
-    if let Some(stop) = pending_stop(label) {
-        return Ok(WakeCapability::Stopped(stop));
-    }
-    if let Err(error) = wake_configured(&record, &UdpSender) {
-        if let Ok(reached) = link.run(DaemonClient::state_with_runs) {
-            if reached.value.power == PowerState::Awake {
-                return Ok(WakeCapability::SupportsEnvPlaces(
-                    daemon_state_supports_env_places(&reached.value),
-                ));
-            }
-        }
-        return Err(RunnerError::task_invocation(format!(
-            "cannot wake Barge target `{machine}` before run: {error}"
-        )));
-    }
-
-    let timeout = record
-        .wake_timeout_s()
-        .map_or(DEFAULT_WAKE_TIMEOUT, Duration::from_secs);
-    let deadline = Instant::now() + timeout;
-    let mut last_error: Option<String> = None;
-    let mut polls: u32 = 0;
-    loop {
-        if let Some(stop) = pending_stop(label) {
-            return Ok(WakeCapability::Stopped(stop));
-        }
-        match link.run(DaemonClient::state_with_runs) {
-            Ok(reached) if reached.value.power == PowerState::Awake => {
-                return Ok(WakeCapability::SupportsEnvPlaces(
-                    daemon_state_supports_env_places(&reached.value),
-                ));
-            }
-            Ok(reached) if reached.value.power == PowerState::Unknown => {
-                return Ok(WakeCapability::SupportsEnvPlaces(false));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == BargeMachineErrorKind::Unreachable => {
-                last_error = Some(error.message().to_owned());
-            }
-            Err(error) => {
-                return Err(RunnerError::task_invocation(format!(
-                    "cannot inspect Barge target `{machine}` capabilities after wake: {error}"
-                )));
-            }
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let detail = last_error
-                .as_deref()
-                .map_or_else(String::new, |error| format!(": {error}"));
-            return Err(RunnerError::task_invocation(format!(
-                "Barge target `{machine}` did not answer after wake{detail}"
-            )));
-        }
-        let step = if polls < 5 {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_secs(1)
-        };
-        polls = polls.saturating_add(1);
-        std::thread::sleep(remaining.min(step));
-    }
-}
-
-fn daemon_state_supports_env_places(state: &BargeMachineState) -> bool {
-    state.mode.is_some()
-        && state
-            .run_capabilities
-            .iter()
-            .any(|cap| cap == ENV_PLACES_CAPABILITY)
+    live_state_supports_env_places(&barge::run::RemoteStateProbe::probe(&probe, machine))
 }
 
 fn live_state_supports_env_places(state: &RemoteLiveState) -> bool {
@@ -1725,140 +1610,35 @@ mod tests {
     }
 
     #[test]
-    fn remote_task_wakes_sleeping_target_to_probe_env_places_for_new_and_old_daemons() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
+    fn remote_task_sleeping_or_older_target_receives_no_place_cache_defaults() {
+        let dir = tempfile::tempdir().expect("checkout");
+        let root = dir.path();
+        let mut spec = command("vitest run", root);
+        spec.env = vec![("CI".to_owned(), EnvOverride::Plain("1".to_owned()))];
+        let mut request = placement_request(
+            "linux-x86_64",
+            &spec,
+            RunOwner::Checkout(root.to_path_buf()),
+        )
+        .expect("request");
+        let source = GitSource {
+            repo: "git@example.com:org/repo.git".to_owned(),
+            base: "a".repeat(40),
+            tree: "b".repeat(40),
+            dirty: false,
+        };
+        let sleeping_supports = live_state_supports_env_places(&RemoteLiveState::Asleep);
+        assert!(!sleeping_supports);
+        request_source(&mut request, &source, root, &spec, sleeping_supports)
+            .expect("request source");
 
-        assert!(!live_state_supports_env_places(&RemoteLiveState::Asleep));
-
-        for (machine_name, post_wake_caps, expected_env_places) in [
-            (
-                "sleeping-current",
-                vec!["cwd", "submodules", "env_places"],
-                true,
-            ),
-            ("sleeping-old", vec!["cwd", "submodules"], false),
-        ] {
-            let dir = tempfile::tempdir().expect("barge state");
-            let state_dir = dir.path().join("state");
-            std::fs::create_dir_all(&state_dir).expect("state dir");
-            let wake_marker = dir.path().join("awake.marker");
-            let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
-            let port = listener.local_addr().expect("addr").port();
-
-            let marker_server = wake_marker.clone();
-            let caps_owned: Vec<String> =
-                post_wake_caps.iter().map(|cap| (*cap).to_owned()).collect();
-            let server = std::thread::spawn(move || {
-                // Handle initial state probe (Asleep) + probe after wake (Awake) + up to 4 polls.
-                let mut served = 0;
-                while served < 5 {
-                    let (mut stream, _) = match listener.accept() {
-                        Ok(conn) => conn,
-                        Err(_) => break,
-                    };
-                    let mut buf = [0_u8; 2048];
-                    let _ = stream.read(&mut buf);
-                    let awake = marker_server.is_file();
-                    let body = serde_json::json!({
-                        "schema": barge_machine::STATE_SCHEMA,
-                        "power": if awake { "awake" } else { "asleep" },
-                        "observed_at_unix_ms": 1_u64,
-                        "machine_id": "machine-id-1",
-                        "mode": "host",
-                        "run_capabilities": if awake { caps_owned.clone() } else { Vec::<String>::new() },
-                    })
-                    .to_string();
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    served += 1;
-                    if awake && served >= 3 {
-                        break;
-                    }
-                }
-            });
-
-            std::fs::write(
-                state_dir.join("run-targets.json"),
-                serde_json::json!({
-                    "remote": [{"machine": machine_name, "platform": "linux-x86_64", "max": 1}]
-                })
-                .to_string(),
-            )
-            .expect("targets");
-
-            let record = barge_machine::Machine::new_without_mac(machine_name, "127.0.0.1")
-                .expect("machine")
-                .with_daemon_port(port)
-                .expect("port")
-                .with_wake_command(Some(vec![
-                    "sh".to_owned(),
-                    "-c".to_owned(),
-                    format!("touch {}", shell_quote(&wake_marker.display().to_string())),
-                ]))
-                .expect("wake command")
-                .with_wake_timeout_s(Some(10))
-                .expect("wake timeout");
-            let registry = barge_machine::Registry::open(&state_dir).expect("registry");
-            registry.add(record).expect("add");
-
-            let barge = Barge::open_with(
-                state_dir.clone(),
-                barge::os::platform(),
-                Arc::new(barge::SystemClock::new()),
-            )
-            .expect("barge");
-
-            let wake_result = resolve_machine_env_places(&barge, "wake-test", machine_name)
-                .expect("resolve after wake");
-            let WakeCapability::SupportsEnvPlaces(supported) = wake_result else {
-                panic!("expected capability answer, got stopped");
-            };
-            assert_eq!(supported, expected_env_places, "machine={machine_name}");
+        assert_eq!(request.env.get("CI").map(String::as_str), Some("1"));
+        for (key, _) in CACHE_ENV_DEFAULTS {
             assert!(
-                wake_marker.is_file(),
-                "wake command ran for sleeping target"
+                !request.env.contains_key(key),
+                "sleeping/older target must not receive unexpanded `{key}`: {:?}",
+                request.env
             );
-
-            let checkout = dir.path().join("checkout");
-            std::fs::create_dir_all(&checkout).expect("checkout");
-            let mut spec = command("vitest run", &checkout);
-            spec.env = vec![("CI".to_owned(), EnvOverride::Plain("1".to_owned()))];
-            let mut request =
-                placement_request("linux-x86_64", &spec, RunOwner::Checkout(checkout.clone()))
-                    .expect("request");
-            let source = GitSource {
-                repo: "git@example.com:org/repo.git".to_owned(),
-                base: "a".repeat(40),
-                tree: "b".repeat(40),
-                dirty: false,
-            };
-            request_source(&mut request, &source, &checkout, &spec, supported)
-                .expect("request source");
-
-            assert_eq!(request.env.get("CI").map(String::as_str), Some("1"));
-            if expected_env_places {
-                for (key, default_value) in CACHE_ENV_DEFAULTS {
-                    assert_eq!(
-                        request.env.get(key).map(String::as_str),
-                        Some(default_value),
-                        "sleeping current target must get cache default `{key}` on wake-up run"
-                    );
-                }
-            } else {
-                for (key, _) in CACHE_ENV_DEFAULTS {
-                    assert!(
-                        !request.env.contains_key(key),
-                        "sleeping older target must not receive `{key}` placeholder: {:?}",
-                        request.env
-                    );
-                }
-            }
-            server.join().expect("server thread");
         }
     }
 

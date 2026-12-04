@@ -39,11 +39,62 @@ pub fn render_step_command(command: &str, context: RunSpecContext<'_>) -> String
 
 pub fn render_remote_step_command(command: &str, context: RunSpecContext<'_>) -> String {
     let args_rendered = render_template_args(context.args_raw);
-    let rendered = command
-        .replace("{project}", "\"$PWD\"")
-        .replace("{repo}", "\"$PWD\"")
-        .replace("{args}", &args_rendered);
+    let rendered = replace_remote_project_tokens(command).replace("{args}", &args_rendered);
     render_bundle_template_tokens(&rendered, context.bundle_root)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellQuoteContext {
+    Unquoted,
+    SingleQuoted,
+    DoubleQuoted,
+}
+
+fn replace_remote_project_tokens(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut quote = ShellQuoteContext::Unquoted;
+    let mut escaped = false;
+    let mut index = 0;
+
+    while index < command.len() {
+        let rest = &command[index..];
+        if !escaped {
+            if let Some(token) = rest
+                .strip_prefix("{project}")
+                .map(|_| "{project}")
+                .or_else(|| rest.strip_prefix("{repo}").map(|_| "{repo}"))
+            {
+                match quote {
+                    ShellQuoteContext::Unquoted => out.push_str("\"${PWD}\""),
+                    ShellQuoteContext::DoubleQuoted => out.push_str("${PWD}"),
+                    ShellQuoteContext::SingleQuoted => out.push_str("'\"${PWD}\"'"),
+                }
+                index += token.len();
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().expect("non-empty rest");
+        out.push(ch);
+        index += ch.len_utf8();
+
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (ShellQuoteContext::Unquoted, '\\') | (ShellQuoteContext::DoubleQuoted, '\\') => {
+                escaped = true;
+            }
+            (ShellQuoteContext::Unquoted, '\'') => quote = ShellQuoteContext::SingleQuoted,
+            (ShellQuoteContext::SingleQuoted, '\'') => quote = ShellQuoteContext::Unquoted,
+            (ShellQuoteContext::Unquoted, '"') => quote = ShellQuoteContext::DoubleQuoted,
+            (ShellQuoteContext::DoubleQuoted, '"') => quote = ShellQuoteContext::Unquoted,
+            _ => {}
+        }
+    }
+
+    out
 }
 
 pub fn render_rhai_step_invocation(
@@ -288,7 +339,7 @@ mod tests {
 
     use super::{
         render_builtin_task_reference_invocation, render_command_template,
-        render_rhai_step_invocation,
+        render_remote_step_command, render_rhai_step_invocation, wrap_remote_command_with_task_env,
     };
     use crate::RunSpecContext;
 
@@ -404,5 +455,58 @@ mod tests {
 
         assert!(rendered.contains("/usr/local/bin/effigy"));
         assert!(rendered.contains("script run --file"));
+    }
+
+    #[test]
+    fn remote_step_command_preserves_project_placeholder_inside_single_and_double_quotes() {
+        let env = BTreeMap::<String, String>::new();
+        let env_profiles = BTreeMap::<String, ManifestEnvEntry>::new();
+        let catalogs = Vec::new();
+        let args = Vec::new();
+        let ctx = RunSpecContext {
+            task_name: "lifecycle",
+            task_env: &env,
+            task_env_file: None,
+            env_profiles: &env_profiles,
+            args_rendered: "",
+            args_raw: &args,
+            repo_root: Path::new("/host/checkout"),
+            bundle_root: None,
+            catalogs: &catalogs,
+            task_scope_cwd: Path::new("/host/checkout"),
+            invocation_cwd: Path::new("/host/checkout"),
+            runtime_env_schema_override: None,
+            host_env_aliases: &[],
+            depth: 0,
+            resolver: &|_, _, _| unreachable!("resolver"),
+        };
+
+        let template = r#"printf '%s|%s|%s|%s|%s\n' '{project}' 'prefix-{repo}/sub' "{project}" "{repo}_dir" {project}/raw"#;
+        let rendered = render_remote_step_command(template, ctx);
+        let wrapped = wrap_remote_command_with_task_env(
+            rendered,
+            &BTreeMap::from([("STEP".to_owned(), "{project}/step".to_owned())]),
+            &env,
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work_dir = dir.path().join("remote with spaces");
+        std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+        let out = std::process::Command::new("sh")
+            .args(["-c", &wrapped])
+            .current_dir(&work_dir)
+            .output()
+            .expect("run rendered command");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let p = work_dir.display().to_string();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{p}|prefix-{p}/sub|{p}|{p}_dir|{p}/raw\n")
+        );
     }
 }

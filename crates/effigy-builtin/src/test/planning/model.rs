@@ -8,6 +8,7 @@ pub(crate) struct BuiltinResolvedPlan {
     pub(crate) suite: String,
     pub(crate) command: String,
     pub(crate) remote_command: Option<String>,
+    pub(crate) remote_render_error: Option<String>,
     pub(crate) platform: String,
     /// True when the command's `--workspace` flag was added by built-in Rust
     /// detection rather than repo-owned configuration. Only this auto flag
@@ -79,6 +80,7 @@ pub(crate) struct BuiltinTestRunnable {
     pub(crate) root: PathBuf,
     pub(crate) command: String,
     pub(crate) remote_command: Option<String>,
+    pub(crate) remote_render_error: Option<String>,
     pub(crate) platform: String,
     pub(crate) auto_workspace_scope: bool,
     pub(crate) cargo_env: BTreeMap<String, String>,
