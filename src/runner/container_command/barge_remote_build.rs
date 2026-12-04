@@ -356,6 +356,7 @@ pub(in crate::runner) fn run_request(
         cwd: None,
         command_offline: false,
         env: remote_env(),
+        env_place_defaults: Default::default(),
         budget: RUN_BUDGET,
         fallback,
         container_project: Some(project.to_owned()),

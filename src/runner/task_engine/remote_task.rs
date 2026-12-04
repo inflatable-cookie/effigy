@@ -5,8 +5,8 @@
 //! placement candidate. Barge decides where it runs. The checkout's working
 //! directory and submodule needs are part of the placement request, so Barge
 //! only chooses a machine that can take them. A remote placement sends the
-//! checkout to that machine, injects persistent cache defaults when the target
-//! advertises `"env_places"`, attaches an ecosystem `prepare` command for
+//! checkout to that machine, offers persistent cache defaults to targets that
+//! advertise `"env_places"`, attaches an ecosystem `prepare` command for
 //! detected JS/Rust lockfiles, and returns its exit status and output.
 //! Otherwise the command runs on this host only when this host natively
 //! satisfies the requirement, with any inherited `OXIDE_PLATFORM` cleared.
@@ -24,11 +24,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use barge::run::{
-    Capabilities, Fallback, MachineLease, PlatformConstraint, PlatformRequirement, RemoteLiveState,
-    Resolution, RunOutcome, RunRequest, RunResult, RunSource, RunVersion, SubmoduleMode,
+    Capabilities, Fallback, MachineLease, PlatformConstraint, PlatformRequirement, Resolution,
+    RunOutcome, RunRequest, RunResult, RunSource, RunVersion, SubmoduleMode,
 };
 use barge::Barge;
-use barge_machine::{DaemonStateProbe, RunEvent, RunOutputStream};
+use barge_machine::{RunEvent, RunOutputStream};
 use effigy_core::shell::shell_quote;
 use effigy_kernel::ctx::StopCause;
 use effigy_kernel::outcome::WorkloadOutcome;
@@ -50,9 +50,7 @@ const TIMED_OUT_CODE: i32 = 124;
 const POLL: Duration = Duration::from_millis(20);
 /// The scope variable Oxide formerly read; it never reaches a remote command.
 const OXIDE_PLATFORM: &str = "OXIDE_PLATFORM";
-/// Daemon run capability indicating v2 `${BARGE_*}` place expansion in `RunRequest.env`.
-const ENV_PLACES_CAPABILITY: &str = "env_places";
-/// Persistent cache defaults injected when the target advertises `env_places`.
+/// Persistent cache defaults Barge applies when a v2 target advertises `env_places`.
 const CACHE_ENV_DEFAULTS: [(&str, &str); 6] = [
     ("BUN_INSTALL_CACHE_DIR", "${BARGE_SHARED_CACHE_DIR}/bun"),
     ("npm_config_cache", "${BARGE_SHARED_CACHE_DIR}/npm"),
@@ -294,6 +292,7 @@ fn placement_request(
         cwd: None,
         command_offline: false,
         env: BTreeMap::new(),
+        env_place_defaults: BTreeMap::new(),
         budget: budget(command.timeout_ms),
         fallback: Fallback::LocalAllowed,
         container_project: None,
@@ -338,7 +337,6 @@ fn dispatch_remote(
     wait: Duration,
     command: &PlainCommand<'_>,
 ) -> Result<Option<PlainExit>, RunnerError> {
-    let machine = lease.machine().to_owned();
     let transport = BargeTransport { barge };
     // The guard returns the lease on every path out, including the failures
     // below that happen before the machine is asked to run anything.
@@ -360,15 +358,8 @@ fn dispatch_remote(
             return fall_back(barge, &mut held, request, wait, command, &error.to_string())
         }
     };
-    let supports_env_places = machine_supports_env_places(barge, &machine);
     // Scratch holds the patch until the run has finished.
-    let _scratch = request_source(
-        &mut request,
-        &source,
-        &checkout,
-        command,
-        supports_env_places,
-    )?;
+    let _scratch = request_source(&mut request, &source, &checkout, command)?;
     let launch = launch(
         &held,
         &mut || pending_stop(label),
@@ -519,17 +510,14 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Fill the request with the checkout's source, explicit environment (plus
-/// persistent cache defaults when the target advertises `"env_places"`),
-/// remote command `PATH` setup (`node_modules/.bin` after `prepare`, or explicit
-/// `PATH` override), ecosystem `prepare` command when lockfiles are present, and
-/// for a dirty tree, the patch that completes it.
+/// Fill the request with the checkout's source, explicit environment and
+/// capability-gated cache defaults, remote command `PATH` setup, ecosystem
+/// `prepare` command when lockfiles are present, and any dirty-tree patch.
 fn request_source(
     request: &mut RunRequest,
     source: &GitSource,
     checkout: &Path,
     command: &PlainCommand<'_>,
-    supports_env_places: bool,
 ) -> Result<Option<tempfile::TempDir>, RunnerError> {
     request.source = RunSource {
         repo: source.repo.clone(),
@@ -539,14 +527,21 @@ fn request_source(
         archive: None,
         patch: None,
     };
-    let env_plan = remote_env_for_request(checkout, command, supports_env_places)?;
+    // The live daemon capability is only known after Barge wakes and connects
+    // to it, so keep explicit place-dependent values in the shell preamble.
+    let env_plan = remote_env_for_request(checkout, command, false)?;
     request.env = env_plan.env;
+    request.env_place_defaults = if request.version == RunVersion::V2 {
+        env_plan.env_place_defaults
+    } else {
+        BTreeMap::new()
+    };
     let rel_cwd = relative_cwd(checkout, command.cwd)?;
     let command_preamble = remote_effective_env_preamble(
         &env_plan.explicit_path,
         &env_plan.deferred_shell_env,
         rel_cwd.as_deref(),
-        supports_env_places,
+        false,
         true,
     );
     let script = join_shell_preamble(&command_preamble, command.command);
@@ -555,7 +550,7 @@ fn request_source(
         &env_plan.explicit_path,
         &env_plan.deferred_shell_env,
         rel_cwd.as_deref(),
-        supports_env_places,
+        false,
         false,
     );
     request.prepare =
@@ -573,22 +568,6 @@ fn request_source(
     remote_build::write_patch(checkout, source, &patch)?;
     request.source.patch = Some(patch);
     Ok(Some(scratch))
-}
-
-fn machine_supports_env_places(barge: &Barge, machine: &str) -> bool {
-    let probe = DaemonStateProbe::new(barge.state_dir());
-    live_state_supports_env_places(&barge::run::RemoteStateProbe::probe(&probe, machine))
-}
-
-fn live_state_supports_env_places(state: &RemoteLiveState) -> bool {
-    match state {
-        RemoteLiveState::Awake {
-            run_capabilities, ..
-        } => run_capabilities
-            .iter()
-            .any(|cap| cap == ENV_PLACES_CAPABILITY),
-        RemoteLiveState::Asleep | RemoteLiveState::Unknown => false,
-    }
 }
 
 /// The checkout-relative working directory, `None` at the checkout root.
@@ -617,6 +596,7 @@ enum ExplicitPath {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RemoteEnvPlan {
     env: BTreeMap<String, String>,
+    env_place_defaults: BTreeMap<String, String>,
     explicit_path: ExplicitPath,
     deferred_shell_env: Vec<(String, String)>,
 }
@@ -639,9 +619,7 @@ fn contains_project_placeholder(value: &str) -> bool {
     value.contains("{project}") || value.contains("{repo}")
 }
 
-/// The remote command's environment: the scope's explicit entries and the
-/// command's own, never this host's ambient environment, plus persistent cache
-/// defaults when the target supports `env_places`.
+/// The remote command's explicit environment and capability-gated cache defaults.
 ///
 /// `PATH` is reserved by `barged` and never sent in `RunRequest.env`; instead
 /// any explicit `PATH` override is captured for the shell preamble, while
@@ -709,16 +687,14 @@ fn remote_env_for_request(
             }
         }
     }
-    if supports_env_places {
-        for (key, default_value) in CACHE_ENV_DEFAULTS {
-            if !removed.contains(key) {
-                env.entry(key.to_owned())
-                    .or_insert_with(|| default_value.to_owned());
-            }
-        }
-    }
+    let env_place_defaults = CACHE_ENV_DEFAULTS
+        .into_iter()
+        .filter(|(key, _)| !removed.contains(*key))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
     Ok(RemoteEnvPlan {
         env,
+        env_place_defaults,
         explicit_path,
         deferred_shell_env,
     })
@@ -1541,23 +1517,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_task_env_places_injects_cache_defaults_without_overriding_explicit_env() {
-        assert!(live_state_supports_env_places(&RemoteLiveState::Awake {
-            load: None,
-            labels: Vec::new(),
-            run_capabilities: vec!["cwd".into(), "submodules".into(), "env_places".into()],
-        }));
-        assert!(!live_state_supports_env_places(&RemoteLiveState::Awake {
-            load: None,
-            labels: Vec::new(),
-            run_capabilities: vec!["cwd".into(), "submodules".into()],
-        }));
-        assert!(
-            !live_state_supports_env_places(&RemoteLiveState::Asleep),
-            "sleeping or unreachable targets must not be assumed to support env_places before wake"
-        );
-        assert!(!live_state_supports_env_places(&RemoteLiveState::Unknown));
-
+    fn remote_task_env_places_keep_defaults_separate_from_explicit_env() {
         let root = Path::new("/repo");
         let mut spec = command("bun test", root);
         spec.env = vec![
@@ -1565,7 +1525,7 @@ mod tests {
                 "CARGO_TARGET_DIR".to_owned(),
                 EnvOverride::Plain("/custom/target".to_owned()),
             ),
-            ("NPM_CONFIG_CACHE_REMOVED".to_owned(), EnvOverride::Remove),
+            ("npm_config_cache".to_owned(), EnvOverride::Remove),
             ("COREPACK_HOME".to_owned(), EnvOverride::Remove),
             (
                 "OXIDE_PLATFORM".to_owned(),
@@ -1577,37 +1537,47 @@ mod tests {
             ),
         ];
 
-        let with_places = remote_env_for_request(root, &spec, true).expect("env with defaults");
+        let with_places = remote_env_for_request(root, &spec, true).expect("env plan");
         assert_eq!(
             with_places
-                .env
+                .env_place_defaults
                 .get("BUN_INSTALL_CACHE_DIR")
                 .map(String::as_str),
             Some("${BARGE_SHARED_CACHE_DIR}/bun")
         );
         assert_eq!(
-            with_places.env.get("npm_config_cache").map(String::as_str),
-            Some("${BARGE_SHARED_CACHE_DIR}/npm")
-        );
-        assert_eq!(
             with_places
-                .env
+                .env_place_defaults
                 .get("pnpm_config_store_dir")
                 .map(String::as_str),
             Some("${BARGE_SHARED_CACHE_DIR}/pnpm")
         );
         assert_eq!(
-            with_places.env.get("CARGO_HOME").map(String::as_str),
+            with_places
+                .env_place_defaults
+                .get("CARGO_HOME")
+                .map(String::as_str),
             Some("${BARGE_SHARED_CACHE_DIR}/cargo")
         );
         assert_eq!(
             with_places.env.get("CARGO_TARGET_DIR").map(String::as_str),
             Some("/custom/target"),
-            "explicit task/suite env must win over env_places default"
+            "explicit task/suite env remains in RunRequest.env"
+        );
+        assert_eq!(
+            with_places
+                .env_place_defaults
+                .get("CARGO_TARGET_DIR")
+                .map(String::as_str),
+            Some("${BARGE_CACHE_DIR}/target"),
+            "Barge applies defaults with entry-or-insert after the daemon wakes"
         );
         assert!(
-            !with_places.env.contains_key("COREPACK_HOME"),
-            "explicit EnvOverride::Remove must not be re-inserted"
+            !with_places
+                .env_place_defaults
+                .contains_key("npm_config_cache")
+                && !with_places.env_place_defaults.contains_key("COREPACK_HOME"),
+            "explicit EnvOverride::Remove must suppress matching defaults"
         );
         assert!(!with_places.env.contains_key("OXIDE_PLATFORM"));
         assert!(
@@ -1619,10 +1589,11 @@ mod tests {
             ExplicitPath::Set("/custom/bin:/usr/bin".to_owned())
         );
 
-        let without_places =
-            remote_env_for_request(root, &spec, false).expect("env without defaults");
-        assert!(!without_places.env.contains_key("BUN_INSTALL_CACHE_DIR"));
-        assert!(!without_places.env.contains_key("CARGO_HOME"));
+        let without_places = remote_env_for_request(root, &spec, false).expect("fallback env plan");
+        assert_eq!(
+            without_places.env_place_defaults,
+            with_places.env_place_defaults
+        );
         assert_eq!(
             without_places
                 .env
@@ -1633,12 +1604,18 @@ mod tests {
     }
 
     #[test]
-    fn remote_task_sleeping_or_older_target_receives_no_place_cache_defaults() {
+    fn remote_task_v2_requests_place_defaults_for_cold_wake_and_preserves_explicit_env() {
         let dir = tempfile::tempdir().expect("checkout");
         let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
         let root = root_dir.as_path();
         let mut spec = command("vitest run", root);
-        spec.env = vec![("CI".to_owned(), EnvOverride::Plain("1".to_owned()))];
+        spec.env = vec![
+            ("CI".to_owned(), EnvOverride::Plain("1".to_owned())),
+            (
+                "CARGO_HOME".to_owned(),
+                EnvOverride::Plain("/custom/cargo".to_owned()),
+            ),
+        ];
         let mut request = placement_request(
             "linux-x86_64",
             &spec,
@@ -1651,19 +1628,35 @@ mod tests {
             tree: "b".repeat(40),
             dirty: false,
         };
-        let sleeping_supports = live_state_supports_env_places(&RemoteLiveState::Asleep);
-        assert!(!sleeping_supports);
-        request_source(&mut request, &source, root, &spec, sleeping_supports)
-            .expect("request source");
+        request_source(&mut request, &source, root, &spec).expect("request source");
 
         assert_eq!(request.env.get("CI").map(String::as_str), Some("1"));
-        for (key, _) in CACHE_ENV_DEFAULTS {
-            assert!(
-                !request.env.contains_key(key),
-                "sleeping/older target must not receive unexpanded `{key}`: {:?}",
-                request.env
-            );
-        }
+        assert_eq!(request.version, RunVersion::V2);
+        assert_eq!(
+            request.env_place_defaults,
+            CACHE_ENV_DEFAULTS
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect()
+        );
+        assert_eq!(
+            request.env.get("CARGO_HOME").map(String::as_str),
+            Some("/custom/cargo"),
+            "explicit task environment must take precedence over the Barge defaults"
+        );
+
+        let merged =
+            request
+                .env_place_defaults
+                .iter()
+                .fold(request.env.clone(), |mut env, (key, value)| {
+                    env.entry(key.clone()).or_insert_with(|| value.clone());
+                    env
+                });
+        assert_eq!(
+            merged.get("CARGO_HOME").map(String::as_str),
+            Some("/custom/cargo")
+        );
     }
 
     #[test]
@@ -1730,7 +1723,7 @@ mod tests {
             tree: "b".repeat(40),
             dirty: false,
         };
-        request_source(&mut request, &source, root, &spec, false).expect("request source");
+        request_source(&mut request, &source, root, &spec).expect("request source");
 
         assert!(!request.env.contains_key("PATH"));
         assert!(!request.env.contains_key("CARGO_HOME"));
@@ -1892,7 +1885,7 @@ mod tests {
             },
         )
         .expect("require");
-        request_source(&mut default_req, &source, root, &default_spec, true).expect("source");
+        request_source(&mut default_req, &source, root, &default_spec).expect("source");
         assert!(!default_req.env.contains_key("PATH"));
 
         let out = std::process::Command::new(&default_req.command[0])
@@ -1932,7 +1925,7 @@ mod tests {
             },
         )
         .expect("require");
-        request_source(&mut override_req, &source, root, &override_spec, true).expect("source");
+        request_source(&mut override_req, &source, root, &override_spec).expect("source");
         assert!(
             !override_req.env.contains_key("PATH"),
             "PATH stays out of RunRequest.env"
@@ -2085,7 +2078,7 @@ mod tests {
         let default_spec = command("pnpm test", root);
         let default_plan = remote_env_for_request(root, &default_spec, true).expect("default env");
         let expanded_default_store = default_plan
-            .env
+            .env_place_defaults
             .get("pnpm_config_store_dir")
             .expect("default store")
             .replace("${BARGE_SHARED_CACHE_DIR}", "/remote/shared-cache");
