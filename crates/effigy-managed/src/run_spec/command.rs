@@ -37,6 +37,15 @@ pub fn render_step_command(command: &str, context: RunSpecContext<'_>) -> String
     )
 }
 
+pub fn render_remote_step_command(command: &str, context: RunSpecContext<'_>) -> String {
+    let args_rendered = render_template_args(context.args_raw);
+    let rendered = command
+        .replace("{project}", "\"$PWD\"")
+        .replace("{repo}", "\"$PWD\"")
+        .replace("{args}", &args_rendered);
+    render_bundle_template_tokens(&rendered, context.bundle_root)
+}
+
 pub fn render_rhai_step_invocation(
     context: RunSpecContext<'_>,
     script_path: &str,
@@ -143,6 +152,95 @@ pub fn wrap_command_with_task_env(
         .collect::<Vec<String>>()
         .join(" ");
     format!("env {env_args} sh -c {}", shell_quote(&command))
+}
+
+/// Wraps one remote lifecycle step with only the step-level additions or
+/// overrides missing or differing from `suite_env`, expanding `{project}` /
+/// `{repo}` via `"$PWD"` and preserving Barge place variables for shell
+/// expansion on the remote host instead of quoting literal values.
+pub fn wrap_remote_command_with_task_env(
+    command: String,
+    step_env: &BTreeMap<String, String>,
+    suite_env: &BTreeMap<String, String>,
+) -> String {
+    let env_args = step_env
+        .iter()
+        .filter(|(key, value)| suite_env.get(*key) != Some(*value))
+        .map(|(key, value)| {
+            let prefix = shell_quote(&format!("{key}="));
+            let expr = shell_expr_with_remote_env_tokens(value);
+            format!("{prefix}{expr}")
+        })
+        .collect::<Vec<String>>();
+    if env_args.is_empty() {
+        return command;
+    }
+    format!("env {} sh -c {}", env_args.join(" "), shell_quote(&command))
+}
+
+const REMOTE_PLACE_VARS: [&str; 4] = [
+    "BARGE_WORK_DIR",
+    "BARGE_SCRATCH_DIR",
+    "BARGE_CACHE_DIR",
+    "BARGE_SHARED_CACHE_DIR",
+];
+
+fn shell_expr_with_remote_env_tokens(raw: &str) -> String {
+    if raw.is_empty() {
+        return "''".to_owned();
+    }
+    let mut parts = Vec::<String>::new();
+    let mut literal_start = 0;
+    let mut index = 0;
+    while index < raw.len() {
+        let rest = &raw[index..];
+        if let Some(token) = rest
+            .strip_prefix("{project}")
+            .map(|_| "{project}")
+            .or_else(|| rest.strip_prefix("{repo}").map(|_| "{repo}"))
+        {
+            if index > literal_start {
+                parts.push(shell_quote(&raw[literal_start..index]));
+            }
+            parts.push("\"$PWD\"".to_owned());
+            index += token.len();
+            literal_start = index;
+            continue;
+        }
+        if let Some((var, len)) = match_remote_place_var(rest) {
+            if index > literal_start {
+                parts.push(shell_quote(&raw[literal_start..index]));
+            }
+            parts.push(format!("\"${{{var}:-}}\""));
+            index += len;
+            literal_start = index;
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        index += ch.len_utf8();
+    }
+    if literal_start < raw.len() {
+        parts.push(shell_quote(&raw[literal_start..]));
+    }
+    parts.concat()
+}
+
+fn match_remote_place_var(rest: &str) -> Option<(&'static str, usize)> {
+    if let Some(braced) = rest.strip_prefix("${") {
+        return REMOTE_PLACE_VARS.iter().find_map(|name| {
+            braced
+                .strip_prefix(name)
+                .filter(|after| after.starts_with('}'))
+                .map(|_| (*name, name.len() + 3))
+        });
+    }
+    let after_dollar = rest.strip_prefix('$')?;
+    REMOTE_PLACE_VARS.iter().find_map(|name| {
+        let after_name = after_dollar.strip_prefix(name)?;
+        let next = after_name.as_bytes().first().copied();
+        (next.is_none_or(|byte| !byte.is_ascii_alphanumeric() && byte != b'_'))
+            .then_some((*name, name.len() + 1))
+    })
 }
 
 fn render_task_env_value(value: &str, project_root: &Path) -> String {

@@ -21,14 +21,18 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use barge::run::{
     Capabilities, Fallback, MachineLease, PlatformConstraint, PlatformRequirement, RemoteLiveState,
     Resolution, RunOutcome, RunRequest, RunResult, RunSource, RunVersion, SubmoduleMode,
 };
 use barge::Barge;
-use barge_machine::{DaemonStateProbe, RunEvent, RunOutputStream};
+use barge_machine::{
+    wake_configured, DaemonClient, DaemonStateProbe, ErrorKind as BargeMachineErrorKind,
+    MachineLink, PowerState, Registry, RunEvent, RunOutputStream, State as BargeMachineState,
+    UdpSender,
+};
 use effigy_core::shell::shell_quote;
 use effigy_kernel::ctx::StopCause;
 use effigy_kernel::outcome::WorkloadOutcome;
@@ -318,7 +322,10 @@ fn dispatch_remote(
             return fall_back(barge, &mut held, request, wait, command, &error.to_string())
         }
     };
-    let supports_env_places = machine_supports_env_places(barge, &machine);
+    let supports_env_places = match resolve_machine_env_places(barge, label, &machine)? {
+        WakeCapability::SupportsEnvPlaces(supported) => supported,
+        WakeCapability::Stopped(stop) => return Ok(Some(stopped_exit(stop))),
+    };
     // Scratch holds the patch until the run has finished.
     let _scratch = request_source(
         &mut request,
@@ -500,15 +507,24 @@ fn request_source(
     let env_plan = remote_env_for_request(checkout, command, supports_env_places)?;
     request.env = env_plan.env;
     let rel_cwd = relative_cwd(checkout, command.cwd)?;
-    let script = remote_command_script(
-        command.command,
-        rel_cwd.as_deref(),
-        supports_env_places,
+    let command_preamble = remote_effective_env_preamble(
         &env_plan.explicit_path,
         &env_plan.deferred_shell_env,
+        rel_cwd.as_deref(),
+        supports_env_places,
+        true,
     );
+    let script = join_shell_preamble(&command_preamble, command.command);
     request.command = vec!["sh".to_owned(), "-c".to_owned(), script];
-    request.prepare = prepare_command(checkout, command.cwd, command.command)?;
+    let prepare_preamble = remote_effective_env_preamble(
+        &env_plan.explicit_path,
+        &env_plan.deferred_shell_env,
+        rel_cwd.as_deref(),
+        supports_env_places,
+        false,
+    );
+    request.prepare =
+        prepare_command_with_preamble(checkout, command.cwd, command.command, &prepare_preamble)?;
     if !source.dirty {
         return Ok(None);
     }
@@ -524,9 +540,136 @@ fn request_source(
     Ok(Some(scratch))
 }
 
-fn machine_supports_env_places(barge: &Barge, machine: &str) -> bool {
+#[derive(Debug)]
+enum WakeCapability {
+    SupportsEnvPlaces(bool),
+    Stopped(StopState),
+}
+
+const DEFAULT_WAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn resolve_machine_env_places(
+    barge: &Barge,
+    label: &str,
+    machine: &str,
+) -> Result<WakeCapability, RunnerError> {
     let probe = DaemonStateProbe::new(barge.state_dir());
-    live_state_supports_env_places(&barge::run::RemoteStateProbe::probe(&probe, machine))
+    let live = barge::run::RemoteStateProbe::probe(&probe, machine);
+    match live {
+        RemoteLiveState::Awake { .. } | RemoteLiveState::Unknown => Ok(
+            WakeCapability::SupportsEnvPlaces(live_state_supports_env_places(&live)),
+        ),
+        RemoteLiveState::Asleep => wake_and_probe_env_places(barge.state_dir(), label, machine),
+    }
+}
+
+fn wake_and_probe_env_places(
+    state_dir: &Path,
+    label: &str,
+    machine: &str,
+) -> Result<WakeCapability, RunnerError> {
+    if let Some(stop) = pending_stop(label) {
+        return Ok(WakeCapability::Stopped(stop));
+    }
+    let Ok(registry) = Registry::open_read_only(state_dir) else {
+        return Ok(WakeCapability::SupportsEnvPlaces(false));
+    };
+    let Ok(record) = registry.get(machine) else {
+        return Ok(WakeCapability::SupportsEnvPlaces(false));
+    };
+    let credentials = registry.credentials(record.name()).map_err(|error| {
+        RunnerError::task_invocation(format!(
+            "cannot read Barge machine `{machine}` credentials: {error}"
+        ))
+    })?;
+    let link = MachineLink::for_machine(&record, credentials);
+    match link.run(DaemonClient::state_with_runs) {
+        Ok(reached) if reached.value.power == PowerState::Awake => {
+            return Ok(WakeCapability::SupportsEnvPlaces(
+                daemon_state_supports_env_places(&reached.value),
+            ));
+        }
+        Ok(reached) if reached.value.power == PowerState::Unknown => {
+            return Ok(WakeCapability::SupportsEnvPlaces(false));
+        }
+        Err(error) if error.kind() != BargeMachineErrorKind::Unreachable => {
+            return Err(RunnerError::task_invocation(format!(
+                "cannot inspect Barge target `{machine}` capabilities: {error}"
+            )));
+        }
+        _ => {}
+    }
+
+    if let Some(stop) = pending_stop(label) {
+        return Ok(WakeCapability::Stopped(stop));
+    }
+    if let Err(error) = wake_configured(&record, &UdpSender) {
+        if let Ok(reached) = link.run(DaemonClient::state_with_runs) {
+            if reached.value.power == PowerState::Awake {
+                return Ok(WakeCapability::SupportsEnvPlaces(
+                    daemon_state_supports_env_places(&reached.value),
+                ));
+            }
+        }
+        return Err(RunnerError::task_invocation(format!(
+            "cannot wake Barge target `{machine}` before run: {error}"
+        )));
+    }
+
+    let timeout = record
+        .wake_timeout_s()
+        .map_or(DEFAULT_WAKE_TIMEOUT, Duration::from_secs);
+    let deadline = Instant::now() + timeout;
+    let mut last_error: Option<String> = None;
+    let mut polls: u32 = 0;
+    loop {
+        if let Some(stop) = pending_stop(label) {
+            return Ok(WakeCapability::Stopped(stop));
+        }
+        match link.run(DaemonClient::state_with_runs) {
+            Ok(reached) if reached.value.power == PowerState::Awake => {
+                return Ok(WakeCapability::SupportsEnvPlaces(
+                    daemon_state_supports_env_places(&reached.value),
+                ));
+            }
+            Ok(reached) if reached.value.power == PowerState::Unknown => {
+                return Ok(WakeCapability::SupportsEnvPlaces(false));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == BargeMachineErrorKind::Unreachable => {
+                last_error = Some(error.message().to_owned());
+            }
+            Err(error) => {
+                return Err(RunnerError::task_invocation(format!(
+                    "cannot inspect Barge target `{machine}` capabilities after wake: {error}"
+                )));
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let detail = last_error
+                .as_deref()
+                .map_or_else(String::new, |error| format!(": {error}"));
+            return Err(RunnerError::task_invocation(format!(
+                "Barge target `{machine}` did not answer after wake{detail}"
+            )));
+        }
+        let step = if polls < 5 {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_secs(1)
+        };
+        polls = polls.saturating_add(1);
+        std::thread::sleep(remaining.min(step));
+    }
+}
+
+fn daemon_state_supports_env_places(state: &BargeMachineState) -> bool {
+    state.mode.is_some()
+        && state
+            .run_capabilities
+            .iter()
+            .any(|cap| cap == ENV_PLACES_CAPABILITY)
 }
 
 fn live_state_supports_env_places(state: &RemoteLiveState) -> bool {
@@ -673,13 +816,13 @@ fn remote_env_for_request(
     })
 }
 
-fn remote_command_script(
-    command: &str,
-    rel_cwd: Option<&str>,
-    supports_env_places: bool,
+fn remote_effective_env_preamble(
     explicit_path: &ExplicitPath,
     deferred_shell_env: &[(String, String)],
-) -> String {
+    rel_cwd: Option<&str>,
+    supports_env_places: bool,
+    include_local_node_bin: bool,
+) -> Vec<String> {
     let mut preamble = Vec::new();
     for (key, raw_value) in deferred_shell_env {
         if is_valid_shell_var_name(key) {
@@ -689,14 +832,11 @@ fn remote_command_script(
     }
 
     match explicit_path {
-        ExplicitPath::Default => {
+        ExplicitPath::Default if include_local_node_bin => {
             if let Some(rel) = rel_cwd {
                 let depth = rel.split('/').filter(|part| !part.is_empty()).count();
                 for up in (1..=depth).rev() {
-                    let parents = std::iter::repeat("..")
-                        .take(up)
-                        .collect::<Vec<_>>()
-                        .join("/");
+                    let parents = std::iter::repeat_n("..", up).collect::<Vec<_>>().join("/");
                     let bin_dir = format!("\"$PWD/{parents}/node_modules/.bin\"");
                     preamble.push(format!(
                         "if [ -d {bin_dir} ]; then\n  PATH=\"$(CDPATH= cd -- {bin_dir} && pwd)${{PATH:+:$PATH}}\"\n  export PATH\nfi"
@@ -708,11 +848,12 @@ fn remote_command_script(
                     .to_owned(),
             );
         }
+        ExplicitPath::Default => {}
         ExplicitPath::Set(raw_path) => {
             let project_expr = if supports_env_places {
                 match rel_cwd {
-                    Some(rel) => format!("\"${{BARGE_WORK_DIR}}\"/{}", shell_quote(rel)),
-                    None => "\"${BARGE_WORK_DIR}\"".to_owned(),
+                    Some(rel) => format!("\"${{BARGE_WORK_DIR:-}}\"/{}", shell_quote(rel)),
+                    None => "\"${BARGE_WORK_DIR:-}\"".to_owned(),
                 }
             } else {
                 "\"$PWD\"".to_owned()
@@ -724,7 +865,10 @@ fn remote_command_script(
             preamble.push("unset PATH".to_owned());
         }
     }
+    preamble
+}
 
+fn join_shell_preamble(preamble: &[String], command: &str) -> String {
     if preamble.is_empty() {
         return command.to_owned();
     }
@@ -732,6 +876,24 @@ fn remote_command_script(
     script.push('\n');
     script.push_str(command);
     script
+}
+
+#[cfg(test)]
+fn remote_command_script(
+    command: &str,
+    rel_cwd: Option<&str>,
+    supports_env_places: bool,
+    explicit_path: &ExplicitPath,
+    deferred_shell_env: &[(String, String)],
+) -> String {
+    let preamble = remote_effective_env_preamble(
+        explicit_path,
+        deferred_shell_env,
+        rel_cwd,
+        supports_env_places,
+        true,
+    );
+    join_shell_preamble(&preamble, command)
 }
 
 fn is_valid_shell_var_name(name: &str) -> bool {
@@ -770,7 +932,7 @@ fn shell_expr_with_remote_tokens(raw: &str, project_expr: &str, expand_place_var
                 if index > literal_start {
                     parts.push(shell_quote(&raw[literal_start..index]));
                 }
-                parts.push(format!("\"${{{var}}}\""));
+                parts.push(format!("\"${{{var}:-}}\""));
                 index += len;
                 literal_start = index;
                 continue;
@@ -810,13 +972,23 @@ enum JsLockfile {
     Npm,
 }
 
-/// Automatically build a Barge v2 `prepare` command for JS/TS and Rust
-/// lockfiles present in `cwd` or `checkout` (or referenced via `--manifest-path`
-/// / literal `cd`). Returns `None` when no known lockfile applies.
+#[cfg(test)]
 fn prepare_command(
     checkout: &Path,
     cwd: &Path,
     command: &str,
+) -> Result<Option<Vec<String>>, RunnerError> {
+    prepare_command_with_preamble(checkout, cwd, command, &[])
+}
+
+/// Automatically build a Barge v2 `prepare` command for JS/TS and Rust
+/// lockfiles present in `cwd` or `checkout` (or referenced via `--manifest-path`
+/// / literal `cd`). Returns `None` when no known lockfile applies.
+fn prepare_command_with_preamble(
+    checkout: &Path,
+    cwd: &Path,
+    command: &str,
+    preamble: &[String],
 ) -> Result<Option<Vec<String>>, RunnerError> {
     let mut steps = Vec::new();
     let target_dirs = command_target_dirs(checkout, cwd, command);
@@ -861,6 +1033,10 @@ fn prepare_command(
         return Ok(None);
     }
     let mut script = String::from("set -eu\n");
+    if !preamble.is_empty() {
+        script.push_str(&preamble.join("\n"));
+        script.push('\n');
+    }
     script.push_str(&steps.join("\n"));
     Ok(Some(vec!["sh".to_owned(), "-c".to_owned(), script]))
 }
@@ -1549,11 +1725,194 @@ mod tests {
     }
 
     #[test]
-    fn remote_task_sleeping_or_older_target_receives_no_place_cache_defaults() {
+    fn remote_task_wakes_sleeping_target_to_probe_env_places_for_new_and_old_daemons() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        assert!(!live_state_supports_env_places(&RemoteLiveState::Asleep));
+
+        for (machine_name, post_wake_caps, expected_env_places) in [
+            (
+                "sleeping-current",
+                vec!["cwd", "submodules", "env_places"],
+                true,
+            ),
+            ("sleeping-old", vec!["cwd", "submodules"], false),
+        ] {
+            let dir = tempfile::tempdir().expect("barge state");
+            let state_dir = dir.path().join("state");
+            std::fs::create_dir_all(&state_dir).expect("state dir");
+            let wake_marker = dir.path().join("awake.marker");
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+            let port = listener.local_addr().expect("addr").port();
+
+            let marker_server = wake_marker.clone();
+            let caps_owned: Vec<String> =
+                post_wake_caps.iter().map(|cap| (*cap).to_owned()).collect();
+            let server = std::thread::spawn(move || {
+                // Handle initial state probe (Asleep) + probe after wake (Awake) + up to 4 polls.
+                let mut served = 0;
+                while served < 5 {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(conn) => conn,
+                        Err(_) => break,
+                    };
+                    let mut buf = [0_u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let awake = marker_server.is_file();
+                    let body = serde_json::json!({
+                        "schema": barge_machine::STATE_SCHEMA,
+                        "power": if awake { "awake" } else { "asleep" },
+                        "observed_at_unix_ms": 1_u64,
+                        "machine_id": "machine-id-1",
+                        "mode": "host",
+                        "run_capabilities": if awake { caps_owned.clone() } else { Vec::<String>::new() },
+                    })
+                    .to_string();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    served += 1;
+                    if awake && served >= 3 {
+                        break;
+                    }
+                }
+            });
+
+            std::fs::write(
+                state_dir.join("run-targets.json"),
+                serde_json::json!({
+                    "remote": [{"machine": machine_name, "platform": "linux-x86_64", "max": 1}]
+                })
+                .to_string(),
+            )
+            .expect("targets");
+
+            let record = barge_machine::Machine::new_without_mac(machine_name, "127.0.0.1")
+                .expect("machine")
+                .with_daemon_port(port)
+                .expect("port")
+                .with_wake_command(Some(vec![
+                    "sh".to_owned(),
+                    "-c".to_owned(),
+                    format!("touch {}", shell_quote(&wake_marker.display().to_string())),
+                ]))
+                .expect("wake command")
+                .with_wake_timeout_s(Some(10))
+                .expect("wake timeout");
+            let registry = barge_machine::Registry::open(&state_dir).expect("registry");
+            registry.add(record).expect("add");
+
+            let barge = Barge::open_with(
+                state_dir.clone(),
+                barge::os::platform(),
+                Arc::new(barge::SystemClock::new()),
+            )
+            .expect("barge");
+
+            let wake_result = resolve_machine_env_places(&barge, "wake-test", machine_name)
+                .expect("resolve after wake");
+            let WakeCapability::SupportsEnvPlaces(supported) = wake_result else {
+                panic!("expected capability answer, got stopped");
+            };
+            assert_eq!(supported, expected_env_places, "machine={machine_name}");
+            assert!(
+                wake_marker.is_file(),
+                "wake command ran for sleeping target"
+            );
+
+            let checkout = dir.path().join("checkout");
+            std::fs::create_dir_all(&checkout).expect("checkout");
+            let mut spec = command("vitest run", &checkout);
+            spec.env = vec![("CI".to_owned(), EnvOverride::Plain("1".to_owned()))];
+            let mut request =
+                placement_request("linux-x86_64", &spec, RunOwner::Checkout(checkout.clone()))
+                    .expect("request");
+            let source = GitSource {
+                repo: "git@example.com:org/repo.git".to_owned(),
+                base: "a".repeat(40),
+                tree: "b".repeat(40),
+                dirty: false,
+            };
+            request_source(&mut request, &source, &checkout, &spec, supported)
+                .expect("request source");
+
+            assert_eq!(request.env.get("CI").map(String::as_str), Some("1"));
+            if expected_env_places {
+                for (key, default_value) in CACHE_ENV_DEFAULTS {
+                    assert_eq!(
+                        request.env.get(key).map(String::as_str),
+                        Some(default_value),
+                        "sleeping current target must get cache default `{key}` on wake-up run"
+                    );
+                }
+            } else {
+                for (key, _) in CACHE_ENV_DEFAULTS {
+                    assert!(
+                        !request.env.contains_key(key),
+                        "sleeping older target must not receive `{key}` placeholder: {:?}",
+                        request.env
+                    );
+                }
+            }
+            server.join().expect("server thread");
+        }
+    }
+
+    #[test]
+    fn remote_task_prepare_receives_explicit_path_and_deferred_project_env() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().expect("checkout");
         let root = dir.path();
-        let mut spec = command("vitest run", root);
-        spec.env = vec![("CI".to_owned(), EnvOverride::Plain("1".to_owned()))];
+        std::fs::write(root.join("pnpm-lock.yaml"), "").expect("pnpm lock");
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").expect("Cargo.toml");
+        std::fs::write(root.join("Cargo.lock"), "").expect("Cargo.lock");
+
+        // Place fake `pnpm` and `cargo` ONLY in a custom bin directory absent
+        // from the baseline `/usr/bin:/bin` PATH.
+        let custom_bin = tempfile::tempdir().expect("custom bin");
+        let log_file = dir.path().join("prepare.log");
+        let fake_pnpm = custom_bin.path().join("pnpm");
+        std::fs::write(
+            &fake_pnpm,
+            format!(
+                "#!/bin/sh\nprintf 'pnpm:%s\\n' \"$*\" >> '{}'\n",
+                log_file.display()
+            ),
+        )
+        .expect("write pnpm");
+        std::fs::set_permissions(&fake_pnpm, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod pnpm");
+
+        let fake_cargo = custom_bin.path().join("cargo");
+        std::fs::write(
+            &fake_cargo,
+            format!(
+                "#!/bin/sh\nprintf 'cargo:%s|CARGO_HOME=%s\\n' \"$*\" \"${{CARGO_HOME-unset}}\" >> '{}'\n",
+                log_file.display()
+            ),
+        )
+        .expect("write cargo");
+        std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod cargo");
+
+        // Simulate a target WITHOUT `env_places`: `PATH` and `CARGO_HOME={project}/.effigy/cargo`
+        // must both reach `prepare` as well as `command`.
+        let mut spec = command("cargo test && pnpm test", root);
+        spec.env = vec![
+            (
+                "PATH".to_owned(),
+                EnvOverride::Plain(format!("{}:/usr/bin:/bin", custom_bin.path().display())),
+            ),
+            (
+                "CARGO_HOME".to_owned(),
+                EnvOverride::Plain("{project}/.effigy/cargo-home".to_owned()),
+            ),
+        ];
         let mut request = placement_request(
             "linux-x86_64",
             &spec,
@@ -1566,19 +1925,30 @@ mod tests {
             tree: "b".repeat(40),
             dirty: false,
         };
-        let sleeping_supports = live_state_supports_env_places(&RemoteLiveState::Asleep);
-        assert!(!sleeping_supports);
-        request_source(&mut request, &source, root, &spec, sleeping_supports)
-            .expect("request source");
+        request_source(&mut request, &source, root, &spec, false).expect("request source");
 
-        assert_eq!(request.env.get("CI").map(String::as_str), Some("1"));
-        for (key, _) in CACHE_ENV_DEFAULTS {
-            assert!(
-                !request.env.contains_key(key),
-                "sleeping/older target must not receive unexpanded `{key}`: {:?}",
-                request.env
-            );
-        }
+        assert!(!request.env.contains_key("PATH"));
+        assert!(!request.env.contains_key("CARGO_HOME"));
+        let prepare = request.prepare.as_ref().expect("prepare present");
+        let prep_out = std::process::Command::new(&prepare[0])
+            .args(&prepare[1..])
+            .current_dir(root)
+            .env("BARGE_WORK_DIR", root)
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("CARGO_HOME")
+            .output()
+            .expect("run prepare");
+        assert!(
+            prep_out.status.success(),
+            "prepare stderr={}",
+            String::from_utf8_lossy(&prep_out.stderr)
+        );
+
+        let expected = format!(
+            "cargo:fetch --locked|CARGO_HOME={}/.effigy/cargo-home\npnpm:install --frozen-lockfile\n",
+            root.display()
+        );
+        assert_eq!(std::fs::read_to_string(&log_file).expect("log"), expected);
     }
 
     #[test]

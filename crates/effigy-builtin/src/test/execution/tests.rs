@@ -133,6 +133,7 @@ fn suite(root: &Path, command: &str, runtime: BuiltinTargetRuntime) -> BuiltinTe
         remote_cargo_env: BTreeMap::new(),
         cargo_env_match: ManifestCargoEnvMatchMode::default(),
         env: BTreeMap::new(),
+        remote_command: None,
         setup_command: None,
         remote_setup_command: None,
         teardown_command: None,
@@ -406,6 +407,30 @@ fn remote_suite_env_applies_cargo_env_match_and_precedence() {
         "x86_64-unknown-linux-gnu".to_owned(),
     );
     assert!(!super::command::remote_suite_env(&prefixed).contains_key("CARGO_BUILD_TARGET"));
+}
+
+#[test]
+fn remote_suite_command_uses_remote_command_and_remote_lifecycle_steps() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let mut runnable = suite(
+        fixture.path(),
+        "env 'CARGO_HOME=/host' sh -c 'host-cmd'",
+        BuiltinTargetRuntime::Host,
+    );
+    runnable.remote_command = Some("env 'STEP_VAR='\"$PWD\"'/data' sh -c 'remote-cmd'".to_owned());
+    runnable.setup_command = Some("host-setup".to_owned());
+    runnable.remote_setup_command =
+        Some("env 'SETUP_CACHE='\"${BARGE_CACHE_DIR:-}\"'/s' sh -c 'remote-setup'".to_owned());
+    runnable.teardown_command = Some("host-teardown".to_owned());
+    runnable.remote_teardown_command = Some("remote-teardown".to_owned());
+
+    let cmd = super::command::render_remote_suite_command(&runnable);
+    assert!(!cmd.contains("host-cmd"));
+    assert!(!cmd.contains("host-setup"));
+    assert!(!cmd.contains("host-teardown"));
+    assert!(cmd.contains("remote-setup"));
+    assert!(cmd.contains("remote-cmd"));
+    assert!(cmd.contains("remote-teardown"));
 }
 
 #[test]

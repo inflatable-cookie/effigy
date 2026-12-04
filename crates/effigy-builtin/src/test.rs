@@ -299,6 +299,7 @@ mod hydration_tests {
             runner: "bun".into(),
             root: app,
             command: "bun test".into(),
+            remote_command: None,
             platform: "local".into(),
             auto_workspace_scope: false,
             cargo_env: Default::default(),

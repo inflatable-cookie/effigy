@@ -160,7 +160,7 @@ pub(super) fn render_suite_execution_command(
 /// without being overwritten by shell-level `env` wrappers.
 pub(super) fn render_remote_suite_command(suite: &BuiltinTestRunnable) -> String {
     lifecycle_execution_command_from_parts(
-        &suite.command,
+        suite.remote_command.as_deref().unwrap_or(&suite.command),
         suite
             .remote_setup_command
             .as_deref()

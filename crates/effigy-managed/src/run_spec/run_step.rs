@@ -1,7 +1,9 @@
 use effigy_manifest::ManifestManagedRunStepTable;
 
 use super::super::references;
-use super::command::{render_rhai_step_invocation, render_step_command};
+use super::command::{
+    render_remote_step_command, render_rhai_step_invocation, render_step_command,
+};
 use super::RunSpecContext;
 use crate::ManagedError;
 use effigy_manifest::ManifestManagedRunStep;
@@ -10,6 +12,21 @@ pub fn resolve_task_run_step(
     step: &ManifestManagedRunStep,
     context: RunSpecContext<'_>,
 ) -> Result<String, ManagedError> {
+    resolve_task_run_step_for_target(step, context, false)
+}
+
+pub fn resolve_remote_task_run_step(
+    step: &ManifestManagedRunStep,
+    context: RunSpecContext<'_>,
+) -> Result<String, ManagedError> {
+    resolve_task_run_step_for_target(step, context, true)
+}
+
+fn resolve_task_run_step_for_target(
+    step: &ManifestManagedRunStep,
+    context: RunSpecContext<'_>,
+    remote: bool,
+) -> Result<String, ManagedError> {
     match step {
         ManifestManagedRunStep::Command(command) => {
             if let Some(task_ref) = command
@@ -17,12 +34,14 @@ pub fn resolve_task_run_step(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
             {
-                resolve_selected_run_or_task(RunOrTaskRef::Task(task_ref), context)
+                resolve_selected_run_or_task(RunOrTaskRef::Task(task_ref), context, remote)
             } else {
-                resolve_selected_run_or_task(RunOrTaskRef::Run(command), context)
+                resolve_selected_run_or_task(RunOrTaskRef::Run(command), context, remote)
             }
         }
-        ManifestManagedRunStep::Step(step) => resolve_table_task_run_step(step.as_ref(), context),
+        ManifestManagedRunStep::Step(step) => {
+            resolve_table_task_run_step(step.as_ref(), context, remote)
+        }
         // A shell projection joins steps with `&&`, which would silently drop
         // the declared concurrency and failure behaviour.
         ManifestManagedRunStep::Parallel(_) => Err(ManagedError::task_invocation(format!(
@@ -35,6 +54,7 @@ pub fn resolve_task_run_step(
 fn resolve_table_task_run_step(
     step: &ManifestManagedRunStepTable,
     context: RunSpecContext<'_>,
+    remote: bool,
 ) -> Result<String, ManagedError> {
     let selection = select_run_or_task(
         step.run.as_deref(),
@@ -54,7 +74,7 @@ fn resolve_table_task_run_step(
             ))
         },
     )?;
-    resolve_selected_run_or_task(selection, context)
+    resolve_selected_run_or_task(selection, context, remote)
 }
 
 enum RunOrTaskRef<'a> {
@@ -67,8 +87,10 @@ enum RunOrTaskRef<'a> {
 fn resolve_selected_run_or_task(
     selection: RunOrTaskRef<'_>,
     context: RunSpecContext<'_>,
+    remote: bool,
 ) -> Result<String, ManagedError> {
     match selection {
+        RunOrTaskRef::Run(run) if remote => Ok(render_remote_step_command(run, context)),
         RunOrTaskRef::Run(run) => Ok(render_step_command(run, context)),
         RunOrTaskRef::Task(task_ref) => references::resolve_task_reference_step(
             context.task_name,

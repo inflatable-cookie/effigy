@@ -22,8 +22,8 @@ mod sequence;
 pub use sequence::StepEnvAccumulator;
 
 use command::{
-    render_builtin_task_reference_invocation, render_command_template, render_task_command,
-    wrap_command_with_cwd, wrap_command_with_task_env,
+    render_builtin_task_reference_invocation, render_command_template, render_remote_step_command,
+    render_task_command, wrap_command_with_cwd, wrap_command_with_task_env,
 };
 
 #[derive(Clone, Copy)]
@@ -105,6 +105,35 @@ pub fn resolve_task_run_spec_with_env_overrides(
     }
 }
 
+/// Resolves a managed run spec for remote Barge execution so step-level env
+/// entries render `{project}`/`{repo}` against `"$PWD"` and preserve Barge
+/// place variables instead of quoting host paths or reapplying suite env.
+pub fn resolve_remote_task_run_spec_with_env_overrides(
+    run: &ManifestManagedRun,
+    context: RunSpecContext<'_>,
+    env_overrides: &BTreeMap<String, Option<String>>,
+) -> Result<RenderedRun, ManagedError> {
+    if context.depth > 12 {
+        return Err(ManagedError::task_invocation(format!(
+            "task `{}` run expansion exceeded maximum nested task references (12)",
+            context.task_name
+        )));
+    }
+    match run {
+        ManifestManagedRun::Command(command) => Ok(RenderedRun {
+            command: render_remote_step_command(command, context),
+            env: BTreeMap::new(),
+        }),
+        ManifestManagedRun::Sequence(steps) => {
+            sequence::render_remote_run_sequence_with_env_overrides(
+                steps,
+                context.with_depth(context.depth + 1),
+                env_overrides,
+            )
+        }
+    }
+}
+
 pub fn render_builtin_reference_invocation(
     task_ref: &str,
     args_rendered: &str,
@@ -160,6 +189,7 @@ pub fn resolve_run_step_env(
     Ok(resolved)
 }
 
+#[derive(Clone, Copy)]
 pub struct RunStepSequenceContext<'a> {
     pub owner_label: &'a str,
     pub task_env: &'a BTreeMap<String, String>,
@@ -194,6 +224,25 @@ pub fn render_run_step_sequence_with_env_overrides<'a>(
     context: RunStepSequenceContext<'a>,
     env_overrides: &BTreeMap<String, Option<String>>,
 ) -> Result<String, ManagedError> {
+    render_run_step_sequence_internal(steps, context, env_overrides, false)
+}
+
+/// Renders remote lifecycle steps using remote-aware `{project}`/`{repo}`
+/// and Barge place variable expansion without re-wrapping `context.task_env`.
+pub fn render_remote_run_step_sequence_with_env_overrides<'a>(
+    steps: &[ManifestManagedRunStep],
+    context: RunStepSequenceContext<'a>,
+    env_overrides: &BTreeMap<String, Option<String>>,
+) -> Result<String, ManagedError> {
+    render_run_step_sequence_internal(steps, context, env_overrides, true)
+}
+
+fn render_run_step_sequence_internal<'a>(
+    steps: &[ManifestManagedRunStep],
+    context: RunStepSequenceContext<'a>,
+    env_overrides: &BTreeMap<String, Option<String>>,
+    remote: bool,
+) -> Result<String, ManagedError> {
     let RunStepSequenceContext {
         owner_label,
         task_env,
@@ -207,26 +256,27 @@ pub fn render_run_step_sequence_with_env_overrides<'a>(
         host_env_aliases,
         resolver,
     } = context;
-    Ok(sequence::render_run_sequence_with_env_overrides(
-        steps,
-        RunSpecContext {
-            task_name: owner_label,
-            task_env,
-            task_env_file,
-            env_profiles,
-            args_rendered: "",
-            args_raw: &[],
-            repo_root,
-            bundle_root,
-            catalogs,
-            task_scope_cwd,
-            invocation_cwd: task_scope_cwd,
-            runtime_env_schema_override,
-            host_env_aliases,
-            depth: 1,
-            resolver,
-        },
-        env_overrides,
-    )?
-    .command)
+    let spec_ctx = RunSpecContext {
+        task_name: owner_label,
+        task_env,
+        task_env_file,
+        env_profiles,
+        args_rendered: "",
+        args_raw: &[],
+        repo_root,
+        bundle_root,
+        catalogs,
+        task_scope_cwd,
+        invocation_cwd: task_scope_cwd,
+        runtime_env_schema_override,
+        host_env_aliases,
+        depth: 1,
+        resolver,
+    };
+    let rendered = if remote {
+        sequence::render_remote_run_sequence_with_env_overrides(steps, spec_ctx, env_overrides)?
+    } else {
+        sequence::render_run_sequence_with_env_overrides(steps, spec_ctx, env_overrides)?
+    };
+    Ok(rendered.command)
 }

@@ -44,6 +44,7 @@ pub(super) fn resolve_target_test_plans(
                     |BuiltinConfiguredSuite {
                          suite,
                          command,
+                         remote_command,
                          platform,
                          env,
                          suite_env,
@@ -60,6 +61,7 @@ pub(super) fn resolve_target_test_plans(
                      }| BuiltinResolvedPlan {
                         suite: suite.clone(),
                         command,
+                        remote_command,
                         platform,
                         auto_workspace_scope: false,
                         env,
@@ -118,6 +120,7 @@ pub(super) fn resolve_target_test_plans(
                 Ok(BuiltinResolvedPlan {
                     suite: plan.runner.label().to_owned(),
                     command: plan.command,
+                    remote_command: None,
                     platform: default_platform.clone(),
                     auto_workspace_scope,
                     env: BTreeMap::new(),

@@ -398,3 +398,88 @@ run = "cargo test"
         "host ambient fallback must not enter remote_cargo_env: {remote_cargo_env:?}"
     );
 }
+
+#[test]
+fn remote_lifecycle_steps_render_step_env_against_remote_checkout_and_places() {
+    let host_root = tempfile::tempdir().expect("host checkout");
+    let manifest: TaskManifest = toml::from_str(
+        r#"
+[test.suites.lifecycle]
+platform = "linux"
+env = { SUITE_CACHE = "${BARGE_CACHE_DIR}/suite", SHARED_VAL = "suite" }
+setup = [
+  { run = "printf 'setup=%s|%s|%s|%s\\n' \"$SUITE_CACHE\" \"$SHARED_VAL\" \"$STEP_DATA\" \"$STEP_CACHE\" >> \"$LOG_FILE\"", env = { STEP_DATA = "{project}/fixtures", STEP_CACHE = "${BARGE_CACHE_DIR}/setup-step", SHARED_VAL = "from-setup" } }
+]
+run = "printf 'run=%s|%s\\n' \"$SUITE_CACHE\" \"$SHARED_VAL\" >> \"$LOG_FILE\""
+teardown = [
+  { run = "printf 'teardown=%s|%s|%s\\n' \"$SUITE_CACHE\" \"$TD_REPO\" \"$TD_CACHE\" >> \"$LOG_FILE\"", env = { TD_REPO = "{repo}/cleanup", TD_CACHE = "${BARGE_CACHE_DIR}/td-step" } }
+]
+"#,
+    )
+    .expect("manifest");
+    let catalog = LoadedCatalog::for_test("fixture", host_root.path(), manifest, 0);
+    let (plans, _, _, _, _) = resolve_target_test_plans(
+        std::slice::from_ref(&catalog),
+        host_root.path(),
+        false,
+        None,
+    )
+    .expect("plans");
+    let plan = &plans[0];
+    let host_root_str = host_root.path().display().to_string();
+
+    // Host lifecycle sequences keep host checkout rendering unchanged.
+    let host_setup = plan.setup_command.as_deref().expect("host setup");
+    assert!(host_setup.contains(&host_root_str));
+
+    // Remote lifecycle sequences must never embed the host checkout path or
+    // re-wrap suite-level place values as literals.
+    let remote_setup = plan.remote_setup_command.as_deref().expect("remote setup");
+    let remote_teardown = plan
+        .remote_teardown_command
+        .as_deref()
+        .expect("remote teardown");
+    for script in [remote_setup, remote_teardown] {
+        assert!(
+            !script.contains(&host_root_str),
+            "remote lifecycle must not contain host root: {script}"
+        );
+        assert!(
+            !script.contains("SUITE_CACHE="),
+            "remote lifecycle must not overwrite suite-level env: {script}"
+        );
+    }
+
+    // Execute the rendered remote setup + teardown in a separate remote dir
+    // with simulated Barge-expanded RunRequest.env (`SUITE_CACHE`) and place var.
+    let remote_checkout = tempfile::tempdir().expect("remote checkout");
+    let remote_cache = tempfile::tempdir().expect("remote cache");
+    let log_file = remote_checkout.path().join("lifecycle.log");
+
+    for script in [remote_setup, remote_teardown] {
+        let out = std::process::Command::new("sh")
+            .args(["-c", script])
+            .current_dir(remote_checkout.path())
+            .env(
+                "SUITE_CACHE",
+                format!("{}/suite", remote_cache.path().display()),
+            )
+            .env("SHARED_VAL", "suite")
+            .env("BARGE_CACHE_DIR", remote_cache.path())
+            .env("LOG_FILE", &log_file)
+            .output()
+            .expect("run remote step");
+        assert!(
+            out.status.success(),
+            "script={script} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let expected = format!(
+        "setup={cache}/suite|from-setup|{remote}/fixtures|{cache}/setup-step\nteardown={cache}/suite|{remote}/cleanup|{cache}/td-step\n",
+        cache = remote_cache.path().display(),
+        remote = remote_checkout.path().display(),
+    );
+    assert_eq!(std::fs::read_to_string(&log_file).expect("log"), expected);
+}

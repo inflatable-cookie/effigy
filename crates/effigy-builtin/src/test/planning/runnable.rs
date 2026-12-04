@@ -19,6 +19,7 @@ pub(super) fn collect_builtin_test_runnable_targets(
                     runner: plan.suite,
                     root: target.root.clone(),
                     command: plan.command,
+                    remote_command: plan.remote_command,
                     platform: plan.platform,
                     auto_workspace_scope: plan.auto_workspace_scope,
                     cargo_env: target.cargo_env.clone(),
