@@ -1635,7 +1635,8 @@ mod tests {
     #[test]
     fn remote_task_sleeping_or_older_target_receives_no_place_cache_defaults() {
         let dir = tempfile::tempdir().expect("checkout");
-        let root = dir.path();
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
         let mut spec = command("vitest run", root);
         spec.env = vec![("CI".to_owned(), EnvOverride::Plain("1".to_owned()))];
         let mut request = placement_request(
@@ -1670,7 +1671,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().expect("checkout");
-        let root = dir.path();
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
         std::fs::write(root.join("pnpm-lock.yaml"), "").expect("pnpm lock");
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").expect("Cargo.toml");
         std::fs::write(root.join("Cargo.lock"), "").expect("Cargo.lock");
@@ -1757,7 +1759,8 @@ mod tests {
     #[test]
     fn remote_task_env_renders_project_placeholders_for_remote_checkout() {
         let dir = tempfile::tempdir().expect("checkout");
-        let root = dir.path();
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
         let nested = root.join("packages/web");
         let mut spec = command("vitest run", &nested);
         spec.env = vec![
@@ -1809,7 +1812,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().expect("checkout");
-        let root = dir.path();
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
         let remote_work = tempfile::tempdir().expect("simulated remote work dir");
         let remote_checkout = remote_work.path().join("checkout");
         let remote_pkg = remote_checkout.join("packages/web");
@@ -1954,7 +1958,8 @@ mod tests {
     #[test]
     fn remote_task_prepare_detects_js_and_rust_lockfiles() {
         let dir = tempfile::tempdir().expect("checkout");
-        let root = dir.path();
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
         assert_eq!(
             prepare_command(root, root, "printf ok").expect("no lockfiles"),
             None
@@ -2054,7 +2059,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().expect("checkout");
-        let root = dir.path();
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
         std::fs::write(root.join("pnpm-lock.yaml"), "").expect("pnpm lock");
 
         let bin_dir = tempfile::tempdir().expect("bin");

@@ -492,6 +492,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let work_dir = dir.path().join("remote with spaces");
         std::fs::create_dir_all(&work_dir).expect("create work dir");
+        let work_dir = work_dir.canonicalize().expect("canonicalize work dir");
 
         let out = std::process::Command::new("sh")
             .args(["-c", &wrapped])

@@ -453,13 +453,17 @@ teardown = [
     // Execute the rendered remote setup + teardown in a separate remote dir
     // with simulated Barge-expanded RunRequest.env (`SUITE_CACHE`) and place var.
     let remote_checkout = tempfile::tempdir().expect("remote checkout");
+    let remote_checkout_dir = remote_checkout
+        .path()
+        .canonicalize()
+        .expect("canonicalize remote checkout");
     let remote_cache = tempfile::tempdir().expect("remote cache");
-    let log_file = remote_checkout.path().join("lifecycle.log");
+    let log_file = remote_checkout_dir.join("lifecycle.log");
 
     for script in [remote_setup, remote_teardown] {
         let out = std::process::Command::new("sh")
             .args(["-c", script])
-            .current_dir(remote_checkout.path())
+            .current_dir(&remote_checkout_dir)
             .env(
                 "SUITE_CACHE",
                 format!("{}/suite", remote_cache.path().display()),
@@ -479,7 +483,7 @@ teardown = [
     let expected = format!(
         "setup={cache}/suite|from-setup|{remote}/fixtures|{cache}/setup-step\nteardown={cache}/suite|{remote}/cleanup|{cache}/td-step\n",
         cache = remote_cache.path().display(),
-        remote = remote_checkout.path().display(),
+        remote = remote_checkout_dir.display(),
     );
     assert_eq!(std::fs::read_to_string(&log_file).expect("log"), expected);
 }
@@ -529,14 +533,18 @@ teardown = [{ rhai = "scripts/cleanup.rhai" }]
     let quoted = plan_for("quoted");
     assert!(quoted.remote_render_error.is_none());
     let remote_checkout = tempfile::tempdir().expect("remote checkout");
-    let log_file = remote_checkout.path().join("quoted.log");
+    let remote_checkout_dir = remote_checkout
+        .path()
+        .canonicalize()
+        .expect("canonicalize remote checkout");
+    let log_file = remote_checkout_dir.join("quoted.log");
     for script in [
         quoted.remote_setup_command.as_deref().expect("setup"),
         quoted.remote_teardown_command.as_deref().expect("teardown"),
     ] {
         let out = std::process::Command::new("sh")
             .args(["-c", script])
-            .current_dir(remote_checkout.path())
+            .current_dir(&remote_checkout_dir)
             .env("LOG_FILE", &log_file)
             .output()
             .expect("run quoted lifecycle");
@@ -546,7 +554,7 @@ teardown = [{ rhai = "scripts/cleanup.rhai" }]
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let remote = remote_checkout.path().display();
+    let remote = remote_checkout_dir.display();
     assert_eq!(
         std::fs::read_to_string(&log_file).expect("log"),
         format!("s={remote}\nt={remote}/td\n")
