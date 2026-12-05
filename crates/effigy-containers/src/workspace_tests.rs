@@ -1118,6 +1118,75 @@ mod guest_isolation_tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
+    #[test]
+    fn guest_mount_runtime_secrets_exception_requires_exact_read_only_mount() {
+        let root = temp_dir("runtime-secrets");
+        let canonical = root.canonicalize().expect("canonical root");
+        let source = canonical.join(".effigy/runtime/secrets/web");
+        let expected = ExpectedRuntimeSecretMount {
+            source: source.clone(),
+            target: "/run/effigy/secrets".to_owned(),
+        };
+        let context = ComposeMountContext::read(&root, None, &[]);
+        let check = |entry: serde_yaml::Value, expected: Option<&ExpectedRuntimeSecretMount>| {
+            enforce_effective_guest_volume_isolation_against(
+                "web",
+                &canonical,
+                Path::new("/workspace"),
+                &root,
+                &context,
+                &[entry],
+                expected,
+            )
+        };
+        let short = |source: &Path, target: &str, mode: &str| {
+            serde_yaml::Value::String(format!("{}:{target}:{mode}", source.display()))
+        };
+        check(short(&source, "/run/effigy/secrets", "ro"), Some(&expected))
+            .expect("generated mount is allowed before staging");
+        #[cfg(unix)]
+        {
+            let link = root.join("checkout-link");
+            std::os::unix::fs::symlink(&canonical, &link).expect("symlink checkout");
+            check(
+                short(
+                    &link.join(".effigy/runtime/secrets/web"),
+                    "/run/effigy/secrets",
+                    "ro",
+                ),
+                Some(&expected),
+            )
+            .expect("checkout symlink resolves before staging");
+        }
+        let long: serde_yaml::Value = serde_yaml::from_str(&format!(
+            "type: bind\nsource: {}\ntarget: /run/effigy/secrets\nread_only: true\n",
+            source.display()
+        ))
+        .expect("long mount");
+        check(long, Some(&expected)).expect("read-only long mount is allowed");
+        for entry in [
+            short(&source, "/run/effigy/secrets", "rw"),
+            short(&source, "/run/effigy/secrets", "ro,rw"),
+            short(&root.join("other"), "/run/effigy/secrets", "ro"),
+            short(&source, "/run/effigy", "ro"),
+            short(&source, "/run/effigy/context.json", "ro"),
+            short(&source, "/run/effigy/bin", "ro"),
+        ] {
+            assert!(
+                check(entry.clone(), Some(&expected)).is_err(),
+                "mount must be refused: {entry:?}"
+            );
+        }
+        assert!(check(short(&source, "/run/effigy/secrets", "ro"), None).is_err());
+        let long_rw: serde_yaml::Value = serde_yaml::from_str(&format!(
+            "type: bind\nsource: {}\ntarget: /run/effigy/secrets\nread_only: false\n",
+            source.display()
+        ))
+        .expect("long mount");
+        assert!(check(long_rw, Some(&expected)).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn temp_dir(label: &str) -> PathBuf {
         effigy_test_support::Fixture::process_lifetime(&format!("effigy-guest-mount-{label}-"))
             .expect("fixture directory")

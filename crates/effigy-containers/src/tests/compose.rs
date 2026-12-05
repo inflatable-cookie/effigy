@@ -1498,6 +1498,46 @@ catalog = "silo"
 }
 
 #[test]
+fn generated_workspace_secrets_runtime_files_mount_passes_isolation() {
+    with_temp_effigy_home("workspace-secrets-runtime-files", |_| {
+        let _lock = crate::test_env_lock();
+        let root = temp_repo("workspace-secrets-runtime-files");
+        fs::write(
+            root.join("effigy.toml"),
+            r#"
+[containers]
+default = "web"
+[containers.web]
+primary_service = "app"
+[containers.web.secrets]
+delivery = "runtime-files"
+runtime_dir = "/run/effigy/secrets"
+[containers.web.services.app]
+catalog = "php-fpm"
+version = "8.3"
+[systems.dev]
+default_workspace = "app"
+[systems.dev.workspaces.app]
+container = "web"
+working_dir = "/var/www/html"
+"#,
+        )
+        .expect("write manifest");
+        let policy = crate::tests::fixture_policy(&root, Some("web")).expect("workspace policy");
+        let compose = policy
+            .read_compose(&policy.compose_files[0])
+            .expect("compose");
+        assert!(
+            compose.contains(&format!(
+                "{}:/run/effigy/secrets:ro",
+                root.join(".effigy/runtime/secrets/web").display()
+            )),
+            "{compose}"
+        );
+    });
+}
+
+#[test]
 fn generated_php_workspace_defaults_to_non_root_identity() {
     with_temp_effigy_home("catalog-php-workspace-user", |_| {
         let _lock = crate::test_env_lock();

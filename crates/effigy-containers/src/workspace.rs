@@ -400,6 +400,21 @@ struct EffectiveMount {
     target: String,
     /// A host path, when this mount binds one.
     source: Option<PathBuf>,
+    read_only: bool,
+}
+
+struct ExpectedRuntimeSecretMount {
+    source: PathBuf,
+    target: String,
+}
+
+/// Resolve existing ancestors even when the final staging directory does not exist.
+fn resolve_mount_source(path: &Path) -> Option<PathBuf> {
+    if let Ok(resolved) = path.canonicalize() {
+        return Some(resolved);
+    }
+    let name = path.file_name()?;
+    Some(resolve_mount_source(path.parent()?)?.join(name))
 }
 
 /// The values Compose interpolates a service mount with, plus the host paths a
@@ -780,10 +795,22 @@ fn check_guest_mount(
     checkout_target: &str,
     mask_targets: &[String],
     mount: &EffectiveMount,
+    expected_secret: Option<&ExpectedRuntimeSecretMount>,
 ) -> Result<(), ContainerPolicyError> {
     let target = Path::new(&mount.target);
-    if path_is_within(target, Path::new(GUEST_PRIVATE_ROOT))
-        || path_is_within(Path::new(GUEST_PRIVATE_ROOT), target)
+    let allowed_secret = expected_secret.is_some_and(|expected| {
+        mount.read_only
+            && mount.target == expected.target
+            && mount
+                .source
+                .as_deref()
+                .and_then(resolve_mount_source)
+                .as_ref()
+                == Some(&expected.source)
+    });
+    if (path_is_within(target, Path::new(GUEST_PRIVATE_ROOT))
+        || path_is_within(Path::new(GUEST_PRIVATE_ROOT), target))
+        && !allowed_secret
     {
         return Err(ContainerPolicyError::TaskInvocation(format!(
             "container `{container_name}` mount target `{target}` overlaps the guest's own \
@@ -845,6 +872,7 @@ fn check_guest_mounts(
     canonical_repo_root: &Path,
     working_dir: &Path,
     mounts: impl IntoIterator<Item = EffectiveMount>,
+    expected_secret: Option<&ExpectedRuntimeSecretMount>,
 ) -> Result<(), ContainerPolicyError> {
     let protected = guest_protected_host_paths(canonical_repo_root);
     let checkout_target =
@@ -859,6 +887,7 @@ fn check_guest_mounts(
             &checkout_target,
             &mask_targets,
             &mount,
+            expected_secret,
         )?;
         // Two entries for one guest path is ambiguous: which source wins is a
         // backend detail, so an unprovable set is refused instead.
@@ -914,7 +943,9 @@ fn enforce_guest_mount_isolation(
         mounts.iter().map(|mount| EffectiveMount {
             target: mount.target.clone(),
             source: mount.source.clone(),
+            read_only: false,
         }),
+        None,
     )
 }
 
@@ -946,19 +977,21 @@ pub(crate) fn enforce_effective_guest_volume_isolation(
         compose_dir,
         &context,
         volumes,
+        None,
     )
 }
 
 /// Validate one effective mount list against a mount context already read from
 /// the complete Compose project, so every file's entries are resolved the way
 /// Compose will resolve them.
-pub(crate) fn enforce_effective_guest_volume_isolation_against(
+fn enforce_effective_guest_volume_isolation_against(
     container_name: &str,
     canonical_repo_root: &Path,
     working_dir: &Path,
     compose_dir: &Path,
     context: &ComposeMountContext,
     volumes: &[serde_yaml::Value],
+    expected_secret: Option<&ExpectedRuntimeSecretMount>,
 ) -> Result<(), ContainerPolicyError> {
     let mut mounts = Vec::with_capacity(volumes.len());
     for entry in volumes {
@@ -969,7 +1002,13 @@ pub(crate) fn enforce_effective_guest_volume_isolation_against(
             context,
         )?);
     }
-    check_guest_mounts(container_name, canonical_repo_root, working_dir, mounts)
+    check_guest_mounts(
+        container_name,
+        canonical_repo_root,
+        working_dir,
+        mounts,
+        expected_secret,
+    )
 }
 
 /// Read one Compose `volumes` entry as an effective mount, resolving the source
@@ -1028,6 +1067,10 @@ fn effective_volume_mount(
         return Ok(EffectiveMount {
             target: target.to_owned(),
             source: host_source,
+            read_only: expanded.splitn(3, ':').nth(2).is_some_and(|options| {
+                let options: Vec<_> = options.split(',').map(str::trim).collect();
+                options.contains(&"ro") && !options.contains(&"rw")
+            }),
         });
     }
     let mapping = entry.as_mapping().ok_or_else(|| {
@@ -1090,6 +1133,10 @@ fn effective_volume_mount(
     Ok(EffectiveMount {
         target,
         source: host_source,
+        read_only: mapping
+            .get(serde_yaml::Value::String("read_only".to_owned()))
+            .and_then(serde_yaml::Value::as_bool)
+            == Some(true),
     })
 }
 

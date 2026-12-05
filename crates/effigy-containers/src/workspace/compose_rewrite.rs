@@ -95,6 +95,28 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
     if let Some(scope) = scope {
         mask_labels.insert(crate::runtime::scope::SCOPE_LABEL.into(), scope.into());
     }
+    let canonical_repo_root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let expected_secret = config
+        .secrets
+        .as_ref()
+        .filter(|secrets| {
+            secrets.delivery == Some(effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles)
+        })
+        .and_then(|secrets| secrets.runtime_dir.as_deref())
+        .map(str::trim)
+        .filter(|target| {
+            target.starts_with("/run/effigy/") && !target["/run/effigy/".len()..].is_empty()
+        })
+        .and_then(|target| super::normalize_guest_target(container_name, target).ok())
+        .filter(|target| target.starts_with("/run/effigy/") && target != super::GUEST_PRIVATE_ROOT)
+        .map(|target| super::ExpectedRuntimeSecretMount {
+            source: canonical_repo_root
+                .join(".effigy/runtime/secrets")
+                .join(container_name),
+            target,
+        });
     let injected_env = build_workspace_runtime_environment(repo_root, config, primary_service)?;
 
     // Parse every file first: a named volume's bind device may be declared in
@@ -194,6 +216,7 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
                 &appended,
                 &mount_context,
                 &project_dir,
+                expected_secret.as_ref(),
             )?;
             if index == first_service && !injected_env.is_empty() {
                 inject_workspace_service_environment(service, &injected_env);
@@ -303,6 +326,7 @@ fn rewrite_workspace_service_volumes(
     appended_mounts: &[&RenderedWorkspaceMount],
     mount_context: &super::ComposeMountContext,
     project_dir: &Path,
+    expected_secret: Option<&super::ExpectedRuntimeSecretMount>,
 ) -> Result<(), ContainerPolicyError> {
     let key = serde_yaml::Value::String("volumes".to_owned());
     let volumes = match service.get_mut(&key) {
@@ -377,6 +401,7 @@ fn rewrite_workspace_service_volumes(
         compose_dir,
         mount_context,
         &rewritten,
+        expected_secret,
     )?;
     if project_dir != compose_dir {
         super::enforce_effective_guest_volume_isolation_against(
@@ -386,6 +411,7 @@ fn rewrite_workspace_service_volumes(
             project_dir,
             mount_context,
             &rewritten,
+            expected_secret,
         )?;
     }
     *volumes = rewritten;
@@ -939,6 +965,40 @@ mod overlay_tests {
     fn rewritten(draft: &mut crate::policy::render::Draft, path: &Path) -> serde_yaml::Value {
         let body = draft.read(path).expect("rewritten file");
         serde_yaml::from_str(&body).expect("rewritten compose")
+    }
+
+    #[test]
+    fn guest_mount_secrets_requires_runtime_files_delivery_in_workspace_rewrite() {
+        let repo = fixture("secrets-delivery");
+        let root = repo.canonicalize().expect("canonical checkout");
+        let compose = root.join("compose.yml");
+        let source = root.join(".effigy/runtime/secrets/web");
+        fs::write(
+            &compose,
+            format!("services:\n  app:\n    image: app\n    volumes:\n      - {}:/run/effigy/secrets:ro\n", source.display()),
+        )
+        .expect("write compose");
+        let workspace = effigy_manifest::ManifestWorkspaceConfig::default();
+        for (config_text, allowed) in [
+            ("primary_service = 'app'", false),
+            ("primary_service = 'app'\n[secrets]\ndelivery = 'compose-env'\nruntime_dir = '/run/effigy/secrets'", false),
+            ("primary_service = 'app'\n[secrets]\ndelivery = 'runtime-files'\nruntime_dir = '/run/effigy/secrets'", true),
+        ] {
+            let config = toml::from_str(config_text).expect("container config");
+            let mut draft = crate::policy::render::Draft::default();
+            let result = rewrite_workspace_mounts_for_direct_compose(
+                request(&root, Path::new("/workspace"), &config, &workspace),
+                std::slice::from_ref(&compose),
+                false,
+                &mut draft,
+            );
+            if allowed {
+                result.expect("runtime-files delivery permits the exact read-only mount");
+            } else {
+                let error = result.expect_err("other delivery cannot shadow the guest store");
+                assert!(error.to_string().contains("overlaps the guest's own store"), "{error}");
+            }
+        }
     }
 
     #[test]
