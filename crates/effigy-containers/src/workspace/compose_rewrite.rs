@@ -95,6 +95,28 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
     if let Some(scope) = scope {
         mask_labels.insert(crate::runtime::scope::SCOPE_LABEL.into(), scope.into());
     }
+    let canonical_repo_root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let expected_secret = config
+        .secrets
+        .as_ref()
+        .filter(|secrets| {
+            secrets.delivery == Some(effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles)
+        })
+        .and_then(|secrets| secrets.runtime_dir.as_deref())
+        .map(str::trim)
+        .filter(|target| {
+            target.starts_with("/run/effigy/") && !target["/run/effigy/".len()..].is_empty()
+        })
+        .and_then(|target| super::normalize_guest_target(container_name, target).ok())
+        .filter(|target| target.starts_with("/run/effigy/") && target != super::GUEST_PRIVATE_ROOT)
+        .map(|target| super::ExpectedRuntimeSecretMount {
+            source: canonical_repo_root
+                .join(".effigy/runtime/secrets")
+                .join(container_name),
+            target,
+        });
     let injected_env = build_workspace_runtime_environment(repo_root, config, primary_service)?;
 
     // Parse every file first: a named volume's bind device may be declared in
@@ -194,6 +216,7 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
                 &appended,
                 &mount_context,
                 &project_dir,
+                expected_secret.as_ref(),
             )?;
             if index == first_service && !injected_env.is_empty() {
                 inject_workspace_service_environment(service, &injected_env);
@@ -303,6 +326,7 @@ fn rewrite_workspace_service_volumes(
     appended_mounts: &[&RenderedWorkspaceMount],
     mount_context: &super::ComposeMountContext,
     project_dir: &Path,
+    expected_secret: Option<&super::ExpectedRuntimeSecretMount>,
 ) -> Result<(), ContainerPolicyError> {
     let key = serde_yaml::Value::String("volumes".to_owned());
     let volumes = match service.get_mut(&key) {
@@ -377,6 +401,7 @@ fn rewrite_workspace_service_volumes(
         compose_dir,
         mount_context,
         &rewritten,
+        expected_secret,
     )?;
     if project_dir != compose_dir {
         super::enforce_effective_guest_volume_isolation_against(
@@ -386,6 +411,7 @@ fn rewrite_workspace_service_volumes(
             project_dir,
             mount_context,
             &rewritten,
+            expected_secret,
         )?;
     }
     *volumes = rewritten;

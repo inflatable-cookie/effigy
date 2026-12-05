@@ -3070,7 +3070,10 @@ workspace is admitted:
   every source file and own their guest paths. A host state root, an ancestor of
   one mounted anywhere but the masked checkout mount, a second source for one
   guest path, an entry whose source cannot be proven, and anything overlapping
-  the guest's `/run/effigy` store are refused by name.
+  the guest's `/run/effigy` store are refused by name. The sole exception is
+  the configured `runtime-files` secrets mount: its target must be a proper
+  descendant of `/run/effigy`, its source the checkout's
+  `.effigy/runtime/secrets/<container>`, and its mount read-only.
 
 Ordinary source edits and task outputs in the mounted checkout are workspace
 files, not host records. The context's authoritative inputs are host
