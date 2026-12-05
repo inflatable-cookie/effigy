@@ -1114,6 +1114,10 @@ mod worktree_git_mount_tests {
 
 #[cfg(test)]
 mod guest_isolation_tests {
+    use super::super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
     #[test]
     fn guest_mount_runtime_secrets_exception_requires_exact_read_only_mount() {
         let root = temp_dir("runtime-secrets");
@@ -1182,10 +1186,6 @@ mod guest_isolation_tests {
         assert!(check(long_rw, Some(&expected)).is_err());
         let _ = fs::remove_dir_all(root);
     }
-
-    use super::super::*;
-    use std::fs;
-    use std::path::{Path, PathBuf};
 
     fn temp_dir(label: &str) -> PathBuf {
         effigy_test_support::Fixture::process_lifetime(&format!("effigy-guest-mount-{label}-"))

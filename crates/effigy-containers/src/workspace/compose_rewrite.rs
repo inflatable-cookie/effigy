@@ -968,6 +968,40 @@ mod overlay_tests {
     }
 
     #[test]
+    fn guest_mount_secrets_requires_runtime_files_delivery_in_workspace_rewrite() {
+        let repo = fixture("secrets-delivery");
+        let root = repo.canonicalize().expect("canonical checkout");
+        let compose = root.join("compose.yml");
+        let source = root.join(".effigy/runtime/secrets/web");
+        fs::write(
+            &compose,
+            format!("services:\n  app:\n    image: app\n    volumes:\n      - {}:/run/effigy/secrets:ro\n", source.display()),
+        )
+        .expect("write compose");
+        let workspace = effigy_manifest::ManifestWorkspaceConfig::default();
+        for (config_text, allowed) in [
+            ("primary_service = 'app'", false),
+            ("primary_service = 'app'\n[secrets]\ndelivery = 'compose-env'\nruntime_dir = '/run/effigy/secrets'", false),
+            ("primary_service = 'app'\n[secrets]\ndelivery = 'runtime-files'\nruntime_dir = '/run/effigy/secrets'", true),
+        ] {
+            let config = toml::from_str(config_text).expect("container config");
+            let mut draft = crate::policy::render::Draft::default();
+            let result = rewrite_workspace_mounts_for_direct_compose(
+                request(&root, Path::new("/workspace"), &config, &workspace),
+                std::slice::from_ref(&compose),
+                false,
+                &mut draft,
+            );
+            if allowed {
+                result.expect("runtime-files delivery permits the exact read-only mount");
+            } else {
+                let error = result.expect_err("other delivery cannot shadow the guest store");
+                assert!(error.to_string().contains("overlaps the guest's own store"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn traversing_or_aliased_private_targets_in_an_overlay_are_refused() {
         let repo = fixture("target-traversal");
         let canonical = repo.canonicalize().unwrap();
