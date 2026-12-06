@@ -730,6 +730,15 @@ every use; the shared gateway directory is the operator's own state and is not
 validated as a private root. Route claims, generation binding and owner-checked
 withdrawal are the same in both.
 
+On a shared gateway, the v0.16 and v0.17 setup receipt carries its custom DNS
+suffixes into `gateway setup`. Setup stops the verified legacy process and
+retires marked system configuration before applying Barge's configuration.
+`gateway setup --remove` can retire the legacy installation on its own before
+`barge gateway install`. Legacy teardown keeps the route store, certificates
+and mkcert trust. If no current host is listening, gateway commands and doctor
+report legacy state with those two recovery commands. Gateway status JSON
+exposes this as `legacy_gateway_detected`.
+
 A private root's directories are owner-only (`0700`) and its files deny group
 and other writes. Creation paths state that mode instead of inheriting the
 process umask: the state root's subdirectories and a created gateway parent are

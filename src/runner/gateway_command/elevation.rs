@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use barge_gateway::setup::ElevatedStep;
+use barge_gateway::setup::{Command as SetupCommand, ElevatedStep, ManagedFile};
 
 pub(super) fn apply(step: &ElevatedStep) -> Result<(), barge_gateway::Error> {
     match step {
@@ -14,24 +14,126 @@ pub(super) fn apply(step: &ElevatedStep) -> Result<(), barge_gateway::Error> {
             staged.write_all(file.contents.as_bytes())?;
             install_file(staged.path(), &file.path, "0644")
         }
-        ElevatedStep::Remove(file) => {
-            let mut staged = tempfile::NamedTempFile::new()?;
-            staged.write_all(file.contents.as_bytes())?;
-            let target = trusted_target(&file.path)?;
-            elevated(
-                Path::new("/bin/sh"),
-                [
-                    OsStr::new("-eu"),
-                    OsStr::new("-c"),
-                    OsStr::new("[ -f \"$2\" ] && [ ! -L \"$2\" ] && /usr/bin/cmp -s \"$1\" \"$2\" && /bin/rm \"$2\""),
-                    OsStr::new("gateway-remove"),
-                    staged.path().as_os_str(),
-                    target.as_os_str(),
-                ],
-            )
-        }
+        ElevatedStep::Remove(file) => remove_file(file, &trusted_target(&file.path)?, true),
     }?;
     Ok(())
+}
+
+pub(super) fn remove_user_file(file: &ManagedFile) -> Result<(), barge_gateway::Error> {
+    if file.present()? {
+        remove_file(file, &file.path, false)?;
+    }
+    Ok(())
+}
+
+fn remove_file(file: &ManagedFile, target: &Path, elevate: bool) -> io::Result<()> {
+    let mut staged = tempfile::NamedTempFile::new()?;
+    staged.write_all(file.contents.as_bytes())?;
+    let args = [
+        OsStr::new("-eu"),
+        OsStr::new("-c"),
+        OsStr::new("[ -f \"$2\" ] && [ ! -L \"$2\" ] && /usr/bin/cmp -s \"$1\" \"$2\" && /bin/rm -- \"$2\""),
+        OsStr::new("gateway-remove"),
+        staged.path().as_os_str(),
+        target.as_os_str(),
+    ];
+    let result = if elevate {
+        elevated(Path::new("/bin/sh"), args)
+    } else {
+        command_status(Path::new("/bin/sh"), args, false).and_then(|status| {
+            if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("removal failed ({status})")))
+            }
+        })
+    };
+    result.map_err(|error| io::Error::other(format!("remove {}: {error}", target.display())))
+}
+
+pub(super) fn run_user_systemctl(args: &[&str]) -> io::Result<()> {
+    let status = command_status(
+        Path::new("/usr/bin/systemctl"),
+        std::iter::once(&"--user").chain(args),
+        false,
+    )?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "systemctl --user {} failed ({status})",
+            args.join(" ")
+        )))
+    }
+}
+
+pub(super) fn legacy_bootout(label: &str, plist: &Path, program: &Path) -> ElevatedStep {
+    const BOOTOUT: &str = r#"
+        status=0
+        job=$(/bin/launchctl print "$1") || status=$?
+        case $status in 3|113) exit 0;; 0) ;; *) exit "$status";; esac
+        job=$(printf '%s\n' "$job" | /usr/bin/sed 's/^[[:space:]]*//')
+        printf '%s\n' "$job" | /usr/bin/grep -Fxq "path = $2"
+        printf '%s\n' "$job" | /usr/bin/grep -Fxq "program = $3"
+        /bin/launchctl bootout "$1" || {
+            status=$?
+            case $status in 3|113) exit 0;; *) exit "$status";; esac
+        }
+    "#;
+    ElevatedStep::Run(SetupCommand::new(
+        "/bin/sh",
+        [
+            "-eu".into(),
+            "-c".into(),
+            BOOTOUT.into(),
+            "gateway-legacy-bootout".into(),
+            format!("system/{label}"),
+            plist.display().to_string(),
+            program.display().to_string(),
+        ],
+    ))
+}
+
+pub(super) fn legacy_broker_cleanup(helper: &Path, socket: &Path) -> ElevatedStep {
+    // The old helper directory is mode 0700 and its identity records the
+    // installed executable's digest. Verify both inside the elevated step.
+    const CLEANUP: &str = r#"
+        if [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/identity" ] && [ ! -L "$1/identity" ] &&
+            [ "$(/usr/bin/stat -f '%u:%Lp' "$1")" = 0:700 ]; then
+            {
+                IFS= read -r marker
+                IFS= read -r digest
+            } < "$1/identity"
+            if [ "$marker" = 'Managed by Effigy gateway setup v1' ]; then
+                if [ -f "$1/effigy" ] && [ ! -L "$1/effigy" ]; then
+                    actual=$(/usr/bin/shasum -a 256 < "$1/effigy")
+                    if [ "${actual%% *}" = "$digest" ]; then
+                        /bin/rm "$1/effigy"
+                    fi
+                fi
+                if [ ! -e "$1/effigy" ] && [ ! -L "$1/effigy" ]; then
+                    /bin/rm "$1/identity"
+                fi
+            fi
+        fi
+        if [ -d "$1" ] && [ ! -L "$1" ] && [ -z "$(/bin/ls -A "$1")" ]; then
+            /bin/rmdir "$1"
+        fi
+        if [ -S "$2" ] && [ ! -L "$2" ]; then
+            /bin/rm "$2"
+        fi
+    "#;
+    ElevatedStep::Run(SetupCommand::new(
+        "/bin/sh",
+        [
+            "-eu",
+            "-c",
+            CLEANUP,
+            "gateway-legacy-broker",
+            &helper.display().to_string(),
+            &socket.display().to_string(),
+        ],
+    ))
 }
 
 #[cfg(target_os = "macos")]

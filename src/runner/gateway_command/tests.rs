@@ -616,6 +616,7 @@ fn start_detached_fails_fast_when_macos_bind_broker_is_missing() {
         paths: private_paths(root.path()),
         home: root.path().to_owned(),
         private_root: None,
+        legacy_paths: None,
     };
     let missing_broker = root.path().join("missing-bind-broker.sock");
 
@@ -660,4 +661,56 @@ fn start_detached_fails_fast_when_macos_bind_broker_is_missing() {
     )
     .unwrap();
     assert!(report.registered.is_empty());
+}
+
+#[test]
+fn legacy_gateway_commands_offer_migration_without_spawning() {
+    let root = gateway_state("gc");
+    let home = root.path().to_owned();
+    let state = home.join(".effigy/gateway");
+    std::fs::create_dir_all(&state).unwrap();
+    let uid = nix::unistd::Uid::effective().as_raw();
+    std::fs::write(
+        state.join("setup.json"),
+        json!({"version": 1, "uid": uid, "suffixes": ["dev.cumberland.co.uk"]}).to_string(),
+    )
+    .unwrap();
+    let location = GatewayLocation {
+        paths: private_paths(&home),
+        legacy_paths: Some(legacy::LegacyPaths::new(
+            &home,
+            &home,
+            &home,
+            Resolver::Macos,
+        )),
+        home,
+        private_root: None,
+    };
+    let error = start_detached_with(
+        &location,
+        false,
+        || panic!("legacy observation must precede host preflight"),
+        || panic!("a legacy setup must not spawn a Barge host"),
+    )
+    .unwrap_err();
+    assert_eq!(error.reason(), legacy::MIGRATION_HINT);
+
+    let runtime = runtime().unwrap();
+    runtime.block_on(async {
+        let json: Value = serde_json::from_str(&status(&location, true).await.unwrap()).unwrap();
+        assert_eq!(json["legacy_gateway_detected"], true);
+        assert_eq!(json["running"], false);
+        assert!(status(&location, false)
+            .await
+            .unwrap()
+            .starts_with(legacy::MIGRATION_HINT));
+        assert_eq!(
+            down(&location, false).await.unwrap_err().reason(),
+            legacy::MIGRATION_HINT
+        );
+    });
+
+    let private_location = GatewayLocation::resolve(Some(&private_args(root.path()))).unwrap();
+    let private_status = runtime.block_on(status(&private_location, false)).unwrap();
+    assert!(private_status.starts_with("Gateway is stopped"));
 }

@@ -197,6 +197,7 @@ fn collect_runtime_diagnostics_with_advice_mode(
 
     // Gateway route-table trust is machine-global and independent of container
     // policies, so surface it before any container-policy early return.
+    append_machine_legacy_gateway_diagnostics(&mut diagnostics);
 
     // TCP alias listener health is machine-global too: a duplicate bind
     // tuple or a missing mapped-port fallback hangs the alias on any repo,
@@ -669,6 +670,42 @@ fn append_gateway_tcp_alias_diagnostics(diagnostics: &mut DoctorRuntimeDiagnosti
     }
 }
 
+fn append_machine_legacy_gateway_diagnostics(diagnostics: &mut DoctorRuntimeDiagnostics) {
+    use crate::runner::gateway_client::{
+        connect_optional,
+        paths::{active_home, active_paths, selected_private_root},
+        runtime,
+    };
+    use crate::runner::gateway_command::legacy::LegacyPaths;
+
+    if cfg!(test) || selected_private_root().is_some() {
+        return;
+    }
+    let Ok(home) = active_home(None) else {
+        return;
+    };
+    append_legacy_gateway_diagnostics(diagnostics, &LegacyPaths::production(&home), || {
+        let (Ok(paths), Ok(runtime)) = (active_paths(None), runtime()) else {
+            return false;
+        };
+        matches!(runtime.block_on(connect_optional(&paths)), Ok(None))
+    });
+}
+
+fn append_legacy_gateway_diagnostics(
+    diagnostics: &mut DoctorRuntimeDiagnostics,
+    paths: &crate::runner::gateway_command::legacy::LegacyPaths,
+    control_absent: impl FnOnce() -> bool,
+) {
+    use crate::runner::gateway_command::legacy::{observe_legacy, MIGRATION_HINT};
+
+    if observe_legacy(paths, nix::unistd::Uid::effective().as_raw()).is_present()
+        && control_absent()
+    {
+        diagnostics.warnings.push(MIGRATION_HINT.to_owned());
+    }
+}
+
 /// Flag a stale colima SSH-agent forwarding socket for a running profile. A
 /// dangling `/run/host-services/ssh-auth.sock` (host agent socket rotated on a
 /// long-running VM) makes `effigy container up` fail with `mkdir ... file
@@ -777,6 +814,28 @@ mod tests {
         compose_backend_with_deadline, diagnose_workspace_ownership, rust_nested_probe_paths,
         WorkspaceOwnershipProbeStatus,
     };
+
+    #[test]
+    fn doctor_warns_about_legacy_gateway_only_without_a_current_host() {
+        use crate::runner::gateway_command::legacy::{LegacyPaths, MIGRATION_HINT};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let paths = LegacyPaths::new(root, root, root, barge_gateway::setup::Resolver::Macos);
+        let mut diagnostics = DoctorRuntimeDiagnostics::default();
+        super::append_legacy_gateway_diagnostics(&mut diagnostics, &paths, || {
+            panic!("no control probe is needed without legacy artifacts")
+        });
+        assert!(diagnostics.warnings.is_empty());
+
+        let directory = root.join("private/etc/resolver");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("test"), "# Managed by Effigy gateway\n").unwrap();
+        super::append_legacy_gateway_diagnostics(&mut diagnostics, &paths, || false);
+        assert!(diagnostics.warnings.is_empty());
+        super::append_legacy_gateway_diagnostics(&mut diagnostics, &paths, || true);
+        assert_eq!(diagnostics.warnings, [MIGRATION_HINT]);
+    }
 
     #[test]
     fn fs_events_warn_while_the_colima_profile_relays_through_mount_inotify_too() {

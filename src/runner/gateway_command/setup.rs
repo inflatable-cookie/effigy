@@ -19,7 +19,7 @@ use crate::runner::gateway_client::{
     runtime, GatewayClientError,
 };
 
-use super::{daemon, elevation, GatewayLocation};
+use super::{daemon, elevation, legacy, GatewayLocation};
 
 #[cfg(target_os = "macos")]
 mod broker;
@@ -63,19 +63,31 @@ pub(super) fn run(
         Ok(_) => return Err(bail(&"Barge manages this gateway installation; use `barge gateway install` to manage its system setup").into()),
     }
     let current = read_effigy_setup(state)?;
-    if remove && current.is_none() {
-        return Ok(render_setup(suffixes, remove, output_json));
-    }
-    let suffixes = if suffixes.is_empty() {
-        current.as_ref().map_or_else(
-            || vec![DEFAULT_SUFFIX.to_owned()],
-            |setup| setup.suffixes.clone(),
+    let legacy_paths = legacy::LegacyPaths::production(&location.home);
+    let legacy = legacy::observe_legacy(&legacy_paths, uid);
+    let retire_legacy = || -> Result<(), RunnerError> {
+        legacy
+            .validate_system_targets(&legacy_paths, uid)
+            .map_err(|error| bail(&error))?;
+        legacy::retire_legacy(
+            &legacy,
+            &legacy_paths,
+            uid,
+            legacy::stop_daemon,
+            elevation::apply,
+            elevation::run_user_systemctl,
         )
-    } else {
-        let mut names = suffixes.to_vec();
-        names.push(DEFAULT_SUFFIX.to_owned());
-        normalize_suffixes(&names).map_err(|error| bail(&error))?
+        .map_err(|error| bail(&error).into())
     };
+    if remove && current.is_none() {
+        return remove_without_current(&legacy, suffixes, output_json, retire_legacy);
+    }
+    let suffixes = setup_suffixes(
+        current.as_ref(),
+        suffixes,
+        if remove { &[] } else { legacy.suffixes() },
+    )
+    .map_err(|error| bail(&error))?;
     if current
         .as_ref()
         .is_some_and(|setup| setup.suffixes != suffixes)
@@ -84,27 +96,33 @@ pub(super) fn run(
             bail(&"configured suffixes differ; run `effigy gateway setup --remove` first").into(),
         );
     }
+    #[cfg(target_os = "macos")]
+    let broker = broker::Plan::new(current.as_ref(), uid, remove).map_err(|error| bail(&error))?;
+
+    if !remove && legacy.is_present() {
+        ensure_mkcert_available()?;
+        let preview = ResolverPlan::preview_install(Path::new("/"), RESOLVER, &suffixes, DNS_PORT)
+            .map_err(|error| bail(&error))?;
+        for file in preview.files() {
+            let path = elevation::trusted_target(&file.path).map_err(|error| bail(&error))?;
+            if !legacy.owns_resolver(&path).map_err(|error| bail(&error))? {
+                validate_resolver(file, current.as_ref()).map_err(|error| bail(&error))?;
+            }
+        }
+        retire_legacy()?;
+    }
     let plan =
         resolver_plan(Path::new("/"), RESOLVER, &suffixes, remove).map_err(|error| bail(&error))?;
     for file in plan.files() {
-        elevation::trusted_target(&file.path).map_err(|error| bail(&error))?;
-        if current.is_none() && file.present().map_err(|error| bail(&error))? {
-            return Err(bail(&format!(
-                "{} belongs to an existing gateway installation",
-                file.path.display()
-            ))
-            .into());
-        }
+        validate_resolver(file, current.as_ref()).map_err(|error| bail(&error))?;
     }
-    #[cfg(target_os = "macos")]
-    let broker = broker::Plan::new(current.as_ref(), uid, remove).map_err(|error| bail(&error))?;
 
     if remove {
         let needs_untrust = should_untrust_on_remove(state, current.as_ref());
         if needs_untrust {
             ensure_mkcert_available()?;
         }
-        runtime()?.block_on(super::down(&location, false))?;
+        runtime()?.block_on(super::stop_effigy_host(&location.paths))?;
         #[cfg(target_os = "macos")]
         broker
             .apply(remove, elevation::apply, elevation::install_executable)
@@ -133,10 +151,75 @@ pub(super) fn run(
             broker
                 .apply(remove, elevation::apply, elevation::install_executable)
                 .map_err(|error| bail(&error))?;
+            legacy.remove_receipt().map_err(|error| bail(&error))?;
             Ok(())
         })?;
     }
     Ok(render_setup(&suffixes, remove, output_json))
+}
+
+fn validate_resolver(
+    file: &barge_gateway::setup::ManagedFile,
+    current: Option<&EffigySetup>,
+) -> Result<(), barge_gateway::Error> {
+    elevation::trusted_target(&file.path)?;
+    if file.present()? && current.is_none() {
+        return Err(io::Error::other(format!(
+            "{} belongs to an existing gateway installation",
+            file.path.display()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn setup_suffixes(
+    current: Option<&EffigySetup>,
+    requested: &[String],
+    legacy_suffixes: &[String],
+) -> Result<Vec<String>, barge_gateway::Error> {
+    if requested.is_empty() {
+        if let Some(setup) = current {
+            return Ok(setup.suffixes.clone());
+        }
+    }
+    let mut names = requested.to_vec();
+    names.extend_from_slice(legacy_suffixes);
+    names.push(DEFAULT_SUFFIX.to_owned());
+    normalize_suffixes(&names)
+}
+
+pub(super) fn remove_without_current(
+    legacy: &legacy::LegacyObservation,
+    requested: &[String],
+    output_json: bool,
+    retire: impl FnOnce() -> Result<(), RunnerError>,
+) -> Result<String, RunnerError> {
+    if !legacy.is_present() {
+        return Ok(render_setup(requested, true, output_json));
+    }
+    retire()?;
+    legacy.remove_receipt().map_err(|error| {
+        GatewayClientError::new("remove the legacy Effigy gateway setup receipt", error)
+    })?;
+    let suffixes = legacy.suffixes();
+    Ok(if output_json {
+        json!({
+            "schema": "effigy.gateway.command.v1",
+            "command": "setup",
+            "status": "removed",
+            "legacy_gateway_detected": true,
+            "suffixes": suffixes,
+        })
+        .to_string()
+    } else if suffixes.is_empty() {
+        "Removed legacy Effigy gateway setup".to_owned()
+    } else {
+        format!(
+            "Removed legacy Effigy gateway setup for {}",
+            suffixes.join(", ")
+        )
+    })
 }
 
 pub(super) fn resolver_plan(
