@@ -46,20 +46,25 @@ pub(crate) fn active_paths(private_root: Option<&Path>) -> Result<Paths, Gateway
     let selected = selected_private_root();
     if let Some(root) = private_root.or(selected.as_deref()) {
         validate_private_root(root)?;
-        let paths = private_paths(root);
-        UnixSocketAddr::from_pathname(&paths.control).map_err(|error| {
-            GatewayClientError::new(
-                "resolve the private gateway control socket",
-                format!("{}: {error}", paths.control.display()),
-            )
-        })?;
-        return Ok(paths);
+        return Ok(private_paths(root));
     }
     #[cfg(test)]
     return Ok(private_paths(&test_gateway_home()));
 
     #[cfg(not(test))]
     production_paths()
+}
+
+/// Check the pathname before binding a host or starting a readiness wait.
+pub(super) fn validate_control_socket(control: &Path) -> Result<(), GatewayClientError> {
+    UnixSocketAddr::from_pathname(control)
+        .map(|_| ())
+        .map_err(|error| {
+            GatewayClientError::new(
+                "resolve the gateway control socket",
+                format!("{}: {error}", control.display()),
+            )
+        })
 }
 
 pub(crate) fn active_home(private_root: Option<&Path>) -> Result<PathBuf, GatewayClientError> {

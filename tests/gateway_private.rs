@@ -1179,7 +1179,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         "strict fixed-port collision must fail"
     );
     assert_eq!(fixed_collision.local_addr().unwrap(), fixed_address);
-    assert!(RouteTable::load(&private_gateway.to_path_buf())
+    assert!(RouteTable::load(private_gateway)
         .unwrap()
         .lookup("collision.host.test")
         .is_none());
@@ -4142,9 +4142,7 @@ fn save_private_routes(root: &Path, routes: &[(&str, SocketAddr, bool)]) {
                 .unwrap(),
         });
     }
-    table
-        .save(&root.to_path_buf())
-        .expect("write private fixture route table");
+    table.save(root).expect("write private fixture route table");
 }
 
 fn gateway_command(

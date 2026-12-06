@@ -90,9 +90,10 @@ fn operator_rejects_an_overlong_private_control_socket_path_before_startup() {
     let refusal: Value = serde_json::from_slice(&output.stdout).expect("JSON refusal");
     let message = refusal["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains("resolve the private gateway control socket"),
+        message.contains("resolve the gateway control socket"),
         "{output:?}"
     );
     assert!(message.contains("control.sock"), "{output:?}");
+    assert!(!root.join("gateway.stderr.log").exists());
     assert!(!root.join("endpoints.json").exists());
 }

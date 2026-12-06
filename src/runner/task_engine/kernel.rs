@@ -395,6 +395,7 @@ pub(in crate::runner) fn uncancelled_observe_context(budget: Duration) -> Observ
         .expect("bounded read context")
 }
 
+/// Create a read-only operation context independent of workload cancellation.
 pub(in crate::runner) fn reading_context(deadline: Deadline) -> OperationContext {
     OperationContext::new(
         deadline,

@@ -31,7 +31,9 @@ use self::desired::{
     checkout_is_gone, dead_claim, edit_desired_routes, load_desired_routes, lookup_route,
     withdraw_desired_routes, AliasBind, DesiredRoute, TARGET_PROBE_TIMEOUT,
 };
-use self::paths::{active_paths, selected_private_root, PRIVATE_STATE_ROOT_ENV};
+use self::paths::{
+    active_paths, selected_private_root, validate_control_socket, PRIVATE_STATE_ROOT_ENV,
+};
 
 /// Effigy's route owner tool, the identity a Barge host reports for routes
 /// Effigy registered.
@@ -240,6 +242,7 @@ pub(crate) async fn ensure_connected_and_reconcile(
     home: &Path,
     spawn_host: impl FnOnce() -> Result<(), GatewayClientError>,
 ) -> Result<ReconcileReport, GatewayClientError> {
+    validate_control_socket(&paths.control)?;
     let client = match Client::connect(&paths.control).await {
         Ok(client) => client,
         Err(error) if gateway_absent(&error) => {
@@ -287,6 +290,7 @@ pub(crate) async fn serve_host(
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<HostOutcome, GatewayClientError> {
     let paths = config.paths.clone();
+    validate_control_socket(&paths.control)?;
     let election = elect(config)
         .await
         .map_err(|error| GatewayClientError::new("elect the machine gateway host", error))?;
@@ -406,6 +410,8 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime, GatewayClientError> {
         .map_err(|error| GatewayClientError::new("prepare the gateway control connection", error))
 }
 
+/// Barge checks whether the socket exists before connecting, so an absent
+/// host still permits durable route edits under a long private root.
 pub(super) async fn connect_optional(paths: &Paths) -> Result<Option<Client>, GatewayClientError> {
     match Client::connect(&paths.control).await {
         Ok(client) => Ok(Some(client)),
