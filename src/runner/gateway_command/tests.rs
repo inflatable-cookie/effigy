@@ -120,9 +120,14 @@ fn an_elected_daemon_reconciles_without_an_up_client() {
     )
     .unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = serve_host(config, Some(location.home), async {
-        let _ = stopped.await;
-    });
+    let server = serve_host(
+        config,
+        Some(location.home),
+        crate::runner::gateway_client::desired::AliasBind::Ephemeral,
+        async {
+            let _ = stopped.await;
+        },
+    );
     let check = async {
         timeout(Duration::from_secs(5), async {
             loop {

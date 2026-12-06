@@ -9,6 +9,7 @@
 //! inside a caller-owned private root.
 
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::SocketAddr as UnixSocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -52,6 +53,18 @@ pub(crate) fn active_paths(private_root: Option<&Path>) -> Result<Paths, Gateway
 
     #[cfg(not(test))]
     production_paths()
+}
+
+/// Check the pathname before binding a host or starting a readiness wait.
+pub(super) fn validate_control_socket(control: &Path) -> Result<(), GatewayClientError> {
+    UnixSocketAddr::from_pathname(control)
+        .map(|_| ())
+        .map_err(|error| {
+            GatewayClientError::new(
+                "resolve the gateway control socket",
+                format!("{}: {error}", control.display()),
+            )
+        })
 }
 
 pub(crate) fn active_home(private_root: Option<&Path>) -> Result<PathBuf, GatewayClientError> {

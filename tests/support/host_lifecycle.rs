@@ -5,7 +5,6 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 pub(crate) fn read(path: &Path) -> Option<Value> {
@@ -24,9 +23,12 @@ pub(crate) fn at_path(path: &Path) -> Option<Value> {
 }
 
 pub(crate) fn runs(repo: &Path) -> Result<Vec<(run::RunSummary, Vec<run::Effect>)>, String> {
-    let cx = effigy_gateway::operator::context(Duration::from_secs(10), EffectClass::Observe)
-        .observe()
-        .map_err(|error| error.to_string())?;
+    let cx = effigy_test_support::kernel_context(
+        std::time::Duration::from_secs(10),
+        EffectClass::Observe,
+    )
+    .observe()
+    .map_err(|error| error.to_string())?;
     let root = match effigy_containers::environment::observe_root(&cx, repo) {
         Observed::Verified(root, _) => root,
         Observed::Absent(_) => return Ok(Vec::new()),

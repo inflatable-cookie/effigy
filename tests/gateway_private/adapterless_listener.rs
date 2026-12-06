@@ -9,8 +9,9 @@
 //! before the reserved port opens, and a reserved port another process already
 //! holds. Disposable loopback fixtures, a private gateway and a fake Docker
 //! backend only; every child is stopped by the fixture that started it.
+use super::fixture_sweep::read_live_process_identity;
 use super::*;
-use effigy_gateway::identity::{read_live_process_identity, GatewayStartIdentity};
+use effigy_kernel::ident::ProcessStartIdentity;
 use effigy_test_support::process::FixtureCommandExt;
 
 /// The interrupted-parent proof's owner helper, and the file it writes its
@@ -240,6 +241,9 @@ impl AdapterlessSetup {
                 gateway_cleanup,
             );
         let ca_path = private_gateway.join("ca/rootCA.pem");
+        let status = private_gateway_status(&private_gateway).expect("private host control");
+        let identity = read_live_process_identity(status.pid).expect("owned private host");
+        fixture_sweep::record_process(&private_gateway, &identity);
         let watchdog = fixture_sweep::spawn_watchdog(fixture.path());
         Self {
             fixture,
@@ -303,7 +307,6 @@ impl AdapterlessSetup {
 /// the case where this `Drop` never runs at all.
 impl Drop for AdapterlessSetup {
     fn drop(&mut self) {
-        fixture_sweep::terminate_root(self.fixture.path());
         let status = Command::new(EFFIGY)
             .args([
                 "gateway",
@@ -322,8 +325,7 @@ impl Drop for AdapterlessSetup {
         if let Err(error) = status {
             eprintln!("adapterless fixture could not stop its private gateway: {error}");
         }
-        // `down` can leave a daemon behind when its PID record is damaged, so
-        // the recorded daemon identity gets the same owned-identity sweep.
+        // The recorded identity covers a failed control-socket shutdown.
         fixture_sweep::terminate_root(self.fixture.path());
         // Nothing is left for the watchdog to guard once the sweeps have run.
         let _ = self.watchdog.kill();
@@ -386,7 +388,7 @@ fn managed_host_adapterless_listener_publishes_a_plain_servers_route_and_restart
     assert_ne!(address.port(), 0, "a :0 bind receives a concrete port");
     wait_for_file_contains(&log_path, "is ready at", Duration::from_secs(10));
 
-    let routes_path = setup.private_gateway.join("routes.json");
+    let routes_path = setup.private_gateway.to_path_buf();
     let route_owner = state["route_owner"]
         .as_object()
         .expect("a ready listener owns its route");
@@ -530,7 +532,7 @@ fn managed_host_adapterless_listener_bound_elsewhere_waits_until_the_child_exits
         "the failure names the child's exit, not a deadline: {diagnostic}"
     );
     assert!(
-        RouteTable::load(&setup.private_gateway.join("routes.json"))
+        RouteTable::load(&setup.private_gateway.to_path_buf())
             .expect("routes after a failed generation")
             .lookup(domain)
             .is_none(),
@@ -594,7 +596,7 @@ fn managed_host_listener_pre_bound_port_fails_the_start_naming_the_port() {
         "the recorded failure names the reserved port: {state}"
     );
     assert!(
-        RouteTable::load(&setup.private_gateway.join("routes.json"))
+        RouteTable::load(&setup.private_gateway.to_path_buf())
             .expect("routes after a refused listener")
             .lookup(domain)
             .is_none(),
@@ -660,7 +662,7 @@ fn managed_host_listener_is_ready_after_a_compile_with_short_lived_children() {
     .expect("fixture server script");
     let cleanup = setup.cleanup(&effects, &checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
-    let routes_path = setup.private_gateway.join("routes.json");
+    let routes_path = setup.private_gateway.to_path_buf();
 
     let report = parse_json_success(run_container_cli(
         &checkout,
@@ -726,7 +728,7 @@ while True:
     .expect("controlled watch-mode server");
     let cleanup = setup.cleanup(&effects, &checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
-    let routes_path = setup.private_gateway.join("routes.json");
+    let routes_path = setup.private_gateway.to_path_buf();
 
     parse_json_success(run_container_cli(
         &checkout,
@@ -794,7 +796,7 @@ const DOUBLE_FORK_EXIT_BUDGET: Duration = Duration::from_secs(10);
 struct RecordedProcess {
     pid: u32,
     boot: String,
-    start: GatewayStartIdentity,
+    start: ProcessStartIdentity,
 }
 
 /// The terminal facts of one owned-identity close.
@@ -809,9 +811,8 @@ struct ClosedProcess {
 /// holds its own recorded identity is ended, and the wait reports the exact
 /// terminal observation instead of claiming an exit it did not see.
 fn close_recorded_process(recorded: &RecordedProcess) -> ClosedProcess {
-    let holds_now = read_live_process_identity(recorded.pid).is_ok_and(|live| {
-        live.boot_identity == recorded.boot && live.start_identity == recorded.start
-    });
+    let holds_now = read_live_process_identity(recorded.pid)
+        .is_ok_and(|live| live.boot.as_str() == recorded.boot && live.start == recorded.start);
     if !holds_now {
         return ClosedProcess {
             closed: false,
@@ -881,8 +882,8 @@ impl DoubleForkServer {
                             if recorded.is_none() {
                                 *recorded = Some(RecordedProcess {
                                     pid,
-                                    boot: live.boot_identity,
-                                    start: live.start_identity,
+                                    boot: live.boot.as_str().to_owned(),
+                                    start: live.start,
                                 });
                                 return;
                             }
@@ -1068,16 +1069,16 @@ fn milestone_130acca8_double_fork_server_cleanup_stops_the_recorded_server_when_
 fn milestone_130acca8_double_fork_server_cleanup_leaves_a_foreign_identity_alone() {
     let mut sleeper = spawn_owned_sleeper();
     let live = read_live_process_identity(sleeper.id()).expect("sleeper identity");
-    let stale = match live.start_identity {
-        GatewayStartIdentity::Linux { .. } => GatewayStartIdentity::Linux { start_ticks: 0 },
-        GatewayStartIdentity::Macos { .. } => GatewayStartIdentity::Macos {
-            start_seconds: 0,
-            start_microseconds: 0,
+    let stale = match live.start {
+        ProcessStartIdentity::LinuxTicks(_) => ProcessStartIdentity::LinuxTicks(0),
+        ProcessStartIdentity::MacOs { .. } => ProcessStartIdentity::MacOs {
+            seconds: 0,
+            microseconds: 0,
         },
     };
     let recorded = RecordedProcess {
         pid: sleeper.id(),
-        boot: live.boot_identity,
+        boot: live.boot.as_str().to_owned(),
         start: stale,
     };
     let closed = close_recorded_process(&recorded);
@@ -1123,7 +1124,7 @@ fn managed_host_listener_probe_miss_does_not_restart_the_child() {
     .expect("fixture server script");
     let cleanup = setup.cleanup(&effects, &checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
-    let routes_path = setup.private_gateway.join("routes.json");
+    let routes_path = setup.private_gateway.to_path_buf();
 
     parse_json_success(run_container_cli(
         &checkout,
@@ -1209,7 +1210,7 @@ fn republication_producer_waits_for_its_initial_consumer() {
     fs::write(
         fixture.path().join("producer-identity.json"),
         serde_json::to_vec(&serde_json::json!({
-            "pid": child.id(), "boot": &identity.boot_identity, "start": &identity.start_identity
+            "pid": child.id(), "boot": identity.boot.as_str(), "start": &identity.start
         }))
         .unwrap(),
     )
@@ -1284,7 +1285,7 @@ fn managed_host_listener_republishes_its_route_when_the_port_answers_again() {
     let cleanup = setup.cleanup(&effects, &checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
     let log_path = listener_log_path(&checkout, profile, LISTENER_NAME);
-    let routes_path = setup.private_gateway.join("routes.json");
+    let routes_path = setup.private_gateway.to_path_buf();
 
     parse_json_success(run_container_cli(
         &checkout,
@@ -1418,7 +1419,7 @@ fn an_endpoint_store_unknown_never_settles_a_route_wait() {
 
     let root = effigy_test_support::Fixture::new("g554-").expect("fixture root");
     let domain = "unknown-window.host.test";
-    let routes_path = root.path().join("routes.json");
+    let routes_path = root.path().to_path_buf();
     save_private_routes(
         root.path(),
         &[(
@@ -1442,7 +1443,7 @@ fn an_endpoint_store_unknown_never_settles_a_route_wait() {
         .expect_err("a widened state directory refuses reads")
         .to_string();
     assert!(
-        refused.contains("observation unknown"),
+        refused.contains("observe fixture machine journal"),
         "the refused read is unknown, never absence: {refused}"
     );
 
@@ -1504,7 +1505,9 @@ fn an_endpoint_store_unknown_never_settles_a_route_wait() {
                 project: project_root.display().to_string(),
                 managed_listener: None,
                 tls: true,
-                registered: OffsetDateTime::now_utc(),
+                registered: OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
             });
             table.save(&routes_path).expect("republish the route");
         })
@@ -1562,7 +1565,7 @@ fn managed_host_listener_retries_a_failed_republication_while_the_port_answers()
     let cleanup = setup.cleanup(&effects, &checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
     let log_path = listener_log_path(&checkout, profile, LISTENER_NAME);
-    let routes_path = setup.private_gateway.join("routes.json");
+    let routes_path = setup.private_gateway.to_path_buf();
 
     parse_json_success(run_container_cli(
         &checkout,
@@ -1704,18 +1707,17 @@ fn spawn_owned_sleeper() -> std::process::Child {
 fn record_listener_child(
     checkout: &Path,
     child: &std::process::Child,
-    start: Option<GatewayStartIdentity>,
+    start: Option<ProcessStartIdentity>,
 ) {
-    let live = read_live_process_identity(child.id()).expect("live identity of the sleeper");
-    let start = start.unwrap_or(live.start_identity);
-    let state = serde_json::json!({
-        "child_pid": child.id(),
-        "child_boot_identity": live.boot_identity,
-        "child_start_identity": start,
-    });
-    let dir = checkout.join(".effigy/runtime/host-processes/web/cleanup");
-    fs::create_dir_all(&dir).expect("listener state directory");
-    fs::write(dir.join("web.listener.json"), state.to_string()).expect("listener state");
+    let mut identity =
+        read_live_process_identity(child.id()).expect("live identity of the sleeper");
+    if let Some(start) = start {
+        identity.start = start;
+    }
+    let record = listener_record_path(checkout);
+    let dir = record.parent().expect("listener fixture parent");
+    fs::create_dir_all(dir).expect("listener fixture directory");
+    fixture_sweep::record_process(dir, &identity);
 }
 
 /// Runs the same sweeps `AdapterlessSetup::drop` runs, so a panicking proof
@@ -1777,19 +1779,11 @@ fn managed_host_adapterless_cleanup_stops_a_recorded_survivor_when_the_proof_pan
     }
 }
 
-/// Record `child` as a gateway daemon in the `gateway.identity` layout the
-/// private gateway writes.
 fn record_gateway_daemon(root: &Path, child: &std::process::Child) {
-    let live = read_live_process_identity(child.id()).expect("live identity of the daemon");
-    let record = serde_json::json!({
-        "format_version": 1,
-        "pid": child.id(),
-        "boot_identity": live.boot_identity,
-        "start_identity": live.start_identity,
-    });
+    let identity = read_live_process_identity(child.id()).expect("owned fixture daemon identity");
     let dir = root.join("private-gateway");
     fs::create_dir_all(&dir).expect("private gateway state directory");
-    fs::write(dir.join("gateway.identity"), record.to_string()).expect("gateway identity");
+    fixture_sweep::record_process(&dir, &identity);
 }
 
 /// Owned identity: a recorded PID whose live start identity no longer matches
@@ -1801,11 +1795,11 @@ fn managed_host_adapterless_cleanup_leaves_a_reused_pid_alone() {
     fs::create_dir(&checkout).expect("reused checkout");
     let mut child = spawn_owned_sleeper();
     let live = read_live_process_identity(child.id()).expect("live identity of the sleeper");
-    let stale = match live.start_identity {
-        GatewayStartIdentity::Linux { .. } => GatewayStartIdentity::Linux { start_ticks: 0 },
-        GatewayStartIdentity::Macos { .. } => GatewayStartIdentity::Macos {
-            start_seconds: 0,
-            start_microseconds: 0,
+    let stale = match live.start {
+        ProcessStartIdentity::LinuxTicks(_) => ProcessStartIdentity::LinuxTicks(0),
+        ProcessStartIdentity::MacOs { .. } => ProcessStartIdentity::MacOs {
+            seconds: 0,
+            microseconds: 0,
         },
     };
     record_listener_child(&checkout, &child, Some(stale));
@@ -2401,5 +2395,5 @@ fn managed_host_adapterless_cleanup_drop_stops_a_descendant_captured_before_its_
 }
 
 fn listener_record_path(checkout: &Path) -> PathBuf {
-    checkout.join(".effigy/runtime/host-processes/web/cleanup/web.listener.json")
+    checkout.join(".effigy/runtime/host-processes/web/cleanup/sweep-process.json")
 }

@@ -1,4 +1,5 @@
 //! Observe kernel-owned writers before removing a private fixture HOME.
+use effigy_kernel::ctx::{CancelToken, Deadline, EffectClass, Limits, OperationContext, Placement};
 use effigy_kernel::observe::Observed;
 use effigy_kernel::{run, store::Store};
 use std::{
@@ -11,6 +12,24 @@ use std::{
 /// before naming the last observation and leaving the tree in place.
 const HELPER_WAIT: Duration = Duration::from_secs(30);
 
+/// A bounded kernel operation owned by the fixture.
+pub fn kernel_context(budget: Duration, class: EffectClass) -> OperationContext {
+    OperationContext::new(
+        Deadline::At(Instant::now() + budget),
+        CancelToken::default(),
+        Limits {
+            capture_tail: 1024,
+            log_rotate: 1024,
+            log_keep: 0,
+            line_max: 1024,
+            queue_bytes: 1024,
+            probe_concurrency: 1,
+        },
+        class,
+        Placement::Host,
+    )
+}
+
 /// A killed fixture client can leave its kernel sentinel finishing settlement.
 /// Wait for those recorded generations to stop writing before deleting HOME.
 pub fn wait_kernel_helpers(home: &Path) -> io::Result<()> {
@@ -22,26 +41,13 @@ pub fn wait_kernel_helpers(home: &Path) -> io::Result<()> {
 /// controls, which prove within a suite-sized wait that an unreadable journal
 /// is never accepted as settled.
 pub fn wait_kernel_helpers_within(home: &Path, budget: Duration) -> io::Result<()> {
-    use effigy_kernel::{ctx::*, ident, root::StateRoot};
+    use effigy_kernel::{ident, root::StateRoot};
     match fs::symlink_metadata(home.join(".effigy/state/kernel.db")) {
         Ok(_) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     }
-    let operation = OperationContext::new(
-        Deadline::At(Instant::now() + budget),
-        CancelToken::default(),
-        Limits {
-            capture_tail: 1024,
-            log_rotate: 1024,
-            log_keep: 0,
-            line_max: 1024,
-            queue_bytes: 1024,
-            probe_concurrency: 1,
-        },
-        EffectClass::Observe,
-        Placement::Host,
-    );
+    let operation = kernel_context(budget, EffectClass::Observe);
     let cx = operation.observe().map_err(|_| {
         io::Error::other("fixture helper observation requires a finite observe context")
     })?;

@@ -341,24 +341,12 @@ runtime read budget, so no inventory read waits out a hung runtime.
 
 ## 4. Host Gateway, DNS, HTTP, and TCP Aliases
 
-The Rust gateway is a host process. It answers local DNS names, proxies HTTP
-and HTTPS by host, and serves loopback TCP aliases for catalog services. It is
-not a container and does not depend on a particular application language.
-
-Main owners in `effigy-gateway`:
-
-| Module | Responsibility |
-| --- | --- |
-| `dns` | local DNS answers and query accounting |
-| `proxy` | HTTP/HTTPS forwarding, WebSocket, timeouts, graceful drain |
-| `tls` | rustls and mkcert-backed certificate selection |
-| `routes` / `registration` | atomic route table and lifecycle registration |
-| `trust` | elevated read-path ownership, mode, and marker checks |
-| `resolver_setup` | macOS resolver file management |
-| `ports` | persistent project port allocation |
-| `tcp_alias` / `loopback` | local aliases and safe loopback binding |
-| `listener_handoff` | launchd socket activation for the root-owned bind broker's Unix socket, plus validation and adoption of the descriptors the broker hands the operator gateway; the direct daemon mode that adopted TCP `127.0.0.1:80`/`443` was retired in v0.16 (see [gateway migration and the launchd handoff ruling](034-gateway-legacy-upgrade-recovery.md)) |
-| `server` / `stats` | daemon lifecycle and operator statistics |
+Barge owns the gateway host in `barge-gateway`. It answers local DNS,
+proxies HTTP and HTTPS by hostname, and listens for TCP service aliases.
+Effigy's [gateway client](../../../src/runner/gateway_client/mod.rs) publishes
+container and managed-listener routes and can serve the same gateway under
+Effigy's identity. [Architecture 035](035-gateway-endpoint-store.md) owns the
+machine database and reconciliation rules.
 
 A manifest route can target a container service or a declared host listener:
 
@@ -425,169 +413,24 @@ blocking mode while retaining their existing read timeouts. Acceptance alone
 does not prove request bytes are ready; a foreign-listener sentinel must not
 lose its positive isolation probe to inherited nonblocking mode.
 
-The route table at `~/.effigy/gateway/routes.json` maps domain names to
-upstream, DNS, TCP alias, TLS, source, and project facts. Writers replace it
-atomically. It carries an Effigy-managed marker and owner-only permissions.
-The elevated daemon checks ownership, permissions, and marker on initial load
-and every reload. It refuses an untrusted table and keeps the last known good
-routes. This matters because the daemon can bind `:80`/`:443` and proxy to
-arbitrary upstreams; see [gateway trust contract](../contracts/033-gateway-route-table-trust-contract.md).
-
-A saved route table is a map keyed by domain, not the old list form. A route
-contains the domain, optional HTTP `target`, optional `dns_ip`, optional TCP
-alias `tcp_port`/`tcp_target`, `source`, absolute project path, `tls`, and the
-registration time. DNS-only aliases omit the HTTP target. The on-disk envelope
-also carries `_managed_by`; callers must not hand-edit that marker.
-
-The gateway watches the file and swaps a verified table into memory. Atomic
-writes prevent a reader from seeing a partial JSON document. Trust validation
-runs again on reload, so a file that becomes writable by another user cannot
-be adopted simply because the daemon once trusted it. An untrusted update
-retains the previous good in-memory table and appears in gateway status and
-doctor output.
-
-The gateway PID file remains a decimal `u32`, but reads accept only values
-greater than 1 that fit the signed Unix PID type. Status probes require `ps`
-to return exactly that PID, and stop/elevation paths validate the target again
-before probing or signaling. This prevents PID 0 and out-of-range values from
-becoming process-group or broadcast targets.
-
-A gateway process probe is three-valued: a single exact non-zombie `ps` row is
-running, a zombie row or the `ps` no-such-process result is confirmed absent,
-and a `ps` launch failure, a failed `ps` carrying a diagnostic, or empty,
-malformed, mismatched or multiple rows is unknown. `effigy gateway status`,
-`up` and `down` and daemon start consume that value; unknown is never reported
-as stopped, never deletes the PID/version records and never starts a
-replacement daemon. Status and unlocked `up` preflight are read-only:
-confirmed absence and a readable identity mismatch leave records in place.
-Authenticated stale-record cleanup runs after `gateway.transition.lock`, at
-daemon start (`check_existing_gateway_pid`) or on stop compare-and-remove.
-
-Those checks prove numeric domain and current liveness of some process. They
-do not prove that the live process is the gateway that wrote the file. See
-[Gateway process identity](#gateway-process-identity).
-
 ### Gateway process identity
 
-The gateway records a persisted control record beside its routes: the daemon
-PID, the boot identity and the precise process start identity. A process is the
-gateway only when all three match the record; only then may the lifecycle treat
-it as running or send it a signal. A missing, unreadable or legacy record is
-`Unknown`: the record is preserved byte-identical, nothing is signalled and no
-replacement starts. A numeric PID alone never authorizes a signal.
+Barge's per-user control socket authenticates the live host and reports its
+identity and bound listeners. Effigy requests a stop only for a host with
+identity `effigy`. Status and readiness use that control connection. On macOS,
+Barge's bind broker supplies the privileged listeners and applies loopback
+aliases on demand. The old gateway daemon and root migration are retired
+[architecture 034](034-gateway-legacy-upgrade-recovery.md).
 
-- **Boot identity.** macOS reads the kernel `kern.bootsessionuuid` session
-  identity in-process and accepts only a canonical 8-4-4-4-12 UUID; missing,
-  failed, empty, non-UTF-8 or malformed output is `Unknown`. Where a Seatbelt
-  sandbox refuses that read (`EPERM`/`EACCES`, as Claude Code's sandbox does),
-  the identity falls back to PID 1's start time, written
-  `launchd-start:<seconds>.<microseconds:06>`. It is fixed for the life of
-  `launchd`, which starts once per boot; `kern.boottime` is not used because
-  the clock can shift it. Any other failure stays `Unknown`. Linux reads
-  `/proc/sys/kernel/random/boot_id`. The two schemes are never compared as the
-  same or a different boot: `BootIdentity::compare` answers `Same`, `Different`
-  or `Incomparable`, and `Incomparable` (mixed schemes or a malformed value)
-  refuses or preserves, never reclaims. A persisted deadline is never read as
-  expired across schemes, and a memory guard releases custody only on a proven
-  different boot. `effigy_process::compare_boot_identity` is the single
-  comparison point for gateway records and answers `Match`, `DifferentSession`
-  or `Unknown`; a record written before the change holds the `kern.boottime`
-  timeval, whose seconds component is wall-clock-adjusted within one boot, so a
-  changed or unreadable legacy value is `Unknown`, never `DifferentSession`.
-  `probe_live_identity` uses that comparison for the ordinary and elevated
-  readers alike.
-- **Cross-user access.** Apple applies `CHECK_SAME_USER` to
-  `PROC_PIDTBSDINFO`, so an ordinary operator client cannot read a root-owned
-  daemon's live identity. Q-002's bounded read-only identity command runs
-  through Effigy's existing administrator elevation, reads only the trusted
-  recorded target, returns bounded identity/status data and never signals,
-  changes records or starts anything. A declined or non-interactive prompt is
-  `Unknown`, and the lifecycle then refuses. No new helper, standing privilege
-  or wider privilege model follows.
-- **Legacy records.** The supported upgrade starts from v0.14.1's
-  identity-bearing state; a numeric-only record requires the administrator
-  migration path in
-  [architecture 034](034-gateway-legacy-upgrade-recovery.md#migration-boundary),
-  not a numeric guess.
-- **Residual limit.** The last identity comparison and the TERM/KILL syscall are
-  separate operations, so a PID can be reused in that interval. No pidfd or
-  atomic targeting is claimed.
+### Private gateway state
 
-The daemon registers Unix TERM and INT handling before publishing its
-generation, forwards the shutdown signal to its server tasks, and joins every
-owned DNS, HTTP, HTTPS and TCP-alias task before removing the exact unchanged
-identity record. Bounded waits: the read-only identity reader 15 seconds, a
-full elevated lifecycle 30 seconds, managed auto-start 35 seconds and printing
-the required operator action before it waits. A timeout reaps only the owned
-launcher and reports the gateway outcome as unknown; the caller neither guesses
-that an elevated child finished nor removes records. Run `effigy gateway
-status` before retrying, and use `effigy dev status` / `effigy dev stop` before
-the next `effigy dev --headless` invocation for a task-local development
-restart.
-
-### Gateway reuse, attribution and private state
-
-A managed start uses the running gateway, warns when its build differs, and
-starts one only after positive absence. An unavailable observation warns and
-proceeds without starting a second daemon. Replacement belongs to explicit
-`gateway down` / `gateway up`. Debug fixture commands require a private root,
-including down and platform setup, and operator lifecycle tests refuse while
-the machine ports are occupied; a private HOME alone does not isolate the
-broker.
-
-Command stops and kernel custody settlement append the caller's pid, argv, cwd
-and cause to `gateway.stderr.log`; a custody stop can follow owner loss, a
-durable stop request, cancellation or interrupted-run recovery even when no
-`gateway down` ran. The `gateway_setup`, `up` and `down` event carries a bounded
-`caller` record: start identity, session and controlling terminal of the
-invoking process and its parent chain to the session leader (at most eight
-entries), plus only allowlisted `PASEO_*`, `NS_*` and `EFFIGY_RUN_*` markers
-whose value is a supported identity form, recorded as that form plus a SHA-256
-fingerprint. The controlling terminal comes from the kernel's own record for
-the session (`bsdinfo` on macOS, `/proc/<pid>/stat` on Linux), never from a
-descriptor or `/dev/tty`. Command text is published by role: the invoking
-program plus Effigy's own flag names, every other token `<redacted>`, and only a
-program name for an ancestor. An unreadable parent, argument or marker, a
-changed start identity, a parent in another session, or an omitted reason is a
-bounded unknown reason, never a guess. The event is written at the command
-boundary only, a task run that starts the gateway in-process records a managed
-start, and logging never authorizes, refuses or delays an action. The elevated
-child of `gateway setup` writes nothing.
-
-On macOS, gateway setup manages `/etc/resolver/` files for local domains. HTTPS
-uses mkcert-backed certificates after `effigy gateway setup-tls`; plain HTTP
-redirects to HTTPS for TLS routes. `.test` names work without TLS; a `.dev`
-route needs certificate setup before it is useful. The gateway serves
-certificates, mkcert manages the local trust chain, and route lifecycle stays
-tied to the owning environment. DNS-only TCP aliases for services such as
-Postgres, MariaDB, Redis and Memcached use deterministic loopback targets, so
-no manual `/etc/hosts` edit is needed. The gateway can serve non-container host
-listeners when the manifest explicitly declares them.
-
-A disposable consumer can select an owner-only private gateway root with
-`--private-state-root` or `EFFIGY_GATEWAY_PRIVATE_STATE_ROOT`. Barge requires
-ephemeral loopback binds, so explicit DNS, HTTP and HTTPS addresses use port
-`0`. Gateway status reports the bound addresses. Private TLS runs mkcert with
-the fixture's `ca/` directory as `CAROOT`. An absolute
-`EFFIGY_GATEWAY_MKCERT_BIN` selects the executable, otherwise mkcert is found
-on `PATH`. Clients that need TLS
-use the CA returned by `gateway setup-tls` as an explicit trust anchor. See the
+A disposable consumer selects an owner-only directory with
+`--private-state-root` or `EFFIGY_GATEWAY_PRIVATE_STATE_ROOT`. Explicit DNS,
+HTTP and HTTPS address overrides use loopback and port `0`. Consult status
+for the actual bound addresses. The fixture root also holds the control
+socket and the fixture's own machine database. Use the CA returned by
+`gateway setup-tls` to verify HTTPS. See the
 [private gateway workflow](../../guides/063-container-system-guide.md#private-gateway-for-disposable-consumers).
-
-A checkout's loopback alias is not a separate record: the gateway's route table
-is the only record of loopback ownership, so an address is in use exactly when
-some route references it as its `dns_ip` or as its target. `up` takes the
-address the checkout's routes already answer with, or the lowest address in the
-`127.1.0.1`-`127.1.0.250` pool that no route references; `down` and retirement
-free it by removing those routes, and any route write drops the routes of a
-checkout path that is missing. A deleted worktree therefore keeps neither a
-domain nor an address, and no cross-runtime inventory or reclamation plan
-exists to run.
-
-On macOS the standard gateway materializes a pool address on `lo0` through the
-bind broker before binding its first TCP service listener. Listeners on
-different ports share the address. The manager removes the /32 alias after the
-last listener closes and drains all managed aliases on shutdown.
 
 ## 5. Persistent Data, Cache, and Volume Lifecycle
 
@@ -700,7 +543,7 @@ repo-owned Compose volumes stay unless labelled mutable.
 | `effigy-runtime-plan` | typed activation stages and policy |
 | `effigy-runtime` | runtime read/write/data/shell adapters |
 | `effigy-data` | database target and seed/dump domain plans |
-| `effigy-gateway` | DNS, proxy, TLS, route registration, loopback aliases, TCP aliases |
+| Barge’s `barge-gateway` | DNS, HTTP(S), TLS, TCP aliases, host election and control |
 | `effigy-managed` / `effigy-tui` | managed task process and tabbed operator session |
 | runner | CLI dispatch, prompts, side effects, output, cleanup, and gateway reconciliation |
 

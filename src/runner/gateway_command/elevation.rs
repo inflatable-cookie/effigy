@@ -24,7 +24,7 @@ pub(super) fn apply(step: &ElevatedStep) -> Result<(), barge_gateway::Error> {
                     OsStr::new("-eu"),
                     OsStr::new("-c"),
                     OsStr::new("[ -f \"$2\" ] && [ ! -L \"$2\" ] && /usr/bin/cmp -s \"$1\" \"$2\" && /bin/rm \"$2\""),
-                    OsStr::new("effigy-gateway-remove"),
+                    OsStr::new("gateway-remove"),
                     staged.path().as_os_str(),
                     target.as_os_str(),
                 ],
@@ -47,7 +47,7 @@ fn install_file(source: &Path, target: &Path, mode: &str) -> io::Result<()> {
         umask 022
         dir=${2%/*}
         /bin/mkdir -p "$dir"
-        stage=$(/usr/bin/mktemp "$dir/.effigy-gateway.XXXXXXXX")
+        stage=$(/usr/bin/mktemp "$dir/.gateway.XXXXXXXX")
         trap '/bin/rm -f "$stage"' EXIT
         /usr/bin/install -m "$3" "$1" "$stage"
         [ ! -e "$2" ] && [ ! -L "$2" ]
@@ -59,7 +59,7 @@ fn install_file(source: &Path, target: &Path, mode: &str) -> io::Result<()> {
             OsStr::new("-eu"),
             OsStr::new("-c"),
             OsStr::new(INSTALL),
-            OsStr::new("effigy-gateway-install"),
+            OsStr::new("gateway-install"),
             source.as_os_str(),
             target.as_os_str(),
             OsStr::new(mode),

@@ -99,7 +99,6 @@ loader.
 | `effigy-context` | boot-time runtime context, cwd/repo target authority, optional external task-source identity, host facts, and container handoff capture |
 | `effigy-containers` | effective container policy, scoped host maps, runtime ownership labels, labelled retirement planning, backend facade, compose assembly, typed system/workspace mount rendering, workspace mount rewrite, and lower-level container/runtime compatibility helpers |
 | `effigy-catalog` | compiled baseline catalog, ordered catalog-source resolution, qualified names, fragment requirements, compose assembly inputs, and catalog schema |
-| `effigy-gateway` | local gateway loopback aliases and host-port derivation |
 | `effigy-runtime-plan` | typed runtime activation request, activation plan, readiness/alias/lease plan, and activation report substrate |
 | `effigy-runtime` | runtime metadata, data/read/write/shell adapter helpers, and manager-backed runtime IO wrappers |
 | `effigy-process` | host process/runtime process primitives used by runner surfaces |
@@ -208,7 +207,8 @@ and secret management stay outside Effigy core and outside these modules.
 | --- | --- |
 | [`src/runner/container_command/gateway_registration.rs`](../../../src/runner/container_command/gateway_registration/mod.rs) | gateway route reconciliation, runtime target translation, route-table mutation, and Colima profile restart/reachability probing |
 | [`src/runner/container_command/support.rs`](../../../src/runner/container_command/support.rs) | gateway/runtime support facade shared by lifecycle and runtime prep; `support/shared_compose.rs` owns shared-service compose argv and bounded exec capture, `support/shared_services.rs` owns shared-service bring-up |
-| [`src/runner/gateway_command/*`](../../../src/runner/gateway_command/mod.rs) | operator gateway command surfaces and daemon management |
+| [`src/runner/gateway_command/*`](../../../src/runner/gateway_command/mod.rs) | operator gateway commands and Effigy host lifecycle |
+| [`src/runner/gateway_client/*`](../../../src/runner/gateway_client/mod.rs) | desired routes, reconciliation and control client for Barge-owned `barge-gateway` |
 
 ### Failure model
 
@@ -293,7 +293,6 @@ Current retained small-crate rationale:
 | `effigy-runtime-plan` | Keep. Pure activation request/plan/report model; small by design because side effects stay in runtime adapters. |
 | `effigy-deps` | Keep. Shared dependency-link state and report owner consumed by command and doctor surfaces without importing either shell. |
 | `effigy-process` | Keep. Host process primitives are reused across runner surfaces without importing container/runtime crates. |
-| `effigy-gateway` | Keep. Local gateway registry and route primitives are consumed by runtime/container code without dragging command-shell behavior down. |
 | `effigy-ui` | Keep. Renderer abstraction and output primitives keep domain crates out of top-level CLI rendering details. |
 | `effigy-tui` | Keep. Thin TUI-only composition boundary; intentionally tiny because the managed-run terminal and projection modules stay behind one crate-local seam. |
 

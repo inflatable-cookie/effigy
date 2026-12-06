@@ -307,10 +307,14 @@ fn down_project_withdraws_the_gateway_routes_of_the_checkout_it_removed() {
     fixture.colima_profile("work", "Running");
     fixture.container("web-1", PROJECT, "ffffffffffffffffffffffffffffffff");
 
-    let gateway = fixture.root.join("gateway");
+    let gateway = fixture.root.join("gateway-".repeat(16));
     fs::create_dir_all(&gateway).expect("gateway root");
     fs::set_permissions(&gateway, fs::Permissions::from_mode(0o700)).expect("private root");
     let gateway = gateway.canonicalize().expect("canonical gateway root");
+    assert!(
+        std::os::unix::net::SocketAddr::from_pathname(gateway.join("control.sock")).is_err(),
+        "the fixture should require only durable route withdrawal"
+    );
     let elsewhere = fixture.root.join("elsewhere");
     fs::create_dir_all(&elsewhere).expect("other checkout");
     let elsewhere = elsewhere.canonicalize().expect("canonical other checkout");

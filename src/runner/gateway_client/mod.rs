@@ -11,8 +11,7 @@
 //! * [`paths`] resolves the gateway's state directory and the configuration an
 //!   `effigy`-identified host serves with.
 //! * [`desired`] reads and writes `<home>/.effigy/state/machine.db` directly
-//!   through `effigy-kernel`, with no dependency on the retiring
-//!   `crates/effigy-gateway`.
+//!   through `effigy-kernel`.
 //! * This module holds the control-plane work: reconciliation, ensuring a host
 //!   exists, and serving it when this process wins the election.
 //!
@@ -30,9 +29,11 @@ use barge_gateway::{elect, Client, Config, Election, Owner, Paths, Route, RouteE
 
 use self::desired::{
     checkout_is_gone, dead_claim, edit_desired_routes, load_desired_routes, lookup_route,
-    withdraw_desired_routes, DesiredRoute, TARGET_PROBE_TIMEOUT,
+    withdraw_desired_routes, AliasBind, DesiredRoute, TARGET_PROBE_TIMEOUT,
 };
-use self::paths::{active_paths, selected_private_root, PRIVATE_STATE_ROOT_ENV};
+use self::paths::{
+    active_paths, selected_private_root, validate_control_socket, PRIVATE_STATE_ROOT_ENV,
+};
 
 /// Effigy's route owner tool, the identity a Barge host reports for routes
 /// Effigy registered.
@@ -161,6 +162,7 @@ pub(crate) enum HostOutcome {
 pub(crate) async fn reconcile_desired_routes(
     client: &mut Client,
     desired: &[DesiredRoute],
+    alias_bind: AliasBind,
 ) -> Result<ReconcileReport, GatewayClientError> {
     let existing = client
         .list()
@@ -195,7 +197,7 @@ pub(crate) async fn reconcile_desired_routes(
             report.skipped_gone.push(recorded);
             continue;
         }
-        let Some(wanted) = route.to_barge_route()? else {
+        let Some(wanted) = route.to_barge_route(alias_bind)? else {
             report.skipped_invalid.push((
                 recorded,
                 "the record has no upstream and no TCP alias Barge can serve".to_owned(),
@@ -240,6 +242,7 @@ pub(crate) async fn ensure_connected_and_reconcile(
     home: &Path,
     spawn_host: impl FnOnce() -> Result<(), GatewayClientError>,
 ) -> Result<ReconcileReport, GatewayClientError> {
+    validate_control_socket(&paths.control)?;
     let client = match Client::connect(&paths.control).await {
         Ok(client) => client,
         Err(error) if gateway_absent(&error) => {
@@ -253,7 +256,7 @@ pub(crate) async fn ensure_connected_and_reconcile(
             ))
         }
     };
-    reconcile_record(client, home).await
+    reconcile_record(client, home, paths_alias_bind(paths, home)).await
 }
 
 /// Hold the same Store gate as route publication so an earlier snapshot
@@ -261,12 +264,17 @@ pub(crate) async fn ensure_connected_and_reconcile(
 async fn reconcile_record(
     mut client: Client,
     home: &Path,
+    alias_bind: AliasBind,
 ) -> Result<ReconcileReport, GatewayClientError> {
     let runtime = tokio::runtime::Handle::current();
     let home = home.to_owned();
     tokio::task::spawn_blocking(move || {
         edit_desired_routes(&home, |record| {
-            runtime.block_on(reconcile_desired_routes(&mut client, &record.routes()?))
+            runtime.block_on(reconcile_desired_routes(
+                &mut client,
+                &record.routes()?,
+                alias_bind,
+            ))
         })
     })
     .await
@@ -278,9 +286,11 @@ async fn reconcile_record(
 pub(crate) async fn serve_host(
     config: Config,
     home: Option<PathBuf>,
+    alias_bind: AliasBind,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<HostOutcome, GatewayClientError> {
     let paths = config.paths.clone();
+    validate_control_socket(&paths.control)?;
     let election = elect(config)
         .await
         .map_err(|error| GatewayClientError::new("elect the machine gateway host", error))?;
@@ -293,7 +303,7 @@ pub(crate) async fn serve_host(
             };
             let reconcile = async {
                 let client = connect_when_ready(&paths.control).await?;
-                reconcile_record(client, &home).await
+                reconcile_record(client, &home, alias_bind).await
             };
             tokio::pin!(server);
             tokio::select! {
@@ -310,7 +320,7 @@ pub(crate) async fn serve_host(
         }
         Election::Client(client) => {
             if let Some(home) = home {
-                reconcile_record(client, &home)
+                reconcile_record(client, &home, alias_bind)
                     .await?
                     .warn_on_skipped_routes();
             }
@@ -400,6 +410,8 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime, GatewayClientError> {
         .map_err(|error| GatewayClientError::new("prepare the gateway control connection", error))
 }
 
+/// Barge checks whether the socket exists before connecting, so an absent
+/// host still permits durable route edits under a long private root.
 pub(super) async fn connect_optional(paths: &Paths) -> Result<Option<Client>, GatewayClientError> {
     match Client::connect(&paths.control).await {
         Ok(client) => Ok(Some(client)),
@@ -492,6 +504,12 @@ pub(crate) fn register_routes_sync(
     change_routes_sync(paths, home, |_| Ok((routes.to_vec(), Vec::new()))).map(|(_, live)| live)
 }
 
+fn paths_alias_bind(paths: &Paths, home: &Path) -> AliasBind {
+    // Only a private root uses the same directory for the control socket and
+    // its machine journal home.
+    AliasBind::from_private(paths.control.parent() == Some(home))
+}
+
 /// Plan a container registration against the locked route table so concurrent
 /// checkouts cannot allocate the same alias or replace each other's claims.
 pub(crate) fn change_routes_sync(
@@ -500,6 +518,7 @@ pub(crate) fn change_routes_sync(
     plan: impl FnOnce(&[DesiredRoute]) -> Result<(Vec<DesiredRoute>, Vec<String>), GatewayClientError>,
 ) -> Result<(Vec<DesiredRoute>, Option<Vec<RouteEntry>>), GatewayClientError> {
     let runtime = runtime()?;
+    let alias_bind = paths_alias_bind(paths, home);
     edit_desired_routes(home, |record| {
         let previous = record.routes()?;
         let (active, gone): (Vec<_>, Vec<_>) = previous
@@ -525,7 +544,7 @@ pub(crate) fn change_routes_sync(
                     ));
                 }
             }
-            let request = route.to_barge_route()?.ok_or_else(|| {
+            let request = route.to_barge_route(alias_bind)?.ok_or_else(|| {
                 GatewayClientError::new(
                     "register a machine gateway route",
                     format!(

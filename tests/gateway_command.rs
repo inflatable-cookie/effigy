@@ -74,7 +74,7 @@ fn gateway_command_stops_and_restarts_a_detached_effigy_host() {
     assert_eq!(replacement["identity"], "effigy");
     let replacement_pid = replacement["pid"].as_i64().expect("replacement host PID") as i32;
     assert_ne!(original_pid, replacement_pid);
-    let log = gateway.root().join("effigy-gateway.stderr.log");
+    let log = gateway.root().join("gateway.stderr.log");
     assert_eq!(log.metadata().unwrap().permissions().mode() & 0o777, 0o600);
 
     nix::sys::signal::kill(

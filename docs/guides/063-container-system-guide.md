@@ -1933,7 +1933,8 @@ effigy gateway status --json
 
 Trust `ca/rootCA.pem` in the client that needs it and keep `ca/rootCA-key.pem`
 private. Use the bound address from status when resolving the route in that
-client.
+client. For a private TCP alias, read its assigned `tcp_addr` from the live
+route in `gateway status --json`.
 
 ```sh
 https_addr=$(effigy gateway status --json | jq -r '.result.https_addr')

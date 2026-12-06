@@ -2,21 +2,15 @@
 //!
 //! The record lives in the shared machine-facts row `gateway-endpoints` inside
 //! `<home>/.effigy/state/machine.db`: a `schema: 1` snapshot whose
-//! `documents.routes.routes` map is keyed by domain. That is the same record
-//! `crates/effigy-gateway` publishes today, so routes a running older build
-//! wrote are read losslessly here, and a route table this module writes stays
-//! readable there.
-//!
-//! This module deliberately depends on `effigy-kernel` only. The route record
-//! outlives the crate that used to own the endpoint store, and the adapter in
-//! [`super`] must not pull that crate in.
+//! `documents.routes.routes` map is keyed by domain. The snapshot format is
+//! preserved so routes from earlier Effigy builds remain readable.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use effigy_kernel::ctx::{CleanupContext, Deadline, EffectContext};
+use effigy_kernel::ctx::{CleanupContext, EffectContext};
 use effigy_kernel::gate::Wait;
 use effigy_kernel::id::{EndpointKind, ResourceId, Scope};
 use effigy_kernel::observe::{Observed, UnknownReason};
@@ -28,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::{normalized_name, GatewayClientError, EFFIGY_TOOL};
-use crate::runner::task_engine::{bounded_effect_context, cleanup_context, reading_context};
+use crate::runner::task_engine::{
+    bounded_effect_context, cleanup_context, uncancelled_observe_context,
+};
 
 /// The machine-facts row the gateway's routes live in. Every Effigy checkout
 /// shares it, and so does Barge's own gateway when it publishes routes.
@@ -93,6 +89,23 @@ pub(crate) struct DesiredRoute {
     pub(crate) extra: BTreeMap<String, Value>,
 }
 
+/// The host-side binding policy for desired TCP aliases.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AliasBind {
+    Native,
+    Ephemeral,
+}
+
+impl AliasBind {
+    pub(crate) fn from_private(private: bool) -> Self {
+        if private {
+            Self::Ephemeral
+        } else {
+            Self::Native
+        }
+    }
+}
+
 impl DesiredRoute {
     /// The route as Barge's host describes it, or `None` when this record
     /// cannot be expressed there.
@@ -102,6 +115,7 @@ impl DesiredRoute {
     /// it, and inventing a target would publish a route nobody asked for.
     pub(crate) fn to_barge_route(
         &self,
+        alias_bind: AliasBind,
     ) -> Result<Option<barge_gateway::Route>, GatewayClientError> {
         if self.project.trim().is_empty() {
             return Ok(None);
@@ -114,7 +128,12 @@ impl DesiredRoute {
         let tcp = match (self.tcp_port, self.tcp_target.as_deref()) {
             (Some(port), Some(target)) if port > 0 && !target.trim().is_empty() => {
                 Some(barge_gateway::TcpAlias {
-                    bind: SocketAddrV4::new(self.dns_ip.unwrap_or(Ipv4Addr::LOCALHOST), port),
+                    bind: match alias_bind {
+                        AliasBind::Native => {
+                            SocketAddrV4::new(self.dns_ip.unwrap_or(Ipv4Addr::LOCALHOST), port)
+                        }
+                        AliasBind::Ephemeral => SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                    },
                     target: target.to_owned(),
                 })
             }
@@ -159,9 +178,7 @@ pub(crate) fn checkout_is_gone(project: &str) -> bool {
 /// gateway.
 pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, GatewayClientError> {
     // Route withdrawal reads the durable record even after a workload signal.
-    let cx = reading_context(Deadline::At(Instant::now() + OBSERVE_BUDGET))
-        .observe()
-        .expect("bounded route observation");
+    let cx = uncancelled_observe_context(OBSERVE_BUDGET);
     // A home that does not exist cannot hold a record; do not create it to find
     // out.
     if matches!(

@@ -45,7 +45,7 @@ fn parse_gateway_private_startup_and_tls_options() {
         "gateway".to_owned(),
         "up".to_owned(),
         "--private-state-root".to_owned(),
-        "/tmp/effigy-gateway-private".to_owned(),
+        "/tmp/private-gateway".to_owned(),
         "--dns-addr".to_owned(),
         "127.0.0.1:0".to_owned(),
         "--proxy-addr".to_owned(),
@@ -60,7 +60,7 @@ fn parse_gateway_private_startup_and_tls_options() {
         Command::Gateway(GatewayArgs {
             subcommand: GatewaySubcommand::Up,
             private: Some(GatewayPrivateArgs {
-                state_root: PathBuf::from("/tmp/effigy-gateway-private"),
+                state_root: PathBuf::from("/tmp/private-gateway"),
                 dns_addr: Some("127.0.0.1:0".parse().unwrap()),
                 proxy_addr: Some("127.0.0.1:0".parse().unwrap()),
                 https_addr: Some("127.0.0.1:0".parse().unwrap()),
@@ -73,7 +73,7 @@ fn parse_gateway_private_startup_and_tls_options() {
         "gateway".to_owned(),
         "setup-tls".to_owned(),
         "--private-state-root".to_owned(),
-        "/tmp/effigy-gateway-private".to_owned(),
+        "/tmp/private-gateway".to_owned(),
     ])
     .expect("private TLS setup");
     assert!(matches!(
@@ -92,7 +92,7 @@ fn parse_gateway_restart_takes_the_same_private_startup_options_as_up() {
         "gateway".to_owned(),
         "restart".to_owned(),
         "--private-state-root".to_owned(),
-        "/tmp/effigy-gateway-private".to_owned(),
+        "/tmp/private-gateway".to_owned(),
         "--dns-addr".to_owned(),
         "127.0.0.1:0".to_owned(),
         "--proxy-addr".to_owned(),
@@ -107,7 +107,7 @@ fn parse_gateway_restart_takes_the_same_private_startup_options_as_up() {
         Command::Gateway(GatewayArgs {
             subcommand: GatewaySubcommand::Restart,
             private: Some(GatewayPrivateArgs {
-                state_root: PathBuf::from("/tmp/effigy-gateway-private"),
+                state_root: PathBuf::from("/tmp/private-gateway"),
                 dns_addr: Some("127.0.0.1:0".parse().unwrap()),
                 proxy_addr: Some("127.0.0.1:0".parse().unwrap()),
                 https_addr: Some("127.0.0.1:0".parse().unwrap()),
@@ -171,25 +171,21 @@ fn parse_gateway_retired_listener_handoff_commands_refuse_actionably() {
     }
 }
 
-/// Replacement is explicit and the retired direct handoff flag stays retired.
+/// The internal host accepts an idle budget and rejects retired handoff flags.
 #[test]
 fn parse_internal_gateway_run_takes_no_listener_handoff_flag() {
     assert_eq!(
         parse_command([String::from("__gateway-run")]).expect("parse should succeed"),
         Command::InternalGateway(InternalGatewayArgs {
             private: None,
-            replace: false,
             idle_grace_secs: None,
         }),
     );
     assert_eq!(
-        parse_command(
-            ["__gateway-user-run", "--replace", "--idle-grace-secs", "30"].map(String::from)
-        )
-        .expect("parse replacement with idle grace"),
+        parse_command(["__gateway-user-run", "--idle-grace-secs", "30"].map(String::from))
+            .expect("parse idle grace"),
         Command::InternalGateway(InternalGatewayArgs {
             private: None,
-            replace: true,
             idle_grace_secs: Some(30),
         }),
     );
