@@ -2038,20 +2038,20 @@ mod mkcert_root_ca_tests {
     }
 
     #[test]
-    fn the_home_barge_directory_is_checked_after_the_state_directory() {
+    fn a_state_directory_that_holds_no_gateway_ca_selects_none() {
         let root = temp_dir("home-barge");
         let state_dir = root.join("state-absent");
-        let home_barge = root.join("home/.barge");
-        let home_ca = home_barge.join("gateway/ca/rootCA.pem");
-        write_pem(&home_ca);
         let caroot = root.join("mkcert-caroot");
         write_pem(&caroot.join("rootCA.pem"));
         let mkcert = fake_mkcert(&root, &caroot);
 
         assert_eq!(
-            root_cas_from(&[state_dir, home_barge], &mkcert).barge,
-            Some(home_ca),
-            "an absent state directory falls through to ~/.barge"
+            root_cas_from(&[state_dir], &mkcert),
+            HostRootCas {
+                barge: None,
+                mkcert: Some(caroot.join("rootCA.pem")),
+            },
+            "Barge's own state directory is the only Barge location read"
         );
     }
 

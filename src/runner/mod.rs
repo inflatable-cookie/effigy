@@ -24,6 +24,7 @@ mod execute;
 mod feedback;
 mod format_command;
 mod fs_relay;
+pub(crate) mod gateway_client;
 mod gateway_command;
 mod host_process;
 mod interactive_session;
