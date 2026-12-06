@@ -18,8 +18,9 @@ use crate::runner::gateway_client::{
     },
     foreign_route, list_routes_sync,
     paths::{active_home, active_paths},
-    reconcile_running_gateway_sync, GatewayClientError,
+    GatewayClientError,
 };
+use crate::runner::gateway_command::gateway_up_for_managed_task;
 use effigy_containers::exec::{
     colima_advice_mode, colima_profile_recovery_advice,
     list_compose_containers_for_policy_including_stopped_with_timeout,
@@ -89,7 +90,7 @@ pub(in crate::runner) fn ensure_gateway_running_for_container(
             .iter()
             .any(|process| process.listener.is_some())
     {
-        reconcile_running_gateway_sync()?;
+        gateway_up_for_managed_task()?;
     }
     Ok(())
 }

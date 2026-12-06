@@ -1,17 +1,18 @@
 # 035 - Gateway endpoint storage API
 
-Owner: gateway engine, `crates/effigy-gateway/src/endpoint_store/`.
+Owner: `src/runner/gateway_client/`.
 Mechanisms: [runtime kernel contract](../contracts/052-runtime-kernel-contract.md)
 §5.9 and [architecture 032](032-runtime-kernel-architecture.md).
 
 ## Barge gateway clients
 
-Container and managed-listener callers share the `gateway-endpoints` record
+The gateway CLI, containers and managed listeners share the `gateway-endpoints` record
 through `runner::gateway_client`. The machine-facts gate serializes ownership
 checks, alias allocation and route edits. Effigy owns the desired routes.
 Barge owns the live listeners and acknowledges registration once DNS, proxy,
-TLS and any TCP alias are ready. Managed callers connect to the selected Barge
-host, then reconcile its Effigy routes with the record. Reconciliation
+TLS and any TCP alias are ready. Gateway and managed startup connect to the selected Barge host or start an
+Effigy host, then reconcile its Effigy routes with the record under the same
+Store gate as route publication. Reconciliation
 withdraws saved Effigy routes that have no desired owner, including routes
 removed while the host was stopped.
 
@@ -20,10 +21,17 @@ home for that fixture's machine database. Production uses Barge's per-user
 control socket and the Effigy home independently. Doctor reads desired TCP
 aliases from the record, and bootstrap checks the selected host's control
 socket. Managed-listener rows retain the exact publisher and generation used
-to fence withdrawal.
+to fence withdrawal. Route withdrawal uses the kernel's bounded cleanup
+context so a workload signal cannot interrupt removal of its claims.
 
-The sections below describe the endpoint store and reload behavior still used
-by the legacy gateway CLI.
+Status reads the host and its routes over the control socket. Stop includes
+the expected Effigy identity in the control request. Restart uses the same
+identity check, waits for that host's control socket to close and runs the
+ordinary startup path. A Barge host that wins the next election receives
+Effigy's routes and keeps serving.
+
+The legacy gateway crate remains available to its own test fixtures. The
+following sections describe that crate's endpoint storage and reload behavior.
 
 ## Atomic state
 

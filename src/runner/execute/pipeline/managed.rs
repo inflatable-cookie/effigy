@@ -1,5 +1,5 @@
 use super::super::super::container_command::support::validate_running_container_runtime_match;
-use super::super::super::gateway_client::reconcile_running_gateway_sync;
+use super::super::super::gateway_command::gateway_up_for_managed_task;
 use super::super::super::managed_shell::{
     managed_readiness_probe_urls, render_inline_compose_command,
     render_inline_managed_exec_command, render_inline_managed_shell_command,
@@ -1120,7 +1120,7 @@ fn maybe_start_managed_gateway(
         return Ok(());
     }
     validate_managed_gateway_binding(repo_root, task_name, selection)?;
-    reconcile_running_gateway_sync()?;
+    gateway_up_for_managed_task()?;
     Ok(())
 }
 

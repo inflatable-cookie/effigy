@@ -132,7 +132,7 @@ impl RunningHost {
                 .enable_all()
                 .build()
                 .expect("fixture host runtime");
-            let outcome = runtime.block_on(serve_host(config, false, async move {
+            let outcome = runtime.block_on(serve_host(config, None, async move {
                 let _ = stopped.await;
             }));
             assert_eq!(
@@ -597,6 +597,56 @@ fn deregistration_with_no_host_withdraws_only_the_named_checkout_route() {
 }
 
 #[test]
+fn deregistration_with_a_cancelled_workload_clears_live_and_desired_routes() {
+    use crate::contract_test_support::run_in_isolated_test_process;
+    use effigy_kernel::ctx::StopCause;
+    use effigy_kernel::signal::{RouterPolicy, SignalRouter};
+
+    if run_in_isolated_test_process(
+        "runner::gateway_client::tests::deregistration_with_a_cancelled_workload_clears_live_and_desired_routes",
+    ) {
+        return;
+    }
+
+    let router = SignalRouter::install(RouterPolicy::Inline).expect("private test signal router");
+    let cancelled = router.root_cancel();
+    crate::runner::adopt_signal_router(router);
+
+    let home = gateway_state("gw");
+    let paths = private_paths(home.path());
+    let host = RunningHost::spawn(home.path());
+    host.wait_until_ready();
+    let removed = route(home.path(), "stopped.test", "stopped");
+    let retained = route(home.path(), "retained.test", "retained");
+    register_routes_sync(&paths, home.path(), &[removed.clone(), retained.clone()]).unwrap();
+
+    cancelled.cancel(StopCause::Signal(libc::SIGTERM));
+
+    let unpublished = route(home.path(), "cancelled.test", "stopped");
+    let error = register_routes_sync(&paths, home.path(), &[unpublished]).unwrap_err();
+    assert!(
+        error.to_string().contains("cancelled by SIGTERM"),
+        "{error}"
+    );
+
+    let withdrawn = deregister_routes_sync(
+        &paths,
+        home.path(),
+        &removed.project,
+        std::slice::from_ref(&removed.domain),
+    )
+    .expect("settle the stopped route under the cleanup context");
+    assert_eq!(withdrawn, [removed]);
+    assert_eq!(
+        load_desired_routes(home.path()).unwrap().as_slice(),
+        std::slice::from_ref(&retained)
+    );
+    let live = list_routes_sync(&paths).unwrap().unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].route.name, retained.domain);
+}
+
+#[test]
 fn an_unexportable_row_is_not_a_barge_route() {
     let route = DesiredRoute {
         domain: "legacy.test".to_owned(),
@@ -1056,7 +1106,7 @@ fn a_running_host_is_never_taken_over_by_the_client() {
         let paths = private_paths(&state);
         let config = host_config(paths.clone(), Some(&state), HostOptions::default())
             .expect("private host configuration");
-        let outcome = serve_host(config, false, std::future::pending::<()>())
+        let outcome = serve_host(config, None, std::future::pending::<()>())
             .await
             .expect("elect the running host");
         assert_eq!(outcome, HostOutcome::AlreadyServing);

@@ -16,7 +16,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use effigy_kernel::ctx::CleanupContext;
+use effigy_kernel::ctx::{CleanupContext, Deadline, EffectContext};
 use effigy_kernel::gate::Wait;
 use effigy_kernel::id::{EndpointKind, ResourceId, Scope};
 use effigy_kernel::observe::{Observed, UnknownReason};
@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::{normalized_name, GatewayClientError, EFFIGY_TOOL};
-use crate::runner::task_engine::{bounded_effect_context, cleanup_context, observe_context};
+use crate::runner::task_engine::{bounded_effect_context, cleanup_context, reading_context};
 
 /// The machine-facts row the gateway's routes live in. Every Effigy checkout
 /// shares it, and so does Barge's own gateway when it publishes routes.
@@ -158,7 +158,10 @@ pub(crate) fn checkout_is_gone(project: &str) -> bool {
 /// not an error: it is the ordinary first run of a machine that never used a
 /// gateway.
 pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, GatewayClientError> {
-    let cx = observe_context(OBSERVE_BUDGET);
+    // Route withdrawal reads the durable record even after a workload signal.
+    let cx = reading_context(Deadline::At(Instant::now() + OBSERVE_BUDGET))
+        .observe()
+        .expect("bounded route observation");
     // A home that does not exist cannot hold a record; do not create it to find
     // out.
     if matches!(
@@ -228,18 +231,40 @@ pub(super) fn edit_desired_routes<T>(
 ) -> Result<T, GatewayClientError> {
     let cx = bounded_effect_context(WRITE_BUDGET);
     let cleanup = cleanup_context(WRITE_BUDGET);
-    let root = StateRoot::runtime_machine_effects(&cx, home)
+    edit_route_record(home, &cx, &cleanup, edit)
+}
+
+/// A stopped workload still owns routes until its bounded cleanup removes them.
+pub(super) fn withdraw_desired_routes<T>(
+    home: &Path,
+    edit: impl FnOnce(&mut RouteRecord<'_>) -> Result<T, GatewayClientError>,
+) -> Result<T, GatewayClientError> {
+    let cleanup = cleanup_context(WRITE_BUDGET);
+    let cx = cleanup
+        .operation()
+        .effects()
+        .expect("mutating route cleanup");
+    edit_route_record(home, &cx, &cleanup, edit)
+}
+
+fn edit_route_record<T>(
+    home: &Path,
+    cx: &EffectContext,
+    cleanup: &CleanupContext,
+    edit: impl FnOnce(&mut RouteRecord<'_>) -> Result<T, GatewayClientError>,
+) -> Result<T, GatewayClientError> {
+    let root = StateRoot::runtime_machine_effects(cx, home)
         .map_err(|error| GatewayClientError::new("prepare the machine gateway state", error))?;
     let mut adapter = RouteRecordAdapter;
     let mut facts = MachineFacts::begin(
-        &cx,
+        cx,
         &root,
         FactOptions {
             owner: owner(),
             wait: Wait::Until(Instant::now() + WRITE_GATE_WAIT),
             next: next(),
         },
-        &cleanup,
+        cleanup,
         &mut adapter,
     )
     .map_err(|error| GatewayClientError::new("lock the machine gateway route record", error))?;

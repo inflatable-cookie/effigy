@@ -1862,233 +1862,36 @@ routes = [
 
 ### Operator gateway setup and control
 
-Run `effigy gateway setup` from your normal user account once. This is the
-administrator step. It configures the resolver and privileged bind support and trusts
-your existing mkcert CA. Install mkcert first. The daemon, route registration,
-and ordinary `up`, `down` and `status` run as your user and never elevate.
+If Barge already hosts your gateway, run `effigy gateway up` to publish
+Effigy's routes to it. Use Barge to change its system setup, stop it, or
+replace it.
+
+For an Effigy-hosted gateway, install mkcert and run setup from your normal
+user account. Setup configures split DNS and CA trust. On macOS it also
+installs the shared bind broker for HTTP and HTTPS. A standalone Effigy host
+on Linux uses ports 18080 and 18443 for HTTP and HTTPS.
 
 ```sh
 effigy gateway setup
-# Add a public development suffix explicitly when needed:
-effigy gateway setup --suffix dev.example.org
 effigy gateway up
 effigy gateway status --json
 effigy gateway restart
 effigy gateway down
 ```
 
-`gateway up` starts the daemon when none is running. An upgrade does not
-replace a running daemon, so the new binary owns the gateway only after
-`effigy gateway restart`, which stops the running gateway if there is one and
-starts this build (`--json` reports `action: "restart"` with the previous and
-the current build). `effigy gateway status` names the running build in text and,
-when it is not this binary, prints the mismatch with `Next: Run `effigy gateway
-restart``.
+To resolve an additional development suffix, include `--suffix dev.example.org`
+when setting up. To change the installed suffixes, run `effigy gateway setup
+--remove` first. Removal stops the Effigy host, removes its system configuration
+and untrusts its CA. Resolver files with unexpected contents are reported
+before the administrator prompt.
 
-`container up`, `dev` and every other path that needs the gateway only start it
-when it is absent and otherwise use the running daemon. When that daemon is a
-different Effigy build, an interactive terminal is asked once
-(`Reload gateway now? [Y/n]:`): the default reloads it on this build, `n` keeps
-it and names `effigy gateway restart`. A non-interactive run, `--json`, CI or a
-fixture/test process never prompts, never blocks on stdin and never replaces the
-machine gateway; it prints the structured warning instead.
-
-Setup includes suffixes already present in the route table and the managed
-`test` suffix. Re-run setup when adding a new resolver suffix. On macOS, setup
-writes scoped `/etc/resolver` files and installs a root-owned, socket-activated
-bind broker. When upgrading from a build that installed the loopback boot job,
-run `effigy gateway down` before re-running setup. Setup keeps any running
-gateway's interfaces intact, then retires the job and clears its pool aliases
-once the gateway is stopped. The operator setup command starts the gateway
-when it finishes. Setup also removes Effigy-owned resolver backups.
-
-The broker checks the setup-pinned operator UID with `getpeereid`. When direct
-port 80/443 binds fail, it supplies those listeners on `127.0.0.1` or a pool
-address and drops its copies after the daemon acknowledges adoption. It also
-adds and removes pool addresses on `lo0` for TCP service listeners. It reads
-no routes, certificates or user state and serves no traffic.
-The helper image is copied into a root-owned private directory, rather than
-executed from a user-writable installation.
-
-Linux setup installs a systemd dummy-link split-DNS unit with no default-route
-role. It applies only `CAP_NET_BIND_SERVICE` to the installed Effigy executable;
-it does not lower the host-wide unprivileged-port threshold. Replacing that
-binary removes its file capability, so run setup again after an executable
-upgrade; `effigy gateway status --json` reports `launcher.low_port` as `missing`
-until then. Foreign unit files and foreign executable capabilities are preserved
-with an error. The installation path must be one real file: a symbolic or hard
-link at the installed path is refused for both the unit and the capability,
-because a link's target can be retargeted after setup. This adapter requires
-systemd-resolved, the documented `ip` and `resolvectl` tools, and systemd's user
-manager for the login launch below.
-
-Linux setup also installs one launch-only systemd **user** unit,
-`~/.config/systemd/user/effigy-gateway.service`, and enables it for the login
-session. The unit runs `effigy gateway up` at login, `effigy gateway down` when
-it is stopped, and nothing else. The daemon's kernel Run stays the only lifecycle
-authority, so the unit declares no restart policy and never runs the daemon
-itself: `systemctl --user restart effigy-gateway.service` is an ordinary
-reconcile request (`down`, then `up`), and `systemctl --user stop` runs the same
-`gateway down` you would. `effigy gateway down` stops the gateway without
-touching the unit, so the next login starts it again; remove the unit with
-`effigy gateway setup --remove`.
-
-Beyond trusting mkcert's local CA, the administrator prompt is for the split-DNS
-unit and the file capability. The installed image must also be executable by
-your account, resolved the way your account's access actually resolves: your
-owner execute bit when you own it, and for a root-owned image the group bits
-when one of your groups is the image's group, otherwise the other bits. A
-root-owned image whose group you are in but which your group cannot execute is
-refused, and the launch unit that names an image you cannot run is reported
-`stale` rather than healthy. The refusal names the bit that decided it — owner,
-the matched group, or other — and the `chmod` that fixes that bit, with the path
-a safe POSIX shell word (single-quoted, with an embedded quote escaped as
-`'\''`), so `$`, backticks, backslashes and quotes in the path all arrive
-literally; instead of advising an other-execute bit a matching group would
-ignore. A path that is not valid UTF-8 cannot be printed as a shell word at all,
-and the refusal says so rather than printing a command for a different file. An identity failure is different: a symbolic or hard link, a
-foreign owner or a group/world-writable image cannot be repaired by a permission
-bit, so that refusal names the install recovery (one real file owned by your
-account, for example `effigy install:local` as yourself) and prescribes no
-`chmod`. Everything else, including the user unit, runs as
-your account. Immediately after applying the capability, setup re-execs the
-installed binary as you, checks that the fresh exec carries
-`CAP_NET_BIND_SERVICE`, and binds the configured low ports; a refusal fails
-setup instead of leaving a gateway that cannot serve 80/443. A port a running
-gateway already holds is reported as held, and the capability itself is proven
-from the fresh exec's own effective set.
-
-A user manager starts the unit at login without further action. Starting it
-after boot with no logged-in user is your explicit opt-in and is never enabled
-by Effigy:
-
-```sh
-loginctl enable-linger "$USER"    # opt in: start at boot without a login
-loginctl disable-linger "$USER"   # undo
-```
-
-`effigy gateway status --json` reports the observed `launcher` object on Linux
-(`unit`, `enabled`, `linger`, `low_port`) and a `recovery` list of exact commands
-for anything that is not ready. Nothing there is inferred: an unobservable linger
-state is omitted, and a foreign unit or capability is reported as `foreign`
-rather than claimed. A login activation Effigy cannot trust — a foreign entry or
-an unsafe activation directory — is kept as its own refusal with the move-aside
-recovery and never becomes "not enabled", so `status` never tells you to enable
-the unit through a path Effigy refuses. An unsafe unit *file* (a link, a
-non-regular or changed file) is named as that file, not as an unrelated
-directory. The unit file also has to pass the same owner and mode trust the
-kernel applies: a file owned by another account or writable by another account
-is reported `unsafe` and named, never `installed`, and `gateway setup --remove`
-refuses it before any `systemctl` request, so the manager cannot stop a unit
-Effigy will not remove.
-
-`unit` is one of `missing`, `installed`, `foreign`, `unsafe` or `stale`. Setup
-writes the unit's own `ExecStart` as quoted `"<installed effigy>" gateway up`
-and `WorkingDirectory=` as the operator home written bare, because that value
-takes one literal path and has no quoting rule.
-
-An executable upgrade replaces the file, so its capability does not carry over:
-run `effigy gateway setup` again, which reports `launcher.low_port: "missing"`
-until it does. Setup then rewrites the owned unit to name the image it ran, and
-the next login runs that command. A rollback that removes the image the unit
-names, or leaves it a link, group- or world-writable, is reported as
-`launcher.unit: "stale"` — never as ready — with the restore path,
-`effigy gateway setup` and a `systemctl --user restart` reconcile request in
-`recovery`. A stale unit is still Effigy's own file, so
-`effigy gateway setup --remove` disables and removes it.
-
-A changed unit definition disables the login activation before it writes the
-new file, because the user manager may keep the definition it already loaded.
-A failed or timed-out `daemon-reload` therefore leaves the unit `installed` and
-not enabled with the recovery commands, rather than a new file whose link still
-claims the old definition is live. The link comes back only from an `enable`
-that setup asked for; an `enable` that reports a failure after writing the link
-is observed as enabled, because the link is the fact and the reply is not.
-
-If the systemd user manager cannot be reached, refuses, or does not answer
-within 20 seconds, setup does not fail after writing the unit: it prints the
-manager's own sentence and the exact `systemctl --user daemon-reload`, `enable`
-and `start` commands that finish the enable, and keeps the installed unit. Those
-`enable` commands are offered only when the activation is genuinely absent: if
-the activation Effigy observes after any manager request — including the
-`daemon-reload` that precedes `enable` — is foreign or unsafe, setup reports that
-refusal instead, because enabling through it would hand the manager the path
-Effigy refuses. The same rule covers a failed unit rewrite: its recovery never
-recommends `enable` through an activation Effigy refuses, re-observes the
-activation after a restore attempt that fails (a replacement during the restore
-is reported as that refusal; the restore failure itself describes only what
-happened and carries no command), reports an unreadable, missing or changed unit
-file as what it is, and describes the activation it observed instead of claiming
-it is off. `enable` appears there only for a verified absent activation with a
-unit file to enable.
-Removal behaves the same way: it disables, removes and unlinks the unit Effigy
-owns, and a `daemon-reload` that refuses, cannot be reached or times out is then
-reported as a failure naming the exact `systemctl --user daemon-reload` command
-— the removal itself is done, but the manager may still serve the definition it
-loaded.
-
-The login activation directory
-(`~/.config/systemd/user/default.target.wants`) must be a real directory owned
-by you and not group- or world-writable, and the entry Effigy uses there must be
-its own link to the owned unit. A missing unit directory is simply no
-activation: a fresh installation, or one whose directory you removed before
-retrying, still tears down cleanly instead of being refused. A directory
-refusal's `chmod` is one quoted shell word and names the directory that actually
-failed — `default.target.wants` itself, never the `effigy-gateway.service` entry
-inside it — so a home containing a space cannot split the command and the mode
-command cannot follow the service link. Only a mode problem gets a `chmod`: a
-symlinked, non-directory or foreign-owned path is an identity failure and is
-refused with the move-aside recovery instead, because a `chmod` through a link
-changes its target and cannot repair an owner. Effigy verifies both before it asks the manager
-to do anything: a `default.target.wants` that is a symlink to another directory,
-or an entry that names another target or is not a link, is refused without
-touching it and without stopping or disabling anything.
-
-Effigy never deletes an activation entry itself. `systemctl --user disable`
-(and `disable --now` on removal) is what removes it, and Effigy re-observes the
-result afterwards — including when the unit started out disabled or had no
-activation directory at all: if an entry is there — the manager could not run,
-or something appeared or re-created it — setup refuses with the exact
-`systemctl --user disable effigy-gateway.service` command and deletes nothing.
-The same rule covers an upgrade: a changed unit definition disables the login
-activation first, and the rewrite is refused rather than performed while that
-activation remains. A name-based unlink cannot be bound to the inode Effigy
-verified, so Effigy does not perform one at all: a replacement that appears at
-the entry is preserved and reported, never deleted.
-
-A repeated setup whose unit bytes are unchanged keeps the existing link and
-reports `enabled` as it is even when the manager request fails — and that
-failure is still reported with the recovery commands, because a link does not
-prove the manager finished its own request. An `enable` that reports a failure
-after writing the link is observed as enabled, with its failure and recovery
-kept. If writing a changed unit file fails after the login activation was
-disabled, Effigy restores that activation and says the installed route still
-works — but only an activation this run disabled, and only when the restored
-entry verifies as Effigy's own link; a unit that was disabled before the failure
-stays disabled, and an entry that appeared meanwhile is named with its recovery
-instead of being called a restore.
-
-`effigy gateway setup --remove` stops the gateway, disables and removes the unit
-it owns, removes the split-DNS unit and the file capability, and preserves
-certificates, CA trust and interface addresses. A unit or capability Effigy did
-not write is preserved with an error naming it.
-
-The daemon uses a kernel Run and owned process custody. Its generation-fenced
-control socket lives under `~/.effigy/gateway/runtime/`. Status has a shared
-three-second observation budget and verifies ownership, custody, control socket,
-HTTP readiness, HTTPS listener acceptance and DNS response. An unknown
-observation is reported as unavailable; it never authorizes a stop or replacement.
-HTTP/HTTPS accept readiness probes and initial TCP aliases bind before DNS
-or lifecycle readiness is published.
-
-An ordinary command encountering the old root gateway reports `setup_required`
-and directs you to `effigy gateway setup`. Setup verifies and stops only the
-recorded live v0.14.1 process generation, transfers the explicit legacy JSON
-registries and leaf certificates to your account without changing their bytes,
-and starts the operator daemon. Unknown process identity prevents migration.
-URLs and loopback IPs remain unchanged. The endpoint Store is the only source of
-routes and loopback aliases; the v0.14.1 JSON files are left exactly as they
-were and are never read again.
+`gateway up` and managed startup reuse the current host or start an Effigy
+host as your user. They reconcile the desired routes in
+`~/.effigy/state/machine.db`. Status reports the host identity, PID, listeners,
+traffic counters and live routes. `gateway restart` stops the current Effigy
+host and starts or joins the next host. Listener service is briefly interrupted
+while the next host starts. Run `gateway up` after changing the desired route
+record out of band.
 
 ### A deleted checkout's domain and address
 
@@ -2112,147 +1915,25 @@ routes included, so `down` frees a domain immediately and `up` from another
 checkout takes it at once. There is no quarantine and no withdrawn claim: the
 previous `effigy gateway repair` and its `--owner-checkout` filter are retired.
 
-Removal is an administrator action. It removes only verified setup-owned
-resolver entries, the bind broker, the boot jobs and the Linux login launch
-unit. Retiring the legacy macOS loopback job also clears its pool aliases.
-Leaf certificates and mkcert CA trust are preserved. The
-v0.14.1 `gateway up` restores its normal resolver/alias behavior and starts the
-root gateway; use that binary's normal administrator prompt.
-
-`effigy gateway setup --remove` stops the daemon and removes the platform setup
-it created. There is no export and no re-import: downgrading to v0.14.1 leaves
-the endpoint Store in place and the old JSON files untouched, so routes and
-loopback aliases are not restored to it.
-
-Qualification on Tom's Mac remains a separate operator-run check: after setup,
-reboot, run `effigy gateway up`, start the CBS and Acowtancy workflows, and
-check their recorded HTTP/HTTPS and database URLs. Confirm that status/up/down
-and both workflows request no administrator access. Capture status and URL
-results on the exact candidate. The private fixture proofs do not establish
-cross-boot resolution or trust on a real installation.
-
-#### Linux qualification on a clean base
-
-Linux boot, restart and low-port qualification is also a separate, explicitly
-authorised exact-candidate proof on a clean base (Ubuntu 24.04 with systemd as
-PID 1, `systemd-resolved`, `util-linux`, `libcap2-bin`, `mkcert`, and a real
-login session for the operator). It is not part of a source task, and these
-commands are the proof to run, not a record of one. The operator identity is
-`dev` (`uid=$(id -u dev)`) with home `/home/dev`; administrator actions use
-`sudo` from `dev`, and no unit file may end up root-owned.
-
-```sh
-# 1. Clean base and negative control at the distro default.
-id -u; id -un
-sysctl net.ipv4.ip_unprivileged_port_start          # expect 1024
-getcap "$(readlink -f "$(command -v effigy)")"      # expect no output
-python3 -c 'import socket; socket.socket().bind(("127.0.0.1", 80))'  # expect EACCES
-
-# 2. Setup under the native login umask, then the records it wrote.
-umask 0002
-effigy gateway setup                                 # approve the admin prompt
-bin=$(readlink -f "$(command -v effigy)")
-getcap "$bin"                                        # expect cap_net_bind_service=ep
-stat -c '%a %U %n' ~/.config/systemd ~/.config/systemd/user \
-  ~/.config/systemd/user/effigy-gateway.service
-ls -l ~/.config/systemd/user/default.target.wants/effigy-gateway.service
-stat -c '%a %U %n' "$HOME/.effigy/gateway" "$HOME/.effigy/gateway/certs"
-stat -c '%a %U %n' ~/.local/share/mkcert/rootCA-key.pem      # expect 600 dev
-systemctl --user is-enabled effigy-gateway.service           # expect enabled
-systemd-analyze --user verify ~/.config/systemd/user/effigy-gateway.service
-effigy __gateway-bind-probe 127.0.0.1:80 127.0.0.1:443         # capability_effective true
-effigy gateway status --json | jq '.result.launcher'
-
-# 3. Start, stop and restart requests against the kernel-owned lifecycle.
-effigy gateway down; effigy gateway status --json | jq '.result.status'
-systemctl --user restart effigy-gateway.service; effigy gateway status --json | jq '.result.status'
-systemctl --user stop effigy-gateway.service; effigy gateway status --json | jq '.result.status'
-systemctl --user start effigy-gateway.service
-
-# 4. Boot persistence, only if the proof covers a login-less boot.
-loginctl enable-linger "$USER"
-sudo reboot
-# before any login:
-systemctl --user is-active effigy-gateway.service
-effigy gateway status --json | jq '.result.launcher'
-loginctl disable-linger "$USER"
-
-# 5. An upgrade, a rollback and a foreign unit must be reported, not hidden.
-effigy install:local
-bin=$(readlink -f "$(command -v effigy)")
-effigy gateway status --json | jq '.result.launcher.low_port' # expect "missing"
-effigy gateway setup                                          # restores it
-systemctl --user is-enabled effigy-gateway.service            # expect enabled
-# A rollback that leaves the unit naming an image that moved away. Status runs
-# from the moved binary itself, and the owned unit is restored afterwards:
-mv "$bin" "$HOME/effigy-moved"
-"$HOME/effigy-moved" gateway status --json | jq '.result.launcher.unit'  # expect "stale"
-mv "$HOME/effigy-moved" "$bin"
-effigy gateway setup                                          # unit names this image again
-# A foreign unit is preserved with an error and its bytes unchanged:
-cp ~/.config/systemd/user/effigy-gateway.service "$HOME/effigy-unit.owned"
-printf '[Unit]\nDescription=foreign\n' > ~/.config/systemd/user/effigy-gateway.service
-effigy gateway setup; echo $?                                 # expect non-zero
-cat ~/.config/systemd/user/effigy-gateway.service             # expect the foreign bytes
-mv "$HOME/effigy-unit.owned" ~/.config/systemd/user/effigy-gateway.service
-systemctl --user is-enabled effigy-gateway.service            # expect enabled again
-
-# 6. Exact cleanup of everything this proof installed.
-effigy gateway setup --remove
-getcap "$bin"                                                 # expect no output
-test ! -e ~/.config/systemd/user/effigy-gateway.service
-test ! -e ~/.config/systemd/user/default.target.wants/effigy-gateway.service
-loginctl disable-linger "$USER" 2>/dev/null || true
-systemctl --user daemon-reload
-```
-
-Destroy the VM afterwards instead of reusing its mkcert CA, trust store or
-endpoint Store. Capture the candidate identity, the commands above, and each
-result on the exact candidate; a passing source test is not this proof.
-
 ### Private gateway for disposable consumers
 
-Use private mode when a disposable checkout needs real HTTPS without changing
-the user's trust store, resolver files, host aliases, or privilege state. The
-state root must already exist as a canonical directory owned by the current
-user with mode `0700`; Effigy creates its `ca/` and `certs/` subdirectories
-there. Private mode currently requires Unix ownership and permission checks;
-other platforms fail closed. Keep `ca/rootCA-key.pem` private. Share only
-`ca/rootCA.pem` with a client that should trust this fixture.
+Use an owner-only state root for a disposable gateway with ephemeral
+loopback listeners and an isolated CA. Private TLS uses mkcert with
+`CAROOT` set to the fixture's `ca/` directory.
 
 ```sh
 gateway_root=$(cd "$(mktemp -d)" && pwd -P)
 chmod 700 "$gateway_root"
 export EFFIGY_GATEWAY_PRIVATE_STATE_ROOT="$gateway_root"
 
-# Create a fixture CA and localhost certificate without installing trust.
 effigy gateway setup-tls --private-state-root "$gateway_root" --json
-
-# Normal container and managed startup inherit the same private state root.
 effigy container up
-
-# Capture the OS-assigned listeners and the CA path for this instance.
 effigy gateway status --json
 ```
 
-Private TLS uses an absolute `EFFIGY_GATEWAY_MKCERT_BIN` executable when it is
-set; otherwise it searches Effigy's bounded trusted install prefixes. Set it
-only to a trusted mkcert executable. Effigy gives certificate generation the
-fixture's `ca/` directory as `CAROOT` and never runs `mkcert -install` in
-private mode. An invalid explicit path fails closed instead of selecting a
-different executable.
-
-Private startup binds DNS, HTTP, and HTTPS only to loopback. Each address can
-be pinned with `--dns-addr`, `--proxy-addr`, or `--https-addr` on `gateway up`,
-or with `EFFIGY_GATEWAY_DNS_ADDR`, `EFFIGY_GATEWAY_PROXY_ADDR`, and
-`EFFIGY_GATEWAY_HTTPS_ADDR`. Port `0` asks the OS to allocate a port; status
-and `up --json` report the address actually held. Do not assume an adapter
-using a fixed port has migrated to this mode.
-
-Clients explicitly trust the fixture CA and resolve the route name to the
-reported HTTPS loopback address. This example uses the domain from the
-consumer's TLS route; `--resolve` also sends that name for TLS verification
-and SNI:
+Trust `ca/rootCA.pem` in the client that needs it and keep `ca/rootCA-key.pem`
+private. Use the bound address from status when resolving the route in that
+client.
 
 ```sh
 https_addr=$(effigy gateway status --json | jq -r '.result.https_addr')
@@ -2264,34 +1945,6 @@ curl --cacert "$gateway_root/ca/rootCA.pem" \
 effigy gateway down --private-state-root "$gateway_root"
 ```
 
-`setup-tls --json` reports `private: true`, `client_trust: "explicit_fixture_ca"`
-and `client_ca_file`; private `up` and `status` report `private: true`, the
-actual listener addresses, and the same CA path. A status payload has this
-shape (values vary per fixture):
-
-```json
-{
-  "schema": "effigy.gateway.status.v1",
-  "schema_version": 1,
-  "ok": true,
-  "running": true,
-  "pid": 48125,
-  "dns_addr": "127.0.0.1:53421",
-  "proxy_addr": "127.0.0.1:53422",
-  "https_addr": "127.0.0.1:53423",
-  "client_ca_file": "/tmp/private-gateway/ca/rootCA.pem",
-  "private": true,
-  "gateway_dir": "/tmp/private-gateway",
-  "route_table_trust": "trusted",
-  "route_count": 1
-}
-```
-
-Run `gateway down --private-state-root "$gateway_root"` before removing a
-fixture root. Private recovery refuses ambiguous identity instead of
-falling back to operator state. The normal operator gateway remains the
-default and keeps its existing setup behavior.
-
 Scoped checkouts — linked worktrees and marked ephemeral clones — register
 the effective host map from `effigy container hosts`, not the raw declared
 domains. If another checkout that still serves a name owns it, registration
@@ -2302,21 +1955,13 @@ reclaimed on the next registration.
 
 ### Route-table trust
 
-The operator daemon reads routes from the gateway endpoint Store in
-`~/.effigy/state/machine.db`. Registration and daemon reload use committed
-Store revisions; there is no legacy JSON import and no file provenance check,
-because the Store is the whole authority. An Unknown Store read preserves the
-last applied table and reports the observation failure. The storage and lifetime model is in
-[architecture 035](../knowledge/architecture/035-gateway-endpoint-store.md);
-the legacy trust model is in
-[`033-gateway-route-table-trust-contract.md`](../knowledge/contracts/033-gateway-route-table-trust-contract.md).
+Effigy records desired routes in its machine database and publishes them
+over Barge's per-user control socket. A refused read of the desired record
+stops reconciliation and preserves the host's live routes. The storage and
+lifetime model is in [architecture 035](../knowledge/architecture/035-gateway-endpoint-store.md).
 
-Status never requests administrator verification. A legacy root-owned or
-unknown identity directs the operator to setup, preserving its records until
-setup can establish process ownership. A responding endpoint or decimal PID
-alone never authorizes a stop. To restart only a repository's managed session
-while keeping the gateway available, use the task-local sequence in
-[`012-dev-process-manager-tui.md`](012-dev-process-manager-tui.md#restart-the-managed-dev-session).
+To restart a repository's managed session while keeping the gateway available,
+use the [task-local restart](012-dev-process-manager-tui.md#restart-the-managed-dev-session).
 
 ## Troubleshooting: stale SSH-agent forwarding
 

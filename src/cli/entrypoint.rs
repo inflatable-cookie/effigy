@@ -284,7 +284,6 @@ pub fn run_cli(raw_args: Vec<String>) {
         | Command::Tasks(_)
         | Command::Runs(_)
         | Command::InternalGateway(_)
-        | Command::InternalGatewayIdentity(_)
         | Command::InternalGuestProbe(_)
         | Command::InternalScriptRun(_)
         | Command::InternalContainerLeaseReaper(_)

@@ -14,7 +14,6 @@
 use std::path::Path;
 
 use effigy_core::build_info::StaleLocalInstall;
-use effigy_gateway::EndpointStoreRefusal;
 use effigy_ui::HumanError;
 
 use super::RunnerError;
@@ -121,12 +120,11 @@ pub(super) fn mapped(error: &RunnerError) -> Option<HumanError> {
             observation_unknown,
         } => {
             if *observation_unknown {
-                gateway_endpoint_store(EndpointStoreRefusal::ObservationUnknown, detail)
+                gateway_endpoint_observation_unknown(detail)
             } else {
                 gateway(operation, format!("Could not {operation}"), detail)
             }
         }
-        RunnerError::GatewayEndpointStore { kind, reason } => gateway_endpoint_store(*kind, reason),
         RunnerError::PredecessorUnsettled {
             run,
             effects,
@@ -830,17 +828,11 @@ fn gateway_runtime_target(phase: &str, detail: &str) -> HumanError {
     )
 }
 
-fn gateway_endpoint_store(kind: EndpointStoreRefusal, reason: &str) -> HumanError {
-    let reason_sentence = match kind {
-        EndpointStoreRefusal::ObservationUnknown => {
-            "The store's state could not be observed, so nothing was read or changed."
-        }
-        EndpointStoreRefusal::Refused => "The store refused the change.",
-    };
+fn gateway_endpoint_observation_unknown(reason: &str) -> HumanError {
     HumanError::new("The gateway endpoint store refused")
-        .explain(reason_sentence)
+        .explain("The store's state could not be observed, so nothing was read or changed.")
         .next_action(GATEWAY_STATUS_NEXT)
-        .detail("store", format!("{kind}"))
+        .detail("store", "observation unknown")
         .detail("cause", reason)
 }
 

@@ -23,18 +23,16 @@ pub(super) mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use barge_gateway::{
-    elect, elect_replacing, Client, Config, Election, Owner, Paths, Route, RouteEntry, Status,
-};
+use barge_gateway::{elect, Client, Config, Election, Owner, Paths, Route, RouteEntry, Status};
 
 use self::desired::{
     checkout_is_gone, dead_claim, edit_desired_routes, load_desired_routes, lookup_route,
-    DesiredRoute, TARGET_PROBE_TIMEOUT,
+    withdraw_desired_routes, DesiredRoute, TARGET_PROBE_TIMEOUT,
 };
-use self::paths::{active_home, active_paths, selected_private_root, PRIVATE_STATE_ROOT_ENV};
+use self::paths::{active_paths, selected_private_root, PRIVATE_STATE_ROOT_ENV};
 
 /// Effigy's route owner tool, the identity a Barge host reports for routes
 /// Effigy registered.
@@ -42,11 +40,9 @@ pub(crate) const EFFIGY_TOOL: &str = "effigy";
 
 /// How long a started host has to answer on its control socket before the
 /// caller gives up and names the failure.
-#[cfg_attr(not(test), allow(dead_code))]
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often a starting host's control socket is retried.
-#[cfg_attr(not(test), allow(dead_code))]
 const HOST_START_POLL: Duration = Duration::from_millis(50);
 
 /// One gateway-client failure: the step that failed and Barge's own words.
@@ -122,9 +118,27 @@ pub(crate) struct ReconcileReport {
     pub(crate) conflicts: Vec<(String, String)>,
 }
 
+impl ReconcileReport {
+    pub(super) fn warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.conflicts
+            .iter()
+            .map(|(domain, reason)| {
+                format!("route `{domain}` conflicts with another owner ({reason})")
+            })
+            .chain(self.skipped_invalid.iter().map(|(domain, reason)| {
+                format!("route `{domain}` could not be registered ({reason})")
+            }))
+    }
+
+    pub(super) fn warn_on_skipped_routes(&self) {
+        for warning in self.warnings() {
+            eprintln!("[gateway] {warning}");
+        }
+    }
+}
+
 /// What one host-loop attempt found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum HostOutcome {
     /// This process held the election and served the gateway until shutdown.
     Served,
@@ -221,13 +235,12 @@ pub(crate) async fn reconcile_desired_routes(
 /// A gateway that is not running is not a failure: an absent control socket is
 /// the ordinary state after a reinstall, and the caller supplies the way to
 /// start one (a daemon, a supervisor, or the host loop in this process).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn ensure_connected_and_reconcile(
     paths: &Paths,
     home: &Path,
     spawn_host: impl FnOnce() -> Result<(), GatewayClientError>,
 ) -> Result<ReconcileReport, GatewayClientError> {
-    let mut client = match Client::connect(&paths.control).await {
+    let client = match Client::connect(&paths.control).await {
         Ok(client) => client,
         Err(error) if gateway_absent(&error) => {
             spawn_host()?;
@@ -240,36 +253,69 @@ pub(crate) async fn ensure_connected_and_reconcile(
             ))
         }
     };
-    let desired = load_desired_routes(home)?;
-    reconcile_desired_routes(&mut client, &desired).await
+    reconcile_record(client, home).await
 }
 
-/// Serve the gateway when this process wins the election, or return at once
-/// when another process already serves it.
-///
-/// `replace` asks a running host to hand its listeners over, which is how an
-/// upgraded Effigy takes its own gateway back. `shutdown` ends this process's
-/// host loop; the caller owns what "shut down" means here.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Hold the same Store gate as route publication so an earlier snapshot
+/// cannot undo a route another Effigy invocation has just published.
+async fn reconcile_record(
+    mut client: Client,
+    home: &Path,
+) -> Result<ReconcileReport, GatewayClientError> {
+    let runtime = tokio::runtime::Handle::current();
+    let home = home.to_owned();
+    tokio::task::spawn_blocking(move || {
+        edit_desired_routes(&home, |record| {
+            runtime.block_on(reconcile_desired_routes(&mut client, &record.routes()?))
+        })
+    })
+    .await
+    .map_err(|error| GatewayClientError::new("reconcile the machine gateway routes", error))?
+}
+
+/// Serve the gateway after election and reconcile the same desired record
+/// when another host has already won.
 pub(crate) async fn serve_host(
     config: Config,
-    replace: bool,
+    home: Option<PathBuf>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<HostOutcome, GatewayClientError> {
-    let election = if replace {
-        elect_replacing(config).await
-    } else {
-        elect(config).await
-    }
-    .map_err(|error| GatewayClientError::new("elect the machine gateway host", error))?;
+    let paths = config.paths.clone();
+    let election = elect(config)
+        .await
+        .map_err(|error| GatewayClientError::new("elect the machine gateway host", error))?;
     match election {
         Election::Host(host) => {
-            host.serve(shutdown).await;
+            let server = host.serve(shutdown);
+            let Some(home) = home else {
+                server.await;
+                return Ok(HostOutcome::Served);
+            };
+            let reconcile = async {
+                let client = connect_when_ready(&paths.control).await?;
+                reconcile_record(client, &home).await
+            };
+            tokio::pin!(server);
+            tokio::select! {
+                () = &mut server => {}
+                result = reconcile => {
+                    match result {
+                        Ok(report) => report.warn_on_skipped_routes(),
+                        Err(error) => eprintln!("[gateway] {error}"),
+                    }
+                    server.await;
+                }
+            }
             Ok(HostOutcome::Served)
         }
-        Election::Client(_client) => Ok(HostOutcome::AlreadyServing),
-        // Barge's election owns outcomes this build does not serve; nothing
-        // about it is Effigy's to describe, so the refusal never prints it.
+        Election::Client(client) => {
+            if let Some(home) = home {
+                reconcile_record(client, &home)
+                    .await?
+                    .warn_on_skipped_routes();
+            }
+            Ok(HostOutcome::AlreadyServing)
+        }
         _ => Err(GatewayClientError::new(
             "elect the machine gateway host",
             "the election returned an outcome this build does not serve; upgrade Effigy",
@@ -290,7 +336,7 @@ fn route_refused(error: &barge_gateway::Error) -> bool {
 }
 
 /// Whether an election failure means nobody is listening yet.
-fn gateway_absent(error: &barge_gateway::Error) -> bool {
+pub(super) fn gateway_absent(error: &barge_gateway::Error) -> bool {
     matches!(
         error,
         barge_gateway::Error::Io(io_error)
@@ -302,7 +348,6 @@ fn gateway_absent(error: &barge_gateway::Error) -> bool {
 }
 
 /// Retry the control connection while a just-started host binds it.
-#[cfg_attr(not(test), allow(dead_code))]
 async fn connect_when_ready(control: &Path) -> Result<Client, GatewayClientError> {
     let deadline = tokio::time::Instant::now() + HOST_START_TIMEOUT;
     let mut first_failure: Option<String> = None;
@@ -348,14 +393,14 @@ pub(crate) fn normalized_name(name: &str) -> String {
     name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
 }
 
-fn runtime() -> Result<tokio::runtime::Runtime, GatewayClientError> {
+pub(super) fn runtime() -> Result<tokio::runtime::Runtime, GatewayClientError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| GatewayClientError::new("prepare the gateway control connection", error))
 }
 
-async fn connect_optional(paths: &Paths) -> Result<Option<Client>, GatewayClientError> {
+pub(super) async fn connect_optional(paths: &Paths) -> Result<Option<Client>, GatewayClientError> {
     match Client::connect(&paths.control).await {
         Ok(client) => Ok(Some(client)),
         Err(error) if gateway_absent(&error) => Ok(None),
@@ -366,16 +411,19 @@ async fn connect_optional(paths: &Paths) -> Result<Option<Client>, GatewayClient
     }
 }
 
+pub(super) async fn read_status(client: &mut Client) -> Result<Status, GatewayClientError> {
+    client
+        .status()
+        .await
+        .map_err(|error| GatewayClientError::new("read the machine gateway status", error))
+}
+
 pub(crate) fn status_sync(paths: &Paths) -> Result<Option<Status>, GatewayClientError> {
     runtime()?.block_on(async {
         let Some(mut client) = connect_optional(paths).await? else {
             return Ok(None);
         };
-        client
-            .status()
-            .await
-            .map(Some)
-            .map_err(|error| GatewayClientError::new("read the machine gateway status", error))
+        read_status(&mut client).await.map(Some)
     })
 }
 
@@ -397,27 +445,6 @@ pub(crate) fn list_routes_sync(
             .map(Some)
             .map_err(|error| GatewayClientError::new("list the machine gateway routes", error))
     })
-}
-
-/// Managed work uses the installed Barge host. Effigy's host startup entry
-/// point is wired with the gateway CLI cutover.
-pub(crate) fn reconcile_running_gateway_sync() -> Result<(), GatewayClientError> {
-    let paths = active_paths(None)?;
-    let home = active_home(None)?;
-    let runtime = runtime()?;
-    let Some(mut client) = runtime.block_on(connect_optional(&paths))? else {
-        return Err(GatewayClientError::new(
-            "connect to the machine gateway",
-            format!(
-                "no Barge gateway is listening at {}; start the Barge gateway for this state root",
-                paths.control.display()
-            ),
-        ));
-    };
-    edit_desired_routes(&home, |record| {
-        runtime.block_on(reconcile_desired_routes(&mut client, &record.routes()?))
-    })?;
-    Ok(())
 }
 
 pub(crate) fn private_route_probe_listener(
@@ -587,7 +614,7 @@ pub(crate) fn withdraw_routes_sync(
         return Ok(Vec::new());
     }
     let runtime = runtime()?;
-    edit_desired_routes(home, |record| {
+    withdraw_desired_routes(home, |record| {
         let removed = record
             .routes()?
             .into_iter()

@@ -14,7 +14,6 @@ use super::super::run_docs;
 use super::super::run_exec;
 use super::super::run_gateway;
 use super::super::run_internal_gateway;
-use super::super::run_internal_gateway_identity;
 use super::super::run_internal_script_run;
 use super::super::run_release;
 use super::super::run_rhai;
@@ -129,7 +128,6 @@ pub(super) fn run_command_with_cwd(cmd: Command, cwd: &Path) -> Result<String, R
         Command::Tasks(args) => run_tasks(args),
         Command::Runs(args) => crate::runner::run_control::run_runs(args),
         Command::InternalGateway(args) => run_internal_gateway(args),
-        Command::InternalGatewayIdentity(args) => run_internal_gateway_identity(args),
         Command::InternalGuestProbe(args) => {
             crate::runner::workspace_client::guest_probe::run(args)
         }

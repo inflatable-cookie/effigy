@@ -30,9 +30,9 @@ use crate::{
     BundleArgs, BundleSubcommand, Command, ContractsArgs, ContractsSelectionPrintMode,
     ContractsSubcommand, DeferArgs, DepsArgs, DepsManager, DepsSubcommand, DoctorArgs,
     GatewayPrivateArgs, HelpGroup, HelpTopic, InternalContainerLeaseReaperArgs,
-    InternalGatewayArgs, InternalGatewayIdentityArgs, InternalScriptRunArgs, RhaiArgs,
-    RhaiSubcommand, RunsAction, RunsArgs, SkillArgs, SkillStdioMode, SkillSubcommand,
-    TaskInvocation, TasksArgs, TasksQaCommand, UninstallArgs,
+    InternalGatewayArgs, InternalScriptRunArgs, RhaiArgs, RhaiSubcommand, RunsAction, RunsArgs,
+    SkillArgs, SkillStdioMode, SkillSubcommand, TaskInvocation, TasksArgs, TasksQaCommand,
+    UninstallArgs,
 };
 use bootstrap::parse_bootstrap_command;
 use changelog::parse_changelog_command;
@@ -122,13 +122,12 @@ where
             "`effigy draft <task>` was removed in v0.15; run `effigy <task>` directly (see CHANGELOG.md)".to_owned(),
         )),
         "script" => parse_internal_script_command(args),
-        "__gateway-run" => parse_internal_gateway_command(args),
+        "__gateway-run" | "__gateway-user-run" => parse_internal_gateway_command(args),
         "__guest-identity" => {
             if args.next().is_some() { return Err(CliParseError::InvalidArguments("__guest-identity accepts no arguments".into())); }
             Ok(Command::InternalGuestProbe(crate::GuestProbeArgs::Identity))
         }
         "__guest-reach" => parse_guest_probe(args),
-        "__gateway-identity" => parse_internal_gateway_identity_command(args),
         "__container-lease-reaper" => parse_internal_container_lease_reaper_command(args),
         _ if cmd.starts_with('-') => Err(unknown_argument(cmd)),
         _ => parse_task_command(cmd, args),
@@ -141,11 +140,23 @@ where
 {
     let mut args = args.into_iter();
     let mut state_root = None;
+    let mut replace = false;
+    let mut idle_grace_secs = None;
     let mut dns_addr = None;
     let mut proxy_addr = None;
     let mut https_addr = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--replace" if !replace => replace = true,
+            "--idle-grace-secs" if idle_grace_secs.is_none() => {
+                let value =
+                    next_required_value(&mut args, CliParseError::MissingFlagValue { flag: arg })?;
+                idle_grace_secs = Some(value.parse().map_err(|_| {
+                    CliParseError::InvalidArguments(
+                        "--idle-grace-secs expects an unsigned integer".to_owned(),
+                    )
+                })?);
+            }
             "--private-state-root" if state_root.is_none() => {
                 state_root = Some(PathBuf::from(next_required_value(
                     &mut args,
@@ -202,70 +213,11 @@ where
             ));
         }
     };
-    Ok(Command::InternalGateway(InternalGatewayArgs { private }))
-}
-
-fn parse_internal_gateway_identity_command<I>(args: I) -> Result<Command, CliParseError>
-where
-    I: IntoIterator<Item = String>,
-{
-    let mut args = args.into_iter();
-    let mut digest = None;
-    let mut target_digest = None;
-    let mut owner_uid = None;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--digest" if digest.is_none() => {
-                let value = next_required_value(
-                    &mut args,
-                    CliParseError::InvalidArguments("missing value for --digest".to_owned()),
-                )?;
-                if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    return Err(CliParseError::InvalidArguments(
-                        "gateway identity digest must be 64 hexadecimal characters".to_owned(),
-                    ));
-                }
-                digest = Some(value.to_ascii_lowercase());
-            }
-            "--owner-uid" if owner_uid.is_none() => {
-                let value = next_required_value(
-                    &mut args,
-                    CliParseError::InvalidArguments("missing value for --owner-uid".to_owned()),
-                )?;
-                owner_uid = Some(value.parse::<u32>().map_err(|_| {
-                    CliParseError::InvalidArguments(
-                        "gateway identity owner UID must be an unsigned integer".to_owned(),
-                    )
-                })?);
-            }
-            "--target-digest" if target_digest.is_none() => {
-                let value = next_required_value(
-                    &mut args,
-                    CliParseError::InvalidArguments("missing value for --target-digest".to_owned()),
-                )?;
-                if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    return Err(CliParseError::InvalidArguments(
-                        "gateway target digest must be 64 hexadecimal characters".to_owned(),
-                    ));
-                }
-                target_digest = Some(value.to_ascii_lowercase());
-            }
-            _ => return Err(unknown_argument(&arg)),
-        }
-    }
-    let (Some(digest), Some(target_digest), Some(owner_uid)) = (digest, target_digest, owner_uid)
-    else {
-        return Err(CliParseError::InvalidArguments(
-            "__gateway-identity requires --digest, --target-digest, and --owner-uid".to_owned(),
-        ));
-    };
-    Ok(Command::InternalGatewayIdentity(
-        InternalGatewayIdentityArgs {
-            digest,
-            target_digest,
-            owner_uid,
-        },
-    ))
+    Ok(Command::InternalGateway(InternalGatewayArgs {
+        private,
+        replace,
+        idle_grace_secs,
+    }))
 }
 
 fn parse_skill_command<I>(args: I) -> Result<Command, CliParseError>

@@ -54,8 +54,6 @@ pub enum Command {
     #[doc(hidden)]
     InternalGateway(InternalGatewayArgs),
     #[doc(hidden)]
-    InternalGatewayIdentity(InternalGatewayIdentityArgs),
-    #[doc(hidden)]
     InternalGuestProbe(GuestProbeArgs),
     #[doc(hidden)]
     InternalContainerLeaseReaper(InternalContainerLeaseReaperArgs),
@@ -493,8 +491,7 @@ pub enum GatewaySubcommand {
     },
     Up,
     Down,
-    /// Stop the running gateway, if any, then start this build: the explicit
-    /// reload an upgraded binary asks for when another build owns the daemon.
+    /// Stop an Effigy host and start or join the next gateway host.
     Restart,
     Status,
     SetupTls,
@@ -504,14 +501,9 @@ pub enum GatewaySubcommand {
 #[doc(hidden)]
 pub struct InternalGatewayArgs {
     pub private: Option<GatewayPrivateArgs>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct InternalGatewayIdentityArgs {
-    pub digest: String,
-    pub target_digest: String,
-    pub owner_uid: u32,
+    /// Stop an existing Effigy host before entering the ordinary election.
+    pub replace: bool,
+    pub idle_grace_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1124,65 +1116,6 @@ where
 
 fn unknown_argument(arg: impl Into<String>) -> CliParseError {
     CliParseError::UnknownArgument(arg.into())
-}
-
-#[cfg(test)]
-mod gateway_identity_command_tests {
-    use super::{parse_command, Command, InternalGatewayIdentityArgs};
-
-    #[test]
-    fn gateway_identity_internal_reader_requires_bounded_bindings() {
-        let digest = "a".repeat(64);
-        let target_digest = "b".repeat(64);
-        let parsed = parse_command([
-            "__gateway-identity".to_owned(),
-            "--digest".to_owned(),
-            digest.clone(),
-            "--target-digest".to_owned(),
-            target_digest.clone(),
-            "--owner-uid".to_owned(),
-            "501".to_owned(),
-        ])
-        .expect("parse bounded identity-reader arguments");
-        assert_eq!(
-            parsed,
-            Command::InternalGatewayIdentity(InternalGatewayIdentityArgs {
-                digest,
-                target_digest,
-                owner_uid: 501,
-            })
-        );
-    }
-
-    #[test]
-    fn gateway_identity_internal_reader_rejects_arbitrary_pid_and_malformed_hashes() {
-        let digest = "a".repeat(64);
-        let target_digest = "b".repeat(64);
-        for args in [
-            vec![
-                "__gateway-identity".to_owned(),
-                "--pid".to_owned(),
-                "42".to_owned(),
-                "--digest".to_owned(),
-                digest.clone(),
-                "--target-digest".to_owned(),
-                target_digest.clone(),
-                "--owner-uid".to_owned(),
-                "501".to_owned(),
-            ],
-            vec![
-                "__gateway-identity".to_owned(),
-                "--digest".to_owned(),
-                "short".to_owned(),
-                "--target-digest".to_owned(),
-                target_digest.clone(),
-                "--owner-uid".to_owned(),
-                "501".to_owned(),
-            ],
-        ] {
-            assert!(parse_command(args).is_err());
-        }
-    }
 }
 
 #[cfg(test)]
