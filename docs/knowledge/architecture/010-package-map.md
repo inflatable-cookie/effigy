@@ -57,6 +57,31 @@ exception. It is not a claim that the third-party parser contains no unsafe code
 The `test:audit:yaml`, `check:audit:yaml` and `lint:audit:yaml` selectors cover
 these callers. `deny.toml` remains the dependency policy authority.
 
+## Enforced crate dependency layers
+
+`qa:architecture:crate-dag` checks production dependencies and rejects cycles.
+New workspace crates must be classified in `scripts/check-crate-dag.py` and
+this map. Dependencies point down through these layers:
+
+- **0 Foundation:** core, catalog, changelog, data, env, exec, json-schema,
+  process, runtime-plan and state. These have no internal dependencies.
+- **1 Primitives:** ui, context, deps, kernel, test-support, tui, cli and
+  secrets. The only same-layer edges are kernel, cli and tui to ui, and
+  secrets and test-support to kernel.
+- **2 Manifest:** manifest, routing, scan, bootstrap and docs-policy. The
+  latter four may depend on manifest, but not each other.
+- **3 Task core and domains:** tasks and execution form the task core, with
+  execution allowed to depend on tasks. Containers, release, rhai, managed and
+  contracts are isolated domain peers above the task core.
+- **4 Facades:** runtime, builtin and doctor may depend on lower layers, but
+  not one another.
+
+All names above carry the `effigy-` prefix. The retired `effigy-gateway` is
+forbidden. Only the root crate consumes `barge-gateway`; its production Rust
+references stay in `src/runner/gateway_client/`, `src/runner/gateway_command/`
+and `src/bin/effigy.rs`. Among workspace crates only `effigy-containers` may
+depend on `barge-containers`. Dev dependencies are excluded from layering.
+
 ## Workspace Crates
 
 ### Surface and presentation

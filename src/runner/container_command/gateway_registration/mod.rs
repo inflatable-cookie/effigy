@@ -338,7 +338,7 @@ fn finish_gateway_route_registration(
 
 pub(super) fn tls_route_exposure(
     desired: &DesiredRoute,
-    live: Option<&[barge_gateway::RouteEntry]>,
+    live: Option<&[crate::runner::gateway_client::RouteEntry]>,
 ) -> TlsRouteExposure {
     let Some(live) = live else {
         return TlsRouteExposure::Unverified;
@@ -350,7 +350,7 @@ pub(super) fn tls_route_exposure(
     }
 }
 
-fn live_route_matches(desired: &DesiredRoute, live: &barge_gateway::RouteEntry) -> bool {
+fn live_route_matches(desired: &DesiredRoute, live: &crate::runner::gateway_client::RouteEntry) -> bool {
     desired
         .to_barge_route(
             crate::runner::gateway_client::desired::AliasBind::from_private(
@@ -931,7 +931,7 @@ fn registered_gateway_routes_match_project(
     desired: &[DesiredRoute],
     repo_root: &Path,
     routes: &[RegisteredGatewayRoute],
-    live: Option<&[barge_gateway::RouteEntry]>,
+    live: Option<&[crate::runner::gateway_client::RouteEntry]>,
 ) -> bool {
     let project_path = repo_root.display().to_string();
     routes.iter().all(|route| {

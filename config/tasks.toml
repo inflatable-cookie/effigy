@@ -1686,10 +1686,12 @@
 ] }
 "qa:architecture:barge-container-boundary" = { visibility = "internal", group = "Maintenance", description = "Keep raw container runtime calls, placement reads and lease locks behind the documented Barge adapter seams.", run = "python3 -I -B scripts/check-barge-container-boundary.py" }
 "test:architecture:barge-container-boundary-controls" = { durable = true, visibility = "internal", group = "Maintenance", description = "Prove the Barge container boundary gate passes production source and rejects forbidden fixtures.", run = "python3 -I -B scripts/check-barge-container-boundary.py --self-test" }
-"qa:architecture" = { visibility = "public", group = "Validation", description = "Guard the kernel ratchet, runtime-container drift, Barge container boundary and container exec readiness.", run = [
+"qa:architecture:crate-dag" = { visibility = "internal", group = "Maintenance", description = "Enforce workspace crate layers and the Barge gateway boundary.", run = "python3 -I -B scripts/check-crate-dag.py" }
+"qa:architecture" = { visibility = "public", group = "Validation", description = "Guard crate layers, Barge boundaries, the kernel ratchet, runtime-container drift and container exec readiness.", run = [
   { task = "qa:kernel-ratchet" },
   { task = "qa:architecture:runtime-container-drift" },
   { task = "qa:architecture:barge-container-boundary" },
+  { task = "qa:architecture:crate-dag" },
   { task = "qa:architecture:container-exec-readiness" },
 ] }
 
