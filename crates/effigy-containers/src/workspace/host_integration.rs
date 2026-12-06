@@ -423,20 +423,15 @@ fn host_root_cas() -> HostRootCas {
     root_cas_from(&barge_state_dirs(), &mkcert_program())
 }
 
-/// The directories that may hold Barge's gateway CA: the state directory
-/// Barge resolves (`BARGE_STATE_DIR`, the platform default), then `~/.barge`.
+/// The directory that may hold Barge's gateway CA: the state directory Barge
+/// itself resolves (`BARGE_STATE_DIR`, else the platform default), whose
+/// `gateway` subdirectory is also what `barge_gateway::Paths::production()`
+/// reads. No second, hard-coded location is guessed: a gateway installed
+/// elsewhere publishes its CA through that state directory.
 fn barge_state_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(barge) = barge::Barge::open_read_only() {
-        dirs.push(barge.state_dir().to_path_buf());
-    }
-    if let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-    {
-        dirs.push(home.join(".barge"));
-    }
-    dirs
+    barge::Barge::open_read_only()
+        .map(|barge| vec![barge.state_dir().to_path_buf()])
+        .unwrap_or_default()
 }
 
 /// Select each root CA: Barge's `gateway/ca/rootCA.pem` from the first

@@ -44,10 +44,10 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-barge = { git = "https://github.com/inflatable-cookie/barge", rev = "e584ad207e5af568a77a281e702817f25ad90d3e" }
-barge-containers = { git = "https://github.com/inflatable-cookie/barge", rev = "e584ad207e5af568a77a281e702817f25ad90d3e" }
-barge-gateway = { git = "https://github.com/inflatable-cookie/barge", rev = "e584ad207e5af568a77a281e702817f25ad90d3e" }
-barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "e584ad207e5af568a77a281e702817f25ad90d3e" }
+barge = { git = "https://github.com/inflatable-cookie/barge", rev = "8dee76f90281bb2a16e9f0433459f444cbb317e8" }
+barge-containers = { git = "https://github.com/inflatable-cookie/barge", rev = "8dee76f90281bb2a16e9f0433459f444cbb317e8" }
+barge-gateway = { git = "https://github.com/inflatable-cookie/barge", rev = "8dee76f90281bb2a16e9f0433459f444cbb317e8" }
+barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "8dee76f90281bb2a16e9f0433459f444cbb317e8" }
 
 [workspace.lints]
 
@@ -171,6 +171,8 @@ bytes = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+# The gateway_client proofs run a private barge-gateway host with an isolated CA.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
 tokio = { version = "1", features = ["net"] }
 effigy-containers = { path = "crates/effigy-containers", features = ["test-support", "testing"] }
 # The managed gateway auto-start PTY proof uses a real private pseudo-terminal.
