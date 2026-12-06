@@ -20,6 +20,7 @@ use super::gateway_client::{
 
 mod daemon;
 mod elevation;
+pub(super) mod legacy;
 mod setup;
 #[cfg(test)]
 mod tests;
@@ -34,6 +35,7 @@ struct GatewayLocation {
     paths: Paths,
     home: PathBuf,
     private_root: Option<PathBuf>,
+    legacy_paths: Option<legacy::LegacyPaths>,
 }
 
 impl GatewayLocation {
@@ -59,10 +61,14 @@ impl GatewayLocation {
         let home = active_home(private_root.as_deref())?;
         #[cfg(test)]
         let private_root = private_root.or_else(|| Some(paths.state.clone()));
+        let legacy_paths = private_root
+            .is_none()
+            .then(|| legacy::LegacyPaths::production(&home));
         Ok(Self {
             paths,
             home,
             private_root,
+            legacy_paths,
         })
     }
 
@@ -73,6 +79,12 @@ impl GatewayLocation {
     fn private_ca_file(&self) -> Option<PathBuf> {
         let path = self.private_root.as_ref()?.join("ca/rootCA.pem");
         path.is_file().then_some(path)
+    }
+
+    fn observe_legacy(&self) -> Option<legacy::LegacyObservation> {
+        let paths = self.legacy_paths.as_ref()?;
+        let observation = legacy::observe_legacy(paths, nix::unistd::Uid::effective().as_raw());
+        observation.is_present().then_some(observation)
     }
 }
 
@@ -167,6 +179,12 @@ fn start_detached_with(
     let mut child = None;
     let result = runtime()?.block_on(async {
         let start = ensure_connected_and_reconcile(&location.paths, &location.home, || {
+            if location.observe_legacy().is_some() {
+                return Err(GatewayClientError::new(
+                    "launch the Effigy gateway host",
+                    legacy::MIGRATION_HINT,
+                ));
+            }
             preflight_spawn()?;
             child = Some(spawn()?);
             Ok(())
@@ -231,6 +249,29 @@ async fn restart(
 
 async fn down(location: &GatewayLocation, output_json: bool) -> Result<String, GatewayClientError> {
     let stopped = stop_effigy_host(&location.paths).await?;
+    if stopped.is_none() {
+        if let Some(observation) = location.observe_legacy() {
+            if observation.daemon.is_some() {
+                return Err(GatewayClientError::new(
+                    "stop the machine gateway",
+                    legacy::MIGRATION_HINT,
+                ));
+            }
+            return Ok(if output_json {
+                json!({
+                    "schema": "effigy.gateway.command.v1",
+                    "command": "down",
+                    "running": false,
+                    "pid": null,
+                    "legacy_gateway_detected": true,
+                    "migration_hint": legacy::MIGRATION_HINT,
+                })
+                .to_string()
+            } else {
+                legacy::MIGRATION_HINT.to_owned()
+            });
+        }
+    }
     Ok(render_down(stopped, output_json))
 }
 
@@ -350,8 +391,10 @@ async fn status(
     location: &GatewayLocation,
     output_json: bool,
 ) -> Result<String, GatewayClientError> {
+    let client = connect_optional(&location.paths).await?;
+    let legacy_gateway_detected = client.is_none() && location.observe_legacy().is_some();
     let desired = load_desired_routes(&location.home)?;
-    let (host, routes) = match connect_optional(&location.paths).await? {
+    let (host, routes) = match client {
         Some(mut client) => {
             let host = read_status(&mut client).await?;
             let routes = client.list().await.map_err(|error| {
@@ -385,6 +428,7 @@ async fn status(
         return Ok(json!({
             "schema": "effigy.gateway.status.v1",
             "running": host.is_some(),
+            "legacy_gateway_detected": legacy_gateway_detected,
             "identity": host.as_ref().map(|host| &host.identity),
             "pid": host.as_ref().map(|host| host.pid),
             "dns_addr": host.as_ref().map(|host| host.endpoints.dns),
@@ -401,6 +445,7 @@ async fn status(
     }
     let mut output = match host {
         Some(host) => render_host(&host),
+        None if legacy_gateway_detected => legacy::MIGRATION_HINT.to_owned(),
         None => "Gateway is stopped".to_owned(),
     };
     let _ = write!(

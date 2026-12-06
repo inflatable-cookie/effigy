@@ -489,6 +489,14 @@ pub fn process_identity(pid: u32) -> Observed<ProcessIdentity> {
         Err(error) => Observed::Unknown(failure(error)),
     }
 }
+/// Read the effective owner of a single process from the kernel.
+pub fn process_effective_uid(pid: u32) -> std::io::Result<u32> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    platform::effective_uid(pid)
+}
+
 pub fn process_state(pid: u32) -> Observed<ProcessState> {
     #[cfg(all(test, feature = "fault-injection"))]
     if let Some(injected) = crate::fault::injected() {
@@ -666,6 +674,15 @@ mod platform {
         let stat = read_proc(&[&pid.to_string(), "stat"], 8192, true)?;
         parse_linux_start(&stat, pid).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
     }
+    pub fn effective_uid(pid: u32) -> io::Result<u32> {
+        let status = read_proc(&[&pid.to_string(), "status"], 64 * 1024, true)?;
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .and_then(|uids| uids.split_whitespace().nth(1))
+            .and_then(|uid| uid.parse().ok())
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
     pub fn lineage(pid: u32) -> io::Result<ProcessLineage> {
         let stat = read_proc(&[&pid.to_string(), "stat"], 8192, true)?;
         parse_linux_lineage(&stat, pid).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
@@ -781,6 +798,9 @@ mod platform {
             seconds: info.pbi_start_tvsec,
             microseconds: info.pbi_start_tvusec,
         })
+    }
+    pub fn effective_uid(pid: u32) -> io::Result<u32> {
+        bsdinfo(pid).map(|info| info.pbi_uid)
     }
     pub fn controlling_terminal() -> Option<String> {
         // The controlling-terminal descriptor answers `/dev/tty` and carries the
