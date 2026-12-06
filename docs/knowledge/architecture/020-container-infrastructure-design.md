@@ -564,22 +564,13 @@ Postgres, MariaDB, Redis and Memcached use deterministic loopback targets, so
 no manual `/etc/hosts` edit is needed. The gateway can serve non-container host
 listeners when the manifest explicitly declares them.
 
-A disposable consumer can select a caller-owned private gateway with
-`effigy gateway setup-tls --private-state-root <DIR>` and
-`effigy gateway up --private-state-root <DIR>`, or
-`EFFIGY_GATEWAY_PRIVATE_STATE_ROOT=<DIR>` for normal route registration and
-managed startup. The existing root must be a canonical owner-only directory;
-private mode keeps routes, process records, listeners, certificates and the
-mkcert CA under it, binds DNS, HTTP and HTTPS only to loopback on unprivileged
-ports (port `0` requests actual OS allocation), and reports the sockets its
-generation holds. It installs no CA trust, modifies no resolver file,
-provisions no host loopback alias and requests no elevation. An absolute
-`EFFIGY_GATEWAY_MKCERT_BIN` selects mkcert; otherwise Effigy searches its
-bounded trusted install prefixes, and an invalid explicit path fails closed.
-`<DIR>/ca` is passed as `CAROOT` and only certificate generation runs, never
-trust installation; clients trust `<DIR>/ca/rootCA.pem` and resolve each route
-name to the reported HTTPS address. Non-Unix platforms fail the private-root
-validation closed.
+A disposable consumer can select an owner-only private gateway root with
+`--private-state-root` or `EFFIGY_GATEWAY_PRIVATE_STATE_ROOT`. Barge requires
+ephemeral loopback binds, so explicit DNS, HTTP and HTTPS addresses use port
+`0`. Gateway status reports the bound addresses. Private TLS runs mkcert from
+`PATH` with the fixture's `ca/` directory as `CAROOT`. Clients that need TLS
+use the CA returned by `gateway setup-tls` as an explicit trust anchor. See the
+[private gateway workflow](../../guides/063-container-system-guide.md#private-gateway-for-disposable-consumers).
 
 A checkout's loopback alias is not a separate record: the gateway's route table
 is the only record of loopback ownership, so an address is in use exactly when

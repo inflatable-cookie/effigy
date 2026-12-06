@@ -57,9 +57,9 @@ impl Plan {
             let mut source = tempfile::NamedTempFile::new()?;
             io::copy(&mut File::open(std::env::current_exe()?)?, &mut source)?;
             let digest = digest(source.reopen()?)?;
-            if current.is_some_and(|setup| setup.broker_digest != digest) {
+            if current.is_some_and(|setup| !setup.pending && setup.broker_digest != digest) {
                 return Err(io::Error::other(
-                    "the receipt names a different broker executable; remove the incomplete gateway setup before installing this build",
+                    "the receipt names a different broker executable; remove the gateway setup before installing this build",
                 ).into());
             }
             (Some(source), digest)
@@ -80,6 +80,7 @@ impl Plan {
         &self,
         remove: bool,
         mut elevate: impl FnMut(&ElevatedStep) -> Result<(), barge_gateway::Error>,
+        install_payload: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> Result<(), barge_gateway::Error> {
         if remove {
             if self.loaded && self.plist.present()? {
@@ -108,7 +109,7 @@ impl Plan {
             }
         } else {
             if let Some(source) = &self.source {
-                elevation::install_file(source.path(), Path::new(PAYLOAD), "0755")?;
+                install_payload(source.path(), Path::new(PAYLOAD))?;
             }
             if !self.plist.present()? {
                 elevate(&ElevatedStep::Create(self.plist.clone()))?;
@@ -169,4 +170,56 @@ fn digest(mut file: File) -> io::Result<String> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use effigy_test_support::Fixture;
+
+    use super::*;
+
+    #[test]
+    fn broker_payload_and_launch_steps_use_injected_elevation() {
+        let root = Fixture::new("gateway-broker-").unwrap();
+        let source = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+        let plan = Plan {
+            plist: ManagedFile {
+                path: root.path().join("broker.plist"),
+                contents: "fixture plist".to_owned(),
+            },
+            present: false,
+            loaded: false,
+            payload: false,
+            source: Some(source),
+            digest: String::new(),
+        };
+        let payload_staged = Cell::new(false);
+        let launched = Cell::new(false);
+        plan.apply(
+            false,
+            |step| {
+                assert!(payload_staged.get());
+                match step {
+                    ElevatedStep::Create(file) => std::fs::write(&file.path, &file.contents)?,
+                    ElevatedStep::Run(command) => {
+                        assert!(plan.plist.present()?);
+                        assert_eq!(command.args, ["bootstrap", "system", PLIST_PATH]);
+                        launched.set(true);
+                    }
+                    ElevatedStep::Remove(_) => panic!("install must leave existing files alone"),
+                }
+                Ok(())
+            },
+            |source, target| {
+                assert!(source.starts_with(root.path()));
+                assert_eq!(target, Path::new(PAYLOAD));
+                payload_staged.set(true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(launched.get());
+    }
 }

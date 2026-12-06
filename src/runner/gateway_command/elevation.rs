@@ -34,9 +34,14 @@ pub(super) fn apply(step: &ElevatedStep) -> Result<(), barge_gateway::Error> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn install_executable(source: &Path, target: &Path) -> io::Result<()> {
+    install_file(source, target, "0755")
+}
+
 /// Stage the final mode in a privileged directory. The hard link publishes
 /// the finished file and fails if another installer has claimed its name.
-pub(super) fn install_file(source: &Path, target: &Path, mode: &str) -> io::Result<()> {
+fn install_file(source: &Path, target: &Path, mode: &str) -> io::Result<()> {
     let target = trusted_target(target)?;
     const INSTALL: &str = r#"
         umask 022

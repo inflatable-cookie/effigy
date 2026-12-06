@@ -14,7 +14,6 @@ use crate::contract_test_support::lock_test;
 use crate::runner::gateway_client::desired::{
     load_desired_routes, upsert_desired_routes, DesiredRoute,
 };
-#[cfg(test)]
 use crate::runner::tests::prelude::execution::run_manifest_task_with_cwd;
 use crate::runner::tests::prelude::{fs, write_manifest};
 use effigy_cli::TaskInvocation;

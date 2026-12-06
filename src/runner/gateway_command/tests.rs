@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use barge_gateway::setup::{ElevatedStep, Resolver, MANAGED};
+use barge_gateway::setup::{ElevatedStep, Resolver, ResolverPlan, MANAGED};
 use barge_gateway::{Client, Config, Owner, Route};
 use effigy_test_support::Fixture;
 
@@ -346,6 +346,49 @@ fn setup_and_remove_refuse_foreign_resolver_files_before_elevation() {
             "foreign resolver configuration"
         );
     }
+}
+
+#[test]
+fn setup_records_partial_ownership_and_publishes_suffixes_only_after_success() {
+    use crate::runner::gateway_client::paths::{read_effigy_setup, EffigySetup};
+
+    let root = Fixture::new("gateway-setup-retry-").unwrap();
+    let state = root.path();
+    let suffixes = vec!["dev.example".to_owned(), "test".to_owned()];
+    let pending = EffigySetup {
+        pending: true,
+        suffixes: suffixes.clone(),
+        #[cfg(target_os = "macos")]
+        broker_digest: "fixture".to_owned(),
+    };
+    let plan = setup::resolver_plan(state, Resolver::Macos, &suffixes, false).unwrap();
+    let apply = |plan: &ResolverPlan, refuse_test_suffix: bool| -> Result<(), RunnerError> {
+        plan.apply(|step| {
+            if refuse_test_suffix
+                && matches!(step, ElevatedStep::Create(file) if file.path.ends_with("test"))
+            {
+                return Err(std::io::Error::other("fixture elevation refused").into());
+            }
+            fake_elevation(step, &mut Vec::new())
+        })
+        .map_err(|error| GatewayClientError::new("apply the private resolver plan", error).into())
+    };
+    let error = setup::install(state, Some(pending), || apply(&plan, true)).unwrap_err();
+    assert!(error.to_string().contains("fixture elevation refused"));
+    assert!(plan.files()[0].present().unwrap());
+    assert!(!plan.files()[1].present().unwrap());
+
+    let receipt = read_effigy_setup(state).unwrap().unwrap();
+    assert!(receipt.pending);
+    assert_eq!(receipt.suffixes, suffixes);
+    let config = || host_config(Paths::new(state), None, HostOptions::default()).unwrap();
+    assert_eq!(config().local_tlds, ["test"]);
+
+    let retry = setup::resolver_plan(state, Resolver::Macos, &suffixes, false).unwrap();
+    setup::install(state, Some(receipt), || apply(&retry, false)).unwrap();
+    retry.verify().unwrap();
+    assert!(!read_effigy_setup(state).unwrap().unwrap().pending);
+    assert_eq!(config().local_tlds, suffixes);
 }
 
 fn fake_elevation(

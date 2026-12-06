@@ -79,7 +79,7 @@ pub(super) fn run(
         .is_some_and(|setup| setup.suffixes != suffixes)
     {
         return Err(
-            bail(&"installed suffixes differ; run `effigy gateway setup --remove` first").into(),
+            bail(&"configured suffixes differ; run `effigy gateway setup --remove` first").into(),
         );
     }
     let plan =
@@ -101,31 +101,32 @@ pub(super) fn run(
         runtime()?.block_on(super::down(&location, false))?;
         #[cfg(target_os = "macos")]
         broker
-            .apply(remove, elevation::apply)
+            .apply(remove, elevation::apply, elevation::install_executable)
             .map_err(|error| bail(&error))?;
         plan.apply(elevation::apply).map_err(|error| bail(&error))?;
         if state.join("ca/rootCA.pem").is_file() {
             set_trust(&location, false)?;
         }
-        save_receipt(state, None).map_err(|error| bail(&error))?;
+        save_receipt(state, None)?;
     } else {
-        if current.is_none() {
-            save_receipt(
-                state,
-                Some(EffigySetup {
-                    suffixes: suffixes.clone(),
-                    #[cfg(target_os = "macos")]
-                    broker_digest: broker.digest.clone(),
-                }),
-            )
-            .map_err(|error| bail(&error))?;
-        }
-        set_trust(&location, true)?;
-        plan.apply(elevation::apply).map_err(|error| bail(&error))?;
-        #[cfg(target_os = "macos")]
-        broker
-            .apply(remove, elevation::apply)
-            .map_err(|error| bail(&error))?;
+        let pending = current
+            .as_ref()
+            .is_none_or(|setup| setup.pending)
+            .then(|| EffigySetup {
+                pending: true,
+                suffixes: suffixes.clone(),
+                #[cfg(target_os = "macos")]
+                broker_digest: broker.digest.clone(),
+            });
+        install(state, pending, || {
+            set_trust(&location, true)?;
+            plan.apply(elevation::apply).map_err(|error| bail(&error))?;
+            #[cfg(target_os = "macos")]
+            broker
+                .apply(remove, elevation::apply, elevation::install_executable)
+                .map_err(|error| bail(&error))?;
+            Ok(())
+        })?;
     }
     Ok(render_setup(&suffixes, remove, output_json))
 }
@@ -149,11 +150,32 @@ pub(super) fn resolver_plan(
     )
 }
 
-fn save_receipt(state: &Path, setup: Option<EffigySetup>) -> io::Result<()> {
-    let file = tempfile::NamedTempFile::new_in(state)?;
-    serde_json::to_writer(file.as_file(), &setup)?;
-    file.persist(state.join(EFFIGY_SETUP_RECEIPT))?;
+pub(super) fn install(
+    state: &Path,
+    mut pending: Option<EffigySetup>,
+    apply: impl FnOnce() -> Result<(), RunnerError>,
+) -> Result<(), RunnerError> {
+    if let Some(setup) = pending.as_ref() {
+        save_receipt(state, Some(setup))?;
+    }
+    apply()?;
+    if let Some(setup) = pending.as_mut() {
+        setup.pending = false;
+        save_receipt(state, Some(setup))?;
+    }
     Ok(())
+}
+
+fn save_receipt(state: &Path, setup: Option<&EffigySetup>) -> Result<(), RunnerError> {
+    let write = || -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new_in(state)?;
+        serde_json::to_writer(file.as_file(), &setup)?;
+        file.persist(state.join(EFFIGY_SETUP_RECEIPT))?;
+        Ok(())
+    };
+    write().map_err(|error| {
+        GatewayClientError::new("write the Effigy gateway setup receipt", error).into()
+    })
 }
 
 fn set_trust(location: &GatewayLocation, install: bool) -> Result<(), RunnerError> {

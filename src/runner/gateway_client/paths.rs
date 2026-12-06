@@ -179,7 +179,7 @@ fn production_config(paths: Paths, options: HostOptions) -> Result<Config, Gatew
             }
         }
         None => {
-            if let Some(setup) = read_effigy_setup(&state)? {
+            if let Some(setup) = read_effigy_setup(&state)?.filter(|setup| !setup.pending) {
                 config.local_tlds = setup.suffixes;
             }
             #[cfg(target_os = "linux")]
@@ -261,6 +261,9 @@ pub(in crate::runner) const EFFIGY_SETUP_RECEIPT: &str = "effigy-setup.json";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(in crate::runner) struct EffigySetup {
+    /// An incomplete setup records ownership for retry and removal.
+    #[serde(default)]
+    pub(in crate::runner) pending: bool,
     pub(in crate::runner) suffixes: Vec<String>,
     #[cfg(target_os = "macos")]
     pub(in crate::runner) broker_digest: String,
