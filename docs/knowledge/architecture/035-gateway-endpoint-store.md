@@ -21,7 +21,8 @@ home for that fixture's machine database. Production uses Barge's per-user
 control socket and the Effigy home independently. Doctor reads desired TCP
 aliases from the record, and bootstrap checks the selected host's control
 socket. Managed-listener rows retain the exact publisher and generation used
-to fence withdrawal.
+to fence withdrawal. Route withdrawal uses the kernel's bounded cleanup
+context so a workload signal cannot interrupt removal of its claims.
 
 Status reads the host and its routes over the control socket. Stop includes
 the expected Effigy identity in the control request. Restart uses the same

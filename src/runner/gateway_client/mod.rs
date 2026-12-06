@@ -30,7 +30,7 @@ use barge_gateway::{elect, Client, Config, Election, Owner, Paths, Route, RouteE
 
 use self::desired::{
     checkout_is_gone, dead_claim, edit_desired_routes, load_desired_routes, lookup_route,
-    DesiredRoute, TARGET_PROBE_TIMEOUT,
+    withdraw_desired_routes, DesiredRoute, TARGET_PROBE_TIMEOUT,
 };
 use self::paths::{active_paths, selected_private_root, PRIVATE_STATE_ROOT_ENV};
 
@@ -614,7 +614,7 @@ pub(crate) fn withdraw_routes_sync(
         return Ok(Vec::new());
     }
     let runtime = runtime()?;
-    edit_desired_routes(home, |record| {
+    withdraw_desired_routes(home, |record| {
         let removed = record
             .routes()?
             .into_iter()
