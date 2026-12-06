@@ -489,8 +489,13 @@ pub(super) fn retire_legacy(
         } => {
             if let Some(file) = user_unit {
                 if file.present()? {
-                    // Disable the persistent unit on disk even without a user bus.
-                    run_user_systemctl(&["--root=/", "disable", USER_UNIT])?;
+                    // Warn about any remaining login activation link and continue
+                    // with the content-checked removal of the unit itself.
+                    if let Err(error) = run_user_systemctl(&["--root=/", "disable", USER_UNIT]) {
+                        eprintln!(
+                            "[gateway] disabling {USER_UNIT} failed ({error}). Its login activation link may remain"
+                        );
+                    }
                     elevation::remove_user_file(file)?;
                     if let Err(error) = run_user_systemctl(&["daemon-reload"]) {
                         eprintln!(
@@ -743,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_retirement_completes_when_the_user_manager_is_unreachable() {
+    fn linux_retirement_removes_the_marked_unit_when_user_systemctl_fails() {
         let root = Fixture::new("gateway-legacy-").unwrap();
         let paths = fixture_paths(root.path(), Resolver::SystemdResolved);
         let uid = nix::unistd::Uid::effective().as_raw();
@@ -751,6 +756,12 @@ mod tests {
             paths.user_units.join(USER_UNIT),
             &format!("# {SETUP_MARKER}\n"),
         );
+        let activation = paths
+            .user_units
+            .join("default.target.wants")
+            .join(USER_UNIT);
+        fs::create_dir(activation.parent().unwrap()).unwrap();
+        symlink(&unit, &activation).unwrap();
         let observation = observe_legacy(&paths, uid);
         let mut user = Vec::new();
         retire_legacy(
@@ -762,13 +773,15 @@ mod tests {
             |args| {
                 user.push(args.join(" "));
                 match args {
-                    ["--root=/", "disable", USER_UNIT] => Ok(()),
+                    ["--root=/", "disable", USER_UNIT] => {
+                        assert!(unit.exists(), "disable is attempted before removal");
+                    }
                     ["daemon-reload"] => {
                         assert!(!unit.exists(), "the unit is removed before reload");
-                        Err(io::Error::from(io::ErrorKind::ConnectionRefused))
                     }
                     _ => panic!("unexpected user manager command: {args:?}"),
                 }
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
             },
         )
         .unwrap();
@@ -779,6 +792,7 @@ mod tests {
                 "daemon-reload".to_owned()
             ]
         );
+        assert_eq!(fs::read_link(activation).unwrap(), unit);
         assert!(!observe_legacy(&paths, uid).is_present());
     }
 

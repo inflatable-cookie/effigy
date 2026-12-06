@@ -18,8 +18,10 @@ verifies the legacy daemon's owner and process identity before stopping it,
 and retires positively identified Effigy launchd jobs, resolver files and
 systemd units before applying Barge's configuration. Setup keeps the old
 receipt until the new configuration applies so a retry can recover the same
-suffixes. On Linux, setup disables the old user unit on disk so retirement
-can finish even if the user manager cannot be reached to reload it.
+suffixes. On Linux, setup attempts to disable the old user unit on disk,
+removes the verified unit file, and tries to reload the user manager.
+Failures to disable or reload produce warnings. A failed disable can leave
+a login activation link behind.
 
 To switch to a Barge-managed installation, run `effigy gateway setup --remove`
 before `barge gateway install`. Legacy teardown preserves the machine route
