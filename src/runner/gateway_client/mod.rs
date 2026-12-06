@@ -16,31 +16,25 @@
 //! * This module holds the control-plane work: reconciliation, ensuring a host
 //!   exists, and serving it when this process wins the election.
 //!
-//! Every function takes its home and paths from the caller. Nothing here reads
-//! `HOME`, a fixed gateway path, or a real operator store, so a private
-//! `barge_gateway::Config::private` fixture exercises the same code as a
-//! production host.
-//!
-//! Phase 1B proves this seam against a private host; Phase 2A moves the live
-//! gateway callers onto it, and that is the first code outside the fixtures to
-//! use these items.
-#![allow(dead_code)]
-
 pub(crate) mod desired;
 pub(crate) mod paths;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use barge_gateway::{
-    elect, elect_replacing, Client, Config, Election, Owner, Paths, Route, RouteEntry,
+    elect, elect_replacing, Client, Config, Election, Owner, Paths, Route, RouteEntry, Status,
 };
 
-use self::desired::{checkout_is_gone, load_desired_routes, DesiredRoute};
+use self::desired::{
+    checkout_is_gone, dead_claim, edit_desired_routes, load_desired_routes, lookup_route,
+    DesiredRoute, TARGET_PROBE_TIMEOUT,
+};
+use self::paths::{active_home, active_paths, selected_private_root, PRIVATE_STATE_ROOT_ENV};
 
 /// Effigy's route owner tool, the identity a Barge host reports for routes
 /// Effigy registered.
@@ -48,9 +42,11 @@ pub(crate) const EFFIGY_TOOL: &str = "effigy";
 
 /// How long a started host has to answer on its control socket before the
 /// caller gives up and names the failure.
+#[cfg_attr(not(test), allow(dead_code))]
 const HOST_START_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often a starting host's control socket is retried.
+#[cfg_attr(not(test), allow(dead_code))]
 const HOST_START_POLL: Duration = Duration::from_millis(50);
 
 /// One gateway-client failure: the step that failed and Barge's own words.
@@ -58,6 +54,7 @@ const HOST_START_POLL: Duration = Duration::from_millis(50);
 pub(crate) struct GatewayClientError {
     step: &'static str,
     reason: String,
+    observation_unknown: bool,
 }
 
 impl GatewayClientError {
@@ -65,7 +62,19 @@ impl GatewayClientError {
         Self {
             step,
             reason: reason.to_string(),
+            observation_unknown: false,
         }
+    }
+
+    pub(crate) fn observation(reason: impl fmt::Display) -> Self {
+        Self {
+            observation_unknown: true,
+            ..Self::new("read the machine gateway route record", reason)
+        }
+    }
+
+    pub(crate) fn observation_unknown(&self) -> bool {
+        self.observation_unknown
     }
 
     /// The step this failure happened in, as a person reads it.
@@ -98,6 +107,8 @@ impl std::error::Error for GatewayClientError {}
 pub(crate) struct ReconcileReport {
     /// Routes this pass registered on the host.
     pub(crate) registered: Vec<String>,
+    /// Effigy routes withdrawn because they no longer have a desired owner.
+    pub(crate) withdrawn: Vec<String>,
     /// Routes the host already held, unchanged, under Effigy's ownership.
     pub(crate) already_present: Vec<String>,
     /// Routes skipped because their recorded checkout is gone from disk.
@@ -113,6 +124,7 @@ pub(crate) struct ReconcileReport {
 
 /// What one host-loop attempt found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum HostOutcome {
     /// This process held the election and served the gateway until shutdown.
     Served,
@@ -145,6 +157,24 @@ pub(crate) async fn reconcile_desired_routes(
         live.insert(normalized_name(&entry.route.name), entry);
     }
     let mut report = ReconcileReport::default();
+    for entry in &existing {
+        let route = &entry.route;
+        if route.owner.tool == EFFIGY_TOOL
+            && lookup_route(desired, &route.name)
+                .is_none_or(|wanted| checkout_is_gone(&wanted.project))
+        {
+            match client.unregister(&route.name, &route.owner).await {
+                Ok(true) => report.withdrawn.push(route.name.clone()),
+                Ok(false) | Err(barge_gateway::Error::Conflict { .. }) => {}
+                Err(error) => {
+                    return Err(GatewayClientError::new(
+                        "withdraw a stale machine gateway route",
+                        error,
+                    ))
+                }
+            }
+        }
+    }
     for route in desired {
         let recorded = normalized_name(&route.domain);
         if checkout_is_gone(&route.project) {
@@ -191,6 +221,7 @@ pub(crate) async fn reconcile_desired_routes(
 /// A gateway that is not running is not a failure: an absent control socket is
 /// the ordinary state after a reinstall, and the caller supplies the way to
 /// start one (a daemon, a supervisor, or the host loop in this process).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn ensure_connected_and_reconcile(
     paths: &Paths,
     home: &Path,
@@ -219,6 +250,7 @@ pub(crate) async fn ensure_connected_and_reconcile(
 /// `replace` asks a running host to hand its listeners over, which is how an
 /// upgraded Effigy takes its own gateway back. `shutdown` ends this process's
 /// host loop; the caller owns what "shut down" means here.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn serve_host(
     config: Config,
     replace: bool,
@@ -270,6 +302,7 @@ fn gateway_absent(error: &barge_gateway::Error) -> bool {
 }
 
 /// Retry the control connection while a just-started host binds it.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn connect_when_ready(control: &Path) -> Result<Client, GatewayClientError> {
     let deadline = tokio::time::Instant::now() + HOST_START_TIMEOUT;
     let mut first_failure: Option<String> = None;
@@ -297,7 +330,7 @@ async fn connect_when_ready(control: &Path) -> Result<Client, GatewayClientError
 
 /// Whether a live host entry is exactly what Effigy wants, under Effigy's own
 /// ownership.
-fn already_serves(existing: &RouteEntry, wanted: &Route) -> bool {
+pub(super) fn already_serves(existing: &RouteEntry, wanted: &Route) -> bool {
     existing.route.upstream == wanted.upstream
         && existing.route.tls == wanted.tls
         && existing.route.tcp == wanted.tcp
@@ -311,6 +344,278 @@ fn owner_is_effigy(existing: &Owner, wanted: &Route) -> bool {
 }
 
 /// A DNS name as the host compares it: no trailing dot, lower case.
-fn normalized_name(name: &str) -> String {
+pub(crate) fn normalized_name(name: &str) -> String {
     name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, GatewayClientError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| GatewayClientError::new("prepare the gateway control connection", error))
+}
+
+async fn connect_optional(paths: &Paths) -> Result<Option<Client>, GatewayClientError> {
+    match Client::connect(&paths.control).await {
+        Ok(client) => Ok(Some(client)),
+        Err(error) if gateway_absent(&error) => Ok(None),
+        Err(error) => Err(GatewayClientError::new(
+            "connect to the machine gateway",
+            error,
+        )),
+    }
+}
+
+pub(crate) fn status_sync(paths: &Paths) -> Result<Option<Status>, GatewayClientError> {
+    runtime()?.block_on(async {
+        let Some(mut client) = connect_optional(paths).await? else {
+            return Ok(None);
+        };
+        client
+            .status()
+            .await
+            .map(Some)
+            .map_err(|error| GatewayClientError::new("read the machine gateway status", error))
+    })
+}
+
+pub(crate) fn gateway_https_port() -> Option<u16> {
+    let paths = active_paths(None).ok()?;
+    Some(status_sync(&paths).ok()??.endpoints.https.port())
+}
+
+pub(crate) fn list_routes_sync(
+    paths: &Paths,
+) -> Result<Option<Vec<RouteEntry>>, GatewayClientError> {
+    runtime()?.block_on(async {
+        let Some(mut client) = connect_optional(paths).await? else {
+            return Ok(None);
+        };
+        client
+            .list()
+            .await
+            .map(Some)
+            .map_err(|error| GatewayClientError::new("list the machine gateway routes", error))
+    })
+}
+
+/// Managed work uses the installed Barge host. Effigy's host startup entry
+/// point is wired with the gateway CLI cutover.
+pub(crate) fn reconcile_running_gateway_sync() -> Result<(), GatewayClientError> {
+    let paths = active_paths(None)?;
+    let home = active_home(None)?;
+    let runtime = runtime()?;
+    let Some(mut client) = runtime.block_on(connect_optional(&paths))? else {
+        return Err(GatewayClientError::new(
+            "connect to the machine gateway",
+            format!(
+                "no Barge gateway is listening at {}; start the Barge gateway for this state root",
+                paths.control.display()
+            ),
+        ));
+    };
+    edit_desired_routes(&home, |record| {
+        runtime.block_on(reconcile_desired_routes(&mut client, &record.routes()?))
+    })?;
+    Ok(())
+}
+
+pub(crate) fn private_route_probe_listener(
+    https: bool,
+) -> Result<Option<std::net::SocketAddr>, String> {
+    private_route_probe_listener_at(selected_private_root().as_deref(), https)
+}
+
+pub(super) fn private_route_probe_listener_at(
+    root: Option<&Path>,
+    https: bool,
+) -> Result<Option<std::net::SocketAddr>, String> {
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    let status = active_paths(Some(root)).and_then(|paths| status_sync(&paths))
+        .and_then(|status| status.ok_or_else(|| GatewayClientError::new(
+            "read the private gateway status", "no host is listening on its control socket",
+        )))
+        .map_err(|error| format!(
+            "the private gateway selected by `{PRIVATE_STATE_ROOT_ENV}` has no verified state ({error})"
+        ))?;
+    Ok(Some(if https {
+        status.endpoints.https
+    } else {
+        status.endpoints.http
+    }))
+}
+
+pub(crate) fn foreign_route(domain: &str, owner: impl fmt::Display) -> GatewayClientError {
+    GatewayClientError::new(
+        "register a machine gateway route",
+        format!("gateway domain `{domain}` is claimed by a foreign route from {owner}"),
+    )
+}
+
+pub(crate) fn register_routes_sync(
+    paths: &Paths,
+    home: &Path,
+    routes: &[DesiredRoute],
+) -> Result<Option<Vec<RouteEntry>>, GatewayClientError> {
+    if routes.is_empty() {
+        return Ok(None);
+    }
+    change_routes_sync(paths, home, |_| Ok((routes.to_vec(), Vec::new()))).map(|(_, live)| live)
+}
+
+/// Plan a container registration against the locked route table so concurrent
+/// checkouts cannot allocate the same alias or replace each other's claims.
+pub(crate) fn change_routes_sync(
+    paths: &Paths,
+    home: &Path,
+    plan: impl FnOnce(&[DesiredRoute]) -> Result<(Vec<DesiredRoute>, Vec<String>), GatewayClientError>,
+) -> Result<(Vec<DesiredRoute>, Option<Vec<RouteEntry>>), GatewayClientError> {
+    let runtime = runtime()?;
+    edit_desired_routes(home, |record| {
+        let previous = record.routes()?;
+        let (active, gone): (Vec<_>, Vec<_>) = previous
+            .iter()
+            .cloned()
+            .partition(|route| !checkout_is_gone(&route.project));
+        let (routes, mut stale) = plan(&active)?;
+        stale.extend(
+            gone.into_iter()
+                .filter(|route| lookup_route(&routes, &route.domain).is_none())
+                .map(|route| route.domain),
+        );
+        stale.sort();
+        stale.dedup();
+        let deadline = Instant::now() + TARGET_PROBE_TIMEOUT;
+        let mut wanted = Vec::with_capacity(routes.len());
+        for route in &routes {
+            if let Some(existing) = lookup_route(&previous, &route.domain) {
+                if existing.project != route.project && !dead_claim(existing, deadline)? {
+                    return Err(foreign_route(
+                        &route.domain,
+                        format_args!("checkout `{}`", existing.project),
+                    ));
+                }
+            }
+            let request = route.to_barge_route()?.ok_or_else(|| {
+                GatewayClientError::new(
+                    "register a machine gateway route",
+                    format!(
+                        "route `{}` has no upstream or bound TCP alias",
+                        route.domain
+                    ),
+                )
+            })?;
+            wanted.push(request);
+        }
+        let mut client = runtime.block_on(connect_optional(paths))?;
+        record.apply(&routes, &stale)?;
+        if let Some(client) = client.as_mut() {
+            // A renamed alias can reuse the old listener tuple with a new
+            // upstream, so withdraw obsolete names before registering it.
+            for route in stale
+                .iter()
+                .filter_map(|domain| lookup_route(&previous, domain))
+            {
+                runtime.block_on(unregister(client, route))?;
+            }
+            let mut live = Vec::with_capacity(wanted.len());
+            for (index, request) in wanted.into_iter().enumerate() {
+                match runtime.block_on(client.register(request)) {
+                    Ok(entry) => live.push(entry),
+                    Err(error) => {
+                        // Explicit refusals leave this name unchanged on the
+                        // host. Keep the acknowledged prefix and restore the
+                        // refused route and the suffix we never sent.
+                        if route_refused(&error)
+                            || matches!(error, barge_gateway::Error::Conflict { .. })
+                        {
+                            let unsent = &routes[index..];
+                            let previous = unsent
+                                .iter()
+                                .filter_map(|route| lookup_route(&previous, &route.domain).cloned())
+                                .collect::<Vec<_>>();
+                            let names = unsent
+                                .iter()
+                                .map(|route| route.domain.clone())
+                                .collect::<Vec<_>>();
+                            record.apply(&previous, &names)?;
+                        }
+                        return Err(match error {
+                            barge_gateway::Error::Conflict { name, reason } => {
+                                foreign_route(&name, reason)
+                            }
+                            error => {
+                                GatewayClientError::new("register a machine gateway route", error)
+                            }
+                        });
+                    }
+                }
+            }
+            return Ok((routes, Some(live)));
+        }
+        Ok((routes, None))
+    })
+}
+
+pub(crate) fn deregister_routes_sync(
+    paths: &Paths,
+    home: &Path,
+    project: &str,
+    domains: &[String],
+) -> Result<Vec<DesiredRoute>, GatewayClientError> {
+    withdraw_routes_sync(paths, home, project, |route| {
+        domains
+            .iter()
+            .any(|domain| normalized_name(domain) == normalized_name(&route.domain))
+    })
+}
+
+/// The predicate is evaluated under the same gate as publication and live
+/// withdrawal. For listeners it also fences the exact generation.
+pub(crate) fn withdraw_routes_sync(
+    paths: &Paths,
+    home: &Path,
+    project: &str,
+    matches: impl Fn(&DesiredRoute) -> bool,
+) -> Result<Vec<DesiredRoute>, GatewayClientError> {
+    if !load_desired_routes(home)?
+        .iter()
+        .any(|route| route.project == project && matches(route))
+    {
+        return Ok(Vec::new());
+    }
+    let runtime = runtime()?;
+    edit_desired_routes(home, |record| {
+        let removed = record
+            .routes()?
+            .into_iter()
+            .filter(|route| route.project == project && matches(route))
+            .collect::<Vec<_>>();
+        if let Some(mut client) = runtime.block_on(connect_optional(paths))? {
+            for route in &removed {
+                runtime.block_on(unregister(&mut client, route))?;
+            }
+        }
+        let domains = removed
+            .iter()
+            .map(|route| route.domain.clone())
+            .collect::<Vec<_>>();
+        record.apply(&[], &domains)?;
+        Ok(removed)
+    })
+}
+
+async fn unregister(client: &mut Client, route: &DesiredRoute) -> Result<(), GatewayClientError> {
+    let owner = Owner::new(EFFIGY_TOOL, &route.project);
+    match client.unregister(&route.domain, &owner).await {
+        // A different tool or checkout has already replaced the live route.
+        Ok(_) | Err(barge_gateway::Error::Conflict { .. }) => Ok(()),
+        Err(error) if gateway_absent(&error) => Ok(()),
+        Err(error) => Err(GatewayClientError::new(
+            "withdraw a machine gateway route",
+            format!("`{}`: {error}", route.domain),
+        )),
+    }
 }

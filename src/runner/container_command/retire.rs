@@ -9,12 +9,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::runner::gateway_client::{
+    deregister_routes_sync,
+    desired::load_desired_routes,
+    paths::{active_home, active_paths},
+};
 use effigy_catalog::volumes::{parse_listed_resource_names, DockerCommand};
 use effigy_containers::{
     retire_report, FailedResource, GatewayRelease, KeptResource, OwnedResource, ResourceKind,
     RetireOutcome,
 };
-use effigy_gateway::registration::withdraw_owned_routes;
 
 use super::barge_lifecycle;
 use super::data::maybe_confirm_destructive_container_action;
@@ -697,9 +701,16 @@ fn listing_command(kind: ResourceKind) -> DockerCommand {
 /// certificates are a cache keyed by domain: they stay for the next `up` and
 /// the gateway daemon prunes the ones no route names.
 pub(super) fn release_gateway(checkout: &str) -> Result<GatewayRelease, RunnerError> {
-    let path = super::gateway_registration::gateway_route_table_path()?;
-    let removed = withdraw_owned_routes(&path, checkout)
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
+    let home = active_home(None)?;
+    let domains = load_desired_routes(&home)?
+        .into_iter()
+        .filter(|route| route.project == checkout)
+        .map(|route| route.domain)
+        .collect::<Vec<_>>();
+    if domains.is_empty() {
+        return Ok(GatewayRelease::default());
+    }
+    let removed = deregister_routes_sync(&active_paths(None)?, &home, checkout, &domains)?;
     Ok(GatewayRelease {
         routes: removed.into_iter().map(|route| route.domain).collect(),
     })
@@ -765,7 +776,7 @@ fn observation_cwd(checkout: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use effigy_gateway::endpoint_store::EndpointStore;
+    use crate::runner::gateway_client::desired::{upsert_desired_routes, DesiredRoute};
 
     #[test]
     fn retirement_removes_only_selected_project_secret_directories_even_after_manifest_removal() {
@@ -1049,8 +1060,12 @@ mod tests {
     fn retirement_releases_the_checkouts_routes_only() {
         let temp = tempfile::tempdir().expect("temporary fixture root");
         let gateway_home = temp.path().join("gateway");
-        std::fs::create_dir_all(&gateway_home).expect("gateway home");
-        let _gateway = crate::runner::gateway_command::set_test_gateway_home(&gateway_home);
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&gateway_home)
+            .expect("gateway home");
+        let _gateway = crate::runner::gateway_client::paths::set_test_gateway_home(&gateway_home);
         let effigy_home = temp.path().join("effigy");
         std::fs::create_dir_all(&effigy_home).expect("isolated effigy home");
         let checkout = temp.path().join("worker");
@@ -1060,57 +1075,28 @@ mod tests {
         std::fs::create_dir(&other_checkout).expect("other checkout");
 
         effigy_containers::with_test_effigy_home(&effigy_home, || {
-            let path = super::super::gateway_registration::gateway_route_table_path()
-                .expect("route table path");
+            let path = &gateway_home;
             for (domain, project) in [
                 ("dormant.test", checkout_label.clone()),
                 ("other.test", other_checkout.display().to_string()),
             ] {
-                effigy_gateway::registration::register_route(
-                    &path,
-                    &effigy_gateway::registration::RouteRegistration {
-                        domain: domain.to_owned(),
+                upsert_desired_routes(
+                    path,
+                    &[DesiredRoute {
                         target: Some("127.0.0.1:19900".to_owned()),
-                        dns_ip: None,
-                        tcp_port: None,
-                        tcp_target: None,
-                        tls: false,
-                        project_path: project,
-                        source: effigy_gateway::routes::RouteSource::Container,
-                    },
+                        ..DesiredRoute::new(domain, &project, "container")
+                    }],
                 )
                 .expect("register route");
-            }
-
-            let certs = crate::runner::gateway_command::gateway_dir()
-                .expect("gateway directory")
-                .join("certs");
-            std::fs::create_dir_all(&certs).expect("certs directory");
-            for domain in ["dormant.test", "other.test"] {
-                std::fs::write(certs.join(format!("{domain}.pem")), "cert").expect("cert file");
-                std::fs::write(certs.join(format!("{domain}-key.pem")), "key").expect("key file");
             }
 
             let release =
                 release_gateway(&checkout_label).expect("release the checkout's gateway state");
             assert_eq!(release.routes, vec!["dormant.test".to_owned()]);
-            for domain in ["dormant.test", "other.test"] {
-                assert!(
-                    certs.join(format!("{domain}.pem")).exists(),
-                    "a certificate is a cache and survives retirement"
-                );
-                assert!(certs.join(format!("{domain}-key.pem")).exists());
-            }
-
-            let snapshot = EndpointStore::for_routes(&path)
-                .snapshot()
-                .expect("endpoint store");
-            let domains = snapshot
-                .routes()
-                .expect("routes")
-                .all_routes()
+            let domains = load_desired_routes(path)
+                .expect("desired routes")
                 .into_iter()
-                .map(|route| route.domain.clone())
+                .map(|route| route.domain)
                 .collect::<Vec<_>>();
             assert_eq!(domains, vec!["other.test".to_owned()]);
         });

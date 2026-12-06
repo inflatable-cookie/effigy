@@ -636,39 +636,37 @@ fn append_scratch_diagnostics(diagnostics: &mut DoctorRuntimeDiagnostics) {
 /// without reading daemon logs. A missing or unreadable table simply yields
 /// no alias findings here.
 fn append_gateway_tcp_alias_diagnostics(diagnostics: &mut DoctorRuntimeDiagnostics) {
-    use effigy_gateway::routes::RouteTable;
-    use effigy_gateway::server::GatewayConfig;
+    use crate::runner::gateway_client::{
+        desired::{load_desired_routes, tcp_bind_conflicts, unbound_tcp_aliases},
+        paths::active_home,
+    };
 
-    let Ok(gateway_dir) = crate::runner::gateway_command::gateway_dir() else {
+    let Ok(routes) = active_home(None).and_then(|home| load_desired_routes(&home)) else {
         return;
     };
-    let route_table_path = GatewayConfig::standard(gateway_dir).route_table_path;
-    let Ok(route_table) = RouteTable::load(&route_table_path) else {
-        return;
-    };
-    for conflict in &crate::runner::gateway_command::gateway_tcp_bind_conflicts(&route_table) {
-        let routes = conflict
-            .routes
+    for ((ip, port), routes) in tcp_bind_conflicts(&routes) {
+        let routes = routes
             .iter()
             .map(|route| {
                 format!(
                     "`{}` -> {}",
                     route.domain,
-                    route.target.as_deref().unwrap_or("<missing>")
+                    route.tcp_target.as_deref().unwrap_or("<missing>")
                 )
             })
             .collect::<Vec<_>>()
             .join(", ");
         diagnostics.warnings.push(format!(
-            "gateway TCP bind {}:{} is claimed by aliases with different mapped-port fallbacks ({}); only one listener wins and the other alias hangs while its mapped port stays ready. Retry `effigy container up` for the environment that owns the alias.",
-            conflict.bind_ip, conflict.bind_port, routes,
+            "gateway TCP bind {ip}:{port} is claimed by aliases with different mapped-port fallbacks ({routes}); raw TCP listeners cannot dispatch by hostname. Retry `effigy container up` for the environment that owns the alias."
         ));
     }
-    diagnostics.warnings.extend(
-        crate::runner::gateway_command::render_gateway_tcp_alias_unbound_lines(
-            &crate::runner::gateway_command::gateway_tcp_alias_unbound_routes(&route_table),
-        ),
-    );
+    for (route, port) in unbound_tcp_aliases(&routes) {
+        let ip = route.dns_ip.unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+        diagnostics.warnings.push(format!(
+            "gateway TCP alias `{}` at {ip}:{port} has no usable mapped-port fallback. Retry `effigy container up` for its environment.",
+            route.domain
+        ));
+    }
 }
 
 /// Flag a stale colima SSH-agent forwarding socket for a running profile. A

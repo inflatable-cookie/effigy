@@ -19,13 +19,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::gateway_client::desired::ManagedListenerRouteOwner;
 use effigy_containers::{
     EffectiveContainerPolicy, EffectiveHostProcess, EffectiveManagedHostListener,
     HostProcessRestart, HostProcessSignal,
 };
-use effigy_gateway::identity::read_live_process_identity;
-use effigy_gateway::registration::deregister_managed_listener_route;
-use effigy_gateway::routes::{ManagedListenerRouteOwner, RouteTable};
 use nix::sys::signal::Signal;
 
 use super::error::RunnerError;
@@ -720,21 +718,18 @@ mod tests {
     }
 
     #[test]
-    fn host_process_listener_root_accepts_shared_gateway_and_checks_private_roots() {
-        use std::os::unix::fs::PermissionsExt;
+    fn host_process_listener_root_checks_private_permissions_and_symlinks() {
+        use super::super::gateway_client::paths::validate_private_root;
+        use std::os::unix::fs::{symlink, PermissionsExt};
 
-        let shared =
-            super::super::gateway_command::standard_gateway_dir().expect("shared gateway dir");
-        validate_listener_gateway_root(&shared).expect("shared gateway is not a private root");
-
-        let loose = tempfile::tempdir().expect("fixture dir");
-        let loose_root = loose.path().canonicalize().expect("canonical fixture");
-        fs::set_permissions(&loose_root, fs::Permissions::from_mode(0o755))
+        let fixture = effigy_test_support::Fixture::short_home("gw-perms").expect("fixture dir");
+        validate_private_root(fixture.path()).expect("owner-only directory");
+        let link = fixture.path().join("link");
+        symlink(fixture.path(), &link).expect("symlink to fixture");
+        assert!(validate_private_root(&link).is_err());
+        fs::set_permissions(fixture.path(), fs::Permissions::from_mode(0o755))
             .expect("loosen fixture");
-        assert!(
-            validate_listener_gateway_root(&loose_root).is_err(),
-            "a non-shared root must still pass private-root validation"
-        );
+        assert!(validate_private_root(fixture.path()).is_err());
     }
 
     #[test]
@@ -1752,7 +1747,7 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
         domain: &str,
         name: &str,
     ) -> (
-        super::super::gateway_command::TestGatewayHomeGuard,
+        super::super::gateway_client::paths::TestGatewayHomeGuard,
         EffectiveContainerPolicy,
     ) {
         listener_policy_running(checkout, domain, name, LISTENER_CHILD, 30)
@@ -1762,22 +1757,25 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
     /// private root requires. The supervisor is a separate process, so it
     /// cannot see this thread's test gateway home and re-checks the recorded
     /// root as a private root.
+    use super::super::gateway_client::{
+        deregister_routes_sync,
+        desired::{load_desired_routes, upsert_desired_routes, DesiredRoute},
+        paths::{active_home, active_paths},
+    };
+
     fn listener_gateway_home(
         checkout: &Path,
         name: &str,
-    ) -> super::super::gateway_command::TestGatewayHomeGuard {
+    ) -> super::super::gateway_client::paths::TestGatewayHomeGuard {
         let gateway_home = checkout
             .parent()
             .expect("fixture root")
             .join(format!("gateway-{name}"));
-        let gateway_dir = gateway_home.join(".effigy/gateway");
-        fs::create_dir_all(&gateway_dir).expect("gateway state directory");
+        fs::create_dir_all(&gateway_home).expect("gateway home");
         use std::os::unix::fs::PermissionsExt;
-        for directory in [gateway_home.join(".effigy"), gateway_dir] {
-            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-                .expect("private gateway permissions");
-        }
-        super::super::gateway_command::set_test_gateway_home(&gateway_home)
+        fs::set_permissions(&gateway_home, fs::Permissions::from_mode(0o700))
+            .expect("private gateway permissions");
+        super::super::gateway_client::paths::set_test_gateway_home(&gateway_home)
     }
 
     /// [`listener_policy`] with the listener's own child and declared readiness
@@ -1789,7 +1787,7 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
         child: &str,
         timeout_secs: u64,
     ) -> (
-        super::super::gateway_command::TestGatewayHomeGuard,
+        super::super::gateway_client::paths::TestGatewayHomeGuard,
         EffectiveContainerPolicy,
     ) {
         let guard = listener_gateway_home(checkout, name);
@@ -1821,10 +1819,8 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
             .unwrap_or_else(|| panic!("listener state {} is unavailable", path.display()))
     }
 
-    fn route_table_path() -> PathBuf {
-        super::super::gateway_command::standard_gateway_dir()
-            .expect("test gateway dir")
-            .join("routes.json")
+    fn route_home() -> PathBuf {
+        active_home(None).expect("test gateway home")
     }
 
     /// The owner of `domain`'s published route, waiting for it to appear: a
@@ -1835,10 +1831,11 @@ http.server.HTTPServer((host, int(port)), Handler).serve_forever()
         let deadline =
             Instant::now() + effigy_test_support::load_scaled_guard(Duration::from_secs(10));
         loop {
-            if let Some(owner) = RouteTable::load(&route_table_path())
+            if let Some(owner) = load_desired_routes(&route_home())
                 .expect("route table")
-                .lookup(domain)
-                .and_then(|route| route.managed_listener.clone())
+                .iter()
+                .find(|route| route.domain == domain)
+                .and_then(|route| route.listener_owner())
             {
                 return owner;
             }
@@ -2036,27 +2033,12 @@ while True:
     /// A route the container's own verified registration published earlier in
     /// the same activation: the store entry a failing host listener must
     /// leave alone.
-    fn container_route(domain: &str, target: &str) -> effigy_gateway::routes::Route {
-        effigy_gateway::routes::Route {
-            domain: domain.to_owned(),
-            target: Some(target.to_owned()),
-            dns_ip: None,
-            tcp_port: None,
-            tcp_target: None,
-            source: effigy_gateway::routes::RouteSource::Container,
-            project: "fixture".to_owned(),
-            managed_listener: None,
-            tls: false,
-            registered: time::OffsetDateTime::now_utc(),
-        }
+    fn container_route(domain: &str, target: &str) -> DesiredRoute {
+        DesiredRoute::http(domain, target, "fixture", "container")
     }
 
     fn publish_container_route(domain: &str, target: &str) {
-        effigy_gateway::endpoint_store::EndpointStore::for_routes(&route_table_path())
-            .routes(|table| {
-                table.upsert(container_route(domain, target));
-                Ok::<_, effigy_gateway::GatewayError>(())
-            })
+        upsert_desired_routes(&route_home(), &[container_route(domain, target)])
             .expect("the container's verified route is published");
     }
 
@@ -2111,21 +2093,25 @@ while True:
             "the refusal carries the child's output tail: {refusal}"
         );
 
-        let table = RouteTable::load(&route_table_path()).expect("route table");
+        let table = load_desired_routes(&route_home()).expect("route table");
         let container = table
-            .lookup("web.test")
+            .iter()
+            .find(|route| route.domain == "web.test")
             .expect("the container's verified route stays published");
         assert_eq!(container.target.as_deref(), Some("127.0.0.1:18080"));
-        assert_eq!(
-            container.source,
-            effigy_gateway::routes::RouteSource::Container
-        );
+        assert_eq!(container.source, "container");
         assert!(
-            table.lookup("api.test").is_some(),
+            table
+                .iter()
+                .find(|route| route.domain == "api.test")
+                .is_some(),
             "the ready listener keeps its route"
         );
         assert!(
-            table.lookup("front.test").is_none(),
+            table
+                .iter()
+                .find(|route| route.domain == "front.test")
+                .is_none(),
             "the failing listener's route is absent"
         );
 
@@ -2153,9 +2139,10 @@ while True:
             super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
                 .expect("the failing listener is reported");
         assert_eq!(failed.failures.len(), 1, "{failed:?}");
-        assert!(RouteTable::load(&route_table_path())
+        assert!(load_desired_routes(&route_home())
             .expect("route table")
-            .lookup(domain)
+            .iter()
+            .find(|route| route.domain == domain)
             .is_none());
 
         // The listener's own child now answers the declared status.
@@ -2167,20 +2154,20 @@ while True:
         assert_eq!(retried.failures.len(), 0, "{retried:?}");
         assert_eq!(retried.ready.len(), 1);
 
-        let table = RouteTable::load(&route_table_path()).expect("route table");
+        let table = load_desired_routes(&route_home()).expect("route table");
         assert!(
-            table.lookup(domain).is_some(),
+            table.iter().find(|route| route.domain == domain).is_some(),
             "the recovered listener registers its own route"
         );
         let container = table
-            .lookup("web.test")
+            .iter()
+            .find(|route| route.domain == "web.test")
             .expect("the container's verified route is still published");
         assert_eq!(container.target.as_deref(), Some("127.0.0.1:18080"));
         assert_eq!(
             table
-                .routes
-                .values()
-                .filter(|route| route.source == effigy_gateway::routes::RouteSource::Container)
+                .iter()
+                .filter(|route| route.source == "container")
                 .count(),
             1,
             "one container route, not a duplicate: {table:?}"
@@ -2250,9 +2237,10 @@ while True:
             "the kernel refusal prevents the workload from executing"
         );
         assert!(
-            RouteTable::load(&route_table_path())
+            load_desired_routes(&route_home())
                 .expect("route table")
-                .lookup(domain)
+                .iter()
+                .find(|route| route.domain == domain)
                 .is_none(),
             "a refused generation never publishes its listener route"
         );
@@ -2306,9 +2294,10 @@ while True:
             report.failures[0]
         );
         assert!(
-            RouteTable::load(&route_table_path())
+            load_desired_routes(&route_home())
                 .expect("route table")
-                .lookup(domain)
+                .iter()
+                .find(|route| route.domain == domain)
                 .is_none(),
             "a listener that never opened its port has no route"
         );
@@ -2378,14 +2367,14 @@ while True:
             "{:?}",
             report.failures[1]
         );
-        let table = RouteTable::load(&route_table_path()).expect("route table");
+        let table = load_desired_routes(&route_home()).expect("route table");
         for domain in [
             "chain-a.host.test",
             "chain-b.host.test",
             "chain-c.host.test",
         ] {
             assert!(
-                table.lookup(domain).is_none(),
+                table.iter().find(|route| route.domain == domain).is_none(),
                 "{domain} must stay withheld: {table:?}"
             );
         }
@@ -2747,9 +2736,10 @@ while True:
             .to_string();
         assert!(failure.contains("owner gate"), "{failure}");
         assert!(
-            RouteTable::load(&route_table_path())
+            load_desired_routes(&route_home())
                 .unwrap()
-                .lookup(domain)
+                .iter()
+                .find(|route| route.domain == domain)
                 .is_none(),
             "a generation whose owner died before binding never publishes its route"
         );
@@ -2933,9 +2923,10 @@ while True:
         // Nothing withdrew the route: it outlived the supervisor that published
         // it, which is exactly the residue `down` has to clear.
         assert!(
-            RouteTable::load(&route_table_path())
+            load_desired_routes(&route_home())
                 .expect("route table")
-                .lookup(domain)
+                .iter()
+                .find(|route| route.domain == domain)
                 .is_some(),
             "a killed supervisor leaves its route behind"
         );
@@ -2943,9 +2934,10 @@ while True:
             super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
         assert!(report.complete(), "{report:?}");
         assert!(
-            RouteTable::load(&route_table_path())
+            load_desired_routes(&route_home())
                 .expect("route table")
-                .lookup(domain)
+                .iter()
+                .find(|route| route.domain == domain)
                 .is_none(),
             "down withdraws the dead supervisor's route: {report:?}"
         );
@@ -2979,9 +2971,10 @@ while True:
             super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
         assert!(report.complete(), "{report:?}");
         assert!(
-            RouteTable::load(&route_table_path())
+            load_desired_routes(&route_home())
                 .expect("route table")
-                .lookup(domain)
+                .iter()
+                .find(|route| route.domain == domain)
                 .is_none(),
             "down withdraws a live listener's route: {report:?}"
         );
@@ -3052,9 +3045,10 @@ while True:
             thread::sleep(Duration::from_millis(25));
         }
         assert!(
-            RouteTable::load(&route_table_path())
+            load_desired_routes(&route_home())
                 .expect("route table")
-                .lookup(domain)
+                .iter()
+                .find(|route| route.domain == domain)
                 .is_some(),
             "the route survives the run that published it"
         );
@@ -3077,9 +3071,10 @@ while True:
         let report =
             super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
         assert!(report.complete(), "{report:?}");
-        assert!(RouteTable::load(&route_table_path())
+        assert!(load_desired_routes(&route_home())
             .expect("route table")
-            .lookup(domain)
+            .iter()
+            .find(|route| route.domain == domain)
             .is_none());
     }
 
@@ -3094,9 +3089,10 @@ while True:
         super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
             .expect("the managed listener starts and publishes its route");
         let live = published_owner(domain);
-        let route = RouteTable::load(&route_table_path())
+        let route = load_desired_routes(&route_home())
             .expect("route table")
-            .lookup(domain)
+            .iter()
+            .find(|route| route.domain == domain)
             .cloned()
             .expect("published route");
         assert_eq!(
@@ -3104,23 +3100,18 @@ while True:
             fixture.checkout.display().to_string(),
             "the route's owner is the checkout path"
         );
-        effigy_gateway::registration::register_route(
-            &route_table_path(),
-            &effigy_gateway::registration::RouteRegistration {
-                domain: domain.to_owned(),
+        upsert_desired_routes(
+            &route_home(),
+            &[DesiredRoute {
                 target: Some("127.0.0.1:9".to_owned()),
-                dns_ip: None,
-                tcp_port: None,
-                tcp_target: None,
-                tls: false,
-                project_path: fixture.checkout.display().to_string(),
-                source: effigy_gateway::routes::RouteSource::Container,
-            },
+                ..DesiredRoute::new(domain, &fixture.checkout.display().to_string(), "container")
+            }],
         )
         .expect("the same checkout path replaces its own listener route");
-        let replaced = RouteTable::load(&route_table_path())
+        let replaced = load_desired_routes(&route_home())
             .expect("route table")
-            .lookup(domain)
+            .iter()
+            .find(|route| route.domain == domain)
             .cloned()
             .expect("route stays");
         assert!(replaced.managed_listener.is_none());
@@ -3130,22 +3121,29 @@ while True:
             super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
         assert!(report.complete(), "{report:?}");
         assert!(
-            RouteTable::load(&route_table_path())
+            load_desired_routes(&route_home())
                 .expect("route table")
-                .lookup(domain)
+                .iter()
+                .find(|route| route.domain == domain)
                 .is_some(),
             "the container environment's route is not the host-process stop's to remove"
         );
         // `down` from the container side removes it by path.
-        assert!(effigy_gateway::registration::deregister_route(
-            &route_table_path(),
-            domain,
-            &fixture.checkout.display().to_string(),
-        )
-        .unwrap());
-        assert!(RouteTable::load(&route_table_path())
+        assert_eq!(
+            deregister_routes_sync(
+                &active_paths(None).unwrap(),
+                &route_home(),
+                &fixture.checkout.to_string_lossy(),
+                &[domain.to_owned()],
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        assert!(load_desired_routes(&route_home())
             .expect("route table")
-            .lookup(domain)
+            .iter()
+            .find(|route| route.domain == domain)
             .is_none());
     }
 
@@ -3748,7 +3746,7 @@ while True:
         name: &str,
         processes: Vec<EffectiveHostProcess>,
     ) -> (
-        super::super::gateway_command::TestGatewayHomeGuard,
+        super::super::gateway_client::paths::TestGatewayHomeGuard,
         EffectiveContainerPolicy,
     ) {
         use std::os::unix::fs::PermissionsExt;
@@ -3756,13 +3754,10 @@ while True:
             .parent()
             .expect("fixture root")
             .join(format!("gateway-{name}"));
-        let gateway_dir = gateway_home.join(".effigy/gateway");
-        fs::create_dir_all(&gateway_dir).expect("gateway state directory");
-        for directory in [gateway_home.join(".effigy"), gateway_dir] {
-            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-                .expect("private gateway permissions");
-        }
-        let guard = super::super::gateway_command::set_test_gateway_home(&gateway_home);
+        fs::create_dir_all(&gateway_home).expect("gateway home");
+        fs::set_permissions(&gateway_home, fs::Permissions::from_mode(0o700))
+            .expect("private gateway permissions");
+        let guard = super::super::gateway_client::paths::set_test_gateway_home(&gateway_home);
         let mut policy = policy(checkout, processes);
         policy.project_name = format!("restart-{name}");
         (guard, policy)
@@ -4241,7 +4236,14 @@ while True:
         let fixture = fixture();
         let case = if preparation { "prepare" } else { "publish" };
         let prepare_failure = if preparation {
-            "os.chmod(os.environ[\"EFFIGY_FIXTURE_GATEWAY_ROOT\"], 0o755)\n"
+            r#"import signal
+gateway_root = os.environ["EFFIGY_FIXTURE_GATEWAY_ROOT"]
+def restore_root(*_):
+    os.chmod(gateway_root, 0o700)
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, restore_root)
+os.chmod(gateway_root, 0o755)
+"#
         } else {
             ""
         };
@@ -4251,10 +4253,7 @@ while True:
         let domain = format!("route-{case}.host.test");
         let (_gateway_home, mut policy) =
             listener_policy_running(&fixture.checkout, &domain, case, &child, 30);
-        let root = route_table_path()
-            .parent()
-            .expect("gateway root")
-            .to_path_buf();
+        let root = route_home();
         policy.host_processes[0].env.push((
             "EFFIGY_FIXTURE_GATEWAY_ROOT".to_owned(),
             root.display().to_string(),
@@ -4290,11 +4289,7 @@ while True:
                 .expect("competing listener address");
             let mut route = container_route(&domain, &target.to_string());
             route.project = foreign.display().to_string();
-            effigy_gateway::endpoint_store::EndpointStore::for_routes(&route_table_path())
-                .routes(|table| {
-                    table.upsert(route);
-                    Ok::<_, effigy_gateway::GatewayError>(())
-                })
+            upsert_desired_routes(&route_home(), &[route])
                 .expect("publish a live route owned by another checkout");
         }
         let report =

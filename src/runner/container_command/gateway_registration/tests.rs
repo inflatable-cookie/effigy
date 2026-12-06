@@ -216,29 +216,29 @@ fn running_colima_profile_with_refused_ssh_probe_is_classified_unreachable() {
         &policy
     ));
 }
+use crate::runner::gateway_client::{
+    deregister_routes_sync,
+    desired::{upsert_desired_routes, ManagedListenerRouteOwner},
+    paths::set_test_gateway_home,
+    tests::{gateway_state, RunningHost},
+};
 #[cfg(test)]
 use effigy_containers::exec::{ContainerExecError, RunningComposeContainer};
 use effigy_containers::{EffectiveComposeSource, EffectiveServiceAlias, SharedServiceBinding};
-use effigy_gateway::routes::RouteTable;
 use effigy_manifest::{
     ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
     ManifestContainerStartup,
 };
+use std::path::PathBuf;
 
 fn with_test_home<T>(name: &str, op: impl FnOnce() -> T) -> T {
-    let temp_home = std::env::temp_dir().join(format!(
-        "effigy-gateway-registration-home-{name}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&temp_home).expect("mkdir temp home");
-    let home = crate::runner::gateway_command::set_test_gateway_home(&temp_home);
-    let result = op();
-    drop(home);
-    let _ = std::fs::remove_dir_all(&temp_home);
-    result
+    let home = effigy_test_support::Fixture::short_home(name).expect("fixture gateway home");
+    let _guard = set_test_gateway_home(home.path());
+    op()
+}
+
+fn gateway_home() -> PathBuf {
+    active_home(None).expect("gateway home")
 }
 
 fn dns_route(domain: &str) -> effigy_containers::EffectiveDnsRoute {
@@ -504,46 +504,48 @@ fn a_service_route_reads_that_services_own_published_port() {
 
 #[test]
 fn register_and_deregister_gateway_route_roundtrip() {
-    let dir = std::env::temp_dir().join(format!(
-        "effigy-gateway-registration-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir tempdir");
-    let route_table_path = dir.join("routes.json");
-    let repo_root = dir.join("repo");
-    std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+    let root = gateway_state("gr");
+    let _home = set_test_gateway_home(root.path());
+    let host = RunningHost::spawn(root.path());
+    host.wait_until_ready();
+    let repo_root = root.path().join("repo");
+    std::fs::create_dir(&repo_root).expect("mkdir repo");
     let policy = test_policy();
     let rows = published_rows(&policy, &[(8080, 80)], None);
-    let routes = resolve_gateway_routes_against_rows(&repo_root, &policy, &rows)
+    let mut routes = resolve_gateway_routes_against_rows(&repo_root, &policy, &rows)
         .expect("routes")
         .expect("published");
-    let route = routes.first().expect("some route");
 
-    let mut certificates = Vec::new();
-    reconcile_gateway_routes_with_tls(&route_table_path, &repo_root, &routes, &mut |domain| {
-        certificates.push(domain.to_owned());
-        Ok(())
-    })
-    .expect("register");
-    assert_eq!(certificates, ["clientname.test"]);
-    let table = RouteTable::load(&route_table_path).expect("load registered route table");
-    let registered = table.lookup("clientname.test").expect("registered route");
+    reconcile_gateway_routes(root.path(), &repo_root, &mut routes).expect("register");
+    assert_eq!(routes[0].tls_exposure, Some(TlsRouteExposure::Verified));
+    let desired = load_desired_routes(root.path()).unwrap();
+    let registered = lookup_route(&desired, "clientname.test").expect("registered route");
     assert_eq!(registered.target.as_deref(), Some("127.0.0.1:8080"));
     assert!(registered.tls);
 
-    // Withdrawal is by checkout path, so it finds the route the write recorded.
-    let removed = effigy_gateway::registration::withdraw_owned_routes(
-        &route_table_path,
-        &repo_root.display().to_string(),
+    let paths = active_paths(None).unwrap();
+    let live = list_routes_sync(&paths).unwrap().unwrap();
+    assert!(registered_gateway_routes_match_project(
+        &desired,
+        &repo_root,
+        &routes,
+        Some(&live)
+    ));
+    let domains = ["clientname.test".to_owned()];
+    let project = repo_root.to_string_lossy();
+    deregister_routes_sync(&paths, root.path(), &project, &domains).expect("withdraw live");
+    assert!(list_routes_sync(&paths).unwrap().unwrap().is_empty());
+    reconcile_gateway_routes(root.path(), &repo_root, &mut routes).expect("register again");
+    drop(host);
+    let removed = deregister_routes_sync(
+        &paths,
+        root.path(),
+        &repo_root.to_string_lossy(),
+        &["clientname.test".to_owned()],
     )
-    .expect("deregister");
+    .expect("withdraw while the host is stopped");
     assert_eq!(removed.len(), routes.len());
-    let table = RouteTable::load(&route_table_path).expect("load deregistered route table");
-    assert!(table.lookup("clientname.test").is_none());
-    let _ = route;
+    assert!(load_desired_routes(root.path()).unwrap().is_empty());
 }
 
 /// `down` withdraws every route this checkout's path owns: a domain the
@@ -558,28 +560,23 @@ fn down_withdraws_every_route_the_checkout_path_owns() {
         let other = root.path().join("other");
         std::fs::create_dir_all(&checkout).expect("checkout directory");
         std::fs::create_dir_all(&other).expect("other checkout directory");
-        let path = gateway_route_table_path().expect("route table path");
+        let path = gateway_home();
         for (domain, project) in [
             ("renamed.test", checkout.display().to_string()),
             ("current.test", checkout.display().to_string()),
             ("other.test", other.display().to_string()),
         ] {
-            register_route(
+            upsert_desired_routes(
                 &path,
-                &RouteRegistration {
-                    domain: domain.to_owned(),
+                &[DesiredRoute {
                     target: Some("127.0.0.1:18801".to_owned()),
-                    dns_ip: None,
-                    tcp_port: None,
-                    tcp_target: None,
                     tls: true,
-                    project_path: project,
-                    source: RouteSource::Container,
-                },
+                    ..DesiredRoute::new(domain, &project, "container")
+                }],
             )
             .expect("register route");
         }
-        let certs = gateway_dir().expect("gateway directory").join("certs");
+        let certs = gateway_home().join("certs");
         std::fs::create_dir_all(&certs).expect("certs directory");
         for domain in ["renamed.test", "current.test"] {
             std::fs::write(certs.join(format!("{domain}.pem")), "cert").expect("cert file");
@@ -596,11 +593,20 @@ fn down_withdraws_every_route_the_checkout_path_owns() {
             ["current.test", "renamed.test"],
             "withdrawal is by checkout path, not by the current manifest"
         );
-        let table = RouteTable::load(&path).expect("route table");
-        assert!(table.lookup("renamed.test").is_none());
-        assert!(table.lookup("current.test").is_none());
+        let table = load_desired_routes(&path).expect("route table");
+        assert!(table
+            .iter()
+            .find(|route| route.domain == "renamed.test")
+            .is_none());
+        assert!(table
+            .iter()
+            .find(|route| route.domain == "current.test")
+            .is_none());
         assert!(
-            table.lookup("other.test").is_some(),
+            table
+                .iter()
+                .find(|route| route.domain == "other.test")
+                .is_some(),
             "another checkout keeps its route"
         );
         for domain in ["renamed.test", "current.test"] {
@@ -639,27 +645,20 @@ fn registered_gateway_routes_match_project_requires_exact_project_owned_routes()
         .expect("published");
     let desired = desired_routes.first().expect("some route").clone();
 
-    let mut table = RouteTable::new();
-    table.upsert(effigy_gateway::routes::Route {
-        domain: desired.domain.clone(),
+    let original = DesiredRoute {
         target: desired.target.clone(),
         dns_ip: desired.dns_ip,
         tcp_port: desired.tcp_port,
         tcp_target: desired.tcp_target.clone(),
-        source: RouteSource::Container,
-        project: repo_root.display().to_string(),
         tls: desired.tls,
-        managed_listener: None,
-        registered: time::OffsetDateTime::now_utc(),
-    });
+        ..DesiredRoute::new(&desired.domain, &repo_root.to_string_lossy(), "container")
+    };
     assert!(registered_gateway_routes_match_project(
-        &table,
+        std::slice::from_ref(&original),
         &repo_root,
-        std::slice::from_ref(&desired)
-    )
-    .expect("registered routes should match"));
-
-    let original = table.lookup(&desired.domain).unwrap().clone();
+        std::slice::from_ref(&desired),
+        None,
+    ));
     for field in [
         "project",
         "source",
@@ -672,7 +671,7 @@ fn registered_gateway_routes_match_project_requires_exact_project_owned_routes()
         let mut changed = original.clone();
         match field {
             "project" => changed.project = other_repo_root.display().to_string(),
-            "source" => changed.source = RouteSource::Manual,
+            "source" => changed.source = "manual".to_owned(),
             "target" => changed.target = Some("127.0.0.1:1".into()),
             "dns_ip" => changed.dns_ip = Some(std::net::Ipv4Addr::LOCALHOST),
             "tcp_port" => changed.tcp_port = Some(5432),
@@ -680,14 +679,13 @@ fn registered_gateway_routes_match_project_requires_exact_project_owned_routes()
             "tls" => changed.tls = !changed.tls,
             _ => unreachable!(),
         }
-        table.upsert(changed);
         assert!(
             !registered_gateway_routes_match_project(
-                &table,
+                &[changed],
                 &repo_root,
-                std::slice::from_ref(&desired)
-            )
-            .expect("compare routes"),
+                std::slice::from_ref(&desired),
+                None,
+            ),
             "{field}"
         );
     }
@@ -703,26 +701,27 @@ fn prune_stale_container_routes_removes_old_domains_for_same_project() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).expect("mkdir tempdir");
-    let route_table_path = dir.join("routes.json");
+    let route_table_path = dir.clone();
     let repo_root = dir.join("repo");
     std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 
-    register_route(
+    upsert_desired_routes(
         &route_table_path,
-        &RouteRegistration {
-            domain: "db.legacy.test".to_owned(),
+        &[DesiredRoute {
             target: None,
             dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 7)),
             tcp_port: Some(3306),
             tcp_target: Some("127.0.0.1:21306".to_owned()),
-            tls: false,
-            project_path: repo_root.display().to_string(),
-            source: RouteSource::Container,
-        },
+            ..DesiredRoute::new(
+                "db.legacy.test",
+                &repo_root.display().to_string(),
+                "container",
+            )
+        }],
     )
     .expect("seed stale route");
 
-    let desired = vec![RegisteredGatewayRoute {
+    let mut desired = vec![RegisteredGatewayRoute {
         domain: "db.contact-patch.legacy.test".to_owned(),
         target: None,
         dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 7)),
@@ -734,13 +733,17 @@ fn prune_stale_container_routes_removes_old_domains_for_same_project() {
         external_target: false,
     }];
 
-    reconcile_gateway_routes(&route_table_path, &repo_root, &desired)
+    reconcile_gateway_routes(&route_table_path, &repo_root, &mut desired)
         .expect("the write prunes the stale route");
 
-    let table = RouteTable::load(&route_table_path).expect("load pruned route table");
-    assert!(table.lookup("db.legacy.test").is_none());
+    let table = load_desired_routes(&route_table_path).expect("load pruned route table");
+    assert!(table
+        .iter()
+        .find(|route| route.domain == "db.legacy.test")
+        .is_none());
     let current = table
-        .lookup("db.contact-patch.legacy.test")
+        .iter()
+        .find(|route| route.domain == "db.contact-patch.legacy.test")
         .expect("replacement route persists");
     assert_eq!(current.project, repo_root.display().to_string());
     assert_eq!(current.tcp_target.as_deref(), Some("127.0.0.1:21306"));
@@ -921,7 +924,7 @@ fn gateway_readiness_reports_a_blocked_poll_then_the_ready_one() {
 #[test]
 fn route_registration_reports_its_post_poll_stages() {
     with_test_home("post-poll-stages", || {
-        let route_table_path = gateway_route_table_path().expect("route table path");
+        let route_table_path = gateway_home();
         std::fs::create_dir_all(route_table_path.parent().expect("route table parent"))
             .expect("mkdir route table parent");
         let checkout = tempfile::tempdir().expect("checkout");
@@ -937,30 +940,22 @@ fn route_registration_reports_its_post_poll_stages() {
             )),
         ];
         let mut observed = Vec::new();
-        let mut certificates = Vec::new();
-        let routes = finish_gateway_route_registration_with_tls(
+        let routes = finish_gateway_route_registration(
             &policy.repo_root,
             &policy,
             None,
             &rows,
             &mut |wait| observed.push(described(wait)),
-            &mut |domain| {
-                certificates.push(domain.to_owned());
-                Ok(())
-            },
-            &mut |_| Ok(TlsReloadAck::Ready),
-            &mut |_, _| Ok(()),
         )
         .expect("published ports register their declared routes");
         assert!(registered_gateway_routes_match_project(
-            &RouteTable::load(&route_table_path).expect("persisted routes"),
+            &load_desired_routes(&route_table_path).expect("persisted routes"),
             &policy.repo_root,
-            &routes
-        )
-        .expect("owned exact routes"));
+            &routes,
+            None,
+        ));
         assert!(routes.iter().any(|route| route.domain == "clientname.test"
             && route.target.as_deref() == Some("127.0.0.1:8080")));
-        assert_eq!(certificates, ["clientname.test"]);
         assert_eq!(
             observed,
             vec![
@@ -1083,7 +1078,7 @@ fn gateway_readiness_reports_a_declared_service_exit() {
 fn uncertain_container_identity_refuses_before_any_route_is_published() {
     with_test_home("uncertain-identity", || {
         let policy = test_policy();
-        let route_table = gateway_route_table_path().expect("route table path");
+        let route_table = gateway_home();
         let error = wait_for_gateway_service_ports_ready_with(
             Path::new("/tmp/repo"),
             &policy,
@@ -1104,9 +1099,12 @@ fn uncertain_container_identity_refuses_before_any_route_is_published() {
             detail.contains("ownership changed or is unknown"),
             "the refusal names the identity it could not verify: {detail}"
         );
-        let table = RouteTable::load(&route_table).expect("route table");
+        let table = load_desired_routes(&route_table).expect("route table");
         assert!(
-            table.lookup("clientname.test").is_none(),
+            table
+                .iter()
+                .find(|route| route.domain == "clientname.test")
+                .is_none(),
             "an uncertain identity publishes no route: {table:?}"
         );
     });
@@ -1321,32 +1319,21 @@ fn a_new_checkout_takes_the_lowest_address_no_live_route_references() {
         let root = tempfile::tempdir().expect("fixture");
         let sibling = checkout_dir(root.path(), "sibling");
         let newcomer = checkout_dir(root.path(), "newcomer");
-        let table_path = gateway_route_table_path().expect("route path");
+        let table_path = gateway_home();
 
         // A live checkout's routes already answer for 127.1.0.1 and
         // 127.1.0.2, exactly as a parallel environment leaves the table.
-        EndpointStore::for_routes(&table_path)
-            .routes::<_, effigy_gateway::GatewayError>(|table| {
-                for (domain, ip, port, target) in [
-                    ("postgres.sibling.test", 1, 5432, "127.0.0.1:5432"),
-                    ("mysql.sibling.test", 2, 3306, "127.0.0.1:3306"),
-                ] {
-                    table.upsert(Route {
-                        domain: domain.to_owned(),
-                        target: None,
-                        dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, ip)),
-                        tcp_port: Some(port),
-                        tcp_target: Some(target.to_owned()),
-                        source: RouteSource::Container,
-                        project: sibling.display().to_string(),
-                        managed_listener: None,
-                        tls: false,
-                        registered: time::OffsetDateTime::now_utc(),
-                    });
-                }
-                Ok(())
-            })
-            .expect("the sibling's routes are on record");
+        let routes = [
+            ("postgres.sibling.test", 1, 5432, "127.0.0.1:5432"),
+            ("mysql.sibling.test", 2, 3306, "127.0.0.1:3306"),
+        ]
+        .map(|(domain, ip, port, target)| DesiredRoute {
+            dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, ip)),
+            tcp_port: Some(port),
+            tcp_target: Some(target.to_owned()),
+            ..DesiredRoute::new(domain, &sibling.to_string_lossy(), "container")
+        });
+        upsert_desired_routes(&table_path, &routes).expect("the sibling's routes are on record");
 
         let address = checkout_loopback_ip(&newcomer, true)
             .expect("resolve")
@@ -1359,7 +1346,7 @@ fn a_new_checkout_takes_the_lowest_address_no_live_route_references() {
         reconcile_gateway_routes(
             &table_path,
             &newcomer,
-            &[alias_route(
+            &mut [alias_route(
                 "postgres.newcomer.test",
                 address,
                 5432,
@@ -1367,23 +1354,26 @@ fn a_new_checkout_takes_the_lowest_address_no_live_route_references() {
             )],
         )
         .expect("the newcomer registers its alias route");
-        let table = RouteTable::load(&table_path).expect("routes");
+        let table = load_desired_routes(&table_path).expect("routes");
         assert_eq!(
             table
-                .lookup("postgres.newcomer.test")
+                .iter()
+                .find(|route| route.domain == "postgres.newcomer.test")
                 .and_then(|route| route.dns_ip),
             Some(address)
         );
         assert_eq!(
             table
-                .lookup("postgres.sibling.test")
+                .iter()
+                .find(|route| route.domain == "postgres.sibling.test")
                 .and_then(|route| route.dns_ip),
             Some(std::net::Ipv4Addr::new(127, 1, 0, 1)),
             "the live sibling keeps its address"
         );
         assert_eq!(
             table
-                .lookup("mysql.sibling.test")
+                .iter()
+                .find(|route| route.domain == "mysql.sibling.test")
                 .and_then(|route| route.dns_ip),
             Some(std::net::Ipv4Addr::new(127, 1, 0, 2)),
             "the live sibling keeps its address"
@@ -1396,14 +1386,14 @@ fn a_registered_alias_route_is_where_the_next_up_reads_it() {
     with_test_home("loopback-route-record", || {
         let root = tempfile::tempdir().expect("fixture");
         let checkout = checkout_dir(root.path(), "checkout");
-        let table_path = gateway_route_table_path().expect("route path");
+        let table_path = gateway_home();
         let address = checkout_loopback_ip(&checkout, true)
             .expect("resolve")
             .expect("an address");
         reconcile_gateway_routes(
             &table_path,
             &checkout,
-            &[alias_route(
+            &mut [alias_route(
                 "postgres.app.test",
                 address,
                 5432,
@@ -1425,12 +1415,13 @@ fn a_registered_alias_route_is_where_the_next_up_reads_it() {
 
         // Removing the routes frees the address for the next checkout, with no
         // separate release step.
-        EndpointStore::for_routes(&table_path)
-            .routes::<_, effigy_gateway::GatewayError>(|table| {
-                table.deregister("postgres.app.test")?;
-                Ok(())
-            })
-            .expect("down removes the route");
+        deregister_routes_sync(
+            &active_paths(None).unwrap(),
+            &table_path,
+            &checkout.to_string_lossy(),
+            &["postgres.app.test".to_owned()],
+        )
+        .expect("down removes the route");
         assert_eq!(checkout_loopback_ip(&checkout, false).expect("read"), None);
         assert_eq!(
             checkout_loopback_ip(&checkout, true).expect("reclaim"),
@@ -1669,51 +1660,49 @@ fn deregister_gateway_routes_removes_service_alias_domains_by_path() {
             2525,
             2525,
         )];
-        let route_table_path = gateway_route_table_path().expect("route table path");
+        let route_table_path = gateway_home();
         let checkout = tempfile::tempdir().expect("checkout");
         let project_path = checkout.path().display().to_string();
         policy.repo_root = PathBuf::from(&project_path);
         std::fs::create_dir_all(route_table_path.parent().expect("route table parent"))
             .expect("mkdir route table parent");
-        register_route(
+        upsert_desired_routes(
             &route_table_path,
-            &RouteRegistration {
-                domain: "clientname.test".to_owned(),
+            &[DesiredRoute {
                 target: Some("127.0.0.1:8080".to_owned()),
-                dns_ip: None,
-                tcp_port: None,
-                tcp_target: None,
                 tls: true,
-                project_path: project_path.clone(),
-                source: RouteSource::Container,
-            },
+                ..DesiredRoute::new("clientname.test", &project_path, "container")
+            }],
         )
         .expect("seed http route");
         for (domain, tcp_port, target_port) in [
             ("postgres.clientname.test", 5432, "127.0.0.1:15432"),
             ("memcached.clientname.test", 2525, "127.0.0.1:2525"),
         ] {
-            register_route(
+            upsert_desired_routes(
                 &route_table_path,
-                &RouteRegistration {
-                    domain: domain.to_owned(),
+                &[DesiredRoute {
                     target: None,
                     dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 1)),
                     tcp_port: Some(tcp_port),
                     tcp_target: Some(target_port.to_owned()),
-                    tls: false,
-                    project_path: project_path.clone(),
-                    source: RouteSource::Container,
-                },
+                    ..DesiredRoute::new(domain, &project_path, "container")
+                }],
             )
             .expect("seed route");
         }
 
         let removed = deregister_gateway_routes_for_container(&policy).expect("deregister routes");
-        let table = RouteTable::load(&route_table_path).expect("load route table");
+        let table = load_desired_routes(&route_table_path).expect("load route table");
 
-        assert!(table.lookup("postgres.clientname.test").is_none());
-        assert!(table.lookup("memcached.clientname.test").is_none());
+        assert!(table
+            .iter()
+            .find(|route| route.domain == "postgres.clientname.test")
+            .is_none());
+        assert!(table
+            .iter()
+            .find(|route| route.domain == "memcached.clientname.test")
+            .is_none());
         assert!(removed.contains(&"postgres.clientname.test".to_owned()));
         assert!(removed.contains(&"memcached.clientname.test".to_owned()));
     });
@@ -1737,27 +1726,25 @@ fn foreign_teardown_preserves_tls_material_and_tcp_alias() {
             std::fs::write(private.join("commondir"), "../..\n").unwrap();
             paths.push(checkout);
         }
-        let route_table_path = gateway_route_table_path().unwrap();
+        let route_table_path = gateway_home();
         for (domain, tls, tcp_port) in [
             ("clientname.test", true, None),
             ("postgres.clientname.test", false, Some(5432)),
         ] {
-            register_route(
+            upsert_desired_routes(
                 &route_table_path,
-                &RouteRegistration {
-                    domain: domain.to_owned(),
+                &[DesiredRoute {
                     target: (!domain.starts_with("postgres")).then(|| "127.0.0.1:8100".to_owned()),
                     dns_ip: tcp_port.map(|_| std::net::Ipv4Addr::new(127, 1, 0, 1)),
                     tcp_port,
                     tcp_target: tcp_port.map(|_| "127.0.0.1:8132".to_owned()),
                     tls,
-                    project_path: paths[0].display().to_string(),
-                    source: RouteSource::Container,
-                },
+                    ..DesiredRoute::new(domain, &paths[0].to_string_lossy(), "container")
+                }],
             )
             .unwrap();
         }
-        let certs = gateway_dir().unwrap().join("certs");
+        let certs = gateway_home().join("certs");
         std::fs::create_dir_all(&certs).unwrap();
         let cert = certs.join("clientname.test.pem");
         let key = certs.join("clientname.test-key.pem");
@@ -1769,14 +1756,14 @@ fn foreign_teardown_preserves_tls_material_and_tcp_alias() {
         assert!(deregister_gateway_routes_for_container(&policy)
             .unwrap()
             .is_empty());
-        let table = RouteTable::load(&route_table_path).unwrap();
+        let table = load_desired_routes(&route_table_path).unwrap();
         assert_eq!(table.len(), 2);
         assert!(cert.exists() && key.exists());
 
         policy.repo_root = paths[0].clone();
         let removed = deregister_gateway_routes_for_container(&policy).unwrap();
         assert_eq!(removed.len(), 2);
-        assert!(RouteTable::load(&route_table_path).unwrap().is_empty());
+        assert!(load_desired_routes(&route_table_path).unwrap().is_empty());
         assert!(
             cert.exists() && key.exists(),
             "a certificate is a cache keyed by domain and survives withdrawal"
@@ -1787,12 +1774,10 @@ fn foreign_teardown_preserves_tls_material_and_tcp_alias() {
 #[test]
 fn container_down_removes_the_checkouts_listener_route_and_the_next_up_takes_the_domain() {
     with_test_home("container-down-after-handover", || {
-        use effigy_gateway::routes::ManagedListenerRouteOwner;
-
         let root = tempfile::tempdir().unwrap();
         let checkout = root.path().join("primary");
         std::fs::create_dir_all(&checkout).unwrap();
-        let table_path = gateway_route_table_path().unwrap();
+        let table_path = gateway_home();
         let route = |domain: &str| RegisteredGatewayRoute {
             domain: domain.to_owned(),
             target: Some("127.0.0.1:8100".to_owned()),
@@ -1809,7 +1794,7 @@ fn container_down_removes_the_checkouts_listener_route_and_the_next_up_takes_the
 
         // The container publishes `clientname.test`, then hybrid mode hands the
         // route to a managed listener while the container keeps running.
-        reconcile_gateway_routes(&table_path, &checkout, &[route("clientname.test")]).unwrap();
+        reconcile_gateway_routes(&table_path, &checkout, &mut [route("clientname.test")]).unwrap();
         let owner = ManagedListenerRouteOwner {
             owner: "main|web|test|app".to_owned(),
             runtime_generation: "runtime-1".to_owned(),
@@ -1818,15 +1803,16 @@ fn container_down_removes_the_checkouts_listener_route_and_the_next_up_takes_the
             route_tls: false,
         };
         // Seed a previously committed generation; this test exercises teardown.
-        effigy_gateway::endpoint_store::EndpointStore::for_routes(&table_path)
-            .routes::<_, effigy_gateway::GatewayError>(|table| {
-                let mut route = table.lookup("clientname.test").unwrap().clone();
-                route.target = Some(owner.address.clone());
-                route.source = RouteSource::Task;
-                route.managed_listener = Some(owner);
-                table.upsert(route);
-                Ok(())
-            })
+        let managed = DesiredRoute {
+            managed_listener: Some(serde_json::json!(owner)),
+            ..DesiredRoute::http(
+                "clientname.test",
+                &owner.address,
+                &checkout.to_string_lossy(),
+                "task",
+            )
+        };
+        upsert_desired_routes(&table_path, &[managed])
             .expect("previously committed successor fixture");
 
         // `container down` removes the checkout's routes by path, listener
@@ -1835,13 +1821,16 @@ fn container_down_removes_the_checkouts_listener_route_and_the_next_up_takes_the
             deregister_gateway_routes_for_container(&policy).unwrap(),
             ["clientname.test"]
         );
-        assert!(RouteTable::load(&table_path).unwrap().is_empty());
+        assert!(load_desired_routes(&table_path).unwrap().is_empty());
 
         // Starting the container again takes the domain at once.
-        reconcile_gateway_routes(&table_path, &checkout, &[route("clientname.test")]).unwrap();
-        let back = RouteTable::load(&table_path).unwrap();
-        let restored = back.lookup("clientname.test").unwrap();
-        assert_eq!(restored.source, RouteSource::Container);
+        reconcile_gateway_routes(&table_path, &checkout, &mut [route("clientname.test")]).unwrap();
+        let back = load_desired_routes(&table_path).unwrap();
+        let restored = back
+            .iter()
+            .find(|route| route.domain == "clientname.test")
+            .unwrap();
+        assert_eq!(restored.source, "container");
         assert!(restored.managed_listener.is_none());
     });
 }
@@ -1864,7 +1853,7 @@ fn two_live_worktrees_cannot_register_one_fixed_domain() {
             std::fs::write(private.join("commondir"), "../..\n").unwrap();
             paths.push(checkout);
         }
-        let table_path = gateway_route_table_path().unwrap();
+        let table_path = gateway_home();
         // The first checkout still serves the domain, so its claim is live.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let live = listener.local_addr().unwrap().to_string();
@@ -1879,33 +1868,47 @@ fn two_live_worktrees_cannot_register_one_fixed_domain() {
             service: Some("web".to_owned()),
             external_target: false,
         };
-        reconcile_gateway_routes(&table_path, &paths[0], &[route("app.test")]).unwrap();
-        let error = reconcile_gateway_routes(&table_path, &paths[1], &[route("app.test")])
+        reconcile_gateway_routes(&table_path, &paths[0], &mut [route("app.test")]).unwrap();
+        let error = reconcile_gateway_routes(&table_path, &paths[1], &mut [route("app.test")])
             .expect_err("live sibling domain must remain owned");
         assert!(error.to_string().contains("app.test"));
         assert!(
-            error.to_string().contains(&paths[0].display().to_string()),
+            error
+                .to_string()
+                .contains(paths[0].to_string_lossy().as_ref()),
             "the refusal names the owning checkout: {error}"
         );
         let other_target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut different_target = route("app.test");
         different_target.target = Some(other_target.local_addr().unwrap().to_string());
-        let error = reconcile_gateway_routes(&table_path, &paths[1], &[different_target])
+        let error = reconcile_gateway_routes(&table_path, &paths[1], &mut [different_target])
             .expect_err("a different target cannot adopt a live sibling domain");
-        assert!(error.to_string().contains(&paths[0].display().to_string()));
-        let first = RouteTable::load(&table_path).unwrap();
+        assert!(error
+            .to_string()
+            .contains(paths[0].to_string_lossy().as_ref()));
+        let first = load_desired_routes(&table_path).unwrap();
         assert_eq!(
-            first.lookup("app.test").unwrap().project,
+            first
+                .iter()
+                .find(|route| route.domain == "app.test")
+                .unwrap()
+                .project,
             paths[0].display().to_string()
         );
-        reconcile_gateway_routes(&table_path, &paths[1], &[route("app-wsecond.test")]).unwrap();
-        let both = RouteTable::load(&table_path).unwrap();
+        reconcile_gateway_routes(&table_path, &paths[1], &mut [route("app-wsecond.test")]).unwrap();
+        let both = load_desired_routes(&table_path).unwrap();
         assert_eq!(
-            both.lookup("app.test").unwrap().project,
+            both.iter()
+                .find(|route| route.domain == "app.test")
+                .unwrap()
+                .project,
             paths[0].display().to_string()
         );
         assert_eq!(
-            both.lookup("app-wsecond.test").unwrap().project,
+            both.iter()
+                .find(|route| route.domain == "app-wsecond.test")
+                .unwrap()
+                .project,
             paths[1].display().to_string()
         );
     });
@@ -1925,22 +1928,24 @@ fn stale_tcp_alias_can_be_reclaimed_without_live_listener_takeover() {
         )
         .unwrap();
         std::fs::write(private.join("commondir"), "../..\n").unwrap();
-        let path = gateway_route_table_path().unwrap();
-        register_route(
+        let path = gateway_home();
+        upsert_desired_routes(
             &path,
-            &RouteRegistration {
-                domain: "postgres.example.test".to_owned(),
+            &[DesiredRoute {
                 target: None,
                 dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 1)),
                 tcp_port: Some(5432),
                 tcp_target: Some("127.0.0.1:8132".to_owned()),
                 tls: true,
-                project_path: checkout.display().to_string(),
-                source: RouteSource::Container,
-            },
+                ..DesiredRoute::new(
+                    "postgres.example.test",
+                    &checkout.to_string_lossy(),
+                    "container",
+                )
+            }],
         )
         .unwrap();
-        let certs = gateway_dir().unwrap().join("certs");
+        let certs = gateway_home().join("certs");
         std::fs::create_dir_all(&certs).unwrap();
         let cert = certs.join("postgres.example.test.pem");
         let key = certs.join("postgres.example.test-key.pem");
@@ -1952,7 +1957,7 @@ fn stale_tcp_alias_can_be_reclaimed_without_live_listener_takeover() {
         reconcile_gateway_routes(
             &path,
             &checkout,
-            &[RegisteredGatewayRoute {
+            &mut [RegisteredGatewayRoute {
                 domain: "postgres.example.test".to_owned(),
                 target: None,
                 dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 1)),
@@ -1965,9 +1970,10 @@ fn stale_tcp_alias_can_be_reclaimed_without_live_listener_takeover() {
             }],
         )
         .unwrap();
-        let current = RouteTable::load(&path)
+        let current = load_desired_routes(&path)
             .unwrap()
-            .lookup("postgres.example.test")
+            .iter()
+            .find(|route| route.domain == "postgres.example.test")
             .unwrap()
             .clone();
         assert_eq!(current.tcp_target.as_deref(), Some("127.0.0.1:8232"));
@@ -1981,24 +1987,25 @@ fn stale_tcp_alias_can_be_reclaimed_without_live_listener_takeover() {
 #[test]
 fn rejects_tcp_alias_bind_tuple_collision_with_different_upstream() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let route_table_path = dir.path().join("routes.json");
+    let route_table_path = dir.path().to_owned();
     let repo_root = dir.path().join("repo");
     std::fs::create_dir_all(&repo_root).expect("mkdir repo");
     let other_checkout = dir.path().join("other");
     std::fs::create_dir_all(&other_checkout).expect("mkdir other checkout");
 
-    register_route(
+    upsert_desired_routes(
         &route_table_path,
-        &RouteRegistration {
-            domain: "postgres.other.test".to_owned(),
+        &[DesiredRoute {
             target: None,
             dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 1)),
             tcp_port: Some(5432),
             tcp_target: Some("127.0.0.1:22132".to_owned()),
-            tls: false,
-            project_path: other_checkout.display().to_string(),
-            source: RouteSource::Container,
-        },
+            ..DesiredRoute::new(
+                "postgres.other.test",
+                &other_checkout.display().to_string(),
+                "container",
+            )
+        }],
     )
     .expect("seed conflicting route");
 
@@ -2006,8 +2013,8 @@ fn rejects_tcp_alias_bind_tuple_collision_with_different_upstream() {
         ("same upstream", "127.0.0.1:22132", true),
         ("different upstream", "127.0.0.1:22432", false),
     ] {
-        let result = validate_gateway_tcp_alias_bindings(
-            &route_table_path,
+        let result = validate_gateway_tcp_alias_bindings_in_table(
+            &load_desired_routes(&route_table_path).unwrap(),
             &repo_root,
             &[RegisteredGatewayRoute {
                 domain: "postgres.clientname.test".into(),
@@ -2059,7 +2066,7 @@ fn two_checkouts_with_one_project_name_get_two_addresses() {
         let fixture = tempfile::tempdir().expect("fixture");
         let first_repo = checkout_dir(fixture.path(), "acowtancy-new");
         let second_repo = checkout_dir(fixture.path(), "acowtancy-legacy");
-        let table_path = gateway_route_table_path().expect("route path");
+        let table_path = gateway_home();
 
         let first = checkout_loopback_ip(&first_repo, true)
             .expect("allocate first")
@@ -2067,7 +2074,7 @@ fn two_checkouts_with_one_project_name_get_two_addresses() {
         reconcile_gateway_routes(
             &table_path,
             &first_repo,
-            &[alias_route(
+            &mut [alias_route(
                 "postgres.new.test",
                 first,
                 5432,
@@ -2135,112 +2142,27 @@ fn service_alias_claims_use_the_inferred_apex_not_the_front_route() {
     }
 }
 
-/// `container up` for a stopped machine gateway, end to end through the
-/// registration code: the managed start runs through the machine branch before
-/// any route registers, and the checkout's route then lands in the gateway's
-/// own route store. Both the operator start and the preflight are injected, so
-/// the live machine gateway is never touched (effigy#480).
 #[test]
-fn container_up_starts_a_stopped_machine_gateway_then_registers_its_route() {
-    with_test_home("container-up-stopped-machine", || {
-        let checkout = tempfile::tempdir().expect("checkout");
-        let repo_root = checkout.path().to_path_buf();
-        let policy = test_policy();
-        assert!(
-            crate::runner::container_runtime_prep::container_policy_uses_gateway_surface(&policy),
-            "the fixture policy routes through the gateway"
-        );
-
-        let starts = std::cell::Cell::new(0);
-        ensure_gateway_running_for_container_with(&policy, |command| {
-            let config = crate::runner::gateway_command::gateway_config().expect("gateway config");
-            crate::runner::gateway_command::managed_gateway_up(
-                &config,
-                command,
-                |_| {
-                    starts.set(starts.get() + 1);
-                    Ok(crate::runner::gateway_command::ManagedStartOutcome {
-                        status: "running",
-                        ready: true,
-                        reason: None,
-                    })
-                },
-                |_| crate::runner::gateway_command::GatewayUpStatusProbe {
-                    status: Err(effigy_gateway::GatewayError::NotRunning),
-                    identity_permission_denied: false,
-                },
-            )
-        })
-        .expect("container up starts the stopped gateway");
-        assert_eq!(starts.get(), 1, "the stopped machine gateway starts once");
-
-        let rows = published_rows(&policy, &[(8080, 80)], None);
-        let routes = resolve_gateway_routes_against_rows(&repo_root, &policy, &rows)
-            .expect("routes")
-            .expect("published");
-        let route_table_path = gateway_route_table_path().expect("gateway route table");
-        let mut certificates = Vec::new();
-        reconcile_gateway_routes_with_tls(&route_table_path, &repo_root, &routes, &mut |domain| {
-            certificates.push(domain.to_owned());
-            Ok(())
-        })
-        .expect("register");
-        assert_eq!(certificates, ["clientname.test"]);
-        let table = RouteTable::load(&route_table_path).expect("load registered route table");
-        let registered = table.lookup("clientname.test").expect("registered route");
-        assert_eq!(registered.target.as_deref(), Some("127.0.0.1:8080"));
-    });
-}
-
-/// A managed start that did not verify a running gateway stops `container up`
-/// before any route registers: an unverified identity is never a running
-/// claim, so no route is written for a gateway this run cannot vouch for
-/// (effigy#480).
-#[test]
-fn container_up_refuses_an_unverified_machine_gateway_before_registering_routes() {
-    with_test_home("container-up-unverified-machine", || {
-        let policy = test_policy();
-        assert!(
-            crate::runner::container_runtime_prep::container_policy_uses_gateway_surface(&policy),
-            "the fixture policy routes through the gateway"
-        );
-        let refusal = ensure_gateway_running_for_container_with(&policy, |command| {
-            let config = crate::runner::gateway_command::gateway_config().expect("gateway config");
-            crate::runner::gateway_command::managed_gateway_up(
-                &config,
-                command,
-                |_| {
-                    Ok(crate::runner::gateway_command::ManagedStartOutcome {
-                        status: "unknown",
-                        ready: false,
-                        reason: Some("gateway ownership is unobservable".to_owned()),
-                    })
-                },
-                |_| crate::runner::gateway_command::GatewayUpStatusProbe {
-                    status: Err(effigy_gateway::GatewayError::NotRunning),
-                    identity_permission_denied: false,
-                },
-            )
-        })
-        .expect_err("an unverified gateway is a refusal");
-        let message = refusal.to_string();
-        assert!(message.contains("did not verify a running gateway"));
-        assert!(message.contains("operator status `unknown`"));
-        assert!(message.contains("gateway ownership is unobservable"));
-        let route_table_path = gateway_route_table_path().expect("gateway route table");
-        assert!(
-            !route_table_path.exists(),
-            "no route is registered after the refusal: {}",
-            route_table_path.display()
-        );
-    });
+fn container_gateway_readiness_requires_a_running_host() {
+    let root = gateway_state("gu");
+    let _home = set_test_gateway_home(root.path());
+    let policy = test_policy();
+    let error = ensure_gateway_running_for_container(&policy).expect_err("no host listens");
+    assert!(error.to_string().contains("no Barge gateway"));
+    let host = RunningHost::spawn(root.path());
+    host.wait_until_ready();
+    ensure_gateway_running_for_container(&policy).expect("reuse the running gateway");
 }
 
 // The handoff preflight must allow dev to start an absent or stopped stack,
 // including the workspace service's Zest route on an ephemeral host port.
 #[test]
 fn dev_handoff_gateway_readiness_for_absent_stopped_and_registered_stacks() {
-    with_test_home("handoff-readiness", || {
+    let root = gateway_state("gh");
+    let _home = set_test_gateway_home(root.path());
+    let host = RunningHost::spawn(root.path());
+    host.wait_until_ready();
+    {
         let checkout = tempfile::tempdir().expect("checkout");
         let mut policy = test_policy();
         policy.repo_root = checkout.path().to_owned();
@@ -2258,17 +2180,8 @@ fn dev_handoff_gateway_readiness_for_absent_stopped_and_registered_stacks() {
         stopped[0].status = "Exited (0) 2 days ago".into();
         assert!(!gateway_routes_registered_against_rows(repo, &policy, &stopped).unwrap());
         assert!(!gateway_routes_registered_against_rows(repo, &policy, &rows).unwrap());
-        finish_gateway_route_registration_with_tls(
-            repo,
-            &policy,
-            None,
-            &rows,
-            &mut |_| {},
-            &mut |_| Ok(()),
-            &mut |_: &str| Ok(TlsReloadAck::Ready),
-            &mut |_, _| Ok(()),
-        )
-        .expect("register running workspace and Zest routes");
+        finish_gateway_route_registration(repo, &policy, None, &rows, &mut |_| {})
+            .expect("register running workspace and Zest routes");
         assert!(gateway_routes_registered_against_rows(repo, &policy, &rows).unwrap());
         // Matching registered routes must not make a stopped stack ready.
         assert!(!gateway_routes_registered_against_rows(repo, &policy, &stopped).unwrap());
@@ -2290,7 +2203,7 @@ fn dev_handoff_gateway_readiness_for_absent_stopped_and_registered_stacks() {
             None
         );
         assert!(gateway_routes_registered_against_rows(repo, &policy, &starting).unwrap());
-    });
+    }
 }
 
 #[test]
@@ -2307,17 +2220,9 @@ fn dev_handoff_and_registration_refuse_running_route_without_published_port() {
     rows[0].status = "Up 10 seconds (health: starting)".into();
     let handoff = gateway_routes_registered_against_rows(checkout.path(), &policy, &rows)
         .expect_err("running service has no published route port");
-    let registration = finish_gateway_route_registration_with_tls(
-        checkout.path(),
-        &policy,
-        None,
-        &rows,
-        &mut |_| {},
-        &mut |_| Ok(()),
-        &mut |_: &str| Ok(TlsReloadAck::Ready),
-        &mut |_, _| Ok(()),
-    )
-    .expect_err("registration must refuse too");
+    let registration =
+        finish_gateway_route_registration(checkout.path(), &policy, None, &rows, &mut |_| {})
+            .expect_err("registration must refuse too");
     for error in [handoff, registration] {
         let message = error.to_string();
         for expected in [
@@ -2331,236 +2236,49 @@ fn dev_handoff_and_registration_refuse_running_route_without_published_port() {
     }
 }
 
-/// The post-registration handshake is advisory: failure records per-route
-/// exposure and warns, but the route write still succeeds.
 #[test]
-fn a_registered_tls_route_the_running_gateway_cannot_serve_is_unverified_advisory() {
-    let route = |domain: &str, tls: bool| RegisteredGatewayRoute {
-        domain: domain.to_owned(),
-        target: Some("127.0.0.1:8100".to_owned()),
-        dns_ip: None,
-        tcp_port: None,
-        tcp_target: None,
-        tls,
-        tls_exposure: None,
-        service: Some("web".to_owned()),
-        external_target: false,
-    };
-    let mut routes = vec![
-        route("plain.clientname.test", false),
-        route("app.clientname.test", true),
-    ];
-    let mut probed = Vec::new();
-    verify_registered_tls_routes(
-        &mut routes,
-        &mut |_: &str| Ok(TlsReloadAck::Ready),
-        &mut |domain, _timeout| {
-            probed.push(domain.to_owned());
-            Err(RunnerError::task_invocation(
-                "the running gateway at 127.0.0.1:443 did not complete a TLS handshake: received fatal alert: AccessDenied",
-            ))
-        },
-    )
-    .expect("a failed post-registration TLS check is advisory");
-    assert_eq!(
-        probed,
-        ["app.clientname.test"],
-        "only the TLS route is probed"
-    );
-    assert_eq!(routes[0].tls_exposure, None);
-    assert_eq!(routes[1].tls_exposure, Some(TlsRouteExposure::Unverified));
-
-    // A gateway that serves every route keeps the write successful, and an
-    // unknown build is still named rather than guessed.
-    let mut probed = Vec::new();
-    verify_registered_tls_routes(
-        &mut routes,
-        &mut |_: &str| Ok(TlsReloadAck::Ready),
-        &mut |domain, _timeout| {
-            probed.push(domain.to_owned());
-            Ok(())
-        },
-    )
-    .expect("a served TLS route completes the advisory check");
-    assert_eq!(probed, ["app.clientname.test"]);
-    assert_eq!(routes[1].tls_exposure, Some(TlsRouteExposure::Verified));
-    verify_registered_tls_routes(
-        &mut routes,
-        &mut |_: &str| Ok(TlsReloadAck::Ready),
-        &mut |_, _| Err(RunnerError::task_invocation("no handshake")),
-    )
-    .expect("a failure with an unreadable build record remains advisory");
-    assert_eq!(routes[1].tls_exposure, Some(TlsRouteExposure::Unverified));
-}
-
-/// A pending reload does not refuse route registration and is attached to its
-/// TLS route so the detached report can show pending exposure.
-#[test]
-fn registration_succeeds_with_a_pending_tls_route_exposure() {
-    with_test_home("post-registration-tls-probe", || {
-        let route_table_path = gateway_route_table_path().expect("route table path");
-        std::fs::create_dir_all(route_table_path.parent().expect("route table parent"))
-            .expect("mkdir route table parent");
-        let checkout = tempfile::tempdir().expect("checkout");
-        let project_path = checkout.path().display().to_string();
-        let mut policy = test_policy();
-        policy.repo_root = PathBuf::from(&project_path);
-        let rows = vec![runtime_row(&format!(
-            "demo-web-dev-app-1\tUp 10 seconds\t0.0.0.0:8080->80/tcp\tdemo-web-dev\t{project_path}\tapp\tfalse"
-        ))];
-        let routes = finish_gateway_route_registration_with_tls(
-            &policy.repo_root,
-            &policy,
-            None,
-            &rows,
-            &mut |_| {},
-            &mut |_| Ok(()),
-            &mut |_: &str| Ok(TlsReloadAck::Unconfirmed),
-            &mut |_, _| panic!("a pending reload does not run the handshake"),
-        )
-        .expect("pending TLS exposure is advisory");
-        let tls_route = routes
-            .iter()
-            .find(|route| route.domain == "clientname.test")
-            .expect("TLS route remains registered");
-        assert_eq!(tls_route.tls_exposure, Some(TlsRouteExposure::Pending));
-        assert!(
-            RouteTable::load(&route_table_path)
-                .expect("persisted routes")
-                .lookup("clientname.test")
-                .is_some(),
-            "the route the refusal is about is the route that was written"
-        );
-    });
-}
-
-/// A stub live-routes view for the reload-acknowledgement wait: the first
-/// `unloaded_polls` answers serve no route (the daemon has not reloaded yet),
-/// later answers serve the domain with its certificate loaded.
-fn stub_routes_view(
-    unloaded_polls: usize,
-) -> (
-    std::net::SocketAddr,
-    std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) {
-    use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("stub view binds");
-    let address = listener.local_addr().expect("stub view address");
-    let polls = std::sync::Arc::new(AtomicUsize::new(0));
-    let served = std::sync::Arc::clone(&polls);
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { break };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut request = vec![0u8; 4096];
-            let Ok(_read) = stream.read(&mut request) else {
-                continue;
-            };
-            let seen = served.fetch_add(1, Ordering::SeqCst) + 1;
-            let body = if seen > unloaded_polls {
-                "{\"count\":1,\"routes\":[{\"domain\":\"clientname.test\",\"tls\":true,\"tls_available\":true}]}"
-            } else {
-                "{\"count\":0,\"routes\":[]}"
-            };
-            let _ = stream.write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            );
-        }
-    });
-    (address, polls)
-}
-
-fn tls_test_route(domain: &str) -> RegisteredGatewayRoute {
-    RegisteredGatewayRoute {
-        domain: domain.to_owned(),
-        target: Some("127.0.0.1:8100".to_owned()),
-        dns_ip: None,
-        tcp_port: None,
-        tcp_target: None,
+fn tls_exposure_comes_from_the_live_route_matching_the_desired_owner_and_target() {
+    let root = gateway_state("gt");
+    let _home = set_test_gateway_home(root.path());
+    let checkout = tempfile::tempdir().unwrap();
+    let desired = DesiredRoute {
         tls: true,
-        tls_exposure: None,
-        service: Some("web".to_owned()),
-        external_target: false,
-    }
-}
-
-/// A delayed reload first records pending exposure without handshaking. A later
-/// check sees the route-specific acknowledgement, handshakes once and records
-/// verified exposure.
-#[test]
-fn delayed_tls_reload_advisory_moves_from_pending_to_verified_after_ack() {
-    use std::sync::atomic::Ordering;
-
-    let access_denied = || {
-        RunnerError::task_invocation(
-            "the running gateway at 127.0.0.1:443 did not complete a TLS handshake: received fatal alert: AccessDenied",
+        ..DesiredRoute::http(
+            "app.test",
+            "127.0.0.1:8080",
+            &checkout.path().to_string_lossy(),
+            "container",
         )
     };
-
-    let mut routes = vec![tls_test_route("clientname.test")];
-    verify_registered_tls_routes(
-        &mut routes,
-        &mut |_: &str| Ok(TlsReloadAck::Unconfirmed),
-        &mut |_, _| panic!("unconfirmed reload does not handshake"),
-    )
-    .expect("a pending reload remains advisory");
-    assert_eq!(routes[0].tls_exposure, Some(TlsRouteExposure::Pending));
-
-    // The new order: the acknowledgement wait polls the live view (which the
-    // reload flips after two polls), then the single handshake runs and
-    // succeeds because the daemon has loaded the certificate by then.
-    let (view, polls) = stub_routes_view(2);
-    let mut routes = vec![tls_test_route("clientname.test")];
-    let mut handshakes = 0_usize;
-    verify_registered_tls_routes(
-        &mut routes,
-        &mut |domain| {
-            assert_eq!(domain, "clientname.test");
-            match effigy_gateway::tls::await_tls_route_loaded(
-                view,
-                domain,
-                Instant::now() + Duration::from_secs(5),
-            ) {
-                effigy_gateway::tls::TlsRouteReadiness::Loaded => Ok(TlsReloadAck::Ready),
-                effigy_gateway::tls::TlsRouteReadiness::Unknown => Ok(TlsReloadAck::Ready),
-                effigy_gateway::tls::TlsRouteReadiness::Pending => Ok(TlsReloadAck::Unconfirmed),
-            }
-        },
-        &mut |domain, _timeout| {
-            assert_eq!(domain, "clientname.test");
-            handshakes += 1;
-            if polls.load(Ordering::SeqCst) > 2 {
-                Ok(())
-            } else {
-                Err(access_denied())
-            }
-        },
-    )
-    .expect("the acknowledged reload handshakes once and verifies");
-    assert_eq!(handshakes, 1, "the probe runs exactly once, after the ack");
-    assert_eq!(routes[0].tls_exposure, Some(TlsRouteExposure::Verified));
-    assert!(
-        polls.load(Ordering::SeqCst) > 2,
-        "the wait polled until the reload flipped the view"
+    assert_eq!(
+        tls_route_exposure(&desired, None),
+        TlsRouteExposure::Unverified
     );
-}
-
-/// A reload the gateway never acknowledges remains pending without refusing
-/// activation or running the handshake.
-#[test]
-fn unconfirmed_tls_reload_is_pending_without_refusing_activation() {
-    let mut routes = vec![tls_test_route("clientname.test")];
-    verify_registered_tls_routes(
-        &mut routes,
-        &mut |_: &str| Ok(TlsReloadAck::Unconfirmed),
-        &mut |_, _| panic!("no handshake runs without the reload acknowledgement"),
+    let host = RunningHost::spawn(root.path());
+    host.wait_until_ready();
+    let paths = active_paths(None).unwrap();
+    let empty = list_routes_sync(&paths).unwrap().unwrap();
+    assert_eq!(
+        tls_route_exposure(&desired, Some(&empty)),
+        TlsRouteExposure::Pending
+    );
+    let live = crate::runner::gateway_client::register_routes_sync(
+        &paths,
+        root.path(),
+        std::slice::from_ref(&desired),
     )
-    .expect("an unconfirmed reload is advisory");
-    assert_eq!(routes[0].tls_exposure, Some(TlsRouteExposure::Pending));
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        tls_route_exposure(&desired, Some(&live)),
+        TlsRouteExposure::Verified
+    );
+    let changed = DesiredRoute {
+        target: Some("127.0.0.1:9090".to_owned()),
+        ..desired
+    };
+    assert_eq!(
+        tls_route_exposure(&changed, Some(&live)),
+        TlsRouteExposure::Pending
+    );
 }

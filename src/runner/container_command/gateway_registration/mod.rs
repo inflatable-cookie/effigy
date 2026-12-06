@@ -4,11 +4,22 @@ use effigy_containers::exec::ContainerLifecycle;
 use effigy_containers::exec::PublishedPort;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::runner::error::RunnerError;
+use crate::runner::gateway_client::{
+    change_routes_sync,
+    desired::{
+        checkout_address, claim_address, dead_claim, load_desired_routes, lookup_route,
+        DesiredRoute, TARGET_PROBE_TIMEOUT,
+    },
+    foreign_route, list_routes_sync,
+    paths::{active_home, active_paths},
+    reconcile_running_gateway_sync, GatewayClientError,
+};
 use effigy_containers::exec::{
     colima_advice_mode, colima_profile_recovery_advice,
     list_compose_containers_for_policy_including_stopped_with_timeout,
@@ -16,32 +27,10 @@ use effigy_containers::exec::{
     list_running_compose_containers_for_policy_with_deadline, RunningComposeContainer,
 };
 use effigy_containers::{EffectiveContainerPolicy, EffectiveDnsRoute};
-use effigy_gateway::endpoint_store::EndpointStore;
-use effigy_gateway::loopback;
-use effigy_gateway::registration::{
-    dead_claim_reason, owned_by, withdraw_owned_routes, TARGET_PROBE_TIMEOUT,
-};
-#[cfg(test)]
-use effigy_gateway::registration::{register_route, RouteRegistration};
-use effigy_gateway::routes::{Route, RouteSource, RouteTable};
-
-use crate::runner::error::RunnerError;
-use crate::runner::gateway_command::{ensure_gateway_tls_cert, gateway_config, gateway_dir};
 
 const GATEWAY_SERVICE_PORT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const GATEWAY_SERVICE_PORT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const GATEWAY_EXIT_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(2);
-/// Bound on the post-registration TLS check for one route: the reload
-/// acknowledgement wait and the single handshake share it. The gateway is
-/// local, so a route it cannot serve answers at once; the bound only keeps a
-/// wedged listener from stalling `container up`.
-const GATEWAY_TLS_ROUTE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Reserve inside the post-registration probe budget for the one handshake
-/// after the reload acknowledgement. The wait never consumes the whole
-/// budget, so a confirmed reload still gets a real handshake attempt.
-const GATEWAY_TLS_ROUTE_HANDSHAKE_RESERVE: Duration = Duration::from_secs(1);
-
 fn gateway_runtime_target_error(detail: impl Into<String>) -> RunnerError {
     RunnerError::gateway_runtime_target("validation", detail)
 }
@@ -91,30 +80,18 @@ impl TlsRouteExposure {
     }
 }
 
-/// `up` starts the gateway when it is not running, so a gateway stopped by a
-/// reboot comes back without a manual `effigy gateway up` first.
 pub(in crate::runner) fn ensure_gateway_running_for_container(
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), RunnerError> {
-    ensure_gateway_running_for_container_with(
-        policy,
-        crate::runner::gateway_command::gateway_up_for_managed_task,
-    )
-}
-
-/// The start `container up` runs before any route registers, with the managed
-/// start injected so the gateway's own proof can drive it (effigy#480).
-fn ensure_gateway_running_for_container_with(
-    policy: &EffectiveContainerPolicy,
-    start: impl FnOnce(&str) -> Result<(), RunnerError>,
-) -> Result<(), RunnerError> {
-    if !crate::runner::container_runtime_prep::container_policy_uses_gateway_surface(policy) {
-        return Ok(());
+    if crate::runner::container_runtime_prep::container_policy_uses_gateway_surface(policy)
+        || policy
+            .host_processes
+            .iter()
+            .any(|process| process.listener.is_some())
+    {
+        reconcile_running_gateway_sync()?;
     }
-    let executable =
-        effigy_containers::session::resolve_effigy_invocation_prefix().map_err(RunnerError::Cwd)?;
-    let command = effigy_containers::session::managed_gateway_command(&executable);
-    start(&command)
+    Ok(())
 }
 
 pub(in crate::runner) fn register_gateway_routes_for_container(
@@ -218,33 +195,37 @@ pub(in crate::runner) fn preflight_route_claims(
     policy: &EffectiveContainerPolicy,
 ) -> Result<Vec<LiveListenerConflict>, RunnerError> {
     let claims = declared_route_claims(policy);
-    let route_table_path = gateway_route_table_path()?;
     let project_path = repo_root.display().to_string();
     let mut conflicts = Vec::new();
     if !claims.is_empty() {
-        let table = EndpointStore::for_routes(&route_table_path)
-            .snapshot()?
-            .routes()?;
+        let table = load_desired_routes(&active_home(None)?)?;
+        let live = list_routes_sync(&active_paths(None)?)?.unwrap_or_default();
         let probe_deadline = Instant::now() + TARGET_PROBE_TIMEOUT;
         for claim in &claims {
-            let Some(existing) = table.lookup(&claim.domain) else {
+            if let Some(entry) = live.iter().find(|entry| {
+                entry
+                    .route
+                    .name
+                    .eq_ignore_ascii_case(claim.domain.trim_end_matches('.'))
+            }) {
+                if entry.route.owner.tool != crate::runner::gateway_client::EFFIGY_TOOL {
+                    return Err(foreign_route(&claim.domain, &entry.route.owner.tool).into());
+                }
+            }
+            let Some(existing) = lookup_route(&table, &claim.domain) else {
                 continue;
             };
-            if !owned_by(existing, &project_path) {
-                if dead_claim_reason(existing, probe_deadline)?.is_some() {
+            if existing.project != project_path {
+                if dead_claim(existing, probe_deadline)? {
                     continue;
                 }
-                return Err(RunnerError::gateway_route_registration(
-                    "preflight",
+                return Err(foreign_route(
                     &claim.domain,
-                    effigy_gateway::error::GatewayError::ForeignRoute {
-                        domain: claim.domain.clone(),
-                        project: existing.project.clone(),
-                    }
-                    .to_string(),
-                ));
+                    format_args!("checkout `{}`", existing.project),
+                )
+                .into());
             }
-            if let Some(owner) = existing.managed_listener.as_ref() {
+            if let Some(owner) = existing.listener_owner() {
                 if owner.answers() {
                     conflicts.push(LiveListenerConflict {
                         environment: managed_listener_owner_environment(&owner.owner)
@@ -322,31 +303,6 @@ fn finish_gateway_route_registration(
     rows: &[RunningComposeContainer],
     on_wait: &mut dyn FnMut(GatewayPortWait<'_>),
 ) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
-    finish_gateway_route_registration_with_tls(
-        repo_root,
-        policy,
-        binding,
-        rows,
-        on_wait,
-        &mut ensure_gateway_tls_cert,
-        &mut await_registered_tls_reload,
-        &mut probe_registered_tls_route,
-    )
-}
-
-/// Eight arguments is the seam's whole point: every TLS effect stays injected
-/// so tests drive each order without a gateway.
-#[allow(clippy::too_many_arguments)]
-fn finish_gateway_route_registration_with_tls(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    binding: Option<&effigy_containers::exec::VerifiedComposeContainer>,
-    rows: &[RunningComposeContainer],
-    on_wait: &mut dyn FnMut(GatewayPortWait<'_>),
-    ensure_tls: &mut dyn FnMut(&str) -> Result<(), RunnerError>,
-    await_tls: &mut dyn FnMut(&str) -> Result<TlsReloadAck, RunnerError>,
-    probe_tls: &mut dyn FnMut(&str, Duration) -> Result<(), RunnerError>,
-) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
     if let Some(binding) = binding {
         on_wait(GatewayPortWait::ConfirmingOwnership);
         binding.reverify(
@@ -375,164 +331,34 @@ fn finish_gateway_route_registration_with_tls(
     validate_gateway_routes_against_rows(repo_root, policy, &routes, rows)?;
     validate_gateway_routes_against_host_listeners(policy, &routes)?;
     on_wait(GatewayPortWait::ReconcilingRoutes);
-    let route_table_path = gateway_route_table_path()?;
-    reconcile_gateway_routes_with_tls(&route_table_path, repo_root, &routes, ensure_tls)?;
-    verify_registered_tls_routes(&mut routes, await_tls, probe_tls)?;
+    reconcile_gateway_routes(&active_home(None)?, repo_root, &mut routes)?;
     Ok(routes)
 }
 
-/// Whether the running gateway has acknowledged one route's reload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TlsReloadAck {
-    /// The live routes view serves the route with its certificate loaded, or
-    /// the running gateway predates per-route certificate state: either way
-    /// the one handshake runs now, exactly once.
-    Ready,
-    /// The reload is still pending: the route is unverified, never unservable.
-    Unconfirmed,
-}
-
-/// Check each newly registered TLS route once and record the result as
-/// advisory exposure state. The check never decides whether activation
-/// succeeds.
-fn verify_registered_tls_routes(
-    routes: &mut [RegisteredGatewayRoute],
-    await_reload: &mut dyn FnMut(&str) -> Result<TlsReloadAck, RunnerError>,
-    probe: &mut dyn FnMut(&str, Duration) -> Result<(), RunnerError>,
-) -> Result<(), RunnerError> {
-    for route in routes.iter_mut().filter(|route| route.tls) {
-        let started = Instant::now();
-        let readiness = match await_reload(&route.domain) {
-            Ok(readiness) => readiness,
-            Err(_) => {
-                route.tls_exposure = Some(TlsRouteExposure::Unverified);
-                continue;
-            }
-        };
-        match readiness {
-            TlsReloadAck::Ready => {
-                let timeout = GATEWAY_TLS_ROUTE_PROBE_TIMEOUT
-                    .saturating_sub(started.elapsed())
-                    .max(GATEWAY_TLS_ROUTE_HANDSHAKE_RESERVE);
-                match probe(&route.domain, timeout) {
-                    Ok(()) => route.tls_exposure = Some(TlsRouteExposure::Verified),
-                    Err(_) => {
-                        route.tls_exposure = Some(TlsRouteExposure::Unverified);
-                    }
-                }
-            }
-            TlsReloadAck::Unconfirmed => {
-                route.tls_exposure = Some(TlsRouteExposure::Pending);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Wait on the running gateway's reload acknowledgement for one route: its
-/// live `/_effigy/routes` view serving the route with its certificate loaded.
-/// A view that predates per-route certificate state cannot confirm the
-/// reload, so the one handshake still runs (the previous behavior); a view
-/// that never confirms within the budget leaves the route unverified.
-fn await_registered_tls_reload(domain: &str) -> Result<TlsReloadAck, RunnerError> {
-    let config = gateway_config()?;
-    let address = gateway_routes_view_address(&config)?;
-    let deadline = Instant::now()
-        + GATEWAY_TLS_ROUTE_PROBE_TIMEOUT.saturating_sub(GATEWAY_TLS_ROUTE_HANDSHAKE_RESERVE);
-    match effigy_gateway::tls::await_tls_route_loaded(address, domain, deadline) {
-        effigy_gateway::tls::TlsRouteReadiness::Loaded
-        | effigy_gateway::tls::TlsRouteReadiness::Unknown => Ok(TlsReloadAck::Ready),
-        effigy_gateway::tls::TlsRouteReadiness::Pending => Ok(TlsReloadAck::Unconfirmed),
+pub(super) fn tls_route_exposure(
+    desired: &DesiredRoute,
+    live: Option<&[barge_gateway::RouteEntry]>,
+) -> TlsRouteExposure {
+    let Some(live) = live else {
+        return TlsRouteExposure::Unverified;
+    };
+    if live.iter().any(|entry| live_route_matches(desired, entry)) {
+        TlsRouteExposure::Verified
+    } else {
+        TlsRouteExposure::Pending
     }
 }
 
-/// Observe the current TLS exposure for one registered route for use by
-/// `container status`. This is a bounded read of the gateway's live route
-/// view; inability to confirm is reported as uncertainty, never as a status
-/// command failure.
-pub(in crate::runner) fn observe_tls_route_exposure(domain: &str) -> TlsRouteExposure {
-    let readiness = gateway_config()
-        .and_then(|config| gateway_routes_view_address(&config))
-        .map(|address| {
-            effigy_gateway::tls::await_tls_route_loaded(
-                address,
-                domain,
-                Instant::now() + Duration::from_millis(100),
-            )
-        });
-    match readiness {
-        Ok(effigy_gateway::tls::TlsRouteReadiness::Loaded) => TlsRouteExposure::Verified,
-        Ok(effigy_gateway::tls::TlsRouteReadiness::Pending) => TlsRouteExposure::Pending,
-        Ok(effigy_gateway::tls::TlsRouteReadiness::Unknown) | Err(_) => {
-            TlsRouteExposure::Unverified
-        }
-    }
-}
-
-/// The real post-registration probe: the gateway's configured HTTPS endpoint,
-/// the certificate this registration wrote, and the route's SNI. It runs
-/// exactly once per route, after the reload acknowledgement, within the
-/// probe budget the acknowledgement wait shares.
-fn probe_registered_tls_route(domain: &str, timeout: Duration) -> Result<(), RunnerError> {
-    let config = gateway_config()?;
-    let tls = config.tls.clone().ok_or_else(|| {
-        RunnerError::task_invocation(format!(
-            "gateway route `{domain}` requires TLS but gateway TLS is not configured for this installation"
-        ))
-    })?;
-    let address = gateway_tls_probe_address(&config)?;
-    effigy_gateway::tls::probe_route_handshake(
-        address,
-        domain,
-        &tls.cert_paths(domain).cert,
-        timeout,
-    )
-    .map_err(|error| RunnerError::task_invocation(error.to_string()))
-}
-
-/// The plain-HTTP endpoint that serves the daemon's live `/_effigy/routes`
-/// view. A private fixture binds an ephemeral port, so its running record is
-/// the only source of the real address; the operator gateway's configured
-/// address needs no observation.
-fn gateway_routes_view_address(
-    config: &effigy_gateway::GatewayConfig,
-) -> Result<std::net::SocketAddr, RunnerError> {
-    let configured = config.proxy.bind_addr;
-    if configured.port() != 0 {
-        return Ok(configured);
-    }
-    effigy_gateway::server::get_status(config)
-        .map_err(|error| {
-            RunnerError::task_invocation(format!(
-                "cannot observe the running gateway's routes view: {error}"
-            ))
-        })
-        .map(|status| status.proxy_addr)
-}
-
-/// The HTTPS endpoint the running gateway listens on. A private fixture binds
-/// an ephemeral port, so its running record is the only source of the real
-/// address; the operator gateway's configured address needs no observation.
-fn gateway_tls_probe_address(
-    config: &effigy_gateway::GatewayConfig,
-) -> Result<std::net::SocketAddr, RunnerError> {
-    let configured = config.proxy.tls_bind_addr.ok_or_else(|| {
-        RunnerError::task_invocation("gateway TLS is not configured for this installation")
-    })?;
-    if configured.port() != 0 {
-        return Ok(configured);
-    }
-    effigy_gateway::server::get_status(config)
-        .map_err(|error| {
-            RunnerError::task_invocation(format!(
-                "cannot observe the running gateway's HTTPS endpoint: {error}"
-            ))
-        })?
-        .https_addr
-        .ok_or_else(|| {
-            RunnerError::task_invocation(
-                "the running gateway publishes no HTTPS endpoint for the TLS route check",
-            )
+fn live_route_matches(desired: &DesiredRoute, live: &barge_gateway::RouteEntry) -> bool {
+    desired
+        .to_barge_route()
+        .ok()
+        .flatten()
+        .is_some_and(|wanted| {
+            live.route
+                .name
+                .eq_ignore_ascii_case(wanted.name.trim_end_matches('.'))
+                && crate::runner::gateway_client::already_serves(live, &wanted)
         })
 }
 
@@ -793,11 +619,19 @@ fn gateway_routes_registered_against_rows(
     }
     routes.extend(project_alias_routes);
     routes.extend(shared_alias_routes);
-    registered_gateway_routes_match_project(
-        &load_gateway_route_table(&gateway_route_table_path()?)?,
+    let desired = load_desired_routes(&active_home(None)?)?;
+    if routes.is_empty() {
+        return Ok(true);
+    }
+    let Some(live) = list_routes_sync(&active_paths(None)?)? else {
+        return Ok(false);
+    };
+    Ok(registered_gateway_routes_match_project(
+        &desired,
         repo_root,
         &routes,
-    )
+        Some(&live),
+    ))
 }
 
 pub(in crate::runner) fn list_running_rows_with_colima_repair(
@@ -1022,123 +856,95 @@ pub(in crate::runner) fn resolve_gateway_tcp_alias_routes_for_container(
     Ok(project_alias_routes)
 }
 
-/// Withdraw every gateway route this checkout's path owns.
-///
-/// The route table is the whole record of the checkout's claims, so a domain
-/// the manifest has since renamed, a listener route an earlier generation
-/// published, and a route an environment left behind all go with the
-/// environment. A route another checkout owns stays, and a domain that has no
-/// route is not an error. Certificates are a cache keyed by domain: they stay,
-/// and the gateway daemon prunes the ones no route names.
+/// Withdraw every gateway route owned by this checkout, including domains
+/// removed from the manifest and routes of previous listener generations.
 pub(in crate::runner) fn deregister_gateway_routes_for_container(
     policy: &EffectiveContainerPolicy,
 ) -> Result<Vec<String>, RunnerError> {
-    let route_table_path = gateway_route_table_path()?;
-    let project_path = policy.repo_root.display().to_string();
-    let removed = withdraw_owned_routes(&route_table_path, &project_path).map_err(|error| {
-        RunnerError::gateway_route_table("withdraw", &route_table_path, error.to_string())
-    })?;
-    Ok(removed.into_iter().map(|route| route.domain).collect())
+    super::retire::release_gateway(&policy.repo_root.to_string_lossy())
+        .map(|release| release.routes)
 }
 
-#[cfg(test)]
 fn reconcile_gateway_routes(
-    path: &Path,
+    home: &Path,
     repo_root: &Path,
-    desired: &[RegisteredGatewayRoute],
+    routes: &mut [RegisteredGatewayRoute],
 ) -> Result<(), RunnerError> {
-    reconcile_gateway_routes_with_tls(path, repo_root, desired, &mut ensure_gateway_tls_cert)
-}
-
-fn reconcile_gateway_routes_with_tls(
-    path: &Path,
-    repo_root: &Path,
-    desired: &[RegisteredGatewayRoute],
-    ensure_tls: &mut dyn FnMut(&str) -> Result<(), RunnerError>,
-) -> Result<(), RunnerError> {
-    EndpointStore::for_routes(path).routes(|table| {
-        let project_path = repo_root.display().to_string();
-        // The write owns the alias address. Another checkout may have recorded
-        // an address between resolution and this transaction, so the lowest
-        // free address is chosen here, under the same lock as the write.
-        let desired = match desired.iter().any(|route| route.dns_ip.is_some()) {
-            true => {
-                let address = loopback::claim_address(table, &project_path)
-                    .map_err(|error| gateway_loopback_error("allocation", error.to_string()))?;
-                desired
-                    .iter()
-                    .cloned()
-                    .map(|mut route| {
-                        if route.dns_ip.is_some() {
-                            route.dns_ip = Some(address);
-                        }
-                        route
-                    })
-                    .collect::<Vec<_>>()
+    if routes.is_empty() {
+        // Registration still withdraws old container routes for this checkout.
+        let project = repo_root.to_string_lossy();
+        crate::runner::gateway_client::withdraw_routes_sync(
+            &active_paths(None)?,
+            home,
+            &project,
+            |route| route.source == "container",
+        )?;
+        return Ok(());
+    }
+    let project_path = repo_root.display().to_string();
+    let paths = active_paths(None)?;
+    let (desired, live) = change_routes_sync(&paths, home, |table| {
+        if routes.iter().any(|route| route.dns_ip.is_some()) {
+            let address = claim_address(table, &project_path)?;
+            for route in routes.iter_mut().filter(|route| route.dns_ip.is_some()) {
+                route.dns_ip = Some(address);
             }
-            false => desired.to_vec(),
-        };
-        let desired = desired.as_slice();
-        validate_gateway_tcp_alias_bindings_in_table(table, repo_root, desired)?;
-        for route in desired.iter().filter(|route| route.tls) {
-            ensure_tls(&route.domain)?;
         }
-        let desired_domains = desired
-            .iter()
-            .map(|route| route.domain.as_str())
-            .collect::<std::collections::BTreeSet<_>>();
+        validate_gateway_tcp_alias_bindings_in_table(table, repo_root, routes)?;
         let stale = table
-            .all_routes()
-            .into_iter()
-            .filter(|route| route.source == RouteSource::Container)
-            .filter(|route| owned_by(route, &project_path))
-            .filter(|route| !desired_domains.contains(route.domain.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        for route in &stale {
-            let _ = table.deregister(&route.domain);
-        }
-        for route in desired {
-            table.upsert(Route {
-                domain: route.domain.clone(),
+            .iter()
+            .filter(|route| route.source == "container" && route.project == project_path)
+            .filter(|route| {
+                !routes
+                    .iter()
+                    .any(|wanted| wanted.domain.eq_ignore_ascii_case(&route.domain))
+            })
+            .map(|route| route.domain.clone())
+            .collect();
+        let desired = routes
+            .iter()
+            .map(|route| DesiredRoute {
                 target: route.target.clone(),
                 dns_ip: route.dns_ip,
                 tcp_port: route.tcp_port,
                 tcp_target: route.tcp_target.clone(),
-                source: RouteSource::Container,
-                project: project_path.clone(),
                 tls: route.tls,
-                managed_listener: None,
-                registered: time::OffsetDateTime::now_utc(),
-            });
-        }
-        Ok(())
-    })
-}
-
-fn load_gateway_route_table(route_table_path: &Path) -> Result<RouteTable, RunnerError> {
-    RouteTable::load(route_table_path).map_err(|error| {
-        RunnerError::gateway_route_table("load", route_table_path, error.to_string())
-    })
+                ..DesiredRoute::new(&route.domain, &project_path, "container")
+            })
+            .collect();
+        Ok((desired, stale))
+    })?;
+    for (route, desired) in routes.iter_mut().zip(&desired) {
+        route.tls_exposure = route
+            .tls
+            .then(|| tls_route_exposure(desired, live.as_deref()));
+    }
+    Ok(())
 }
 
 fn registered_gateway_routes_match_project(
-    route_table: &RouteTable,
+    desired: &[DesiredRoute],
     repo_root: &Path,
-    desired_routes: &[RegisteredGatewayRoute],
-) -> Result<bool, RunnerError> {
+    routes: &[RegisteredGatewayRoute],
+    live: Option<&[barge_gateway::RouteEntry]>,
+) -> bool {
     let project_path = repo_root.display().to_string();
-    Ok(desired_routes.iter().all(|route| {
-        route_table.lookup(&route.domain).is_some_and(|registered| {
+    routes.iter().all(|route| {
+        lookup_route(desired, &route.domain).is_some_and(|registered| {
             registered.project == project_path
-                && registered.source == RouteSource::Container
+                && registered.source == "container"
                 && registered.target == route.target
                 && registered.dns_ip == route.dns_ip
                 && registered.tcp_port == route.tcp_port
                 && registered.tcp_target == route.tcp_target
                 && registered.tls == route.tls
+                && live.is_none_or(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| live_route_matches(registered, entry))
+                })
         })
-    }))
+    })
 }
 
 /// Resolve each declared route's target from the host port Compose actually
@@ -1512,21 +1318,11 @@ fn validate_gateway_routes_against_host_listeners(
     Ok(())
 }
 
-#[cfg(test)]
-fn validate_gateway_tcp_alias_bindings(
-    route_table_path: &Path,
-    repo_root: &Path,
-    routes: &[RegisteredGatewayRoute],
-) -> Result<(), RunnerError> {
-    let route_table = load_gateway_route_table(route_table_path)?;
-    validate_gateway_tcp_alias_bindings_in_table(&route_table, repo_root, routes)
-}
-
 fn validate_gateway_tcp_alias_bindings_in_table(
-    route_table: &RouteTable,
+    route_table: &[DesiredRoute],
     repo_root: &Path,
     routes: &[RegisteredGatewayRoute],
-) -> Result<(), RunnerError> {
+) -> Result<(), GatewayClientError> {
     let project_path = repo_root.display().to_string();
     let mut desired = std::collections::BTreeMap::<(std::net::Ipv4Addr, u16), (&str, &str)>::new();
     for route in routes {
@@ -1546,7 +1342,7 @@ fn validate_gateway_tcp_alias_bindings_in_table(
             std::collections::btree_map::Entry::Occupied(existing) => {
                 let (existing_domain, existing_target) = *existing.get();
                 if existing_target != tcp_target {
-                    return Err(gateway_runtime_target_error(format!(
+                    return Err(GatewayClientError::new("validate gateway TCP aliases", format!(
                         "gateway TCP alias bind {bind_ip}:{bind_port} is ambiguous: `{}` targets `{existing_target}` but `{}` targets `{tcp_target}`; raw TCP listeners cannot dispatch by hostname",
                         existing_domain, route.domain,
                     )));
@@ -1560,13 +1356,12 @@ fn validate_gateway_tcp_alias_bindings_in_table(
     }
 
     let probe_deadline = Instant::now() + TARGET_PROBE_TIMEOUT;
-    for registered in route_table.all_routes() {
-        if registered.source != RouteSource::Container || owned_by(registered, &project_path) {
+    for registered in route_table {
+        if registered.project == project_path {
             continue;
         }
         if routes.iter().any(|route| route.domain == registered.domain)
-            && (owned_by(registered, &project_path)
-                || dead_claim_reason(registered, probe_deadline)?.is_some())
+            && dead_claim(registered, probe_deadline)?
         {
             // This domain is this checkout's own route, or a dead owner's, and
             // is replaced in the same locked transaction, so its old listener
@@ -1584,7 +1379,7 @@ fn validate_gateway_tcp_alias_bindings_in_table(
         };
         if let Some((desired_domain, desired_target)) = desired.get(&(bind_ip, bind_port)) {
             if *desired_target != tcp_target {
-                return Err(gateway_runtime_target_error(format!(
+                return Err(GatewayClientError::new("validate gateway TCP aliases", format!(
                     "gateway TCP alias bind {bind_ip}:{bind_port} already belongs to project `{}` via `{}` -> `{}`; refusing to register `{}` -> `{}` because raw TCP listeners cannot dispatch by hostname",
                     registered.project,
                     registered.domain,
@@ -1625,17 +1420,16 @@ fn checkout_loopback_ip(
     repo_root: &Path,
     allocate_if_missing: bool,
 ) -> Result<Option<std::net::Ipv4Addr>, RunnerError> {
-    let table = EndpointStore::for_routes(&gateway_route_table_path()?)
-        .snapshot()?
-        .routes()?;
+    let mut table = load_desired_routes(&active_home(None)?)?;
+    table.retain(|route| !crate::runner::gateway_client::desired::checkout_is_gone(&route.project));
     let project_path = repo_root.display().to_string();
-    if let Some(address) = loopback::checkout_address(&table, &project_path) {
+    if let Some(address) = checkout_address(&table, &project_path) {
         return Ok(Some(address));
     }
     if !allocate_if_missing {
         return Ok(None);
     }
-    loopback::claim_address(&table, &project_path)
+    claim_address(&table, &project_path)
         .map(Some)
         .map_err(|error| gateway_loopback_error("allocation", error.to_string()))
 }
@@ -1793,10 +1587,6 @@ fn listener_command_looks_runtime_managed(command: &str) -> bool {
     ]
     .iter()
     .any(|marker| lowered.contains(marker))
-}
-
-pub(super) fn gateway_route_table_path() -> Result<PathBuf, RunnerError> {
-    Ok(gateway_dir()?.join("routes.json"))
 }
 
 #[cfg(test)]

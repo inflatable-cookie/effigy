@@ -22,10 +22,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::runner::gateway_client::{
+    desired::{load_desired_routes, lookup_route, DesiredRoute},
+    paths::active_home,
+};
 use effigy_containers::{DeclaredAlias, EffectiveContainerPolicy, HostExecutionAliases};
 use effigy_env::secret::SecretString;
-use effigy_gateway::endpoint_store::EndpointStore;
-use effigy_gateway::routes::Route;
 use effigy_manifest::TaskSelection;
 
 use crate::runner::error::RunnerError;
@@ -353,21 +355,16 @@ impl HostAliasResolver {
         if !self.published.insert(effective.to_owned()) {
             return Ok(());
         }
-        let table_path = crate::runner::gateway_command::gateway_dir()?.join("routes.json");
-        let table = EndpointStore::for_routes(&table_path)
-            .snapshot()
-            .and_then(|snapshot| snapshot.routes())
-            .map_err(|error| {
-                RunnerError::task_invocation(format!(
-                    "task `{key}` uses `{}`, which this runtime-scoped checkout resolves to its \
+        let home = active_home(None)?;
+        let routes = load_desired_routes(&home).map_err(|error| {
+            RunnerError::task_invocation(format!(
+                "task `{key}` uses `{}`, which this runtime-scoped checkout resolves to its \
                      own `{}` service on `{effective}`, but Effigy could not read the gateway \
-                     route table at {}: {error}",
-                    alias.host.declared,
-                    alias.service,
-                    table_path.display()
-                ))
-            })?;
-        let Some(route) = table.lookup(effective) else {
+                     route record: {error}",
+                alias.host.declared, alias.service,
+            ))
+        })?;
+        let Some(route) = lookup_route(&routes, effective) else {
             return Err(self.unpublished(key, alias, "no route for it is recorded"));
         };
         if !self.owns(route) {
@@ -404,7 +401,7 @@ impl HostAliasResolver {
 
     /// A route is this checkout's when it records this checkout's path, the
     /// same identity `container down` withdraws by.
-    fn owns(&self, route: &Route) -> bool {
+    fn owns(&self, route: &DesiredRoute) -> bool {
         let recorded = Path::new(route.project.as_str());
         if recorded == self.repo_root.as_path() {
             return true;

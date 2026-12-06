@@ -4,6 +4,27 @@ Owner: gateway engine, `crates/effigy-gateway/src/endpoint_store/`.
 Mechanisms: [runtime kernel contract](../contracts/052-runtime-kernel-contract.md)
 §5.9 and [architecture 032](032-runtime-kernel-architecture.md).
 
+## Barge gateway clients
+
+Container and managed-listener callers share the `gateway-endpoints` record
+through `runner::gateway_client`. The machine-facts gate serializes ownership
+checks, alias allocation and route edits. Effigy owns the desired routes.
+Barge owns the live listeners and acknowledges registration once DNS, proxy,
+TLS and any TCP alias are ready. Managed callers connect to the selected Barge
+host, then reconcile its Effigy routes with the record. Reconciliation
+withdraws saved Effigy routes that have no desired owner, including routes
+removed while the host was stopped.
+
+A private gateway root serves as both the control socket directory and the
+home for that fixture's machine database. Production uses Barge's per-user
+control socket and the Effigy home independently. Doctor reads desired TCP
+aliases from the record, and bootstrap checks the selected host's control
+socket. Managed-listener rows retain the exact publisher and generation used
+to fence withdrawal.
+
+The sections below describe the endpoint store and reload behavior still used
+by the legacy gateway CLI.
+
 ## Atomic state
 
 `EndpointStore` addresses the operator's `~/.effigy/state/machine.db`. Its

@@ -19,10 +19,10 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use effigy_gateway::endpoint_store::EndpointStore;
-use effigy_gateway::routes::{Route, RouteSource};
-
-use crate::runner::gateway_command::{gateway_dir, set_test_gateway_home};
+use crate::runner::gateway_client::{
+    desired::{load_desired_routes, lookup_route, upsert_desired_routes, DesiredRoute},
+    paths::{active_home, set_test_gateway_home},
+};
 use crate::runner::tests::prelude::*;
 
 /// One manifest for every checkout: a declared apex, one HTTP route and the
@@ -145,24 +145,14 @@ fn publish_alias_route_with_endpoint(
     container_port: u16,
     host_port: u16,
 ) {
-    let table_path = gateway_dir().expect("gateway dir").join("routes.json");
-    EndpointStore::for_routes(&table_path)
-        .routes::<_, effigy_gateway::GatewayError>(|table| {
-            table.upsert(Route {
-                domain: domain.to_owned(),
-                target: None,
-                dns_ip: Some(address),
-                tcp_port: Some(container_port),
-                tcp_target: Some(format!("127.0.0.1:{host_port}")),
-                source: RouteSource::Container,
-                project: checkout.display().to_string(),
-                managed_listener: None,
-                tls: false,
-                registered: time::OffsetDateTime::now_utc(),
-            });
-            Ok(())
-        })
-        .expect("publish the scope's alias route");
+    let home = active_home(None).expect("fixture gateway home");
+    let route = DesiredRoute {
+        dns_ip: Some(address),
+        tcp_port: Some(container_port),
+        tcp_target: Some(format!("127.0.0.1:{host_port}")),
+        ..DesiredRoute::new(domain, &checkout.to_string_lossy(), "container")
+    };
+    upsert_desired_routes(&home, &[route]).expect("publish the scope's alias route");
 }
 
 /// A real backing service: it answers every connection with its own token, so
@@ -194,11 +184,15 @@ struct PrivateGateway {
 }
 
 fn start_private_gateway(dns_port: u16) -> PrivateGateway {
-    let table_path = gateway_dir().expect("gateway dir").join("routes.json");
-    let table = EndpointStore::for_routes(&table_path)
-        .snapshot()
-        .and_then(|snapshot| snapshot.routes())
-        .expect("read the published routes");
+    let home = active_home(None).expect("fixture gateway home");
+    let desired = load_desired_routes(&home).expect("read the published routes");
+    // This fixture binds the native database port. Barge's private hosts
+    // enforce ephemeral TCP binds, so reuse the fixed-port fixture proxy.
+    let mut table = effigy_gateway::routes::RouteTable::new();
+    for route in desired {
+        table
+            .upsert(serde_json::from_value(serde_json::json!(route)).expect("shared route record"));
+    }
     let table = std::sync::Arc::new(std::sync::RwLock::new(table));
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
     let dns_shutdown = shutdown_rx.clone();
@@ -285,8 +279,8 @@ fn with_private_gateway<T>(name: &str, run: impl FnOnce() -> T) -> T {
     // Policy loading reads HOME and gateway environment before run_task locks.
     // Keep setup and the assertion in the same declared fixture environment.
     let _environment = crate::contract_test_support::clean_fixture_environment();
-    let home = temp_workspace(&format!("gateway-home-{name}"));
-    let guard = set_test_gateway_home(&home);
+    let home = effigy_test_support::Fixture::short_home(name).expect("fixture gateway home");
+    let guard = set_test_gateway_home(home.path());
     let result = run();
     drop(guard);
     result
@@ -1344,15 +1338,13 @@ fn a_scoped_host_task_refuses_an_alias_route_with_no_published_port() {
         let checkout = linked_worktree(&primary, "worktree-one");
         let alias = effective_alias(&checkout, "postgres");
         publish_alias_route(&checkout, &alias);
-        let table_path = gateway_dir().expect("gateway dir").join("routes.json");
-        EndpointStore::for_routes(&table_path)
-            .routes::<_, effigy_gateway::GatewayError>(|table| {
-                let mut route = table.lookup(&alias).cloned().expect("the published route");
-                route.tcp_target = None;
-                table.upsert(route);
-                Ok(())
-            })
-            .expect("withdraw the published port");
+        let home = active_home(None).expect("fixture gateway home");
+        let routes = load_desired_routes(&home).expect("published routes");
+        let mut route = lookup_route(&routes, &alias)
+            .expect("published alias")
+            .clone();
+        route.tcp_target = None;
+        upsert_desired_routes(&home, &[route]).expect("withdraw the published port");
 
         let error = run_task(&checkout, "check", &[]).expect_err("the task must refuse");
         assert_task_invocation_error_contains(error, &[&alias, "names no published upstream port"]);

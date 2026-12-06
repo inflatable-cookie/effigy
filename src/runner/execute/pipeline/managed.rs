@@ -1,5 +1,5 @@
 use super::super::super::container_command::support::validate_running_container_runtime_match;
-use super::super::super::gateway_command::gateway_up_for_managed_task;
+use super::super::super::gateway_client::reconcile_running_gateway_sync;
 use super::super::super::managed_shell::{
     managed_readiness_probe_urls, render_inline_compose_command,
     render_inline_managed_exec_command, render_inline_managed_shell_command,
@@ -24,8 +24,8 @@ use crate::runner::task_engine::{
 };
 use effigy_containers::compose::compose_args;
 use effigy_containers::session::{
-    managed_exec_command, managed_gateway_command, managed_shell_command,
-    resolve_effigy_invocation_prefix, ManagedExecRequest,
+    managed_exec_command, managed_shell_command, resolve_effigy_invocation_prefix,
+    ManagedExecRequest,
 };
 use effigy_containers::EffectiveContainerPolicy;
 use effigy_env::secret::SecretString;
@@ -1063,11 +1063,11 @@ fn should_open_workspace_shell_for_non_managed_task(
     )
 }
 
-fn build_managed_gateway_command(
+fn validate_managed_gateway_binding(
     repo_root: &std::path::Path,
     task_name: &str,
     selection: &TaskSelection<'_>,
-) -> Result<String, RunnerError> {
+) -> Result<(), RunnerError> {
     let binding_resolution = resolve_execution_binding_resolution(
         selection
             .catalog
@@ -1107,8 +1107,7 @@ fn build_managed_gateway_command(
             policy.name
         )));
     }
-    let executable = resolve_effigy_invocation_prefix().map_err(RunnerError::Cwd)?;
-    Ok(managed_gateway_command(&executable))
+    Ok(())
 }
 
 fn maybe_start_managed_gateway(
@@ -1120,8 +1119,9 @@ fn maybe_start_managed_gateway(
     if !should_start {
         return Ok(());
     }
-    let gateway_command = build_managed_gateway_command(repo_root, task_name, selection)?;
-    gateway_up_for_managed_task(&gateway_command)
+    validate_managed_gateway_binding(repo_root, task_name, selection)?;
+    reconcile_running_gateway_sync()?;
+    Ok(())
 }
 
 fn normalize_managed_lifecycle_container_ref(container_name: &str) -> Option<&str> {

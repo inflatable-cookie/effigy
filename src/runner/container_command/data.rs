@@ -820,13 +820,16 @@ mod tests {
     }
 
     struct GatewayHomeGuard {
-        _guard: crate::runner::gateway_command::TestGatewayHomeGuard,
+        _guard: crate::runner::gateway_client::paths::TestGatewayHomeGuard,
     }
 
     impl GatewayHomeGuard {
         fn set(path: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+                .expect("private gateway home");
             Self {
-                _guard: crate::runner::gateway_command::set_test_gateway_home(path),
+                _guard: crate::runner::gateway_client::paths::set_test_gateway_home(path),
             }
         }
     }
