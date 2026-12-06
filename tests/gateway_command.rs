@@ -43,7 +43,7 @@ impl PrivateGateway {
 impl Drop for PrivateGateway {
     fn drop(&mut self) {
         // Both detached children are scoped to this owner-only fixture root.
-        // This also covers a panic after a replacement has already committed.
+        // This also covers a panic after the new host starts.
         let output = self.command("down");
         if !output.status.success() && !thread::panicking() {
             panic!(
@@ -55,7 +55,7 @@ impl Drop for PrivateGateway {
 }
 
 #[test]
-fn gateway_command_restarts_a_detached_effigy_host_without_rebinding() {
+fn gateway_command_stops_and_restarts_a_detached_effigy_host() {
     let gateway = PrivateGateway::new();
     assert_eq!(gateway.run("up")["running"], true);
     let original = gateway.run("status");
@@ -67,9 +67,6 @@ fn gateway_command_restarts_a_detached_effigy_host_without_rebinding() {
     assert_eq!(replacement["identity"], "effigy");
     let replacement_pid = replacement["pid"].as_i64().expect("replacement host PID") as i32;
     assert_ne!(original_pid, replacement_pid);
-    for address in ["dns_addr", "proxy_addr", "https_addr"] {
-        assert_eq!(replacement[address], original[address], "{address}");
-    }
     let log = gateway.root().join("effigy-gateway.stderr.log");
     assert_eq!(log.metadata().unwrap().permissions().mode() & 0o777, 0o600);
 

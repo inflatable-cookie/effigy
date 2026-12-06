@@ -24,9 +24,10 @@ socket. Managed-listener rows retain the exact publisher and generation used
 to fence withdrawal.
 
 Status reads the host and its routes over the control socket. Stop includes
-the expected Effigy identity in the control request. Restart checks identity
-before requesting listener handoff, which preserves the bound sockets across
-Effigy version changes.
+the expected Effigy identity in the control request. Restart uses the same
+identity check, waits for that host's control socket to close and runs the
+ordinary startup path. A Barge host that wins the next election receives
+Effigy's routes and keeps serving.
 
 The legacy gateway crate remains available to its own test fixtures. The
 following sections describe that crate's endpoint storage and reload behavior.

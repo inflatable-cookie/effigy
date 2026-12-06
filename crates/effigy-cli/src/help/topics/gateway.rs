@@ -9,7 +9,7 @@ pub(crate) fn render_gateway_help<R: HelpRenderer + ?Sized>(renderer: &mut R) ->
             "Operate the shared Barge DNS and reverse-proxy gateway.",
             "`gateway up` reuses a running host or starts one as your user, then reconciles the routes Effigy has recorded.",
             "`gateway status` reports the host identity and its bound listeners, routes and counters.",
-            "`gateway down` stops an Effigy host. `gateway restart` hands its listeners to a new Effigy process. Use Barge to stop or restart a Barge host.",
+            "`gateway down` stops an Effigy host. `gateway restart` stops it before starting or joining the next host. Use Barge to stop or restart a Barge host.",
             "Run `gateway setup` to configure DNS and mkcert trust for an Effigy-hosted gateway. macOS setup installs the shared bind broker. A standalone Effigy host on Linux uses HTTP port 18080 and HTTPS port 18443.",
             "`--private-state-root <DIR>` (or `EFFIGY_GATEWAY_PRIVATE_STATE_ROOT=<DIR>` for managed startup) runs a disposable, unprivileged loopback gateway with its own CA. It never touches host trust or resolver state; clients trust `<DIR>/ca/rootCA.pem` and use the reported addresses.",
         ],

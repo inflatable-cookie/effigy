@@ -120,7 +120,7 @@ fn an_elected_daemon_reconciles_without_an_up_client() {
     )
     .unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = serve_host(config, Some(location.home), false, async {
+    let server = serve_host(config, Some(location.home), async {
         let _ = stopped.await;
     });
     let check = async {
@@ -197,26 +197,12 @@ fn up_reuses_a_barge_host_and_reports_foreign_route_conflicts() {
 
             let error = down(&location, false).await.unwrap_err();
             assert!(error.reason().contains("barge gateway stop"));
-            let error = restart(&location, |_| panic!("restart must refuse a Barge host"))
-                .await
-                .unwrap_err();
-            assert!(error.reason().contains("barge gateway serve --replace"));
-
-            let config = host_config(
-                location.paths.clone(),
-                Some(root.path()),
-                HostOptions::default(),
-            )
-            .unwrap();
-            let error = crate::runner::gateway_client::serve_host(
-                config,
-                Some(location.home),
-                true,
-                std::future::pending(),
-            )
+            let error = restart(&location.paths, async {
+                panic!("restart must refuse a Barge host before starting")
+            })
             .await
             .unwrap_err();
-            assert!(error.reason().contains("hosted by `barge`"));
+            assert!(error.reason().contains("barge gateway serve --replace"));
 
             assert_eq!(client.status().await.unwrap().identity, "barge");
             let live = client.list().await.unwrap();
@@ -233,6 +219,77 @@ fn up_reuses_a_barge_host_and_reports_foreign_route_conflicts() {
         };
         tokio::join!(server, check);
     });
+}
+
+#[test]
+fn restart_refuses_a_fixed_private_port_before_stopping_the_host() {
+    let root = gateway_state("gc");
+    let original = RunningHost::spawn(root.path());
+    original.wait_until_ready();
+    let before = status_json(root.path());
+    let mut private = private_args(root.path());
+    private.proxy_addr = Some("127.0.0.1:9000".parse().unwrap());
+
+    let error = run_gateway(GatewayArgs {
+        subcommand: GatewaySubcommand::Restart,
+        private: Some(private),
+        output_json: true,
+    })
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("`--proxy-addr` needs a loopback address with port 0"));
+    let after = status_json(root.path());
+    assert_eq!(after["pid"], before["pid"]);
+    assert_eq!(after["proxy_addr"], before["proxy_addr"]);
+}
+
+#[test]
+fn restart_reconciles_into_barge_if_it_wins_after_effigy_stops() {
+    let root = gateway_state("gc");
+    let location = GatewayLocation::resolve(Some(&private_args(root.path()))).unwrap();
+    let original = RunningHost::spawn(root.path());
+    original.wait_until_ready();
+    seed(root.path(), "after-restart.test");
+
+    runtime().unwrap().block_on(async {
+        let report = restart(&location.paths, async {
+            assert!(connect_optional(&location.paths).await.unwrap().is_none());
+
+            let mut config = Config::private(root.path());
+            config.identity = "barge".to_owned();
+            let barge_gateway::Election::Host(host) = barge_gateway::elect(config).await.unwrap()
+            else {
+                panic!("Barge should win the election after Effigy stops");
+            };
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let server = host.serve(async {
+                let _ = stopped.await;
+            });
+            let check = async {
+                let report =
+                    ensure_connected_and_reconcile(&location.paths, &location.home, || {
+                        panic!("restart must reuse the new Barge host")
+                    })
+                    .await
+                    .unwrap();
+                let mut client = Client::connect(&location.paths.control).await.unwrap();
+                assert_eq!(client.status().await.unwrap().identity, "barge");
+                assert_eq!(
+                    client.list().await.unwrap()[0].route.name,
+                    "after-restart.test"
+                );
+                stop.send(()).unwrap();
+                report
+            };
+            let ((), report) = tokio::join!(server, check);
+            Ok(report)
+        })
+        .await
+        .unwrap();
+        assert_eq!(report.registered, ["after-restart.test"]);
+    });
+    assert!(!location.paths.control.exists());
 }
 
 fn status_json(root: &Path) -> Value {

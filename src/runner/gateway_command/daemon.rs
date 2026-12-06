@@ -41,7 +41,10 @@ pub fn run_internal_gateway(args: InternalGatewayArgs) -> Result<String, RunnerE
         }
         let mut terminate = signal(SignalKind::terminate()).map_err(RunnerError::Cwd)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(RunnerError::Cwd)?;
-        serve_host(config, Some(location.home), args.replace, async {
+        if args.replace {
+            super::stop_effigy_host(&config.paths).await?;
+        }
+        serve_host(config, Some(location.home), async {
             tokio::select! {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}
@@ -64,11 +67,10 @@ pub(super) fn prepare_state(paths: &Paths) -> io::Result<()> {
 pub(super) fn spawn_detached_host(
     location: &GatewayLocation,
     private: Option<&GatewayPrivateArgs>,
-    replace: bool,
 ) -> Result<Child, GatewayClientError> {
     #[cfg(test)]
     return {
-        let _ = (location, private, replace);
+        let _ = (location, private);
         Err(GatewayClientError::new(
             "launch the Effigy gateway host",
             "the test harness requires a private in-process host",
@@ -92,9 +94,6 @@ pub(super) fn spawn_detached_host(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(log));
-        if replace {
-            command.arg("--replace");
-        }
         if let Some(root) = &location.private_root {
             command.arg("--private-state-root").arg(root);
         }

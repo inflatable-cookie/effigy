@@ -1888,9 +1888,10 @@ before the administrator prompt.
 `gateway up` and managed startup reuse the current host or start an Effigy
 host as your user. They reconcile the desired routes in
 `~/.effigy/state/machine.db`. Status reports the host identity, PID, listeners,
-traffic counters and live routes. `gateway restart` asks a running Effigy host
-to hand off its listeners and starts a host when the gateway is stopped. Run
-`gateway up` after changing the desired route record out of band.
+traffic counters and live routes. `gateway restart` stops the current Effigy
+host and starts or joins the next host. Listener service is briefly interrupted
+while the next host starts. Run `gateway up` after changing the desired route
+record out of band.
 
 ### A deleted checkout's domain and address
 

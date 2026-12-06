@@ -14,9 +14,8 @@ use super::gateway_client::paths::{
     active_home, active_paths, selected_private_root, IDENTITY, PRIVATE_STATE_ROOT_ENV,
 };
 use super::gateway_client::{
-    connect_optional, desired::load_desired_routes, effigy_host_for_restart,
-    ensure_connected_and_reconcile, read_status, reconcile_record, runtime, GatewayClientError,
-    ReconcileReport,
+    connect_optional, desired::load_desired_routes, ensure_connected_and_reconcile, read_status,
+    runtime, GatewayClientError, ReconcileReport,
 };
 
 mod daemon;
@@ -28,7 +27,6 @@ mod tests;
 pub use daemon::run_internal_gateway;
 
 const STDERR_LOG: &str = "effigy-gateway.stderr.log";
-const START_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_POLL: Duration = Duration::from_millis(50);
 
@@ -40,6 +38,20 @@ struct GatewayLocation {
 
 impl GatewayLocation {
     fn resolve(private: Option<&GatewayPrivateArgs>) -> Result<Self, GatewayClientError> {
+        if let Some(private) = private {
+            for (flag, address) in [
+                ("--dns-addr", private.dns_addr),
+                ("--proxy-addr", private.proxy_addr),
+                ("--https-addr", private.https_addr),
+            ] {
+                if address.is_some_and(|addr| !addr.ip().is_loopback() || addr.port() != 0) {
+                    return Err(GatewayClientError::new(
+                        "configure private gateway listeners",
+                        format!("`{flag}` needs a loopback address with port 0"),
+                    ));
+                }
+            }
+        }
         let private_root = private
             .map(|private| private.state_root.clone())
             .or_else(selected_private_root);
@@ -71,15 +83,15 @@ pub(super) fn run_gateway(args: GatewayArgs) -> Result<String, RunnerError> {
         GatewaySubcommand::Setup { .. } => unreachable!("setup dispatched before state resolution"),
         GatewaySubcommand::SetupTls => setup::setup_tls(&location, args.output_json),
         GatewaySubcommand::Up | GatewaySubcommand::Restart => {
-            let replace = args.subcommand == GatewaySubcommand::Restart;
-            let (command, action) = if replace {
-                ("restart", "replacing the Effigy gateway")
+            let restarting = args.subcommand == GatewaySubcommand::Restart;
+            let (command, action) = if restarting {
+                ("restart", "restarting the Effigy gateway")
             } else {
                 ("up", "connecting to the gateway")
             };
             let report =
                 live_progress(action, "the gateway control socket to answer", |progress| {
-                    let report = start_detached(&location, args.private.as_ref(), replace)?;
+                    let report = start_detached(&location, args.private.as_ref(), restarting)?;
                     progress.update(|_| {
                         effigy_ui::steps::ProgressFrame::new("gateway control socket ready")
                     });
@@ -124,23 +136,18 @@ fn refuse_fixture_mutation(private: bool) -> Result<(), RunnerError> {
 fn start_detached(
     location: &GatewayLocation,
     private: Option<&GatewayPrivateArgs>,
-    replace: bool,
+    restarting: bool,
 ) -> Result<ReconcileReport, GatewayClientError> {
     let mut child = None;
     let result = runtime()?.block_on(async {
-        let mut spawn = |replace| {
-            let process = daemon::spawn_detached_host(location, private, replace)?;
-            let pid = process.id();
-            child = Some(process);
-            Ok(pid)
-        };
-        if replace {
-            restart(location, spawn).await
+        let start = ensure_connected_and_reconcile(&location.paths, &location.home, || {
+            child = Some(daemon::spawn_detached_host(location, private)?);
+            Ok(())
+        });
+        if restarting {
+            restart(&location.paths, start).await
         } else {
-            ensure_connected_and_reconcile(&location.paths, &location.home, || {
-                spawn(false).map(|_| ())
-            })
-            .await
+            start.await
         }
     });
     let Some(mut child): Option<Child> = child else {
@@ -164,43 +171,28 @@ fn start_detached(
 }
 
 async fn restart(
-    location: &GatewayLocation,
-    spawn: impl FnOnce(bool) -> Result<u32, GatewayClientError>,
+    paths: &Paths,
+    start: impl std::future::Future<Output = Result<ReconcileReport, GatewayClientError>>,
 ) -> Result<ReconcileReport, GatewayClientError> {
-    let replacing = effigy_host_for_restart(&location.paths).await?.is_some();
-    let pid = spawn(replacing)?;
-    let client = timeout(START_TIMEOUT, async {
-        loop {
-            if let Ok(Some(mut client)) = connect_optional(&location.paths).await {
-                if let Ok(status) = read_status(&mut client).await {
-                    if status.pid == pid && status.identity == IDENTITY {
-                        return client;
-                    }
-                }
-            }
-            sleep(CONTROL_POLL).await;
-        }
-    })
-    .await
-    .map_err(|_| {
-        GatewayClientError::new(
-            "restart the machine gateway",
-            format!("the new Effigy host (PID {pid}) did not publish a ready control socket"),
-        )
-    })?;
-    reconcile_record(client, &location.home).await
+    stop_effigy_host(paths).await?;
+    start.await
 }
 
 async fn down(location: &GatewayLocation, output_json: bool) -> Result<String, GatewayClientError> {
-    let Some(mut client) = connect_optional(&location.paths).await? else {
-        return Ok(render_down(None, output_json));
+    let stopped = stop_effigy_host(&location.paths).await?;
+    Ok(render_down(stopped, output_json))
+}
+
+async fn stop_effigy_host(paths: &Paths) -> Result<Option<u32>, GatewayClientError> {
+    let Some(mut client) = connect_optional(paths).await? else {
+        return Ok(None);
     };
     let status = read_status(&mut client).await?;
     if status.identity != IDENTITY {
         return Err(GatewayClientError::new(
             "stop the machine gateway",
             format!(
-                "gateway is hosted by `{}` (PID {}); run `barge gateway stop` to stop it",
+                "gateway is hosted by `{}` (PID {}); use `barge gateway stop` to stop it or `barge gateway serve --replace` to restart it",
                 status.identity, status.pid,
             ),
         ));
@@ -212,15 +204,14 @@ async fn down(location: &GatewayLocation, output_json: bool) -> Result<String, G
     drop(client);
     timeout(STOP_TIMEOUT, async {
         // Wait for the stopping host to remove the socket. A new host may
-        // bind the same pathname, so a different PID also settles this stop.
+        // bind the same pathname, so a different host also settles this stop.
         loop {
-            match connect_optional(&location.paths).await {
+            match connect_optional(paths).await {
                 Ok(None) => break,
                 Ok(Some(mut client)) => {
-                    if read_status(&mut client)
-                        .await
-                        .is_ok_and(|live| live.pid != status.pid)
-                    {
+                    if read_status(&mut client).await.is_ok_and(|live| {
+                        live.pid != status.pid || live.identity != status.identity
+                    }) {
                         break;
                     }
                 }
@@ -239,7 +230,7 @@ async fn down(location: &GatewayLocation, output_json: bool) -> Result<String, G
             ),
         )
     })?;
-    Ok(render_down(Some(status.pid), output_json))
+    Ok(Some(status.pid))
 }
 
 fn render_down(pid: Option<u32>, output_json: bool) -> String {

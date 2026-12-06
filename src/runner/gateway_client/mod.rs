@@ -26,9 +26,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use barge_gateway::{
-    elect, elect_replacing, Client, Config, Election, Owner, Paths, Route, RouteEntry, Status,
-};
+use barge_gateway::{elect, Client, Config, Election, Owner, Paths, Route, RouteEntry, Status};
 
 use self::desired::{
     checkout_is_gone, dead_claim, edit_desired_routes, load_desired_routes, lookup_route,
@@ -260,7 +258,7 @@ pub(crate) async fn ensure_connected_and_reconcile(
 
 /// Hold the same Store gate as route publication so an earlier snapshot
 /// cannot undo a route another Effigy invocation has just published.
-pub(super) async fn reconcile_record(
+async fn reconcile_record(
     mut client: Client,
     home: &Path,
 ) -> Result<ReconcileReport, GatewayClientError> {
@@ -280,16 +278,12 @@ pub(super) async fn reconcile_record(
 pub(crate) async fn serve_host(
     config: Config,
     home: Option<PathBuf>,
-    replace: bool,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<HostOutcome, GatewayClientError> {
     let paths = config.paths.clone();
-    let election = if replace && effigy_host_for_restart(&paths).await?.is_some() {
-        elect_replacing(config).await
-    } else {
-        elect(config).await
-    }
-    .map_err(|error| GatewayClientError::new("elect the machine gateway host", error))?;
+    let election = elect(config)
+        .await
+        .map_err(|error| GatewayClientError::new("elect the machine gateway host", error))?;
     match election {
         Election::Host(host) => {
             let server = host.serve(shutdown);
@@ -327,25 +321,6 @@ pub(crate) async fn serve_host(
             "the election returned an outcome this build does not serve; upgrade Effigy",
         )),
     }
-}
-
-pub(super) async fn effigy_host_for_restart(
-    paths: &Paths,
-) -> Result<Option<Status>, GatewayClientError> {
-    let Some(mut client) = connect_optional(paths).await? else {
-        return Ok(None);
-    };
-    let status = read_status(&mut client).await?;
-    if status.identity != paths::IDENTITY {
-        return Err(GatewayClientError::new(
-            "restart the machine gateway",
-            format!(
-                "gateway is hosted by `{}`; restart it with `barge gateway serve --replace` or stop it with `barge gateway stop`",
-                status.identity,
-            ),
-        ));
-    }
-    Ok(Some(status))
 }
 
 /// Whether the host refused this one route rather than failing the connection.
