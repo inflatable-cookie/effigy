@@ -19,6 +19,26 @@ const SHARED_COMPOSER_HOME_VOLUME_SOURCE: &str = "effigy-shared-composer-home";
 /// Container target for the host `~/.gitconfig` mount.
 const HOST_GIT_CONFIG_TARGET: &str = "/home/dev/.gitconfig";
 
+/// Environment selector for a private gateway's state root. A private gateway
+/// never reads or mounts the host mkcert root CA. Same name and value as the
+/// gateway's `private_state::PRIVATE_STATE_ROOT_ENV`, which the container
+/// layer no longer depends on.
+pub(super) const PRIVATE_STATE_ROOT_ENV: &str = "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT";
+
+/// Explicit absolute mkcert program override, matching the gateway's
+/// `MKCERT_BIN_ENV`.
+const MKCERT_BIN_ENV: &str = "EFFIGY_GATEWAY_MKCERT_BIN";
+
+/// Trusted install prefixes searched for mkcert when no override is set.
+const SAFE_MKCERT_SEARCH_DIRS: &[&str] = &[
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+];
+
 /// Container target for the host mkcert local root CA. Workspace catalog
 /// images run `update-ca-certificates` on entrypoint, which scans
 /// `/usr/local/share/ca-certificates/*.crt`, so HTTPS calls from inside
@@ -239,7 +259,7 @@ pub(crate) fn build_host_mkcert_ca_mount(
     primary_service: &str,
     catalog_capabilities: WorkspaceCatalogCapabilities,
 ) -> Option<RenderedWorkspaceMount> {
-    if std::env::var_os(effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV).is_some() {
+    if std::env::var_os(PRIVATE_STATE_ROOT_ENV).is_some() {
         return None;
     }
     let service = config.services.get(primary_service)?;
@@ -352,15 +372,64 @@ pub(crate) fn build_workspace_runtime_environment(
     Ok(env)
 }
 
-/// Resolve the host's mkcert root CA PEM. Tests override via
-/// [`with_test_host_mkcert_root_ca`] to avoid invoking the real
-/// `mkcert` binary or touching the developer's actual CA root.
+/// Resolve the host root CA PEM that workspace containers should trust.
+///
+/// Barge's gateway CA comes first: it signs the certificates the machine
+/// gateway serves, so a container that trusts it can reach those HTTPS
+/// routes. mkcert's own root is the fallback. Tests override via
+/// [`with_test_host_mkcert_root_ca`] to avoid invoking the real `mkcert`
+/// binary or touching the developer's actual CA roots.
 fn host_mkcert_root_ca_pem() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(value) = test_host_mkcert_root_ca_override() {
         return value;
     }
-    effigy_gateway::tls::mkcert_root_ca_pem()
+    let barge_state_dir = barge::Barge::open_read_only()
+        .ok()
+        .map(|barge| barge.state_dir().to_path_buf());
+    root_ca_pem_from(barge_state_dir.as_deref(), &mkcert_program())
+}
+
+/// Barge's gateway CA when that file exists, else mkcert's root CA from
+/// `mkcert` at `mkcert_program`.
+pub(super) fn root_ca_pem_from(barge_state_dir: Option<&Path>, mkcert_program: &Path) -> Option<PathBuf> {
+    barge_state_dir
+        .map(|dir| dir.join("gateway/ca/rootCA.pem"))
+        .filter(|pem| pem.is_file())
+        .or_else(|| mkcert_caroot_root_ca(mkcert_program))
+}
+
+/// The mkcert program: an absolute `EFFIGY_GATEWAY_MKCERT_BIN` override,
+/// else the first trusted install prefix that holds one, else `mkcert` on
+/// `PATH`.
+fn mkcert_program() -> PathBuf {
+    if let Some(explicit) = std::env::var_os(MKCERT_BIN_ENV).map(PathBuf::from) {
+        if explicit.is_absolute() && explicit.is_file() {
+            return explicit;
+        }
+    }
+    SAFE_MKCERT_SEARCH_DIRS
+        .iter()
+        .map(|dir| Path::new(dir).join("mkcert"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("mkcert"))
+}
+
+/// `rootCA.pem` inside `mkcert -CAROOT`, when mkcert runs and that file exists.
+fn mkcert_caroot_root_ca(mkcert_program: &Path) -> Option<PathBuf> {
+    let output = ProcessCommand::new(mkcert_program)
+        .arg("-CAROOT")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let caroot = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if caroot.is_empty() {
+        return None;
+    }
+    let pem = PathBuf::from(caroot).join("rootCA.pem");
+    pem.is_file().then_some(pem)
 }
 
 /// Resolve the host's home directory. Tests can override via

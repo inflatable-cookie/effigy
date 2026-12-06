@@ -44,9 +44,10 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-barge = { git = "https://github.com/inflatable-cookie/barge", rev = "cc9747d40c89c574f9f72d164e48f508679eecd2" }
-barge-containers = { git = "https://github.com/inflatable-cookie/barge", rev = "cc9747d40c89c574f9f72d164e48f508679eecd2" }
-barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "cc9747d40c89c574f9f72d164e48f508679eecd2" }
+barge = { git = "https://github.com/inflatable-cookie/barge", rev = "e584ad207e5af568a77a281e702817f25ad90d3e" }
+barge-containers = { git = "https://github.com/inflatable-cookie/barge", rev = "e584ad207e5af568a77a281e702817f25ad90d3e" }
+barge-gateway = { git = "https://github.com/inflatable-cookie/barge", rev = "e584ad207e5af568a77a281e702817f25ad90d3e" }
+barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "e584ad207e5af568a77a281e702817f25ad90d3e" }
 
 [workspace.lints]
 
@@ -99,6 +100,7 @@ fault-injection = ["effigy-kernel/fault-injection"]
 [dependencies]
 barge.workspace = true
 barge-containers.workspace = true
+barge-gateway.workspace = true
 barge-machine.workspace = true
 base64 = "0.23"
 effigy-bootstrap = { path = "crates/effigy-bootstrap" }

@@ -206,6 +206,7 @@ fn resolve_builder_with_runtime(
                     arch: arch.into(),
                 },
                 needs: barge::run::Capabilities::default(),
+                image: None,
                 source: RunSource {
                     repo: String::new(),
                     base: String::new(),

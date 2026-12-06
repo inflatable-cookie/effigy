@@ -285,6 +285,7 @@ fn placement_request(
     let mut request = RunRequest {
         platform: PlatformConstraint::Local,
         needs: Capabilities::default(),
+        image: None,
         source: empty_source(),
         version: RunVersion::V2,
         prepare: None,
@@ -2516,6 +2517,7 @@ mod tests {
                 load: None,
                 labels: Vec::new(),
                 run_capabilities: self.0.get(machine).cloned().unwrap_or_default(),
+                run_images: Vec::new(),
             }
         }
     }

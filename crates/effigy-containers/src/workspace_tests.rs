@@ -607,7 +607,7 @@ mod host_git_mount_tests {
             // A private gateway never reads the host CA, so these rows prove
             // the mount decision on the host path the tests control.
             let _environment = RestoreEnvironmentVariable::remove(
-                effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV,
+                crate::workspace::host_integration::PRIVATE_STATE_ROOT_ENV,
             );
             let renders = match host {
                 Host::Home(entries) => {
@@ -781,7 +781,7 @@ mod host_git_mount_tests {
         // The mkcert root CA mounts read-only.
         {
             let _environment = RestoreEnvironmentVariable::remove(
-                effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV,
+                crate::workspace::host_integration::PRIVATE_STATE_ROOT_ENV,
             );
             let dir = temp_dir("mkcert-present");
             let pem = dir.join("rootCA.pem");
@@ -861,7 +861,7 @@ mod host_git_mount_tests {
         let pem = dir.join("rootCA.pem");
         fs::write(&pem, "host CA sentinel").expect("write host CA sentinel");
         let config = make_config("php-fpm", enabled_params());
-        let variable = effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV;
+        let variable = crate::workspace::host_integration::PRIVATE_STATE_ROOT_ENV;
         let _restore = RestoreEnvironmentVariable::set(variable, dir.as_os_str());
 
         let mount = with_test_host_mkcert_root_ca(Some(&pem), || {
@@ -913,7 +913,7 @@ mod host_git_mount_tests {
     #[test]
     fn mkcert_ca_mount_supported_for_node_catalog_entrypoint() {
         let _environment = RestoreEnvironmentVariable::remove(
-            effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV,
+            crate::workspace::host_integration::PRIVATE_STATE_ROOT_ENV,
         );
         // `node` declares `installs_mkcert_ca` and its Dockerfile entrypoint
         // runs `update-ca-certificates`, matching the other trust-aware
@@ -1935,5 +1935,99 @@ mod guest_isolation_tests {
         )
         .expect("ordinary volumes and the checkout mount are allowed");
         let _ = fs::remove_dir_all(repo_root);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod mkcert_root_ca_tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use super::super::host_integration::root_ca_pem_from;
+
+    /// A fixture directory owned until this test process exits. Every path
+    /// these tests read or write lives under it, never the developer's CA.
+    fn temp_dir(label: &str) -> PathBuf {
+        let path = effigy_test_support::Fixture::process_lifetime(&format!(
+            "effigy-mkcert-root-{label}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ))
+        .expect("fixture directory");
+        fs::create_dir_all(&path).expect("mkdir");
+        path
+    }
+
+    /// A stand-in `mkcert` whose `-CAROOT` answers `caroot`, so the real
+    /// `-CAROOT` invocation runs without touching the host's mkcert root.
+    fn fake_mkcert(dir: &Path, caroot: &Path) -> PathBuf {
+        let program = dir.join("mkcert");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\nprintf '%s' '{}'\n", caroot.display()),
+        )
+        .expect("write fake mkcert");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("make fake mkcert executable");
+        program
+    }
+
+    fn write_pem(path: &Path) {
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(path, "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n")
+            .expect("write pem");
+    }
+
+    #[test]
+    fn barge_gateway_ca_is_preferred_when_present() {
+        let root = temp_dir("barge-preferred");
+        let barge_state = root.join("barge");
+        let barge_ca = barge_state.join("gateway/ca/rootCA.pem");
+        write_pem(&barge_ca);
+        let caroot = root.join("mkcert-caroot");
+        write_pem(&caroot.join("rootCA.pem"));
+        let mkcert = fake_mkcert(&root, &caroot);
+
+        assert_eq!(
+            root_ca_pem_from(Some(&barge_state), &mkcert),
+            Some(barge_ca),
+            "Barge's gateway CA wins over mkcert's root when both exist"
+        );
+    }
+
+    #[test]
+    fn mkcert_caroot_is_used_when_barge_gateway_ca_is_absent() {
+        let root = temp_dir("mkcert-fallback");
+        // Barge's state directory exists but holds no gateway CA.
+        let barge_state = root.join("barge");
+        fs::create_dir_all(&barge_state).expect("mkdir");
+        let caroot = root.join("mkcert-caroot");
+        write_pem(&caroot.join("rootCA.pem"));
+        let mkcert = fake_mkcert(&root, &caroot);
+        let expected = caroot.join("rootCA.pem");
+
+        assert_eq!(
+            root_ca_pem_from(Some(&barge_state), &mkcert),
+            Some(expected.clone()),
+            "an absent Barge CA falls back to `mkcert -CAROOT/rootCA.pem`"
+        );
+        assert_eq!(
+            root_ca_pem_from(None, &mkcert),
+            Some(expected),
+            "with no Barge state directory at all, mkcert's root is still used"
+        );
+    }
+
+    #[test]
+    fn no_root_ca_is_mounted_when_neither_source_has_one() {
+        let root = temp_dir("no-root-ca");
+        let caroot = root.join("mkcert-caroot");
+        fs::create_dir_all(&caroot).expect("mkdir");
+        let mkcert = fake_mkcert(&root, &caroot);
+
+        assert_eq!(root_ca_pem_from(Some(&root.join("barge")), &mkcert), None);
     }
 }

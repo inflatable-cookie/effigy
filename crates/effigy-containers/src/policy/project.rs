@@ -123,7 +123,7 @@ fn checkout_identity_key(repo_root: &Path) -> Result<String, ContainerPolicyErro
                 repo_root.display()
             ))
         })?;
-    let digest = effigy_gateway::ports::sha256_hex(checkout.as_os_str().as_encoded_bytes());
+    let digest = effigy_core::git_source::sha256_hex(checkout.as_os_str().as_encoded_bytes());
     Ok(digest[..12].to_owned())
 }
 

@@ -4,6 +4,7 @@ pub mod data_from;
 pub mod host_alias;
 pub mod host_process_env;
 pub mod hosts;
+pub(crate) mod host_ports;
 pub mod inline_workspace;
 pub mod load;
 pub mod model;

@@ -1012,7 +1012,7 @@ fn shared_render_relocates_path_components_only() {
     };
     let original: serde_yaml::Value = serde_yaml::from_str(&pending.compose_yaml).unwrap();
     let old_digest =
-        effigy_gateway::ports::sha256_hex(serde_yaml::to_string(&original).unwrap().as_bytes());
+        effigy_core::git_source::sha256_hex(serde_yaml::to_string(&original).unwrap().as_bytes());
     let (render, digest, _) =
         finish_shared_render(pending, crate::compose::ComposeBackend::Docker).unwrap();
     let document: serde_yaml::Value =

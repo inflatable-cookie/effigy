@@ -4,7 +4,7 @@
 //! there is nothing to allocate or release here.
 use std::collections::BTreeSet;
 
-use effigy_gateway::ports::{port_holder, port_is_free};
+use super::host_ports::{port_holder, port_is_free};
 
 /// The concrete host port a declared binding pins, if it pins one.
 ///
