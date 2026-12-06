@@ -1188,6 +1188,76 @@ mod guest_isolation_tests {
         ))
         .expect("long mount");
         assert!(check(long_rw, Some(&expected)).is_err());
+        for forbidden_target in ["/run/effigy/bin", "/run/effigy/context.json"] {
+            let forbidden_expected = ExpectedRuntimeSecretMount {
+                source: source.clone(),
+                target: forbidden_target.to_owned(),
+            };
+            assert!(
+                check(
+                    short(&source, forbidden_target, "ro"),
+                    Some(&forbidden_expected)
+                )
+                .is_err(),
+                "non-secrets /run/effigy target must stay refused: {forbidden_target}"
+            );
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_mount_runtime_secrets_rejects_dangling_leaf_or_parent_symlinks() {
+        let root = temp_dir("runtime-secrets-dangling");
+        let canonical = root.canonicalize().expect("canonical root");
+        let secrets_parent = canonical.join(".effigy/runtime/secrets");
+        fs::create_dir_all(&secrets_parent).expect("create secrets parent");
+        let source = secrets_parent.join("web");
+        std::os::unix::fs::symlink(canonical.join("missing-target"), &source)
+            .expect("dangling leaf symlink");
+        let expected = ExpectedRuntimeSecretMount {
+            source: source.clone(),
+            target: "/run/effigy/secrets".to_owned(),
+        };
+        let context = ComposeMountContext::read(&root, None, &[]);
+        let entry =
+            serde_yaml::Value::String(format!("{}:/run/effigy/secrets:ro", source.display()));
+        assert_eq!(resolve_mount_source(&source), None);
+        assert_eq!(resolve_mount_source(&source.join(".")), None);
+        let error = enforce_effective_guest_volume_isolation_against(
+            "web",
+            &canonical,
+            Path::new("/workspace"),
+            &root,
+            &context,
+            std::slice::from_ref(&entry),
+            Some(&expected),
+        )
+        .expect_err("dangling leaf symlink must not pass lexical fallback");
+        assert!(
+            error.to_string().contains("overlaps the guest's own store"),
+            "{error}"
+        );
+
+        fs::remove_file(&source).expect("remove leaf symlink");
+        fs::remove_dir(&secrets_parent).expect("remove secrets parent");
+        std::os::unix::fs::symlink(canonical.join("missing-parent"), &secrets_parent)
+            .expect("dangling parent symlink");
+        assert_eq!(resolve_mount_source(&source), None);
+        let error = enforce_effective_guest_volume_isolation_against(
+            "web",
+            &canonical,
+            Path::new("/workspace"),
+            &root,
+            &context,
+            &[entry],
+            Some(&expected),
+        )
+        .expect_err("dangling parent symlink must not pass lexical fallback");
+        assert!(
+            error.to_string().contains("overlaps the guest's own store"),
+            "{error}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 
