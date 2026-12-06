@@ -2221,4 +2221,69 @@ mod mkcert_root_ca_tests {
             "/usr/local/share/ca-certificates/effigy-mkcert.crt"
         );
     }
+
+    #[test]
+    fn custom_ca_root_in_installation_receipt_mounts_into_workspace_containers() {
+        let root = temp_dir("custom-ca-root");
+        let barge_state = root.join("barge");
+        let gateway_dir = barge_state.join("gateway");
+        fs::create_dir_all(&gateway_dir).expect("mkdir gateway");
+
+        let custom_ca_dir = root.join("custom-ca");
+        let custom_pem = custom_ca_dir.join("rootCA.pem");
+        write_pem(&custom_pem);
+
+        fs::write(
+            gateway_dir.join("installation.json"),
+            serde_json::json!({
+                "ca_root": custom_ca_dir,
+                "ca_external": true,
+            })
+            .to_string(),
+        )
+        .expect("write installation.json");
+
+        let absent_caroot = root.join("absent-caroot");
+        fs::create_dir_all(&absent_caroot).expect("mkdir absent caroot");
+        let mkcert = fake_mkcert(&root, &absent_caroot);
+
+        let cas = root_cas_from(std::slice::from_ref(&barge_state), &mkcert);
+        assert_eq!(
+            cas,
+            HostRootCas {
+                barge: Some(custom_pem.clone()),
+                mkcert: None,
+            }
+        );
+        let mounts = host_root_ca_mounts(&cas);
+        assert_eq!(
+            rendered(&mounts),
+            vec![(TRIGGER, format!("{}:{TRIGGER}:ro", custom_pem.display()))]
+        );
+
+        // Without `installation.json`, `effigy-setup.json` `ca_root` is honored too.
+        fs::remove_file(gateway_dir.join("installation.json")).expect("remove installation.json");
+        let adopted_ca_dir = root.join("adopted-ca");
+        let adopted_pem = adopted_ca_dir.join("rootCA.pem");
+        write_pem(&adopted_pem);
+        fs::write(
+            gateway_dir.join("effigy-setup.json"),
+            serde_json::json!({
+                "pending": false,
+                "suffixes": ["test"],
+                "ca_root": adopted_ca_dir,
+                "ca_external": true,
+            })
+            .to_string(),
+        )
+        .expect("write effigy-setup.json");
+
+        assert_eq!(
+            root_cas_from(&[barge_state], &mkcert),
+            HostRootCas {
+                barge: Some(adopted_pem),
+                mkcert: None,
+            }
+        );
+    }
 }

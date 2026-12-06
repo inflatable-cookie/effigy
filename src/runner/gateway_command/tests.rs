@@ -5,7 +5,7 @@ use barge_gateway::{Client, Config, Owner, Route};
 use effigy_test_support::Fixture;
 
 use crate::runner::gateway_client::desired::{upsert_desired_routes, DesiredRoute};
-use crate::runner::gateway_client::paths::{host_config, HostOptions};
+use crate::runner::gateway_client::paths::{host_config, private_paths, HostOptions};
 use crate::runner::gateway_client::tests::{gateway_state, RunningHost};
 
 use super::*;
@@ -367,6 +367,8 @@ fn setup_records_partial_ownership_and_publishes_suffixes_only_after_success() {
         suffixes: suffixes.clone(),
         #[cfg(target_os = "macos")]
         broker_digest: "fixture".to_owned(),
+        ca_root: None,
+        ca_external: false,
     };
     let plan = setup::resolver_plan(state, Resolver::Macos, &suffixes, false).unwrap();
     let apply = |plan: &ResolverPlan, refuse_test_suffix: bool| -> Result<(), RunnerError> {
@@ -411,4 +413,251 @@ fn fake_elevation(
         ElevatedStep::Run(command) => commands.push(command.clone()),
     }
     Ok(())
+}
+
+#[test]
+fn setup_mkcert_preflight_requires_an_executable_on_path() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let empty = Fixture::new("gateway-no-mkcert-").unwrap();
+    let error = setup::ensure_mkcert_in_path(Some(empty.path().as_os_str())).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("brew install mkcert"), "{message}");
+    assert!(message.contains("package manager"), "{message}");
+
+    let absent = setup::ensure_mkcert_in_path(None).unwrap_err().to_string();
+    assert!(absent.contains("brew install mkcert"), "{absent}");
+
+    // A non-executable file or directory named `mkcert` does not satisfy preflight.
+    let non_exec = empty.path().join("mkcert");
+    std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(setup::ensure_mkcert_in_path(Some(empty.path().as_os_str())).is_err());
+
+    let dir_bin = Fixture::new("gateway-dir-mkcert-").unwrap();
+    std::fs::create_dir_all(dir_bin.path().join("mkcert")).unwrap();
+    assert!(setup::ensure_mkcert_in_path(Some(dir_bin.path().as_os_str())).is_err());
+
+    // An executable `mkcert` on PATH passes without invoking a subprocess.
+    std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = std::env::join_paths([dir_bin.path(), empty.path()]).unwrap();
+    setup::ensure_mkcert_in_path(Some(OsStr::new(&path_env))).unwrap();
+}
+
+#[test]
+fn setup_adopts_existing_mkcert_ca_and_preserves_it_on_remove() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::runner::gateway_client::paths::{read_effigy_setup, EffigySetup};
+
+    let root = Fixture::new("gateway-ca-adopt-").unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    // Missing CA falls back to managed `<state>/ca` (`ca_external = false`).
+    let absent_caroot = root.path().join("missing-caroot");
+    assert_eq!(
+        setup::discover_existing_ca_root_from(&state, Some(absent_caroot.as_os_str()), None, None),
+        None
+    );
+    assert_eq!(
+        setup::resolve_setup_ca_from(&state, None, Some(absent_caroot.as_os_str()), None, None),
+        (None, false)
+    );
+
+    // A CA with both `rootCA.pem` and owner-controlled `rootCA-key.pem` is adopted.
+    let external_ca = root.path().join("existing-mkcert");
+    std::fs::create_dir_all(&external_ca).unwrap();
+    std::fs::write(external_ca.join("rootCA.pem"), "cert").unwrap();
+    std::fs::write(external_ca.join("rootCA-key.pem"), "key").unwrap();
+    std::fs::set_permissions(
+        external_ca.join("rootCA-key.pem"),
+        std::fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+
+    let adopted =
+        setup::discover_existing_ca_root_from(&state, Some(external_ca.as_os_str()), None, None)
+            .expect("existing CA should be adopted");
+    assert_eq!(adopted, std::fs::canonicalize(&external_ca).unwrap());
+    assert_eq!(
+        setup::resolve_setup_ca_from(&state, None, Some(external_ca.as_os_str()), None, None),
+        (Some(adopted.clone()), true)
+    );
+
+    // An overly permissive key file is never adopted.
+    let insecure_ca = root.path().join("insecure-mkcert");
+    std::fs::create_dir_all(&insecure_ca).unwrap();
+    std::fs::write(insecure_ca.join("rootCA.pem"), "cert").unwrap();
+    std::fs::write(insecure_ca.join("rootCA-key.pem"), "key").unwrap();
+    std::fs::set_permissions(
+        insecure_ca.join("rootCA-key.pem"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert_eq!(
+        setup::discover_existing_ca_root_from(&state, Some(insecure_ca.as_os_str()), None, None),
+        None
+    );
+
+    // Effigy's own `<state>/ca` is not adopted as external even if `CAROOT` names it.
+    let managed_ca = state.join("ca");
+    std::fs::create_dir_all(&managed_ca).unwrap();
+    std::fs::write(managed_ca.join("rootCA.pem"), "managed-cert").unwrap();
+    std::fs::write(managed_ca.join("rootCA-key.pem"), "managed-key").unwrap();
+    std::fs::set_permissions(
+        managed_ca.join("rootCA-key.pem"),
+        std::fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    assert_eq!(
+        setup::discover_existing_ca_root_from(&state, Some(managed_ca.as_os_str()), None, None),
+        None
+    );
+
+    // Record the adopted CA in `effigy-setup.json` and prove `--remove` skips untrust.
+    let adopted_setup = EffigySetup {
+        pending: true,
+        suffixes: vec!["test".to_owned()],
+        #[cfg(target_os = "macos")]
+        broker_digest: "fixture".to_owned(),
+        ca_root: Some(adopted.clone()),
+        ca_external: true,
+    };
+    setup::install(&state, Some(adopted_setup), || Ok(())).unwrap();
+    let saved = read_effigy_setup(&state).unwrap().unwrap();
+    assert!(!saved.pending);
+    assert_eq!(saved.ca_root.as_deref(), Some(adopted.as_path()));
+    assert!(saved.ca_external);
+
+    let untrusted = setup::remove_trust(&state, Some(&saved), || {
+        panic!("remove must never call mkcert -uninstall on an external CA")
+    })
+    .unwrap();
+    assert!(!untrusted);
+    assert!(external_ca.join("rootCA.pem").is_file());
+
+    // Contrast: a managed CA (`ca_external: false`) does invoke untrust on remove.
+    let managed_setup = EffigySetup {
+        ca_root: None,
+        ca_external: false,
+        ..saved
+    };
+    let mut called = false;
+    assert!(setup::remove_trust(&state, Some(&managed_setup), || {
+        called = true;
+        Ok(())
+    })
+    .unwrap());
+    assert!(called);
+}
+
+#[test]
+fn setup_discovers_existing_ca_from_xdg_data_home_and_home_fallbacks() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let seed_ca = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("rootCA.pem"), "cert").unwrap();
+        std::fs::write(dir.join("rootCA-key.pem"), "key").unwrap();
+        std::fs::set_permissions(
+            dir.join("rootCA-key.pem"),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+    };
+
+    let root = Fixture::new("gateway-ca-fallback-").unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    let xdg_home = root.path().join("xdg-data");
+    let xdg_ca = xdg_home.join("mkcert");
+    seed_ca(&xdg_ca);
+
+    let user_home = root.path().join("user-home");
+    let home_ca = if cfg!(target_os = "macos") {
+        user_home.join("Library/Application Support/mkcert")
+    } else {
+        user_home.join(".local/share/mkcert")
+    };
+    seed_ca(&home_ca);
+
+    // `XDG_DATA_HOME` takes precedence over the platform `HOME` fallback, even
+    // when `CAROOT` is present as an empty string.
+    assert_eq!(
+        setup::discover_existing_ca_root_from(
+            &state,
+            Some(OsStr::new("")),
+            Some(xdg_home.as_os_str()),
+            Some(user_home.as_os_str()),
+        ),
+        Some(std::fs::canonicalize(&xdg_ca).unwrap())
+    );
+
+    // Relative `XDG_DATA_HOME` is ignored and falls through to `HOME`.
+    assert_eq!(
+        setup::discover_existing_ca_root_from(
+            &state,
+            None,
+            Some(OsStr::new("relative/xdg")),
+            Some(user_home.as_os_str()),
+        ),
+        Some(std::fs::canonicalize(&home_ca).unwrap())
+    );
+}
+
+#[test]
+fn start_detached_fails_fast_when_macos_bind_broker_is_missing() {
+    let root = gateway_state("gc-broker");
+    let location = GatewayLocation {
+        paths: private_paths(root.path()),
+        home: root.path().to_owned(),
+        private_root: None,
+    };
+    let missing_broker = root.path().join("missing-bind-broker.sock");
+
+    let start = std::time::Instant::now();
+    let error = start_detached_with(
+        &location,
+        false,
+        || ensure_macos_bind_broker(location.is_private(), &missing_broker),
+        || panic!("spawn must not run when bind broker is missing"),
+    )
+    .unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "expected fast failure without 15s wait, took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        error
+            .reason()
+            .contains("the macOS gateway bind broker is not installed")
+            && error.reason().contains("effigy gateway setup")
+            && error.reason().contains("barge gateway install"),
+        "{error}"
+    );
+
+    // Private mode skips the bind-broker check.
+    ensure_macos_bind_broker(true, &missing_broker).unwrap();
+
+    // A present broker socket passes preflight.
+    let present_broker = root.path().join("present-bind-broker.sock");
+    std::fs::write(&present_broker, "").unwrap();
+    ensure_macos_bind_broker(false, &present_broker).unwrap();
+
+    // An already-running gateway on `paths.control` reconciles without consulting the broker.
+    let running_host = RunningHost::spawn(root.path());
+    running_host.wait_until_ready();
+    let report = start_detached_with(
+        &location,
+        false,
+        || ensure_macos_bind_broker(location.is_private(), &missing_broker),
+        || panic!("spawn must not run when control socket already answers"),
+    )
+    .unwrap();
+    assert!(report.registered.is_empty());
 }

@@ -1867,9 +1867,10 @@ Effigy's routes to it. Use Barge to change its system setup, stop it, or
 replace it.
 
 For an Effigy-hosted gateway, install mkcert and run setup from your normal
-user account. Setup configures split DNS and CA trust. On macOS it also
-installs the shared bind broker for HTTP and HTTPS. A standalone Effigy host
-on Linux uses ports 18080 and 18443 for HTTP and HTTPS.
+user account. Setup configures split DNS and CA trust, adopting an existing
+mkcert CA when one is already present instead of creating a duplicate. On macOS
+it also installs the shared bind broker for HTTP and HTTPS. A standalone Effigy
+host on Linux uses ports 18080 and 18443 for HTTP and HTTPS.
 
 ```sh
 effigy gateway setup
@@ -1881,9 +1882,10 @@ effigy gateway down
 
 To resolve an additional development suffix, include `--suffix dev.example.org`
 when setting up. To change the installed suffixes, run `effigy gateway setup
---remove` first. Removal stops the Effigy host, removes its system configuration
-and untrusts its CA. Resolver files with unexpected contents are reported
-before the administrator prompt.
+--remove` first. Removal stops the Effigy host, removes its system
+configuration, and untrusts only a CA Effigy created (leaving an adopted
+mkcert CA trusted). Resolver files with unexpected contents are reported before
+the administrator prompt.
 
 `gateway up` and managed startup reuse the current host or start an Effigy
 host as your user. They reconcile the desired routes in

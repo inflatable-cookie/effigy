@@ -143,10 +143,32 @@ fn start_detached(
     private: Option<&GatewayPrivateArgs>,
     restarting: bool,
 ) -> Result<ReconcileReport, GatewayClientError> {
+    start_detached_with(
+        location,
+        restarting,
+        || {
+            #[cfg(target_os = "macos")]
+            ensure_macos_bind_broker(
+                location.is_private(),
+                std::path::Path::new(barge_gateway::bind_broker::SOCKET_PATH),
+            )?;
+            Ok(())
+        },
+        || daemon::spawn_detached_host(location, private),
+    )
+}
+
+fn start_detached_with(
+    location: &GatewayLocation,
+    restarting: bool,
+    preflight_spawn: impl FnOnce() -> Result<(), GatewayClientError>,
+    spawn: impl FnOnce() -> Result<Child, GatewayClientError>,
+) -> Result<ReconcileReport, GatewayClientError> {
     let mut child = None;
     let result = runtime()?.block_on(async {
         let start = ensure_connected_and_reconcile(&location.paths, &location.home, || {
-            child = Some(daemon::spawn_detached_host(location, private)?);
+            preflight_spawn()?;
+            child = Some(spawn()?);
             Ok(())
         });
         if restarting {
@@ -173,6 +195,30 @@ fn start_detached(
             ),
         )
     })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ensure_macos_bind_broker(
+    is_private: bool,
+    broker_socket: &std::path::Path,
+) -> Result<(), GatewayClientError> {
+    if is_private {
+        return Ok(());
+    }
+    match broker_socket.symlink_metadata() {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(GatewayClientError::new(
+            "launch the Effigy gateway host",
+            format!(
+                "the macOS gateway bind broker is not installed ({} missing); run `effigy gateway setup` (or `barge gateway install`) first",
+                barge_gateway::bind_broker::SOCKET_PATH,
+            ),
+        )),
+        Err(error) => Err(GatewayClientError::new(
+            "check the macOS gateway bind broker",
+            format!("{}: {error}", broker_socket.display()),
+        )),
+    }
 }
 
 async fn restart(
