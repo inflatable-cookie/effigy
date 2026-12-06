@@ -489,9 +489,14 @@ pub(super) fn retire_legacy(
         } => {
             if let Some(file) = user_unit {
                 if file.present()? {
-                    run_user_systemctl(&["disable", USER_UNIT])?;
+                    // Disable the persistent unit on disk even without a user bus.
+                    run_user_systemctl(&["--root=/", "disable", USER_UNIT])?;
                     elevation::remove_user_file(file)?;
-                    run_user_systemctl(&["daemon-reload"])?;
+                    if let Err(error) = run_user_systemctl(&["daemon-reload"]) {
+                        eprintln!(
+                            "[gateway] reloading the systemd user manager after removing {USER_UNIT} failed ({error})"
+                        );
+                    }
                 }
             }
             if let Some(file) = dns_unit {
@@ -686,7 +691,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             user,
-            [format!("disable {USER_UNIT}"), "daemon-reload".to_owned()]
+            [
+                format!("--root=/ disable {USER_UNIT}"),
+                "daemon-reload".to_owned()
+            ]
         );
         assert_eq!(
             system,
@@ -732,6 +740,46 @@ mod tests {
         )
         .unwrap();
         assert!(pid.exists());
+    }
+
+    #[test]
+    fn linux_retirement_completes_when_the_user_manager_is_unreachable() {
+        let root = Fixture::new("gateway-legacy-").unwrap();
+        let paths = fixture_paths(root.path(), Resolver::SystemdResolved);
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let unit = write(
+            paths.user_units.join(USER_UNIT),
+            &format!("# {SETUP_MARKER}\n"),
+        );
+        let observation = observe_legacy(&paths, uid);
+        let mut user = Vec::new();
+        retire_legacy(
+            &observation,
+            &paths,
+            uid,
+            |_, _| panic!("there is no daemon"),
+            |_| panic!("there is no system unit"),
+            |args| {
+                user.push(args.join(" "));
+                match args {
+                    ["--root=/", "disable", USER_UNIT] => Ok(()),
+                    ["daemon-reload"] => {
+                        assert!(!unit.exists(), "the unit is removed before reload");
+                        Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+                    }
+                    _ => panic!("unexpected user manager command: {args:?}"),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            user,
+            [
+                format!("--root=/ disable {USER_UNIT}"),
+                "daemon-reload".to_owned()
+            ]
+        );
+        assert!(!observe_legacy(&paths, uid).is_present());
     }
 
     #[test]

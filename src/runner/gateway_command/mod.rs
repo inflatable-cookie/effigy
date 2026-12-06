@@ -81,10 +81,10 @@ impl GatewayLocation {
         path.is_file().then_some(path)
     }
 
-    fn legacy_gateway_detected(&self) -> bool {
-        self.legacy_paths.as_ref().is_some_and(|paths| {
-            legacy::observe_legacy(paths, nix::unistd::Uid::effective().as_raw()).is_present()
-        })
+    fn observe_legacy(&self) -> Option<legacy::LegacyObservation> {
+        let paths = self.legacy_paths.as_ref()?;
+        let observation = legacy::observe_legacy(paths, nix::unistd::Uid::effective().as_raw());
+        observation.is_present().then_some(observation)
     }
 }
 
@@ -179,7 +179,7 @@ fn start_detached_with(
     let mut child = None;
     let result = runtime()?.block_on(async {
         let start = ensure_connected_and_reconcile(&location.paths, &location.home, || {
-            if location.legacy_gateway_detected() {
+            if location.observe_legacy().is_some() {
                 return Err(GatewayClientError::new(
                     "launch the Effigy gateway host",
                     legacy::MIGRATION_HINT,
@@ -249,11 +249,28 @@ async fn restart(
 
 async fn down(location: &GatewayLocation, output_json: bool) -> Result<String, GatewayClientError> {
     let stopped = stop_effigy_host(&location.paths).await?;
-    if stopped.is_none() && location.legacy_gateway_detected() {
-        return Err(GatewayClientError::new(
-            "stop the machine gateway",
-            legacy::MIGRATION_HINT,
-        ));
+    if stopped.is_none() {
+        if let Some(observation) = location.observe_legacy() {
+            if observation.daemon.is_some() {
+                return Err(GatewayClientError::new(
+                    "stop the machine gateway",
+                    legacy::MIGRATION_HINT,
+                ));
+            }
+            return Ok(if output_json {
+                json!({
+                    "schema": "effigy.gateway.command.v1",
+                    "command": "down",
+                    "running": false,
+                    "pid": null,
+                    "legacy_gateway_detected": true,
+                    "migration_hint": legacy::MIGRATION_HINT,
+                })
+                .to_string()
+            } else {
+                legacy::MIGRATION_HINT.to_owned()
+            });
+        }
     }
     Ok(render_down(stopped, output_json))
 }
@@ -375,7 +392,7 @@ async fn status(
     output_json: bool,
 ) -> Result<String, GatewayClientError> {
     let client = connect_optional(&location.paths).await?;
-    let legacy_gateway_detected = client.is_none() && location.legacy_gateway_detected();
+    let legacy_gateway_detected = client.is_none() && location.observe_legacy().is_some();
     let desired = load_desired_routes(&location.home)?;
     let (host, routes) = match client {
         Some(mut client) => {

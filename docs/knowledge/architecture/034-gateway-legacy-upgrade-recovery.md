@@ -1,4 +1,4 @@
-# 034 - Retired Gateway Migration and Listener Handoff
+# 034 - Gateway legacy upgrade and recovery
 
 The root-daemon migration, Effigy-specific platform services and the
 experimental launchd handoff are retired. Git holds their design and
@@ -9,10 +9,25 @@ implementation history. Barge's shared gateway supersedes them.
 Use the current [operator gateway workflow](../../guides/063-container-system-guide.md#operator-gateway-setup-and-control)
 to set up an Effigy host or publish to a Barge host. Effigy reconciles desired
 routes already recorded in its machine database when it starts or joins the
-gateway. Older daemon receipts and JSON route files do not authorize stops,
-takeover or import. Operators who still have an old service installed need to
-stop and remove it with the tool that installed it before setting up the
-shared gateway.
+gateway.
+Older JSON route files remain on disk outside that route store.
+
+To migrate from v0.16 or v0.17 after upgrading Effigy, run `effigy gateway
+setup`. It carries forward custom DNS suffixes from the legacy setup receipt,
+verifies the legacy daemon's owner and process identity before stopping it,
+and retires positively identified Effigy launchd jobs, resolver files and
+systemd units before applying Barge's configuration. Setup keeps the old
+receipt until the new configuration applies so a retry can recover the same
+suffixes. On Linux, setup disables the old user unit on disk so retirement
+can finish even if the user manager cannot be reached to reload it.
+
+To switch to a Barge-managed installation, run `effigy gateway setup --remove`
+before `barge gateway install`. Legacy teardown preserves the machine route
+store, certificates and mkcert trust. If the current control socket has no
+listener, gateway startup, status and doctor show both recovery commands.
+Gateway status JSON exposes `legacy_gateway_detected`. With only legacy
+configuration left, `gateway down` reports the migration guidance and
+succeeds. A live legacy daemon needs one of the two recovery commands.
 
 See [architecture 035](035-gateway-endpoint-store.md) for route storage and
 reconciliation.

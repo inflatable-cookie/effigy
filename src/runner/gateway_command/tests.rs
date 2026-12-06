@@ -705,9 +705,13 @@ fn legacy_gateway_commands_offer_migration_without_spawning() {
             .unwrap()
             .starts_with(legacy::MIGRATION_HINT));
         assert_eq!(
-            down(&location, false).await.unwrap_err().reason(),
+            down(&location, false).await.unwrap(),
             legacy::MIGRATION_HINT
         );
+        let stopped: Value = serde_json::from_str(&down(&location, true).await.unwrap()).unwrap();
+        assert_eq!(stopped["running"], false);
+        assert_eq!(stopped["legacy_gateway_detected"], true);
+        assert_eq!(stopped["migration_hint"], legacy::MIGRATION_HINT);
     });
 
     let private_location = GatewayLocation::resolve(Some(&private_args(root.path()))).unwrap();
