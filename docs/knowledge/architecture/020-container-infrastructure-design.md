@@ -567,8 +567,10 @@ listeners when the manifest explicitly declares them.
 A disposable consumer can select an owner-only private gateway root with
 `--private-state-root` or `EFFIGY_GATEWAY_PRIVATE_STATE_ROOT`. Barge requires
 ephemeral loopback binds, so explicit DNS, HTTP and HTTPS addresses use port
-`0`. Gateway status reports the bound addresses. Private TLS runs mkcert from
-`PATH` with the fixture's `ca/` directory as `CAROOT`. Clients that need TLS
+`0`. Gateway status reports the bound addresses. Private TLS runs mkcert with
+the fixture's `ca/` directory as `CAROOT`. An absolute
+`EFFIGY_GATEWAY_MKCERT_BIN` selects the executable, otherwise mkcert is found
+on `PATH`. Clients that need TLS
 use the CA returned by `gateway setup-tls` as an explicit trust anchor. See the
 [private gateway workflow](../../guides/063-container-system-guide.md#private-gateway-for-disposable-consumers).
 

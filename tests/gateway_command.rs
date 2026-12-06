@@ -57,9 +57,16 @@ impl Drop for PrivateGateway {
 #[test]
 fn gateway_command_stops_and_restarts_a_detached_effigy_host() {
     let gateway = PrivateGateway::new();
-    assert_eq!(gateway.run("up")["running"], true);
+    let up = gateway.run("up");
+    assert_eq!(up["running"], true);
+    assert_eq!(up["private"], true);
     let original = gateway.run("status");
     assert_eq!(original["identity"], "effigy");
+    assert_eq!(up["pid"], original["pid"]);
+    for field in ["dns_addr", "proxy_addr", "https_addr"] {
+        let held = up[field].as_str().expect("bound listener in gateway up");
+        assert_eq!(held, original[field].as_str().unwrap());
+    }
     let original_pid = original["pid"].as_i64().expect("original host PID") as i32;
 
     assert_eq!(gateway.run("restart")["running"], true);
@@ -84,4 +91,42 @@ fn gateway_command_stops_and_restarts_a_detached_effigy_host() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(gateway.run("status")["running"], false);
+}
+
+#[test]
+fn gateway_command_private_tls_uses_the_explicit_mkcert() {
+    let root = Fixture::short_home("gctls").expect("private gateway root");
+    let mkcert = root.path().join("private-mkcert");
+    std::fs::write(
+        &mkcert,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "-cert-file" ] && [ "$3" = "-key-file" ] && [ "$5" = "localhost" ]
+mkdir -p "$CAROOT"
+printf 'fixture certificate' > "$2"
+printf 'fixture key' > "$4"
+printf 'fixture CA' > "$CAROOT/rootCA.pem"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&mkcert, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["gateway", "setup-tls", "--json", "--private-state-root"])
+        .arg(root.path())
+        .env("EFFIGY_GATEWAY_MKCERT_BIN", mkcert)
+        .env("CAROOT", root.path().join("wrong-ca-root"))
+        .output()
+        .expect("run checkout Effigy");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let result = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+    assert_eq!(result["result"]["client_trust"], "explicit_fixture_ca");
+    let ca = root.path().join("ca/rootCA.pem");
+    assert_eq!(result["result"]["client_ca_file"].as_str(), ca.to_str());
+    assert_eq!(std::fs::read_to_string(ca).unwrap(), "fixture CA");
+    assert!(!root.path().join("wrong-ca-root").exists());
 }

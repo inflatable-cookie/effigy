@@ -201,7 +201,7 @@ pub(super) fn setup_tls(
 ) -> Result<String, RunnerError> {
     if location.is_private() {
         let ca_file = location.paths.state.join("ca/rootCA.pem");
-        private_issuer(&location.paths.state)
+        private_issuer(&location.paths.state)?
             .issue("localhost")
             .map_err(|error| {
                 GatewayClientError::new("prepare the private gateway CA with mkcert", error)

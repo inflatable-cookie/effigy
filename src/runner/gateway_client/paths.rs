@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::GatewayClientError;
 
 pub(crate) const PRIVATE_STATE_ROOT_ENV: &str = "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT";
+const PRIVATE_MKCERT_ENV: &str = "EFFIGY_GATEWAY_MKCERT_BIN";
 
 pub(crate) fn validate_private_root(root: &Path) -> Result<(), GatewayClientError> {
     let error = |detail| GatewayClientError::new("use the private gateway state root", detail);
@@ -153,7 +154,7 @@ pub(crate) fn host_config(
     config.control_shutdown = true;
     config.status_prefix = Some(STATUS_PREFIX.to_owned());
     config.idle_grace = options.idle_grace;
-    Ok(config.with_issuer(private_issuer(root)))
+    Ok(config.with_issuer(private_issuer(root)?))
 }
 
 fn production_config(paths: Paths, options: HostOptions) -> Result<Config, GatewayClientError> {
@@ -191,8 +192,18 @@ fn production_config(paths: Paths, options: HostOptions) -> Result<Config, Gatew
     Ok(config.with_issuer(gateway_issuer(&state)?))
 }
 
-pub(in crate::runner) fn private_issuer(root: &Path) -> Mkcert {
-    Mkcert::default().with_ca_root(config_ca_root(root))
+pub(in crate::runner) fn private_issuer(root: &Path) -> Result<Mkcert, GatewayClientError> {
+    let mkcert = match std::env::var_os(PRIVATE_MKCERT_ENV).map(PathBuf::from) {
+        None => Mkcert::default(),
+        Some(program) if program.is_absolute() && program.is_file() => Mkcert::new(program),
+        Some(_) => {
+            return Err(GatewayClientError::new(
+                "select mkcert for the private gateway",
+                format!("`{PRIVATE_MKCERT_ENV}` must name an absolute path to a file"),
+            ));
+        }
+    };
+    Ok(mkcert.with_ca_root(config_ca_root(root)))
 }
 
 fn config_ca_root(state: &Path) -> PathBuf {

@@ -185,7 +185,9 @@ fn up_reuses_a_barge_host_and_reports_foreign_route_conflicts() {
             .unwrap();
             assert_eq!(report.registered, ["api.test"]);
             assert_eq!(report.conflicts[0].0, "owned.test");
-            assert!(render_reconcile("up", &report, false).contains("Warning: route `owned.test`"));
+            assert!(render_reconcile("up", &report, &location, false)
+                .unwrap()
+                .contains("Warning: route `owned.test`"));
             let json: Value =
                 serde_json::from_str(&status(&location, true).await.unwrap()).unwrap();
             assert_eq!(json["identity"], "barge");

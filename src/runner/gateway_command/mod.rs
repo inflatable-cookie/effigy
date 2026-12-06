@@ -15,7 +15,7 @@ use super::gateway_client::paths::{
 };
 use super::gateway_client::{
     connect_optional, desired::load_desired_routes, ensure_connected_and_reconcile, read_status,
-    runtime, GatewayClientError, ReconcileReport,
+    runtime, status_sync, GatewayClientError, ReconcileReport,
 };
 
 mod daemon;
@@ -69,6 +69,11 @@ impl GatewayLocation {
     fn is_private(&self) -> bool {
         self.private_root.is_some()
     }
+
+    fn private_ca_file(&self) -> Option<PathBuf> {
+        let path = self.private_root.as_ref()?.join("ca/rootCA.pem");
+        path.is_file().then_some(path)
+    }
 }
 
 pub(super) fn run_gateway(args: GatewayArgs) -> Result<String, RunnerError> {
@@ -97,7 +102,7 @@ pub(super) fn run_gateway(args: GatewayArgs) -> Result<String, RunnerError> {
                     });
                     Ok(report)
                 })?;
-            Ok(render_reconcile(command, &report, args.output_json))
+            render_reconcile(command, &report, &location, args.output_json).map_err(Into::into)
         }
         GatewaySubcommand::Down => runtime()?
             .block_on(down(&location, args.output_json))
@@ -250,20 +255,40 @@ fn render_down(pid: Option<u32>, output_json: bool) -> String {
     }
 }
 
-fn render_reconcile(command: &str, report: &ReconcileReport, output_json: bool) -> String {
+fn render_reconcile(
+    command: &str,
+    report: &ReconcileReport,
+    location: &GatewayLocation,
+    output_json: bool,
+) -> Result<String, GatewayClientError> {
     let warnings = report.warnings().collect::<Vec<_>>();
     if output_json {
-        return json!({
+        let host = status_sync(&location.paths)?.ok_or_else(|| {
+            GatewayClientError::new(
+                "report the machine gateway listeners",
+                "the host stopped after reconciliation",
+            )
+        })?;
+        return Ok(json!({
             "schema": "effigy.gateway.command.v1",
             "command": command,
             "running": true,
+            "identity": host.identity,
+            "pid": host.pid,
+            "dns_addr": host.endpoints.dns,
+            "proxy_addr": host.endpoints.http,
+            "https_addr": host.endpoints.https,
+            "private": location.is_private(),
+            "gateway_dir": location.paths.state,
+            "client_ca_file": location.private_ca_file(),
+            "route_count": host.stats.routes,
             "registered": report.registered.len(),
             "already_present": report.already_present.len(),
             "withdrawn": report.withdrawn.len(),
             "skipped_gone": report.skipped_gone.len(),
             "warnings": warnings,
         })
-        .to_string();
+        .to_string());
     }
     let mut output = format!(
         "Gateway is running\nRoutes: {} registered, {} already present, {} withdrawn, {} skipped for missing checkouts",
@@ -272,7 +297,7 @@ fn render_reconcile(command: &str, report: &ReconcileReport, output_json: bool) 
     for warning in warnings {
         let _ = write!(output, "\nWarning: {warning}");
     }
-    output
+    Ok(output)
 }
 
 async fn status(
@@ -320,6 +345,7 @@ async fn status(
             "proxy_addr": host.as_ref().map(|host| host.endpoints.http),
             "https_addr": host.as_ref().map(|host| host.endpoints.https),
             "private": location.is_private(),
+            "client_ca_file": location.private_ca_file(),
             "route_count": routes.len(),
             "desired_route_count": desired.len(),
             "routes": routes,
