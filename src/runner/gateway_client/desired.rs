@@ -203,7 +203,9 @@ pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, Gate
     let snapshot: Value = serde_json::from_str(&state)
         .map_err(|error| GatewayClientError::new("read the machine gateway route record", error))?;
     let snapshot = decode_snapshot(snapshot)?;
-    let table = route_table(&snapshot)?;
+    let Some(table) = route_table(&snapshot) else {
+        return Ok(Vec::new());
+    };
     let mut routes = Vec::with_capacity(table.len());
     for (domain, entry) in table {
         let route: DesiredRoute = serde_json::from_value(entry.clone()).map_err(|error| {
@@ -350,49 +352,40 @@ fn empty_snapshot() -> Value {
     json!({
         "schema": SCHEMA,
         "revision": 0,
-        "documents": {ROUTE_DOCUMENT: {ROUTE_TABLE: {}}},
+        "documents": {"routes": {"routes": {}}},
         "imported_sha256": {},
         "domains": {},
         "quarantined": {},
     })
 }
 
-/// Validate a stored record and give it the documents a write needs.
+/// Refuse a record this build cannot read; its schema is the whole contract.
 fn decode_snapshot(value: Value) -> Result<Value, GatewayClientError> {
-    let unsupported = |detail: &str| {
-        GatewayClientError::new("read the machine gateway route record", detail.to_owned())
-    };
+    let invalid =
+        |detail: String| GatewayClientError::new("read the machine gateway route record", detail);
     let Some(snapshot) = value.as_object() else {
-        return Err(unsupported("the endpoint store record is not an object"));
+        return Err(invalid(
+            "the endpoint store record is not an object".to_owned(),
+        ));
     };
     match snapshot.get("schema").and_then(Value::as_u64) {
-        Some(SCHEMA) => {}
-        Some(other) => {
-            return Err(unsupported(&format!(
-                "unsupported endpoint store schema {other}; update Effigy"
-            )))
-        }
-        None => return Err(unsupported("the endpoint store record has no schema")),
+        Some(SCHEMA) => Ok(value),
+        Some(other) => Err(invalid(format!(
+            "unsupported endpoint store schema {other}; update Effigy"
+        ))),
+        None => Err(invalid(
+            "the endpoint store record has no schema".to_owned(),
+        )),
     }
-    let mut value = value;
-    let routes = route_table_mut(&mut value)?;
-    let _ = routes;
-    Ok(value)
 }
 
-/// The route table of a stored record, read only.
-fn route_table(snapshot: &Value) -> Result<&Map<String, Value>, GatewayClientError> {
+/// The route table of a stored record, when it has a readable one.
+fn route_table(snapshot: &Value) -> Option<&Map<String, Value>> {
     snapshot
-        .get("documents")
-        .and_then(|documents| documents.get(ROUTE_DOCUMENT))
-        .and_then(|document| document.get(ROUTE_TABLE))
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            GatewayClientError::new(
-                "read the machine gateway route record",
-                "the endpoint store record has no route table",
-            )
-        })
+        .get("documents")?
+        .get(ROUTE_DOCUMENT)?
+        .get(ROUTE_TABLE)?
+        .as_object()
 }
 
 /// The route table of a stored record, created when a write needs it.
@@ -434,9 +427,15 @@ fn route_table_mut(snapshot: &mut Value) -> Result<&mut Map<String, Value>, Gate
 /// would: one claim per domain, plus one per non-loopback DNS address a route
 /// answers with. A row this build cannot describe degrades only its own claim.
 fn endpoint_claims(snapshot: &Value) -> Result<Vec<(ResourceId, Value)>, GatewayClientError> {
+    let table = route_table(snapshot).ok_or_else(|| {
+        GatewayClientError::new(
+            "publish the machine gateway route record",
+            "the endpoint store record has no route table",
+        )
+    })?;
     let mut claims: BTreeMap<String, (ResourceId, Value)> = BTreeMap::new();
     let mut listeners: BTreeMap<(Ipv4Addr, u16), String> = BTreeMap::new();
-    for (key, entry) in route_table(snapshot)? {
+    for (key, entry) in table {
         let route: DesiredRoute = match serde_json::from_value(entry.clone()) {
             Ok(route) => route,
             Err(_) => {
