@@ -43,11 +43,12 @@ const SAFE_MKCERT_SEARCH_DIRS: &[&str] = &[
 /// images run `update-ca-certificates` on entrypoint, which scans
 /// `/usr/local/share/ca-certificates/*.crt`, so HTTPS calls from inside
 /// the container trust the gateway's mkcert-issued certs.
-const HOST_MKCERT_ROOT_CA_TARGET: &str = "/usr/local/share/ca-certificates/effigy-mkcert.crt";
+pub(super) const HOST_TRUST_TRIGGER_CA_TARGET: &str =
+    "/usr/local/share/ca-certificates/effigy-mkcert.crt";
 
-/// Container target for Barge's gateway root CA. It gets its own file beside
-/// the mkcert root: the live Effigy gateway still signs with mkcert's root, so
-/// containers keep trusting it while Barge's CA is also present.
+/// Container target for Barge's gateway root CA when mkcert's root is also
+/// present. The live Effigy gateway still signs with mkcert's root, so both
+/// roots must be trusted together.
 const HOST_BARGE_GATEWAY_CA_TARGET: &str =
     "/usr/local/share/ca-certificates/effigy-barge-gateway.crt";
 
@@ -250,10 +251,10 @@ pub(crate) fn build_host_ssh_agent_mount(
 
 /// Mount the host root CAs into workspace catalog containers so HTTPS calls
 /// from inside the container back through the host gateway trust the
-/// gateway's certificates. Barge's gateway CA and mkcert's root each mount
-/// read-only at their own target; the catalog image's `effigy-entrypoint`
-/// wrapper runs `update-ca-certificates` on container start, which folds
-/// every mounted `.crt` into the system trust store.
+/// gateway's certificates. The catalog image's `effigy-entrypoint` wrapper
+/// runs `update-ca-certificates` on container start when the trust trigger
+/// path is mounted, which folds every mounted `.crt` into the system trust
+/// store. See [`host_root_ca_mounts`] for which root mounts where.
 ///
 /// Silently skipped when:
 /// - the primary service is not a workspace-aware catalog,
@@ -278,11 +279,19 @@ pub(crate) fn build_host_root_ca_mounts(
     host_root_ca_mounts(&host_root_cas())
 }
 
-/// One mount per root CA the host has, Barge's first.
+/// The read-only root CA mounts for the host's roots.
+///
+/// The catalog entrypoints run `update-ca-certificates` only when the trigger
+/// path exists, so the trigger path always gets the first root present:
+/// mkcert's root, else Barge's gateway CA. Barge's CA mounts beside it only
+/// when mkcert's root is also present. `update-ca-certificates` folds every
+/// `.crt` in the directory into the trust store, so both roots are trusted.
 pub(super) fn host_root_ca_mounts(cas: &HostRootCas) -> Vec<RenderedWorkspaceMount> {
+    let trigger = cas.mkcert.as_ref().or(cas.barge.as_ref());
+    let beside_mkcert = cas.mkcert.as_ref().and(cas.barge.as_ref());
     [
-        (HOST_BARGE_GATEWAY_CA_TARGET, cas.barge.as_ref()),
-        (HOST_MKCERT_ROOT_CA_TARGET, cas.mkcert.as_ref()),
+        (HOST_TRUST_TRIGGER_CA_TARGET, trigger),
+        (HOST_BARGE_GATEWAY_CA_TARGET, beside_mkcert),
     ]
     .into_iter()
     .filter_map(|(target, host_path)| {

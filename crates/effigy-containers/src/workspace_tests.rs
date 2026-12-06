@@ -1949,6 +1949,7 @@ mod mkcert_root_ca_tests {
     use std::path::{Path, PathBuf};
 
     use super::super::host_integration::{host_root_ca_mounts, root_cas_from, HostRootCas};
+    use super::super::RenderedWorkspaceMount;
 
     /// A fixture directory owned until this test process exits. Every path
     /// these tests read or write lives under it, never the developer's CA.
@@ -1977,6 +1978,16 @@ mod mkcert_root_ca_tests {
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
             .expect("make fake mkcert executable");
         program
+    }
+
+    const TRIGGER: &str = "/usr/local/share/ca-certificates/effigy-mkcert.crt";
+    const BARGE: &str = "/usr/local/share/ca-certificates/effigy-barge-gateway.crt";
+
+    fn rendered(mounts: &[RenderedWorkspaceMount]) -> Vec<(&str, String)> {
+        mounts
+            .iter()
+            .map(|mount| (mount.target.as_str(), mount.rendered.clone()))
+            .collect()
     }
 
     fn write_pem(path: &Path) {
@@ -2058,7 +2069,8 @@ mod mkcert_root_ca_tests {
     }
 
     /// The live Effigy gateway signs with mkcert's root, so a distinct Barge
-    /// CA must not displace it: both mount, each at its own target.
+    /// CA must not displace it: mkcert's root takes the trigger path and
+    /// Barge's CA mounts beside it.
     #[test]
     fn both_roots_mount_when_barge_and_mkcert_differ() {
         let root = temp_dir("both-roots");
@@ -2069,29 +2081,60 @@ mod mkcert_root_ca_tests {
             mkcert: Some(mkcert_ca.clone()),
         });
 
-        let rendered: Vec<(&str, String)> = mounts
-            .iter()
-            .map(|mount| (mount.target.as_str(), mount.rendered.clone()))
-            .collect();
         assert_eq!(
-            rendered,
+            rendered(&mounts),
             vec![
-                (
-                    "/usr/local/share/ca-certificates/effigy-barge-gateway.crt",
-                    format!(
-                        "{}:/usr/local/share/ca-certificates/effigy-barge-gateway.crt:ro",
-                        barge_ca.display()
-                    ),
-                ),
-                (
-                    "/usr/local/share/ca-certificates/effigy-mkcert.crt",
-                    format!(
-                        "{}:/usr/local/share/ca-certificates/effigy-mkcert.crt:ro",
-                        mkcert_ca.display()
-                    ),
-                ),
+                (TRIGGER, format!("{}:{TRIGGER}:ro", mkcert_ca.display()),),
+                (BARGE, format!("{}:{BARGE}:ro", barge_ca.display()),),
             ]
         );
+    }
+
+    /// With no mkcert root the entrypoint's trust trigger is the only path
+    /// that installs a root, so Barge's CA takes it.
+    #[test]
+    fn a_barge_only_root_mounts_on_the_entrypoint_trigger_path() {
+        let root = temp_dir("barge-only");
+        let barge_ca = root.join("barge/gateway/ca/rootCA.pem");
+        let mounts = host_root_ca_mounts(&HostRootCas {
+            barge: Some(barge_ca.clone()),
+            mkcert: None,
+        });
+
+        assert_eq!(
+            rendered(&mounts),
+            vec![(TRIGGER, format!("{}:{TRIGGER}:ro", barge_ca.display()))]
+        );
+    }
+
+    /// Every trust-aware catalog entrypoint tests the trigger path before it
+    /// runs `update-ca-certificates`, so a mount there is what installs a root.
+    #[test]
+    fn every_trust_aware_entrypoint_watches_the_trigger_path() {
+        let dockerfiles = [
+            (
+                "node",
+                include_str!("../../effigy-catalog/catalog/node/Dockerfile"),
+            ),
+            (
+                "php-fpm",
+                include_str!("../../effigy-catalog/catalog/php-fpm/Dockerfile"),
+            ),
+            (
+                "workspace-rust-bun",
+                include_str!("../../effigy-catalog/catalog/workspace-rust-bun/Dockerfile"),
+            ),
+        ];
+        let watched = format!(
+            "mkcert_ca={}",
+            super::super::host_integration::HOST_TRUST_TRIGGER_CA_TARGET
+        );
+        for (catalog, dockerfile) in dockerfiles {
+            assert!(
+                dockerfile.contains(&watched),
+                "the {catalog} entrypoint must watch `{watched}`"
+            );
+        }
     }
 
     #[test]
