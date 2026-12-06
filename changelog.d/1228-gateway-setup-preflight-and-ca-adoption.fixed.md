@@ -1,0 +1,1 @@
+Gateway setup now checks for `mkcert` before modifying trust, adopts an existing `mkcert` root CA without untrusting it on `--remove`, fails fast when the macOS bind broker socket is missing, and mounts custom `ca_root` CAs from `installation.json` or `effigy-setup.json` into workspace containers.

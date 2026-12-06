@@ -434,14 +434,44 @@ fn barge_state_dirs() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Select each root CA: Barge's `gateway/ca/rootCA.pem` from the first
+#[derive(serde::Deserialize)]
+struct GatewayReceiptCaRoot {
+    #[serde(default)]
+    ca_root: Option<PathBuf>,
+}
+
+fn read_receipt_ca_root(path: &Path) -> Option<Option<PathBuf>> {
+    let bytes = std::fs::read(path).ok()?;
+    let receipt: GatewayReceiptCaRoot = serde_json::from_slice(&bytes).ok()?;
+    Some(receipt.ca_root)
+}
+
+fn gateway_root_ca_in(barge_state_dir: &Path) -> Option<PathBuf> {
+    let gateway_dir = barge_state_dir.join("gateway");
+    let explicit_root =
+        if let Some(ca_root) = read_receipt_ca_root(&gateway_dir.join("installation.json")) {
+            ca_root
+        } else {
+            read_receipt_ca_root(&gateway_dir.join("effigy-setup.json")).flatten()
+        };
+    if let Some(ca_root) = explicit_root {
+        let pem = ca_root.join("rootCA.pem");
+        if pem.is_file() {
+            return Some(pem);
+        }
+    }
+    let fallback = gateway_dir.join("ca/rootCA.pem");
+    fallback.is_file().then_some(fallback)
+}
+
+/// Select each root CA: Barge's gateway CA (from `installation.json` /
+/// `effigy-setup.json` `ca_root`, else `gateway/ca/rootCA.pem`) from the first
 /// directory that holds one, and mkcert's root from `mkcert_program`.
 pub(super) fn root_cas_from(barge_state_dirs: &[PathBuf], mkcert_program: &Path) -> HostRootCas {
     HostRootCas {
         barge: barge_state_dirs
             .iter()
-            .map(|dir| dir.join("gateway/ca/rootCA.pem"))
-            .find(|pem| pem.is_file()),
+            .find_map(|dir| gateway_root_ca_in(dir)),
         mkcert: mkcert_caroot_root_ca(mkcert_program),
     }
 }

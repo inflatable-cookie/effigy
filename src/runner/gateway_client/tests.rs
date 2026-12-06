@@ -747,6 +747,109 @@ fn a_production_host_follows_barge_paths_and_its_installation_receipt() {
 }
 
 #[test]
+fn effigy_setup_receipt_honors_adopted_ca_and_legacy_defaults() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::paths::{
+        gateway_ca_file_in, gateway_issuer, read_effigy_setup, EffigySetup, EFFIGY_SETUP_RECEIPT,
+        INSTALLATION_RECEIPT,
+    };
+
+    let fixture = Fixture::short_home("ef-gw-setup-ca-").expect("fixture home");
+    let state = fixture.path().join("gateway");
+    std::fs::create_dir_all(&state).expect("gateway state");
+
+    // Legacy `effigy-setup.json` without `ca_root` / `ca_external` still parses cleanly.
+    std::fs::write(
+        state.join(EFFIGY_SETUP_RECEIPT),
+        r#"{"pending":false,"suffixes":["test"],"broker_digest":"abc"}"#,
+    )
+    .expect("legacy setup receipt");
+    let legacy = read_effigy_setup(&state)
+        .expect("read legacy receipt")
+        .expect("receipt present");
+    assert_eq!(legacy.ca_root, None);
+    assert!(!legacy.ca_external);
+    gateway_issuer(&state).expect("legacy receipt uses managed <state>/ca");
+
+    // Adopted external CA in `effigy-setup.json` is resolved by both `gateway_issuer` and `gateway_ca_file_in`.
+    let external_ca = fixture.path().join("mkcert-caroot");
+    std::fs::create_dir_all(&external_ca).expect("external ca dir");
+    let pem = external_ca.join("rootCA.pem");
+    let key = external_ca.join("rootCA-key.pem");
+    std::fs::write(
+        &pem,
+        "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----\n",
+    )
+    .expect("rootCA.pem");
+    std::fs::write(
+        &key,
+        "-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n",
+    )
+    .expect("rootCA-key.pem");
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o400)).expect("chmod key");
+
+    let adopted = EffigySetup {
+        pending: false,
+        suffixes: vec!["test".to_owned()],
+        #[cfg(target_os = "macos")]
+        broker_digest: "abc".to_owned(),
+        ca_root: Some(external_ca.clone()),
+        ca_external: true,
+    };
+    std::fs::write(
+        state.join(EFFIGY_SETUP_RECEIPT),
+        serde_json::to_vec(&adopted).expect("serialize adopted setup"),
+    )
+    .expect("write adopted receipt");
+
+    let round_tripped = read_effigy_setup(&state)
+        .expect("read adopted receipt")
+        .expect("adopted receipt present");
+    assert_eq!(
+        round_tripped.ca_root.as_deref(),
+        Some(external_ca.as_path())
+    );
+    assert!(round_tripped.ca_external);
+    assert_eq!(gateway_ca_file_in(&state).as_deref(), Some(pem.as_path()));
+    gateway_issuer(&state).expect("adopted external CA validates and loads");
+
+    // If the external CA key goes missing, `gateway_issuer` refuses rather than replacing it.
+    std::fs::remove_file(&key).expect("remove external key");
+    let error = gateway_issuer(&state).expect_err("missing external key must be refused");
+    assert!(
+        error
+            .step()
+            .contains("adopt the installed machine gateway CA"),
+        "{error}"
+    );
+
+    // Barge's `installation.json` still takes precedence over `effigy-setup.json`.
+    let barge_ca = fixture.path().join("barge-ca");
+    std::fs::create_dir_all(&barge_ca).expect("barge ca dir");
+    let barge_pem = barge_ca.join("rootCA.pem");
+    std::fs::write(
+        &barge_pem,
+        "-----BEGIN CERTIFICATE-----\nbarge\n-----END CERTIFICATE-----\n",
+    )
+    .expect("barge rootCA.pem");
+    std::fs::write(
+        state.join(INSTALLATION_RECEIPT),
+        serde_json::json!({
+            "ca_root": barge_ca,
+            "ca_external": false,
+            "suffixes": ["test"],
+        })
+        .to_string(),
+    )
+    .expect("write installation receipt");
+    assert_eq!(
+        gateway_ca_file_in(&state).as_deref(),
+        Some(barge_pem.as_path())
+    );
+}
+
+#[test]
 fn a_private_host_is_ephemeral_and_identified_as_effigy() {
     let fixture = Fixture::short_home("ef-gw-private-").expect("fixture home");
     let config = host_config(

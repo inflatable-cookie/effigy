@@ -1,5 +1,7 @@
+use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 
 use barge_gateway::setup::{
     normalize_suffixes, Resolver, ResolverAction, ResolverPlan, DEFAULT_SUFFIX, DNS_PORT,
@@ -98,17 +100,21 @@ pub(super) fn run(
     let broker = broker::Plan::new(current.as_ref(), uid, remove).map_err(|error| bail(&error))?;
 
     if remove {
+        let needs_untrust = should_untrust_on_remove(state, current.as_ref());
+        if needs_untrust {
+            ensure_mkcert_available()?;
+        }
         runtime()?.block_on(super::down(&location, false))?;
         #[cfg(target_os = "macos")]
         broker
             .apply(remove, elevation::apply, elevation::install_executable)
             .map_err(|error| bail(&error))?;
         plan.apply(elevation::apply).map_err(|error| bail(&error))?;
-        if state.join("ca/rootCA.pem").is_file() {
-            set_trust(&location, false)?;
-        }
+        remove_trust(state, current.as_ref(), || set_trust(&location, false))?;
         save_receipt(state, None)?;
     } else {
+        ensure_mkcert_available()?;
+        let (ca_root, ca_external) = resolve_setup_ca(state, current.as_ref());
         let pending = current
             .as_ref()
             .is_none_or(|setup| setup.pending)
@@ -117,6 +123,8 @@ pub(super) fn run(
                 suffixes: suffixes.clone(),
                 #[cfg(target_os = "macos")]
                 broker_digest: broker.digest.clone(),
+                ca_root,
+                ca_external,
             });
         install(state, pending, || {
             set_trust(&location, true)?;
@@ -178,7 +186,131 @@ fn save_receipt(state: &Path, setup: Option<&EffigySetup>) -> Result<(), RunnerE
     })
 }
 
+fn ensure_mkcert_available() -> Result<(), RunnerError> {
+    ensure_mkcert_in_path(std::env::var_os("PATH").as_deref())
+}
+
+pub(super) fn ensure_mkcert_in_path(path_env: Option<&OsStr>) -> Result<(), RunnerError> {
+    if find_mkcert_in_path(path_env).is_some() {
+        return Ok(());
+    }
+    Err(GatewayClientError::new("verify mkcert is installed", missing_mkcert_message()).into())
+}
+
+fn find_mkcert_in_path(path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let path = path_env?;
+    std::env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("mkcert"))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+}
+
+fn missing_mkcert_message() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "mkcert was not found on PATH; install it with `brew install mkcert` (or your package manager) and retry"
+    } else {
+        "mkcert was not found on PATH; install `mkcert` with your package manager (for example `brew install mkcert` on macOS) and retry"
+    }
+}
+
+fn resolve_setup_ca(state: &Path, current: Option<&EffigySetup>) -> (Option<PathBuf>, bool) {
+    resolve_setup_ca_from(
+        state,
+        current,
+        std::env::var_os("CAROOT").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+pub(super) fn resolve_setup_ca_from(
+    state: &Path,
+    current: Option<&EffigySetup>,
+    caroot: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> (Option<PathBuf>, bool) {
+    if let Some(setup) = current {
+        return (setup.ca_root.clone(), setup.ca_external);
+    }
+    match discover_existing_ca_root_from(state, caroot, xdg_data_home, home) {
+        Some(ca_root) => (Some(ca_root), true),
+        None => (None, false),
+    }
+}
+
+pub(super) fn discover_existing_ca_root_from(
+    state: &Path,
+    caroot: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let candidate = mkcert_caroot_candidate(caroot, xdg_data_home, home)?;
+    let canonical = std::fs::canonicalize(&candidate).ok()?;
+    let managed = state.join("ca");
+    if managed == candidate
+        || managed == canonical
+        || std::fs::canonicalize(&managed).is_ok_and(|managed| managed == canonical)
+    {
+        return None;
+    }
+    barge_gateway::Mkcert::default()
+        .with_existing_ca_root(&canonical)
+        .ok()?;
+    Some(canonical)
+}
+
+fn mkcert_caroot_candidate(
+    caroot: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = caroot.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    if let Some(xdg) = xdg_data_home
+        .filter(|value| !value.is_empty())
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(xdg.join("mkcert"));
+    }
+    let home = home.filter(|value| !value.is_empty()).map(Path::new)?;
+    if cfg!(target_os = "macos") {
+        Some(home.join("Library/Application Support/mkcert"))
+    } else {
+        Some(home.join(".local/share/mkcert"))
+    }
+}
+
+fn should_untrust_on_remove(state: &Path, current: Option<&EffigySetup>) -> bool {
+    if current.is_some_and(|setup| setup.ca_external) {
+        return false;
+    }
+    let ca_root = current
+        .and_then(|setup| setup.ca_root.clone())
+        .unwrap_or_else(|| state.join("ca"));
+    ca_root.join("rootCA.pem").is_file()
+}
+
+pub(super) fn remove_trust(
+    state: &Path,
+    current: Option<&EffigySetup>,
+    untrust: impl FnOnce() -> Result<(), RunnerError>,
+) -> Result<bool, RunnerError> {
+    if !should_untrust_on_remove(state, current) {
+        return Ok(false);
+    }
+    untrust()?;
+    Ok(true)
+}
+
 fn set_trust(location: &GatewayLocation, install: bool) -> Result<(), RunnerError> {
+    ensure_mkcert_available()?;
     let _terminal = effigy_ui::steps::suspend_terminal();
     gateway_issuer(&location.paths.state)?
         .set_trust(install)

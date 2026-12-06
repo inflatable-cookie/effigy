@@ -230,6 +230,17 @@ pub(in crate::runner) fn gateway_issuer(state: &Path) -> Result<Mkcert, GatewayC
             .unwrap_or_else(|| config_ca_root(state));
         return issuer(&ca_root, installation.ca_external, installation.mkcert);
     }
+    if let Some(setup) = read_effigy_setup(state)? {
+        if let Some(ca_root) = setup.ca_root {
+            return issuer(&ca_root, setup.ca_external, None);
+        }
+        if setup.ca_external {
+            return Err(GatewayClientError::new(
+                "adopt the installed machine gateway CA",
+                "the Effigy gateway setup receipt marks an external CA without `ca_root`",
+            ));
+        }
+    }
     Ok(Mkcert::default().with_ca_root(config_ca_root(state)))
 }
 
@@ -272,9 +283,19 @@ fn installation(state: &Path) -> Option<Installation> {
 
 pub(crate) fn gateway_ca_file() -> Option<PathBuf> {
     let paths = active_paths(None).ok()?;
-    let root = installation(&paths.state)
-        .and_then(|receipt| receipt.ca_root)
-        .unwrap_or_else(|| config_ca_root(&paths.state));
+    gateway_ca_file_in(&paths.state)
+}
+
+pub(in crate::runner) fn gateway_ca_file_in(state: &Path) -> Option<PathBuf> {
+    let root = if let Some(receipt) = installation(state) {
+        receipt.ca_root
+    } else {
+        read_effigy_setup(state)
+            .ok()
+            .flatten()
+            .and_then(|setup| setup.ca_root)
+    }
+    .unwrap_or_else(|| config_ca_root(state));
     let certificate = root.join("rootCA.pem");
     certificate.is_file().then_some(certificate)
 }
@@ -291,6 +312,10 @@ pub(in crate::runner) struct EffigySetup {
     pub(in crate::runner) suffixes: Vec<String>,
     #[cfg(target_os = "macos")]
     pub(in crate::runner) broker_digest: String,
+    #[serde(default)]
+    pub(in crate::runner) ca_root: Option<PathBuf>,
+    #[serde(default)]
+    pub(in crate::runner) ca_external: bool,
 }
 
 pub(in crate::runner) fn read_effigy_setup(
