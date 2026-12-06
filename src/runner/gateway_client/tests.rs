@@ -57,6 +57,13 @@ impl TestCa {
 
 impl CertificateIssuer for TestCa {
     fn issue(&self, name: &str) -> io::Result<Certificate> {
+        // One name the fixture host always refuses, so the refusal path is
+        // reached without breaking the CA for every other route.
+        if name.contains("broken") {
+            return Err(io::Error::other(
+                "the fixture CA does not sign broken names",
+            ));
+        }
         let key = rcgen::KeyPair::generate().map_err(io::Error::other)?;
         let certificate = rcgen::CertificateParams::new(vec![name.to_owned()])
             .map_err(io::Error::other)?
@@ -90,11 +97,28 @@ struct RunningHost {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
+/// A gateway state root of its own, short enough for Barge's control socket.
+///
+/// Barge refuses a control socket path that does not fit `sun_path`, and a
+/// nested directory under the run's own temporary root is enough to overflow
+/// it, so every host gets a top-level fixture instead.
+fn gateway_state(prefix: &str) -> Fixture {
+    Fixture::short_home(prefix).expect("gateway state fixture")
+}
+
+/// The longest `sun_path` Barge accepts, less the terminating byte.
+const CONTROL_PATH_LIMIT: usize = 103;
+
 impl RunningHost {
     /// Start a host in `state`, which must be an empty fixture directory.
     fn spawn(state: &Path) -> Self {
         let paths = private_paths(state);
         let control = paths.control.clone();
+        assert!(
+            control.as_os_str().len() <= CONTROL_PATH_LIMIT,
+            "the fixture control socket {} does not fit sun_path",
+            control.display()
+        );
         let config = host_config(paths, Some(state), HostOptions::default())
             .expect("private host configuration")
             .with_issuer(TestCa::new());
@@ -485,7 +509,7 @@ fn a_production_host_follows_barge_paths_and_its_installation_receipt() {
     std::fs::create_dir_all(&state).expect("gateway state");
     std::fs::write(
         state.join("installation.json"),
-        r#"{"executable":"/usr/local/bin/barge","high_ports":true,"suffixes":["test","dev.example"]}"#,
+        r#"{"executable":"/usr/local/bin/barge","high_ports":true,"mkcert":"/opt/homebrew/bin/mkcert","suffixes":["test","dev.example"]}"#,
     )
     .expect("installation receipt");
     let paths = production_paths().expect("Barge resolves the machine gateway");
@@ -545,8 +569,8 @@ fn reconciliation_registers_live_routes_and_records_every_skip() {
     block_on(async {
         let home = Fixture::short_home("ef-gw-live-").expect("fixture home");
         let workspace = home.path().join("workspace");
-        let host_state = home.path().join("gateway");
-        let host = RunningHost::spawn(&host_state).ready().await;
+        let gateway = gateway_state("ef-gw-live-gw-");
+        let host = RunningHost::spawn(gateway.path()).ready().await;
         let mut client = host.connect().await;
 
         // A route another tool already holds, with a live upstream: Barge only
@@ -628,12 +652,19 @@ fn reconciliation_registers_live_routes_and_records_every_skip() {
         assert!(first.already_present.is_empty());
         assert_eq!(first.skipped_gone, vec!["gone.test".to_owned()]);
         assert_eq!(
-            first.skipped_invalid,
-            vec![
-                "db.test".to_owned(),
-                "invalid.test".to_owned(),
-                "noproject.test".to_owned(),
-            ]
+            first
+                .skipped_invalid
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["db.test", "invalid.test", "noproject.test"]
+        );
+        assert!(
+            first
+                .skipped_invalid
+                .iter()
+                .all(|(_, reason)| !reason.is_empty()),
+            "a skipped route names why it was skipped"
         );
         assert_eq!(first.conflicts.len(), 1);
         assert_eq!(first.conflicts[0].0, "held.test");
@@ -705,7 +736,8 @@ fn a_reinstalled_host_gets_every_live_route_back() {
     block_on(async {
         let home = Fixture::short_home("ef-gw-reinstall-").expect("fixture home");
         let workspace = home.path().join("workspace");
-        let first_state = home.path().join("gateway-one");
+        let first_gateway = gateway_state("ef-gw-re1-");
+        let second_gateway = gateway_state("ef-gw-re2-");
         let desired = vec![
             route(&workspace, "app.test", "app"),
             route(&workspace, "api.test", "api"),
@@ -713,7 +745,7 @@ fn a_reinstalled_host_gets_every_live_route_back() {
         upsert_desired_routes(home.path(), &desired).expect("write the desired routes");
 
         // The first gateway serves the routes from Effigy's record.
-        let first = RunningHost::spawn(&first_state).ready().await;
+        let first = RunningHost::spawn(first_gateway.path()).ready().await;
         let mut client = first.connect().await;
         let stored = load_desired_routes(home.path()).expect("read the desired routes");
         let report = reconcile_desired_routes(&mut client, &stored)
@@ -726,15 +758,17 @@ fn a_reinstalled_host_gets_every_live_route_back() {
         client.stop("effigy").await.expect("stop the first host");
         drop(client);
         drop(first);
-        let second_state = home.path().join("gateway-two");
         let mut spawned: Option<RunningHost> = None;
-        let report =
-            ensure_connected_and_reconcile(&private_paths(&second_state), home.path(), || {
-                spawned = Some(RunningHost::spawn(&second_state));
+        let report = ensure_connected_and_reconcile(
+            &private_paths(second_gateway.path()),
+            home.path(),
+            || {
+                spawned = Some(RunningHost::spawn(second_gateway.path()));
                 Ok(())
-            })
-            .await
-            .expect("start and reconcile the reinstalled host");
+            },
+        )
+        .await
+        .expect("start and reconcile the reinstalled host");
         let second = spawned
             .expect("the reconciliation started a host")
             .ready()
@@ -758,8 +792,9 @@ fn a_removed_route_does_not_come_back_after_a_reinstall() {
         upsert_desired_routes(home.path(), &[kept.clone(), removed.clone()])
             .expect("write the desired routes");
 
-        let first_state = home.path().join("gateway-one");
-        let first = RunningHost::spawn(&first_state).ready().await;
+        let first_gateway = gateway_state("ef-gw-fg1-");
+        let second_gateway = gateway_state("ef-gw-fg2-");
+        let first = RunningHost::spawn(first_gateway.path()).ready().await;
         let mut client = first.connect().await;
         let stored = load_desired_routes(home.path()).expect("read the desired routes");
         let report = reconcile_desired_routes(&mut client, &stored)
@@ -783,8 +818,7 @@ fn a_removed_route_does_not_come_back_after_a_reinstall() {
         drop(client);
         drop(first);
 
-        let second_state = home.path().join("gateway-two");
-        let second = RunningHost::spawn(&second_state).ready().await;
+        let second = RunningHost::spawn(second_gateway.path()).ready().await;
         let mut client = second.connect().await;
         let stored = load_desired_routes(home.path()).expect("read the desired routes");
         let report = reconcile_desired_routes(&mut client, &stored)
@@ -801,11 +835,69 @@ fn a_removed_route_does_not_come_back_after_a_reinstall() {
     });
 }
 
+/// One row the host refuses, beside rows it accepts, must not stop the pass.
+/// Barge rejects a label with a character outside letters, digits and hyphens,
+/// and refuses a certificate it cannot issue; both are properties of that row.
+#[test]
+fn a_refused_route_does_not_stop_the_rest_of_the_pass() {
+    block_on(async {
+        let home = Fixture::short_home("ef-gw-refuse-").expect("fixture home");
+        let workspace = home.path().join("workspace");
+        let gateway = gateway_state("ef-gw-refuse-gw-");
+        let host = RunningHost::spawn(gateway.path()).ready().await;
+        let mut client = host.connect().await;
+
+        let mut bad_name = route(&workspace, "bad_name.test", "bad-name");
+        bad_name.target = Some("127.0.0.1:1".to_owned());
+        let mut bad_certificate = route(&workspace, "tls.broken.test", "bad-certificate");
+        bad_certificate.tls = true;
+        let before = route(&workspace, "before.test", "before");
+        let after = route(&workspace, "after.test", "after");
+        let desired = vec![before.clone(), bad_name, bad_certificate, after.clone()];
+        upsert_desired_routes(home.path(), &desired).expect("write the desired routes");
+        let stored = load_desired_routes(home.path()).expect("read the desired routes");
+
+        let report = reconcile_desired_routes(&mut client, &stored)
+            .await
+            .expect("a refused row does not end the pass");
+        assert_eq!(
+            report.registered,
+            vec!["after.test".to_owned(), "before.test".to_owned()]
+        );
+        assert_eq!(
+            report
+                .skipped_invalid
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bad_name.test", "tls.broken.test"]
+        );
+        assert!(
+            report.skipped_invalid[0].1.contains("invalid DNS name"),
+            "the host's refusal is kept: {:?}",
+            report.skipped_invalid[0].1
+        );
+        assert!(
+            report.skipped_invalid[1].1.contains("certificate"),
+            "the host's refusal is kept: {:?}",
+            report.skipped_invalid[1].1
+        );
+        assert!(report.conflicts.is_empty());
+
+        let live = listed(&mut client).await;
+        assert_eq!(live.len(), 2, "the valid rows still register");
+        assert!(live.contains_key("before.test"));
+        assert!(live.contains_key("after.test"));
+        assert!(!live.contains_key("bad_name.test"));
+        assert!(!live.contains_key("tls.broken.test"));
+    });
+}
+
 #[test]
 fn a_running_host_is_never_taken_over_by_the_client() {
     block_on(async {
-        let home = Fixture::short_home("ef-gw-elect-").expect("fixture home");
-        let state = home.path().join("gateway");
+        let gateway = gateway_state("ef-gw-elect-gw-");
+        let state = gateway.path().to_path_buf();
         let host = RunningHost::spawn(&state).ready().await;
         let paths = private_paths(&state);
         let config = host_config(paths.clone(), Some(&state), HostOptions::default())

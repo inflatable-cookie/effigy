@@ -92,6 +92,8 @@ impl std::error::Error for GatewayClientError {}
 /// Every desired route is accounted for exactly once. Nothing here is an error:
 /// a route held by another tool, a checkout that is gone and a row this build
 /// cannot express as a Barge route are all expected on a real machine.
+///
+/// Every name is the host's own form: lower case, without a trailing dot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ReconcileReport {
     /// Routes this pass registered on the host.
@@ -100,8 +102,11 @@ pub(crate) struct ReconcileReport {
     pub(crate) already_present: Vec<String>,
     /// Routes skipped because their recorded checkout is gone from disk.
     pub(crate) skipped_gone: Vec<String>,
-    /// Routes skipped because the record cannot be expressed as a Barge route.
-    pub(crate) skipped_invalid: Vec<String>,
+    /// Routes skipped because the record names nothing Barge can serve, with
+    /// the reason it cannot: the record cannot express the row, or the host
+    /// refused it. A refused row stays refused on every pass, so it is recorded
+    /// here rather than stopping the routes that come after it.
+    pub(crate) skipped_invalid: Vec<(String, String)>,
     /// Routes another owner holds: the domain and Barge's reason.
     pub(crate) conflicts: Vec<(String, String)>,
 }
@@ -120,9 +125,13 @@ pub(crate) enum HostOutcome {
 /// A route is Effigy's own when the host records tool `effigy` and the same
 /// token, and it is already correct when its upstream, TLS flag and TCP alias
 /// match. Anything else is re-registered under Effigy's ownership, which
-/// replaces Effigy's own stale claim. A domain another tool owns is recorded as
-/// a conflict and the remaining routes are still reconciled: one taken domain
-/// never stops the others from coming back.
+/// replaces Effigy's own stale claim.
+///
+/// One row never stops the others: a domain another tool owns is recorded as a
+/// conflict, and a route the host refuses (an invalid name, or a certificate it
+/// cannot issue) is recorded with its reason. Only a failure of the connection
+/// or of the host itself ends the pass, because then nothing after it could be
+/// registered either.
 pub(crate) async fn reconcile_desired_routes(
     client: &mut Client,
     desired: &[DesiredRoute],
@@ -137,12 +146,16 @@ pub(crate) async fn reconcile_desired_routes(
     }
     let mut report = ReconcileReport::default();
     for route in desired {
+        let recorded = normalized_name(&route.domain);
         if checkout_is_gone(&route.project) {
-            report.skipped_gone.push(route.domain.clone());
+            report.skipped_gone.push(recorded);
             continue;
         }
         let Some(wanted) = route.to_barge_route()? else {
-            report.skipped_invalid.push(route.domain.clone());
+            report.skipped_invalid.push((
+                recorded,
+                "the record has no upstream and no TCP alias Barge can serve".to_owned(),
+            ));
             continue;
         };
         let name = normalized_name(&wanted.name);
@@ -150,13 +163,16 @@ pub(crate) async fn reconcile_desired_routes(
             .get(&name)
             .is_some_and(|entry| already_serves(entry, &wanted))
         {
-            report.already_present.push(wanted.name);
+            report.already_present.push(name);
             continue;
         }
         match client.register(wanted).await {
             Ok(_) => report.registered.push(name),
             Err(barge_gateway::Error::Conflict { name, reason }) => {
                 report.conflicts.push((name, reason));
+            }
+            Err(error) if route_refused(&error) => {
+                report.skipped_invalid.push((name, error.to_string()));
             }
             Err(error) => {
                 return Err(GatewayClientError::new(
@@ -225,6 +241,18 @@ pub(crate) async fn serve_host(
             format!("the election returned an outcome this build does not serve: {other:?}"),
         )),
     }
+}
+
+/// Whether the host refused this one route rather than failing the connection.
+///
+/// An invalid name or a certificate the host cannot issue is a property of the
+/// row, so the same pass can still register the rest and the next pass will see
+/// the same refusal.
+fn route_refused(error: &barge_gateway::Error) -> bool {
+    matches!(
+        error,
+        barge_gateway::Error::Invalid(_) | barge_gateway::Error::Certificate { .. }
+    )
 }
 
 /// Whether an election failure means nobody is listening yet.

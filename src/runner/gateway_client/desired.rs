@@ -424,8 +424,9 @@ fn route_table_mut(snapshot: &mut Value) -> Result<&mut Map<String, Value>, Gate
 ///
 /// The kernel's machine-facts publication replaces the claims its owner holds,
 /// so a write of the shared row must publish the same set the endpoint store
-/// would: one claim per domain, plus one per non-loopback DNS address a route
-/// answers with. A row this build cannot describe degrades only its own claim.
+/// would: one claim per domain, plus one per loopback DNS address a route
+/// answers with other than `127.0.0.1`. A row this build cannot describe
+/// degrades only its own claim.
 fn endpoint_claims(snapshot: &Value) -> Result<Vec<(ResourceId, Value)>, GatewayClientError> {
     let table = route_table(snapshot).ok_or_else(|| {
         GatewayClientError::new(

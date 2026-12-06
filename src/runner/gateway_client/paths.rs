@@ -90,7 +90,11 @@ fn production_config(paths: Paths, options: HostOptions) -> Result<Config, Gatew
                 .ca_root
                 .clone()
                 .unwrap_or_else(|| state.join("ca"));
-            let issuer = issuer(&ca_root, installation.ca_external)?;
+            let issuer = issuer(
+                &ca_root,
+                installation.ca_external,
+                installation.mkcert.clone(),
+            )?;
             config = config.with_issuer(issuer);
         }
         None => {
@@ -110,8 +114,19 @@ fn production_config(paths: Paths, options: HostOptions) -> Result<Config, Gatew
 /// `mkcert` can never quietly create a new one underneath a running gateway.
 /// A CA that was named but cannot be adopted is refused rather than replaced:
 /// signing with a different CA would silently break the machine's trust.
-fn issuer(ca_root: &Path, external: bool) -> Result<Mkcert, GatewayClientError> {
-    let issuer = Mkcert::default();
+///
+/// The program is the one the receipt names, exactly as Barge's own `configure`
+/// uses it: a host started by launchd or systemd has a minimal `PATH`, and a
+/// bare `mkcert` lookup would fail where the installed absolute path works.
+fn issuer(
+    ca_root: &Path,
+    external: bool,
+    program: Option<PathBuf>,
+) -> Result<Mkcert, GatewayClientError> {
+    let issuer = match program {
+        Some(program) => Mkcert::new(program),
+        None => Mkcert::default(),
+    };
     if external {
         return issuer.with_existing_ca_root(ca_root).map_err(|error| {
             GatewayClientError::new(
@@ -141,4 +156,7 @@ struct Installation {
     ca_root: Option<PathBuf>,
     #[serde(default)]
     ca_external: bool,
+    /// The mkcert program the CA belongs to, as installed.
+    #[serde(default)]
+    mkcert: Option<PathBuf>,
 }
