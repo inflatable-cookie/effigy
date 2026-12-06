@@ -106,11 +106,8 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
         })
         .and_then(|secrets| secrets.runtime_dir.as_deref())
         .map(str::trim)
-        .filter(|target| {
-            target.starts_with("/run/effigy/") && !target["/run/effigy/".len()..].is_empty()
-        })
         .and_then(|target| super::normalize_guest_target(container_name, target).ok())
-        .filter(|target| target.starts_with("/run/effigy/") && target != super::GUEST_PRIVATE_ROOT)
+        .filter(|target| target == super::GUEST_RUNTIME_SECRETS_TARGET)
         .map(|target| super::ExpectedRuntimeSecretMount {
             source: canonical_repo_root
                 .join(".effigy/runtime/secrets")
@@ -998,6 +995,92 @@ mod overlay_tests {
                 let error = result.expect_err("other delivery cannot shadow the guest store");
                 assert!(error.to_string().contains("overlaps the guest's own store"), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn guest_mount_secrets_restricts_target_to_exact_secrets_dir_and_rejects_dangling_leaf() {
+        let repo = fixture("secrets-target-scope");
+        let root = repo.canonicalize().expect("canonical checkout");
+        let compose = root.join("compose.yml");
+        let source = root.join(".effigy/runtime/secrets/web");
+        let workspace = effigy_manifest::ManifestWorkspaceConfig::default();
+
+        for (runtime_dir, mount_target, allowed) in [
+            ("/run/effigy/secrets", "/run/effigy/secrets", true),
+            ("/run/effigy/secrets/", "/run/effigy/secrets", true),
+            ("/run/effigy/bin", "/run/effigy/bin", false),
+            (
+                "/run/effigy/context.json",
+                "/run/effigy/context.json",
+                false,
+            ),
+            (
+                "/run/effigy/secrets/nested",
+                "/run/effigy/secrets/nested",
+                false,
+            ),
+        ] {
+            fs::write(
+                &compose,
+                format!(
+                    "services:\n  app:\n    image: app\n    volumes:\n      - {}:{mount_target}:ro\n",
+                    source.display()
+                ),
+            )
+            .expect("write compose");
+            let config = toml::from_str(&format!(
+                "primary_service = 'app'\n[secrets]\ndelivery = 'runtime-files'\nruntime_dir = '{runtime_dir}'"
+            ))
+            .expect("container config");
+            let mut draft = crate::policy::render::Draft::default();
+            let result = rewrite_workspace_mounts_for_direct_compose(
+                request(&root, Path::new("/workspace"), &config, &workspace),
+                std::slice::from_ref(&compose),
+                false,
+                &mut draft,
+            );
+            if allowed {
+                result.expect("exact /run/effigy/secrets runtime_dir is permitted");
+            } else {
+                let error =
+                    result.expect_err("other /run/effigy descendants cannot shadow guest files");
+                assert!(
+                    error.to_string().contains("overlaps the guest's own store"),
+                    "{runtime_dir}: {error}"
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(source.parent().expect("secrets parent")).expect("create parent");
+            std::os::unix::fs::symlink(root.join("missing-target"), &source)
+                .expect("dangling leaf symlink");
+            fs::write(
+                &compose,
+                format!(
+                    "services:\n  app:\n    image: app\n    volumes:\n      - {}:/run/effigy/secrets:ro\n",
+                    source.display()
+                ),
+            )
+            .expect("write compose");
+            let config = toml::from_str(
+                "primary_service = 'app'\n[secrets]\ndelivery = 'runtime-files'\nruntime_dir = '/run/effigy/secrets'",
+            )
+            .expect("container config");
+            let mut draft = crate::policy::render::Draft::default();
+            let error = rewrite_workspace_mounts_for_direct_compose(
+                request(&root, Path::new("/workspace"), &config, &workspace),
+                std::slice::from_ref(&compose),
+                false,
+                &mut draft,
+            )
+            .expect_err("dangling leaf symlink cannot pass runtime-files isolation");
+            assert!(
+                error.to_string().contains("overlaps the guest's own store"),
+                "{error}"
+            );
         }
     }
 

@@ -328,6 +328,12 @@ const GUEST_MASKED_CHECKOUT_PATHS: [&str; 2] = [".effigy/state", ".effigy/secret
 /// checkout shadow the context, the pinned executable or a capability.
 const GUEST_PRIVATE_ROOT: &str = "/run/effigy";
 
+/// The one guest path under [`GUEST_PRIVATE_ROOT`] that a `runtime-files`
+/// secrets mount may target (§8.2). Other descendants (`/run/effigy/bin`,
+/// `/run/effigy/context`, `/run/effigy/context.json`, etc.) stay reserved for
+/// Effigy's guest runtime.
+pub(super) const GUEST_RUNTIME_SECRETS_TARGET: &str = "/run/effigy/secrets";
+
 /// Empty read-only masks over the host-only checkout families (§8.2).
 ///
 /// The named volumes are declared in the generated Compose file with fixed
@@ -416,7 +422,13 @@ fn resolve_mount_source(path: &Path) -> Option<PathBuf> {
         return Some(resolved);
     }
     let name = path.file_name()?;
-    Some(resolve_mount_source(path.parent()?)?.join(name))
+    let joined = resolve_mount_source(path.parent()?)?.join(name);
+    // Reject dangling symlinks (or unreadable entries) at missing leaves so
+    // they cannot slip past the lexical fallback.
+    match std::fs::symlink_metadata(&joined) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(joined),
+        _ => None,
+    }
 }
 
 /// The values Compose interpolates a service mount with, plus the host paths a
@@ -802,6 +814,7 @@ fn check_guest_mount(
     let target = Path::new(&mount.target);
     let allowed_secret = expected_secret.is_some_and(|expected| {
         mount.read_only
+            && mount.target == GUEST_RUNTIME_SECRETS_TARGET
             && mount.target == expected.target
             && mount
                 .source
