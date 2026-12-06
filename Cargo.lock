@@ -228,9 +228,10 @@ dependencies = [
 [[package]]
 name = "barge"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=bdb70627d08bde87bf3e009bf588d7d6d1e1c0cc#bdb70627d08bde87bf3e009bf588d7d6d1e1c0cc"
+source = "git+https://github.com/inflatable-cookie/barge?rev=ad6f6fba81374e5f736982263e7965c0a3f63830#ad6f6fba81374e5f736982263e7965c0a3f63830"
 dependencies = [
  "libc",
+ "plist",
  "serde",
  "serde_json",
 ]
@@ -238,7 +239,7 @@ dependencies = [
 [[package]]
 name = "barge-containers"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=bdb70627d08bde87bf3e009bf588d7d6d1e1c0cc#bdb70627d08bde87bf3e009bf588d7d6d1e1c0cc"
+source = "git+https://github.com/inflatable-cookie/barge?rev=ad6f6fba81374e5f736982263e7965c0a3f63830#ad6f6fba81374e5f736982263e7965c0a3f63830"
 dependencies = [
  "barge",
  "getrandom 0.4.3",
@@ -253,7 +254,7 @@ dependencies = [
 [[package]]
 name = "barge-gateway"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=bdb70627d08bde87bf3e009bf588d7d6d1e1c0cc#bdb70627d08bde87bf3e009bf588d7d6d1e1c0cc"
+source = "git+https://github.com/inflatable-cookie/barge?rev=ad6f6fba81374e5f736982263e7965c0a3f63830#ad6f6fba81374e5f736982263e7965c0a3f63830"
 dependencies = [
  "hickory-proto",
  "http-body-util",
@@ -276,7 +277,7 @@ dependencies = [
 [[package]]
 name = "barge-machine"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=bdb70627d08bde87bf3e009bf588d7d6d1e1c0cc#bdb70627d08bde87bf3e009bf588d7d6d1e1c0cc"
+source = "git+https://github.com/inflatable-cookie/barge?rev=ad6f6fba81374e5f736982263e7965c0a3f63830#ad6f6fba81374e5f736982263e7965c0a3f63830"
 dependencies = [
  "barge",
  "chacha20poly1305 0.10.1",
@@ -3093,6 +3094,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plist"
+version = "1.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb7a42747bbcc4374e6922a15040dccacf720e4ce48a77e668f7116b9aa19a0a"
+dependencies = [
+ "base64 0.23.1",
+ "indexmap",
+ "quick-xml",
+ "serde",
+ "time",
+]
+
+[[package]]
 name = "poly1305"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3172,6 +3186,15 @@ checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
 dependencies = [
  "ar_archive_writer",
  "cc",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
