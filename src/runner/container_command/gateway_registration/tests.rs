@@ -2143,12 +2143,10 @@ fn service_alias_claims_use_the_inferred_apex_not_the_front_route() {
 }
 
 #[test]
-fn container_gateway_readiness_requires_a_running_host() {
+fn container_gateway_readiness_reuses_a_running_host() {
     let root = gateway_state("gu");
     let _home = set_test_gateway_home(root.path());
     let policy = test_policy();
-    let error = ensure_gateway_running_for_container(&policy).expect_err("no host listens");
-    assert!(error.to_string().contains("no Barge gateway"));
     let host = RunningHost::spawn(root.path());
     host.wait_until_ready();
     ensure_gateway_running_for_container(&policy).expect("reuse the running gateway");

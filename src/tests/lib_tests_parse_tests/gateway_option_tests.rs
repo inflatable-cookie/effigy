@@ -171,13 +171,27 @@ fn parse_gateway_retired_listener_handoff_commands_refuse_actionably() {
     }
 }
 
-/// The internal `__gateway-run` surface takes no listener-handoff opt-in any
-/// more: the daemon always binds its own loopback listeners.
+/// Replacement is explicit and the retired direct handoff flag stays retired.
 #[test]
 fn parse_internal_gateway_run_takes_no_listener_handoff_flag() {
     assert_eq!(
         parse_command([String::from("__gateway-run")]).expect("parse should succeed"),
-        Command::InternalGateway(InternalGatewayArgs { private: None }),
+        Command::InternalGateway(InternalGatewayArgs {
+            private: None,
+            replace: false,
+            idle_grace_secs: None,
+        }),
+    );
+    assert_eq!(
+        parse_command(
+            ["__gateway-user-run", "--replace", "--idle-grace-secs", "30"].map(String::from)
+        )
+        .expect("parse replacement with idle grace"),
+        Command::InternalGateway(InternalGatewayArgs {
+            private: None,
+            replace: true,
+            idle_grace_secs: Some(30),
+        }),
     );
     parse_command([
         String::from("__gateway-run"),

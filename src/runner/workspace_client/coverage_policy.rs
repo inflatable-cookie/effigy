@@ -13,7 +13,6 @@ pub(crate) fn hidden_internal_entry(cmd: &Command) -> Option<&'static str> {
     match cmd {
         Command::InternalScriptRun(_)
         | Command::InternalGateway(_)
-        | Command::InternalGatewayIdentity(_)
         | Command::InternalGuestProbe(_)
         | Command::InternalContainerLeaseReaper(_) => Some(INTERNAL),
         _ => None,

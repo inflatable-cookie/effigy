@@ -132,7 +132,7 @@ impl RunningHost {
                 .enable_all()
                 .build()
                 .expect("fixture host runtime");
-            let outcome = runtime.block_on(serve_host(config, false, async move {
+            let outcome = runtime.block_on(serve_host(config, None, false, async move {
                 let _ = stopped.await;
             }));
             assert_eq!(
@@ -1056,7 +1056,7 @@ fn a_running_host_is_never_taken_over_by_the_client() {
         let paths = private_paths(&state);
         let config = host_config(paths.clone(), Some(&state), HostOptions::default())
             .expect("private host configuration");
-        let outcome = serve_host(config, false, std::future::pending::<()>())
+        let outcome = serve_host(config, None, false, std::future::pending::<()>())
             .await
             .expect("elect the running host");
         assert_eq!(outcome, HostOutcome::AlreadyServing);

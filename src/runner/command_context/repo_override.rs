@@ -31,7 +31,7 @@ pub(in crate::runner) fn command_repo_override(cmd: &Command) -> Option<PathBuf>
         Command::Doctor(args) => args.repo_override.clone(),
         Command::Tasks(args) => args.repo_override.clone(),
         Command::Runs(args) => args.repo_override.clone(),
-        Command::InternalGateway(_) | Command::InternalGatewayIdentity(_) => None,
+        Command::InternalGateway(_) => None,
         Command::InternalGuestProbe(_) => None,
         Command::InternalScriptRun(_) => None,
         Command::InternalContainerLeaseReaper(_) => None,
@@ -82,7 +82,6 @@ pub(in crate::runner) fn apply_repo_target_to_embedded_command(
         | Command::Bootstrap(_)
         | Command::Uninstall(_)
         | Command::InternalGateway(_)
-        | Command::InternalGatewayIdentity(_)
         | Command::InternalGuestProbe(_)
         | Command::InternalScriptRun(_)
         | Command::InternalContainerLeaseReaper(_)

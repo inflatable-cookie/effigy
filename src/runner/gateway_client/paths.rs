@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use barge_gateway::{Config, Mkcert, Paths};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::GatewayClientError;
 
@@ -104,21 +104,18 @@ impl Drop for TestGatewayHomeGuard {
 
 /// The host identity Effigy serves under: what `Client::stop` matches and what
 /// Barge's status output names.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const IDENTITY: &str = "effigy";
 
 /// Effigy's own status namespace on a shared gateway, beside Barge's.
-#[cfg_attr(not(test), allow(dead_code))]
 const STATUS_PREFIX: &str = "/_effigy";
 
 /// Barge's install receipt, written beside the gateway state. It names the
 /// suffixes the installed host answers for and the CA it signs with, so an
 /// Effigy-hosted gateway agrees with the one Barge installed.
-const INSTALLATION_RECEIPT: &str = "installation.json";
+pub(in crate::runner) const INSTALLATION_RECEIPT: &str = "installation.json";
 
 /// Caller choices for one host configuration that are not Barge defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct HostOptions {
     /// Exit after the route table stays empty for this long. Off by default.
     pub(crate) idle_grace: Option<Duration>,
@@ -143,7 +140,6 @@ pub(crate) fn private_paths(root: &Path) -> Paths {
 /// machine's gateway answers for or which CA it signs with. A private host is
 /// `barge_gateway::Config::private` with the same identity, so a fixture runs
 /// the same host loop on ephemeral loopback listeners.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn host_config(
     paths: Paths,
     private_root: Option<&Path>,
@@ -155,10 +151,11 @@ pub(crate) fn host_config(
     let mut config = Config::private(root);
     config.identity = IDENTITY.to_owned();
     config.control_shutdown = true;
-    Ok(config)
+    config.status_prefix = Some(STATUS_PREFIX.to_owned());
+    config.idle_grace = options.idle_grace;
+    Ok(config.with_issuer(private_issuer(root)))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn production_config(paths: Paths, options: HostOptions) -> Result<Config, GatewayClientError> {
     let state = paths.state.clone();
     let mut config = Config::new(paths);
@@ -175,29 +172,41 @@ fn production_config(paths: Paths, options: HostOptions) -> Result<Config, Gatew
     match installation(&state) {
         Some(installation) => {
             if !installation.suffixes.is_empty() {
-                config.local_tlds = installation.suffixes.clone();
+                config.local_tlds = installation.suffixes;
             }
-            let ca_root = installation
-                .ca_root
-                .clone()
-                .unwrap_or_else(|| state.join("ca"));
-            let issuer = issuer(
-                &ca_root,
-                installation.ca_external,
-                installation.mkcert.clone(),
-            )?;
-            config = config.with_issuer(issuer);
+            if installation.high_ports {
+                config = config.with_high_ports();
+            }
         }
         None => {
-            let ca = state.join("ca");
-            let issuer = match ca.join("rootCA.pem").is_file() {
-                true => Mkcert::default().with_ca_root(ca),
-                false => Mkcert::default(),
-            };
-            config = config.with_issuer(issuer);
+            if let Some(setup) = read_effigy_setup(&state)? {
+                config.local_tlds = setup.suffixes;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                config = config.with_high_ports();
+            }
         }
     }
-    Ok(config)
+    Ok(config.with_issuer(gateway_issuer(&state)?))
+}
+
+pub(in crate::runner) fn private_issuer(root: &Path) -> Mkcert {
+    Mkcert::default().with_ca_root(config_ca_root(root))
+}
+
+fn config_ca_root(state: &Path) -> PathBuf {
+    state.join("ca")
+}
+
+pub(in crate::runner) fn gateway_issuer(state: &Path) -> Result<Mkcert, GatewayClientError> {
+    if let Some(installation) = installation(state) {
+        let ca_root = installation
+            .ca_root
+            .unwrap_or_else(|| config_ca_root(state));
+        return issuer(&ca_root, installation.ca_external, installation.mkcert);
+    }
+    Ok(Mkcert::default().with_ca_root(config_ca_root(state)))
 }
 
 /// The certificate issuer for the CA an installed host signs with. An external
@@ -209,7 +218,6 @@ fn production_config(paths: Paths, options: HostOptions) -> Result<Config, Gatew
 /// The program is the one the receipt names, exactly as Barge's own `configure`
 /// uses it: a host started by launchd or systemd has a minimal `PATH`, and a
 /// bare `mkcert` lookup would fail where the installed absolute path works.
-#[cfg_attr(not(test), allow(dead_code))]
 fn issuer(
     ca_root: &Path,
     external: bool,
@@ -242,9 +250,33 @@ pub(crate) fn gateway_ca_file() -> Option<PathBuf> {
     let paths = active_paths(None).ok()?;
     let root = installation(&paths.state)
         .and_then(|receipt| receipt.ca_root)
-        .unwrap_or_else(|| paths.state.join("ca"));
+        .unwrap_or_else(|| config_ca_root(&paths.state));
     let certificate = root.join("rootCA.pem");
     certificate.is_file().then_some(certificate)
+}
+
+/// Effigy's resolver setup receipt. Barge's installation receipt belongs
+/// to Barge and takes precedence when the machine has one.
+pub(in crate::runner) const EFFIGY_SETUP_RECEIPT: &str = "effigy-setup.json";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(in crate::runner) struct EffigySetup {
+    pub(in crate::runner) suffixes: Vec<String>,
+    #[cfg(target_os = "macos")]
+    pub(in crate::runner) broker_digest: String,
+}
+
+pub(in crate::runner) fn read_effigy_setup(
+    state: &Path,
+) -> Result<Option<EffigySetup>, GatewayClientError> {
+    let read_error = |error: &dyn std::fmt::Display| {
+        GatewayClientError::new("read the Effigy gateway setup receipt", error)
+    };
+    match std::fs::read(state.join(EFFIGY_SETUP_RECEIPT)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| read_error(&error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(read_error(&error)),
+    }
 }
 
 /// Only the receipt fields an Effigy host honours. Everything else in the
@@ -257,6 +289,8 @@ struct Installation {
     ca_root: Option<PathBuf>,
     #[serde(default)]
     ca_external: bool,
+    #[serde(default)]
+    high_ports: bool,
     /// The mkcert program the CA belongs to, as installed.
     #[serde(default)]
     mkcert: Option<PathBuf>,

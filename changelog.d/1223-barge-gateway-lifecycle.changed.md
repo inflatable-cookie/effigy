@@ -1,0 +1,1 @@
+Effigy now shares Barge's gateway host. Gateway and managed startup reuse the running host or start an Effigy host and restore Effigy's desired routes. Status reports the host identity and live routes, and an Effigy host can hand its listeners to a replacement without rebinding.

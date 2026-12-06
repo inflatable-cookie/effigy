@@ -31,15 +31,14 @@ fn main() {
         return;
     }
     #[cfg(target_os = "macos")]
-    if raw_args
-        .first()
-        .is_some_and(|arg| arg == "__gateway-bind-broker")
+    if matches!(raw_args.as_slice(), [gateway, entry, ..]
+        if gateway == "gateway" && entry == barge_gateway::bind_broker::ENTRY)
     {
         let result = match raw_args.as_slice() {
-            [_, uid] => uid
+            [_, _, uid] => uid
                 .parse()
                 .map_err(std::io::Error::other)
-                .and_then(effigy_gateway::bind_broker::entry),
+                .and_then(barge_gateway::bind_broker::serve_launchd),
             _ => Err(std::io::Error::other("expected setup-pinned operator UID")),
         };
         if let Err(error) = result {
@@ -50,51 +49,20 @@ fn main() {
     }
     if raw_args
         .first()
-        .is_some_and(|arg| arg == effigy_gateway::linux_operator::BIND_PROBE_ENTRY)
+        .is_some_and(|arg| matches!(arg.as_str(), "__gateway-run" | "__gateway-user-run"))
     {
-        // A hidden setup child: it must be a fresh exec of the installed
-        // binary so the file capability is effective, and it binds nothing
-        // after its bounded probe.
-        let addresses = raw_args[1..]
-            .iter()
-            .map(|value| value.parse())
-            .collect::<Result<Vec<std::net::SocketAddr>, _>>();
-        let result = match addresses {
-            Ok(addresses) if !addresses.is_empty() => {
-                effigy_gateway::linux_operator::probe_entry(&addresses)
-            }
-            _ => Err(std::io::Error::other(
-                "expected one or more loopback socket addresses",
-            )),
-        };
-        if let Err(error) = result {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    if raw_args == ["__gateway-run"]
-        || raw_args
-            .first()
-            .is_some_and(|arg| arg == "__gateway-user-run")
-    {
-        let addresses = match raw_args.as_slice() {
-            [_] => None,
-            [_, dns, http, https] => match (dns.parse(), http.parse(), https.parse()) {
-                (Ok(dns), Ok(http), Ok(https)) => Some([dns, http, https]),
-                _ => {
-                    eprintln!("operator endpoints must be socket addresses");
-                    std::process::exit(2);
+        match effigy_cli::parse_command(raw_args) {
+            Ok(effigy_cli::Command::InternalGateway(args)) => {
+                if let Err(error) = effigy::runner::run_internal_gateway(args) {
+                    eprintln!("{error}");
+                    std::process::exit(1);
                 }
-            },
-            _ => {
-                eprintln!("expected DNS, HTTP and HTTPS operator endpoints");
+            }
+            Err(error) => {
+                eprintln!("{error}");
                 std::process::exit(2);
             }
-        };
-        if let Err(error) = effigy_gateway::operator::daemon_entry(addresses) {
-            eprintln!("{error}");
-            std::process::exit(1);
+            Ok(_) => unreachable!("gateway entrypoint parsed as another command"),
         }
         return;
     }

@@ -11,8 +11,10 @@
 
 use super::rhai_script_tests::{install_fake_container_runtime, write_executable};
 use crate::contract_test_support::lock_test;
+use crate::runner::gateway_client::desired::{
+    load_desired_routes, upsert_desired_routes, DesiredRoute,
+};
 #[cfg(test)]
-use crate::route_table_fixture::RouteTableFixture;
 use crate::runner::tests::prelude::execution::run_manifest_task_with_cwd;
 use crate::runner::tests::prelude::{fs, write_manifest};
 use effigy_cli::TaskInvocation;
@@ -281,8 +283,8 @@ shell = "/bin/sh"
         // consumer's checkout has them.
         crate::runner::test_support::migrate_declared_compose_files(&root);
     }
-    let _gateway =
-        crate::runner::gateway_command::set_test_gateway_home(&root.join("gateway-home"));
+    let gateway_home = effigy_test_support::Fixture::short_home("builder-gw").unwrap();
+    let _gateway = crate::runner::gateway_client::paths::set_test_gateway_home(gateway_home.path());
     let state_dir = root.join("state");
     fs::create_dir_all(&state_dir).expect("mkdir state");
     let sibling = serde_json::json!([{
@@ -309,27 +311,14 @@ shell = "/bin/sh"
     })
     .to_string();
     fs::write(&sibling_lease, &sibling_lease_bytes).unwrap();
-    let routes_path = crate::runner::gateway_command::gateway_dir()
-        .unwrap()
-        .join("routes.json");
-    let mut routes = effigy_gateway::routes::RouteTable::new();
-    routes.upsert(effigy_gateway::routes::Route {
-        domain: "sibling.fixture.test".to_owned(),
-        target: Some("127.0.0.1:34567".to_owned()),
-        dns_ip: None,
-        tcp_port: None,
-        tcp_target: None,
-        source: effigy_gateway::routes::RouteSource::Container,
-        project: sibling_root.display().to_string(),
-        tls: false,
-        managed_listener: None,
-        registered: time::OffsetDateTime::now_utc(),
-    });
-    fs::create_dir_all(routes_path.parent().unwrap()).unwrap();
-    routes.save(&routes_path).unwrap();
-    let routes_before = effigy_gateway::routes::RouteTable::load(&routes_path)
-        .unwrap()
-        .routes;
+    let mut sibling_route = DesiredRoute::new(
+        "sibling.fixture.test",
+        sibling_root.to_str().unwrap(),
+        "container",
+    );
+    sibling_route.target = Some("127.0.0.1:34567".to_owned());
+    upsert_desired_routes(gateway_home.path(), &[sibling_route]).unwrap();
+    let routes_before = load_desired_routes(gateway_home.path()).unwrap();
     let bin_dir = install_fake_container_runtime(&root);
     write_executable(
         &bin_dir.join("colima"),
@@ -443,9 +432,7 @@ esac
         sibling_lease_bytes
     );
     assert_eq!(
-        effigy_gateway::routes::RouteTable::load(&routes_path)
-            .unwrap()
-            .routes,
+        load_desired_routes(gateway_home.path()).unwrap(),
         routes_before,
         "sibling route changed"
     );

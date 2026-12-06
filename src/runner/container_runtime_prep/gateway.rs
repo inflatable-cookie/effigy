@@ -4,7 +4,7 @@ use effigy_containers::EffectiveContainerPolicy;
 
 use crate::runner::container_command::register_gateway_routes_for_container;
 use crate::runner::error::RunnerError;
-use crate::runner::gateway_client::reconcile_running_gateway_sync;
+use crate::runner::gateway_command::gateway_up_for_managed_task;
 
 pub(in crate::runner) fn container_policy_uses_gateway_surface(
     policy: &EffectiveContainerPolicy,
@@ -21,7 +21,7 @@ pub(super) fn ensure_runtime_gateway_readiness_stage(
     ensure_runtime_gateway_readiness_stage_using(
         repo_root,
         policy,
-        || reconcile_running_gateway_sync().map_err(Into::into),
+        gateway_up_for_managed_task,
         |repo_root, policy| register_gateway_routes_for_container(repo_root, policy).map(|_| ()),
     )
 }

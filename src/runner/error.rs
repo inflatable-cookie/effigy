@@ -182,10 +182,6 @@ pub enum RunnerError {
         detail: String,
         observation_unknown: bool,
     },
-    GatewayEndpointStore {
-        kind: effigy_gateway::EndpointStoreRefusal,
-        reason: String,
-    },
     ContainerRuntimePolicy {
         phase: &'static str,
         detail: String,
@@ -523,7 +519,6 @@ impl RunnerError {
             | RunnerError::ContainerSurfacePolicy { .. }
             | RunnerError::ContainerRuntimePolicy { .. }
             | RunnerError::GatewayClient { .. }
-            | RunnerError::GatewayEndpointStore { .. }
             | RunnerError::GatewayRouteShape { .. }
             | RunnerError::RunSettled { .. }
             | RunnerError::RunSettledJson { .. }
@@ -1671,19 +1666,6 @@ impl From<super::gateway_client::GatewayClientError> for RunnerError {
             operation: error.step(),
             detail: error.reason().to_owned(),
             observation_unknown: error.observation_unknown(),
-        }
-    }
-}
-
-impl From<effigy_gateway::GatewayError> for RunnerError {
-    fn from(error: effigy_gateway::GatewayError) -> Self {
-        match error {
-            // The store's own answer travels as a type; its text is only what a
-            // person reads (effigy#933).
-            effigy_gateway::GatewayError::EndpointStore { kind, reason } => {
-                Self::GatewayEndpointStore { kind, reason }
-            }
-            other => Self::task_invocation(other.to_string()),
         }
     }
 }
