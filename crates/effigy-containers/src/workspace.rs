@@ -20,7 +20,7 @@ use compose_rewrite::inject_workspace_service_environment;
 use compose_rewrite::rewrite_workspace_mounts_for_direct_compose;
 pub(crate) use compose_rewrite::{map_compose_paths, normalize_runtime_rewrite_paths};
 pub(crate) use host_integration::{
-    build_host_composer_home_mount, build_host_git_config_mount, build_host_mkcert_ca_mount,
+    build_host_composer_home_mount, build_host_git_config_mount, build_host_root_ca_mounts,
     build_host_ssh_agent_mount, build_host_ssh_config_mount, build_host_ssh_dir_mount,
     build_host_ssh_known_hosts_mount, build_shared_composer_cache_mount,
     build_shared_composer_home_mount, build_workspace_runtime_environment,
@@ -298,9 +298,11 @@ fn build_workspace_runtime_mounts(
     if let Some(mount) = build_host_ssh_agent_mount(config, primary_service, catalog_capabilities) {
         mounts.push(mount);
     }
-    if let Some(mount) = build_host_mkcert_ca_mount(config, primary_service, catalog_capabilities) {
-        mounts.push(mount);
-    }
+    mounts.extend(build_host_root_ca_mounts(
+        config,
+        primary_service,
+        catalog_capabilities,
+    ));
     // Masks go last so they win over every earlier mount that overlaps them,
     // including a workspace `mounts` entry nested under a masked path.
     mounts.extend(build_guest_mask_mounts(
