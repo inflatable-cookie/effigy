@@ -137,6 +137,9 @@ pub(super) fn fmt_runner_error(
         RunnerError::GatewayRuntimeTarget { phase, detail } => {
             write!(f, "gateway runtime target {phase} failed: {detail}")
         }
+        RunnerError::GatewayClient { operation, detail, .. } => {
+            write!(f, "could not {operation}: {detail}")
+        }
         RunnerError::GatewayEndpointStore { kind, reason } => {
             write!(f, "gateway endpoint store: {kind}{reason}")
         }

@@ -17,6 +17,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::runner::gateway_client::{
+    desired::{load_desired_routes, lookup_route, DesiredRoute},
+    paths::active_home,
+};
 use effigy_containers::exec::{
     list_running_compose_containers_for_policy_with_deadline,
     list_running_compose_containers_for_project_with_deadline,
@@ -25,8 +29,6 @@ use effigy_containers::{
     borrowed_volume_ensure_commands, load_container_policy, plan_volume_data_handover,
     ContainerAction, EffectiveContainerPolicy,
 };
-use effigy_gateway::registration::owned_by;
-use effigy_gateway::routes::RouteTable;
 
 use super::gateway_registration::{
     declared_route_claims, managed_listener_owner_environment, preflight_route_claims,
@@ -244,16 +246,14 @@ fn declared_environment_names(
 
 /// Read-only view of the checkout's route table for liveness questions.
 struct SameCheckoutRoutes {
-    table: RouteTable,
+    table: Vec<DesiredRoute>,
     project_path: String,
 }
 
 impl SameCheckoutRoutes {
     fn load(repo_root: &Path) -> Result<Option<Self>, RunnerError> {
         let project_path = repo_root.display().to_string();
-        let path = super::gateway_registration::gateway_route_table_path()?;
-        let table = RouteTable::load(&path)
-            .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
+        let table = load_desired_routes(&active_home(None)?)?;
         Ok(Some(Self {
             table,
             project_path,
@@ -264,13 +264,13 @@ impl SameCheckoutRoutes {
     /// managed listener owned by that same environment.
     fn holds_live_listener(&self, policy: &EffectiveContainerPolicy) -> Result<bool, RunnerError> {
         for claim in declared_route_claims(policy) {
-            let Some(route) = self.table.lookup(&claim.domain) else {
+            let Some(route) = lookup_route(&self.table, &claim.domain) else {
                 continue;
             };
-            if !owned_by(route, &self.project_path) {
+            if route.project != self.project_path {
                 continue;
             }
-            let Some(owner) = route.managed_listener.as_ref() else {
+            let Some(owner) = route.listener_owner() else {
                 continue;
             };
             if managed_listener_owner_environment(&owner.owner).as_deref()
@@ -524,12 +524,11 @@ fn execute_handover(
 mod tests {
     use super::*;
     use crate::contract_test_support::EnvGuard;
-    use crate::runner::gateway_command::{gateway_dir, set_test_gateway_home};
-    use effigy_containers::EffectiveDnsRoute;
-    use effigy_gateway::registration::{
-        register_managed_listener_route, register_route, RouteRegistration,
+    use crate::runner::gateway_client::desired::{
+        upsert_desired_routes, ManagedListenerRouteOwner,
     };
-    use effigy_gateway::routes::{ManagedListenerRouteOwner, RouteSource};
+    use crate::runner::gateway_client::paths::set_test_gateway_home;
+    use effigy_containers::EffectiveDnsRoute;
     use effigy_manifest::{
         ManifestContainerDriver, ManifestContainerSecretDelivery, ManifestContainerShutdownMode,
         ManifestContainerStartup,
@@ -546,7 +545,7 @@ mod tests {
         repo_root: PathBuf,
         parent: PathBuf,
         _env: EnvGuard,
-        _gateway_home: crate::runner::gateway_command::TestGatewayHomeGuard,
+        _gateway_home: crate::runner::gateway_client::paths::TestGatewayHomeGuard,
     }
 
     impl RouteFixture {
@@ -640,7 +639,11 @@ domain = "switch.test"
                     Some(parent.join("docker.log").display().to_string()),
                 ),
             ]);
-            fs::create_dir_all(parent.join("gateway-home")).expect("private gateway home");
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(parent.join("gateway-home"))
+                .expect("private gateway home");
             let gateway_home = set_test_gateway_home(&parent.join("gateway-home"));
             RouteFixture {
                 _temp: temp,
@@ -660,8 +663,8 @@ domain = "switch.test"
             fs::read_to_string(self.parent.join("docker.log")).unwrap_or_default()
         }
 
-        fn route_table_path(&self) -> PathBuf {
-            gateway_dir().expect("gateway dir").join("routes.json")
+        fn route_home(&self) -> PathBuf {
+            active_home(None).expect("gateway home")
         }
     }
 
@@ -683,15 +686,12 @@ domain = "switch.test"
             address: address.to_string(),
             route_tls: false,
         };
-        register_managed_listener_route(
-            &fixture.route_table_path(),
-            &fixture.repo_root.display().to_string(),
-            "switch.test",
-            &address.to_string(),
-            false,
-            owner,
-        )
-        .expect("register live listener route");
+        let route = DesiredRoute {
+            managed_listener: Some(serde_json::json!(owner)),
+            ..DesiredRoute::http("switch.test", &address.to_string(), &checkout, "task")
+        };
+        upsert_desired_routes(&fixture.route_home(), &[route])
+            .expect("register live listener route");
         listener
     }
 
@@ -716,22 +716,20 @@ domain = "switch.test"
                 None
             };
             if case != "live" {
-                register_route(
-                    &fixture.route_table_path(),
-                    &RouteRegistration {
-                        domain: "switch.test".into(),
+                upsert_desired_routes(
+                    &fixture.route_home(),
+                    &[DesiredRoute {
                         target: Some("127.0.0.1:8100".into()),
-                        dns_ip: None,
-                        tcp_port: None,
-                        tcp_target: None,
-                        tls: false,
-                        project_path: if case == "foreign" {
-                            foreign.display().to_string()
-                        } else {
-                            policy.repo_root.display().to_string()
-                        },
-                        source: RouteSource::Container,
-                    },
+                        ..DesiredRoute::new(
+                            "switch.test",
+                            if case == "foreign" {
+                                foreign.to_str().unwrap()
+                            } else {
+                                policy.repo_root.to_str().unwrap()
+                            },
+                            "container",
+                        )
+                    }],
                 )
                 .unwrap();
             }
@@ -751,16 +749,22 @@ domain = "switch.test"
                 },
             )
             .expect("ordinary stop");
-            let table = RouteTable::load(&fixture.route_table_path()).unwrap();
+            let table = load_desired_routes(&fixture.route_home()).unwrap();
             match case {
-                "owned" => assert!(table.lookup("switch.test").is_none()),
+                "owned" => assert!(table
+                    .iter()
+                    .find(|route| route.domain == "switch.test")
+                    .is_none()),
                 "live" => {
                     // Contract 033 (effigy#335): a stop withdraws every route
                     // owned by the checkout path, listener routes included. A
                     // same-checkout listener therefore loses its claim even
                     // while its process is alive; a *different* checkout's
                     // live claim is the successor the next case preserves.
-                    assert!(table.lookup("switch.test").is_none());
+                    assert!(table
+                        .iter()
+                        .find(|route| route.domain == "switch.test")
+                        .is_none());
                     assert!(
                         std::net::TcpStream::connect(listener.unwrap().local_addr().unwrap())
                             .is_ok(),
@@ -768,7 +772,11 @@ domain = "switch.test"
                     );
                 }
                 "foreign" => assert_eq!(
-                    table.lookup("switch.test").unwrap().project,
+                    table
+                        .iter()
+                        .find(|route| route.domain == "switch.test")
+                        .unwrap()
+                        .project,
                     foreign.display().to_string()
                 ),
                 _ => unreachable!(),
@@ -1010,18 +1018,12 @@ esac
             .local_addr()
             .expect("foreign listener address")
             .to_string();
-        register_route(
-            &fixture.route_table_path(),
-            &RouteRegistration {
-                domain: "switch.test".to_owned(),
+        upsert_desired_routes(
+            &fixture.route_home(),
+            &[DesiredRoute {
                 target: Some(foreign_target),
-                dns_ip: None,
-                tcp_port: None,
-                tcp_target: None,
-                tls: false,
-                project_path: foreign.display().to_string(),
-                source: RouteSource::Container,
-            },
+                ..DesiredRoute::new("switch.test", &foreign.display().to_string(), "container")
+            }],
         )
         .expect("register foreign route");
         let _keep_scope = foreign_scope;

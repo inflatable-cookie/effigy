@@ -104,10 +104,10 @@ pub(in crate::runner::host_process) fn read_lifecycle(
         if matches!(
             state.status,
             host::HostLifecycleStatus::Starting | host::HostLifecycleStatus::Unavailable
-        ) && host::read_live_process_identity(state.supervisor_pid).is_err_and(|error| {
-            error.kind() == std::io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(libc::ESRCH)
-        }) {
+        ) && matches!(
+            effigy_kernel::ident::process_state(state.supervisor_pid),
+            Observed::Absent(_)
+        ) {
             // Preserve a final publication that raced the vanished owner.
             state = owner_observation(read_private_json(legacy_path)?, false);
         }

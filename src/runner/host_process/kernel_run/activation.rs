@@ -260,7 +260,7 @@ pub(in crate::runner::host_process) fn start_plain_host_process(
         checkout_root: &checkout_root,
         facts: &facts,
         listener_binds: &listener_binds,
-        route_table: None,
+        route_home: None,
         listener_root: None,
         state_root,
         state_home: &state_home,
@@ -391,7 +391,7 @@ struct KernelActivation<'a> {
     checkout_root: &'a Path,
     facts: &'a HostProcessEnvFacts,
     listener_binds: &'a BTreeMap<String, String>,
-    route_table: Option<&'a Path>,
+    route_home: Option<&'a Path>,
     listener_root: Option<PathBuf>,
     state_root: &'static effigy_kernel::root::StateRoot,
     state_home: &'a Path,
@@ -421,8 +421,8 @@ impl KernelActivation<'_> {
         })
     }
 
-    fn route_table(&self) -> Result<&Path, RunnerError> {
-        self.route_table.ok_or_else(|| {
+    fn route_home(&self) -> Result<&Path, RunnerError> {
+        self.route_home.ok_or_else(|| {
             RunnerError::task_invocation("managed host listener has no gateway route table")
         })
     }
@@ -502,7 +502,7 @@ impl host::HostActivation for KernelActivation<'_> {
             &state_path,
             dependency,
             &owner,
-            self.route_table()?,
+            self.route_home()?,
             self.deadline,
             &mut *on_wait,
         )? {
@@ -699,7 +699,7 @@ impl host::HostActivation for KernelActivation<'_> {
                 &state_path,
                 &process.name,
                 &owner,
-                self.route_table()?,
+                self.route_home()?,
                 self.deadline,
                 &mut *on_wait,
             )
@@ -781,7 +781,7 @@ impl host::HostActivation for KernelActivation<'_> {
             &state_path,
             &process.name,
             &owner,
-            self.route_table,
+            self.route_home,
             &listener,
         ) {
             host::ListenerWait::Ready(state) => {
@@ -894,9 +894,12 @@ fn start_host_processes_inner(
     })?;
     let project_path = checkout_root.display().to_string();
     let listener_root = listener_gateway_root(policy)?;
-    let route_table = listener_root
-        .as_deref()
-        .map(|root| root.join("routes.json"));
+    let route_home = policy
+        .host_processes
+        .iter()
+        .any(|process| process.listener.is_some())
+        .then(|| crate::runner::gateway_client::paths::active_home(listener_root.as_deref()))
+        .transpose()?;
     let dir = host_process_dir_for_policy(&checkout_root, policy);
     host::create_host_process_dir(&checkout_root, &dir)?;
     let cx = effects();
@@ -913,7 +916,7 @@ fn start_host_processes_inner(
     // any child launches (effigy#321, effigy#346).
     let mut facts = HostProcessEnvFacts::for_policy(policy)
         .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
-    facts.set_gateway_https_port(crate::runner::gateway_command::gateway_https_port());
+    facts.set_gateway_https_port(crate::runner::gateway_client::gateway_https_port());
     let listener_binds = reserve_listener_binds(&dir, policy, &mut facts)?;
     let ordered = order_host_processes(&policy.host_processes)?;
     let by_name = policy
@@ -941,7 +944,7 @@ fn start_host_processes_inner(
         checkout_root: &checkout_root,
         facts: &facts,
         listener_binds: &listener_binds,
-        route_table: route_table.as_deref(),
+        route_home: route_home.as_deref(),
         listener_root: listener_root.clone(),
         state_root,
         state_home: &state_home,

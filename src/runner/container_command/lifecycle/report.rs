@@ -236,11 +236,15 @@ pub(super) fn detached_activation_failure(
         let failure_kind = match inner {
             // The store's own typed answer decides the kind; the message is
             // never read for it (effigy#933).
-            RunnerError::GatewayEndpointStore {
-                kind: effigy_gateway::EndpointStoreRefusal::ObservationUnknown,
+            RunnerError::GatewayClient {
+                observation_unknown: true,
                 ..
             } => "endpoint_observation_unknown",
-            RunnerError::GatewayEndpointStore { .. } => "endpoint_store_refusal",
+            RunnerError::GatewayClient {
+                operation: "publish the machine gateway route record",
+                ..
+            } => "endpoint_store_refusal",
+            RunnerError::GatewayClient { .. } => "gateway_route_refusal",
             RunnerError::TaskInvocation(_) => "invocation_refusal",
             RunnerError::ManagedHostReadiness { .. } => "managed_readiness",
             RunnerError::GatewayRouteTable { .. }

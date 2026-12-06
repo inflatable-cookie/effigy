@@ -86,29 +86,43 @@ pub(super) fn annotate_host_process_status(
         return rendered;
     };
     let rows = crate::runner::host_process::host_process_status(repo_root, &policy);
-    let gateway_routes = crate::runner::container_command::gateway_registration::gateway_route_table_path()
-        .ok()
-        .and_then(|path| effigy_gateway::routes::RouteTable::load(&path).ok())
-        .map(|table| {
-            table
-                .all_routes()
-                .into_iter()
-                .filter(|route| route.project == repo_root.to_string_lossy())
-                .map(|route| {
-                    let exposure = route.tls.then(|| {
-                        crate::runner::container_command::gateway_registration::observe_tls_route_exposure(
-                            &route.domain,
-                        )
-                    });
-                    serde_json::json!({
-                        "domain": route.domain,
-                        "tls": route.tls,
-                        "exposure": exposure.map(|value| value.as_str()),
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
+    use crate::runner::gateway_client::{
+        desired::load_desired_routes,
+        list_routes_sync,
+        paths::{active_home, active_paths},
+    };
+    let desired = active_home(None)
+        .and_then(|home| load_desired_routes(&home))
         .unwrap_or_default();
+    let live = desired
+        .iter()
+        .any(|route| route.project == repo_root.to_string_lossy() && route.tls)
+        .then(|| {
+            active_paths(None)
+                .and_then(|paths| list_routes_sync(&paths))
+                .ok()
+                .flatten()
+        })
+        .flatten();
+    let gateway_routes = desired
+        .iter()
+        .filter(|route| route.project == repo_root.to_string_lossy())
+        .map(|route| {
+            let exposure = route.tls.then(|| {
+                crate::runner::container_command::gateway_registration::tls_route_exposure(
+                    route,
+                    live.as_deref(),
+                )
+                .as_str()
+            });
+            serde_json::json!({
+                "domain": route.domain,
+                "tls": route.tls,
+                "exposure": exposure,
+            })
+        })
+        .collect::<Vec<_>>();
+
     if rows.is_empty() && gateway_routes.is_empty() {
         return rendered;
     }

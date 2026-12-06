@@ -12,7 +12,7 @@
 //! [`super`] must not pull that crate in.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use effigy_kernel::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::{GatewayClientError, EFFIGY_TOOL};
+use super::{normalized_name, GatewayClientError, EFFIGY_TOOL};
 use crate::runner::task_engine::{bounded_effect_context, cleanup_context, observe_context};
 
 /// The machine-facts row the gateway's routes live in. Every Effigy checkout
@@ -170,49 +170,34 @@ pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, Gate
     let root = match StateRoot::runtime_machine_observe(&cx, home) {
         Observed::Verified(root, _) => root,
         Observed::Absent(_) => return Ok(Vec::new()),
-        Observed::Unknown(reason) => {
-            return Err(GatewayClientError::new(
-                "read the machine gateway route record",
-                reason,
-            ))
-        }
+        Observed::Unknown(reason) => return Err(GatewayClientError::observation(reason)),
     };
     let reader = match Store::read(&cx, &root) {
         Observed::Verified(reader, _) => reader,
         Observed::Absent(_) => return Ok(Vec::new()),
-        Observed::Unknown(reason) => {
-            return Err(GatewayClientError::new(
-                "read the machine gateway route record",
-                reason,
-            ))
-        }
+        Observed::Unknown(reason) => return Err(GatewayClientError::observation(reason)),
     };
     let record = match reader.resource(&owner()) {
         Observed::Verified(record, _) => record,
         Observed::Absent(_) => return Ok(Vec::new()),
-        Observed::Unknown(reason) => {
-            return Err(GatewayClientError::new(
-                "read the machine gateway route record",
-                reason,
-            ))
-        }
+        Observed::Unknown(reason) => return Err(GatewayClientError::observation(reason)),
     };
     let Some(state) = record.state else {
         return Ok(Vec::new());
     };
-    let snapshot: Value = serde_json::from_str(&state)
-        .map_err(|error| GatewayClientError::new("read the machine gateway route record", error))?;
+    let snapshot: Value =
+        serde_json::from_str(&state).map_err(|error| GatewayClientError::observation(error))?;
     let snapshot = decode_snapshot(snapshot)?;
-    let Some(table) = route_table(&snapshot) else {
-        return Ok(Vec::new());
-    };
-    let mut routes = Vec::with_capacity(table.len());
-    for (domain, entry) in table {
+    decode_routes(route_table(&snapshot))
+}
+
+fn decode_routes(
+    table: Option<&Map<String, Value>>,
+) -> Result<Vec<DesiredRoute>, GatewayClientError> {
+    let mut routes = Vec::new();
+    for (domain, entry) in table.into_iter().flatten() {
         let route: DesiredRoute = serde_json::from_value(entry.clone()).map_err(|error| {
-            GatewayClientError::new(
-                "read the machine gateway route record",
-                format!("route `{domain}`: {error}"),
-            )
+            GatewayClientError::observation(format!("route `{domain}`: {error}"))
         })?;
         routes.push(route);
     }
@@ -220,49 +205,28 @@ pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, Gate
     Ok(routes)
 }
 
-/// Insert or replace these routes in the record, leaving every other route —
-/// and every other field of the record — as it was.
+#[cfg(test)]
 pub(crate) fn upsert_desired_routes(
     home: &Path,
     routes: &[DesiredRoute],
 ) -> Result<(), GatewayClientError> {
-    let entries = routes
-        .iter()
-        .map(|route| {
-            Ok((
-                route.domain.clone(),
-                serde_json::to_value(route).map_err(|error| {
-                    GatewayClientError::new("encode a machine gateway route", error)
-                })?,
-            ))
-        })
-        .collect::<Result<Vec<_>, GatewayClientError>>()?;
-    write_routes(home, |table| {
-        for (domain, entry) in entries {
-            table.insert(domain, entry);
-        }
-    })
+    edit_desired_routes(home, |record| record.apply(routes, &[]))
 }
 
-/// Remove these domains from the record, leaving every other route in place.
+#[cfg(test)]
 pub(crate) fn remove_desired_routes(
     home: &Path,
     domains: &[String],
 ) -> Result<(), GatewayClientError> {
-    let domains = domains
-        .iter()
-        .map(|domain| domain.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    write_routes(home, |table| {
-        table.retain(|domain, _| !domains.contains(&domain.to_ascii_lowercase()));
-    })
+    edit_desired_routes(home, |record| record.apply(&[], domains))
 }
 
-/// One atomic edit of the route table, published with its endpoint claims.
-fn write_routes(
+/// Hold the machine-facts gate across ownership checks, allocation, and the
+/// control request. An older supervisor cannot unregister a newer generation.
+pub(super) fn edit_desired_routes<T>(
     home: &Path,
-    edit: impl FnOnce(&mut Map<String, Value>),
-) -> Result<(), GatewayClientError> {
+    edit: impl FnOnce(&mut RouteRecord<'_>) -> Result<T, GatewayClientError>,
+) -> Result<T, GatewayClientError> {
     let cx = bounded_effect_context(WRITE_BUDGET);
     let cleanup = cleanup_context(WRITE_BUDGET);
     let root = StateRoot::runtime_machine_effects(&cx, home)
@@ -280,29 +244,65 @@ fn write_routes(
         &mut adapter,
     )
     .map_err(|error| GatewayClientError::new("lock the machine gateway route record", error))?;
-    let mut snapshot = match facts
-        .state()
-        .map_err(|error| GatewayClientError::new("read the machine gateway route record", error))?
-    {
+    let snapshot = match facts.state().map_err(GatewayClientError::observation)? {
         Some(value) => decode_snapshot(value)?,
         None => empty_snapshot(),
     };
-    let before = snapshot.clone();
-    {
+    edit(&mut RouteRecord {
+        facts: &mut facts,
+        snapshot,
+    })
+}
+
+pub(super) struct RouteRecord<'a> {
+    facts: &'a mut MachineFacts,
+    snapshot: Value,
+}
+
+impl RouteRecord<'_> {
+    pub(super) fn routes(&self) -> Result<Vec<DesiredRoute>, GatewayClientError> {
+        decode_routes(route_table(&self.snapshot))
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        upserts: &[DesiredRoute],
+        removals: &[String],
+    ) -> Result<(), GatewayClientError> {
+        if upserts.is_empty() && removals.is_empty() {
+            return Ok(());
+        }
+        let mut snapshot = self.snapshot.clone();
         let table = route_table_mut(&mut snapshot)?;
-        edit(table);
+        let domains = removals
+            .iter()
+            .map(|domain| normalized_name(domain))
+            .collect::<BTreeSet<_>>();
+        table.retain(|domain, _| !domains.contains(&normalized_name(domain)));
+        for route in upserts {
+            let domain = normalized_name(&route.domain);
+            let entry = serde_json::to_value(route).map_err(|error| {
+                GatewayClientError::new("encode a machine gateway route", error)
+            })?;
+            table.retain(|key, _| key == &domain || normalized_name(key) != domain);
+            table.insert(domain, entry);
+        }
+        if snapshot == self.snapshot {
+            return Ok(());
+        }
+        let generation = self.facts.next_generation().map_err(|error| {
+            GatewayClientError::new("advance the machine gateway route record", error)
+        })?;
+        snapshot["revision"] = json!(generation.get());
+        let claims = endpoint_claims(&snapshot)?;
+        self.facts
+            .publish_retained(generation, &claims, &snapshot, Duration::ZERO)
+            .map_err(|error| {
+                GatewayClientError::new("publish the machine gateway route record", error)
+            })?;
+        self.snapshot = snapshot;
+        Ok(())
     }
-    if snapshot == before {
-        return Ok(());
-    }
-    let generation = facts.next_generation().map_err(|error| {
-        GatewayClientError::new("advance the machine gateway route record", error)
-    })?;
-    snapshot["revision"] = json!(generation.get());
-    let claims = endpoint_claims(&snapshot)?;
-    facts
-        .publish_retained(generation, &claims, &snapshot, Duration::ZERO)
-        .map_err(|error| GatewayClientError::new("publish the machine gateway route record", error))
 }
 
 /// The shared row's identity: one machine-facts store, keyed `gateway-endpoints`.
@@ -361,8 +361,7 @@ fn empty_snapshot() -> Value {
 
 /// Refuse a record this build cannot read; its schema is the whole contract.
 fn decode_snapshot(value: Value) -> Result<Value, GatewayClientError> {
-    let invalid =
-        |detail: String| GatewayClientError::new("read the machine gateway route record", detail);
+    let invalid = |detail: String| GatewayClientError::observation(detail);
     let Some(snapshot) = value.as_object() else {
         return Err(invalid(
             "the endpoint store record is not an object".to_owned(),
@@ -555,4 +554,177 @@ fn add_claim(
 /// machine-wide write every checkout shares.
 fn skip_row(key: &str, reason: &str) {
     eprintln!("[warn] gateway endpoint row `{key}` skipped: {reason}");
+}
+
+/// Metadata preserved in the route record for a managed host listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ManagedListenerRouteOwner {
+    pub(crate) owner: String,
+    pub(crate) runtime_generation: String,
+    pub(crate) generation: String,
+    pub(crate) address: String,
+    pub(crate) route_tls: bool,
+}
+
+impl ManagedListenerRouteOwner {
+    pub(crate) fn answers(&self) -> bool {
+        self.address.parse::<SocketAddr>().is_ok_and(|address| {
+            TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok()
+        })
+    }
+}
+
+impl DesiredRoute {
+    pub(crate) fn http(domain: &str, target: &str, project: &str, source: &str) -> Self {
+        Self {
+            target: Some(target.to_owned()),
+            ..Self::new(domain, project, source)
+        }
+    }
+
+    pub(crate) fn new(domain: &str, project: &str, source: &str) -> Self {
+        Self {
+            domain: domain.to_owned(),
+            target: None,
+            dns_ip: None,
+            tcp_port: None,
+            tcp_target: None,
+            source: source.to_owned(),
+            project: project.to_owned(),
+            managed_listener: None,
+            tls: false,
+            registered: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("current time is RFC 3339"),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn listener_owner(&self) -> Option<ManagedListenerRouteOwner> {
+        serde_json::from_value(self.managed_listener.clone()?).ok()
+    }
+}
+
+pub(crate) fn lookup_route<'a>(
+    routes: &'a [DesiredRoute],
+    domain: &str,
+) -> Option<&'a DesiredRoute> {
+    let name = normalized_name(domain);
+    routes
+        .iter()
+        .find(|route| normalized_name(&route.domain) == name)
+}
+
+pub(crate) const TARGET_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// A competing owner is dead only if its checkout disappeared or its numeric
+/// upstream definitively refused a connection.
+pub(crate) fn dead_claim(
+    route: &DesiredRoute,
+    deadline: Instant,
+) -> Result<bool, GatewayClientError> {
+    if checkout_is_gone(&route.project) {
+        return Ok(true);
+    }
+    let Some(target) = route.target.as_deref().or(route.tcp_target.as_deref()) else {
+        return Ok(false);
+    };
+    let unknown = |reason| {
+        GatewayClientError::observation(format!(
+        "cannot determine whether gateway domain `{}` owned by checkout `{}` is closed: {reason}; check target `{target}` (use a numeric socket address), then retry, or run `effigy container down` in that checkout",
+        route.domain, route.project
+    ))
+    };
+    let address = target
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|address| address.port() != 0)
+        .ok_or_else(|| {
+            unknown("target is not a numeric socket address with a nonzero port".to_owned())
+        })?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(unknown("route observation deadline expired".to_owned()));
+    }
+    match TcpStream::connect_timeout(&address, remaining) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => Ok(true),
+        Err(error) => Err(unknown(error.to_string())),
+    }
+}
+
+fn pool() -> impl Iterator<Item = Ipv4Addr> {
+    (1..=250).map(|octet| Ipv4Addr::new(127, 1, 0, octet))
+}
+
+pub(crate) fn addresses_in_use(routes: &[DesiredRoute]) -> BTreeSet<Ipv4Addr> {
+    let mut in_use = BTreeSet::new();
+    for route in routes {
+        in_use.extend(route.dns_ip);
+        for target in [&route.target, &route.tcp_target].into_iter().flatten() {
+            if let Ok(SocketAddr::V4(address)) = target.parse::<SocketAddr>() {
+                in_use.insert(*address.ip());
+            }
+        }
+    }
+    in_use
+}
+
+pub(crate) fn checkout_address(routes: &[DesiredRoute], checkout: &str) -> Option<Ipv4Addr> {
+    routes
+        .iter()
+        .filter(|route| route.project == checkout)
+        .filter_map(|route| route.dns_ip)
+        .filter(|ip| pool().any(|candidate| candidate == *ip))
+        .min()
+}
+
+pub(crate) fn claim_address(
+    routes: &[DesiredRoute],
+    checkout: &str,
+) -> Result<Ipv4Addr, GatewayClientError> {
+    let used = addresses_in_use(routes);
+    checkout_address(routes, checkout)
+        .or_else(|| pool().find(|ip| !used.contains(ip)))
+        .ok_or_else(|| {
+            GatewayClientError::new(
+                "allocate a gateway TCP alias address",
+                "no free loopback address in 127.1.0.1–127.1.0.250",
+            )
+        })
+}
+
+pub(crate) fn tcp_bind_conflicts(
+    routes: &[DesiredRoute],
+) -> BTreeMap<(Ipv4Addr, u16), Vec<&DesiredRoute>> {
+    let mut grouped = BTreeMap::<_, Vec<_>>::new();
+    for route in routes {
+        if let (Some(port), Some(_)) = (route.tcp_port, route.tcp_target.as_deref()) {
+            grouped
+                .entry((route.dns_ip.unwrap_or(Ipv4Addr::LOCALHOST), port))
+                .or_default()
+                .push(route);
+        }
+    }
+    grouped.retain(|_, routes| {
+        routes
+            .iter()
+            .any(|route| route.tcp_target != routes[0].tcp_target)
+    });
+    grouped
+}
+
+pub(crate) fn unbound_tcp_aliases(
+    routes: &[DesiredRoute],
+) -> impl Iterator<Item = (&DesiredRoute, u16)> {
+    routes.iter().filter_map(|route| {
+        let port = route.tcp_port?;
+        (port == 0
+            || !route.tcp_target.as_deref().is_some_and(|target| {
+                target
+                    .parse::<SocketAddr>()
+                    .is_ok_and(|address| address.port() != 0)
+            }))
+        .then_some((route, port))
+    })
 }

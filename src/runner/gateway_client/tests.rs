@@ -91,7 +91,7 @@ fn pem(label: &str, der: &[u8]) -> Vec<u8> {
 /// One private gateway host running on its own thread and runtime, so the test
 /// drives a real control socket exactly as production does.
 #[derive(Debug)]
-struct RunningHost {
+pub(in crate::runner) struct RunningHost {
     control: PathBuf,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -102,7 +102,7 @@ struct RunningHost {
 /// Barge refuses a control socket path that does not fit `sun_path`, and a
 /// nested directory under the run's own temporary root is enough to overflow
 /// it, so every host gets a top-level fixture instead.
-fn gateway_state(prefix: &str) -> Fixture {
+pub(in crate::runner) fn gateway_state(prefix: &str) -> Fixture {
     Fixture::short_home(prefix).expect("gateway state fixture")
 }
 
@@ -111,7 +111,7 @@ const CONTROL_PATH_LIMIT: usize = 103;
 
 impl RunningHost {
     /// Start a host in `state`, which must be an empty fixture directory.
-    fn spawn(state: &Path) -> Self {
+    pub(in crate::runner) fn spawn(state: &Path) -> Self {
         let paths = private_paths(state);
         let control = paths.control.clone();
         assert!(
@@ -145,6 +145,10 @@ impl RunningHost {
         }
     }
 
+    pub(in crate::runner) fn wait_until_ready(&self) {
+        block_on(connect(&self.control));
+    }
+
     /// Wait for the control socket to answer, then hand the host back.
     async fn ready(self) -> Self {
         let _ = connect(&self.control).await;
@@ -155,7 +159,7 @@ impl RunningHost {
         connect(&self.control).await
     }
 
-    fn finish(&mut self) {
+    pub(in crate::runner) fn finish(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -802,21 +806,22 @@ fn a_removed_route_does_not_come_back_after_a_reinstall() {
             .expect("reconcile into the first host");
         assert_eq!(report.registered, vec!["kept.test", "removed.test"]);
 
-        // Forget the route on both sides: the durable record and the live host.
-        remove_desired_routes(home.path(), &["removed.test".to_owned()])
-            .expect("forget the desired route");
-        let owner = removed
-            .to_barge_route()
-            .expect("convert")
-            .expect("a route")
-            .owner;
-        assert!(client
-            .unregister("removed.test", &owner)
-            .await
-            .expect("withdraw the live route"));
         client.stop("effigy").await.expect("stop the first host");
         drop(client);
         drop(first);
+        // A stopped host still has its saved routes. Reconciliation withdraws
+        // the Effigy route even when the removal happened while it was down.
+        remove_desired_routes(home.path(), &["removed.test".to_owned()])
+            .expect("forget the desired route");
+        let mut restarted = RunningHost::spawn(first_gateway.path()).ready().await;
+        let mut client = restarted.connect().await;
+        let stored = load_desired_routes(home.path()).expect("desired routes after down");
+        let report = reconcile_desired_routes(&mut client, &stored)
+            .await
+            .expect("reconcile after restart");
+        assert_eq!(report.withdrawn, vec!["removed.test"]);
+        assert!(!listed(&mut client).await.contains_key("removed.test"));
+        restarted.finish();
 
         let second = RunningHost::spawn(second_gateway.path()).ready().await;
         let mut client = second.connect().await;

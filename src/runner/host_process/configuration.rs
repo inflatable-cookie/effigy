@@ -133,29 +133,26 @@ pub(super) fn host_process_state_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{}.listener.json", sanitize(name)))
 }
 
-/// Gateway state root that receives managed listener routes: the caller's
-/// validated private root when `EFFIGY_GATEWAY_PRIVATE_STATE_ROOT` is set,
-/// otherwise the shared operator gateway.
+/// Record a selected private root in the supervisor spec. Production resolves
+/// the Barge paths and the Effigy home independently.
 pub(super) fn listener_gateway_root(
     policy: &EffectiveContainerPolicy,
 ) -> Result<Option<PathBuf>, RunnerError> {
-    policy
+    use crate::runner::gateway_client::paths::{selected_private_root, validate_private_root};
+    if !policy
         .host_processes
         .iter()
         .any(|process| process.listener.is_some())
-        .then(crate::runner::gateway_command::gateway_dir)
-        .transpose()
-}
-
-/// Re-check a recorded listener root before use. Private roots keep their
-/// ownership and permission checks; the shared gateway directory is the
-/// operator's own state and is not a caller-owned private root.
-pub(super) fn validate_listener_gateway_root(root: &Path) -> Result<(), RunnerError> {
-    if root == crate::runner::gateway_command::standard_gateway_dir()? {
-        return Ok(());
+    {
+        return Ok(None);
     }
-    effigy_gateway::private_state::validate_root(root)
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))
+    let root = selected_private_root();
+    #[cfg(test)]
+    let root = root.or_else(|| crate::runner::gateway_client::paths::active_home(None).ok());
+    if let Some(root) = &root {
+        validate_private_root(root)?;
+    }
+    Ok(root)
 }
 
 pub(super) fn managed_host_process_owner(

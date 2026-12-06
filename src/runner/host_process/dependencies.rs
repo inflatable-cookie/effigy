@@ -1,6 +1,7 @@
 //! Host-process ordering and generation-bound dependency environments.
 
 use super::*;
+use crate::runner::gateway_client::desired::{load_desired_routes, lookup_route};
 
 pub(super) fn order_host_processes(
     processes: &[EffectiveHostProcess],
@@ -87,7 +88,7 @@ fn read_dependency_record(dependency: &HostProcessDependency) -> DependencyRecor
 }
 
 pub(super) fn managed_route_matches(
-    route_table_path: &Path,
+    route_home: &Path,
     state: &HostLifecycleObservation,
     stable_owner: &str,
 ) -> Result<bool, RunnerError> {
@@ -97,12 +98,11 @@ pub(super) fn managed_route_matches(
     let Some(domain) = state.route_domain.as_deref() else {
         return Ok(false);
     };
-    let table = RouteTable::load(route_table_path)
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
-    Ok(table.lookup(domain).is_some_and(|route| {
+    let routes = load_desired_routes(route_home)?;
+    Ok(lookup_route(&routes, domain).is_some_and(|route| {
         route.target.as_deref() == Some(owner.address.as_str())
             && route.tls == owner.route_tls
-            && route.managed_listener.as_ref() == Some(owner)
+            && route.listener_owner().as_ref() == Some(owner)
             && owner.owner == stable_owner
             && owner.runtime_generation == state.runtime_generation
     }))

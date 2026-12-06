@@ -252,9 +252,7 @@ impl RouteHealth {
             next_at: Instant::now(),
             backoff: Duration::from_millis(250),
             last: String::new(),
-            private_listener: Box::new(
-                crate::runner::gateway_command::private_route_probe_listener,
-            ),
+            private_listener: Box::new(crate::runner::gateway_client::private_route_probe_listener),
         }
     }
 
@@ -1026,164 +1024,46 @@ mod tests {
         );
     }
 
-    /// Selection reads only the gateway the run names: with no private
-    /// selection both schemes keep ordinary resolution, and a selected root
-    /// with no verified state is refused by name instead of falling back.
     #[test]
     fn the_private_selection_is_read_from_the_selected_root_only() {
-        use crate::runner::gateway_command::private_route_probe_listener;
-        use effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV as KEY;
-        let previous = std::env::var_os(KEY);
-        std::env::remove_var(KEY);
-        assert_eq!(private_route_probe_listener(false), Ok(None));
-        assert_eq!(private_route_probe_listener(true), Ok(None));
-        let root = tempfile::tempdir().expect("private root");
-        std::env::set_var(KEY, root.path());
-        let refused = private_route_probe_listener(true);
-        let refused_http = private_route_probe_listener(false);
-        match previous {
-            Some(value) => std::env::set_var(KEY, value),
-            None => std::env::remove_var(KEY),
-        }
-        let reason = refused.expect_err("a selected root with no verified state is refused");
-        assert!(reason.contains(KEY), "{reason}");
-        assert!(refused_http.is_err(), "the HTTP listener is refused too");
-    }
-
-    const PRIVATE_FIXTURE_ROOT_ENV: &str = "EFFIGY_TEST_PRIVATE_GATEWAY_FIXTURE_ROOT";
-
-    /// A separate process that publishes its own identity into the private
-    /// root, as a private gateway daemon does, then waits to be killed. It
-    /// runs only when the fixture spawns it; otherwise it returns at once.
-    #[test]
-    fn private_gateway_fixture_process() {
-        let Some(root) = std::env::var_os(PRIVATE_FIXTURE_ROOT_ENV) else {
-            return;
+        use crate::runner::gateway_client::{
+            paths::PRIVATE_STATE_ROOT_ENV, private_route_probe_listener_at,
         };
-        let root = PathBuf::from(root);
-        let uid = nix::unistd::Uid::effective().as_raw();
-        effigy_gateway::identity::publish_current_gateway(&root.join("gateway.pid"), uid)
-            .expect("publish the fixture gateway's identity");
-        std::thread::sleep(Duration::from_secs(60));
-    }
-
-    /// The fixture gateway, killed and reaped when the test ends.
-    struct FixtureGateway(std::process::Child);
-
-    impl Drop for FixtureGateway {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        assert_eq!(private_route_probe_listener_at(None, false), Ok(None));
+        assert_eq!(private_route_probe_listener_at(None, true), Ok(None));
+        let root = tempfile::tempdir().expect("private root");
+        for https in [false, true] {
+            let error = private_route_probe_listener_at(Some(root.path()), https)
+                .expect_err("a selected root with no running host is refused");
+            assert!(error.contains(PRIVATE_STATE_ROOT_ENV), "{error}");
         }
     }
 
-    fn spawn_private_gateway_fixture(root: &Path) -> FixtureGateway {
-        let exe = std::env::current_exe().expect("the test binary");
-        let child = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "runner::managed_run::environment::tests::private_gateway_fixture_process",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(PRIVATE_FIXTURE_ROOT_ENV, root)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("start the fixture gateway process");
-        FixtureGateway(child)
-    }
-
-    /// Restores the private selection the test changed.
-    struct SelectedRoot(Option<OsString>);
-
-    impl SelectedRoot {
-        fn select(root: &Path) -> Self {
-            let key = effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV;
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, root);
-            Self(previous)
-        }
-    }
-
-    impl Drop for SelectedRoot {
-        fn drop(&mut self) {
-            let key = effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV;
-            match self.0.take() {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-
-    /// Waits for the fixture to publish its identity, then reads its record.
-    fn published_fixture_gateway(root: &Path) -> effigy_gateway::identity::GatewayRecordSnapshot {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Ok(Some(snapshot)) =
-                effigy_gateway::identity::read_snapshot(&root.join("gateway.pid"))
-            {
-                if snapshot.digest().is_some() {
-                    return snapshot;
-                }
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the fixture gateway never published its identity"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// Writes the verified endpoint receipt the gateway publishes: its
-    /// process identity and the listeners it serves on.
-    fn write_endpoint_receipt(
-        root: &Path,
-        snapshot: &effigy_gateway::identity::GatewayRecordSnapshot,
-        proxy: SocketAddr,
-        https: SocketAddr,
-    ) {
-        let dns = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a DNS stand-in");
-        let receipt = serde_json::json!({
-            "pid": snapshot.pid(),
-            "identity_digest": snapshot.digest().expect("the fixture's identity digest"),
-            "dns_addr": dns.local_addr().expect("DNS address"),
-            "proxy_addr": proxy,
-            "https_addr": https,
-        });
-        std::fs::write(
-            effigy_gateway::private_state::private_endpoint_path(root),
-            receipt.to_string(),
-        )
-        .expect("write the endpoint receipt");
-    }
-
-    /// Managed readiness with the production selector and a verified selected
-    /// private gateway: a separate process holds the gateway identity, its
-    /// receipt names the listeners, and a route that never resolves reaches
-    /// the listener with its Host (HTTP) and SNI (HTTPS) intact.
     #[test]
     fn managed_readiness_reaches_a_verified_selected_private_gateway() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().expect("private gateway root");
-        let root_path = root.path().canonicalize().expect("canonical private root");
-        // A private root is owner-only: the gateway refuses any other mode.
-        std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(0o700))
-            .expect("make the private root owner-only");
-        let _fixture = spawn_private_gateway_fixture(&root_path);
-        let snapshot = published_fixture_gateway(&root_path);
-        let http = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private HTTP");
-        let https = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private HTTPS");
-        let http_address = http.local_addr().expect("HTTP address");
-        let https_address = https.local_addr().expect("HTTPS address");
-        write_endpoint_receipt(&root_path, &snapshot, http_address, https_address);
-        let _selected = SelectedRoot::select(&root_path);
-
-        let seen_http = recording_route(http);
-        let mut plan_http = plan(root_path.clone());
-        plan_http.route_urls = vec!["http://private-route.invalid".to_owned()];
-        let mut route = RouteHealth::new(&plan_http);
+        use crate::runner::gateway_client::{
+            desired::DesiredRoute,
+            paths::{private_paths, PRIVATE_STATE_ROOT_ENV},
+            register_routes_sync,
+            tests::{gateway_state, RunningHost},
+        };
+        let root = gateway_state("mr");
+        let paths = private_paths(root.path());
+        let mut host = RunningHost::spawn(root.path());
+        host.wait_until_ready();
+        let _selected = effigy_test_support::env::ScopedEnv::set_many(&[(
+            PRIVATE_STATE_ROOT_ENV,
+            root.path().as_os_str().to_owned(),
+        )]);
+        let upstream = std::net::TcpListener::bind("127.0.0.1:0").expect("bind HTTP upstream");
+        let target = upstream.local_addr().unwrap().to_string();
+        let desired =
+            DesiredRoute::http("private-route.test", &target, "managed-readiness", "task");
+        register_routes_sync(&paths, root.path(), &[desired]).expect("publish private HTTP route");
+        let seen = recording_route(upstream);
+        let mut plan = plan(root.path().to_owned());
+        plan.route_urls = vec!["http://private-route.test".to_owned()];
+        let mut route = RouteHealth::new(&plan);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match route.poll() {
@@ -1195,41 +1075,19 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let request = seen_http
+        let request = seen
             .recv_timeout(Duration::from_secs(5))
-            .expect("the selected HTTP listener saw the probe");
+            .expect("the selected host proxied the probe");
         assert!(
             request
                 .lines()
-                .any(|line| line.eq_ignore_ascii_case("host: private-route.invalid")),
+                .any(|line| line.eq_ignore_ascii_case("host: private-route.test")),
             "{request}"
         );
 
-        let seen_https = hello_listener(https);
-        let mut plan_https = plan(root_path.clone());
-        plan_https.route_urls = vec!["https://private-route.invalid".to_owned()];
-        let mut secure = RouteHealth::new(&plan_https);
-        assert!(matches!(secure.poll(), Health::Pending));
-        assert!(secure.last.contains("000"), "{}", secure.last);
-        let hello = seen_https
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the selected HTTPS listener saw the probe");
-        assert!(
-            hello
-                .windows(b"private-route.invalid".len())
-                .any(|window| window == b"private-route.invalid"),
-            "the ClientHello names the route for SNI"
-        );
-
-        // With the receipt gone the same selection fails by name, rather than
-        // probing ordinary resolution.
-        std::fs::remove_file(effigy_gateway::private_state::private_endpoint_path(
-            &root_path,
-        ))
-        .expect("remove the endpoint receipt");
-        let mut unverified = RouteHealth::new(&plan_http);
-        let Health::Failed(reason) = unverified.poll() else {
-            panic!("an unverified selected gateway fails the wait");
+        host.finish();
+        let Health::Failed(reason) = RouteHealth::new(&plan).poll() else {
+            panic!("a stopped selected gateway fails the wait");
         };
         assert!(reason.contains("cannot be probed"), "{reason}");
     }

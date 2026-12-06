@@ -1,5 +1,11 @@
 //! Listener generation readiness and route publication.
 
+use crate::runner::gateway_client::{
+    desired::DesiredRoute,
+    paths::{active_home, active_paths},
+    register_routes_sync, withdraw_routes_sync,
+};
+
 use super::*;
 
 /// Fixture barrier for proofs about the activation-publication seam. Debug
@@ -271,7 +277,7 @@ pub(super) fn supervise_managed_host_listener(
         }
         return Ok(GenerationEnd::DependencyChanged);
     }
-    if let Err(error) = prepare_managed_listener_route(spec, listener) {
+    if let Err(error) = active_paths(spec.gateway_root.as_deref()) {
         *last = Some(stop_generation(run, spec, &mut child, true));
         return finish_failed_generation(
             run,
@@ -677,15 +683,22 @@ fn withdraw_managed_listener_route(
     listener: &EffectiveManagedHostListener,
     owner: &ManagedListenerRouteOwner,
 ) -> Result<(), RunnerError> {
-    deregister_managed_listener_route(
-        &listener_route_table_path(spec)?,
+    let root = spec.gateway_root.as_deref();
+    withdraw_routes_sync(
+        &active_paths(root)?,
+        &active_home(root)?,
         &spec.project_path,
-        &listener.route_domain,
-        &spec.owner,
-        &owner.generation,
-    )
-    .map(|_| ())
-    .map_err(|error| RunnerError::task_invocation(error.to_string()))
+        |route| {
+            crate::runner::gateway_client::normalized_name(&route.domain)
+                == crate::runner::gateway_client::normalized_name(&listener.route_domain)
+                && route.listener_owner().is_some_and(|current| {
+                    current.owner == owner.owner
+                        && current.runtime_generation == owner.runtime_generation
+                        && current.generation == owner.generation
+                })
+        },
+    )?;
+    Ok(())
 }
 
 fn publish_managed_listener_route(
@@ -693,45 +706,31 @@ fn publish_managed_listener_route(
     listener: &EffectiveManagedHostListener,
     owner: &ManagedListenerRouteOwner,
 ) -> Result<(), RunnerError> {
-    let root = spec.gateway_root.as_deref().ok_or_else(|| {
-        RunnerError::task_invocation("managed listener route has no gateway state root")
-    })?;
-    validate_listener_gateway_root(root)?;
-    let route_table_path = root.join("routes.json");
     let address = owner.address.parse::<SocketAddr>().map_err(|_| {
         RunnerError::task_invocation("managed host listener owner has an invalid address")
     })?;
-    // The same checkout path replaces its own route, whether the previous
-    // generation is alive or dead. Another checkout's live claim is refused
-    // inside the same locked transaction.
-    effigy_gateway::registration::register_managed_listener_route(
-        &route_table_path,
-        &spec.project_path,
-        &listener.route_domain,
-        &address.to_string(),
-        listener.route_tls,
-        owner.clone(),
-    )
-    .map_err(|error| RunnerError::task_invocation(error.to_string()))
-}
-
-fn prepare_managed_listener_route(
-    spec: &HostProcessRuntimeSpec,
-    listener: &EffectiveManagedHostListener,
-) -> Result<(), RunnerError> {
-    let root = spec.gateway_root.as_deref().ok_or_else(|| {
-        RunnerError::task_invocation("managed listener route has no gateway state root")
-    })?;
-    validate_listener_gateway_root(root)?;
-    if listener.route_tls {
-        crate::runner::gateway_command::ensure_gateway_tls_cert(&listener.route_domain)?;
+    if !address.ip().is_loopback()
+        || address.port() == 0
+        || owner.owner.is_empty()
+        || owner.runtime_generation.is_empty()
+        || owner.generation.is_empty()
+        || owner.route_tls != listener.route_tls
+    {
+        return Err(RunnerError::task_invocation(
+            "managed listener route identity does not match its assigned loopback target",
+        ));
     }
+    let route = DesiredRoute {
+        tls: listener.route_tls,
+        managed_listener: Some(serde_json::json!(owner)),
+        ..DesiredRoute::http(
+            &listener.route_domain,
+            &address.to_string(),
+            &spec.project_path,
+            "task",
+        )
+    };
+    let root = spec.gateway_root.as_deref();
+    register_routes_sync(&active_paths(root)?, &active_home(root)?, &[route])?;
     Ok(())
-}
-
-fn listener_route_table_path(spec: &HostProcessRuntimeSpec) -> Result<PathBuf, RunnerError> {
-    spec.gateway_root
-        .as_deref()
-        .map(|root| root.join("routes.json"))
-        .ok_or_else(|| RunnerError::task_invocation("listener gateway root is unavailable"))
 }

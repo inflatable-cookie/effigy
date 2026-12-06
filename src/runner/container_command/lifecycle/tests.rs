@@ -153,10 +153,11 @@ fn detached_json_failure_keeps_the_stage_identity_and_sanitized_cause() {
     let failure = detached_activation_failure(
         &operation,
         true,
-        RunnerError::GatewayEndpointStore {
-            kind: effigy_gateway::EndpointStoreRefusal::Refused,
-            reason: "revision changed".to_owned(),
-        },
+        crate::runner::gateway_client::GatewayClientError::new(
+            "publish the machine gateway route record",
+            "revision changed",
+        )
+        .into(),
     );
     let RunnerError::StructuredCommandFailure(failure) = failure else {
         panic!("detached JSON mode must render a machine failure");
@@ -167,17 +168,14 @@ fn detached_json_failure_keeps_the_stage_identity_and_sanitized_cause() {
     assert_eq!(document["failure_kind"], "endpoint_store_refusal");
     assert_eq!(
         document["cause"],
-        "gateway endpoint store: revision changed"
+        "could not publish the machine gateway route record: revision changed"
     );
 
     // An unobservable store is its own kind: nothing was read or changed.
     let failure = detached_activation_failure(
         &operation,
         true,
-        RunnerError::GatewayEndpointStore {
-            kind: effigy_gateway::EndpointStoreRefusal::ObservationUnknown,
-            reason: "store unreadable".to_owned(),
-        },
+        crate::runner::gateway_client::GatewayClientError::observation("store unreadable").into(),
     );
     let RunnerError::StructuredCommandFailure(failure) = failure else {
         panic!("detached JSON mode must render a machine failure");
@@ -186,7 +184,7 @@ fn detached_json_failure_keeps_the_stage_identity_and_sanitized_cause() {
     assert_eq!(document["failure_kind"], "endpoint_observation_unknown");
     assert_eq!(
         document["cause"],
-        "gateway endpoint store: observation unknown: store unreadable"
+        "could not read the machine gateway route record: store unreadable"
     );
 
     // A sentence that merely reads like one is not the store's answer: the
@@ -194,7 +192,9 @@ fn detached_json_failure_keeps_the_stage_identity_and_sanitized_cause() {
     let failure = detached_activation_failure(
         &operation,
         true,
-        RunnerError::task_invocation("gateway endpoint store: revision changed"),
+        RunnerError::task_invocation(
+            "could not publish the machine gateway route record: revision changed",
+        ),
     );
     let RunnerError::StructuredCommandFailure(failure) = failure else {
         panic!("detached JSON mode must render a machine failure");
@@ -1955,10 +1955,11 @@ fn detached_json_classifies_the_wrapped_cause() {
     };
     let wrapped = RunnerError::wrap_detached_activation(
         Some("web".to_owned()),
-        RunnerError::GatewayEndpointStore {
-            kind: effigy_gateway::EndpointStoreRefusal::Refused,
-            reason: "revision changed".to_owned(),
-        },
+        crate::runner::gateway_client::GatewayClientError::new(
+            "publish the machine gateway route record",
+            "revision changed",
+        )
+        .into(),
     );
     let RunnerError::StructuredCommandFailure(failure) =
         detached_activation_failure(&operation, true, wrapped)
@@ -1971,7 +1972,7 @@ fn detached_json_classifies_the_wrapped_cause() {
     assert_eq!(document["recovery"], "effigy container up --detach");
     assert_eq!(
         document["cause"],
-        "gateway endpoint store: revision changed"
+        "could not publish the machine gateway route record: revision changed"
     );
 }
 

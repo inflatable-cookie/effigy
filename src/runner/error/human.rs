@@ -115,6 +115,17 @@ pub(super) fn mapped(error: &RunnerError) -> Option<HumanError> {
         RunnerError::GatewayRuntimeTarget { phase, detail } => {
             gateway_runtime_target(phase, detail)
         }
+        RunnerError::GatewayClient {
+            operation,
+            detail,
+            observation_unknown,
+        } => {
+            if *observation_unknown {
+                gateway_endpoint_store(EndpointStoreRefusal::ObservationUnknown, detail)
+            } else {
+                gateway(operation, format!("Could not {operation}"), detail)
+            }
+        }
         RunnerError::GatewayEndpointStore { kind, reason } => gateway_endpoint_store(*kind, reason),
         RunnerError::PredecessorUnsettled {
             run,

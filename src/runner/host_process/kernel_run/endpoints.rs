@@ -46,7 +46,7 @@ pub(super) fn resolved_host_process_environment(
 /// `NODE_EXTRA_CA_CERTS`, while curl, Python and Ruby read `SSL_CERT_FILE`.
 pub(super) fn gateway_ca_environment(declared: &BTreeMap<String, String>) -> Vec<(String, String)> {
     gateway_ca_environment_from(
-        crate::runner::gateway_command::gateway_ca_file(),
+        crate::runner::gateway_client::paths::gateway_ca_file(),
         declared,
         |key| std::env::var_os(key).is_some(),
     )
@@ -119,7 +119,7 @@ pub(super) fn reconcile_published_listener(
     state_path: &Path,
     name: &str,
     owner: &str,
-    route_table: Option<&Path>,
+    route_home: Option<&Path>,
     listener: &EffectiveManagedHostListener,
 ) -> host::ListenerWait {
     let withheld =
@@ -128,7 +128,7 @@ pub(super) fn reconcile_published_listener(
             observed_status,
             budget_expired: false,
         };
-    let Some(route_table) = route_table else {
+    let Some(route_home) = route_home else {
         return withheld(
             "the environment has no gateway route table".to_owned(),
             None,
@@ -139,7 +139,7 @@ pub(super) fn reconcile_published_listener(
         state_path,
         name,
         owner,
-        route_table,
+        route_home,
         Some(Instant::now()),
         &mut |_| {},
     ) {

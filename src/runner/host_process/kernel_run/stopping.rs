@@ -2,6 +2,11 @@
 
 use super::super as host;
 use super::*;
+use crate::runner::gateway_client::{
+    desired::DesiredRoute,
+    paths::{active_home, active_paths},
+    withdraw_routes_sync,
+};
 
 /// How long a stop request waits for the live supervisor to act before the
 /// requester settles the run as its gate holder.
@@ -120,12 +125,8 @@ pub(super) fn stop_host_processes(
     report
 }
 
-fn describe_withdrawn_route(route: &effigy_gateway::routes::Route) -> String {
-    match route
-        .managed_listener
-        .as_ref()
-        .map(|owner| owner.generation.as_str())
-    {
+fn describe_withdrawn_route(route: &DesiredRoute) -> String {
+    match route.listener_owner().map(|owner| owner.generation) {
         Some(generation) => {
             format!(
                 "route `{}` withdrawn (generation {generation})",
@@ -356,21 +357,33 @@ pub(in crate::runner) fn withdraw_host_listener_routes(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     keep_routes: &BTreeSet<String>,
-) -> (Vec<effigy_gateway::routes::Route>, Vec<String>) {
+) -> (Vec<DesiredRoute>, Vec<String>) {
     let mut withdrawn = Vec::new();
     let mut residue = Vec::new();
     if policy.host_processes.is_empty() {
         return (withdrawn, residue);
     }
-    let root = match host::listener_gateway_root(policy) {
-        Ok(Some(root)) => root,
-        Ok(None) => return (withdrawn, residue),
+    if !policy
+        .host_processes
+        .iter()
+        .any(|process| process.listener.is_some())
+    {
+        return (withdrawn, residue);
+    }
+    let settings = (|| -> Result<_, RunnerError> {
+        let root = host::listener_gateway_root(policy)?;
+        Ok((
+            active_paths(root.as_deref())?,
+            active_home(root.as_deref())?,
+        ))
+    })();
+    let (paths, home) = match settings {
+        Ok(settings) => settings,
         Err(error) => {
             residue.push(format!("listener routes could not be withdrawn: {error}"));
             return (withdrawn, residue);
         }
     };
-    let route_table = root.join("routes.json");
     let checkout_root = match repo_root.canonicalize() {
         Ok(root) => root,
         Err(error) => {
@@ -390,12 +403,14 @@ pub(in crate::runner) fn withdraw_host_listener_routes(
             listener.route_domain.clone(),
             listener.declared_route_domain.clone(),
         ];
-        match effigy_gateway::registration::deregister_managed_listener_routes_for_owner(
-            &route_table,
-            &project_path,
-            &owner,
-            &domains,
-        ) {
+        match withdraw_routes_sync(&paths, &home, &project_path, |route| {
+            domains.iter().any(|domain| {
+                crate::runner::gateway_client::normalized_name(domain)
+                    == crate::runner::gateway_client::normalized_name(&route.domain)
+            }) && route
+                .listener_owner()
+                .is_some_and(|current| current.owner == owner)
+        }) {
             Ok(routes) => withdrawn.extend(routes),
             Err(error) => residue.push(format!(
                 "host process `{}` listener routes could not be withdrawn: {error}",

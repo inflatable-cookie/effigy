@@ -608,7 +608,7 @@ fn task_apply_starts_shared_services_and_delivers_secrets_before_the_one_apply()
 }
 
 #[test]
-fn runtime_gateway_readiness_stage_starts_gateway_before_registration() {
+fn runtime_gateway_readiness_stage_checks_gateway_before_registration() {
     let repo_root = Path::new("/tmp/demo-repo");
     let mut policy = test_policy(PathBuf::from("docker-compose.yml"));
     let events = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -616,40 +616,10 @@ fn runtime_gateway_readiness_stage_starts_gateway_before_registration() {
     ensure_runtime_gateway_readiness_stage_using(
         repo_root,
         &policy,
-        {
-            let events = Arc::clone(&events);
-            move || {
-                events
-                    .lock()
-                    .expect("events lock")
-                    .push("resolve".to_owned());
-                Ok("effigy".to_owned())
-            }
-        },
-        {
-            let events = Arc::clone(&events);
-            move |command| {
-                events
-                    .lock()
-                    .expect("events lock")
-                    .push(format!("start:{command}"));
-                Ok(())
-            }
-        },
-        {
-            let events = Arc::clone(&events);
-            move |repo_root, policy| {
-                events.lock().expect("events lock").push(format!(
-                    "register:{}:{}",
-                    repo_root.display(),
-                    policy.name
-                ));
-                Ok(())
-            }
-        },
+        || panic!("no gateway surface needs no control connection"),
+        |_, _| panic!("no gateway surface needs no registration"),
     )
     .expect("no gateway surface is a no-op");
-    assert!(events.lock().expect("events lock").is_empty());
 
     policy.dns_routes = vec![EffectiveDnsRoute {
         domain: "demo.test".to_owned(),
@@ -669,17 +639,7 @@ fn runtime_gateway_readiness_stage_starts_gateway_before_registration() {
                 events
                     .lock()
                     .expect("events lock")
-                    .push("resolve".to_owned());
-                Ok("target/debug/effigy".to_owned())
-            }
-        },
-        {
-            let events = Arc::clone(&events);
-            move |command| {
-                events
-                    .lock()
-                    .expect("events lock")
-                    .push(format!("start:{command}"));
+                    .push("gateway".to_owned());
                 Ok(())
             }
         },
@@ -700,8 +660,7 @@ fn runtime_gateway_readiness_stage_starts_gateway_before_registration() {
     assert_eq!(
         *events.lock().expect("events lock"),
         vec![
-            "resolve".to_owned(),
-            "start:env EFFIGY_INTERNAL_SUPPRESS_HEADER=1 target/debug/effigy gateway up".to_owned(),
+            "gateway".to_owned(),
             format!("register:{}:web", repo_root.display()),
         ]
     );

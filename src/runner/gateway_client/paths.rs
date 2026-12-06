@@ -8,6 +8,7 @@
 //! control socket), and `barge_gateway::Paths::new(root)` is the same thing
 //! inside a caller-owned private root.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -16,11 +17,98 @@ use serde::Deserialize;
 
 use super::GatewayClientError;
 
+pub(crate) const PRIVATE_STATE_ROOT_ENV: &str = "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT";
+
+pub(crate) fn validate_private_root(root: &Path) -> Result<(), GatewayClientError> {
+    let error = |detail| GatewayClientError::new("use the private gateway state root", detail);
+    let metadata = root
+        .symlink_metadata()
+        .map_err(|cause| error(format!("{}: {cause}", root.display())))?;
+    if !metadata.is_dir()
+        || metadata.uid() != nix::unistd::Uid::effective().as_raw()
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(error(format!(
+            "{} must be an owner-only directory and cannot be a symlink",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn selected_private_root() -> Option<PathBuf> {
+    std::env::var_os(PRIVATE_STATE_ROOT_ENV).map(PathBuf::from)
+}
+
+pub(crate) fn active_paths(private_root: Option<&Path>) -> Result<Paths, GatewayClientError> {
+    let selected = selected_private_root();
+    if let Some(root) = private_root.or(selected.as_deref()) {
+        validate_private_root(root)?;
+        return Ok(private_paths(root));
+    }
+    #[cfg(test)]
+    return Ok(private_paths(&test_gateway_home()));
+
+    #[cfg(not(test))]
+    production_paths()
+}
+
+pub(crate) fn active_home(private_root: Option<&Path>) -> Result<PathBuf, GatewayClientError> {
+    let selected = selected_private_root();
+    if let Some(root) = private_root.or(selected.as_deref()) {
+        validate_private_root(root)?;
+        return Ok(root.to_owned());
+    }
+    #[cfg(test)]
+    return Ok(test_gateway_home());
+
+    #[cfg(not(test))]
+    std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+        GatewayClientError::new(
+            "resolve the machine gateway route store",
+            "`HOME` is not set",
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GATEWAY_HOME: std::cell::RefCell<Option<PathBuf>> = const {
+        std::cell::RefCell::new(None)
+    };
+    static DEFAULT_TEST_GATEWAY_HOME: effigy_test_support::Fixture =
+        effigy_test_support::Fixture::short_home("gw").expect("private gateway test home");
+}
+
+#[cfg(test)]
+fn test_gateway_home() -> PathBuf {
+    TEST_GATEWAY_HOME
+        .with(|home| home.borrow().clone())
+        .unwrap_or_else(|| DEFAULT_TEST_GATEWAY_HOME.with(|home| home.path().to_owned()))
+}
+
+#[cfg(test)]
+pub(crate) struct TestGatewayHomeGuard(Option<PathBuf>);
+
+#[cfg(test)]
+pub(crate) fn set_test_gateway_home(path: &Path) -> TestGatewayHomeGuard {
+    TestGatewayHomeGuard(TEST_GATEWAY_HOME.with(|home| home.replace(Some(path.to_owned()))))
+}
+
+#[cfg(test)]
+impl Drop for TestGatewayHomeGuard {
+    fn drop(&mut self) {
+        TEST_GATEWAY_HOME.with(|home| home.replace(self.0.take()));
+    }
+}
+
 /// The host identity Effigy serves under: what `Client::stop` matches and what
 /// Barge's status output names.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const IDENTITY: &str = "effigy";
 
 /// Effigy's own status namespace on a shared gateway, beside Barge's.
+#[cfg_attr(not(test), allow(dead_code))]
 const STATUS_PREFIX: &str = "/_effigy";
 
 /// Barge's install receipt, written beside the gateway state. It names the
@@ -30,6 +118,7 @@ const INSTALLATION_RECEIPT: &str = "installation.json";
 
 /// Caller choices for one host configuration that are not Barge defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct HostOptions {
     /// Exit after the route table stays empty for this long. Off by default.
     pub(crate) idle_grace: Option<Duration>,
@@ -54,6 +143,7 @@ pub(crate) fn private_paths(root: &Path) -> Paths {
 /// machine's gateway answers for or which CA it signs with. A private host is
 /// `barge_gateway::Config::private` with the same identity, so a fixture runs
 /// the same host loop on ephemeral loopback listeners.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn host_config(
     paths: Paths,
     private_root: Option<&Path>,
@@ -68,6 +158,7 @@ pub(crate) fn host_config(
     Ok(config)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn production_config(paths: Paths, options: HostOptions) -> Result<Config, GatewayClientError> {
     let state = paths.state.clone();
     let mut config = Config::new(paths);
@@ -118,6 +209,7 @@ fn production_config(paths: Paths, options: HostOptions) -> Result<Config, Gatew
 /// The program is the one the receipt names, exactly as Barge's own `configure`
 /// uses it: a host started by launchd or systemd has a minimal `PATH`, and a
 /// bare `mkcert` lookup would fail where the installed absolute path works.
+#[cfg_attr(not(test), allow(dead_code))]
 fn issuer(
     ca_root: &Path,
     external: bool,
@@ -144,6 +236,15 @@ fn issuer(
 fn installation(state: &Path) -> Option<Installation> {
     let text = std::fs::read_to_string(state.join(INSTALLATION_RECEIPT)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+pub(crate) fn gateway_ca_file() -> Option<PathBuf> {
+    let paths = active_paths(None).ok()?;
+    let root = installation(&paths.state)
+        .and_then(|receipt| receipt.ca_root)
+        .unwrap_or_else(|| paths.state.join("ca"));
+    let certificate = root.join("rootCA.pem");
+    certificate.is_file().then_some(certificate)
 }
 
 /// Only the receipt fields an Effigy host honours. Everything else in the

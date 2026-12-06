@@ -118,32 +118,18 @@ fn missing_gateway(manifest: &TaskManifest) -> Option<MissingPrerequisite> {
     if !declares_routes {
         return None;
     }
-    let gateway_dir = match crate::runner::gateway_command::gateway_dir() {
-        Ok(dir) => dir,
-        Err(error) => {
-            return Some(MissingPrerequisite::new(
-                format!("the user-owned gateway state is unreadable: {error}"),
-                "fix the gateway state directory, then start the gateway yourself with `effigy gateway up`",
-            ))
-        }
-    };
-    let config = effigy_gateway::server::GatewayConfig::standard(gateway_dir);
-    let diagnosis = effigy_gateway::server::diagnose_gateway_status(&config);
-    let running = matches!(
-        diagnosis.record,
-        effigy_gateway::server::GatewayRecordKind::Authenticated
-            | effigy_gateway::server::GatewayRecordKind::LegacyPidOnly
-    );
-    if running {
-        return None;
+    use crate::runner::gateway_client::{paths::active_paths, status_sync};
+    match active_paths(None).and_then(|paths| status_sync(&paths)) {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(MissingPrerequisite::new(
+            "the user-owned gateway is not running, but this project declares routed domains",
+            "start the Barge gateway yourself; bootstrap leaves the gateway as it found it",
+        )),
+        Err(error) => Some(MissingPrerequisite::new(
+            format!("the user-owned gateway status is unreadable: {error}"),
+            "check the Barge gateway state and control socket, then rerun bootstrap",
+        )),
     }
-    Some(MissingPrerequisite::new(
-        format!(
-            "the user-owned gateway is not running ({}), but this project declares routed domains",
-            diagnosis.record.label()
-        ),
-        "start it yourself with `effigy gateway up`; bootstrap never starts, configures or logs in for you",
-    ))
 }
 
 fn container_runtime_available() -> bool {

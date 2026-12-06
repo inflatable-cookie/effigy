@@ -177,6 +177,11 @@ pub enum RunnerError {
     /// The gateway's endpoint store refused. `kind` is the store's own answer:
     /// an unobservable store changed nothing, while a refusal names its reason.
     /// A caller classifies this without reading the message (effigy#933).
+    GatewayClient {
+        operation: &'static str,
+        detail: String,
+        observation_unknown: bool,
+    },
     GatewayEndpointStore {
         kind: effigy_gateway::EndpointStoreRefusal,
         reason: String,
@@ -517,6 +522,7 @@ impl RunnerError {
             | RunnerError::ContainerSurfaceNotRunning { .. }
             | RunnerError::ContainerSurfacePolicy { .. }
             | RunnerError::ContainerRuntimePolicy { .. }
+            | RunnerError::GatewayClient { .. }
             | RunnerError::GatewayEndpointStore { .. }
             | RunnerError::GatewayRouteShape { .. }
             | RunnerError::RunSettled { .. }
@@ -802,6 +808,7 @@ impl RunnerError {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::runner) fn gateway_route_table(
         phase: &'static str,
         path: impl Into<PathBuf>,
@@ -814,6 +821,7 @@ impl RunnerError {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::runner) fn gateway_route_registration(
         phase: &'static str,
         domain: impl Into<String>,
@@ -1656,6 +1664,16 @@ fn map_engine_absence_failure(
 #[cfg(test)]
 #[path = "error/tests.rs"]
 mod tests;
+
+impl From<super::gateway_client::GatewayClientError> for RunnerError {
+    fn from(error: super::gateway_client::GatewayClientError) -> Self {
+        Self::GatewayClient {
+            operation: error.step(),
+            detail: error.reason().to_owned(),
+            observation_unknown: error.observation_unknown(),
+        }
+    }
+}
 
 impl From<effigy_gateway::GatewayError> for RunnerError {
     fn from(error: effigy_gateway::GatewayError) -> Self {

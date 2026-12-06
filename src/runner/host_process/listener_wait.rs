@@ -238,7 +238,7 @@ pub(super) fn wait_for_listener_state(
     path: &Path,
     process_name: &str,
     owner: &str,
-    route_table_path: &Path,
+    route_home: &Path,
     deadline: Option<Instant>,
     mut on_wait: impl FnMut(Instant),
 ) -> Result<ListenerWait, RunnerError> {
@@ -286,7 +286,7 @@ pub(super) fn wait_for_listener_state(
                             "managed host listener `{process_name}` has inconsistent endpoint URLs"
                         )));
                     }
-                    if managed_route_matches(route_table_path, &state, owner)? {
+                    if managed_route_matches(route_home, &state, owner)? {
                         return Ok(ListenerWait::Ready(Box::new(state)));
                     }
                 }

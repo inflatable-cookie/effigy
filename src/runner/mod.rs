@@ -25,6 +25,10 @@ mod feedback;
 mod format_command;
 mod fs_relay;
 pub(crate) mod gateway_client;
+#[allow(
+    dead_code,
+    reason = "the gateway CLI cutover retires the legacy managed caller helpers"
+)]
 mod gateway_command;
 mod host_process;
 mod interactive_session;
