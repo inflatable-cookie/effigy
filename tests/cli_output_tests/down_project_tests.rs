@@ -7,10 +7,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
-use effigy_gateway::endpoint_store::EndpointStore;
-use effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV;
-use effigy_gateway::registration::{register_route, RouteRegistration};
+use effigy_kernel::ctx::{CancelToken, Deadline, EffectClass, Limits, OperationContext, Placement};
+use effigy_kernel::id::{ResourceId, Scope};
+use effigy_kernel::root::StateRoot;
+use effigy_kernel::store::Store;
 use effigy_test_support::process::FixtureCommandExt;
 use serde_json::{json, Value};
 
@@ -36,7 +38,7 @@ fn down(fixture: &Fixture, args: &[&str], gateway: Option<&Path>) -> (bool, Valu
         .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
         .env("PATH", &fixture.path);
     if let Some(root) = gateway {
-        command.env(PRIVATE_STATE_ROOT_ENV, root);
+        command.env("EFFIGY_GATEWAY_PRIVATE_STATE_ROOT", root);
     }
     let output = command.output_owned().expect("run effigy");
     report(&output)
@@ -57,28 +59,79 @@ fn expect_sorted(items: &[&str]) -> Vec<String> {
     items
 }
 
-fn route(domain: &str, checkout: &str) -> RouteRegistration {
-    RouteRegistration {
-        domain: domain.to_owned(),
-        target: Some("127.0.0.1:19900".to_owned()),
-        dns_ip: None,
-        tcp_port: None,
-        tcp_target: None,
-        tls: false,
-        project_path: checkout.to_owned(),
-        source: effigy_gateway::routes::RouteSource::Container,
-    }
+/// Seed the persisted desired-route snapshot directly in a fresh machine store.
+fn seed_route_record(home: &Path, routes: &[(&str, &str)]) {
+    let operation = OperationContext::new(
+        Deadline::At(Instant::now() + Duration::from_secs(10)),
+        CancelToken::default(),
+        Limits {
+            capture_tail: 64 * 1024,
+            log_rotate: 1 << 20,
+            log_keep: 3,
+            line_max: 64 * 1024,
+            queue_bytes: 1 << 20,
+            probe_concurrency: 1,
+        },
+        EffectClass::Mutate,
+        Placement::Host,
+    );
+    let effects = operation.effects().expect("fixture can write");
+    let root = StateRoot::runtime_machine_effects(&effects, home).expect("machine state root");
+    let mut store = Store::open(&effects, &root).expect("open machine store");
+    let owner = ResourceId::store(Scope::Machine, "gateway-endpoints").expect("route record ID");
+    store
+        .txn(&effects, |txn| txn.resource(&owner, "machine-facts"))
+        .expect("create route record");
+    drop(store);
+
+    let routes = routes
+        .iter()
+        .map(|(domain, project)| {
+            (
+                domain.to_string(),
+                json!({
+                    "domain": domain,
+                    "project": project,
+                    "source": "container",
+                    "target": "127.0.0.1:19900",
+                    "registered": "2026-12-06T00:00:00Z",
+                }),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let state = json!({
+        "schema": 1, "revision": 0,
+        "documents": { "routes": { "routes": routes } },
+        "imported_sha256": {}, "domains": {}, "quarantined": {},
+    });
+    let db = rusqlite::Connection::open(home.join(".effigy/state/machine.db"))
+        .expect("open fixture database");
+    let updated = db
+        .execute(
+            "UPDATE resources SET state = ?1 WHERE name = ?2",
+            [state.to_string(), owner.name().to_string()],
+        )
+        .expect("seed desired routes");
+    assert_eq!(updated, 1);
 }
 
-fn route_domains(path: &Path) -> Vec<String> {
-    EndpointStore::for_routes(path)
-        .snapshot()
-        .expect("endpoint store")
-        .routes()
-        .expect("routes")
-        .all_routes()
-        .into_iter()
-        .map(|route| route.domain.clone())
+fn route_domains(home: &Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(home.join(".effigy/state/machine.db"))
+        .expect("open fixture database");
+    let owner = ResourceId::store(Scope::Machine, "gateway-endpoints").expect("route record ID");
+    let state: String = db
+        .query_row(
+            "SELECT state FROM resources WHERE name = ?1",
+            [owner.name().to_string()],
+            |row| row.get(0),
+        )
+        .expect("read desired routes");
+    let record: Value = serde_json::from_str(&state).expect("route snapshot");
+    record["documents"]["routes"]["routes"]
+        .as_object()
+        .expect("route table")
+        .keys()
+        .cloned()
         .collect()
 }
 
@@ -258,16 +311,19 @@ fn down_project_withdraws_the_gateway_routes_of_the_checkout_it_removed() {
     fs::create_dir_all(&gateway).expect("gateway root");
     fs::set_permissions(&gateway, fs::Permissions::from_mode(0o700)).expect("private root");
     let gateway = gateway.canonicalize().expect("canonical gateway root");
-    let table = gateway.join("routes.json");
     let elsewhere = fixture.root.join("elsewhere");
     fs::create_dir_all(&elsewhere).expect("other checkout");
     let elsewhere = elsewhere.canonicalize().expect("canonical other checkout");
-    register_route(&table, &route("acme.test", &fixture.checkout())).expect("route");
-    register_route(
-        &table,
-        &route("other.test", &elsewhere.display().to_string()),
-    )
-    .expect("route");
+    seed_route_record(
+        &gateway,
+        &[
+            ("acme.test", &fixture.checkout()),
+            (
+                "other.test",
+                elsewhere.to_str().expect("fixture checkout path"),
+            ),
+        ],
+    );
 
     let (ok, report) = down(
         &fixture,
@@ -280,5 +336,5 @@ fn down_project_withdraws_the_gateway_routes_of_the_checkout_it_removed() {
         json!(["acme.test"]),
         "{report}"
     );
-    assert_eq!(route_domains(&table), vec!["other.test".to_owned()]);
+    assert_eq!(route_domains(&gateway), vec!["other.test".to_owned()]);
 }

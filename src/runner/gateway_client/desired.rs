@@ -185,8 +185,7 @@ pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, Gate
     let Some(state) = record.state else {
         return Ok(Vec::new());
     };
-    let snapshot: Value =
-        serde_json::from_str(&state).map_err(|error| GatewayClientError::observation(error))?;
+    let snapshot: Value = serde_json::from_str(&state).map_err(GatewayClientError::observation)?;
     let snapshot = decode_snapshot(snapshot)?;
     decode_routes(route_table(&snapshot))
 }
@@ -443,7 +442,7 @@ fn endpoint_claims(snapshot: &Value) -> Result<Vec<(ResourceId, Value)>, Gateway
                 continue;
             }
         };
-        if !key.eq_ignore_ascii_case(&route.domain) {
+        if normalized_name(key) != normalized_name(&route.domain) {
             skip_row(&route.domain, "its key does not match its domain");
             continue;
         }

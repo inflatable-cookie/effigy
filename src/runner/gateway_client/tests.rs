@@ -7,22 +7,25 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use barge_gateway::{Certificate, CertificateIssuer, Client, Owner};
 use base64::Engine as _;
-use effigy_kernel::id::{ResourceId, Scope};
+use effigy_kernel::id::{EndpointKind, ResourceId, Scope};
 use effigy_test_support::{env::ScopedEnv, Fixture};
 use serde_json::{json, Value};
 
 use super::desired::{
-    checkout_is_gone, load_desired_routes, remove_desired_routes, upsert_desired_routes,
-    DesiredRoute,
+    checkout_is_gone, load_desired_routes, remove_desired_routes, tcp_bind_conflicts,
+    unbound_tcp_aliases, upsert_desired_routes, DesiredRoute,
 };
 use super::paths::{host_config, private_paths, production_paths, HostOptions};
-use super::{ensure_connected_and_reconcile, reconcile_desired_routes, serve_host, HostOutcome};
+use super::{
+    deregister_routes_sync, ensure_connected_and_reconcile, list_routes_sync,
+    reconcile_desired_routes, register_routes_sync, serve_host, HostOutcome,
+};
 
 /// The store row every Effigy checkout shares.
 const ROW: &str = "gateway-endpoints";
@@ -445,6 +448,152 @@ fn remove_desired_routes_drops_only_the_named_domains() {
     remove_desired_routes(home.path(), &["removed.test".to_owned()]).expect("remove one route");
     let routes = load_desired_routes(home.path()).expect("read the record");
     assert_eq!(routes, vec![kept]);
+}
+
+#[test]
+fn a_fully_qualified_domain_keeps_its_endpoint_claim() {
+    let home = gateway_state("gw-fqdn");
+    let wanted = route(home.path(), "App.Test.", "checkout");
+    upsert_desired_routes(home.path(), &[wanted]).expect("record a fully qualified route");
+    assert!(stored_routes(home.path()).contains_key("app.test"));
+
+    let endpoint = ResourceId::endpoint(EndpointKind::Domain, "app.test").unwrap();
+    let state: String = rusqlite::Connection::open(database(home.path()))
+        .unwrap()
+        .query_row(
+            "SELECT state FROM claims WHERE resource = ?1",
+            [endpoint.name().to_string()],
+            |row| row.get(0),
+        )
+        .expect("the normalized domain has a claim");
+    assert_eq!(state, "live");
+}
+
+#[test]
+fn tcp_alias_diagnostics_distinguish_conflicting_binds_and_unbound_routes() {
+    let alias = |domain, ip, port, target: Option<&str>| DesiredRoute {
+        dns_ip: ip,
+        tcp_port: port,
+        tcp_target: target.map(str::to_owned),
+        ..DesiredRoute::new(domain, "fixture", "container")
+    };
+    let other_ip = Ipv4Addr::new(127, 1, 0, 1);
+    let routes = [
+        alias("one.test", None, Some(5432), Some("127.0.0.1:15432")),
+        alias(
+            "two.test",
+            Some(Ipv4Addr::LOCALHOST),
+            Some(5432),
+            Some("127.0.0.1:25432"),
+        ),
+        alias(
+            "three.test",
+            Some(other_ip),
+            Some(5432),
+            Some("127.0.0.1:15432"),
+        ),
+        alias(
+            "four.test",
+            Some(other_ip),
+            Some(5432),
+            Some("127.0.0.1:15432"),
+        ),
+        alias("missing.test", None, Some(5432), None),
+        alias("invalid.test", None, Some(6379), Some("unknown")),
+        alias("zero.test", None, Some(0), Some("127.0.0.1:6379")),
+        alias("http.test", None, None, None),
+    ];
+    let conflicts = tcp_bind_conflicts(&routes);
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(
+        conflicts[&(Ipv4Addr::LOCALHOST, 5432)],
+        [&routes[0], &routes[1]]
+    );
+    let unbound = unbound_tcp_aliases(&routes)
+        .map(|(route, port)| (route.domain.as_str(), port))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        unbound,
+        [
+            ("missing.test", 5432),
+            ("invalid.test", 6379),
+            ("zero.test", 0)
+        ]
+    );
+}
+
+#[test]
+fn a_live_conflict_keeps_acknowledged_routes_and_restores_unsent_desired_routes() {
+    let home = gateway_state("gw-rollback");
+    let paths = private_paths(home.path());
+    let host = RunningHost::spawn(home.path());
+    host.wait_until_ready();
+
+    let occupied = TcpListener::bind("127.0.0.1:0").expect("live foreign target");
+    block_on(async {
+        host.connect()
+            .await
+            .register(barge_gateway::Route::new(
+                "occupied.test",
+                occupied.local_addr().unwrap().to_string(),
+                Owner::new("barge", "foreign"),
+            ))
+            .await
+            .expect("publish the foreign route");
+    });
+    let first = route(home.path(), "first.test", "checkout");
+    let refused = route(home.path(), "occupied.test", "checkout");
+    let previous = route(home.path(), "unsent.test", "checkout");
+    register_routes_sync(&paths, home.path(), std::slice::from_ref(&previous))
+        .expect("publish the previous unsent route");
+    let unsent = DesiredRoute {
+        target: Some("127.0.0.1:2".to_owned()),
+        ..previous.clone()
+    };
+
+    let error = register_routes_sync(&paths, home.path(), &[first.clone(), refused, unsent])
+        .expect_err("the Barge host refuses the occupied name");
+    assert!(error.reason().contains("foreign route"), "{error}");
+    assert!(error.reason().contains("occupied.test"), "{error}");
+    assert_eq!(
+        load_desired_routes(home.path()).unwrap(),
+        [first, previous.clone()]
+    );
+    let live = list_routes_sync(&paths).unwrap().unwrap();
+    assert_eq!(live.len(), 3);
+    let occupied = live
+        .iter()
+        .find(|entry| entry.route.name == "occupied.test")
+        .unwrap();
+    assert_eq!(occupied.route.owner.tool, "barge");
+    let unsent = live
+        .iter()
+        .find(|entry| entry.route.name == "unsent.test")
+        .unwrap();
+    assert_eq!(unsent.route.upstream, previous.target);
+}
+
+#[test]
+fn deregistration_with_no_host_withdraws_only_the_named_checkout_route() {
+    let home = gateway_state("gw-offline");
+    let paths = private_paths(home.path());
+    let kept = route(home.path(), "kept.test", "other");
+    let removed = route(home.path(), "removed.test", "checkout");
+    let same_checkout = route(home.path(), "another.test", "checkout");
+    upsert_desired_routes(
+        home.path(),
+        &[kept.clone(), removed.clone(), same_checkout.clone()],
+    )
+    .expect("seed desired routes");
+
+    let names = [removed.domain.clone(), kept.domain.clone()];
+    let withdrawn = deregister_routes_sync(&paths, home.path(), &removed.project, &names)
+        .expect("no listening host is needed to clear desired routes");
+    assert_eq!(withdrawn, [removed]);
+    assert_eq!(
+        load_desired_routes(home.path()).unwrap(),
+        [same_checkout, kept]
+    );
 }
 
 #[test]

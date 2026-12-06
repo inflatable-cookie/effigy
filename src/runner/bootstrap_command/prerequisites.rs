@@ -156,6 +156,10 @@ pub(in crate::runner) fn render(missing: &[MissingPrerequisite]) -> String {
 mod tests {
     use super::*;
     use crate::contract_test_support::{lock_test, EnvGuard};
+    use crate::runner::gateway_client::{
+        paths::PRIVATE_STATE_ROOT_ENV,
+        tests::{gateway_state, RunningHost},
+    };
     use effigy_manifest::load_task_manifest;
 
     fn fixture_root(name: &str) -> effigy_test_support::Fixture {
@@ -256,6 +260,79 @@ mod tests {
         // No runtime either, but the gateway must not be reported.
         let missing = collect_checkout(root.path(), &manifest);
         assert!(!render(&missing).contains("gateway"), "{missing:?}");
+    }
+
+    fn routed_manifest(root: &Path) -> TaskManifest {
+        manifest(
+            root,
+            r#"
+[containers]
+default = "dev"
+[containers.dev]
+primary_service = "app"
+[containers.dev.dns]
+domains = ["routed.test"]
+"#,
+        )
+    }
+
+    #[test]
+    fn routed_manifest_requires_its_selected_gateway_to_be_running() {
+        let _guard = lock_test();
+        let root = fixture_root("bootstrap-routed-");
+        let gateway = gateway_state("bootstrap-gw");
+        let _env = EnvGuard::set_many(&[
+            (
+                PRIVATE_STATE_ROOT_ENV,
+                Some(gateway.path().display().to_string()),
+            ),
+            (
+                "BARGE_STATE_DIR",
+                Some(root.path().join("other-barge-state").display().to_string()),
+            ),
+        ]);
+        let manifest = routed_manifest(root.path());
+
+        let stopped = missing_gateway(&manifest).expect("the selected gateway is stopped");
+        assert!(
+            stopped.missing.contains("gateway is not running"),
+            "{stopped:?}"
+        );
+        assert!(
+            stopped.fix.contains("start the Barge gateway"),
+            "{stopped:?}"
+        );
+        assert!(!gateway.path().join("control.sock").exists());
+
+        let host = RunningHost::spawn(gateway.path());
+        host.wait_until_ready();
+        assert_eq!(missing_gateway(&manifest), None);
+    }
+
+    #[test]
+    fn routed_manifest_reports_an_unreadable_gateway_control_socket() {
+        let _guard = lock_test();
+        let root = fixture_root("bootstrap-unreadable-");
+        let gateway = gateway_state("bootstrap-bad-gw");
+        let _env = EnvGuard::set_many(&[(
+            PRIVATE_STATE_ROOT_ENV,
+            Some(gateway.path().display().to_string()),
+        )]);
+        let control = gateway.path().join("control.sock");
+        std::fs::write(&control, "wrong file type").expect("fixture control path");
+
+        let missing =
+            missing_gateway(&routed_manifest(root.path())).expect("unreadable control socket");
+        assert!(
+            missing.missing.contains("gateway status is unreadable"),
+            "{missing:?}"
+        );
+        assert!(missing.missing.contains("control.sock"), "{missing:?}");
+        assert!(
+            missing.fix.contains("check the Barge gateway"),
+            "{missing:?}"
+        );
+        assert_eq!(std::fs::read_to_string(control).unwrap(), "wrong file type");
     }
 
     #[test]

@@ -3,9 +3,9 @@
 //! A real `effigy container up --detach` runs through the production policy
 //! load, admission guard, Compose apply, owned-binding verification, gateway
 //! route registration and managed host listener startup. Only the container
-//! runtime (`docker`/`colima`) and the gateway daemon start are fakes; the
-//! gateway **endpoint store** is the real one, and every route assertion reads
-//! it after the command returned.
+//! runtime (`docker`/`colima`) is scripted. Route assertions read the desired
+//! routes in the fixture's machine database after the command returns. A
+//! private Barge host serves the live routes over ephemeral listeners.
 //!
 //! The proof covers the brief's acceptance for a hybrid environment: one ready
 //! container service plus a listener that answers 500 keeps only the container
@@ -24,10 +24,17 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use effigy_cli::{ContainerArgs, ContainerSubcommand};
-use effigy_gateway::routes::RouteTable;
+use effigy_kernel::ident::{process_state, ProcessState};
+use effigy_kernel::observe::Observed;
 
 use crate::contract_test_support::{clean_fixture_environment, EnvGuard};
 use crate::runner::container_command::run_container_command;
+use crate::runner::gateway_client::{
+    desired::{load_desired_routes, DesiredRoute},
+    list_routes_sync,
+    paths::{private_paths, PRIVATE_STATE_ROOT_ENV},
+    tests::{gateway_state, RunningHost},
+};
 use crate::runner::host_process::take_listener_progress;
 
 // Leave room for runtime verification before the host phase. A cold listener
@@ -263,6 +270,8 @@ fn fixture_child_source(child: &str) -> String {
 /// One private fixture checkout with a hybrid environment: one routed container
 /// service and the given managed host listeners.
 struct ExposureFixture {
+    _gateway: RunningHost,
+    gateway_state: effigy_test_support::Fixture,
     _temp: effigy_test_support::Fixture,
     root: PathBuf,
     container_host_port: u16,
@@ -400,12 +409,9 @@ impl ExposureFixture {
         .expect("write manifest");
         crate::runner::test_support::migrate_declared_compose_files(&repo);
 
-        // The private gateway root is where the real endpoint store lives; the
-        // gateway daemon itself is never started here.
-        let gateway_root = root.join("gateway-state");
-        std::fs::create_dir_all(&gateway_root).expect("mkdir private gateway root");
-        std::fs::set_permissions(&gateway_root, std::fs::Permissions::from_mode(0o700))
-            .expect("private gateway mode");
+        let gateway_state = gateway_state("exposure-gw");
+        let gateway = RunningHost::spawn(gateway_state.path());
+        gateway.wait_until_ready();
 
         let state = root.join("docker-state");
         std::fs::create_dir_all(&state).expect("mkdir docker state");
@@ -429,14 +435,6 @@ impl ExposureFixture {
         .expect("write fake colima");
         std::fs::set_permissions(&colima, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake colima");
-        // A managed gateway start is a separate daemon; this fixture proves the
-        // route store and the command's reporting, so the start command is a
-        // fake that succeeds without a listener.
-        let effigy = bin.join("effigy");
-        std::fs::write(&effigy, "#!/bin/sh\nexit 0\n").expect("write fake effigy");
-        std::fs::set_permissions(&effigy, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake effigy");
-
         let home = root.join("home");
         std::fs::create_dir_all(&home).expect("mkdir private HOME");
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
@@ -445,10 +443,9 @@ impl ExposureFixture {
             ("PATH", Some(path)),
             ("EFFIGY_COMPOSE_BACKEND", Some("docker".to_owned())),
             (
-                "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
-                Some(gateway_root.display().to_string()),
+                PRIVATE_STATE_ROOT_ENV,
+                Some(gateway_state.path().display().to_string()),
             ),
-            ("EFFIGY_EXECUTABLE", Some(effigy.display().to_string())),
             // A proof cannot wait out the production thirty-second progress
             // interval; the interval is the only thing this shortens.
             (
@@ -468,6 +465,8 @@ impl ExposureFixture {
             ("EFFIGY_TEST_PORT", Some(container_host_port.to_string())),
         ]);
         ExposureFixture {
+            _gateway: gateway,
+            gateway_state,
             _temp: temp,
             root,
             container_host_port,
@@ -498,9 +497,21 @@ impl ExposureFixture {
         })
     }
 
-    /// The environment's routes as the gateway endpoint store holds them now.
-    fn routes(&self) -> RouteTable {
-        RouteTable::load(&self.root.join("gateway-state/routes.json")).expect("route table")
+    fn routes(&self) -> BTreeMap<String, DesiredRoute> {
+        load_desired_routes(self.gateway_state.path())
+            .expect("read desired gateway routes")
+            .into_iter()
+            .map(|route| (route.domain.clone(), route))
+            .collect()
+    }
+
+    fn live_domains(&self) -> Vec<String> {
+        list_routes_sync(&private_paths(self.gateway_state.path()))
+            .expect("list live gateway routes")
+            .expect("fixture gateway is running")
+            .into_iter()
+            .map(|entry| entry.route.name)
+            .collect()
     }
 
     /// The fake runtime reads the identity it reports from this file, exactly
@@ -631,6 +642,13 @@ impl Drop for ExposureFixture {
     }
 }
 
+fn fixture_process_exited(pid: u32) -> bool {
+    matches!(
+        process_state(pid),
+        Observed::Absent(_) | Observed::Verified(ProcessState::Zombie, _)
+    )
+}
+
 fn free_loopback_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .expect("reserve a loopback port")
@@ -732,21 +750,23 @@ fn detached_up_keeps_the_container_route_and_reports_the_withheld_listener() {
 
     let table = fixture.routes();
     let container = table
-        .lookup(CONTAINER_DOMAIN)
+        .get(CONTAINER_DOMAIN)
         .unwrap_or_else(|| panic!("the verified container route stays published: {table:?}"));
     assert_eq!(
         container.target.as_deref(),
         Some(format!("127.0.0.1:{}", fixture.container_host_port).as_str())
     );
     assert!(
-        table.lookup(FRONT_DOMAIN).is_none(),
+        !table.contains_key(FRONT_DOMAIN),
         "the withheld listener has no route: {table:?}"
     );
+    assert_eq!(fixture.live_domains(), [CONTAINER_DOMAIN]);
     fixture.down();
     assert!(
-        fixture.routes().lookup(CONTAINER_DOMAIN).is_none(),
+        !fixture.routes().contains_key(CONTAINER_DOMAIN),
         "down withdraws the environment's routes"
     );
+    assert!(fixture.live_domains().is_empty());
 }
 
 /// The same failure in JSON: a partial exposure envelope, not an unavailable
@@ -806,7 +826,7 @@ fn detached_up_json_names_partial_exposure_and_the_withheld_listener() {
         detail.len()
     );
     assert!(
-        fixture.routes().lookup(FRONT_DOMAIN).is_none(),
+        !fixture.routes().contains_key(FRONT_DOMAIN),
         "the listener route stays absent"
     );
     fixture.down();
@@ -885,9 +905,9 @@ fn detached_up_settles_retrying_failures_before_detaching_healthy_listeners() {
         assert!(record.closed());
         assert_eq!(record.view.cleanup, Some("complete"));
         let table = fixture.routes();
-        assert!(table.lookup(FRONT_DOMAIN).is_none(), "{table:?}");
-        assert!(table.lookup(API_DOMAIN).is_some(), "{table:?}");
-        assert!(table.lookup(CONTAINER_DOMAIN).is_some(), "{table:?}");
+        assert!(!table.contains_key(FRONT_DOMAIN), "{table:?}");
+        assert!(table.contains_key(API_DOMAIN), "{table:?}");
+        assert!(table.contains_key(CONTAINER_DOMAIN), "{table:?}");
         drop(foreign);
         fixture.down();
     }
@@ -926,12 +946,12 @@ fn detached_up_waits_for_a_cold_listener_and_starts_its_dependent() {
     fixture.down();
     result.expect("a listener building past the container budget becomes ready");
     assert!(started.elapsed() > Duration::from_secs(LISTENER_OBSERVATION_BUDGET_SECS));
-    assert!(table.lookup(FRONT_DOMAIN).is_some(), "{table:?}");
+    assert!(table.contains_key(FRONT_DOMAIN), "{table:?}");
     assert!(
-        table.lookup(API_DOMAIN).is_some(),
+        table.contains_key(API_DOMAIN),
         "the dependent publishes too: {table:?}"
     );
-    assert!(table.lookup(CONTAINER_DOMAIN).is_some(), "{table:?}");
+    assert!(table.contains_key(CONTAINER_DOMAIN), "{table:?}");
     assert!(
         progress
             .iter()
@@ -989,11 +1009,11 @@ fn detached_up_reports_a_build_exit_and_redacted_progress() {
 
     let table = fixture.routes();
     assert!(
-        table.lookup(CONTAINER_DOMAIN).is_some(),
+        table.contains_key(CONTAINER_DOMAIN),
         "the container's verified route stays published: {table:?}"
     );
     assert!(
-        table.lookup(FRONT_DOMAIN).is_none(),
+        !table.contains_key(FRONT_DOMAIN),
         "the still-closed listener has no route: {table:?}"
     );
     fixture.down();
@@ -1051,8 +1071,8 @@ fn detached_up_honors_the_listeners_own_readiness_timeout() {
         assert!(!line.contains("timeout has not started"), "{line}");
     }
     let table = fixture.routes();
-    assert!(table.lookup(CONTAINER_DOMAIN).is_some(), "{table:?}");
-    assert!(table.lookup(FRONT_DOMAIN).is_none(), "{table:?}");
+    assert!(table.contains_key(CONTAINER_DOMAIN), "{table:?}");
+    assert!(!table.contains_key(FRONT_DOMAIN), "{table:?}");
     fixture.down();
 }
 
@@ -1082,7 +1102,7 @@ fn detached_up_second_activation_restarts_a_healthy_listener_after_sibling_failu
     assert!(first.contains("front"), "{first}");
     let published = fixture
         .routes()
-        .lookup(API_DOMAIN)
+        .get(API_DOMAIN)
         .expect("the first activation publishes the api route")
         .managed_listener
         .clone();
@@ -1115,18 +1135,18 @@ fn detached_up_second_activation_restarts_a_healthy_listener_after_sibling_failu
 
     let table = fixture.routes();
     assert!(
-        table.lookup(CONTAINER_DOMAIN).is_some(),
+        table.contains_key(CONTAINER_DOMAIN),
         "the container's verified route stays published: {table:?}"
     );
     let api = table
-        .lookup(API_DOMAIN)
+        .get(API_DOMAIN)
         .unwrap_or_else(|| panic!("the healthy listener keeps its route: {table:?}"));
     assert_ne!(
         api.managed_listener, published,
         "the independent listener publishes its replacement generation"
     );
     assert!(
-        table.lookup(FRONT_DOMAIN).is_none(),
+        !table.contains_key(FRONT_DOMAIN),
         "the listener that never opened has no route: {table:?}"
     );
     fixture.down();
@@ -1170,12 +1190,12 @@ fn detached_up_never_publishes_a_failed_listener_after_return() {
     std::thread::sleep(Duration::from_secs(1));
     let table = fixture.routes();
     assert!(
-        table.lookup(FRONT_DOMAIN).is_none(),
+        !table.contains_key(FRONT_DOMAIN),
         "a settled generation publishes no late route: {table:?}"
     );
-    assert!(table.lookup(CONTAINER_DOMAIN).is_some(), "{table:?}");
+    assert!(table.contains_key(CONTAINER_DOMAIN), "{table:?}");
     assert!(
-        effigy_gateway::identity::read_live_process_identity(child_pid).is_err(),
+        fixture_process_exited(child_pid),
         "the recorded listener child must be stopped before the report"
     );
     let state = crate::runner::host_process::listener_observation_for_test(
@@ -1227,7 +1247,7 @@ fn detached_up_reconciles_only_the_current_declaration() {
     fixture
         .up(false)
         .expect("the first activation exposes both listeners");
-    assert!(fixture.routes().lookup(API_DOMAIN).is_some());
+    assert!(fixture.routes().contains_key(API_DOMAIN));
 
     // The second listener's declared domain changes; the first child exits.
     // The second listener still replaces its old generation.
@@ -1247,9 +1267,9 @@ fn detached_up_reconciles_only_the_current_declaration() {
         "the replacement is exposed: {text}"
     );
     let table = fixture.routes();
-    assert!(table.lookup(CHANGED_API_DOMAIN).is_some(), "{table:?}");
+    assert!(table.contains_key(CHANGED_API_DOMAIN), "{table:?}");
     assert!(
-        table.lookup(API_DOMAIN).is_none(),
+        !table.contains_key(API_DOMAIN),
         "the settled generation no longer serves the route it published: {table:?}"
     );
     fixture.down();
@@ -1278,7 +1298,7 @@ fn detached_up_withholds_a_listener_that_fails_its_current_readiness() {
     fixture
         .up(false)
         .expect("the first activation exposes both listeners");
-    assert!(fixture.routes().lookup(API_DOMAIN).is_some());
+    assert!(fixture.routes().contains_key(API_DOMAIN));
 
     // The second listener's new readiness path answers 503; the first child
     // exits. The second listener must still verify its current declaration.
@@ -1308,11 +1328,11 @@ fn detached_up_withholds_a_listener_that_fails_its_current_readiness() {
 
     let table = fixture.routes();
     assert!(
-        table.lookup(API_DOMAIN).is_none(),
+        !table.contains_key(API_DOMAIN),
         "the withheld listener's route is withdrawn from the store: {table:?}"
     );
     assert!(
-        table.lookup(CONTAINER_DOMAIN).is_some(),
+        table.contains_key(CONTAINER_DOMAIN),
         "the container's verified route stays published: {table:?}"
     );
     fixture.down();
@@ -1434,7 +1454,7 @@ fn detached_up_withholds_a_dependent_whose_dependency_is_withheld() {
     fixture
         .up(false)
         .expect("the first activation exposes both listeners independently");
-    assert!(fixture.routes().lookup(API_DOMAIN).is_some());
+    assert!(fixture.routes().contains_key(API_DOMAIN));
 
     // The next declaration chains api on front, and front refuses readiness.
     fixture.set_listener_dependency("api", &["front"]);
@@ -1462,15 +1482,15 @@ fn detached_up_withholds_a_dependent_whose_dependency_is_withheld() {
 
     let table = fixture.routes();
     assert!(
-        table.lookup(FRONT_DOMAIN).is_none(),
+        !table.contains_key(FRONT_DOMAIN),
         "the withheld dependency has no route: {table:?}"
     );
     assert!(
-        table.lookup(API_DOMAIN).is_none(),
+        !table.contains_key(API_DOMAIN),
         "the dependent's previous generation no longer serves its route: {table:?}"
     );
     assert!(
-        table.lookup(CONTAINER_DOMAIN).is_some(),
+        table.contains_key(CONTAINER_DOMAIN),
         "the container's verified route stays published: {table:?}"
     );
     fixture.down();
@@ -1522,17 +1542,20 @@ fn detached_up_stops_a_previous_process_when_its_new_dependency_is_withheld() {
         assert!(Instant::now() < deadline, "plain process wrote its PID");
         std::thread::sleep(Duration::from_millis(20));
     };
-    assert!(effigy_gateway::identity::read_live_process_identity(pid).is_ok());
+    assert!(matches!(
+        process_state(pid),
+        Observed::Verified(ProcessState::Active, _)
+    ));
     // Give the existing process a dependency it never recorded before.
     fixture.set_listener_dependency("api", &["front"]);
     declare_plain_api(&fixture);
     fixture.set_listener_child("front", REFUSING_CHILD);
     fixture.up(false).expect_err("front is withheld");
     assert!(
-        effigy_gateway::identity::read_live_process_identity(pid).is_err(),
+        fixture_process_exited(pid),
         "the plain dependent's previous generation must stop too"
     );
-    assert!(fixture.routes().lookup(CONTAINER_DOMAIN).is_some());
+    assert!(fixture.routes().contains_key(CONTAINER_DOMAIN));
     fixture.down();
 }
 
@@ -1559,7 +1582,7 @@ fn detached_up_build_exit_settles_a_withheld_dependents_old_generation() {
     fixture
         .up(false)
         .expect("the first activation exposes both listeners independently");
-    assert!(fixture.routes().lookup(API_DOMAIN).is_some());
+    assert!(fixture.routes().contains_key(API_DOMAIN));
 
     // The next declaration chains api on front, whose build now exits before
     // binding. The dependent's previous generation must be settled too.
@@ -1589,15 +1612,15 @@ fn detached_up_build_exit_settles_a_withheld_dependents_old_generation() {
 
     let table = fixture.routes();
     assert!(
-        table.lookup(FRONT_DOMAIN).is_none(),
+        !table.contains_key(FRONT_DOMAIN),
         "the settled listener has no route: {table:?}"
     );
     assert!(
-        table.lookup(API_DOMAIN).is_none(),
+        !table.contains_key(API_DOMAIN),
         "the dependent's old generation no longer serves its route: {table:?}"
     );
     assert!(
-        table.lookup(CONTAINER_DOMAIN).is_some(),
+        table.contains_key(CONTAINER_DOMAIN),
         "the container's verified route stays published: {table:?}"
     );
     fixture.down();
@@ -1621,11 +1644,11 @@ fn detached_up_with_an_uncertain_identity_publishes_no_route() {
     );
     let table = fixture.routes();
     assert!(
-        table.lookup(CONTAINER_DOMAIN).is_none(),
+        !table.contains_key(CONTAINER_DOMAIN),
         "an uncertain identity publishes no container route: {table:?}"
     );
     assert!(
-        table.lookup(FRONT_DOMAIN).is_none(),
+        !table.contains_key(FRONT_DOMAIN),
         "no listener route is published either: {table:?}"
     );
     fixture.down();
@@ -1640,7 +1663,7 @@ fn detached_up_retry_after_listener_recovery_publishes_its_own_route() {
     let _ = fixture
         .up(false)
         .expect_err("the first attempt withholds the listener route");
-    assert!(fixture.routes().lookup(FRONT_DOMAIN).is_none());
+    assert!(!fixture.routes().contains_key(FRONT_DOMAIN));
 
     // The listener's own child now answers the declared status.
     fixture.set_listener_child("front", READY_CHILD);
@@ -1654,11 +1677,11 @@ fn detached_up_retry_after_listener_recovery_publishes_its_own_route() {
     );
     let table = fixture.routes();
     assert!(
-        table.lookup(FRONT_DOMAIN).is_some(),
+        table.contains_key(FRONT_DOMAIN),
         "the recovered listener registers its own route: {table:?}"
     );
     let container = table
-        .lookup(CONTAINER_DOMAIN)
+        .get(CONTAINER_DOMAIN)
         .expect("the container route is still published");
     assert_eq!(
         container.target.as_deref(),
@@ -1666,9 +1689,8 @@ fn detached_up_retry_after_listener_recovery_publishes_its_own_route() {
     );
     assert_eq!(
         table
-            .routes
             .values()
-            .filter(|route| route.source == effigy_gateway::routes::RouteSource::Container)
+            .filter(|route| route.source == "container")
             .count(),
         1,
         "exactly one container route, not a duplicate: {table:?}"
