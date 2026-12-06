@@ -545,13 +545,68 @@ fn setup_adopts_existing_mkcert_ca_and_preserves_it_on_remove() {
         ..saved
     };
     let mut called = false;
-    let untrusted = setup::remove_trust(&state, Some(&managed_setup), || {
+    assert!(setup::remove_trust(&state, Some(&managed_setup), || {
         called = true;
         Ok(())
     })
-    .unwrap();
-    assert!(untrusted);
+    .unwrap());
     assert!(called);
+}
+
+#[test]
+fn setup_discovers_existing_ca_from_xdg_data_home_and_home_fallbacks() {
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let seed_ca = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("rootCA.pem"), "cert").unwrap();
+        std::fs::write(dir.join("rootCA-key.pem"), "key").unwrap();
+        std::fs::set_permissions(
+            dir.join("rootCA-key.pem"),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+    };
+
+    let root = Fixture::new("gateway-ca-fallback-").unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+
+    let xdg_home = root.path().join("xdg-data");
+    let xdg_ca = xdg_home.join("mkcert");
+    seed_ca(&xdg_ca);
+
+    let user_home = root.path().join("user-home");
+    let home_ca = if cfg!(target_os = "macos") {
+        user_home.join("Library/Application Support/mkcert")
+    } else {
+        user_home.join(".local/share/mkcert")
+    };
+    seed_ca(&home_ca);
+
+    // `XDG_DATA_HOME` takes precedence over the platform `HOME` fallback, even
+    // when `CAROOT` is present as an empty string.
+    assert_eq!(
+        setup::discover_existing_ca_root_from(
+            &state,
+            Some(OsStr::new("")),
+            Some(xdg_home.as_os_str()),
+            Some(user_home.as_os_str()),
+        ),
+        Some(std::fs::canonicalize(&xdg_ca).unwrap())
+    );
+
+    // Relative `XDG_DATA_HOME` is ignored and falls through to `HOME`.
+    assert_eq!(
+        setup::discover_existing_ca_root_from(
+            &state,
+            None,
+            Some(OsStr::new("relative/xdg")),
+            Some(user_home.as_os_str()),
+        ),
+        Some(std::fs::canonicalize(&home_ca).unwrap())
+    );
 }
 
 #[test]
