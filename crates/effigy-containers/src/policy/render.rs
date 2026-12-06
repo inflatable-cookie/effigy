@@ -535,7 +535,7 @@ fn finish_shared_render(
         content.extend_from_slice(body.as_bytes());
         content.push(0);
     }
-    let digest = effigy_gateway::ports::sha256_hex(&content);
+    let digest = effigy_core::git_source::sha256_hex(&content);
     label_shared_render(&mut document, &digest);
     let directory = pending.directory.join(&digest);
     crate::workspace::map_compose_paths(&mut document, &mut |source, _| {

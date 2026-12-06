@@ -227,18 +227,17 @@ dependencies = [
 [[package]]
 name = "barge"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=cc9747d40c89c574f9f72d164e48f508679eecd2#cc9747d40c89c574f9f72d164e48f508679eecd2"
+source = "git+https://github.com/inflatable-cookie/barge?rev=e584ad207e5af568a77a281e702817f25ad90d3e#e584ad207e5af568a77a281e702817f25ad90d3e"
 dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2 0.11.2",
 ]
 
 [[package]]
 name = "barge-containers"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=cc9747d40c89c574f9f72d164e48f508679eecd2#cc9747d40c89c574f9f72d164e48f508679eecd2"
+source = "git+https://github.com/inflatable-cookie/barge?rev=e584ad207e5af568a77a281e702817f25ad90d3e#e584ad207e5af568a77a281e702817f25ad90d3e"
 dependencies = [
  "barge",
  "getrandom 0.4.3",
@@ -251,9 +250,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "barge-gateway"
+version = "0.1.0"
+source = "git+https://github.com/inflatable-cookie/barge?rev=e584ad207e5af568a77a281e702817f25ad90d3e#e584ad207e5af568a77a281e702817f25ad90d3e"
+dependencies = [
+ "hickory-proto",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "nix 0.31.4",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "x509-parser",
+]
+
+[[package]]
 name = "barge-machine"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=cc9747d40c89c574f9f72d164e48f508679eecd2#cc9747d40c89c574f9f72d164e48f508679eecd2"
+source = "git+https://github.com/inflatable-cookie/barge?rev=e584ad207e5af568a77a281e702817f25ad90d3e#e584ad207e5af568a77a281e702817f25ad90d3e"
 dependencies = [
  "barge",
  "chacha20poly1305 0.10.1",
@@ -261,11 +283,13 @@ dependencies = [
  "getrandom 0.4.3",
  "hkdf",
  "hmac",
+ "httparse",
  "libc",
  "serde",
  "serde_json",
  "sha2 0.11.2",
  "tempfile",
+ "tokio",
  "ureq",
  "x25519-dalek",
  "zeroize",
@@ -956,6 +980,7 @@ dependencies = [
  "anstyle",
  "barge",
  "barge-containers",
+ "barge-gateway",
  "barge-machine",
  "base64 0.23.1",
  "bytes",
@@ -1095,10 +1120,10 @@ dependencies = [
 name = "effigy-containers"
 version = "0.17.0"
 dependencies = [
+ "barge",
  "barge-containers",
  "effigy-catalog",
  "effigy-core",
- "effigy-gateway",
  "effigy-kernel",
  "effigy-manifest",
  "effigy-test-support",
@@ -1109,6 +1134,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "siphasher",
  "tempfile",
  "toml",
@@ -1422,7 +1448,6 @@ dependencies = [
  "effigy-containers",
  "effigy-core",
  "effigy-execution",
- "effigy-gateway",
  "effigy-manifest",
  "effigy-process",
  "effigy-test-support",
@@ -1748,6 +1773,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
+name = "futures-macro"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "futures-sink"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1767,6 +1803,7 @@ checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
  "futures-io",
+ "futures-macro",
  "futures-sink",
  "futures-task",
  "memchr",
@@ -4472,6 +4509,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "futures-util",
+ "pin-project-lite",
  "tokio",
 ]
 

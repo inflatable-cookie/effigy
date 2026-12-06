@@ -46,13 +46,17 @@
     "crates/effigy-containers/src/fs_relay/state.rs": {
       "nix::sys::signal::kill": 1
     },
+    "crates/effigy-containers/src/policy/host_ports.rs": {
+      "std.process.Command.new": 1,
+      "std.process.Command.output": 1
+    },
     "crates/effigy-containers/src/policy/render/publication.rs": {
       "std::fs::rename": 1,
       "std::fs::write": 1
     },
     "crates/effigy-containers/src/workspace/host_integration.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.output": 1
+      "std.process.Command.new": 2,
+      "std.process.Command.output": 2
     },
     "crates/effigy-context/src/lib.rs": {
       "std::env::remove_var": 1,

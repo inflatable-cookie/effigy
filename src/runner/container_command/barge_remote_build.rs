@@ -342,6 +342,7 @@ pub(in crate::runner) fn run_request(
             arch: triple.split('-').next().unwrap_or_default().into(),
         },
         needs: Capabilities::default(),
+        image: None,
         source: RunSource {
             repo: source.repo.clone(),
             base: source.base.clone(),
