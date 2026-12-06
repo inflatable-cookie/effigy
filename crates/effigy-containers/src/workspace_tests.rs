@@ -2247,7 +2247,7 @@ mod mkcert_root_ca_tests {
         fs::create_dir_all(&absent_caroot).expect("mkdir absent caroot");
         let mkcert = fake_mkcert(&root, &absent_caroot);
 
-        let cas = root_cas_from(&[barge_state.clone()], &mkcert);
+        let cas = root_cas_from(std::slice::from_ref(&barge_state), &mkcert);
         assert_eq!(
             cas,
             HostRootCas {
