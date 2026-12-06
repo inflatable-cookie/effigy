@@ -25,7 +25,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use barge_gateway::{elect, Client, Config, Election, Owner, Paths, Route, RouteEntry, Status};
+pub(crate) use barge_gateway::RouteEntry;
+use barge_gateway::{elect, Client, Config, Election, Owner, Paths, Route, Status};
 
 use self::desired::{
     checkout_is_gone, dead_claim, edit_desired_routes, load_desired_routes, lookup_route,
