@@ -70,12 +70,13 @@ The current small crates are retained by ownership, not size:
 - `effigy-runtime-plan`: pure activation planning/report model
 - `effigy-process`: host process primitives
 - `effigy-routing`: selector routing and task lookup order
-- `effigy-gateway`: local gateway registry and route primitives
 - `effigy-ui`: renderer abstraction and output primitives
 - `effigy-json-schema`: the single JSON Schema validation engine shared by
   project contract checks and the planned Rhai JSON Schema API (055)
 
-No further crate merge candidate is accepted in this lane.
+Barge owns the shared `barge-gateway` crate. Effigy uses it through
+[`runner::gateway_client`](../../../src/runner/gateway_client/mod.rs), which owns
+Effigy route intent and reconciliation.
 
 ## Accepted Outcome
 

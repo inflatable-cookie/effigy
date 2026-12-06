@@ -501,8 +501,6 @@ pub enum GatewaySubcommand {
 #[doc(hidden)]
 pub struct InternalGatewayArgs {
     pub private: Option<GatewayPrivateArgs>,
-    /// Stop an existing Effigy host before entering the ordinary election.
-    pub replace: bool,
     pub idle_grace_secs: Option<u64>,
 }
 

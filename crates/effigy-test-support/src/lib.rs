@@ -2,6 +2,7 @@
 pub mod env;
 pub mod gateway;
 mod kernel_helpers;
+pub use kernel_helpers::kernel_context;
 pub mod process;
 use std::cell::RefCell;
 use std::fs;
@@ -20,9 +21,8 @@ pub(crate) fn drain_process_fixtures() {
 
 /// A Unix socket path must fit `sun_path` (104 bytes on macOS and Linux). A
 /// managed run's control socket is `<home>/.effigy/state/sock/` plus a
-/// 26-character run id and `.sock` (55 bytes); a gateway's is one byte longer,
-/// under `.effigy/gateway/runtime/` (56). A short fixture path therefore stays
-/// below this length, which leaves room for either socket.
+/// 26-character run id and `.sock` (55 bytes). Keep room for that suffix when
+/// the platform needs a short absolute path.
 pub const SHORT_PATH_MAX: usize = 47;
 
 /// The shortest name a fixture falls back to when the caller's prefix does not

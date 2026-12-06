@@ -389,6 +389,12 @@ pub(in crate::runner) fn startup_executable() -> Result<Executable, RunnerError>
 /// A bounded read that a signal this process received does not cancel: a
 /// front end keeps reading its run's events while the run settles a stop
 /// that the signal requested.
+pub(in crate::runner) fn uncancelled_observe_context(budget: Duration) -> ObserveContext {
+    reading_context(Deadline::At(std::time::Instant::now() + budget))
+        .observe()
+        .expect("bounded read context")
+}
+
 pub(in crate::runner) fn reading_context(deadline: Deadline) -> OperationContext {
     OperationContext::new(
         deadline,

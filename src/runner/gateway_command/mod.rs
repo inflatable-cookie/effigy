@@ -26,7 +26,7 @@ mod tests;
 
 pub use daemon::run_internal_gateway;
 
-const STDERR_LOG: &str = "effigy-gateway.stderr.log";
+const STDERR_LOG: &str = "gateway.stderr.log";
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_POLL: Duration = Duration::from_millis(50);
 

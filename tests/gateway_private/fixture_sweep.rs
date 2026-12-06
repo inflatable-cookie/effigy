@@ -30,9 +30,29 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use effigy_gateway::identity::{
-    read_live_process_identity, GatewayStartIdentity, LiveProcessIdentity,
-};
+use effigy_kernel::ident::{process_identity, ProcessIdentity, ProcessStartIdentity};
+use effigy_kernel::observe::Observed;
+
+const FIXTURE_IDENTITY: &str = "sweep-process.json";
+
+pub(super) fn read_live_process_identity(pid: u32) -> io::Result<ProcessIdentity> {
+    match process_identity(pid) {
+        Observed::Verified(identity, _) => Ok(identity),
+        other => Err(io::Error::other(format!(
+            "observe fixture PID {pid}: {other:?}"
+        ))),
+    }
+}
+
+pub(super) fn record_process(root: &Path, identity: &ProcessIdentity) {
+    let pending = root.join("sweep-process.pending");
+    fs::write(
+        &pending,
+        serde_json::to_vec(identity).expect("serialize fixture identity"),
+    )
+    .expect("write fixture identity");
+    fs::rename(pending, root.join(FIXTURE_IDENTITY)).expect("publish fixture identity");
+}
 
 const WATCHDOG_ROOT_ENV: &str = "EFFIGY_FIXTURE_WATCHDOG_ROOT";
 const WATCHDOG_OWNER_ENV: &str = "EFFIGY_FIXTURE_WATCHDOG_OWNER";
@@ -54,7 +74,7 @@ const WATCHDOG_HOLD_BUDGET: Duration = Duration::from_secs(30);
 pub(super) struct Member {
     pub(super) pid: u32,
     pub(super) boot: String,
-    pub(super) start: GatewayStartIdentity,
+    pub(super) start: ProcessStartIdentity,
 }
 
 /// A recorded generation: its leader's PID and identity, and the members of
@@ -63,7 +83,7 @@ pub(super) struct Member {
 pub(super) struct Record {
     pub(super) pid: u32,
     pub(super) boot: String,
-    pub(super) start: GatewayStartIdentity,
+    pub(super) start: ProcessStartIdentity,
     pub(super) members: Vec<Member>,
 }
 
@@ -71,7 +91,7 @@ pub(super) struct Record {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HelperIdentity {
     boot: String,
-    start: GatewayStartIdentity,
+    start: ProcessStartIdentity,
 }
 
 /// The watchdog's completion receipt: the owner it watched, its own PID and
@@ -116,12 +136,12 @@ fn group_members(table: &[(u32, u32)], pgid: u32) -> Vec<u32> {
         .collect()
 }
 
-fn live(pid: u32) -> Option<LiveProcessIdentity> {
+fn live(pid: u32) -> Option<ProcessIdentity> {
     read_live_process_identity(pid).ok()
 }
 
-fn holds(live: &LiveProcessIdentity, boot: &str, start: &GatewayStartIdentity) -> bool {
-    live.boot_identity == boot && live.start_identity == *start
+fn holds(live: &ProcessIdentity, boot: &str, start: &ProcessStartIdentity) -> bool {
+    live.boot.as_str() == boot && live.start == *start
 }
 
 /// Whether `record`'s leader still holds its recorded identity.
@@ -130,7 +150,7 @@ fn leader_holds(record: &Record) -> bool {
 }
 
 /// Whether a recorded process remains live or closure is still unresolved.
-fn holds_alive(pid: u32, boot: &str, start: &GatewayStartIdentity) -> bool {
+fn holds_alive(pid: u32, boot: &str, start: &ProcessStartIdentity) -> bool {
     recorded_liveness(
         read_live_process_identity(pid),
         effigy_kernel::ident::process_state(pid),
@@ -140,10 +160,10 @@ fn holds_alive(pid: u32, boot: &str, start: &GatewayStartIdentity) -> bool {
 }
 
 fn recorded_liveness(
-    identity: io::Result<LiveProcessIdentity>,
+    identity: io::Result<ProcessIdentity>,
     state: effigy_kernel::observe::Observed<effigy_kernel::ident::ProcessState>,
     boot: &str,
-    start: &GatewayStartIdentity,
+    start: &ProcessStartIdentity,
 ) -> bool {
     use effigy_kernel::{ident::ProcessState, observe::Observed};
     if identity.is_ok_and(|identity| !holds(&identity, boot, start)) {
@@ -167,7 +187,7 @@ fn recorded_identity_and_state_unknown_never_prove_closure() {
             )),
             Observed::Unknown(reason),
             "recorded-boot",
-            &GatewayStartIdentity::Linux { start_ticks: 1 },
+            &ProcessStartIdentity::LinuxTicks(1),
         ));
     }
 }
@@ -195,39 +215,37 @@ fn recorded_zombie_is_not_a_live_survivor() {
         thread::sleep(Duration::from_millis(10));
     }
     let zombie = is_zombie();
-    let alive = holds_alive(pid, &identity.boot_identity, &identity.start_identity);
+    let alive = holds_alive(pid, identity.boot.as_str(), &identity.start);
     child.wait().expect("reap owned zombie control");
     assert!(zombie, "the exited child must remain a zombie until reaped");
     assert!(!alive, "an unreaped child cannot be a live survivor");
 }
 
 /// Whether `process` began at or after the record's leader in the same boot.
-fn began_at_or_after(process: &LiveProcessIdentity, leader: &Record) -> bool {
-    if process.boot_identity != leader.boot {
+fn began_at_or_after(process: &ProcessIdentity, leader: &Record) -> bool {
+    if process.boot.as_str() != leader.boot {
         return false;
     }
-    match (&process.start_identity, &leader.start) {
+    match (&process.start, &leader.start) {
+        (ProcessStartIdentity::LinuxTicks(now), ProcessStartIdentity::LinuxTicks(then)) => {
+            now >= then
+        }
         (
-            GatewayStartIdentity::Linux { start_ticks: now },
-            GatewayStartIdentity::Linux { start_ticks: then },
-        ) => now >= then,
-        (
-            GatewayStartIdentity::Macos {
-                start_seconds: now_seconds,
-                start_microseconds: now_micros,
+            ProcessStartIdentity::MacOs {
+                seconds: now_seconds,
+                microseconds: now_micros,
             },
-            GatewayStartIdentity::Macos {
-                start_seconds: then_seconds,
-                start_microseconds: then_micros,
+            ProcessStartIdentity::MacOs {
+                seconds: then_seconds,
+                microseconds: then_micros,
             },
         ) => (now_seconds, now_micros) >= (then_seconds, then_micros),
         _ => false,
     }
 }
 
-/// Host custody in checkout journals, plus legacy listener and private gateway
-/// records. Reads state only.
-fn read_records(checkouts: &[PathBuf], gateway_root: &Path) -> Vec<Record> {
+/// Host custody in checkout journals plus fixture-owned process receipts.
+fn read_records(checkouts: &[PathBuf]) -> Vec<Record> {
     let mut found = Vec::new();
     for checkout in checkouts {
         if let Ok(runs) = super::host_lifecycle::runs(checkout) {
@@ -245,91 +263,45 @@ fn read_records(checkouts: &[PathBuf], gateway_root: &Path) -> Vec<Record> {
                         continue;
                     };
                     let identity = receipt.identity;
-                    let start = match identity.start {
-                        effigy_kernel::ident::ProcessStartIdentity::LinuxTicks(start_ticks) => {
-                            GatewayStartIdentity::Linux { start_ticks }
-                        }
-                        effigy_kernel::ident::ProcessStartIdentity::MacOs {
-                            seconds,
-                            microseconds,
-                        } => GatewayStartIdentity::Macos {
-                            start_seconds: seconds,
-                            start_microseconds: microseconds,
-                        },
-                    };
                     found.push(Record {
                         pid: identity.pid,
                         boot: identity.boot.as_str().to_owned(),
-                        start,
+                        start: identity.start,
                         members: Vec::new(),
                     });
                 }
             }
         }
-        identity_records(
-            &checkout.join(".effigy/runtime/host-processes"),
-            &mut found,
-            "child_",
-        );
+        collect_fixture_identities(&checkout.join(".effigy/runtime/host-processes"), &mut found);
     }
-    identity_records(gateway_root, &mut found, "");
     found
 }
 
-fn identity_records(dir: &Path, found: &mut Vec<Record>, prefix: &str) {
+fn collect_fixture_identities(dir: &Path, found: &mut Vec<Record>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    for path in entries.flatten().map(|entry| entry.path()) {
-        if path.is_dir() {
-            if path.file_name().is_some_and(|name| name == ".git") {
-                continue;
-            }
-            identity_records(&path, found, prefix);
-        } else {
-            let matches = if prefix.is_empty() {
-                path.file_name()
-                    .is_some_and(|name| name == "gateway.identity")
-            } else {
-                path.to_string_lossy().ends_with(".listener.json")
-            };
-            if !matches {
-                continue;
-            }
-            let Some(record) = fs::read_to_string(&path)
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() && entry.file_name() != ".git" && entry.file_name() != ".effigy" {
+            collect_fixture_identities(&entry.path(), found);
+        } else if kind.is_file() && entry.file_name() == FIXTURE_IDENTITY {
+            let Some(identity) = fs::read(entry.path())
                 .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|bytes| serde_json::from_slice::<ProcessIdentity>(&bytes).ok())
             else {
                 continue;
             };
-            push_record(
-                found,
-                record[format!("{prefix}pid")].as_u64(),
-                record[format!("{prefix}boot_identity")].as_str(),
-                record[format!("{prefix}start_identity")].clone(),
-            );
+            found.push(Record {
+                pid: identity.pid,
+                boot: identity.boot.as_str().to_owned(),
+                start: identity.start,
+                members: Vec::new(),
+            });
         }
     }
-}
-
-fn push_record(
-    found: &mut Vec<Record>,
-    pid: Option<u64>,
-    boot: Option<&str>,
-    start: serde_json::Value,
-) {
-    let (Some(pid), Some(boot)) = (pid, boot) else {
-        return;
-    };
-    let Ok(start) = serde_json::from_value::<GatewayStartIdentity>(start) else {
-        return;
-    };
-    found.push(Record {
-        pid: pid as u32,
-        boot: boot.to_owned(),
-        start,
-        members: Vec::new(),
-    });
 }
 
 /// The checkouts a fixture root holds: its direct subdirectories.
@@ -382,8 +354,8 @@ fn capture_members(record: &mut Record, table: &[(u32, u32)]) {
         if began_at_or_after(&process, record) {
             record.members.push(Member {
                 pid,
-                boot: process.boot_identity,
-                start: process.start_identity,
+                boot: process.boot.as_str().to_owned(),
+                start: process.start,
             });
         }
     }
@@ -401,15 +373,16 @@ fn capture_all(records: &mut [Record]) {
     }
 }
 
-/// The records under `checkouts` and `gateway_root`, with each group's members
-/// captured while its leader still holds its identity. Take this before a stop
-/// that may clear a listener's own record.
-pub(super) fn snapshot(checkouts: &[PathBuf], gateway_root: &Path) -> Vec<Record> {
-    let mut records = Vec::new();
-    for record in read_records(checkouts, gateway_root) {
-        merge(&mut records, record);
-    }
+/// Capture journaled checkout children before teardown clears their custody.
+pub(super) fn snapshot_checkouts(checkouts: &[PathBuf]) -> Vec<Record> {
+    let mut records = read_records(checkouts);
     capture_all(&mut records);
+    records
+}
+
+fn root_records(root: &Path) -> Vec<Record> {
+    let mut records = read_records(&checkouts_under(root));
+    collect_fixture_identities(root, &mut records);
     records
 }
 
@@ -417,10 +390,7 @@ pub(super) fn snapshot(checkouts: &[PathBuf], gateway_root: &Path) -> Vec<Record
 /// plus every identity the watchdog captured and recorded in the ledger.
 pub(super) fn snapshot_root(root: &Path) -> Vec<Record> {
     let mut records = Vec::new();
-    for record in read_records(&checkouts_under(root), root)
-        .into_iter()
-        .chain(read_ledger(root))
-    {
+    for record in root_records(root).into_iter().chain(read_ledger(root)) {
         merge(&mut records, record);
     }
     capture_all(&mut records);
@@ -478,8 +448,8 @@ fn own_identity() -> HelperIdentity {
     let live = read_live_process_identity(std::process::id())
         .expect("the watchdog's own identity for its exit receipt");
     HelperIdentity {
-        boot: live.boot_identity,
-        start: live.start_identity,
+        boot: live.boot.as_str().to_owned(),
+        start: live.start,
     }
 }
 
@@ -716,7 +686,7 @@ fn fixture_watchdog_helper() {
     let hold = std::env::var_os(WATCHDOG_HOLD_ENV).map(PathBuf::from);
     let mut known: Vec<Record> = Vec::new();
     while nix::sys::signal::kill(nix::unistd::Pid::from_raw(owner as i32), None).is_ok() {
-        for fresh in read_records(&checkouts_under(&root), &root) {
+        for fresh in root_records(&root) {
             merge(&mut known, fresh);
         }
         capture_all(&mut known);

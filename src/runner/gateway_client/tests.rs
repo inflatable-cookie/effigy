@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use super::desired::{
     checkout_is_gone, load_desired_routes, remove_desired_routes, tcp_bind_conflicts,
-    unbound_tcp_aliases, upsert_desired_routes, DesiredRoute,
+    unbound_tcp_aliases, upsert_desired_routes, AliasBind, DesiredRoute,
 };
 use super::paths::{host_config, private_paths, production_paths, HostOptions};
 use super::{
@@ -132,9 +132,10 @@ impl RunningHost {
                 .enable_all()
                 .build()
                 .expect("fixture host runtime");
-            let outcome = runtime.block_on(serve_host(config, None, async move {
-                let _ = stopped.await;
-            }));
+            let outcome =
+                runtime.block_on(serve_host(config, None, AliasBind::Ephemeral, async move {
+                    let _ = stopped.await;
+                }));
             assert_eq!(
                 outcome.expect("serve the private gateway"),
                 HostOutcome::Served,
@@ -386,7 +387,10 @@ fn a_legacy_record_reads_losslessly_and_rewrites_in_place() {
 
     // The record becomes a Barge route with Effigy's ownership, including the
     // checkout the host may later use to take the domain over.
-    let wanted = app.to_barge_route().expect("convert").expect("a route");
+    let wanted = app
+        .to_barge_route(AliasBind::Native)
+        .expect("convert")
+        .expect("a route");
     assert_eq!(wanted.name, "app.test");
     assert_eq!(wanted.upstream.as_deref(), Some("127.0.0.1:3000"));
     assert!(wanted.tls);
@@ -397,7 +401,10 @@ fn a_legacy_record_reads_losslessly_and_rewrites_in_place() {
         Some(Path::new("/work/app"))
     );
 
-    let wanted = mysql.to_barge_route().expect("convert").expect("a route");
+    let wanted = mysql
+        .to_barge_route(AliasBind::Native)
+        .expect("convert")
+        .expect("a route");
     assert_eq!(wanted.upstream, None);
     assert_eq!(
         wanted.tcp.expect("alias").bind,
@@ -661,13 +668,19 @@ fn an_unexportable_row_is_not_a_barge_route() {
         registered: "2026-12-05T00:00:00Z".to_owned(),
         extra: BTreeMap::new(),
     };
-    assert!(route.to_barge_route().expect("convert").is_none());
+    assert!(route
+        .to_barge_route(AliasBind::Native)
+        .expect("convert")
+        .is_none());
 
     let no_checkout = DesiredRoute {
         project: String::new(),
         ..route
     };
-    assert!(no_checkout.to_barge_route().expect("convert").is_none());
+    assert!(no_checkout
+        .to_barge_route(AliasBind::Native)
+        .expect("convert")
+        .is_none());
 }
 
 #[test]
@@ -840,7 +853,7 @@ fn reconciliation_registers_live_routes_and_records_every_skip() {
         let stored = load_desired_routes(home.path()).expect("read the desired routes");
         assert_eq!(stored.len(), desired.len());
 
-        let first = reconcile_desired_routes(&mut client, &stored)
+        let first = reconcile_desired_routes(&mut client, &stored, AliasBind::Ephemeral)
             .await
             .expect("reconcile the desired routes");
         assert_eq!(
@@ -903,7 +916,7 @@ fn reconciliation_registers_live_routes_and_records_every_skip() {
         assert!(!live.contains_key("invalid.test"));
 
         // A second pass changes nothing and re-registers nothing.
-        let second = reconcile_desired_routes(&mut client, &stored)
+        let second = reconcile_desired_routes(&mut client, &stored, AliasBind::Ephemeral)
             .await
             .expect("reconcile again");
         assert!(second.registered.is_empty(), "{second:?}");
@@ -951,7 +964,7 @@ fn a_reinstalled_host_gets_every_live_route_back() {
         let first = RunningHost::spawn(first_gateway.path()).ready().await;
         let mut client = first.connect().await;
         let stored = load_desired_routes(home.path()).expect("read the desired routes");
-        let report = reconcile_desired_routes(&mut client, &stored)
+        let report = reconcile_desired_routes(&mut client, &stored, AliasBind::Ephemeral)
             .await
             .expect("reconcile into the first host");
         assert_eq!(report.registered, vec!["api.test", "app.test"]);
@@ -1000,7 +1013,7 @@ fn a_removed_route_does_not_come_back_after_a_reinstall() {
         let first = RunningHost::spawn(first_gateway.path()).ready().await;
         let mut client = first.connect().await;
         let stored = load_desired_routes(home.path()).expect("read the desired routes");
-        let report = reconcile_desired_routes(&mut client, &stored)
+        let report = reconcile_desired_routes(&mut client, &stored, AliasBind::Ephemeral)
             .await
             .expect("reconcile into the first host");
         assert_eq!(report.registered, vec!["kept.test", "removed.test"]);
@@ -1015,7 +1028,7 @@ fn a_removed_route_does_not_come_back_after_a_reinstall() {
         let mut restarted = RunningHost::spawn(first_gateway.path()).ready().await;
         let mut client = restarted.connect().await;
         let stored = load_desired_routes(home.path()).expect("desired routes after down");
-        let report = reconcile_desired_routes(&mut client, &stored)
+        let report = reconcile_desired_routes(&mut client, &stored, AliasBind::Ephemeral)
             .await
             .expect("reconcile after restart");
         assert_eq!(report.withdrawn, vec!["removed.test"]);
@@ -1025,7 +1038,7 @@ fn a_removed_route_does_not_come_back_after_a_reinstall() {
         let second = RunningHost::spawn(second_gateway.path()).ready().await;
         let mut client = second.connect().await;
         let stored = load_desired_routes(home.path()).expect("read the desired routes");
-        let report = reconcile_desired_routes(&mut client, &stored)
+        let report = reconcile_desired_routes(&mut client, &stored, AliasBind::Ephemeral)
             .await
             .expect("reconcile into the reinstalled host");
         assert_eq!(report.registered, vec!["kept.test"]);
@@ -1061,7 +1074,7 @@ fn a_refused_route_does_not_stop_the_rest_of_the_pass() {
         upsert_desired_routes(home.path(), &desired).expect("write the desired routes");
         let stored = load_desired_routes(home.path()).expect("read the desired routes");
 
-        let report = reconcile_desired_routes(&mut client, &stored)
+        let report = reconcile_desired_routes(&mut client, &stored, AliasBind::Ephemeral)
             .await
             .expect("a refused row does not end the pass");
         assert_eq!(
@@ -1106,9 +1119,14 @@ fn a_running_host_is_never_taken_over_by_the_client() {
         let paths = private_paths(&state);
         let config = host_config(paths.clone(), Some(&state), HostOptions::default())
             .expect("private host configuration");
-        let outcome = serve_host(config, None, std::future::pending::<()>())
-            .await
-            .expect("elect the running host");
+        let outcome = serve_host(
+            config,
+            None,
+            AliasBind::Ephemeral,
+            std::future::pending::<()>(),
+        )
+        .await
+        .expect("elect the running host");
         assert_eq!(outcome, HostOutcome::AlreadyServing);
         drop(host);
         assert!(paths.state.exists());

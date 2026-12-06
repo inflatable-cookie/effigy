@@ -9,7 +9,6 @@ members = [
     "crates/effigy-changelog",
     "crates/effigy-catalog",
     "crates/effigy-exec",
-    "crates/effigy-gateway",
     "crates/effigy-process",
     "crates/effigy-ui",
     "crates/effigy-cli",
@@ -159,8 +158,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tempfile = "3"
 
 [dev-dependencies]
-effigy-gateway = { path = "crates/effigy-gateway" }
-
 effigy-json-schema = { path = "crates/effigy-json-schema" }
 effigy-test-support = { path = "crates/effigy-test-support" }
 # A settled-run proof asks the kernel whether a workload group still exists.

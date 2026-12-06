@@ -13,6 +13,7 @@ use tokio::signal::unix::{signal, SignalKind};
 
 use crate::runner::error::RunnerError;
 use crate::runner::gateway_client::{
+    desired::AliasBind,
     paths::{host_config, HostOptions},
     runtime, serve_host, GatewayClientError,
 };
@@ -25,6 +26,7 @@ const ENTRY: &str = "__gateway-run";
 pub fn run_internal_gateway(args: InternalGatewayArgs) -> Result<String, RunnerError> {
     let location = GatewayLocation::resolve(args.private.as_ref())?;
     super::refuse_fixture_mutation(location.is_private())?;
+    let alias_bind = AliasBind::from_private(location.is_private());
     let runtime = runtime()?;
     runtime.block_on(async {
         let mut config = host_config(
@@ -41,10 +43,7 @@ pub fn run_internal_gateway(args: InternalGatewayArgs) -> Result<String, RunnerE
         }
         let mut terminate = signal(SignalKind::terminate()).map_err(RunnerError::Cwd)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(RunnerError::Cwd)?;
-        if args.replace {
-            super::stop_effigy_host(&config.paths).await?;
-        }
-        serve_host(config, Some(location.home), async {
+        serve_host(config, Some(location.home), alias_bind, async {
             tokio::select! {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}

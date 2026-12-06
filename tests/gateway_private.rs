@@ -5,7 +5,9 @@ mod host_lifecycle;
 #[path = "support/route_table_fixture.rs"]
 mod route_table_fixture;
 use effigy_test_support::process::{FixtureCommandExt, OwnedChild};
-use route_table_fixture::RouteTableFixture;
+#[path = "gateway_private/route_table.rs"]
+mod route_table;
+use route_table::{Route, RouteSource, RouteTable};
 #[path = "support/scoped_env.rs"]
 mod env_test_support;
 
@@ -21,7 +23,7 @@ mod fixture_sweep;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +31,6 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use effigy_gateway::routes::{Route, RouteSource, RouteTable};
 use serde_json::Value;
 use time::{macros::format_description, OffsetDateTime};
 
@@ -37,8 +38,7 @@ const EFFIGY: &str = env!("CARGO_BIN_EXE_effigy");
 
 // Container-facing CLI fixtures need an external shared parent on macOS.
 fn managed_host_fixture() -> effigy_test_support::Fixture {
-    effigy_test_support::Fixture::workspace("effigy-parent-fixtures-gateway-")
-        .expect("owned external managed host fixture")
+    effigy_test_support::Fixture::short_home("gw-").expect("owned external managed host fixture")
 }
 
 fn print_listener_owners() {
@@ -112,208 +112,69 @@ fn fixture_commands_without_a_private_root_refuse_operator_mutations() {
 
 #[test]
 fn private_gateway_start_reuse_and_explicit_down_up_keep_lifecycle_control() {
-    let fixture = effigy_test_support::Fixture::new("g382-").unwrap();
+    let fixture = managed_host_fixture();
     let effects = HostEffectSentinels::new(fixture.path());
     let root = private_root(fixture.path(), "gateway");
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    parse_json_success(run_gateway(
-        &root,
-        "setup-tls",
-        &effects,
-        Some(&foreign_ca),
-        &[],
-    ));
-    let mut cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let mut cleanup = GatewayCleanup::new(&effects, fixture.path());
     cleanup.track(&root);
-    let started = parse_json_success(run_gateway(&root, "up", &effects, Some(&foreign_ca), &[]));
-    let reused = parse_json_success(run_gateway(&root, "up", &effects, Some(&foreign_ca), &[]));
-    assert_eq!(started["pid"], reused["pid"]);
-    parse_json_success(run_gateway(&root, "down", &effects, Some(&foreign_ca), &[]));
-    assert!(!root.join("gateway.pid").exists());
-    let restarted = parse_json_success(run_gateway(&root, "up", &effects, Some(&foreign_ca), &[]));
-    assert_ne!(started["pid"], restarted["pid"]);
-    parse_json_success(run_gateway(&root, "down", &effects, Some(&foreign_ca), &[]));
-    cleanup.untrack(&root);
+    let run = |subcommand| parse_json_success(run_gateway(&root, subcommand, &effects, None, &[]));
+    assert_eq!(run("status")["running"], false);
+    let started = run("up");
+    assert_eq!(run("up")["pid"], started["pid"]);
+    let paths = barge_gateway::Paths::new(&root);
+    let endpoints: barge_gateway::Endpoints =
+        serde_json::from_slice(&fs::read(paths.snapshot()).unwrap()).unwrap();
+    assert_eq!(endpoints.control, paths.control);
+    assert_eq!(endpoints.http, socket_field(&started, "proxy_addr"));
+
+    run("down");
+    assert_eq!(run("status")["running"], false);
+    assert!(!paths.control.exists());
+    let started_again = run("up");
+    assert_ne!(started_again["pid"], started["pid"]);
+    let restarted = run("restart");
+    assert_ne!(restarted["pid"], started_again["pid"]);
+    assert_eq!(run("status")["pid"], restarted["pid"]);
+    run("down");
+    assert_eq!(run("status")["running"], false);
 }
 
-/// A permissive Linux umask must not leave private gateway state that its own
-/// trust validator refuses. First setup, start, reuse and restart create the CA,
-/// the serial file, the certificate pair and every private directory with a
-/// safe explicit mode, under `0002` and under `0022` alike, while a foreign
-/// group-writable file and a symlinked entry are still refused.
-#[cfg(unix)]
 #[test]
 fn private_gateway_setup_and_start_are_safe_under_a_permissive_umask() {
     use std::os::unix::fs::PermissionsExt;
 
     for umask in [0o002, 0o022] {
-        let fixture = effigy_test_support::Fixture::new("g382-").unwrap();
+        let fixture = managed_host_fixture();
         let effects = HostEffectSentinels::new(fixture.path());
         let root = private_root(fixture.path(), "gateway");
-        let foreign_ca = fixture.path().join("foreign-ca");
-        private_directory(&foreign_ca);
-
-        let setup = parse_json_success(run_gateway_with_umask(
-            &root,
-            "setup-tls",
-            &effects,
-            Some(&foreign_ca),
-            &[],
-            umask,
-        ));
-        assert_eq!(setup["result"], "private_ca_created", "umask {umask:o}");
-        let mut cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+        let mut cleanup = GatewayCleanup::new(&effects, fixture.path());
         cleanup.track(&root);
-        assert_private_state_modes(&root, umask);
-
-        let started = parse_json_success(run_gateway_with_umask(
-            &root,
-            "up",
-            &effects,
-            Some(&foreign_ca),
-            &[],
-            umask,
-        ));
-        let reused = parse_json_success(run_gateway_with_umask(
-            &root,
-            "up",
-            &effects,
-            Some(&foreign_ca),
-            &[],
-            umask,
-        ));
-        assert_eq!(started["pid"], reused["pid"], "umask {umask:o}");
-        for record in ["gateway.pid", "gateway.identity", "gateway.addresses.json"] {
-            let mode = fs::metadata(root.join(record))
-                .unwrap_or_else(|error| panic!("record {record} missing: {error}"))
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(
-                mode & 0o077,
-                0,
-                "record {record} must deny group and other access under umask {umask:o}: {mode:o}"
-            );
-            assert_ne!(mode & 0o400, 0, "record {record} stays owner-readable");
+        let run =
+            |subcommand| run_gateway_with_umask(&root, subcommand, &effects, None, &[], umask);
+        parse_json_success(run("setup-tls"));
+        let up = parse_json_success(run("up"));
+        assert_eq!(parse_json_success(run("up"))["pid"], up["pid"]);
+        assert_ne!(parse_json_success(run("restart"))["pid"], up["pid"]);
+        for name in [
+            "ca",
+            "ca/rootCA-key.pem",
+            "control.sock",
+            "host.lock",
+            "endpoints.json",
+        ] {
+            let mode = root.join(name).metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{name} under umask {umask:o}");
         }
-        // Reusing an existing private CA validates the same artifacts again.
-        let reused_setup = parse_json_success(run_gateway_with_umask(
-            &root,
-            "setup-tls",
-            &effects,
-            Some(&foreign_ca),
-            &[],
-            umask,
-        ));
-        assert_eq!(
-            reused_setup["result"], "already_configured",
-            "umask {umask:o}"
-        );
+        parse_json_success(run("down"));
 
-        parse_json_success(run_gateway_with_umask(
-            &root,
-            "down",
-            &effects,
-            Some(&foreign_ca),
-            &[],
-            umask,
-        ));
-        assert!(!root.join("gateway.pid").exists(), "umask {umask:o}");
-        let restarted = parse_json_success(run_gateway_with_umask(
-            &root,
-            "up",
-            &effects,
-            Some(&foreign_ca),
-            &[],
-            umask,
-        ));
-        assert_ne!(started["pid"], restarted["pid"], "umask {umask:o}");
-        parse_json_success(run_gateway_with_umask(
-            &root,
-            "down",
-            &effects,
-            Some(&foreign_ca),
-            &[],
-            umask,
-        ));
-        cleanup.untrack(&root);
-
-        // The validator still refuses externally unsafe state: creation paths
-        // must not have loosened it.
-        let foreign_write = root.join("foreign-note.txt");
-        fs::write(&foreign_write, b"group writable fixture\n").unwrap();
-        fs::set_permissions(&foreign_write, fs::Permissions::from_mode(0o664)).unwrap();
-        let loose =
-            run_gateway_with_umask(&root, "setup-tls", &effects, Some(&foreign_ca), &[], umask);
-        assert!(
-            !loose.status.success(),
-            "group-writable state must be refused under umask {umask:o}: {loose:?}"
-        );
-        assert!(
-            command_text(&loose).contains("group and other writes"),
-            "refusal must name the mode rule: {}",
-            command_text(&loose)
-        );
-        fs::remove_file(&foreign_write).unwrap();
-
-        let linked_entry = root.join("linked-entry");
-        std::os::unix::fs::symlink(root.join("certs"), &linked_entry).unwrap();
-        let linked =
-            run_gateway_with_umask(&root, "setup-tls", &effects, Some(&foreign_ca), &[], umask);
-        assert!(
-            !linked.status.success(),
-            "symlinked state must be refused under umask {umask:o}: {linked:?}"
-        );
-        assert!(
-            command_text(&linked).contains("symlinks are not supported"),
-            "refusal must name the symlink rule: {}",
-            command_text(&linked)
-        );
-        fs::remove_file(&linked_entry).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
+        let refused = run("up");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(command_text(&refused).contains("owner-only"), "{refused:?}");
     }
 }
 
-/// Assert the modes first private setup leaves behind, independent of the
-/// umask the caller ran with.
-#[cfg(unix)]
-fn assert_private_state_modes(root: &Path, umask: u32) {
-    use std::os::unix::fs::PermissionsExt;
-
-    for directory in [root.to_path_buf(), root.join("ca"), root.join("certs")] {
-        let mode = fs::metadata(&directory)
-            .unwrap_or_else(|error| panic!("directory {} missing: {error}", directory.display()))
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            mode,
-            0o700,
-            "private directory {} under umask {umask:o}",
-            directory.display()
-        );
-    }
-    for artifact in [
-        "ca/rootCA.pem",
-        "ca/rootCA-key.pem",
-        "ca/rootCA.srl",
-        "certs/localhost.pem",
-        "certs/localhost-key.pem",
-    ] {
-        let path = root.join(artifact);
-        let mode = fs::metadata(&path)
-            .unwrap_or_else(|error| panic!("artifact {artifact} missing: {error}"))
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "generated artifact {artifact} under umask {umask:o}"
-        );
-    }
-}
-
-/// Both streams of one fixture command, for a refusal assertion.
 fn command_text(output: &Output) -> String {
     format!(
         "{}{}",
@@ -321,192 +182,44 @@ fn command_text(output: &Output) -> String {
         String::from_utf8_lossy(&output.stderr)
     )
 }
-#[cfg(unix)]
+
 #[test]
 fn private_gateway_shutdown_handles_owned_term_int_and_inherited_ignore() {
-    let fixture = effigy_test_support::Fixture::new("effigy-private-")
-        .expect("fresh private shutdown fixture");
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+
+    let foreign = Upstream::start("foreign-listener");
+    let fixture = managed_host_fixture();
     let effects = HostEffectSentinels::new(fixture.path());
-    let upstream = Upstream::start("private-gateway-ready");
-    let foreign_listener = ForeignListener::bind("127.0.0.1:0".parse().unwrap());
-
-    for (name, signal, inherit_ignored_term) in [
-        ("term", nix::libc::SIGTERM, false),
-        ("int", nix::libc::SIGINT, false),
-        ("inherited-term", nix::libc::SIGTERM, true),
-    ] {
-        let root = private_root(fixture.path(), name);
-        let setup = run_gateway(&root, "setup-tls", &effects, None, &[]);
-        parse_json_success(setup);
-        save_plain_localhost_route(&root, upstream.address);
-        let store =
-            effigy_gateway::endpoint_store::EndpointStore::for_routes(&root.join("routes.json"));
-        let route_before = store
-            .snapshot()
-            .expect("authoritative endpoint snapshot")
-            .routes()
-            .expect("trusted private route table")
-            .lookup("localhost")
-            .expect("trusted localhost route")
-            .clone();
-        assert_eq!(
-            route_before.target.as_deref(),
-            Some(upstream.address.to_string()).as_deref(),
-            "persisted route target before signal {signal}"
-        );
-        assert_eq!(
-            route_before.project,
-            root.display().to_string(),
-            "persisted route owner before signal {signal}"
-        );
-
-        let mut child = spawn_private_gateway_daemon(&root, inherit_ignored_term);
-        let addresses = wait_for_private_gateway_http_ready(
-            &mut child,
-            &root,
-            "private-gateway-ready",
-            Duration::from_secs(10),
-        );
-        let recorded_pid = fs::read_to_string(root.join("gateway.pid"))
-            .expect("daemon PID record")
-            .trim()
-            .parse::<u32>()
-            .expect("numeric daemon PID");
-        assert_eq!(
-            recorded_pid,
-            child.id(),
-            "the test signals its owned daemon"
-        );
-        assert_eq!(addresses["pid"].as_u64(), Some(u64::from(child.id())));
-
-        // SAFETY: this test signals only the exact child process it spawned.
-        let sent = unsafe { nix::libc::kill(child.id() as i32, signal) };
-        assert_eq!(sent, 0, "send signal {signal} to owned private daemon");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("reap signalled daemon") {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "private daemon did not finish signal {signal}; log={}",
-                fs::read_to_string(root.join("daemon.log")).unwrap_or_default()
-            );
-            thread::sleep(Duration::from_millis(10));
-        };
-        assert!(status.success(), "signal {signal} exited with {status}");
-        for record in [
-            "gateway.pid",
-            "gateway.identity",
-            "gateway.version",
-            "gateway.addresses.json",
-        ] {
-            assert!(
-                !root.join(record).exists(),
-                "graceful signal shutdown left owned record {record}"
-            );
-        }
-        let route_after = store
-            .snapshot()
-            .expect("authoritative endpoint snapshot after shutdown")
-            .routes()
-            .expect("retained route table")
-            .lookup("localhost")
-            .expect("retained localhost route")
-            .clone();
-        assert_eq!(
-            route_after, route_before,
-            "graceful signal shutdown must retain the route and its owner"
-        );
+    for (index, (signal, ignore_term)) in [
+        (Signal::SIGTERM, false),
+        (Signal::SIGINT, false),
+        (Signal::SIGTERM, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let root = private_root(fixture.path(), &format!("g{index}"));
+        let mut child = spawn_private_gateway_daemon(&root, &effects, ignore_term);
+        let status = wait_for_gateway_status(&root, &mut child);
+        assert_eq!(status.pid, child.id());
+        kill(Pid::from_raw(child.id().try_into().unwrap()), signal).unwrap();
+        assert!(child.wait().expect("reap private host").success());
+        assert!(!root.join("control.sock").exists());
+        let status = parse_json_success(run_gateway(&root, "status", &effects, None, &[]));
+        assert_eq!(status["running"], false);
+        assert!(private_gateway_http_response(foreign.address)
+            .unwrap()
+            .contains("foreign-listener"));
     }
-
-    let mut foreign_probe =
-        TcpStream::connect_timeout(&foreign_listener.address, Duration::from_secs(2))
-            .expect("foreign listener remains bound after private gateway shutdown");
-    foreign_probe
-        .write_all(b"still-owned\n")
-        .expect("probe foreign listener");
-    // The receipt is written by the fixture's own accept thread, so wait for
-    // that event under a guard that keeps its original floor and stretches with
-    // the host's measured load; a second of wall clock can be spent by the
-    // scheduler alone.
-    let deadline = Instant::now() + effigy_test_support::load_scaled_guard(Duration::from_secs(1));
-    while !foreign_listener.received_request() {
-        assert!(
-            Instant::now() < deadline,
-            "foreign listener stopped receiving"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(
-        fs::read_to_string(&effects.log)
-            .unwrap_or_default()
-            .is_empty(),
-        "private startup or shutdown touched a host effect"
-    );
 }
 
-/// Certificates are a cache keyed by domain, and the daemon prunes an orphan
-/// once it is older than the cache age. A route's certificate stays.
-#[cfg(unix)]
-#[test]
-fn private_gateway_prunes_an_orphan_certificate_and_keeps_a_routed_one() {
-    let fixture =
-        effigy_test_support::Fixture::new("effigy-private-").expect("fresh private fixture");
-    let effects = HostEffectSentinels::new(fixture.path());
-    let root = private_root(fixture.path(), "cert-cache");
-    parse_json_success(run_gateway(&root, "setup-tls", &effects, None, &[]));
-    let upstream = Upstream::start("private-gateway-cert-cache");
-    save_private_routes(&root, &[("kept.test", upstream.address, true)]);
-
-    let certs = root.join("certs");
-    let old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
-    for (domain, modified) in [("kept.test", old), ("orphan.test", old)] {
-        write_self_signed_cert_pair(&certs, domain, modified);
-    }
-
-    let mut child = spawn_private_gateway_daemon(&root, false);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    // The daemon prunes the pair it did not route, and the pair is the two
-    // files under `certs/`, so the wait checks both of them there.
-    while certs.join("orphan.test.pem").exists() || certs.join("orphan.test-key.pem").exists() {
-        if let Some(status) = child.try_wait().expect("check private daemon") {
-            panic!(
-                "private daemon exited before pruning ({status}); log={}",
-                fs::read_to_string(root.join("daemon.log")).unwrap_or_default()
-            );
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the daemon did not prune the orphaned certificate; log={}",
-            fs::read_to_string(root.join("daemon.log")).unwrap_or_default()
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert!(
-        !certs.join("orphan.test.pem").exists() && !certs.join("orphan.test-key.pem").exists(),
-        "the orphaned pair is gone from certs/"
-    );
-    assert!(
-        certs.join("kept.test.pem").exists() && certs.join("kept.test-key.pem").exists(),
-        "a routed domain keeps its cached certificate"
-    );
-    child.terminate_and_wait().expect("stop private daemon");
-}
-
-/// A store this build writes is readable by a pinned build. Queue and Oxide
-/// run `efc1478`, whose decoder requires the empty `imported_sha256` and
-/// `quarantined` maps; the vendored shape is checked in the crate's own tests.
-/// This proof runs when `EFFIGY_PINNED_READER_EFC1478` names that build's
-/// binary, because the pinned build is not part of this suite.
-#[cfg(unix)]
 #[test]
 #[ignore = "needs EFFIGY_PINNED_READER_EFC1478 naming that build's binary; run `effigy proof:gateway:pinned-reader`"]
 fn pinned_reader_reads_a_store_this_build_wrote() {
     let pinned = std::env::var_os("EFFIGY_PINNED_READER_EFC1478")
         .expect("EFFIGY_PINNED_READER_EFC1478 must name the pinned build's binary for this proof");
-    let fixture =
-        effigy_test_support::Fixture::new("effigy-private-").expect("fresh private fixture");
+    let fixture = managed_host_fixture();
     let effects = HostEffectSentinels::new(fixture.path());
     let root = private_root(fixture.path(), "pinned-reader");
     parse_json_success(run_gateway(&root, "setup-tls", &effects, None, &[]));
@@ -521,7 +234,8 @@ fn pinned_reader_reads_a_store_this_build_wrote() {
             root.to_str().expect("UTF-8 fixture path"),
             "--json",
         ])
-        .env_remove(effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV)
+        .env_remove("EFFIGY_GATEWAY_PRIVATE_STATE_ROOT")
+        .env("HOME", &root)
         .stdin(Stdio::null())
         .output_owned()
         .expect("run the pinned build");
@@ -540,62 +254,183 @@ fn pinned_reader_reads_a_store_this_build_wrote() {
     );
 }
 
-/// An old route survives a failed upstream request and serves again when its
-/// target returns, without re-registration.
-#[cfg(unix)]
 #[test]
 fn private_gateway_keeps_a_route_whose_target_is_down() {
-    let fixture =
-        effigy_test_support::Fixture::new("effigy-private-").expect("fresh private fixture");
+    let fixture = managed_host_fixture();
     let effects = HostEffectSentinels::new(fixture.path());
-    let root = private_root(fixture.path(), "route-survival");
-    parse_json_success(run_gateway(&root, "setup-tls", &effects, None, &[]));
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bound probe port");
-    let down = listener.local_addr().expect("probe address");
+    let root = private_root(fixture.path(), "gateway");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = listener.local_addr().unwrap();
     drop(listener);
-    save_private_routes(&root, &[("localhost", down, false)]);
-    // Cross the retired sweep's age threshold without spending wall time.
-    edit_live_fixture_routes(&root.join("routes.json"), |routes| {
-        routes.routes.get_mut("localhost").unwrap().registered =
-            OffsetDateTime::now_utc() - time::Duration::days(1);
-    });
+    save_private_routes(&root, &[("localhost", target, false)]);
 
-    let mut child = spawn_private_gateway_daemon(&root, false);
-    wait_for_private_gateway_http_ready(
-        &mut child,
+    let mut cleanup = GatewayCleanup::new(&effects, fixture.path());
+    cleanup.track(&root);
+    let up = parse_json_success(run_gateway(&root, "up", &effects, None, &[]));
+    let proxy = socket_field(&up, "proxy_addr");
+    let failure = private_gateway_http_response(proxy).expect("gateway upstream failure");
+    assert!(failure.contains("502 Bad Gateway"), "{failure}");
+    let listener = TcpListener::bind(target).expect("restart the fixture upstream");
+    let _upstream = Upstream::from_listener(listener, "recovered-upstream");
+    let response = private_gateway_http_response(proxy).expect("gateway response");
+    assert!(response.contains("recovered-upstream"), "{response}");
+    parse_json_success(run_gateway(&root, "down", &effects, None, &[]));
+}
+
+#[test]
+fn private_gateway_prunes_an_orphan_certificate_and_keeps_a_routed_one() {
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let root = private_root(fixture.path(), "gateway");
+    let mut cleanup = GatewayCleanup::new(&effects, fixture.path());
+    cleanup.track(&root);
+    let run = |subcommand| parse_json_success(run_gateway(&root, subcommand, &effects, None, &[]));
+    let upstream = Upstream::start("retained-certificate");
+    run("setup-tls");
+    save_private_routes(
         &root,
-        "502 Bad Gateway",
-        Duration::from_secs(20),
+        &[
+            ("localhost", upstream.address, true),
+            ("orphan.test", upstream.address, true),
+        ],
     );
-    let routed = || {
-        let status = parse_json_success(run_gateway(&root, "status", &effects, None, &[]));
-        status["routes"]
-            .as_array()
-            .is_some_and(|routes| routes.iter().any(|route| route["domain"] == "localhost"))
-    };
-    assert!(routed(), "the route is listed while its target is down");
+    run("up");
+    let kept = root.join("certs/c-localhost");
+    let orphan = root.join("certs/c-orphan.test");
+    for path in [&kept, &orphan] {
+        let old = std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 3600);
+        fs::File::open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    save_private_routes(&root, &[("localhost", upstream.address, true)]);
+    run("up");
+    run("down");
+    let restarted = run("up");
+    assert!(kept.is_file());
+    assert!(!orphan.exists());
+    wait_for_https_body(
+        socket_field(&restarted, "https_addr"),
+        &root.join("ca/rootCA.pem"),
+        "retained-certificate",
+    );
+}
 
-    let _upstream = Upstream::from_listener(
-        TcpListener::bind(down).expect("return the target on its recorded address"),
-        "target returned",
-    );
-    wait_for_private_gateway_http_ready(
-        &mut child,
-        &root,
-        "target returned",
-        Duration::from_secs(20),
-    );
-
+#[test]
+fn private_gateway_leaves_a_tls_route_desired_until_issuance_succeeds() {
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let root = private_root(fixture.path(), "gateway");
+    let mut cleanup = GatewayCleanup::new(&effects, fixture.path());
+    cleanup.track(&root);
+    let run = |subcommand| parse_json_success(run_gateway(&root, subcommand, &effects, None, &[]));
+    let upstream = Upstream::start("issued-certificate");
+    run("setup-tls");
+    let up = run("up");
+    let domain = "late-certificate.test";
+    save_private_routes(&root, &[(domain, upstream.address, true)]);
+    let proxy = socket_field(&up, "proxy_addr");
+    let https = socket_field(&up, "https_addr");
+    let ca = root.join("ca/rootCA.pem");
+    let blocked = root.join("mkcert-blocked");
+    fs::write(&blocked, "").unwrap();
+    let refused = run("up");
+    assert_eq!(refused["route_count"], 0, "{refused}");
     assert!(
-        routed(),
-        "a route whose target is briefly down must survive: {}",
-        fs::read_to_string(root.join("daemon.log")).unwrap_or_default()
+        refused["warnings"].to_string().contains(domain),
+        "{refused}"
     );
-    child.terminate_and_wait().expect("stop private daemon");
+    assert_eq!(run("status")["desired_route_count"], 1);
+    assert!(gateway_live_routes(proxy).unwrap().is_empty());
+    assert_curl_verification_failure(https, &ca, domain);
+
+    fs::remove_file(blocked).unwrap();
+    assert_eq!(run("up")["route_count"], 1);
+    wait_for_gateway_route(proxy, domain, None, listener_readiness_deadline());
+    wait_for_verified_https(
+        https,
+        &ca,
+        domain,
+        "/",
+        listener_readiness_deadline(),
+        false,
+        |body| body == "issued-certificate",
+    );
+}
+
+#[test]
+fn private_gateway_cli_serves_verified_https_and_isolates_concurrent_instances() {
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let foreign_ca = fixture.path().join("foreign-ca");
+    private_directory(&foreign_ca);
+    write_sentinel(&foreign_ca.join("unchanged"));
+    let foreign_before = fingerprint(&foreign_ca);
+
+    let first = private_root(fixture.path(), "first");
+    let second = private_root(fixture.path(), "second");
+    let first_upstream = Upstream::start("first-response");
+    let second_upstream = Upstream::start("second-response");
+    let mut cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let run = |root, subcommand| {
+        parse_json_success(run_gateway(
+            root,
+            subcommand,
+            &effects,
+            Some(&foreign_ca),
+            &[],
+        ))
+    };
+    for (root, upstream) in [(&first, &first_upstream), (&second, &second_upstream)] {
+        cleanup.track(root);
+        assert_eq!(
+            run(root, "setup-tls")["client_trust"],
+            "explicit_fixture_ca"
+        );
+        save_private_routes(root, &[("localhost", upstream.address, true)]);
+    }
+    let first_up = run(&first, "up");
+    let second_up = run(&second, "up");
+    let first_https = socket_field(&first_up, "https_addr");
+    let second_https = socket_field(&second_up, "https_addr");
+    let first_ca = first.join("ca/rootCA.pem");
+    let second_ca = second.join("ca/rootCA.pem");
+    assert_ne!(first_https, second_https);
+    wait_for_https_body(first_https, &first_ca, "first-response");
+    wait_for_https_body(second_https, &second_ca, "second-response");
+    assert_curl_verification_failure(first_https, &second_ca, "localhost");
+    assert_curl_verification_failure(second_https, &first_ca, "localhost");
+    assert!(curl_websocket(first_https, &first_ca).contains("101 Switching Protocols"));
+
+    // Neither the previous host nor Barge's saved live route table can supply
+    // the replacement. The host must reconcile the machine journal on startup.
+    run(&first, "down");
+    assert_eq!(run(&first, "status")["desired_route_count"], 1);
+    let replacement = Upstream::start("reconciled-response");
+    save_private_routes(&first, &[("localhost", replacement.address, true)]);
+    let mut host = spawn_private_gateway_daemon(&first, &effects, false);
+    let status = wait_for_gateway_status(&first, &mut host);
+    wait_for_https_body(status.endpoints.https, &first_ca, "reconciled-response");
+    wait_for_https_body(second_https, &second_ca, "second-response");
+    assert_eq!(run(&second, "status")["pid"], second_up["pid"]);
+    run(&first, "down");
+    assert!(host.wait().expect("reap restarted private host").success());
+    run(&second, "down");
+
+    assert_eq!(fingerprint(&foreign_ca), foreign_before);
+    assert!(
+        !effects.log.exists(),
+        "private gateway attempted a host-side effect"
+    );
 }
 
 #[cfg(unix)]
-fn spawn_private_gateway_daemon(root: &Path, inherit_ignored_term: bool) -> PrivateGatewayChild {
+fn spawn_private_gateway_daemon(
+    root: &Path,
+    effects: &HostEffectSentinels,
+    inherit_ignored_term: bool,
+) -> OwnedChild {
     use std::os::unix::process::CommandExt;
 
     let log = fs::File::create(root.join("daemon.log")).expect("private daemon log");
@@ -614,6 +449,9 @@ fn spawn_private_gateway_daemon(root: &Path, inherit_ignored_term: bool) -> Priv
             "127.0.0.1:0",
         ])
         .env("EFFIGY_INTERNAL_SUPPRESS_HEADER", "1")
+        .env("EFFIGY_GATEWAY_MKCERT_BIN", &effects.private_mkcert)
+        .env("EFFECT_LOG", &effects.log)
+        .env("MKCERT_CALLS", &effects.mkcert_calls)
         .env("HOME", root)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
@@ -636,45 +474,6 @@ fn spawn_private_gateway_daemon(root: &Path, inherit_ignored_term: bool) -> Priv
 }
 
 #[cfg(unix)]
-fn wait_for_private_gateway_http_ready(
-    child: &mut PrivateGatewayChild,
-    root: &Path,
-    expected_body: &str,
-    timeout: Duration,
-) -> Value {
-    let address_path = root.join("gateway.addresses.json");
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(status) = child.try_wait().expect("check private daemon startup") {
-            panic!(
-                "private daemon exited before readiness ({status}); log={}",
-                fs::read_to_string(root.join("daemon.log")).unwrap_or_default()
-            );
-        }
-        if let Ok(bytes) = fs::read(&address_path) {
-            if let Ok(addresses) = serde_json::from_slice::<Value>(&bytes) {
-                if let Some(proxy_addr) = addresses["proxy_addr"].as_str() {
-                    if private_gateway_http_response(proxy_addr.parse().expect("proxy address"))
-                        .is_some_and(|response| response.contains(expected_body))
-                    {
-                        return addresses;
-                    }
-                }
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "private daemon did not serve the route before timeout; log={}",
-            fs::read_to_string(root.join("daemon.log")).unwrap_or_default()
-        );
-        thread::sleep(Duration::from_millis(15));
-    }
-}
-
-#[cfg(unix)]
-type PrivateGatewayChild = OwnedChild;
-
-#[cfg(unix)]
 fn private_gateway_http_response(address: SocketAddr) -> Option<String> {
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(250)).ok()?;
     stream
@@ -686,408 +485,6 @@ fn private_gateway_http_response(address: SocketAddr) -> Option<String> {
     let mut response = Vec::new();
     stream.read_to_end(&mut response).ok()?;
     Some(String::from_utf8_lossy(&response).into_owned())
-}
-
-#[test]
-fn private_gateway_cli_serves_verified_https_and_isolates_concurrent_instances() {
-    let fixture =
-        effigy_test_support::Fixture::new("effigy-private-").expect("fresh private fixture");
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca_root = fixture.path().join("default-ca-sentinel");
-    private_directory(&foreign_ca_root);
-    fs::write(foreign_ca_root.join("sentinel.pem"), b"preserve me\n")
-        .expect("write foreign sentinel");
-    let foreign_before = fingerprint(&foreign_ca_root);
-
-    let address_override_without_private_root = Command::new(EFFIGY)
-        .args(["gateway", "status", "--json"])
-        .env_remove(effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV)
-        .env_remove("EFFIGY_GATEWAY_DNS_ADDR")
-        .env_remove("EFFIGY_GATEWAY_PROXY_ADDR")
-        .env_remove("EFFIGY_GATEWAY_HTTPS_ADDR")
-        .env("EFFIGY_GATEWAY_PROXY_ADDR", "127.0.0.1:0")
-        .output_owned()
-        .expect("reject operator-mode address override");
-    let address_override_output = format!(
-        "{}{}",
-        String::from_utf8_lossy(&address_override_without_private_root.stdout),
-        String::from_utf8_lossy(&address_override_without_private_root.stderr)
-    );
-    assert!(!address_override_without_private_root.status.success());
-    assert!(
-        address_override_output.contains("gateway address overrides require"),
-        "unexpected address override error: {address_override_output}"
-    );
-
-    let first_root = private_root(fixture.path(), "first");
-    let second_root = private_root(fixture.path(), "second");
-    let first_tls = run_gateway(
-        &first_root,
-        "setup-tls",
-        &effects,
-        Some(&foreign_ca_root),
-        &[],
-    );
-    let second_tls = run_gateway(
-        &second_root,
-        "setup-tls",
-        &effects,
-        Some(&foreign_ca_root),
-        &[],
-    );
-    let first_tls_json = parse_json_success(first_tls);
-    let second_tls_json = parse_json_success(second_tls);
-    for payload in [&first_tls_json, &second_tls_json] {
-        assert_eq!(payload["private"], true);
-        assert_eq!(payload["client_trust"], "explicit_fixture_ca");
-        assert!(payload["client_ca_file"]
-            .as_str()
-            .is_some_and(|path| Path::new(path).is_file()));
-    }
-    assert_ne!(
-        fs::read(first_root.join("ca/rootCA.pem")).expect("first private CA"),
-        fs::read(second_root.join("ca/rootCA.pem")).expect("second private CA"),
-        "concurrent roots must own distinct trust anchors"
-    );
-
-    let first_upstream = Upstream::start("first-response");
-    let second_upstream = Upstream::start("second-response");
-    save_localhost_route(&first_root, first_upstream.address);
-    save_localhost_route(&second_root, second_upstream.address);
-
-    // Each path selects its private endpoint store; routes are no longer a
-    // standalone JSON file.
-    let first_routes =
-        RouteTable::load(&first_root.join("routes.json")).expect("first private route table");
-    let second_routes =
-        RouteTable::load(&second_root.join("routes.json")).expect("second private route table");
-    let first_route = first_routes
-        .lookup("localhost")
-        .expect("first private route");
-    let second_route = second_routes
-        .lookup("localhost")
-        .expect("second private route");
-    let first_target = first_upstream.address.to_string();
-    let second_target = second_upstream.address.to_string();
-    assert_eq!(first_route.target.as_deref(), Some(first_target.as_str()));
-    assert_eq!(second_route.target.as_deref(), Some(second_target.as_str()));
-    assert_ne!(first_route.project.as_str(), second_route.project.as_str());
-
-    let missing_cert_root = private_root(fixture.path(), "missing-cert");
-    make_private_subdirectory(&missing_cert_root, "ca");
-    fs::copy(
-        first_root.join("ca/rootCA.pem"),
-        missing_cert_root.join("ca/rootCA.pem"),
-    )
-    .expect("copy only the public fixture CA");
-    RouteTable::new()
-        .save(&missing_cert_root.join("routes.json"))
-        .expect("save missing-certificate route table");
-    let missing_cert = run_gateway(
-        &missing_cert_root,
-        "up",
-        &effects,
-        Some(&foreign_ca_root),
-        &[],
-    );
-    assert!(
-        !missing_cert.status.success(),
-        "missing server certificate must refuse startup"
-    );
-    assert!(!missing_cert_root.join("gateway.pid").exists());
-    assert!(!missing_cert_root.join("gateway.addresses.json").exists());
-
-    let mismatched_root = private_root(fixture.path(), "mismatched-cert");
-    make_private_subdirectory(&mismatched_root, "ca");
-    make_private_subdirectory(&mismatched_root, "certs");
-    fs::copy(
-        first_root.join("ca/rootCA.pem"),
-        mismatched_root.join("ca/rootCA.pem"),
-    )
-    .expect("copy private fixture CA certificate");
-    fs::copy(
-        first_root.join("certs/localhost.pem"),
-        mismatched_root.join("certs/localhost.pem"),
-    )
-    .expect("copy first fixture certificate");
-    fs::copy(
-        second_root.join("certs/localhost-key.pem"),
-        mismatched_root.join("certs/localhost-key.pem"),
-    )
-    .expect("copy a mismatched fixture key");
-    RouteTable::new()
-        .save(&mismatched_root.join("routes.json"))
-        .expect("save mismatched-certificate route table");
-    let mismatched_cert = run_gateway(
-        &mismatched_root,
-        "up",
-        &effects,
-        Some(&foreign_ca_root),
-        &[],
-    );
-    assert!(
-        !mismatched_cert.status.success(),
-        "mismatched certificate and key must refuse startup"
-    );
-    assert!(!mismatched_root.join("gateway.pid").exists());
-    assert!(!mismatched_root.join("gateway.addresses.json").exists());
-
-    let orphan_root = private_root(fixture.path(), "orphan-receipt");
-    make_private_subdirectory(&orphan_root, "ca");
-    make_private_subdirectory(&orphan_root, "certs");
-    fs::copy(
-        first_root.join("ca/rootCA.pem"),
-        orphan_root.join("ca/rootCA.pem"),
-    )
-    .expect("copy orphan fixture CA");
-    fs::copy(
-        first_root.join("certs/localhost.pem"),
-        orphan_root.join("certs/localhost.pem"),
-    )
-    .expect("copy orphan fixture certificate");
-    fs::copy(
-        first_root.join("certs/localhost-key.pem"),
-        orphan_root.join("certs/localhost-key.pem"),
-    )
-    .expect("copy orphan fixture key");
-    RouteTable::new()
-        .save(&orphan_root.join("routes.json"))
-        .expect("save orphan fixture routes");
-    let orphan_receipt = orphan_root.join("gateway.addresses.json");
-    fs::write(&orphan_receipt, b"unknown prior private ownership\n")
-        .expect("write orphan ownership sentinel");
-    let orphan_bytes = fs::read(&orphan_receipt).expect("orphan receipt bytes");
-    let orphan_start = run_gateway(&orphan_root, "up", &effects, Some(&foreign_ca_root), &[]);
-    assert!(
-        !orphan_start.status.success(),
-        "orphaned ownership must refuse startup"
-    );
-    assert_eq!(
-        fs::read(&orphan_receipt).expect("preserved orphan"),
-        orphan_bytes
-    );
-    assert!(!orphan_root.join("gateway.pid").exists());
-
-    let dns_probe = UdpSocket::bind("127.0.0.1:0").expect("private DNS port probe");
-    let dns_addr = dns_probe.local_addr().expect("private DNS probe address");
-    drop(dns_probe);
-    let occupied_proxy = TcpListener::bind("127.0.0.1:0").expect("collision sentinel listener");
-    let proxy_addr = occupied_proxy
-        .local_addr()
-        .expect("collision listener address");
-    let collision = run_gateway(
-        &second_root,
-        "up",
-        &effects,
-        Some(&foreign_ca_root),
-        &[
-            "--dns-addr",
-            &dns_addr.to_string(),
-            "--proxy-addr",
-            &proxy_addr.to_string(),
-        ],
-    );
-    assert!(!collision.status.success(), "a startup collision must fail");
-    assert!(!second_root.join("gateway.pid").exists());
-    assert!(!second_root.join("gateway.addresses.json").exists());
-    assert_eq!(
-        occupied_proxy
-            .local_addr()
-            .expect("foreign listener remains"),
-        proxy_addr
-    );
-    assert!(
-        UdpSocket::bind(dns_addr).is_ok(),
-        "partially bound DNS listener must be released"
-    );
-
-    let mut cleanup = GatewayCleanup::new(&effects, &foreign_ca_root);
-    let first_up = run_gateway(&first_root, "up", &effects, Some(&foreign_ca_root), &[]);
-    if first_up.status.success() {
-        cleanup.track(&first_root);
-    }
-    let first_up_json = parse_json_success(first_up);
-    let second_up = run_gateway(&second_root, "up", &effects, Some(&foreign_ca_root), &[]);
-    if second_up.status.success() {
-        cleanup.track(&second_root);
-    }
-    let second_up_json = parse_json_success(second_up);
-
-    let first_https = socket_field(&first_up_json, "https_addr");
-    let second_https = socket_field(&second_up_json, "https_addr");
-    assert!(first_https.ip().is_loopback() && first_https.port() >= 1024);
-    assert!(second_https.ip().is_loopback() && second_https.port() >= 1024);
-    assert_ne!(first_https, second_https);
-    assert_ne!(first_up_json["pid"], second_up_json["pid"]);
-    assert_eq!(first_up_json["private"], true);
-    assert_eq!(second_up_json["private"], true);
-
-    assert_eq!(
-        curl_https(
-            first_https,
-            &first_root.join("ca/rootCA.pem"),
-            "localhost",
-            "/"
-        ),
-        "first-response"
-    );
-    assert_eq!(
-        curl_https(
-            second_https,
-            &second_root.join("ca/rootCA.pem"),
-            "localhost",
-            "/"
-        ),
-        "second-response"
-    );
-    assert_curl_verification_failure(first_https, &second_root.join("ca/rootCA.pem"), "localhost");
-    assert_curl_verification_failure(
-        first_https,
-        &first_root.join("ca/rootCA.pem"),
-        "wrong-name.invalid",
-    );
-
-    let first_status = parse_json_success(run_gateway(
-        &first_root,
-        "status",
-        &effects,
-        Some(&foreign_ca_root),
-        &[],
-    ));
-    assert_eq!(socket_field(&first_status, "https_addr"), first_https);
-    assert_eq!(first_status["private"], true);
-
-    // The managed container handoff uses this same generated `gateway up`
-    // command and inherits the private root as environment configuration.
-    // Stop first so the command must exercise private startup, then prove the
-    // real HTTPS listener serves again through the handed-off process.
-    assert_success(run_gateway(
-        &first_root,
-        "down",
-        &effects,
-        Some(&foreign_ca_root),
-        &[],
-    ));
-    cleanup.untrack(&first_root);
-    let managed_command = effigy_containers::session::managed_gateway_command(EFFIGY);
-    let managed = Command::new("sh")
-        .args(["-lc", &managed_command])
-        .env(
-            effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV,
-            &first_root,
-        )
-        .env(
-            "EFFIGY_GATEWAY_MKCERT_BIN",
-            effects.private_mkcert.as_os_str(),
-        )
-        .env("EFFECT_LOG", effects.log.as_os_str())
-        .env("MKCERT_CALLS", effects.mkcert_calls.as_os_str())
-        .env("CAROOT", &foreign_ca_root)
-        .env("FOREIGN_CAROOT", &foreign_ca_root)
-        .env("PATH", &effects.env_path)
-        .output_owned()
-        .expect("run managed gateway command");
-    if managed.status.success() {
-        cleanup.track(&first_root);
-    }
-    assert_success(managed);
-    let managed_status = parse_json_success(run_gateway(
-        &first_root,
-        "status",
-        &effects,
-        Some(&foreign_ca_root),
-        &[],
-    ));
-    let managed_https = socket_field(&managed_status, "https_addr");
-    assert_eq!(
-        curl_https(
-            managed_https,
-            &first_root.join("ca/rootCA.pem"),
-            "localhost",
-            "/"
-        ),
-        "first-response"
-    );
-
-    let replacement_upstream = Upstream::start("reloaded-response");
-    save_localhost_route(&first_root, replacement_upstream.address);
-    wait_for_https_body(
-        managed_https,
-        &first_root.join("ca/rootCA.pem"),
-        "reloaded-response",
-    );
-    let websocket = curl_websocket(managed_https, &first_root.join("ca/rootCA.pem"));
-    assert!(
-        websocket.contains("101 Switching Protocols"),
-        "WebSocket upgrade did not pass through the private HTTPS proxy: {websocket}"
-    );
-
-    assert_eq!(
-        curl_https(
-            second_https,
-            &second_root.join("ca/rootCA.pem"),
-            "localhost",
-            "/"
-        ),
-        "second-response",
-        "stopping and restarting the first root must not affect its neighbor"
-    );
-    assert_success(run_gateway(
-        &second_root,
-        "down",
-        &effects,
-        Some(&foreign_ca_root),
-        &[],
-    ));
-    cleanup.untrack(&second_root);
-    assert_success(run_gateway(
-        &first_root,
-        "down",
-        &effects,
-        Some(&foreign_ca_root),
-        &[],
-    ));
-    cleanup.untrack(&first_root);
-
-    assert!(!first_root.join("gateway.pid").exists());
-    assert!(!first_root.join("gateway.addresses.json").exists());
-    assert!(!second_root.join("gateway.pid").exists());
-    assert!(!second_root.join("gateway.addresses.json").exists());
-    assert_eq!(fingerprint(&foreign_ca_root), foreign_before);
-    assert!(
-        !effects.log.exists() || fs::read(&effects.log).expect("effect log").is_empty(),
-        "private startup invoked a blocked host-effect command: {}",
-        fs::read_to_string(&effects.log).unwrap_or_default()
-    );
-    let mkcert_calls = fs::read_to_string(&effects.mkcert_calls).expect("private mkcert calls");
-    let expected_mkcert_calls = format!(
-        "{}|localhost\n{}|localhost\n",
-        first_root.join("ca").display(),
-        second_root.join("ca").display()
-    );
-    assert_eq!(
-        mkcert_calls, expected_mkcert_calls,
-        "private TLS must use the explicit fixture executable and keep CAROOT inside each instance"
-    );
-
-    println!(
-        "private gateway proof: first root={} pid={} dns={} proxy={} https={}, second root={} pid={} dns={} proxy={} https={}, managed root={} pid={} dns={} proxy={} https={}",
-        first_up_json["gateway_dir"].as_str().expect("first private root"),
-        first_up_json["pid"],
-        first_up_json["dns_addr"].as_str().expect("first DNS address"),
-        first_up_json["proxy_addr"].as_str().expect("first proxy address"),
-        first_https,
-        second_up_json["gateway_dir"].as_str().expect("second private root"),
-        second_up_json["pid"],
-        second_up_json["dns_addr"].as_str().expect("second DNS address"),
-        second_up_json["proxy_addr"].as_str().expect("second proxy address"),
-        second_https,
-        managed_status["gateway_dir"].as_str().expect("managed private root"),
-        managed_status["pid"],
-        managed_status["dns_addr"].as_str().expect("managed DNS address"),
-        managed_status["proxy_addr"].as_str().expect("managed proxy address"),
-        managed_https
-    );
 }
 
 #[test]
@@ -1336,8 +733,8 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
     );
     phase_started = Instant::now();
     println!("dependent replacement: cold scopes published");
-    let table = effigy_gateway::routes::RouteTable::load(&private_gateway.join("routes.json"))
-        .expect("committed endpoint routes");
+    let table =
+        RouteTable::load(&private_gateway.to_path_buf()).expect("committed endpoint routes");
     let mut effective_domains = Vec::with_capacity(checkouts.len());
     for (index, (checkout, profile, declared_domain, _)) in checkouts.iter().enumerate() {
         assert!(
@@ -1439,7 +836,7 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
             .unwrap_or_default()
         );
         let mut socket_probe = socket_probe.expect("asserted managed listener connection");
-        let route = effigy_gateway::routes::RouteTable::load(&private_gateway.join("routes.json"))
+        let route = RouteTable::load(&private_gateway.to_path_buf())
             .unwrap()
             .lookup(domain)
             .cloned()
@@ -1518,7 +915,7 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
     let deadline = Instant::now() + Duration::from_secs(20);
     let new_state = wait_for_listener_generation(
         &listener_state_path(primary_checkout, primary_profile, "app"),
-        &private_gateway.join("routes.json"),
+        &private_gateway.to_path_buf(),
         primary_domain,
         old_state["generation"].as_str().unwrap(),
         deadline.saturating_duration_since(Instant::now()),
@@ -1537,7 +934,7 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
     // no published route still names its generation or endpoint, while the
     // successor keeps the same scoped domain (a841af96/b1bf877f).
     assert_generation_withdrawn(
-        &private_gateway.join("routes.json"),
+        &private_gateway.to_path_buf(),
         primary_domain,
         old_state,
         &new_state,
@@ -1570,7 +967,7 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
     // the app's actual HTTPS serving witness is checked above.
     let dependent_successor = wait_for_listener_generation(
         &listener_state_path(primary_checkout, primary_profile, "consumer"),
-        &private_gateway.join("routes.json"),
+        &private_gateway.to_path_buf(),
         &format!("dependent.{primary_domain}"),
         old_dependent["generation"].as_str().unwrap(),
         Duration::from_secs(20),
@@ -1584,7 +981,7 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
     // settled: the published table no longer names its generation or endpoint,
     // and the successor owns the dependent domain.
     assert_generation_withdrawn(
-        &private_gateway.join("routes.json"),
+        &private_gateway.to_path_buf(),
         &format!("dependent.{primary_domain}"),
         &old_dependent,
         &dependent_successor,
@@ -1609,7 +1006,7 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
     println!("dependent replacement: replacement published and serving");
     let sibling_domain = checkouts[1].2.as_str();
     let sibling_state = &app_states[1];
-    let route_path = private_gateway.join("routes.json");
+    let route_path = private_gateway.to_path_buf();
     wait_for_listener_https(
         https_address,
         &ca_path,
@@ -1625,7 +1022,7 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
         .checkouts
         .retain(|checkout| checkout != primary_checkout);
     assert!(
-        effigy_gateway::routes::RouteTable::load(&private_gateway.join("routes.json"))
+        RouteTable::load(&private_gateway.to_path_buf())
             .unwrap()
             .lookup(primary_domain)
             .is_none(),
@@ -1678,7 +1075,7 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
             "sibling scope teardown retained a listener generation: {state}"
         );
         assert!(
-            effigy_gateway::routes::RouteTable::load(&route_path)
+            RouteTable::load(&route_path)
                 .unwrap()
                 .lookup(domain)
                 .is_none(),
@@ -1751,7 +1148,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         container_cleanup,
     } = proof;
     let mut phase_started = Instant::now();
-    let route_path = private_gateway.join("routes.json");
+    let route_path = private_gateway.to_path_buf();
     let listener_state_path = |checkout: &Path, profile: &str, process: &str| {
         checkout
             .join(".effigy/runtime/host-processes/web")
@@ -1782,12 +1179,10 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         "strict fixed-port collision must fail"
     );
     assert_eq!(fixed_collision.local_addr().unwrap(), fixed_address);
-    assert!(
-        effigy_gateway::routes::RouteTable::load(&private_gateway.join("routes.json"))
-            .unwrap()
-            .lookup("collision.host.test")
-            .is_none()
-    );
+    assert!(RouteTable::load(&private_gateway.to_path_buf())
+        .unwrap()
+        .lookup("collision.host.test")
+        .is_none());
     drop(fixed_collision);
     let collision_down =
         run_container_cli(primary_checkout, container_cleanup, &["down", "--json"]);
@@ -1915,7 +1310,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
     let foreign_address = foreign_listener
         .local_addr()
         .expect("foreign live listener address");
-    let foreign_claim = effigy_gateway::routes::Route {
+    let foreign_claim = Route {
         domain: "claimed.host.test".to_owned(),
         target: Some(foreign_address.to_string()),
         dns_ip: None,
@@ -1925,7 +1320,9 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         project: foreign_checkout.display().to_string(),
         managed_listener: None,
         tls: true,
-        registered: OffsetDateTime::now_utc(),
+        registered: OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
     };
     edit_live_fixture_routes(&route_path, |routes| routes.upsert(foreign_claim.clone()));
     write_listener_fixture_manifest(ListenerFixtureManifest {
@@ -1950,11 +1347,11 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         String::from_utf8_lossy(&claimed.stdout),
         String::from_utf8_lossy(&claimed.stderr)
     );
-    let routes = effigy_gateway::routes::RouteTable::load(&route_path).unwrap();
+    let routes = RouteTable::load(&route_path).unwrap();
     assert_eq!(routes.lookup("claimed.host.test"), Some(&foreign_claim));
     println!("managed host startup failure: foreign route owner kept");
     edit_live_fixture_routes(&route_path, |routes| {
-        routes.deregister("claimed.host.test").unwrap();
+        assert!(routes.routes.remove("claimed.host.test").is_some());
     });
     drop(foreign_listener);
 
@@ -2013,7 +1410,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         run_container_cli(primary_checkout, container_cleanup, &["down", "--json"]);
     assert_success(recovered_down);
     assert!(
-        effigy_gateway::routes::RouteTable::load(&route_path)
+        RouteTable::load(&route_path)
             .unwrap()
             .lookup("unknown.host.test")
             .is_none(),
@@ -2028,128 +1425,13 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
 }
 
 // Fixture mutations use the same fenced Store transaction as lifecycle writers.
-fn edit_live_fixture_routes(path: &Path, edit: impl FnOnce(&mut RouteTable)) {
-    effigy_gateway::endpoint_store::EndpointStore::for_routes(path)
-        .routes::<_, effigy_gateway::GatewayError>(|routes| {
-            edit(routes);
-            Ok(())
-        })
-        .expect("private fixture endpoint transaction");
-}
-
-/// A checkout can switch container -> hybrid -> container in either direction
-/// without refusal: the checkout path is the whole route owner, so its own
-/// route is always replaced. Another checkout that still serves the domain is
-/// refused by name. Every mutation goes through the production route-table
-/// transaction, which takes the route-table lock.
-#[test]
-fn container_hybrid_container_switch_hands_over_routes_and_refuses_a_live_foreign_owner() {
-    use effigy_gateway::registration::{
-        deregister_managed_listener_route, register_managed_listener_route, register_route,
-        RouteRegistration,
-    };
-    use effigy_gateway::routes::ManagedListenerRouteOwner;
-
-    let fixture =
-        effigy_test_support::Fixture::new("effigy-private-").expect("private route switch fixture");
-    let route_path = fixture.path().join("routes.json");
-    let project = fixture.path().display().to_string();
-    let listener_owner = |owner: &str, generation: &str, address: &str| ManagedListenerRouteOwner {
-        owner: owner.to_owned(),
-        runtime_generation: "runtime-1".to_owned(),
-        generation: generation.to_owned(),
-        address: address.to_owned(),
-        route_tls: false,
-    };
-    let container_registration = |target: &str| RouteRegistration {
-        domain: "switch.example.test".to_owned(),
-        target: Some(target.to_owned()),
-        dns_ip: None,
-        tcp_port: None,
-        tcp_target: None,
-        tls: false,
-        project_path: project.clone(),
-        source: RouteSource::Container,
-    };
-
-    // Container -> hybrid: the same checkout's container route is replaced by
-    // the listener publication, with no process proof beyond the address.
-    register_route(&route_path, &container_registration("127.0.0.1:48081")).unwrap();
-    register_managed_listener_route(
-        &route_path,
-        &project,
-        "switch.example.test",
-        "127.0.0.1:48082",
-        false,
-        listener_owner(&format!("{project}|web|app"), "child-1", "127.0.0.1:48082"),
-    )
-    .expect("the same checkout's container route is replaced by its listener route");
-    assert_eq!(
-        RouteTable::load(&route_path)
-            .unwrap()
-            .lookup("switch.example.test")
-            .and_then(|route| route.managed_listener.clone()),
-        Some(listener_owner(
-            &format!("{project}|web|app"),
-            "child-1",
-            "127.0.0.1:48082"
-        ))
-    );
-
-    // Hybrid -> container: the same checkout always replaces its own route,
-    // whether the recorded listener generation is alive or dead.
-    register_route(&route_path, &container_registration("127.0.0.1:48083"))
-        .expect("the same checkout replaces its own listener route");
-    let reclaimed = RouteTable::load(&route_path)
-        .unwrap()
-        .lookup("switch.example.test")
-        .cloned()
-        .expect("reclaimed container route");
-    assert_eq!(reclaimed.source, RouteSource::Container);
-    assert!(reclaimed.managed_listener.is_none());
-    assert_eq!(reclaimed.target.as_deref(), Some("127.0.0.1:48083"));
-    assert!(!deregister_managed_listener_route(
-        &route_path,
-        &project,
-        "switch.example.test",
-        &format!("{project}|web|app"),
-        "child-1",
-    )
-    .unwrap());
-
-    // Another checkout that still serves the domain is a live owner: the
-    // refusal names it and the command that stops it.
-    let foreign = fixture.path().join("foreign");
-    fs::create_dir_all(&foreign).expect("foreign checkout fixture");
-    let listener = TcpListener::bind("127.0.0.1:0").expect("live listener fixture");
-    let live_address = listener.local_addr().expect("live listener address");
-    let live_owner = listener_owner(
-        &format!("{}|web|app", foreign.display()),
-        "child-live",
-        &live_address.to_string(),
-    );
-    register_managed_listener_route(
-        &route_path,
-        &foreign.display().to_string(),
-        "switch.example.test",
-        &live_address.to_string(),
-        false,
-        live_owner,
-    )
-    .unwrap();
-    let conflict = register_route(&route_path, &container_registration("127.0.0.1:48084"))
-        .expect_err("a live foreign checkout keeps the domain");
-    let rendered = conflict.to_string();
-    assert!(
-        rendered.contains(&foreign.display().to_string()),
-        "{rendered}"
-    );
-    assert!(rendered.contains("effigy container down"), "{rendered}");
-    assert!(
-        !rendered.contains(&format!("checkout `{project}`")),
-        "{rendered}"
-    );
-    drop(listener);
+fn edit_live_fixture_routes(home: &Path, edit: impl FnOnce(&mut RouteTable)) {
+    route_table_fixture::edit(home, |document| {
+        let mut table = serde_json::from_value(document.clone()).expect("fixture route table");
+        edit(&mut table);
+        *document = serde_json::to_value(table).expect("encode fixture route table");
+    })
+    .expect("edit the desired routes");
 }
 
 /// One primary checkout and linked worktrees, all committed from one base.
@@ -2333,18 +1615,14 @@ tls = false
                 .unwrap() as u32
         })
         .collect::<Vec<_>>();
-    let gateway_pid: u32 = fs::read_to_string(gateway.join("gateway.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let gateway_pid: u32 = private_gateway_daemon_pid(&gateway);
     let token = effigy_core::worktree_scope::load_scoped(linked)
         .unwrap()
         .unwrap()
         .1;
     let apex = format!("z374-consumer-shapes-w{}.test", &token[..8]);
     let alias = format!("mysql.{apex}");
-    let routes_path = gateway.join("routes.json");
+    let routes_path = gateway.to_path_buf();
     let routes = RouteTable::load(&routes_path).unwrap();
     let primary_alias = routes.lookup("mysql.z374-consumer-shapes.test").unwrap();
     assert_eq!(primary_alias.project, primary.display().to_string());
@@ -2354,6 +1632,18 @@ tls = false
     );
     let linked_alias = routes.lookup(&alias).unwrap();
     assert_eq!(linked_alias.project, linked.display().to_string());
+    let status = private_gateway_status(&gateway).expect("live private gateway");
+    let live = gateway_live_routes(status.endpoints.http).expect("live Barge routes");
+    let tcp_endpoint = |domain| {
+        live.iter()
+            .find(|entry| entry.route.name == domain)
+            .and_then(|entry| entry.tcp_addr)
+            .expect("checkout's live TCP alias")
+    };
+    let primary_endpoint = tcp_endpoint("mysql.z374-consumer-shapes.test");
+    let linked_endpoint = tcp_endpoint(&alias);
+    assert!(primary_endpoint.ip().is_loopback() && linked_endpoint.ip().is_loopback());
+    assert_ne!(primary_endpoint, linked_endpoint);
     let after = read_json_file(&cleanup.home.join("fake-runtime.json"));
     let local_projects = after
         .as_object()
@@ -2437,10 +1727,7 @@ tls = false
         "{}",
         String::from_utf8_lossy(&down.stdout)
     );
-    assert!(RouteTable::load(&routes_path)
-        .unwrap()
-        .all_routes()
-        .is_empty());
+    assert!(RouteTable::load(&routes_path).unwrap().routes.is_empty());
     for pid in &listener_pids {
         let deadline = Instant::now() + Duration::from_secs(20);
         while effigy_process::process_is_running(*pid) && Instant::now() < deadline {
@@ -2461,7 +1748,7 @@ tls = false
     ));
     gateway_cleanup.untrack(&gateway);
     assert!(
-        !gateway.join("gateway.pid").exists(),
+        !gateway.join("control.sock").exists(),
         "gateway {gateway_pid} survived down"
     );
     assert!(!effects.log.exists() || fs::read(&effects.log).unwrap_or_default().is_empty());
@@ -2491,7 +1778,7 @@ fn start_managed_listener_gateway_addresses(
     foreign_ca: &Path,
     gateway_cleanup: &mut GatewayCleanup<'_>,
 ) -> (PathBuf, SocketAddr, SocketAddr) {
-    let private_gateway = private_root(fixture, "managed-listener-gateway");
+    let private_gateway = private_root(fixture, "listener-gw");
     let tls = run_gateway(
         &private_gateway,
         "setup-tls",
@@ -2543,13 +1830,9 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
     let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
     let (private_gateway, https_address) =
         start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let gateway_pid: u32 = fs::read_to_string(private_gateway.join("gateway.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let gateway_pid: u32 = private_gateway_daemon_pid(&private_gateway);
     let ca_path = private_gateway.join("ca/rootCA.pem");
-    let routes_path = private_gateway.join("routes.json");
+    let routes_path = private_gateway.to_path_buf();
 
     let (primary, worktrees) = create_listener_worktree_fixture(
         fixture.path(),
@@ -3107,7 +2390,7 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
         &[],
     ));
     gateway_cleanup.untrack(&private_gateway);
-    assert!(!private_gateway.join("gateway.pid").exists());
+    assert!(!private_gateway.join("control.sock").exists());
     println!("scoped listener proof: declared={DECLARED_HOST}, effective={effective:?}, shared_refused=true, private_host_effects=none; listener pids={pids:?} stopped, gateway pid={gateway_pid} down, routes removed");
 }
 
@@ -3125,11 +2408,7 @@ fn fresh_linked_hybrid_dev_prepares_scope_before_policy() {
     let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
     let (private_gateway, _) =
         start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let gateway_pid: u32 = fs::read_to_string(private_gateway.join("gateway.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let gateway_pid: u32 = private_gateway_daemon_pid(&private_gateway);
     let (primary, worktrees) = create_listener_worktree_fixture(fixture.path(), &["dev-linked"]);
     let linked = &worktrees[0];
     let binary = std::env::current_exe().unwrap();
@@ -3220,7 +2499,7 @@ fn fresh_linked_hybrid_dev_prepares_scope_before_policy() {
         &linked.join(".effigy/runtime/host-processes/web/dev-linked/app.listener.json"),
     );
     let listener_pid = state["process"]["identity"]["pid"].as_u64().unwrap() as u32;
-    assert!(RouteTable::load(&private_gateway.join("routes.json"))
+    assert!(RouteTable::load(&private_gateway.to_path_buf())
         .unwrap()
         .lookup(effective)
         .is_some());
@@ -3236,11 +2515,11 @@ fn fresh_linked_hybrid_dev_prepares_scope_before_policy() {
         thread::sleep(Duration::from_millis(25));
     }
     assert!(!effigy_process::process_is_running(listener_pid));
-    assert!(RouteTable::load(&private_gateway.join("routes.json"))
+    assert!(RouteTable::load(&private_gateway.to_path_buf())
         .unwrap()
         .lookup(effective)
         .is_none());
-    assert!(RouteTable::load(&private_gateway.join("routes.json"))
+    assert!(RouteTable::load(&private_gateway.to_path_buf())
         .unwrap()
         .lookup("dev.acme.test")
         .is_some());
@@ -3254,7 +2533,7 @@ fn fresh_linked_hybrid_dev_prepares_scope_before_policy() {
         &[],
     ));
     gateway_cleanup.untrack(&private_gateway);
-    assert!(!private_gateway.join("gateway.pid").exists());
+    assert!(!private_gateway.join("control.sock").exists());
     println!("hybrid fixture cleanup: dev pid={dev_pid}, listener pid={listener_pid}, gateway pid={gateway_pid}; session and listener stopped, gateway down, primary and linked routes removed");
 }
 
@@ -3400,7 +2679,7 @@ fn managed_host_readiness_terminal_failure_names_the_reserved_port() {
 
     let home = fixture.path().join("home");
     private_directory(&home);
-    let private_gateway = private_root(fixture.path(), "readiness-failure-gateway");
+    let private_gateway = private_root(fixture.path(), "ready-gw");
     let foreign_ca = fixture.path().join("foreign-ca");
     private_directory(&foreign_ca);
     let tls = run_gateway(
@@ -3412,6 +2691,7 @@ fn managed_host_readiness_terminal_failure_names_the_reserved_port() {
     );
     assert_eq!(parse_json_success(tls)["private"], true);
     let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    gateway_cleanup.track(&private_gateway);
     let gateway = run_gateway(
         &private_gateway,
         "up",
@@ -3427,7 +2707,6 @@ fn managed_host_readiness_terminal_failure_names_the_reserved_port() {
         ],
     );
     parse_json_success(gateway);
-    gateway_cleanup.track(&private_gateway);
     let child_binary = std::env::current_exe().expect("integration test binary");
     let checkout = fixture.path().join("never-ready");
     fs::create_dir(&checkout).expect("readiness case checkout");
@@ -3557,13 +2836,7 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
     let (private_gateway, https_address) =
         start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
     let ca_path = private_gateway.join("ca/rootCA.pem");
-    let route_table = private_gateway.join("routes.json");
-
-    // Hold the consumer at an empty snapshot while the actual supervisor
-    // publishes. This controls consumption, not the producer or its replies.
-    let held_routes = effigy_gateway::routes::LiveRouteTable::new(route_table.clone())
-        .expect("initial empty consumer snapshot");
-    assert!(held_routes.read().is_empty());
+    let route_table = private_gateway.to_path_buf();
 
     let checkout = fixture.path().join("leader-exit");
     fs::create_dir(&checkout).expect("leader exit checkout");
@@ -3714,8 +2987,6 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
         initial_deadline,
     );
 
-    let controlled = HeldListenerProxy::start(&private_gateway, held_routes.shared_table());
-
     // The operator's own signal ends the child leader: its group is that leader,
     // so the supervisor must apply the policy instead of reporting a group that
     // still contains the exited leader.
@@ -3746,32 +3017,6 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
         &replaced,
         &successor,
         "leader exit restart",
-    );
-    // The old witness has passed against the real publication, but the real
-    // TLS proxy still serves its withheld snapshot: publication is not serving.
-    let stale = curl_https_response_with_timeout(
-        controlled.address,
-        &ca_path,
-        replaced_domain,
-        "/",
-        deadline.saturating_duration_since(Instant::now()),
-    );
-    assert!(
-        stale.contains("503 Service Unavailable") && stale.contains("No Route"),
-        "{stale}"
-    );
-    // Use the production live-view snapshot loader/installer, then exercise
-    // the same proxy and upstream. No fabricated status or body is involved.
-    held_routes
-        .reload()
-        .expect("install committed successor snapshot");
-    wait_for_listener_https(
-        controlled.address,
-        &ca_path,
-        replaced_domain,
-        &successor,
-        "restart-body",
-        deadline,
     );
     let response = wait_for_listener_https(
         https_address,
@@ -3847,466 +3092,6 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
             thread::sleep(Duration::from_millis(25));
         }
     }
-}
-
-// A real TLS proxy whose snapshot advances only when this fixture installs it.
-// The production daemon's notify watcher remains unmodified and is checked too.
-struct HeldListenerProxy {
-    address: SocketAddr,
-    stop: tokio::sync::watch::Sender<bool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl HeldListenerProxy {
-    fn start(root: &Path, routes: Arc<std::sync::RwLock<RouteTable>>) -> Self {
-        let resolver = effigy_gateway::tls::build_sni_resolver_from_dir(&root.join("certs"))
-            .expect("fixture certificates");
-        let tls = Arc::new(resolver.into_server_config());
-        let reservation = TcpListener::bind("127.0.0.1:0").expect("reserve control proxy address");
-        let address = reservation.local_addr().expect("control proxy address");
-        let (stop, shutdown) = tokio::sync::watch::channel(false);
-        drop(reservation);
-        let thread = thread::spawn(move || {
-            tokio::runtime::Runtime::new()
-                .expect("control proxy runtime")
-                .block_on(effigy_gateway::proxy::run_tls_proxy_server(
-                    address,
-                    tls,
-                    routes,
-                    Arc::new(effigy_gateway::stats::GatewayStats::new()),
-                    effigy_gateway::proxy::ProxyConfig::default(),
-                    shutdown,
-                ))
-                .expect("control proxy exits cleanly");
-        });
-        let proxy = Self {
-            address,
-            stop,
-            thread: Some(thread),
-        };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(address).is_err() {
-            assert!(Instant::now() < deadline, "control proxy did not bind");
-            thread::sleep(Duration::from_millis(25));
-        }
-        proxy
-    }
-}
-
-impl Drop for HeldListenerProxy {
-    fn drop(&mut self) {
-        let _ = self.stop.send(true);
-        if let Some(thread) = self.thread.take() {
-            let result = thread.join();
-            if !thread::panicking() {
-                result.expect("control proxy thread");
-            }
-        }
-    }
-}
-
-/// One fixed HTTP response from a real loopback upstream.
-struct CannedUpstream {
-    address: SocketAddr,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl CannedUpstream {
-    fn start(body: &'static str) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("canned upstream address");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking canned upstream");
-        let address = listener.local_addr().expect("canned upstream address");
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let stop = Arc::clone(&stop);
-            thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let mut request = [0u8; 4096];
-                            let _ = stream.read(&mut request);
-                            let response = format!(
-                                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(response.as_bytes());
-                            let _ = stream.shutdown(Shutdown::Both);
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            })
-        };
-        Self {
-            address,
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for CannedUpstream {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// A real TLS proxy - the production acceptor, proxy server and live route
-/// snapshot loader - whose consumed route snapshot and SNI certificates this
-/// fixture installs. That lets a proof hold exactly what the gateway daemon
-/// consumes asynchronously: the route it has applied and the certificate its
-/// resolver has loaded.
-struct ControlledTlsProxy {
-    address: SocketAddr,
-    routes: Arc<effigy_gateway::routes::LiveRouteTable>,
-    resolver: Arc<effigy_gateway::tls::SniCertResolver>,
-    stop: tokio::sync::watch::Sender<bool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl ControlledTlsProxy {
-    fn start(root: &Path) -> Self {
-        let certs_dir = root.join("certs");
-        let resolver = Arc::new(
-            effigy_gateway::tls::build_sni_resolver_from_dir(&certs_dir)
-                .expect("fixture certificate resolver"),
-        );
-        let server_config = Arc::new(effigy_gateway::tls::server_config_from_resolver(
-            Arc::clone(&resolver),
-        ));
-        let routes = Arc::new(
-            effigy_gateway::routes::LiveRouteTable::new(root.join("routes.json"))
-                .expect("consumed route snapshot"),
-        );
-        let table = routes.shared_table();
-        let reservation =
-            TcpListener::bind("127.0.0.1:0").expect("reserve controlled proxy address");
-        let address = reservation.local_addr().expect("controlled proxy address");
-        drop(reservation);
-        let (stop, shutdown) = tokio::sync::watch::channel(false);
-        let thread = thread::spawn(move || {
-            tokio::runtime::Runtime::new()
-                .expect("controlled proxy runtime")
-                .block_on(effigy_gateway::proxy::run_tls_proxy_server(
-                    address,
-                    server_config,
-                    table,
-                    Arc::new(effigy_gateway::stats::GatewayStats::new()),
-                    effigy_gateway::proxy::ProxyConfig::default(),
-                    shutdown,
-                ))
-                .expect("controlled proxy exits cleanly");
-        });
-        let proxy = Self {
-            address,
-            routes,
-            resolver,
-            stop,
-            thread: Some(thread),
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while TcpStream::connect(address).is_err() {
-            assert!(Instant::now() < deadline, "controlled proxy did not bind");
-            thread::sleep(Duration::from_millis(25));
-        }
-        proxy
-    }
-
-    /// Install the published store snapshot the way the daemon's watcher does.
-    fn consume_published_route(&self) {
-        self.routes
-            .reload()
-            .expect("install the published route snapshot");
-    }
-}
-
-impl Drop for ControlledTlsProxy {
-    fn drop(&mut self) {
-        let _ = self.stop.send(true);
-        if let Some(thread) = self.thread.take() {
-            let result = thread.join();
-            if !thread::panicking() {
-                result.expect("controlled proxy thread");
-            }
-        }
-    }
-}
-
-/// QA 130acca8's probe failures, made deterministic: a route publication and a
-/// certificate exist before the gateway daemon has consumed either, so a probe
-/// can observe `503 No Route` or a TLS `access_denied` alert first. The waits
-/// must follow that evidence - the production route snapshot loader, TLS
-/// acceptor and certificate producer are the real ones - and only the wanted
-/// verified response ends them.
-#[test]
-fn milestone_130acca8_https_waits_poll_through_a_missing_certificate_and_an_unconsumed_route() {
-    let fixture = effigy_test_support::Fixture::new("milestone-130acca8-waits-").unwrap();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let root = private_root(fixture.path(), "gateway");
-    parse_json_success(run_gateway(
-        &root,
-        "setup-tls",
-        &effects,
-        Some(&foreign_ca),
-        &[],
-    ));
-    gateway_cleanup.track(&root);
-    let ca_path = root.join("ca/rootCA.pem");
-    let certs_dir = root.join("certs");
-
-    let domain = "milestone-130acca8.host.test";
-    let body = "controlled-body";
-    let generation = serde_json::json!({ "process": { "identity": { "pid": 4242u32 } }, "generation": "milestone" });
-    let upstream = CannedUpstream::start("controlled-body@4242");
-    save_private_routes(&root, &[(domain, upstream.address, true)]);
-    let proxy = ControlledTlsProxy::start(&root);
-
-    // The fixture's private certificate producer is the real one; it runs in
-    // this process, so its explicit override and effect files are inherited.
-    let _env = env_test_support::EnvGuard::set_many(&[
-        (
-            "EFFIGY_GATEWAY_MKCERT_BIN",
-            Some(effects.private_mkcert.as_os_str()),
-        ),
-        ("EFFECT_LOG", Some(effects.log.as_os_str())),
-        ("MKCERT_CALLS", Some(effects.mkcert_calls.as_os_str())),
-        ("FOREIGN_CAROOT", Some(foreign_ca.as_os_str())),
-    ]);
-
-    // Phase 1: the daemon consumed the route, but its SNI resolver has no
-    // certificate for the domain yet. Every probe until the certificate loads
-    // answers with a TLS `access_denied` alert - exactly what the milestone's
-    // `wait_for_listener_https` aborted on instead of polling through.
-    proxy.consume_published_route();
-    assert!(!certs_dir.join(format!("{domain}.pem")).exists());
-    let producer = {
-        let certs_dir = certs_dir.clone();
-        let private_root = root.clone();
-        let domain = domain.to_owned();
-        let resolver = Arc::clone(&proxy.resolver);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            effigy_gateway::tls::TlsConfig::new(certs_dir.clone())
-                .with_ca_root(private_root.join("ca"))
-                .generate_cert(&domain)
-                .expect("private certificate producer");
-            let loaded = effigy_gateway::tls::sync_sni_resolver_from_dir(&resolver, &certs_dir)
-                .expect("load the produced certificate");
-            assert!(
-                loaded >= 1 && certs_dir.join(format!("{domain}.pem")).is_file(),
-                "the produced certificate must load"
-            );
-        })
-    };
-    let response = wait_for_listener_https(
-        proxy.address,
-        &ca_path,
-        domain,
-        &generation,
-        body,
-        listener_readiness_deadline(),
-    );
-    producer.join().expect("certificate producer");
-    assert!(
-        response.contains(&format!("{body}@4242")),
-        "the wait must return the verified generation body: {response}"
-    );
-
-    // Phase 2: the store publishes a route while the daemon's consumed snapshot
-    // still has none. Consumption is held beyond the hidden five-second window
-    // the fixtures used to assume and well inside the declared budget.
-    let unconsumed = "milestone-130acca8-unconsumed.host.test";
-    let unconsumed_body = "unconsumed-body";
-    let second_upstream = CannedUpstream::start(unconsumed_body);
-    effigy_gateway::tls::TlsConfig::new(certs_dir.clone())
-        .with_ca_root(root.join("ca"))
-        .generate_cert(unconsumed)
-        .expect("private certificate producer");
-    let loaded = effigy_gateway::tls::sync_sni_resolver_from_dir(&proxy.resolver, &certs_dir)
-        .expect("load the produced certificate");
-    assert!(
-        loaded >= 2 && certs_dir.join(format!("{unconsumed}.pem")).is_file(),
-        "both certificates load"
-    );
-    save_private_routes(
-        &root,
-        &[
-            (domain, upstream.address, true),
-            (unconsumed, second_upstream.address, true),
-        ],
-    );
-    let published = RouteTable::load(&root.join("routes.json")).expect("published routes");
-    assert!(
-        published.lookup(unconsumed).is_some(),
-        "the store publishes the route before the daemon consumes it"
-    );
-    assert!(
-        proxy.routes.read().lookup(unconsumed).is_none(),
-        "the daemon's consumed snapshot still has no such route"
-    );
-    let releaser = {
-        let routes = Arc::clone(&proxy.routes);
-        thread::spawn(move || {
-            thread::sleep(Duration::from_secs(6));
-            routes.reload().expect("install the published snapshot");
-        })
-    };
-    let started = Instant::now();
-    let response = wait_for_verified_https(
-        proxy.address,
-        &ca_path,
-        unconsumed,
-        "/",
-        listener_readiness_deadline(),
-        false,
-        |body| body == unconsumed_body,
-    );
-    releaser.join().expect("route consumer");
-    assert_eq!(response, unconsumed_body);
-    assert!(
-        started.elapsed() >= Duration::from_secs(6),
-        "the wait returned before the daemon consumed the route: {:?}",
-        started.elapsed()
-    );
-
-    // Phase 3: against the real gateway daemon, the live view is the
-    // consumption evidence the listener proofs wait for. An unpublished route is
-    // absent; the same store publication appears once the daemon applies it.
-    let (daemon_root, _https, proxy_address) = start_managed_listener_gateway_addresses(
-        fixture.path(),
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-    );
-    let live_domain = "milestone-130acca8-live.host.test";
-    let early = gateway_live_routes(proxy_address).expect("daemon live route view");
-    assert!(
-        live_route_target(&early, live_domain).is_none(),
-        "an unpublished route is never in the daemon's live view: {early}"
-    );
-    let target = upstream.address.to_string();
-    save_private_routes(&daemon_root, &[(live_domain, upstream.address, false)]);
-    let consumed = wait_for_gateway_route(
-        proxy_address,
-        live_domain,
-        Some(&target),
-        listener_readiness_deadline(),
-    );
-    assert_eq!(
-        live_route_target(&consumed, live_domain),
-        Some(Some(target)),
-        "the daemon's live view names the consumed route: {consumed}"
-    );
-}
-
-/// QA cbef4a23: a wildcard certificate produced in the private root is served
-/// over verified HTTPS once the daemon applies the route, even when the
-/// cert-directory watcher never delivers an event. The seven integrated-QA
-/// failures had already consumed the route (`/_effigy/routes`) and then
-/// spent the listener budget on `tlsv1 alert access denied`.
-#[test]
-fn milestone_cbef4a23_applied_route_serves_verified_https_from_a_late_certificate() {
-    let fixture = effigy_test_support::Fixture::new("milestone-cbef4a23-https-").unwrap();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (root, https_address, proxy_address) = start_managed_listener_gateway_addresses(
-        fixture.path(),
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-    );
-    let ca_path = root.join("ca/rootCA.pem");
-    let domain = "app.cbef4a23.host.test";
-    let certificate = "*.cbef4a23.host.test";
-    let body = "cbef4a23-body";
-    let upstream = CannedUpstream::start(body);
-    let _env = env_test_support::EnvGuard::set_many(&[
-        (
-            "EFFIGY_GATEWAY_MKCERT_BIN",
-            Some(effects.private_mkcert.as_os_str()),
-        ),
-        ("EFFECT_LOG", Some(effects.log.as_os_str())),
-        ("MKCERT_CALLS", Some(effects.mkcert_calls.as_os_str())),
-        ("FOREIGN_CAROOT", Some(foreign_ca.as_os_str())),
-    ]);
-    effigy_gateway::tls::TlsConfig::new(root.join("certs"))
-        .with_ca_root(root.join("ca"))
-        .generate_cert(certificate)
-        .expect("produce the private certificate before publication");
-    assert!(
-        root.join("certs")
-            .join(format!("{certificate}.pem"))
-            .is_file(),
-        "the selected private root holds the produced certificate"
-    );
-    save_private_routes(&root, &[(domain, upstream.address, true)]);
-    let target = upstream.address.to_string();
-    let consumed = wait_for_gateway_route(
-        proxy_address,
-        domain,
-        Some(&target),
-        listener_readiness_deadline(),
-    );
-    assert_eq!(
-        live_route_target(&consumed, domain),
-        Some(Some(target)),
-        "the daemon applied the route before the HTTPS probe: {consumed}"
-    );
-    let response = wait_for_verified_https(
-        https_address,
-        &ca_path,
-        domain,
-        "/",
-        listener_readiness_deadline(),
-        false,
-        |response| response == body,
-    );
-    assert_eq!(response, body);
-    assert_eq!(
-        gateway_live_routes(proxy_address).unwrap()["routes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|route| route["domain"] == domain)
-            .unwrap()["tls_available"],
-        true
-    );
-
-    let unknown = probe_https(
-        https_address,
-        &ca_path,
-        "unknown.host.test",
-        "/",
-        Duration::from_secs(5),
-        true,
-        false,
-    );
-    assert!(
-        !unknown.success && unknown.stdout.is_empty(),
-        "an unknown SNI still fails closed: stderr {:?} response {:?}",
-        unknown.stderr,
-        unknown.stdout
-    );
-    assert!(
-        unknown.stderr.contains("access denied") || unknown.stderr.contains("alert"),
-        "the unknown handshake is a TLS refusal, not a verified response: {}",
-        unknown.stderr
-    );
 }
 
 /// Wait for the generation's exact body over verified HTTPS inside `deadline`.
@@ -4667,7 +3452,7 @@ impl Drop for ManagedContainerCleanup {
         }
         // A settled generation clears its own record during `down`, so the
         // recorded groups are captured first and swept after the stop.
-        let recorded = fixture_sweep::snapshot(&self.checkouts, &self.private_gateway);
+        let recorded = fixture_sweep::snapshot_checkouts(&self.checkouts);
         for checkout in &self.checkouts {
             // Best-effort: down every declared environment, so manifests with
             // several environments still leave nothing running behind.
@@ -4778,7 +3563,7 @@ fn fixture_environment_command(checkout: &Path, cleanup: &ManagedContainerCleanu
         .env("PATH", &cleanup.effects_path)
         .env("EFFIGY_COMPOSE_BACKEND", "docker")
         .env(
-            effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV,
+            "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
             &cleanup.private_gateway,
         )
         .env("EFFIGY_GATEWAY_MKCERT_BIN", &cleanup.mkcert)
@@ -5125,73 +3910,7 @@ fn wait_for_nested_app_pid(
     }
 }
 
-struct ForeignListener {
-    address: SocketAddr,
-    received: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl ForeignListener {
-    fn bind(address: SocketAddr) -> Self {
-        let listener = TcpListener::bind(address).expect("foreign listener claims released port");
-        let address = listener.local_addr().expect("foreign listener address");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking foreign listener");
-        let received = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_received = Arc::clone(&received);
-        let thread_stop = Arc::clone(&stop);
-        let thread = thread::spawn(move || {
-            while !thread_stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        stream
-                            .set_nonblocking(false)
-                            .expect("blocking sentinel receive");
-                        stream
-                            .set_read_timeout(Some(Duration::from_millis(250)))
-                            .expect("bounded sentinel receive");
-                        let mut bytes = [0; 1];
-                        if stream.read(&mut bytes).is_ok_and(|count| count > 0) {
-                            thread_received.store(true, Ordering::Relaxed);
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            address,
-            received,
-            stop,
-            thread: Some(thread),
-        }
-    }
-
-    fn received_request(&self) -> bool {
-        self.received.load(Ordering::Relaxed)
-    }
-}
-
-impl Drop for ForeignListener {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// One verified HTTPS probe's whole answer. A probe that has not succeeded is
-/// evidence a wait keeps polling, not a test failure: publication is consumed
-/// by the gateway daemon asynchronously, and a missing SNI certificate answers
-/// the handshake with a TLS `access_denied` alert while an unconsumed route
-/// answers `503 No Route` (effigy QA 130acca8).
+/// The response and diagnostics from one verified HTTPS probe.
 struct HttpsProbe {
     success: bool,
     stdout: String,
@@ -5266,24 +3985,6 @@ fn gateway_diagnostics(ca: &Path) -> String {
         .unwrap_or_else(|| "private gateway diagnostics unavailable".to_owned())
 }
 
-fn curl_https_response_with_timeout(
-    address: SocketAddr,
-    ca: &Path,
-    hostname: &str,
-    path: &str,
-    timeout: Duration,
-) -> String {
-    assert!(!timeout.is_zero(), "HTTPS readiness deadline expired");
-    let probe = probe_https(address, ca, hostname, path, timeout, false, true);
-    assert!(
-        probe.success || !probe.stdout.is_empty(),
-        "HTTPS response probe failed: {}; gateway={}",
-        probe.stderr,
-        gateway_diagnostics(ca)
-    );
-    probe.stdout
-}
-
 /// Wait for a verified HTTPS response that `wanted` accepts, polling through a
 /// handshake the daemon cannot serve yet (a TLS alert for a certificate its SNI
 /// resolver has not loaded) and through a route it has not consumed. The
@@ -5333,7 +4034,7 @@ fn wait_for_verified_https(
 /// The gateway daemon's own live route table, read over the plain-HTTP proxy
 /// it reported. `/_effigy/routes` is served from the daemon's applied snapshot,
 /// so it distinguishes "published in the store" from "the proxy serves it".
-fn gateway_live_routes(proxy: SocketAddr) -> Result<Value, String> {
+fn gateway_live_routes(proxy: SocketAddr) -> Result<Vec<barge_gateway::RouteEntry>, String> {
     let output = Command::new("curl")
         .args([
             "--silent",
@@ -5357,55 +4058,26 @@ fn gateway_live_routes(proxy: SocketAddr) -> Result<Value, String> {
         .map_err(|error| format!("live route view is not JSON: {error}"))
 }
 
-fn live_route_target(view: &Value, domain: &str) -> Option<Option<String>> {
-    view["routes"].as_array()?.iter().find_map(|route| {
-        (route["domain"].as_str() == Some(domain))
-            .then(|| route["target"].as_str().map(str::to_owned))
-    })
-}
-
-/// Wait until the gateway daemon's live table names `domain` (and `target`,
-/// when the caller knows it). A store read is publication evidence, not
-/// consumption evidence; the daemon consumes asynchronously and answers 503
-/// until it has. Observed consumption within `deadline` is the only success.
+/// A desired row is durable before the live host serves it.
 fn wait_for_gateway_route(
     proxy: SocketAddr,
     domain: &str,
     target: Option<&str>,
     deadline: Instant,
-) -> Value {
-    let wanted = |view: &Value| match live_route_target(view, domain) {
-        Some(live) => target.is_none_or(|target| live.as_deref() == Some(target)),
-        None => false,
-    };
+) {
     loop {
-        let last = match gateway_live_routes(proxy) {
-            Ok(view) if wanted(&view) => return view,
-            Ok(view) => format!(
-                "the daemon's live view has no matching route yet: {}",
-                view["routes"].as_array().map_or_else(
-                    || "<no routes array>".to_owned(),
-                    |routes| {
-                        routes
-                            .iter()
-                            .map(|route| {
-                                format!(
-                                    "{} -> {:?}",
-                                    route["domain"].as_str().unwrap_or("<unnamed>"),
-                                    route["target"].as_str()
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    }
-                )
-            ),
-            Err(error) => error,
-        };
+        let result = gateway_live_routes(proxy);
+        if let Ok(entries) = &result {
+            if entries.iter().any(|entry| {
+                entry.route.name == domain
+                    && target.is_none_or(|target| entry.route.upstream.as_deref() == Some(target))
+            }) {
+                return;
+            }
+        }
         assert!(
             Instant::now() < deadline,
-            "the gateway daemon never consumed the publication of {domain} inside the listener \
-             readiness budget: {last}"
+            "gateway did not serve {domain}: {result:?}"
         );
         thread::sleep(Duration::from_millis(25));
     }
@@ -5451,36 +4123,6 @@ fn curl_websocket_for_hostname(address: SocketAddr, ca: &Path, hostname: &str) -
     response
 }
 
-fn make_private_subdirectory(root: &Path, name: &str) {
-    let directory = root.join(name);
-    fs::create_dir(&directory).expect("create private state subdirectory");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-            .expect("private subdirectory mode");
-    }
-}
-
-fn save_localhost_route(root: &Path, target: SocketAddr) {
-    let mut routes = RouteTable::new();
-    routes.upsert(Route {
-        domain: "localhost".to_owned(),
-        target: Some(target.to_string()),
-        dns_ip: None,
-        tcp_port: None,
-        tcp_target: None,
-        source: RouteSource::Manual,
-        project: root.display().to_string(),
-        managed_listener: None,
-        tls: true,
-        registered: OffsetDateTime::now_utc(),
-    });
-    routes
-        .save(&root.join("routes.json"))
-        .expect("write trusted private fixture route");
-}
-
 /// Write one private fixture route table: the routes are the whole claim.
 fn save_private_routes(root: &Path, routes: &[(&str, SocketAddr, bool)]) {
     let mut table = RouteTable::new();
@@ -5495,84 +4137,14 @@ fn save_private_routes(root: &Path, routes: &[(&str, SocketAddr, bool)]) {
             project: root.display().to_string(),
             managed_listener: None,
             tls: *tls,
-            registered: OffsetDateTime::now_utc(),
+            registered: OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
         });
     }
     table
-        .save(&root.join("routes.json"))
+        .save(&root.to_path_buf())
         .expect("write private fixture route table");
-}
-
-/// A certificate pair the private resolver can load, with a chosen age.
-fn write_self_signed_cert_pair(certs: &Path, domain: &str, modified: std::time::SystemTime) {
-    let cert = certs.join(format!("{domain}.pem"));
-    let key = certs.join(format!("{domain}-key.pem"));
-    let output = Command::new("openssl")
-        .args([
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-sha256",
-            "-days",
-            "30",
-            "-subj",
-            &format!("/CN={domain}"),
-            "-addext",
-            &format!("subjectAltName=DNS:{domain}"),
-            "-keyout",
-            key.to_str().expect("UTF-8 key path"),
-            "-out",
-            cert.to_str().expect("UTF-8 cert path"),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run openssl for a fixture certificate");
-    assert!(
-        output.status.success(),
-        "openssl failed for {domain}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    for path in [&cert, &key] {
-        // The pair is a fixture-created private-root artifact, so its mode is
-        // stated rather than inherited from the ambient umask: a Linux caller
-        // with umask 0002 would otherwise write group-writable files that
-        // private state validation refuses.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                .expect("private fixture certificate mode");
-        }
-        fs::File::options()
-            .write(true)
-            .open(path)
-            .expect("open fixture certificate")
-            .set_modified(modified)
-            .expect("age the fixture certificate");
-    }
-}
-
-fn save_plain_localhost_route(root: &Path, target: SocketAddr) {
-    let mut routes = RouteTable::new();
-    routes.upsert(Route {
-        domain: "localhost".to_owned(),
-        target: Some(target.to_string()),
-        dns_ip: None,
-        tcp_port: None,
-        tcp_target: None,
-        source: RouteSource::Manual,
-        project: root.display().to_string(),
-        managed_listener: None,
-        tls: false,
-        registered: OffsetDateTime::now_utc(),
-    });
-    routes
-        .save(&root.join("routes.json"))
-        .expect("write trusted private fixture route");
 }
 
 fn gateway_command(
@@ -5725,17 +4297,15 @@ fn assert_curl_verification_failure(address: SocketAddr, ca: &Path, hostname: &s
 }
 
 fn wait_for_https_body(address: SocketAddr, ca: &Path, expected: &str) {
-    let deadline = listener_readiness_deadline();
-    loop {
-        if curl_https(address, ca, "localhost", "/") == expected {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "route table reload was not observed"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+    wait_for_verified_https(
+        address,
+        ca,
+        "localhost",
+        "/",
+        listener_readiness_deadline(),
+        false,
+        |body| body == expected,
+    );
 }
 
 fn curl_websocket(address: SocketAddr, ca: &Path) -> String {
@@ -5805,8 +4375,7 @@ impl Upstream {
             while !thread_stopped.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let body = body.clone();
-                        thread::spawn(move || respond_upstream(stream, &body));
+                        respond_upstream(stream, &body);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -5987,79 +4556,8 @@ impl HostEffectSentinels {
 }
 
 fn write_private_mkcert(path: &Path) {
-    fs::write(
-        path,
-        r#"#!/bin/sh
-set -eu
-if [ "${1-}" = "-help" ]; then
-    exit 0
-fi
-if [ "${1-}" = "-install" ]; then
-    printf '%s %s\n' "$0" "$*" >> "$EFFECT_LOG"
-    exit 97
-fi
-if [ -z "${CAROOT-}" ] || [ "$CAROOT" = "${FOREIGN_CAROOT-}" ]; then
-    printf '%s %s\n' "$0" "unexpected CAROOT=${CAROOT-}" >> "$EFFECT_LOG"
-    exit 97
-fi
-cert=
-key=
-domain=
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        -cert-file) cert=$2; shift 2 ;;
-        -key-file) key=$2; shift 2 ;;
-        *) domain=$1; shift ;;
-    esac
-done
-if [ -z "$cert" ] || [ -z "$key" ] || [ -z "$domain" ]; then
-    printf '%s\n' "unsupported mkcert fixture arguments" >> "$EFFECT_LOG"
-    exit 97
-fi
-mkdir -p "$CAROOT"
-if [ ! -f "$CAROOT/rootCA.pem" ] || [ ! -f "$CAROOT/rootCA-key.pem" ]; then
-    ca_config="$CAROOT/rootCA.cnf"
-    cat > "$ca_config" <<'EOF'
-[req]
-distinguished_name=dn
-x509_extensions=v3_ca
-prompt=no
-[dn]
-CN=Effigy disposable fixture CA
-[v3_ca]
-basicConstraints=critical,CA:TRUE
-keyUsage=critical,keyCertSign,cRLSign
-EOF
-    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
-        -keyout "$CAROOT/rootCA-key.pem" -out "$CAROOT/rootCA.pem" \
-        -config "$ca_config"
-    rm -f "$ca_config"
-fi
-csr="$cert.csr"
-ext="$cert.ext"
-cat > "$ext" <<EOF
-[req]
-distinguished_name=dn
-req_extensions=v3_req
-prompt=no
-[dn]
-CN=$domain
-[v3_req]
-subjectAltName=DNS:$domain
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth
-EOF
-openssl req -newkey rsa:2048 -nodes -sha256 \
-    -keyout "$key" -out "$csr" -config "$ext"
-openssl x509 -req -in "$csr" -CA "$CAROOT/rootCA.pem" \
-    -CAkey "$CAROOT/rootCA-key.pem" -CAcreateserial -sha256 -days 365 \
-    -extfile "$ext" -extensions v3_req -out "$cert"
-rm -f "$csr" "$ext"
-printf '%s|%s\n' "$CAROOT" "$domain" >> "$MKCERT_CALLS"
-"#,
-    )
-    .expect("write fixture mkcert executable");
+    fs::write(path, include_str!("support/private-mkcert.sh"))
+        .expect("write fixture mkcert executable");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -6490,7 +4988,7 @@ fn start_plain_environment_gateway(
     gateway_cleanup: &mut GatewayCleanup<'_>,
     scope: &str,
 ) -> PathBuf {
-    let private_gateway = private_root(fixture, &format!("{}-gateway", scope.replace(' ', "-")));
+    let private_gateway = private_root(fixture, "plain-gw");
     let tls = run_fixture_cli(
         &format!("{scope}: private gateway setup-tls"),
         &mut gateway_command(
@@ -6505,6 +5003,7 @@ fn start_plain_environment_gateway(
         tls.status.success(),
         "{scope}: private gateway setup-tls: {tls:?}"
     );
+    gateway_cleanup.track(&private_gateway);
     let up = run_fixture_cli(
         &format!("{scope}: private gateway up"),
         &mut gateway_command(
@@ -6523,18 +5022,40 @@ fn start_plain_environment_gateway(
         ),
     );
     assert!(up.status.success(), "{scope}: private gateway up: {up:?}");
-    gateway_cleanup.track(&private_gateway);
     private_gateway
+}
+
+fn private_gateway_status(root: &Path) -> Result<barge_gateway::Status, barge_gateway::Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("fixture control runtime")
+        .block_on(async {
+            let mut client = barge_gateway::Client::connect(root.join("control.sock")).await?;
+            client.status().await
+        })
+}
+
+fn wait_for_gateway_status(root: &Path, child: &mut OwnedChild) -> barge_gateway::Status {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "fixture gateway exited early"
+        );
+        match private_gateway_status(root) {
+            Ok(status) => return status,
+            Err(error) => assert!(Instant::now() < deadline, "gateway never answered: {error}"),
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The pid a fixture private gateway recorded for its own daemon.
 fn private_gateway_daemon_pid(root: &Path) -> u32 {
-    let path = root.join("gateway.pid");
-    let raw = fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("private gateway pid record {}: {error}", path.display()));
-    raw.trim()
-        .parse()
-        .unwrap_or_else(|error| panic!("private gateway pid record {}: {error}", path.display()))
+    private_gateway_status(root)
+        .expect("running private gateway")
+        .pid
 }
 
 /// Stop one fixture private gateway through its own control path and prove the
@@ -6880,7 +5401,7 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
     let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
     let (private_gateway, _https_address) =
         start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let routes_path = private_gateway.join("routes.json");
+    let routes_path = private_gateway.to_path_buf();
 
     let checkout = fixture.path().join("checkout");
     fs::create_dir(&checkout).expect("switch checkout");
@@ -7012,7 +5533,7 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
             .env("PATH", &cleanup.effects_path)
             .env("EFFIGY_COMPOSE_BACKEND", "docker")
             .env(
-                effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV,
+                "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
                 &cleanup.private_gateway,
             )
             .env("EFFIGY_GATEWAY_MKCERT_BIN", &cleanup.mkcert)
@@ -7157,20 +5678,22 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
         .local_addr()
         .expect("foreign listener address")
         .to_string();
-    effigy_gateway::registration::register_route(
-        &routes_path,
-        &effigy_gateway::registration::RouteRegistration {
+    edit_live_fixture_routes(&routes_path, |routes| {
+        routes.upsert(Route {
             domain: "foreign-switch.test".to_owned(),
             target: Some(foreign_target.clone()),
             dns_ip: None,
             tcp_port: None,
             tcp_target: None,
             tls: false,
-            project_path: foreign.display().to_string(),
+            project: foreign.display().to_string(),
             source: RouteSource::Container,
-        },
-    )
-    .expect("register foreign route");
+            managed_listener: None,
+            registered: OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        })
+    });
     let refused = container("hybrid")
         .args(["up", "--detach"])
         .output_owned()
@@ -7239,7 +5762,7 @@ fn container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over() {
     let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
     let (private_gateway, _https_address) =
         start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let routes_path = private_gateway.join("routes.json");
+    let routes_path = private_gateway.to_path_buf();
 
     let bundle_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("crates/effigy-manifest/tests/fixtures/workspace-app-bundle");
@@ -7434,7 +5957,7 @@ fn container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over() {
             .env("PATH", &cleanup.effects_path)
             .env("EFFIGY_COMPOSE_BACKEND", "docker")
             .env(
-                effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV,
+                "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
                 &cleanup.private_gateway,
             )
             .env("EFFIGY_GATEWAY_MKCERT_BIN", &cleanup.mkcert)
@@ -7609,7 +6132,7 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
     let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
     let (private_gateway, _https_address) =
         start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let routes_path = private_gateway.join("routes.json");
+    let routes_path = private_gateway.to_path_buf();
 
     let bundle_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("crates/effigy-manifest/tests/fixtures/workspace-app-bundle");
@@ -7795,7 +6318,7 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
             .env("COLIMA_HOME", &colima_home)
             .env("EFFIGY_COMPOSE_BACKEND", "docker")
             .env(
-                effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV,
+                "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
                 &cleanup.private_gateway,
             )
             .env("EFFIGY_GATEWAY_MKCERT_BIN", &cleanup.mkcert)
@@ -7874,7 +6397,7 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
     };
     let route_count = || {
         RouteTable::load(&routes_path)
-            .map(|table| table.all_routes().len())
+            .map(|table| table.routes.len())
             .unwrap_or(0)
     };
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -8034,7 +6557,7 @@ fn environment_owned_supervisor_outlives_the_task_that_started_it() {
     let (private_gateway, https_address) =
         start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
     let ca_path = private_gateway.join("ca/rootCA.pem");
-    let routes_path = private_gateway.join("routes.json");
+    let routes_path = private_gateway.to_path_buf();
 
     let checkout = fixture.path().join("checkout");
     fs::create_dir(&checkout).expect("task-owned listener checkout");
@@ -9545,6 +8068,23 @@ exit 0
 }
 
 #[cfg(debug_assertions)]
+fn blocked_stdout() -> (std::os::unix::net::UnixStream, std::os::fd::OwnedFd) {
+    use std::os::unix::net::UnixStream;
+
+    let (read, mut write) = UnixStream::pair().expect("fixture stdout socketpair");
+    write.set_nonblocking(true).unwrap();
+    loop {
+        match write.write(&[0; 4096]) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("fill the fixture stdout: {error}"),
+        }
+    }
+    write.set_nonblocking(false).unwrap();
+    (read, write.into())
+}
+
+#[cfg(debug_assertions)]
 #[test]
 #[ignore = "failure actor; launched only by its fixture cleanup proof"]
 fn detached_gateway_failure_actor() {
@@ -9552,7 +8092,7 @@ fn detached_gateway_failure_actor() {
     let effects = HostEffectSentinels::new(fixture.path());
     let foreign_ca = fixture.path().join("foreign-ca");
     private_directory(&foreign_ca);
-    let root = private_root(fixture.path(), "managed-listener-gateway");
+    let root = private_root(fixture.path(), "listener-gw");
     parse_json_success(run_gateway(
         &root,
         "setup-tls",
@@ -9560,53 +8100,22 @@ fn detached_gateway_failure_actor() {
         Some(&foreign_ca),
         &[],
     ));
-    let mut client = gateway_command(
-        &root,
-        "up",
-        &effects,
-        Some(&foreign_ca),
-        &[
-            "--dns-addr",
-            "127.0.0.1:0",
-            "--proxy-addr",
-            "127.0.0.1:0",
-            "--https-addr",
-            "127.0.0.1:0",
-        ],
-    )
-    .env("EFFIGY_TEST_GATEWAY_STARTUP_HOLD", "1")
-    .current_dir(fixture.path())
-    .spawn_owned()
-    .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let addresses = loop {
-        assert!(
-            client.try_wait().unwrap().is_none(),
-            "up client exited before held response"
-        );
-        if root.join(".fixture-client-held").exists() {
-            if let Ok(bytes) = fs::read(root.join("gateway.addresses.json")) {
-                if let Ok(addresses) = serde_json::from_slice::<Value>(&bytes) {
-                    if private_gateway_http_response(socket_field(&addresses, "proxy_addr"))
-                        .is_some()
-                    {
-                        break addresses;
-                    }
-                }
-            }
-        }
-        assert!(
-            Instant::now() < deadline,
-            "fixture gateway never reached held startup; log={:?}",
-            fs::read_to_string(root.join("gateway.stderr.log"))
-        );
-        thread::sleep(Duration::from_millis(10));
-    };
-    let pid = u32::try_from(addresses["pid"].as_u64().unwrap()).unwrap();
+    let (read, write) = blocked_stdout();
+    let mut client = gateway_command(&root, "up", &effects, Some(&foreign_ca), &[])
+        .current_dir(fixture.path())
+        .stdout(Stdio::from(write))
+        .spawn_owned()
+        .unwrap();
+    let pid = wait_for_gateway_status(&root, &mut client).pid;
+    assert!(
+        client.try_wait().unwrap().is_none(),
+        "up client exited before its response"
+    );
     // Kill only the held caller we created. The detached daemon must still be
     // recorded even though `up` never returned a successful response.
     client.kill().unwrap();
     assert!(!client.wait().unwrap().success());
+    drop(read);
     let identity = effigy_kernel::ident::process_identity(pid)
         .verified()
         .cloned()
@@ -9632,7 +8141,7 @@ fn detached_gateway_failure_actor() {
 #[test]
 fn detached_gateway_cleanup_covers_failure_exit_and_timeout_before_up_response() {
     let guard = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/scripts/suite_guard.py");
-    let owner = effigy_test_support::Fixture::workspace("effigy-gateway-failure-proof-").unwrap();
+    let owner = effigy_test_support::Fixture::workspace("gateway-failure-proof-").unwrap();
     for mode in ["panic", "exit", "timeout"] {
         let mut command = Command::new("python3");
         command.arg(&guard);

@@ -330,8 +330,9 @@ startup. The gateway reports its actual OS-assigned addresses and the fixture
 CA path; clients supply that CA and resolve route names to the HTTPS address.
 Private state validation currently requires Unix ownership and permission
 checks, and fails closed on other platforms.
-The implementation lives in `effigy-gateway` and the runner's gateway
-command boundary; the CLI and container host integration carry the selection.
+Barge owns the host implementation in `barge-gateway`. Effigy's gateway
+command and `runner::gateway_client` carry the selection through CLI and
+container integration.
 See the [private gateway guide](../../guides/063-container-system-guide.md#private-gateway-for-disposable-consumers)
 and [gateway architecture](../architecture/020-container-infrastructure-design.md).
 This capability does not qualify fixed-port consumer adapters or hybrid

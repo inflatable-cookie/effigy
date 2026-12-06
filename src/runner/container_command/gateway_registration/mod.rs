@@ -352,7 +352,11 @@ pub(super) fn tls_route_exposure(
 
 fn live_route_matches(desired: &DesiredRoute, live: &barge_gateway::RouteEntry) -> bool {
     desired
-        .to_barge_route()
+        .to_barge_route(
+            crate::runner::gateway_client::desired::AliasBind::from_private(
+                crate::runner::gateway_client::paths::selected_private_root().is_some(),
+            ),
+        )
         .ok()
         .flatten()
         .is_some_and(|wanted| {

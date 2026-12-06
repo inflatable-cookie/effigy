@@ -2293,8 +2293,6 @@ pub(super) fn by_name(name: &str) -> &'static dyn Scenario {
 
 // --- Engine-lane scenarios: placeholders, not kernel work (§12.5). ---
 
-// Gateway endpoint commits run against the user-owned daemon, watcher and
-// live HTTP in effigy-gateway::server::endpoint_faults (test:gateway:proxy).
 // Vault rotation is exercised by effigy-secrets::storage::tests::faults_engine_vault_rotation
 // through the dependency fault hooks (test:secrets:vault).
 // The out-of-process managed-run supervisor is killed at every kernel

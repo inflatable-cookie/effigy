@@ -140,14 +140,12 @@ where
 {
     let mut args = args.into_iter();
     let mut state_root = None;
-    let mut replace = false;
     let mut idle_grace_secs = None;
     let mut dns_addr = None;
     let mut proxy_addr = None;
     let mut https_addr = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--replace" if !replace => replace = true,
             "--idle-grace-secs" if idle_grace_secs.is_none() => {
                 let value =
                     next_required_value(&mut args, CliParseError::MissingFlagValue { flag: arg })?;
@@ -215,7 +213,6 @@ where
     };
     Ok(Command::InternalGateway(InternalGatewayArgs {
         private,
-        replace,
         idle_grace_secs,
     }))
 }

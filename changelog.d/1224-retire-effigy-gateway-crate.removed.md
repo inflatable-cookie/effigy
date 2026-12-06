@@ -1,0 +1,1 @@
+Effigy retires `crates/effigy-gateway` in favor of Barge's shared `barge-gateway` crate. Effigy automatically reconciles its desired routes from `machine.db` when it starts a gateway host, including after a restart, or joins a running host.

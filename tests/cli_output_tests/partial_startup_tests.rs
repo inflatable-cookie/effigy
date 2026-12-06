@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "../support/route_table_fixture.rs"]
+mod route_table_fixture;
+
 struct Process(OwnedChild);
 
 struct Stack {
@@ -20,22 +23,23 @@ struct Stack {
 struct Fixture {
     root: effigy_test_support::Fixture,
     stacks: Vec<Stack>,
+    gateway: effigy_test_support::Fixture,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.stacks.clear();
         // Stop the disposable gateway through its own control path while its
-        // PID record still exists; the root removal comes after this.
-        let _ = private_gateway(self.root.path(), "down");
+        // control socket is still reachable.
+        let _ = private_gateway(self.root.path(), self.gateway.path(), "down");
     }
 }
 
 /// Run one `effigy gateway` lifecycle command against the fixture's private
 /// gateway root. Its CA comes from the fixture mkcert, never the host's.
-fn private_gateway(root: &Path, subcommand: &str) -> Output {
+fn private_gateway(root: &Path, gateway: &Path, subcommand: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_effigy"))
         .args(["gateway", subcommand, "--private-state-root"])
-        .arg(root.join("home/.effigy/gateway"))
+        .arg(gateway)
         .arg("--json")
         .env("HOME", root.join("home"))
         .env("EFFIGY_GATEWAY_MKCERT_BIN", root.join("bin/mkcert"))
@@ -80,28 +84,22 @@ impl Fixture {
             fs::Permissions::from_mode(0o700),
         )
         .expect("mode");
-        // One disposable private gateway serves every stack. It lives under the
-        // fixture HOME, where the route store the assertions read also lives,
-        // and its CA comes from a fixture mkcert rather than the host's. It is
-        // started before any stack activates, so concurrent activations reuse
-        // it instead of racing for the gateway transition lock.
-        let gateway = root.path().join("home/.effigy/gateway");
-        fs::create_dir_all(&gateway).expect("disposable private gateway");
-        fs::set_permissions(&gateway, fs::Permissions::from_mode(0o700)).expect("gateway mode");
+        let gateway = effigy_test_support::Fixture::short_home("pg-").expect("private gateway");
         fs::write(root.path().join("bin/mkcert"), MKCERT).expect("fixture mkcert");
         fs::set_permissions(
             root.path().join("bin/mkcert"),
             fs::Permissions::from_mode(0o700),
         )
         .expect("mkcert mode");
-        for subcommand in ["setup-tls", "up"] {
-            let output = private_gateway(root.path(), subcommand);
-            assert!(output.status.success(), "{subcommand}: {output:?}");
-        }
         let mut fixture = Self {
             root,
             stacks: Vec::new(),
+            gateway,
         };
+        for subcommand in ["setup-tls", "up"] {
+            let output = private_gateway(fixture.root.path(), fixture.gateway.path(), subcommand);
+            assert!(output.status.success(), "{subcommand}: {output:?}");
+        }
         for i in 0..3 {
             fixture.add_stack(i);
         }
@@ -211,9 +209,6 @@ version = "16"
             port,
         });
     }
-    fn gateway_root(&self) -> PathBuf {
-        self.root.path().join("home/.effigy/gateway")
-    }
     /// Give stack `i` an environment health budget of `secs`. The budget an
     /// environment declares is the bound its activation's runtime inventory
     /// reads share, so a proof can inject seconds instead of the default
@@ -276,7 +271,7 @@ version = "16"
                     std::env::var("PATH").expect("PATH")
                 ),
             )
-            .env("EFFIGY_GATEWAY_PRIVATE_STATE_ROOT", self.gateway_root())
+            .env("EFFIGY_GATEWAY_PRIVATE_STATE_ROOT", self.gateway.path())
             .env(
                 "EFFIGY_GATEWAY_MKCERT_BIN",
                 self.root.path().join("bin/mkcert"),
@@ -314,18 +309,10 @@ version = "16"
             .expect("publish complete private control");
     }
     fn routes(&self) -> Value {
-        effigy_gateway::endpoint_store::EndpointStore::new(self.root.path().join("home"))
-            .snapshot()
-            .expect("private endpoint snapshot")
-            .document("routes")
-            .expect("private routes")
-            .clone()
+        route_table_fixture::read(self.gateway.path()).expect("private desired routes")
     }
     fn save_routes(&self, document: Value) {
-        let table = serde_json::from_value(document).expect("private route table");
-        effigy_gateway::endpoint_store::EndpointStore::new(self.root.path().join("home"))
-            .transaction(|snapshot| snapshot.set_routes(&table))
-            .expect("publish private route claims");
+        route_table_fixture::write(self.gateway.path(), document).expect("publish private routes");
     }
     fn probe(&mut self, i: usize) {
         writeln!(self.stacks[i].session.get_mut(), "still-running").expect("existing exec stream");
@@ -741,18 +728,7 @@ fn private_three_scopes_concurrent_resume_replacement_and_cli_refusals() {
         table["routes"][name] = route;
     }
     fixture.save_routes(table);
-    let mut siblings = fixture.routes();
-    // Route::scope serializes None as absent, including a loaded JSON null.
-    // Canonicalize only that field; all ownership and foreign fields stay exact.
-    for route in siblings["routes"]
-        .as_object_mut()
-        .expect("route table")
-        .values_mut()
-    {
-        if route.get("scope") == Some(&Value::Null) {
-            route.as_object_mut().expect("route object").remove("scope");
-        }
-    }
+    let siblings = fixture.routes();
     let before_ids: Vec<Value> = (0..3).map(|i| fixture.state(i)["id"].clone()).collect();
     for i in 0..3 {
         fixture.probe(i);
@@ -1062,39 +1038,7 @@ fn private_service_child() {
 
 /// Fixture mkcert: a disposable CA and server certificate, issued with the
 /// openssl steps the private gateway tests use. Never touches a host trust store.
-const MKCERT: &str = r#"#!/bin/sh
-set -eu
-if [ "${1-}" = "-help" ]; then
-    exit 0
-fi
-if [ "${1-}" = "-install" ]; then
-    exit 97
-fi
-cert=
-key=
-domain=
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        -cert-file) cert=$2; shift 2 ;;
-        -key-file) key=$2; shift 2 ;;
-        *) domain=$1; shift ;;
-    esac
-done
-mkdir -p "$CAROOT"
-if [ ! -f "$CAROOT/rootCA.pem" ] || [ ! -f "$CAROOT/rootCA-key.pem" ]; then
-    printf '[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n[dn]\nCN=Effigy disposable fixture CA\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n' > "$CAROOT/rootCA.cnf"
-    openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
-        -keyout "$CAROOT/rootCA-key.pem" -out "$CAROOT/rootCA.pem" -config "$CAROOT/rootCA.cnf"
-    rm -f "$CAROOT/rootCA.cnf"
-fi
-csr="$cert.csr"
-ext="$cert.ext"
-printf '[req]\ndistinguished_name=dn\nreq_extensions=v3_req\nprompt=no\n[dn]\nCN=%s\n[v3_req]\nsubjectAltName=DNS:%s\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' "$domain" "$domain" > "$ext"
-openssl req -newkey rsa:2048 -nodes -sha256 -keyout "$key" -out "$csr" -config "$ext"
-openssl x509 -req -in "$csr" -CA "$CAROOT/rootCA.pem" -CAkey "$CAROOT/rootCA-key.pem" \
-    -CAcreateserial -sha256 -days 365 -extfile "$ext" -extensions v3_req -out "$cert"
-rm -f "$csr" "$ext"
-"#;
+const MKCERT: &str = include_str!("../support/private-mkcert.sh");
 
 const BACKEND: &str = r#"import sys,os,json,pathlib,time,socket
 root=pathlib.Path(os.environ['PRIVATE_BACKEND_ROOT']); cwd=pathlib.Path.cwd(); args=sys.argv[1:]

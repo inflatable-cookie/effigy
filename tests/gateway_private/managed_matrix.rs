@@ -252,10 +252,7 @@ impl<'a> Case<'a> {
             .env("COLIMA_HOME", self.home.join("colima"))
             .env("EFFIGY_COMPOSE_BACKEND", "docker")
             .env("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", "1")
-            .env(
-                effigy_gateway::private_state::PRIVATE_STATE_ROOT_ENV,
-                self.gateway,
-            )
+            .env("EFFIGY_GATEWAY_PRIVATE_STATE_ROOT", self.gateway)
             .env("EFFIGY_GATEWAY_MKCERT_BIN", &self.effects.private_mkcert)
             .env("EFFECT_LOG", &self.effects.log)
             .env("MKCERT_CALLS", &self.effects.mkcert_calls)

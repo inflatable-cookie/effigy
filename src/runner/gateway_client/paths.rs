@@ -9,6 +9,7 @@
 //! inside a caller-owned private root.
 
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::SocketAddr as UnixSocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,7 +46,14 @@ pub(crate) fn active_paths(private_root: Option<&Path>) -> Result<Paths, Gateway
     let selected = selected_private_root();
     if let Some(root) = private_root.or(selected.as_deref()) {
         validate_private_root(root)?;
-        return Ok(private_paths(root));
+        let paths = private_paths(root);
+        UnixSocketAddr::from_pathname(&paths.control).map_err(|error| {
+            GatewayClientError::new(
+                "resolve the private gateway control socket",
+                format!("{}: {error}", paths.control.display()),
+            )
+        })?;
+        return Ok(paths);
     }
     #[cfg(test)]
     return Ok(private_paths(&test_gateway_home()));

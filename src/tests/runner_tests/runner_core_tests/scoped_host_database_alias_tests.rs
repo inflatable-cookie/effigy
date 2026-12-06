@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::runner::gateway_client::{
-    desired::{load_desired_routes, lookup_route, upsert_desired_routes, DesiredRoute},
+    desired::{load_desired_routes, lookup_route, upsert_desired_routes, AliasBind, DesiredRoute},
     paths::{active_home, set_test_gateway_home},
 };
 use crate::runner::tests::prelude::*;
@@ -185,42 +185,27 @@ struct PrivateGateway {
 
 fn start_private_gateway(dns_port: u16) -> PrivateGateway {
     let home = active_home(None).expect("fixture gateway home");
-    let desired = load_desired_routes(&home).expect("read the published routes");
-    // This fixture binds the native database port. Barge's private hosts
-    // enforce ephemeral TCP binds, so reuse the fixed-port fixture proxy.
-    let mut table = effigy_gateway::routes::RouteTable::new();
-    for route in desired {
-        table
-            .upsert(serde_json::from_value(serde_json::json!(route)).expect("shared route record"));
-    }
-    let table = std::sync::Arc::new(std::sync::RwLock::new(table));
-    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
-    let dns_shutdown = shutdown_rx.clone();
-    let alias_table = std::sync::Arc::clone(&table);
+    // The workflow uses the native database port on fixture-only loopback
+    // aliases. Configure explicit listeners and paths for this in-process host.
+    let mut config = barge_gateway::Config::new(barge_gateway::Paths::new(&home));
+    config.dns_bind = (Ipv4Addr::LOCALHOST, dns_port).into();
+    config.http_bind = (Ipv4Addr::LOCALHOST, 0).into();
+    config.https_bind = (Ipv4Addr::LOCALHOST, 0).into();
+    let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let worker = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("private gateway runtime");
-        runtime.block_on(async move {
-            let config = effigy_gateway::dns::DnsConfig {
-                bind_addr: (Ipv4Addr::LOCALHOST, dns_port).into(),
-                tld: "test".to_owned(),
-                resolve_to: Ipv4Addr::LOCALHOST,
-            };
-            let dns = tokio::spawn(effigy_gateway::dns::run_dns_server(
+            .expect("fixture gateway runtime")
+            .block_on(crate::runner::gateway_client::serve_host(
                 config,
-                table,
-                std::sync::Arc::new(effigy_gateway::stats::GatewayStats::new()),
-                std::sync::Arc::new(effigy_gateway::dns::DnsCache::new(Duration::from_millis(
-                    50,
-                ))),
-                dns_shutdown,
-            ));
-            let _ =
-                effigy_gateway::tcp_alias::run_tcp_alias_manager(alias_table, shutdown_rx).await;
-            dns.abort();
-        });
+                Some(home),
+                AliasBind::Native,
+                async {
+                    let _ = shutdown_rx.changed().await;
+                },
+            ))
+            .expect("serve fixture gateway");
     });
     PrivateGateway {
         shutdown,
@@ -295,7 +280,7 @@ fn native_alias_addresses(test_name: &str) -> Option<Vec<Ipv4Addr>> {
     let mut addresses = Vec::with_capacity(REQUIRED_ALIASES);
     let mut occupied = 0;
     let mut unavailable = 0;
-    for address in effigy_gateway::loopback::pool() {
+    for address in (1..=250).map(|octet| Ipv4Addr::new(127, 1, 0, octet)) {
         match TcpListener::bind((address, 5432)) {
             Ok(_) => {
                 addresses.push(address);

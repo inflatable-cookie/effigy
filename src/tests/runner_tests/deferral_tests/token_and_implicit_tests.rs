@@ -11,7 +11,9 @@ use effigy_execution::{ExecutionEnvironmentPlan, ExecutionSurface, TaskExecution
 fn fake_app_full_id(root: &std::path::Path) -> String {
     let policy = crate::runner::test_support::load_fixture_policy(root, Some("web"))
         .expect("fixture policy");
-    effigy_gateway::ports::sha256_hex(format!("{}-app-1", policy.project_name).as_bytes())
+    crate::runner::workspace_client::guest_fake::hex_sha256(
+        format!("{}-app-1", policy.project_name).as_bytes(),
+    )
 }
 
 /// Runs one guest-owned script (the provisioning seam's `sh -lc` text) against
@@ -299,9 +301,7 @@ exit 0
     let old_path = std::env::var("PATH").ok().unwrap_or_default();
     let lease_home = root.join("lease-home");
     let temp_home = root.join("fake-home");
-    let gateway_home = temp_home.join(".effigy/gateway");
     fs::create_dir_all(&lease_home).expect("mkdir lease home");
-    fs::create_dir_all(&gateway_home).expect("mkdir fake gateway home");
     // The guest root is the image's filesystem: base directories the image
     // always ships, then the artifact cache the host seeds for the guest.
     for base in ["guest/usr/local/bin", "guest/tmp"] {

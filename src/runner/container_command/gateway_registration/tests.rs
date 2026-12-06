@@ -627,7 +627,7 @@ fn down_withdraws_every_route_the_checkout_path_owns() {
 #[test]
 fn registered_gateway_routes_match_project_requires_exact_project_owned_routes() {
     let dir = std::env::temp_dir().join(format!(
-        "effigy-gateway-registration-match-{}",
+        "gateway-registration-match-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time")
@@ -694,7 +694,7 @@ fn registered_gateway_routes_match_project_requires_exact_project_owned_routes()
 #[test]
 fn prune_stale_container_routes_removes_old_domains_for_same_project() {
     let dir = std::env::temp_dir().join(format!(
-        "effigy-gateway-prune-{}",
+        "gateway-prune-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time")
