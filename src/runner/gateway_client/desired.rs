@@ -22,9 +22,7 @@ use effigy_kernel::id::{EndpointKind, ResourceId, Scope};
 use effigy_kernel::observe::{Observed, UnknownReason};
 use effigy_kernel::outcome::Invocation;
 use effigy_kernel::root::StateRoot;
-use effigy_kernel::run::{
-    Effect, FactOptions, Fence, MachineFacts, Reconciled, SettlementAdapter,
-};
+use effigy_kernel::run::{Effect, FactOptions, Fence, MachineFacts, Reconciled, SettlementAdapter};
 use effigy_kernel::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -202,9 +200,8 @@ pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, Gate
     let Some(state) = record.state else {
         return Ok(Vec::new());
     };
-    let snapshot: Value = serde_json::from_str(&state).map_err(|error| {
-        GatewayClientError::new("read the machine gateway route record", error)
-    })?;
+    let snapshot: Value = serde_json::from_str(&state)
+        .map_err(|error| GatewayClientError::new("read the machine gateway route record", error))?;
     let snapshot = decode_snapshot(snapshot)?;
     let table = route_table(&snapshot)?;
     let mut routes = Vec::with_capacity(table.len());
@@ -266,9 +263,8 @@ fn write_routes(
 ) -> Result<(), GatewayClientError> {
     let cx = bounded_effect_context(WRITE_BUDGET);
     let cleanup = cleanup_context(WRITE_BUDGET);
-    let root = StateRoot::runtime_machine_effects(&cx, home).map_err(|error| {
-        GatewayClientError::new("prepare the machine gateway state", error)
-    })?;
+    let root = StateRoot::runtime_machine_effects(&cx, home)
+        .map_err(|error| GatewayClientError::new("prepare the machine gateway state", error))?;
     let mut adapter = RouteRecordAdapter;
     let mut facts = MachineFacts::begin(
         &cx,
@@ -282,9 +278,10 @@ fn write_routes(
         &mut adapter,
     )
     .map_err(|error| GatewayClientError::new("lock the machine gateway route record", error))?;
-    let mut snapshot = match facts.state().map_err(|error| {
-        GatewayClientError::new("read the machine gateway route record", error)
-    })? {
+    let mut snapshot = match facts
+        .state()
+        .map_err(|error| GatewayClientError::new("read the machine gateway route record", error))?
+    {
         Some(value) => decode_snapshot(value)?,
         None => empty_snapshot(),
     };
@@ -303,9 +300,7 @@ fn write_routes(
     let claims = endpoint_claims(&snapshot)?;
     facts
         .publish_retained(generation, &claims, &snapshot, Duration::ZERO)
-        .map_err(|error| {
-            GatewayClientError::new("publish the machine gateway route record", error)
-        })
+        .map_err(|error| GatewayClientError::new("publish the machine gateway route record", error))
 }
 
 /// The shared row's identity: one machine-facts store, keyed `gateway-endpoints`.
@@ -408,18 +403,14 @@ fn route_table_mut(snapshot: &mut Value) -> Result<&mut Map<String, Value>, Gate
             "the endpoint store record is not an object",
         ));
     };
-    let documents = snapshot
-        .entry("documents")
-        .or_insert_with(|| json!({}));
+    let documents = snapshot.entry("documents").or_insert_with(|| json!({}));
     let Some(documents) = documents.as_object_mut() else {
         return Err(GatewayClientError::new(
             "write the machine gateway route record",
             "the endpoint store documents are not an object",
         ));
     };
-    let document = documents
-        .entry(ROUTE_DOCUMENT)
-        .or_insert_with(|| json!({}));
+    let document = documents.entry(ROUTE_DOCUMENT).or_insert_with(|| json!({}));
     let Some(document) = document.as_object_mut() else {
         return Err(GatewayClientError::new(
             "write the machine gateway route record",

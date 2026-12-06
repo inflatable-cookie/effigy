@@ -46,8 +46,11 @@ impl TestCa {
         let mut params = rcgen::CertificateParams::default();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         Self {
-            issuer: rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap())
-                .expect("fixture CA"),
+            issuer: rcgen::CertifiedIssuer::self_signed(
+                params,
+                rcgen::KeyPair::generate().unwrap(),
+            )
+            .expect("fixture CA"),
         }
     }
 }
@@ -358,11 +361,17 @@ fn a_legacy_record_reads_losslessly_and_rewrites_in_place() {
     assert!(wanted.tls);
     assert_eq!(wanted.owner.tool, "effigy");
     assert_eq!(wanted.owner.token, "/work/app");
-    assert_eq!(wanted.owner.checkout.as_deref(), Some(Path::new("/work/app")));
+    assert_eq!(
+        wanted.owner.checkout.as_deref(),
+        Some(Path::new("/work/app"))
+    );
 
     let wanted = mysql.to_barge_route().expect("convert").expect("a route");
     assert_eq!(wanted.upstream, None);
-    assert_eq!(wanted.tcp.expect("alias").bind, SocketAddrV4::new(Ipv4Addr::new(127, 1, 0, 1), 3306));
+    assert_eq!(
+        wanted.tcp.expect("alias").bind,
+        SocketAddrV4::new(Ipv4Addr::new(127, 1, 0, 1), 3306)
+    );
 
     // Writing the same routes back keeps every field the record already had,
     // including the documents a pinned build still writes.
@@ -370,7 +379,10 @@ fn a_legacy_record_reads_losslessly_and_rewrites_in_place() {
     let stored = stored_record(home.path());
     assert_eq!(stored["schema"], json!(1));
     assert_eq!(stored["documents"]["ports"], legacy["documents"]["ports"]);
-    assert_eq!(stored["documents"]["loopback"], legacy["documents"]["loopback"]);
+    assert_eq!(
+        stored["documents"]["loopback"],
+        legacy["documents"]["loopback"]
+    );
     assert_eq!(stored["domains"], legacy["domains"]);
     assert_eq!(
         stored_routes(home.path()),
@@ -477,8 +489,8 @@ fn a_production_host_follows_barge_paths_and_its_installation_receipt() {
     )
     .expect("installation receipt");
     let paths = production_paths().expect("Barge resolves the machine gateway");
-    let config = host_config(paths, None, HostOptions::default())
-        .expect("production host configuration");
+    let config =
+        host_config(paths, None, HostOptions::default()).expect("production host configuration");
     assert_eq!(
         config.local_tlds,
         vec!["test".to_owned(), "dev.example".to_owned()]
@@ -716,17 +728,17 @@ fn a_reinstalled_host_gets_every_live_route_back() {
         drop(first);
         let second_state = home.path().join("gateway-two");
         let mut spawned: Option<RunningHost> = None;
-        let report = ensure_connected_and_reconcile(
-            &private_paths(&second_state),
-            home.path(),
-            || {
+        let report =
+            ensure_connected_and_reconcile(&private_paths(&second_state), home.path(), || {
                 spawned = Some(RunningHost::spawn(&second_state));
                 Ok(())
-            },
-        )
-        .await
-        .expect("start and reconcile the reinstalled host");
-        let second = spawned.expect("the reconciliation started a host").ready().await;
+            })
+            .await
+            .expect("start and reconcile the reinstalled host");
+        let second = spawned
+            .expect("the reconciliation started a host")
+            .ready()
+            .await;
         assert_eq!(report.registered, vec!["api.test", "app.test"]);
         let mut client = second.connect().await;
         let live = listed(&mut client).await;
@@ -758,7 +770,11 @@ fn a_removed_route_does_not_come_back_after_a_reinstall() {
         // Forget the route on both sides: the durable record and the live host.
         remove_desired_routes(home.path(), &["removed.test".to_owned()])
             .expect("forget the desired route");
-        let owner = removed.to_barge_route().expect("convert").expect("a route").owner;
+        let owner = removed
+            .to_barge_route()
+            .expect("convert")
+            .expect("a route")
+            .owner;
         assert!(client
             .unregister("removed.test", &owner)
             .await

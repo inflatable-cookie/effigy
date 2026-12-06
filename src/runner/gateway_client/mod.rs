@@ -257,7 +257,8 @@ async fn connect_when_ready(control: &Path) -> Result<Client, GatewayClientError
         }
         tokio::time::sleep(HOST_START_POLL).await;
     }
-    let reason = first_failure.unwrap_or_else(|| "the host did not answer before the deadline".to_owned());
+    let reason =
+        first_failure.unwrap_or_else(|| "the host did not answer before the deadline".to_owned());
     Err(GatewayClientError::new(
         "connect to the machine gateway",
         reason,
@@ -274,12 +275,12 @@ fn already_serves(existing: &RouteEntry, wanted: &Route) -> bool {
 }
 
 fn owner_is_effigy(existing: &Owner, wanted: &Route) -> bool {
-    existing.tool == EFFIGY_TOOL && wanted.owner.tool == EFFIGY_TOOL && existing.token == wanted.owner.token
+    existing.tool == EFFIGY_TOOL
+        && wanted.owner.tool == EFFIGY_TOOL
+        && existing.token == wanted.owner.token
 }
 
 /// A DNS name as the host compares it: no trailing dot, lower case.
 fn normalized_name(name: &str) -> String {
-    name.strip_suffix('.')
-        .unwrap_or(name)
-        .to_ascii_lowercase()
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
 }
