@@ -1862,6 +1862,10 @@ routes = [
 
 ### Operator gateway setup and control
 
+For fresh-machine setup across macOS and Linux or step-by-step migration from
+`v0.16`/`v0.17` to `v0.18.0` (including Barge cutover and manual fallback
+cleanup), see [`086-v0.18.0-consumer-migration.md`](086-v0.18.0-consumer-migration.md).
+
 If Barge already hosts your gateway, run `effigy gateway up` to publish
 Effigy's routes to it. Use Barge to change its system setup, stop it, or
 replace it.

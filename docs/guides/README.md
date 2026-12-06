@@ -122,6 +122,8 @@ Use when:
 ### Release and distribute Effigy-managed software
 
 Read:
+- [`086-v0.18.0-consumer-migration.md`](086-v0.18.0-consumer-migration.md)
+  for fresh-machine gateway setup and upgrading from v0.16 / v0.17 to v0.18.0
 - [`085-v0.15.0-consumer-migration.md`](085-v0.15.0-consumer-migration.md)
   before upgrading an Effigy consumer from v0.14.1 to v0.15.0
 - [`083-v0.14.0-consumer-migration.md`](083-v0.14.0-consumer-migration.md)
@@ -255,6 +257,7 @@ Deprecated but still link-stable:
 ### Distribution and Adoption
 
 - [`047-agent-and-cross-repo-adoption.md`](047-agent-and-cross-repo-adoption.md)
+- [`086-v0.18.0-consumer-migration.md`](086-v0.18.0-consumer-migration.md)
 - [`085-v0.15.0-consumer-migration.md`](085-v0.15.0-consumer-migration.md)
 - [`083-v0.14.0-consumer-migration.md`](083-v0.14.0-consumer-migration.md)
 - [`049-ci-binary-distribution-and-release-protocol.md`](049-ci-binary-distribution-and-release-protocol.md)
