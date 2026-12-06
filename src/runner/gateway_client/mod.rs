@@ -236,9 +236,11 @@ pub(crate) async fn serve_host(
             Ok(HostOutcome::Served)
         }
         Election::Client(_client) => Ok(HostOutcome::AlreadyServing),
-        other => Err(GatewayClientError::new(
+        // Barge's election owns outcomes this build does not serve; nothing
+        // about it is Effigy's to describe, so the refusal never prints it.
+        _ => Err(GatewayClientError::new(
             "elect the machine gateway host",
-            format!("the election returned an outcome this build does not serve: {other:?}"),
+            "the election returned an outcome this build does not serve; upgrade Effigy",
         )),
     }
 }

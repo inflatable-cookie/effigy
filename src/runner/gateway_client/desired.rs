@@ -173,7 +173,7 @@ pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, Gate
         Observed::Unknown(reason) => {
             return Err(GatewayClientError::new(
                 "read the machine gateway route record",
-                format!("{reason:?}"),
+                reason,
             ))
         }
     };
@@ -183,7 +183,7 @@ pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, Gate
         Observed::Unknown(reason) => {
             return Err(GatewayClientError::new(
                 "read the machine gateway route record",
-                format!("{reason:?}"),
+                reason,
             ))
         }
     };
@@ -193,7 +193,7 @@ pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, Gate
         Observed::Unknown(reason) => {
             return Err(GatewayClientError::new(
                 "read the machine gateway route record",
-                format!("{reason:?}"),
+                reason,
             ))
         }
     };
