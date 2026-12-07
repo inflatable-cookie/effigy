@@ -146,10 +146,32 @@
       "workspace_command"
     ],
     "entrypoints": [
+      "bootstrap_command",
       "bundle_command",
+      "changelog_command",
+      "container_command",
+      "contracts_command",
+      "defer_command",
+      "deploy_command",
+      "deps_command",
+      "docs_command",
+      "doctor_ports",
+      "exec_command",
       "execute",
+      "format_command",
+      "gateway_command",
+      "release_command",
+      "rhai_command",
       "run_control",
-      "workspace_client"
+      "script_command",
+      "secrets_command",
+      "service_command",
+      "skill_command",
+      "state_command",
+      "tasks_command",
+      "uninstall_command",
+      "workspace_client",
+      "workspace_command"
     ],
     "environment": [
       "container_command",
@@ -179,9 +201,11 @@
       "deferral",
       "exec_command",
       "gateway_client",
+      "gateway_command",
       "managed_color",
       "managed_run",
       "managed_secrets",
+      "managed_shell",
       "managed_wait",
       "program_fallback",
       "run_control",
@@ -240,6 +264,7 @@
       "scratch"
     ],
     "qa_group_command": [
+      "execute",
       "task_engine"
     ],
     "run_control": [

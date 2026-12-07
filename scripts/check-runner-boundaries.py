@@ -58,6 +58,32 @@ def first_targets(text):
     return result
 
 
+def relative_targets(text, climbed, depth):
+    """Resolve a super use tree until it reaches the runner module."""
+    if climbed == depth:
+        return first_targets(text)
+    if climbed > depth:
+        return set()
+    text = text.lstrip()
+    chain = re.match(r"(?:super\s*::\s*)+", text)
+    if chain:
+        return relative_targets(text[chain.end():], climbed + len(re.findall(r"\bsuper\b", chain.group())), depth)
+    if not text.startswith("{"):
+        return set()
+    end = boundary._matching_brace_end(text, 0)
+    result, start, nesting = set(), 1, 0
+    for index in range(1, end):
+        char = text[index]
+        if char == "{":
+            nesting += 1
+        elif char == "}" and nesting:
+            nesting -= 1
+        elif (char == "," and not nesting) or (char == "}" and not nesting):
+            result.update(relative_targets(text[start:index], climbed, depth))
+            start = index + 1
+    return result
+
+
 def reexports(source, modules):
     """Map direct module re-exports to their owner, including grouped names."""
     result = {}
@@ -91,18 +117,41 @@ def edges(root):
         source = production(path)
         # Visibility scopes name an ancestor, not a dependency.
         source = re.sub(r"\bpub\s*\(\s*in\s+[^)]*\)", " ", source)
-        patterns = [r"\bcrate\s*::\s*runner\s*::"]
         rel = path.relative_to(runner)
-        if len(rel.parts) == 1 or len(rel.parts) == 2 and rel.name == "mod.rs":
-            patterns.append(r"\bsuper\s*::")
-        for pattern in patterns:
-            for match in re.finditer(pattern, source):
-                if pattern == r"\bsuper\s*::" and source[:match.start()].rstrip().endswith("::"):
+        file_depth = len(rel.parts) - (rel.name == "mod.rs")
+        # Braces in functions and use groups do not add a module level. Keep
+        # their place on the stack so nested inline modules leave it correctly.
+        events = re.compile(rf"\bmod\s+{IDENT}\s*\{{|[{{}}]|\bcrate\s*::\s*runner\s*::|\bsuper\s*::(?:\s*super\s*::)*")
+        scopes = []
+        inline_depth = 0
+        relative_group_end = 0
+        for match in events.finditer(source):
+            token = match.group()
+            if token.startswith("mod"):
+                scopes.append(True)
+                inline_depth += 1
+                continue
+            if token == "{":
+                scopes.append(False)
+                continue
+            if token == "}":
+                if scopes and scopes.pop():
+                    inline_depth -= 1
+                continue
+            if token.startswith("super"):
+                if match.start() < relative_group_end or source[:match.start()].rstrip().endswith("::"):
                     continue
-                for name in first_targets(source[match.end():]):
-                    target = name if name in modules else aliases.get(name)
-                    if target and target != source_owner:
-                        found.add((source_owner, target))
+                tail = source[match.end():]
+                if tail.lstrip().startswith("{"):
+                    opening = match.end() + len(tail) - len(tail.lstrip())
+                    relative_group_end = boundary._matching_brace_end(source, opening)
+                names = relative_targets(tail, len(re.findall(r"\bsuper\b", token)), file_depth + inline_depth)
+            else:
+                names = first_targets(source[match.end():])
+            for name in names:
+                target = name if name in modules else aliases.get(name)
+                if target and target != source_owner:
+                    found.add((source_owner, target))
     return modules, found
 
 
@@ -181,6 +230,31 @@ const S: &str = "crate::runner::gamma";
         save()
         assert not check(root)
         alpha.write_text(alpha.read_text() + "use crate::runner::{gamma::thing};\n")
+        assert check(root) == ["new edge: alpha -> gamma"]
+        # A leaf, a mod.rs and an inline module have different depths.
+        alpha.write_text("use super::beta;\n")
+        nested = runner / "alpha"
+        nested.mkdir()
+        leaf = nested / "leaf.rs"
+        leaf.write_text("use super::super::{gamma, exported};\n")
+        assert check(root) == ["new edge: alpha -> gamma"]
+        leaf.write_text("use super::gamma;\n")
+        assert not check(root)
+        leaf.write_text("use super::{super::{gamma, exported}};\n")
+        assert check(root) == ["new edge: alpha -> gamma"]
+        leaf.write_text("use super::{super::super::gamma};\n")
+        assert not check(root)
+        leaf.write_text("mod inner { fn f() { super::super::super::gamma::f(); } }\n")
+        assert check(root) == ["new edge: alpha -> gamma"]
+        leaf.write_text("mod inner { use super::super::gamma; }\n")
+        assert not check(root)
+        deep = nested / "deep"
+        deep.mkdir()
+        (deep / "mod.rs").write_text("use super::super::gamma;\n")
+        assert check(root) == ["new edge: alpha -> gamma"]
+        (deep / "mod.rs").write_text("use super::gamma;\n")
+        assert not check(root)
+        leaf.write_text("use super::super::gamma;\n")
         assert check(root) == ["new edge: alpha -> gamma"]
         (runner / "tests").mkdir()
         (runner / "tests/ignored.rs").write_text("use crate::runner::gamma;")
