@@ -454,12 +454,17 @@ starts belong to kernel custody: the fixture waits for the recorded helpers
 before removing its tree and refuses to delete a tree a helper still writes, so
 no test-side group kill reaches outside a recorded identity.
 
-Committed test and agent scratch rules stay portable: tests and ad-hoc scratch
-write under the run's `TMPDIR` (or `[scratch].root` in `~/.effigy/config.toml`
-when configured on a host). Machine-specific volume paths live in user config,
-Nucleus Storage settings and uncommitted local instructions (`AGENTS.local.md`),
-never in committed repository guidance; dated historical logs, receipts or
-decision records stay as written.
+Committed test and agent scratch rules stay portable: tests write under the
+run's `TMPDIR` (or `[scratch].root` in `~/.effigy/config.toml` when configured
+on a host), and ad-hoc agent scratch (probes, logs, packets, hand-made
+fixtures) gets a root from `barge scratch new --label <what>` and is released
+with `barge scratch done <path>`, falling back to the run's `TMPDIR` only when
+Barge is not installed. A loose folder made at a drive root, in the home
+folder, or directly in a scratch area (on Tom's Mac, `/Volumes/Stash/scratch`)
+is a straggler rather than a shortcut; forgotten Barge roots expire on their
+own. Machine-specific volume paths live in user config and Nucleus Storage
+settings, never in committed repository guidance; dated historical logs,
+receipts or decision records stay as written.
 
 Shell harnesses follow the same rule through `${TMPDIR:-/tmp}` `mktemp`
 templates; `effigy qa:docs:mktemp` fails a bare `mktemp` or a `/tmp`-shaped
