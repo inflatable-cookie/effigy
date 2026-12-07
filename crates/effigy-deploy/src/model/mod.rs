@@ -5,18 +5,18 @@ use std::path::Path;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-pub(in crate::runner::deploy_command) mod derive;
-pub(in crate::runner::deploy_command) mod manifest;
-pub(in crate::runner::deploy_command) mod merge;
-pub(in crate::runner::deploy_command) mod production;
-pub(in crate::runner::deploy_command) mod vocabulary;
+pub(crate) mod derive;
+pub(crate) mod manifest;
+pub(crate) mod merge;
+pub(crate) mod production;
+pub(crate) mod vocabulary;
 
 /// Which layer supplied a resolved model key: the bound environment, the
 /// shared `[deploy.model]`, or withheld because the shared value was
 /// development-only.
-pub(in crate::runner::deploy_command) const PROVENANCE_ENVIRONMENT: &str = "environment";
-pub(in crate::runner::deploy_command) const PROVENANCE_SHARED: &str = "shared";
-pub(in crate::runner::deploy_command) const PROVENANCE_MISSING: &str = "missing";
+pub(crate) const PROVENANCE_ENVIRONMENT: &str = "environment";
+pub(crate) const PROVENANCE_SHARED: &str = "shared";
+pub(crate) const PROVENANCE_MISSING: &str = "missing";
 
 use super::provider::DeployProviderProvenance;
 

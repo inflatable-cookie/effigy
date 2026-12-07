@@ -1,0 +1,25 @@
+[package]
+name = "effigy-deploy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Deployment model derivation, provider packaging, and deploy command execution for Effigy"
+
+[dependencies]
+effigy-cli = { path = "../effigy-cli" }
+effigy-core = { path = "../effigy-core" }
+effigy-manifest = { path = "../effigy-manifest" }
+effigy-rhai = { path = "../effigy-rhai" }
+effigy-state = { path = "../effigy-state" }
+effigy-ui = { path = "../effigy-ui" }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

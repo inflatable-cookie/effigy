@@ -136,7 +136,7 @@ pub(super) struct ManifestDeployModelSecret {
     pub(super) notes: Option<String>,
 }
 
-pub(in crate::runner::deploy_command) fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 

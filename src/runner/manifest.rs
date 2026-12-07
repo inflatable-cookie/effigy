@@ -19,16 +19,26 @@ pub(in crate::runner) fn load_task_manifest_with_inspection(
 }
 
 pub(super) fn map_manifest_error(error: ManifestError) -> super::RunnerError {
+    let stale_local_install = match &error {
+        ManifestError::Parse { path, .. } => stale_repo_local_install(path).map(Box::new),
+        ManifestError::Read { .. }
+        | ManifestError::Compose { .. }
+        | ManifestError::Render { .. } => None,
+    };
+    map_manifest_error_with_stale(error, stale_local_install)
+}
+
+pub(super) fn map_manifest_error_with_stale(
+    error: ManifestError,
+    stale_local_install: Option<Box<effigy_core::build_info::StaleLocalInstall>>,
+) -> super::RunnerError {
     match error {
         ManifestError::Read { path, error } => super::RunnerError::TaskManifestRead { path, error },
-        ManifestError::Parse { path, error } => {
-            let stale_local_install = stale_repo_local_install(&path).map(Box::new);
-            super::RunnerError::TaskManifestParse {
-                path,
-                error,
-                stale_local_install,
-            }
-        }
+        ManifestError::Parse { path, error } => super::RunnerError::TaskManifestParse {
+            path,
+            error,
+            stale_local_install,
+        },
         ManifestError::Compose { path, detail } => {
             super::RunnerError::TaskManifestCompose { path, detail }
         }

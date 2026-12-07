@@ -4,11 +4,12 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::provider::ManifestDeployProviderConfig;
-use crate::runner::error::RunnerError;
-use crate::runner::manifest::load_task_manifest_with_inspection;
+use effigy_manifest::load_task_manifest_with_inspection;
 
-pub(super) fn load_deploy_config(repo_root: &Path) -> Result<ManifestDeployConfig, RunnerError> {
+use super::provider::ManifestDeployProviderConfig;
+use crate::DeployError;
+
+pub(super) fn load_deploy_config(repo_root: &Path) -> Result<ManifestDeployConfig, DeployError> {
     let loaded =
         load_task_manifest_with_inspection(&repo_root.join(effigy_manifest::TASK_MANIFEST_FILE))?;
     let deploy_value = loaded
@@ -16,7 +17,7 @@ pub(super) fn load_deploy_config(repo_root: &Path) -> Result<ManifestDeployConfi
         .get("deploy")
         .cloned()
         .ok_or_else(|| {
-            RunnerError::task_invocation(
+            DeployError::task_invocation(
                 "no `[deploy]` section found in the composed manifest".to_owned(),
             )
         })?;
@@ -25,9 +26,9 @@ pub(super) fn load_deploy_config(repo_root: &Path) -> Result<ManifestDeployConfi
 
 pub(super) fn parse_deploy_config(
     deploy_value: &toml::Value,
-) -> Result<ManifestDeployConfig, RunnerError> {
+) -> Result<ManifestDeployConfig, DeployError> {
     deploy_value.clone().try_into().map_err(|error| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "failed to parse composed `[deploy]` config: {error}"
         ))
     })
@@ -56,10 +57,10 @@ impl ManifestDeployConfig {
     pub(super) fn resolve_environment(
         &self,
         requested: Option<&str>,
-    ) -> Result<ResolvedDeployEnvironment, RunnerError> {
+    ) -> Result<ResolvedDeployEnvironment, DeployError> {
         if let Some(name) = requested {
             let config = self.envs.get(name).cloned().ok_or_else(|| {
-                RunnerError::task_invocation(undeclared_environment_message(
+                DeployError::task_invocation(undeclared_environment_message(
                     name,
                     &self.declared_environments(),
                 ))
@@ -87,7 +88,7 @@ impl ManifestDeployConfig {
                     "no <ENV> given; using the only declared environment `{only}`. Name the environment explicitly in a later release; the single-environment default is available for one release"
                 )],
             }),
-            many => Err(RunnerError::task_invocation(format!(
+            many => Err(DeployError::task_invocation(format!(
                 "`deploy model` and `deploy export` require <ENV>; declared environments: {}",
                 many.join(", ")
             ))),

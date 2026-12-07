@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub(in crate::runner::deploy_command) struct DeployProviderPhaseReport {
+pub(crate) struct DeployProviderPhaseReport {
     pub schema: String,
     pub phase: String,
     pub provider: String,
@@ -19,7 +19,7 @@ pub(in crate::runner::deploy_command) struct DeployProviderPhaseReport {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub(in crate::runner::deploy_command) struct DeployProviderPhaseCheck {
+pub(crate) struct DeployProviderPhaseCheck {
     pub name: String,
     pub status: DeployProviderCheckStatus,
     #[serde(default)]
@@ -30,7 +30,7 @@ pub(in crate::runner::deploy_command) struct DeployProviderPhaseCheck {
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub(in crate::runner::deploy_command) enum DeployProviderReportStatus {
+pub(crate) enum DeployProviderReportStatus {
     Planned,
     Ok,
     Warning,
@@ -41,7 +41,7 @@ pub(in crate::runner::deploy_command) enum DeployProviderReportStatus {
 }
 
 impl DeployProviderReportStatus {
-    pub(in crate::runner::deploy_command) fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Planned => "planned",
             Self::Ok => "ok",
@@ -53,14 +53,14 @@ impl DeployProviderReportStatus {
         }
     }
 
-    pub(in crate::runner::deploy_command) fn allows_preflight_progress(self) -> bool {
+    pub(crate) fn allows_preflight_progress(self) -> bool {
         matches!(self, Self::Planned | Self::Ok)
     }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub(in crate::runner::deploy_command) enum DeployProviderCheckStatus {
+pub(crate) enum DeployProviderCheckStatus {
     Planned,
     Ok,
     Warning,
@@ -71,7 +71,7 @@ pub(in crate::runner::deploy_command) enum DeployProviderCheckStatus {
 }
 
 impl DeployProviderCheckStatus {
-    pub(in crate::runner::deploy_command) fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Planned => "planned",
             Self::Ok => "ok",
@@ -88,21 +88,21 @@ pub(super) fn validate_provider_phase_report(
     provider_name: &str,
     phase: &str,
     report: &DeployProviderPhaseReport,
-) -> Result<(), RunnerError> {
+) -> Result<(), DeployError> {
     if report.schema != "effigy.deploy-provider.report.v1" {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deploy provider `{provider_name}` {phase} report has unsupported schema `{}`",
             report.schema
         )));
     }
     if report.provider != provider_name {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deploy provider `{provider_name}` {phase} report declares provider `{}`",
             report.provider
         )));
     }
     if report.phase != phase {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deploy provider `{provider_name}` {phase} report declares phase `{}`",
             report.phase
         )));
@@ -115,7 +115,7 @@ pub(super) fn validate_provider_report_status(
     provider_name: &str,
     phase: &str,
     report: &DeployProviderPhaseReport,
-) -> Result<(), RunnerError> {
+) -> Result<(), DeployError> {
     let valid = match phase {
         "preflight" => matches!(
             report.status,
@@ -154,7 +154,7 @@ pub(super) fn validate_provider_report_status(
     if valid {
         return Ok(());
     }
-    Err(RunnerError::task_invocation(format!(
+    Err(DeployError::task_invocation(format!(
         "deploy provider `{provider_name}` {phase} report returned unsupported status `{}`",
         report.status.as_str()
     )))

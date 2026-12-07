@@ -991,6 +991,7 @@ dependencies = [
  "effigy-contracts",
  "effigy-core",
  "effigy-data",
+ "effigy-deploy",
  "effigy-deps",
  "effigy-docs-policy",
  "effigy-doctor",
@@ -1176,6 +1177,23 @@ dependencies = [
 [[package]]
 name = "effigy-data"
 version = "0.17.0"
+
+[[package]]
+name = "effigy-deploy"
+version = "0.17.0"
+dependencies = [
+ "effigy-cli",
+ "effigy-core",
+ "effigy-manifest",
+ "effigy-rhai",
+ "effigy-state",
+ "effigy-ui",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
 
 [[package]]
 name = "effigy-deps"

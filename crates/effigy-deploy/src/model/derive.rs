@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use effigy_manifest::task_runtime::{ManifestManagedRun, ManifestTask};
+use effigy_manifest::{load_task_manifest, load_task_manifest_with_inspection};
 
 use super::super::config::parse_deploy_config;
 use super::manifest::*;
@@ -12,13 +13,12 @@ use super::vocabulary::{
     decode_backing_mode, decode_service_runtime, static_site_approximation_notice, ServiceRuntime,
 };
 use super::*;
-use crate::runner::error::RunnerError;
-use crate::runner::manifest::{load_task_manifest, load_task_manifest_with_inspection};
+use crate::DeployError;
 
-pub(in crate::runner::deploy_command) fn derive_deploy_model(
+pub(crate) fn derive_deploy_model(
     repo_root: &Path,
     requested_env: Option<&str>,
-) -> Result<DeployModel, RunnerError> {
+) -> Result<DeployModel, DeployError> {
     let loaded =
         load_task_manifest_with_inspection(&repo_root.join(effigy_manifest::TASK_MANIFEST_FILE))?;
     let deploy_value = loaded
@@ -26,16 +26,16 @@ pub(in crate::runner::deploy_command) fn derive_deploy_model(
         .get("deploy")
         .cloned()
         .ok_or_else(|| {
-            RunnerError::task_invocation("`deploy model` requires `[deploy.model]`".to_owned())
+            DeployError::task_invocation("`deploy model` requires `[deploy.model]`".to_owned())
         })?;
     let config = parse_deploy_config(&deploy_value)?;
     let resolved_env = config.resolve_environment(requested_env)?;
 
     let model_value = config.model.clone().ok_or_else(|| {
-        RunnerError::task_invocation("`deploy model` requires `[deploy.model]`".to_owned())
+        DeployError::task_invocation("`deploy model` requires `[deploy.model]`".to_owned())
     })?;
     let shared: ManifestDeployModelConfig = model_value.try_into().map_err(|error| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "failed to parse composed `[deploy.model]` config: {error}"
         ))
     })?;
@@ -50,7 +50,7 @@ pub(in crate::runner::deploy_command) fn derive_deploy_model(
                 .clone()
                 .try_into::<ManifestDeployModelOverride>()
                 .map_err(|error| {
-                    RunnerError::task_invocation(format!(
+                    DeployError::task_invocation(format!(
                         "failed to parse `[deploy.{}.model]` overrides: {error}",
                         resolved_env.name.as_deref().unwrap_or("<env>")
                     ))
@@ -193,7 +193,7 @@ fn derive_service(
     repo_root: &Path,
     service: &ManifestDeployModelService,
     runtime: ServiceRuntime,
-) -> Result<Option<DeployService>, RunnerError> {
+) -> Result<Option<DeployService>, DeployError> {
     let manifest = load_child_manifest(repo_root, &service.source_root)?;
     let mut warnings = service.warnings.clone().unwrap_or_default();
 
@@ -253,12 +253,13 @@ fn derive_service(
 fn load_child_manifest(
     repo_root: &Path,
     dir: &str,
-) -> Result<effigy_manifest::TaskManifest, RunnerError> {
+) -> Result<effigy_manifest::TaskManifest, DeployError> {
     load_task_manifest(
         &repo_root
             .join(dir)
             .join(effigy_manifest::TASK_MANIFEST_FILE),
     )
+    .map_err(DeployError::from)
 }
 
 struct ResolvedTaskStep {
@@ -271,7 +272,7 @@ fn resolve_task_step(
     manifest: &effigy_manifest::TaskManifest,
     dir: &str,
     step: Option<&ManifestDeployModelTaskStep>,
-) -> Result<ResolvedTaskStep, RunnerError> {
+) -> Result<ResolvedTaskStep, DeployError> {
     let Some(step) = step else {
         return Ok(ResolvedTaskStep {
             command: None,
@@ -319,7 +320,7 @@ fn resolve_task_step(
             warnings: Vec::new(),
             omit_service: false,
         }),
-        None => Err(RunnerError::task_invocation(format!(
+        None => Err(DeployError::task_invocation(format!(
             "required task `{}` is missing or non-command in `{dir}/effigy.toml`",
             step.task
         ))),
@@ -352,7 +353,7 @@ fn normalize_task_command(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::derive_deploy_model;
-    use crate::runner::deploy_command::model::vocabulary::{BackingServiceMode, ServiceRuntime};
+    use crate::model::vocabulary::{BackingServiceMode, ServiceRuntime};
     use std::fs;
 
     fn write(path: &std::path::Path, body: &str) {

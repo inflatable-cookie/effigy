@@ -65,7 +65,7 @@ pub(super) fn render_deploy_history_text(report: &DeployHistoryReport) -> String
 #[cfg(test)]
 mod tests {
     use super::{render_deploy_history_text, render_deploy_status_text};
-    use crate::runner::deploy_command::report::{
+    use crate::report::{
         DeployHistoryItem, DeployHistoryReport, DeployStatusReport, HISTORY_SCHEMA, STATUS_SCHEMA,
     };
 

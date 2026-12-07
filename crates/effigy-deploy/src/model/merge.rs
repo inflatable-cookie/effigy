@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::manifest::*;
 use super::{PROVENANCE_ENVIRONMENT, PROVENANCE_SHARED};
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 
 #[derive(Debug)]
 pub(super) struct EffectiveModel {
@@ -14,7 +14,7 @@ pub(super) struct EffectiveModel {
 pub(super) fn resolve_effective_model(
     mut model: ManifestDeployModelConfig,
     overrides: Option<ManifestDeployModelOverride>,
-) -> Result<EffectiveModel, RunnerError> {
+) -> Result<EffectiveModel, DeployError> {
     let mut provenance = BTreeMap::new();
     let missing = BTreeSet::new();
 
@@ -42,7 +42,7 @@ pub(super) fn resolve_effective_model(
                 .iter_mut()
                 .find(|service| service.name == service_override.name)
             else {
-                return Err(RunnerError::task_invocation(format!(
+                return Err(DeployError::task_invocation(format!(
                     "`[deploy.<env>.model.services]` overrides service `{}`, which the shared `[deploy.model.services]` does not declare; declared services: {}",
                     service_override.name,
                     join_or_none(&declared_services)
@@ -62,7 +62,7 @@ pub(super) fn resolve_effective_model(
                 .iter_mut()
                 .find(|service| service.name == backing_override.name)
             else {
-                return Err(RunnerError::task_invocation(format!(
+                return Err(DeployError::task_invocation(format!(
                     "`[deploy.<env>.model.backing_services]` overrides backing service `{}`, which the shared `[deploy.model.backing_services]` does not declare; declared backing services: {}",
                     backing_override.name,
                     join_or_none(&declared_backing)
@@ -82,7 +82,7 @@ pub(super) fn resolve_effective_model(
                 .iter_mut()
                 .find(|secret| secret.name == secret_override.name)
             else {
-                return Err(RunnerError::task_invocation(format!(
+                return Err(DeployError::task_invocation(format!(
                     "`[deploy.<env>.model.secrets]` overrides secret `{}`, which the shared `[deploy.model.secrets]` does not declare; declared secrets: {}",
                     secret_override.name,
                     join_or_none(&declared_secrets)
@@ -139,7 +139,7 @@ fn merge_service(
     service: &mut ManifestDeployModelService,
     overrides: &ManifestDeployModelServiceOverride,
     provenance: &mut BTreeMap<String, String>,
-) -> Result<(), RunnerError> {
+) -> Result<(), DeployError> {
     let prefix = format!("services.{}", service.name);
     if let Some(value) = &overrides.role {
         service.role = value.clone();
@@ -234,7 +234,7 @@ fn merge_task_step(
     shared: Option<ManifestDeployModelTaskStep>,
     overrides: &ManifestDeployModelTaskStepOverride,
     key: &str,
-) -> Result<ManifestDeployModelTaskStep, RunnerError> {
+) -> Result<ManifestDeployModelTaskStep, DeployError> {
     let mut step = shared.unwrap_or(ManifestDeployModelTaskStep {
         task: String::new(),
         optional: None,
@@ -270,7 +270,7 @@ fn merge_task_step(
         step.warning_severity = Some(value.clone());
     }
     if step.task.trim().is_empty() {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deployment model override `{key}` must set `task`; the shared `[deploy.model]` has no step for it"
         )));
     }
@@ -281,7 +281,7 @@ fn merge_health(
     shared: Option<ManifestDeployModelHealth>,
     overrides: &ManifestDeployModelHealthOverride,
     key: &str,
-) -> Result<ManifestDeployModelHealth, RunnerError> {
+) -> Result<ManifestDeployModelHealth, DeployError> {
     let mut health = shared.unwrap_or(ManifestDeployModelHealth {
         kind: String::new(),
         path: String::new(),
@@ -293,7 +293,7 @@ fn merge_health(
         health.path = value.clone();
     }
     if health.kind.trim().is_empty() || health.path.trim().is_empty() {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deployment model override `{key}` must set both `kind` and `path`; the shared `[deploy.model]` has no health check for it"
         )));
     }
@@ -304,7 +304,7 @@ fn merge_output(
     shared: Option<ManifestDeployModelOutput>,
     overrides: &ManifestDeployModelOutputOverride,
     key: &str,
-) -> Result<ManifestDeployModelOutput, RunnerError> {
+) -> Result<ManifestDeployModelOutput, DeployError> {
     let mut output = shared.unwrap_or(ManifestDeployModelOutput {
         kind: String::new(),
         path: String::new(),
@@ -324,7 +324,7 @@ fn merge_output(
         output.detect_static_fallback = Some(value);
     }
     if output.kind.trim().is_empty() || output.path.trim().is_empty() {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deployment model override `{key}` must set both `kind` and `path`; the shared `[deploy.model]` has no output for it"
         )));
     }
@@ -501,11 +501,11 @@ fn join_or_none(values: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::resolve_effective_model;
-    use crate::runner::deploy_command::model::manifest::{
+    use crate::model::manifest::{
         ManifestDeployModelApp, ManifestDeployModelConfig, ManifestDeployModelOverride,
         ManifestDeployModelService, ManifestDeployModelServiceOverride,
     };
-    use crate::runner::deploy_command::model::{PROVENANCE_ENVIRONMENT, PROVENANCE_SHARED};
+    use crate::model::{PROVENANCE_ENVIRONMENT, PROVENANCE_SHARED};
     use std::collections::BTreeMap;
 
     fn shared_model() -> ManifestDeployModelConfig {
