@@ -82,6 +82,27 @@ fn execute_rhai_script_process_helpers_accept_cwd_and_env_options() {
 }
 
 #[test]
+fn process_stream_keeps_piped_stdio_and_reports_child_status() {
+    let root = temp_root("stream-piped-stdio");
+    let context = ScriptContext {
+        cwd: root.clone(),
+        repo_root: root,
+        task_name: "demo".to_owned(),
+        stop_requested: install_stop_requested_flag().expect("stop flag"),
+    };
+    let script = r#"
+        let streamed = process::stream(
+            "sh",
+            ["-lc", "test ! -t 1 || exit 31; printf stream-output; exit 23"],
+        );
+        if streamed["status"] != 23 { throw("stream exit status"); }
+        if streamed["success"] { throw("stream success status"); }
+    "#;
+
+    execute_rhai_script(&context, script, &[], &callbacks()).expect("execute");
+}
+
+#[test]
 fn execute_rhai_script_exposes_trim_string_helper() {
     let root = temp_root("trim-string");
     let context = ScriptContext {

@@ -904,17 +904,47 @@ pub(crate) fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
     // SAFETY: fcntl returned a newly owned descriptor.
     Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
+fn inherited_winsize() -> Option<libc::winsize> {
+    inherited_winsize_from(&[libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO])
+}
+
+fn inherited_winsize_from(descriptors: &[RawFd]) -> Option<libc::winsize> {
+    for fd in descriptors {
+        // SAFETY: winsize contains only integer fields, and ioctl writes into
+        // this correctly sized storage when the borrowed descriptor is a TTY.
+        let mut winsize = unsafe { std::mem::zeroed::<libc::winsize>() };
+        // SAFETY: fd is borrowed and winsize points to writable storage for the
+        // duration of the ioctl call.
+        if unsafe { libc::ioctl(*fd, libc::TIOCGWINSZ, &mut winsize) } == 0
+            && winsize.ws_col > 0
+            && winsize.ws_row > 0
+        {
+            return Some(winsize);
+        }
+    }
+    None
+}
+
 fn pty() -> io::Result<(OwnedFd, OwnedFd)> {
+    pty_with_winsize(inherited_winsize())
+}
+
+fn pty_with_winsize(mut winsize: Option<libc::winsize>) -> io::Result<(OwnedFd, OwnedFd)> {
     let mut master = -1;
     let mut slave = -1;
-    // SAFETY: two writable descriptor slots; null settings request OS defaults.
+    let winsize_pointer = winsize.as_mut().map_or(std::ptr::null_mut(), |winsize| {
+        winsize as *mut libc::winsize
+    });
+    // SAFETY: two writable descriptor slots; the optional window size remains
+    // writable and live for the call, and null requests OS defaults when no
+    // TTY was found.
     if unsafe {
         libc::openpty(
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            winsize_pointer,
         )
     } < 0
     {
@@ -923,4 +953,72 @@ fn pty() -> io::Result<(OwnedFd, OwnedFd)> {
     // SAFETY: successful openpty returns two fresh, distinct descriptors.
     let _pair = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     Ok((duplicate(master)?, duplicate(slave)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inherited_winsize_from, pty_with_winsize};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    #[test]
+    fn custody_pty_inherits_a_valid_parent_winsize() {
+        let mut source_master = -1;
+        let mut source_slave = -1;
+        // SAFETY: openpty receives writable descriptor slots and null optional
+        // name/termios/window-size pointers; successful descriptors are owned below.
+        let result = unsafe {
+            libc::openpty(
+                &mut source_master,
+                &mut source_slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(result, 0, "create source PTY");
+        // SAFETY: openpty succeeded and returned two fresh descriptors.
+        let (source_master, source_slave) = unsafe {
+            (
+                OwnedFd::from_raw_fd(source_master),
+                OwnedFd::from_raw_fd(source_slave),
+            )
+        };
+
+        let requested = libc::winsize {
+            ws_row: 37,
+            ws_col: 91,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: source_slave is a live PTY descriptor and requested points to
+        // a valid window-size value for the duration of the ioctl call.
+        assert_eq!(
+            unsafe {
+                libc::ioctl(
+                    source_slave.as_raw_fd(),
+                    libc::TIOCSWINSZ,
+                    &requested as *const libc::winsize,
+                )
+            },
+            0,
+            "set source PTY window size"
+        );
+
+        let inherited =
+            inherited_winsize_from(&[-1, source_master.as_raw_fd(), source_slave.as_raw_fd()])
+                .expect("find the first valid parent TTY size");
+        assert_eq!((inherited.ws_row, inherited.ws_col), (37, 91));
+
+        let (_master, slave) = pty_with_winsize(Some(inherited)).expect("create inherited PTY");
+        // SAFETY: winsize contains only integer fields, and ioctl writes into
+        // this correctly sized storage for the live PTY slave.
+        let mut actual = unsafe { std::mem::zeroed::<libc::winsize>() };
+        // SAFETY: slave is a live PTY descriptor and actual is writable storage.
+        assert_eq!(
+            unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCGWINSZ, &mut actual) },
+            0,
+            "read inherited PTY window size"
+        );
+        assert_eq!((actual.ws_row, actual.ws_col), (37, 91));
+    }
 }
