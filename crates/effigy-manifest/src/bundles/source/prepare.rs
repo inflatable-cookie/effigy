@@ -22,7 +22,7 @@ use effigy_kernel::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::{
     ffi::OsStrExt,
     fs::{OpenOptionsExt, PermissionsExt},
@@ -1931,36 +1931,8 @@ fn command(
             .into_os_string();
     }
 
-    let mut env = std::env::vars_os()
-        .filter(|(name, _)| {
-            !matches!(
-                name.to_str(),
-                Some(
-                    "EFFIGY_CUSTODY_NONCE"
-                        | "EFFIGY_PROBE_NONCE"
-                        | "GIT_DIR"
-                        | "GIT_WORK_TREE"
-                        | "GIT_COMMON_DIR"
-                        | "GIT_INDEX_FILE"
-                        | "GIT_OBJECT_DIRECTORY"
-                        | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
-                )
-            )
-        })
-        .map(|(name, value)| {
-            let upper = name.to_string_lossy().to_ascii_uppercase();
-            let secret = ["TOKEN", "PASSWORD", "SECRET", "PRIVATE_KEY"]
-                .iter()
-                .any(|word| upper.contains(word));
-            let value = if secret && !value.is_empty() {
-                SecretValue::new(value.as_bytes().to_vec()).map(EnvValue::Secret)
-            } else {
-                Ok(EnvValue::Plain(value))
-            };
-            value.map(|value| (name, value))
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()
-        .map_err(|err| io_error(manifest, err))?;
+    let mut env =
+        classify_source_environment(std::env::vars_os()).map_err(|err| io_error(manifest, err))?;
     env.insert("HOME".into(), EnvValue::Plain(home.as_os_str().into()));
     env.insert("GIT_TERMINAL_PROMPT".into(), EnvValue::Plain("0".into()));
     let mut child = Custody::spawn_source(
@@ -2032,6 +2004,51 @@ fn command(
             ),
         )),
     }
+}
+
+fn classify_source_environment(
+    environment: impl IntoIterator<Item = (OsString, OsString)>,
+) -> io::Result<BTreeMap<OsString, EnvValue>> {
+    environment
+        .into_iter()
+        .filter(|(name, _)| {
+            !matches!(
+                name.to_str(),
+                Some(
+                    "EFFIGY_CUSTODY_NONCE"
+                        | "EFFIGY_PROBE_NONCE"
+                        | "GIT_DIR"
+                        | "GIT_WORK_TREE"
+                        | "GIT_COMMON_DIR"
+                        | "GIT_INDEX_FILE"
+                        | "GIT_OBJECT_DIRECTORY"
+                        | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+                )
+            )
+        })
+        .map(|(name, value)| {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            let secret = ["TOKEN", "PASSWORD", "SECRET", "PRIVATE_KEY"]
+                .iter()
+                .any(|word| upper.contains(word));
+            let value = if secret && ambient_credential_candidate(value.as_bytes()) {
+                SecretValue::new(value.as_bytes().to_vec()).map(EnvValue::Secret)
+            } else {
+                Ok(EnvValue::Plain(value))
+            };
+            value.map(|value| (name, value))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()
+}
+
+/// Ambient settings count as credentials only when their values are long and
+/// are not plain signed or unsigned ASCII decimal integers.
+fn ambient_credential_candidate(value: &[u8]) -> bool {
+    let digits = value
+        .strip_prefix(b"+")
+        .or_else(|| value.strip_prefix(b"-"))
+        .unwrap_or(value);
+    value.len() >= 8 && !(!digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
 }
 fn snapshot(
     source: &Path,
@@ -2279,6 +2296,74 @@ mod tests {
             .enumerate()
             .map(|(index, plan)| (format!("source:{index}"), *plan))
             .collect()
+    }
+
+    #[test]
+    fn ambient_source_environment_skips_short_and_numeric_values() {
+        let environment = classify_source_environment([
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE".into(), "1".into()),
+            ("FOO_TOKEN_FLAG".into(), "true".into()),
+            ("MY_SECRET_COUNT".into(), "12345678".into()),
+            ("TOKEN_COUNT".into(), "-12345678".into()),
+            ("GITHUB_TOKEN".into(), "ghp_1234567890abcdef".into()),
+        ])
+        .unwrap();
+
+        for (name, value) in [
+            ("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1"),
+            ("FOO_TOKEN_FLAG", "true"),
+            ("MY_SECRET_COUNT", "12345678"),
+            ("TOKEN_COUNT", "-12345678"),
+        ] {
+            assert!(
+                matches!(
+                    environment.get(std::ffi::OsStr::new(name)),
+                    Some(EnvValue::Plain(plain)) if plain.to_str() == Some(value)
+                ),
+                "{name} should remain plain"
+            );
+        }
+        assert!(matches!(
+            environment.get(std::ffi::OsStr::new("GITHUB_TOKEN")),
+            Some(EnvValue::Secret(_))
+        ));
+    }
+
+    #[test]
+    fn short_ambient_token_value_does_not_block_git_fetch_depth_preflight() {
+        const CHILD_MARKER: &str = "EFFIGY_TEST_SHORT_TOKEN_GIT_FETCH_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            assert_eq!(
+                std::env::var("AGY_CLI_FORCE_FILE_TOKEN_STORAGE").unwrap(),
+                "1"
+            );
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = GitBundleRepo::new(tmp.path());
+            repo.commit_bundle(
+                "[bundle]\nname = \"fixture\"\n",
+                "[tasks.hello]\nrun = \"echo old\"\n",
+                "initial",
+                None,
+            );
+            let (manifest, prep) = git_consumer_fixture(tmp.path(), &repo.bare, Some("main"));
+
+            assert!(prepare_bundle_sources(&manifest, &prep).unwrap().is_some());
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("short_ambient_token_value_does_not_block_git_fetch_depth_preflight")
+            .arg("--nocapture")
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+            .env(CHILD_MARKER, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated Git acquisition failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
