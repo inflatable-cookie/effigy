@@ -119,8 +119,13 @@ fn timeout_from_deadline(
     }
 }
 
-/// Tear down a Compose stack via Barge `Compose::{kill, down_with_progress}`
-/// and release Colima virtiofs references afterwards.
+/// Tear down a Compose stack via Barge `Compose::{kill, down_with_progress}`.
+///
+/// This performs no Colima VirtioFS release: teardown callers run
+/// post-teardown inventory and volume commands after this returns, then
+/// release exactly once at the very end of their own sequence (effigy#1241).
+/// Only the direct [`super::implementation::shutdown_container`] wrapper,
+/// which owns no post-teardown steps, releases after this returns.
 pub fn shutdown_container_with_progress(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
@@ -139,7 +144,6 @@ pub fn shutdown_container_with_progress(
     compose
         .down_with_progress(&down_options, CONTAINER_SHUTDOWN_TIMEOUT, progress)
         .map_err(|error| map_barge_error("docker compose down", error))?;
-    super::colima_runtime::release_colima_virtiofs_references_after_teardown(repo_root, policy);
     Ok(())
 }
 

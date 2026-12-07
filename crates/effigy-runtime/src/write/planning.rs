@@ -215,3 +215,185 @@ services:
         assert_eq!(refs, vec!["demo-app:latest", "demo-worker:latest"]);
     }
 }
+
+#[cfg(test)]
+mod shutdown_release_tests {
+    use super::run_shutdown_compose_with_progress;
+    use effigy_containers::{EffectiveComposeSource, EffectiveContainerPolicy};
+    use effigy_manifest::{
+        ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerShutdownMode,
+        ManifestContainerStartup,
+    };
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().expect("lock")
+    }
+
+    /// Fake-colima teardown environment: every `colima` invocation is
+    /// recorded and succeeds, so the test counts how often the runtime's
+    /// shutdown step reaches the guest VirtioFS cache drop.
+    struct FakeColimaShutdownEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Vec<(&'static str, Option<OsString>)>,
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        calls: PathBuf,
+    }
+
+    impl FakeColimaShutdownEnv {
+        fn install() -> Self {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path().join("repo");
+            std::fs::create_dir_all(&root).expect("mkdir repo");
+            std::fs::write(
+                root.join("compose.yml"),
+                "services:\n  app:\n    image: alpine\n",
+            )
+            .expect("write compose file");
+            let home = temp.path().join("home");
+            std::fs::create_dir_all(home.join(".colima")).expect("mkdir colima home");
+            let calls = temp.path().join("colima-calls.log");
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                calls.display()
+            );
+            let bin_dir = temp.path().join("bin");
+            std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+            let colima = bin_dir.join("colima");
+            std::fs::write(&colima, script).expect("write fake colima");
+            std::fs::set_permissions(&colima, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake colima");
+            let lock = env_lock();
+            let path = format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let vars: [(&'static str, Option<OsString>); 5] = [
+                ("PATH", Some(OsString::from(path))),
+                ("EFFIGY_COMPOSE_BACKEND", Some(OsString::from("colima"))),
+                ("HOME", Some(home.as_os_str().to_owned())),
+                (
+                    "COLIMA_HOME",
+                    Some(home.join(".colima").as_os_str().to_owned()),
+                ),
+                ("LIMA_HOME", Some(home.join("_lima").as_os_str().to_owned())),
+            ];
+            let previous = vars
+                .iter()
+                .map(|(key, _)| (*key, std::env::var_os(key)))
+                .collect();
+            for (key, value) in &vars {
+                match value {
+                    Some(value) => unsafe {
+                        std::env::set_var(key, value);
+                    },
+                    None => unsafe {
+                        std::env::remove_var(key);
+                    },
+                }
+            }
+            Self {
+                _lock: lock,
+                previous,
+                _temp: temp,
+                root,
+                calls,
+            }
+        }
+
+        fn policy(&self) -> EffectiveContainerPolicy {
+            EffectiveContainerPolicy {
+                render: None,
+                repo_root: self.root.clone(),
+                name: "web".to_owned(),
+                driver: ManifestContainerDriver::Colima,
+                startup: ManifestContainerStartup::Detached,
+                profile: "effigy".to_owned(),
+                compose_source: EffectiveComposeSource::Direct,
+                compose_files: vec![self.root.join("compose.yml")],
+                managed_volumes: vec![],
+                borrowed_volumes: vec![],
+                data_peers: Vec::new(),
+                data_from: None,
+                shared_services: vec![],
+                project_name: "demo".to_owned(),
+                primary_service: "app".to_owned(),
+                dns_domain: None,
+                dns_base_domain: None,
+                runtime_host_key: None,
+                dns_tls: false,
+                dns_port: None,
+                dns_routes: vec![],
+                service_aliases: vec![],
+                declared_ports: vec![],
+                ports_declared_explicitly: false,
+                declared_mounts: vec![],
+                declared_media_mounts: vec![],
+                workspace_source: effigy_containers::artifact_source::WorkspaceSource::Checkout,
+                pull_production_hook: None,
+                health_check: None,
+                health_timeout_secs: 60,
+                secret_delivery: effigy_manifest::ManifestContainerSecretDelivery::ComposeEnv,
+                secret_runtime_dir: None,
+                source_secret_runtime_for_deferrals: false,
+                workspace_user: None,
+                workspace_home: None,
+                on_task_exit: ManifestContainerOnTaskExit::Stop,
+                shutdown: ManifestContainerShutdownMode::Graceful,
+                detach_timeout_secs: 10,
+                host_processes: vec![],
+                fs_events: Default::default(),
+            }
+        }
+    }
+
+    impl Drop for FakeColimaShutdownEnv {
+        fn drop(&mut self) {
+            for (key, value) in self.previous.drain(..) {
+                match value {
+                    Some(value) => unsafe {
+                        std::env::set_var(key, value);
+                    },
+                    None => unsafe {
+                        std::env::remove_var(key);
+                    },
+                }
+            }
+        }
+    }
+
+    /// The runtime's shutdown step performs no VirtioFS release: each
+    /// `container down`/`down --all`/`reset` path in `write.rs` releases
+    /// exactly once at the very end, after its post-teardown inventory and
+    /// volume commands. A release here would run before those commands
+    /// reopen worktree files and fire a second time (effigy#1241).
+    #[test]
+    fn runtime_shutdown_step_performs_no_virtiofs_release() {
+        let env = FakeColimaShutdownEnv::install();
+        let policy = env.policy();
+
+        run_shutdown_compose_with_progress(&env.root, &policy, &mut |_| {})
+            .expect("shutdown through fake colima");
+
+        let calls = std::fs::read_to_string(&env.calls)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert!(
+            calls.iter().any(|call| call.contains("down")),
+            "the shutdown must reach `compose down` through fake colima: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|call| call.contains("drop_caches")),
+            "the runtime shutdown step must not release VirtioFS references; \
+             each teardown path releases once at its end: {calls:?}"
+        );
+    }
+}

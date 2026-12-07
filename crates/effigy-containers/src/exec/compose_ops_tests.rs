@@ -344,3 +344,182 @@ fn prepare_compose_logs_command_uses_barge_logs_flags() {
     assert!(rendered.contains(&"--tail=100".to_owned()), "{rendered:?}");
     assert!(rendered.contains(&"app".to_owned()), "{rendered:?}");
 }
+
+/// Fake-colima teardown environment: every `colima` invocation is recorded
+/// and succeeds, so tests count how often a teardown reaches the guest
+/// VirtioFS cache drop.
+struct ColimaTeardownEnv {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    previous: Vec<(&'static str, Option<OsString>)>,
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    calls: PathBuf,
+}
+
+impl ColimaTeardownEnv {
+    fn install() -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("repo");
+        fs::create_dir_all(&root).expect("mkdir repo");
+        fs::write(
+            root.join("compose.yml"),
+            "services:\n  app:\n    image: alpine\n",
+        )
+        .expect("write compose file");
+        let home = temp.path().join("home");
+        fs::create_dir_all(home.join(".colima")).expect("mkdir colima home");
+        let calls = temp.path().join("colima-calls.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            calls.display()
+        );
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let colima = bin_dir.join("colima");
+        fs::write(&colima, script).expect("write fake colima");
+        fs::set_permissions(&colima, fs::Permissions::from_mode(0o755)).expect("chmod fake colima");
+        let lock = crate::test_env_lock();
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let vars: [(&'static str, Option<OsString>); 5] = [
+            ("PATH", Some(OsString::from(path))),
+            ("EFFIGY_COMPOSE_BACKEND", Some(OsString::from("colima"))),
+            ("HOME", Some(home.as_os_str().to_owned())),
+            (
+                "COLIMA_HOME",
+                Some(home.join(".colima").as_os_str().to_owned()),
+            ),
+            ("LIMA_HOME", Some(home.join("_lima").as_os_str().to_owned())),
+        ];
+        let previous = vars
+            .iter()
+            .map(|(key, _)| (*key, std::env::var_os(key)))
+            .collect();
+        for (key, value) in &vars {
+            match value {
+                Some(value) => unsafe {
+                    std::env::set_var(key, value);
+                },
+                None => unsafe {
+                    std::env::remove_var(key);
+                },
+            }
+        }
+        Self {
+            _lock: lock,
+            previous,
+            _temp: temp,
+            root,
+            calls,
+        }
+    }
+
+    fn policy(&self) -> crate::EffectiveContainerPolicy {
+        let mut policy = crate::policy::model::test_policy(&self.root);
+        policy.compose_files = vec![self.root.join("compose.yml")];
+        policy
+    }
+
+    fn colima_calls(&self) -> Vec<String> {
+        fs::read_to_string(&self.calls)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Guest VirtioFS cache-drop invocations: `colima ssh ... drop_caches`.
+    fn release_invocations(calls: &[String]) -> Vec<&String> {
+        calls
+            .iter()
+            .filter(|call| call.contains("drop_caches"))
+            .collect()
+    }
+}
+
+impl Drop for ColimaTeardownEnv {
+    fn drop(&mut self) {
+        for (key, value) in self.previous.drain(..) {
+            match value {
+                Some(value) => unsafe {
+                    std::env::set_var(key, value);
+                },
+                None => unsafe {
+                    std::env::remove_var(key);
+                },
+            }
+        }
+    }
+}
+
+/// The teardown itself performs no VirtioFS release: the runtime's
+/// `container down` and `reset` paths run post-teardown inventory and volume
+/// commands after `shutdown_container_with_progress` returns, then release
+/// exactly once at the very end. A release here would run before those
+/// commands reopen worktree files and fire a second time (effigy#1241).
+#[test]
+fn shutdown_teardown_performs_no_virtiofs_release() {
+    let env = ColimaTeardownEnv::install();
+    let policy = env.policy();
+
+    shutdown_container_with_progress(&env.root, &policy, false, &mut |_| {})
+        .expect("teardown through fake colima");
+
+    let calls = env.colima_calls();
+    assert!(
+        calls.iter().any(|call| call.contains("down")),
+        "the teardown must reach `compose down` through fake colima: {calls:?}"
+    );
+    assert!(
+        ColimaTeardownEnv::release_invocations(&calls).is_empty(),
+        "`shutdown_container_with_progress` must not release VirtioFS references; \
+         its caller releases once at the end of the teardown: {calls:?}"
+    );
+}
+
+/// The direct `shutdown_container` wrapper owns no post-teardown steps, so it
+/// releases the profile's VirtioFS references once, at the end of its own
+/// teardown (effigy#1241).
+#[test]
+fn shutdown_container_wrapper_releases_virtiofs_references_exactly_once() {
+    let env = ColimaTeardownEnv::install();
+    let policy = env.policy();
+
+    super::super::implementation::shutdown_container(&env.root, &policy)
+        .expect("teardown through fake colima");
+
+    let calls = env.colima_calls();
+    assert!(
+        calls.iter().any(|call| call.contains("down")),
+        "the teardown must reach `compose down` through fake colima: {calls:?}"
+    );
+    assert_eq!(
+        ColimaTeardownEnv::release_invocations(&calls).len(),
+        1,
+        "`shutdown_container` must release VirtioFS references exactly once, \
+         after its teardown: {calls:?}"
+    );
+}
+
+/// The end-of-teardown release itself runs the guest cache drop exactly once,
+/// so each runtime teardown path that calls it after its post-teardown steps
+/// pays one `colima ssh` round-trip (effigy#1241).
+#[test]
+fn virtiofs_release_after_teardown_runs_the_guest_cache_drop_once() {
+    let env = ColimaTeardownEnv::install();
+    let policy = env.policy();
+
+    super::super::colima_runtime::release_colima_virtiofs_references_after_teardown(
+        &env.root, &policy,
+    );
+
+    let calls = env.colima_calls();
+    assert_eq!(
+        ColimaTeardownEnv::release_invocations(&calls).len(),
+        1,
+        "one release must run one guest cache drop: {calls:?}"
+    );
+}
