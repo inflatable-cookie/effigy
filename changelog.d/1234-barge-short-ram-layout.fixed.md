@@ -1,1 +1,1 @@
-Accept Barge’s short RAM volume layout and skip unparseable volume entries with a warning.
+Update the Barge dependencies to a revision that supports the short RAM volume layout; Effigy’s own volume handling is unchanged.
