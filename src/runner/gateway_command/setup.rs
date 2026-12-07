@@ -8,7 +8,7 @@ use barge_gateway::setup::{
 };
 use barge_gateway::CertificateIssuer;
 use nix::fcntl::{Flock, FlockArg};
-use serde_json::json;
+use serde::Serialize;
 
 use crate::runner::error::RunnerError;
 use crate::runner::gateway_client::{
@@ -18,6 +18,7 @@ use crate::runner::gateway_client::{
     },
     runtime, GatewayClientError,
 };
+use crate::runner::render::json_text;
 
 use super::{daemon, elevation, legacy, GatewayLocation};
 
@@ -204,14 +205,13 @@ pub(super) fn remove_without_current(
     })?;
     let suffixes = legacy.suffixes();
     Ok(if output_json {
-        json!({
-            "schema": "effigy.gateway.command.v1",
-            "command": "setup",
-            "status": "removed",
-            "legacy_gateway_detected": true,
-            "suffixes": suffixes,
+        json_text(&LegacySetupRemovedPayload {
+            schema: "effigy.gateway.command.v1",
+            command: "setup",
+            status: "removed",
+            legacy_gateway_detected: true,
+            suffixes,
         })
-        .to_string()
     } else if suffixes.is_empty() {
         "Removed legacy Effigy gateway setup".to_owned()
     } else {
@@ -422,15 +422,14 @@ pub(super) fn setup_tls(
                 GatewayClientError::new("prepare the private gateway CA with mkcert", error)
             })?;
         return Ok(if output_json {
-            json!({
-                "schema": "effigy.gateway.command.v1",
-                "command": "setup-tls",
-                "status": "prepared",
-                "private": true,
-                "client_trust": "explicit_fixture_ca",
-                "client_ca_file": ca_file,
+            json_text(&TlsPreparedPayload {
+                schema: "effigy.gateway.command.v1",
+                command: "setup-tls",
+                status: "prepared",
+                private: true,
+                client_trust: "explicit_fixture_ca",
+                client_ca_file: &ca_file,
             })
-            .to_string()
         } else {
             format!("Private gateway CA available at {}", ca_file.display())
         });
@@ -443,23 +442,60 @@ pub(super) fn setup_tls(
     daemon::prepare_state(&location.paths).map_err(RunnerError::Cwd)?;
     set_trust(location, true)?;
     Ok(if output_json {
-        json!({"schema": "effigy.gateway.command.v1", "command": "setup-tls", "status": "trusted"})
-            .to_string()
+        json_text(&SetupTlsTrustedPayload {
+            schema: "effigy.gateway.command.v1",
+            command: "setup-tls",
+            status: "trusted",
+        })
     } else {
         "Gateway CA trusted".to_owned()
     })
 }
 
+/// Every `effigy gateway setup` result. Only the legacy removal adds a field.
+#[derive(Serialize)]
+struct SetupPayload<'a> {
+    schema: &'static str,
+    command: &'static str,
+    status: &'a str,
+    suffixes: &'a [String],
+}
+
+#[derive(Serialize)]
+struct LegacySetupRemovedPayload<'a> {
+    schema: &'static str,
+    command: &'static str,
+    status: &'static str,
+    legacy_gateway_detected: bool,
+    suffixes: &'a [String],
+}
+
+#[derive(Serialize)]
+struct TlsPreparedPayload<'a> {
+    schema: &'static str,
+    command: &'static str,
+    status: &'static str,
+    private: bool,
+    client_trust: &'static str,
+    client_ca_file: &'a Path,
+}
+
+#[derive(Serialize)]
+struct SetupTlsTrustedPayload {
+    schema: &'static str,
+    command: &'static str,
+    status: &'static str,
+}
+
 fn render_setup(suffixes: &[String], remove: bool, output_json: bool) -> String {
     let status = if remove { "removed" } else { "installed" };
     if output_json {
-        json!({
-            "schema": "effigy.gateway.command.v1",
-            "command": "setup",
-            "status": status,
-            "suffixes": suffixes,
+        json_text(&SetupPayload {
+            schema: "effigy.gateway.command.v1",
+            command: "setup",
+            status,
+            suffixes,
         })
-        .to_string()
     } else if suffixes.is_empty() {
         "No Effigy gateway setup to remove".to_owned()
     } else {

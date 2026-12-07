@@ -14,7 +14,8 @@ use effigy_secrets::{
     VaultPermissionStatus, VaultPlaintextPayload, VaultSecretRecord,
 };
 use effigy_ui::steps::{self, ProgressSource, Step};
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::runner::command_context::resolve_active_repo_root;
 use crate::runner::manifest::{load_task_manifest, TASK_MANIFEST_FILE};
@@ -164,7 +165,8 @@ fn run_secrets_list(
     secrets: Option<&ManifestSecretsConfig>,
     output_json: bool,
 ) -> Result<String, RunnerError> {
-    let payload = secrets_payload(repo_root, secrets, Vec::new(), Vec::new());
+    let payload = serde_json::to_value(secrets_payload(repo_root, secrets, Vec::new(), Vec::new()))
+        .unwrap_or_default();
     let text = render_secrets_list_text(repo_root, secrets);
     render_command_result(output_json, true, payload, text)
 }
@@ -176,10 +178,12 @@ fn run_secrets_doctor(
 ) -> Result<String, RunnerError> {
     let (warnings, blockers, vault_state) = doctor_findings(repo_root, secrets)?;
     let ok = blockers.is_empty();
-    let mut payload = secrets_payload(repo_root, secrets, warnings.clone(), blockers.clone());
-    if let Some(object) = payload.as_object_mut() {
-        object.insert("vault_state".to_owned(), vault_state.to_json());
-    }
+    let payload = secrets_result(
+        secrets_payload(repo_root, secrets, warnings.clone(), blockers.clone()),
+        DoctorFields {
+            vault_state: vault_state.view(),
+        },
+    );
     let text = render_secrets_doctor_text(repo_root, secrets, &warnings, &blockers, &vault_state);
     render_command_result(output_json, ok, payload, text)
 }
@@ -489,16 +493,15 @@ fn run_secrets_change_passphrase(
         )?;
     }
 
-    let mut payload = secrets_payload(repo_root, Some(secrets), Vec::new(), Vec::new());
-    if let Some(object) = payload.as_object_mut() {
-        object.insert("action".to_owned(), json!("change-passphrase"));
-        object.insert(
-            "vault_path".to_owned(),
-            json!(vault_path.display().to_string()),
-        );
-        object.insert("changed".to_owned(), json!(true));
-        object.insert("records_preserved".to_owned(), json!(preserved));
-    }
+    let payload = secrets_result(
+        secrets_payload(repo_root, Some(secrets), Vec::new(), Vec::new()),
+        ChangePassphraseFields {
+            action: "change-passphrase",
+            vault_path: vault_path.display().to_string(),
+            changed: true,
+            records_preserved: preserved,
+        },
+    );
     let text = format!(
         "[secrets] change-passphrase\nrepo: {}\nvault: {}\nstatus: changed vault passphrase; preserved {} stored value(s)",
         repo_root.display(),
@@ -665,12 +668,14 @@ fn run_secrets_get(
         .value
         .expose()
         .to_owned();
-    let mut json = secrets_payload(repo_root, Some(secrets), Vec::new(), Vec::new());
-    if let Some(object) = json.as_object_mut() {
-        object.insert("action".to_owned(), json!("get"));
-        object.insert("name".to_owned(), json!(name));
-        object.insert("value".to_owned(), json!(value));
-    }
+    let json = secrets_result(
+        secrets_payload(repo_root, Some(secrets), Vec::new(), Vec::new()),
+        GetFields {
+            action: "get",
+            name: name.to_owned(),
+            value: value.clone(),
+        },
+    );
     render_command_result(output_json, true, json, value)
 }
 
@@ -1011,21 +1016,17 @@ fn render_export_result(
     keys: Vec<String>,
     output_json: bool,
 ) -> Result<String, RunnerError> {
-    let mut payload = secrets_payload(repo_root, Some(secrets), Vec::new(), Vec::new());
-    if let Some(object) = payload.as_object_mut() {
-        object.insert("action".to_owned(), json!("export"));
-        object.insert("format".to_owned(), json!("env"));
-        object.insert(
-            "output".to_owned(),
-            json!(output_path.display().to_string()),
-        );
-        object.insert("keys_exported".to_owned(), json!(keys));
-        object.insert("changed".to_owned(), json!(true));
-        object.insert(
-            "warning".to_owned(),
-            json!("plaintext compatibility export written; do not commit this file"),
-        );
-    }
+    let payload = secrets_result(
+        secrets_payload(repo_root, Some(secrets), Vec::new(), Vec::new()),
+        ExportFields {
+            action: "export",
+            format: "env",
+            output: output_path.display().to_string(),
+            keys_exported: keys,
+            changed: true,
+            warning: "plaintext compatibility export written; do not commit this file",
+        },
+    );
     let text = format!(
         "[secrets] export\nrepo: {}\noutput: {}\nformat: env\nstatus: wrote plaintext compatibility file\nwarning: do not commit this file",
         repo_root.display(),
@@ -1062,21 +1063,22 @@ fn render_import_result(
         output_json,
         summary,
     } = result;
-    let mut payload = secrets_payload(repo_root, Some(secrets), Vec::new(), Vec::new());
-    if let Some(object) = payload.as_object_mut() {
-        object.insert("action".to_owned(), json!("import"));
-        object.insert("format".to_owned(), json!(format.label()));
-        object.insert("input".to_owned(), json!(input_path.display().to_string()));
-        object.insert(
-            "vault_path".to_owned(),
-            json!(vault_path.display().to_string()),
-        );
-        object.insert("imported".to_owned(), json!(imported));
-        object.insert("skipped_undeclared".to_owned(), json!(skipped_undeclared));
-        object.insert("created_vault".to_owned(), json!(created_vault));
-        object.insert("changed".to_owned(), json!(changed));
-        object.insert("summary".to_owned(), json!(summary));
-    }
+    let imported_count = imported.len();
+    let skipped_count = skipped_undeclared.len();
+    let payload = secrets_result(
+        secrets_payload(repo_root, Some(secrets), Vec::new(), Vec::new()),
+        ImportFields {
+            action: "import",
+            format: format.label(),
+            input: input_path.display().to_string(),
+            vault_path: vault_path.display().to_string(),
+            imported,
+            skipped_undeclared,
+            created_vault,
+            changed,
+            summary: summary.to_owned(),
+        },
+    );
     let text = format!(
         "[secrets] import\nrepo: {}\ninput: {}\nformat: {}\nvault: {}\nstatus: {}\nimported: {}\nskipped undeclared: {}",
         repo_root.display(),
@@ -1084,16 +1086,111 @@ fn render_import_result(
         format.label(),
         vault_path.display(),
         summary,
-        payload["imported"]
-            .as_array()
-            .map(|items| items.len())
-            .unwrap_or(0),
-        payload["skipped_undeclared"]
-            .as_array()
-            .map(|items| items.len())
-            .unwrap_or(0)
+        imported_count,
+        skipped_count
     );
     render_command_result(output_json, true, payload, text)
+}
+
+/// The envelope every `effigy secrets --json` result shares.
+#[derive(Serialize)]
+struct SecretsPayload {
+    schema: &'static str,
+    schema_version: u8,
+    ok: bool,
+    repo_root: String,
+    declared: bool,
+    backend: Option<&'static str>,
+    vault: Option<SecretsVaultView>,
+    external: Option<SecretsExternalView>,
+    keys: Vec<SecretKeyView>,
+    warnings: Vec<String>,
+    blockers: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct SecretsVaultView {
+    path: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SecretsExternalView {
+    adapter: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SecretKeyView {
+    name: String,
+    required: bool,
+    targets: Vec<&'static str>,
+    description: Option<String>,
+}
+
+/// An action result: the shared envelope with the fields one action adds.
+#[derive(Serialize)]
+struct SecretsActionPayload<F> {
+    #[serde(flatten)]
+    envelope: SecretsPayload,
+    #[serde(flatten)]
+    fields: F,
+}
+
+fn secrets_result<F: Serialize>(envelope: SecretsPayload, fields: F) -> Value {
+    serde_json::to_value(SecretsActionPayload { envelope, fields }).unwrap_or_default()
+}
+
+// The fields each action adds to the envelope, in the shape it reports.
+
+#[derive(Serialize)]
+struct DoctorFields<'a> {
+    vault_state: VaultStateView<'a>,
+}
+
+#[derive(Serialize)]
+struct ChangePassphraseFields {
+    action: &'static str,
+    vault_path: String,
+    changed: bool,
+    records_preserved: usize,
+}
+
+#[derive(Serialize)]
+struct GetFields {
+    action: &'static str,
+    name: String,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct ExportFields {
+    action: &'static str,
+    format: &'static str,
+    output: String,
+    keys_exported: Vec<String>,
+    changed: bool,
+    warning: &'static str,
+}
+
+#[derive(Serialize)]
+struct ImportFields {
+    action: &'static str,
+    format: &'static str,
+    input: String,
+    vault_path: String,
+    imported: Vec<String>,
+    skipped_undeclared: Vec<String>,
+    created_vault: bool,
+    changed: bool,
+    summary: String,
+}
+
+#[derive(Serialize)]
+struct MutationFields {
+    action: String,
+    name: Option<String>,
+    vault_path: String,
+    changed: bool,
+    summary: String,
 }
 
 fn secrets_payload(
@@ -1101,28 +1198,30 @@ fn secrets_payload(
     secrets: Option<&ManifestSecretsConfig>,
     warnings: Vec<String>,
     blockers: Vec<String>,
-) -> Value {
-    json!({
-        "schema": "effigy.secrets.v1",
-        "schema_version": 1,
-        "ok": blockers.is_empty(),
-        "repo_root": repo_root.display().to_string(),
-        "declared": secrets.is_some(),
-        "backend": secrets.and_then(|config| config.backend).map(secret_backend_label),
-        "vault": secrets.and_then(|config| config.vault.as_ref()).map(|vault| {
-            json!({
-                "path": vault.path.as_deref(),
-            })
-        }),
-        "external": secrets.and_then(|config| config.external.as_ref()).map(|external| {
-            json!({
-                "adapter": external.adapter.as_deref(),
-            })
-        }),
-        "keys": secrets.map(secret_keys_json).unwrap_or_default(),
-        "warnings": warnings,
-        "blockers": blockers,
-    })
+) -> SecretsPayload {
+    SecretsPayload {
+        schema: "effigy.secrets.v1",
+        schema_version: 1,
+        ok: blockers.is_empty(),
+        repo_root: repo_root.display().to_string(),
+        declared: secrets.is_some(),
+        backend: secrets
+            .and_then(|config| config.backend)
+            .map(secret_backend_label),
+        vault: secrets
+            .and_then(|config| config.vault.as_ref())
+            .map(|vault| SecretsVaultView {
+                path: vault.path.clone(),
+            }),
+        external: secrets
+            .and_then(|config| config.external.as_ref())
+            .map(|external| SecretsExternalView {
+                adapter: external.adapter.clone(),
+            }),
+        keys: secrets.map(secret_keys_json).unwrap_or_default(),
+        warnings,
+        blockers,
+    }
 }
 
 fn render_mutation_result(
@@ -1134,17 +1233,16 @@ fn render_mutation_result(
     output_json: bool,
     summary: &str,
 ) -> Result<String, RunnerError> {
-    let mut payload = secrets_payload(repo_root, secrets, Vec::new(), Vec::new());
-    if let Some(object) = payload.as_object_mut() {
-        object.insert("action".to_owned(), json!(action));
-        object.insert("name".to_owned(), json!(name));
-        object.insert(
-            "vault_path".to_owned(),
-            json!(vault_path.display().to_string()),
-        );
-        object.insert("changed".to_owned(), json!(true));
-        object.insert("summary".to_owned(), json!(summary));
-    }
+    let payload = secrets_result(
+        secrets_payload(repo_root, secrets, Vec::new(), Vec::new()),
+        MutationFields {
+            action: action.to_owned(),
+            name: name.map(str::to_owned),
+            vault_path: vault_path.display().to_string(),
+            changed: true,
+            summary: summary.to_owned(),
+        },
+    );
     let mut lines = vec![
         format!("[secrets] {action}"),
         format!("repo: {}", repo_root.display()),
@@ -1344,19 +1442,33 @@ fn read_confirmed_new_passphrase() -> Result<SecretValue, RunnerError> {
     Ok(SecretValue::new(first))
 }
 
-fn secret_keys_json(secrets: &ManifestSecretsConfig) -> Vec<Value> {
+fn secret_keys_json(secrets: &ManifestSecretsConfig) -> Vec<SecretKeyView> {
     secrets
         .keys
         .iter()
-        .map(|(name, key)| {
-            json!({
-                "name": name,
-                "required": key.required,
-                "targets": key.targets.iter().copied().map(secret_target_label).collect::<Vec<_>>(),
-                "description": key.description.as_deref(),
-            })
+        .map(|(name, key)| SecretKeyView {
+            name: name.clone(),
+            required: key.required,
+            targets: key
+                .targets
+                .iter()
+                .copied()
+                .map(secret_target_label)
+                .collect(),
+            description: key.description.clone(),
         })
         .collect()
+}
+
+/// The `vault_state` object `secrets doctor --json` reports.
+#[derive(Serialize)]
+struct VaultStateView<'a> {
+    status: &'a str,
+    unlock: Option<&'a str>,
+    path: Option<&'a str>,
+    stored_keys: Option<&'a [String]>,
+    missing_required: &'a [String],
+    undeclared_stored: &'a [String],
 }
 
 #[derive(Debug, Clone)]
@@ -1396,15 +1508,15 @@ impl VaultDoctorState {
         }
     }
 
-    fn to_json(&self) -> Value {
-        json!({
-            "status": self.status,
-            "unlock": self.unlock,
-            "path": self.path,
-            "stored_keys": self.stored_keys,
-            "missing_required": self.missing_required,
-            "undeclared_stored": self.undeclared_stored,
-        })
+    fn view(&self) -> VaultStateView<'_> {
+        VaultStateView {
+            status: self.status,
+            unlock: self.unlock,
+            path: self.path.as_deref(),
+            stored_keys: self.stored_keys.as_deref(),
+            missing_required: &self.missing_required,
+            undeclared_stored: &self.undeclared_stored,
+        }
     }
 
     /// The one-line vault summary: `unlocked (local-dev key)` names the factor
@@ -2122,13 +2234,14 @@ mod doctor_text_tests {
             text.contains("stored keys: unknown; unlock the vault (`effigy secrets unlock`)"),
             "{text}"
         );
-        assert_eq!(state.to_json()["unlock"], serde_json::Value::Null);
+        let json = serde_json::to_value(state.view()).expect("vault state json");
+        assert_eq!(json["unlock"], serde_json::Value::Null);
     }
 
     #[test]
     fn the_json_state_names_the_unlock_factor_next_to_the_stored_keys() {
         let state = opened("local-dev-key");
-        let json = state.to_json();
+        let json = serde_json::to_value(state.view()).expect("vault state json");
         assert_eq!(json["unlock"], "local-dev-key");
         assert_eq!(
             json["stored_keys"],

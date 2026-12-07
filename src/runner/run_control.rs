@@ -19,12 +19,15 @@ use effigy_cli::{RunsAction, RunsArgs};
 use effigy_kernel::custody::Stream;
 use effigy_kernel::id::RunId;
 use effigy_kernel::observe::Observed;
+use effigy_kernel::supervise::park::ParkedHolder;
+use serde::Serialize;
 
 use super::command_context::resolve_active_command_context;
 use super::error::RunnerError;
+use super::render::json_text;
 use super::task_engine::{
     acknowledge_run, checkout_effects_root, list_runs, lookup_checkout, request_stop, resolve_in,
-    signal_owner, Lookup, RunRecord, StopStarted, RUN_POLL,
+    signal_owner, Lookup, RunRecord, RunView, StopStarted, RUN_POLL,
 };
 
 const RUN_SCHEMA: &str = "effigy.run.v1";
@@ -111,19 +114,18 @@ fn list(
     let listing = list_runs(root.as_deref(), limit)?;
     let runs = &listing.runs;
     if json {
-        return Ok(serde_json::json!({
-            "schema": RUNS_SCHEMA,
-            "schema_version": 1,
-            "scope": if all { "host" } else { "checkout" },
-            "runs": runs.iter().map(run_json).collect::<Vec<_>>(),
-            "coverage": {
-                "kind": if all { "bounded-discovery" } else { "checkout" },
-                "observed_roots": listing.observed_roots,
-                "complete": !all && listing.omitted.is_empty(),
-                "omitted": listing.omitted,
+        return Ok(json_text(&RunsPayload {
+            schema: RUNS_SCHEMA,
+            schema_version: 1,
+            scope: if all { "host" } else { "checkout" },
+            runs: runs.iter().map(RunJson::of).collect(),
+            coverage: RunsCoverage {
+                kind: if all { "bounded-discovery" } else { "checkout" },
+                observed_roots: listing.observed_roots,
+                complete: !all && listing.omitted.is_empty(),
+                omitted: &listing.omitted,
             },
-        })
-        .to_string());
+        }));
     }
     if runs.is_empty() && listing.omitted.is_empty() {
         return Ok("No retained runs or live foreground holders found.".to_owned());
@@ -155,12 +157,11 @@ fn list(
 fn status(checkout: &Path, selector: &str, json: bool) -> Result<String, RunnerError> {
     let record = find(checkout, selector)?;
     if json {
-        return Ok(serde_json::json!({
-            "schema": RUN_SCHEMA,
-            "schema_version": 1,
-            "run": run_json(&record),
-        })
-        .to_string());
+        return Ok(json_text(&RunPayload {
+            schema: RUN_SCHEMA,
+            schema_version: 1,
+            run: RunJson::of(&record),
+        }));
     }
     let mut lines = vec![
         format!("run      {}", record.view.run_id),
@@ -269,13 +270,12 @@ fn stop(
                     wait.as_millis(),
                     record.view.run_id
                 ),
-                details_json: serde_json::json!({
-                    "schema": RUN_SCHEMA,
-                    "schema_version": 1,
-                    "run": run_json(&record),
-                    "stop": "pending",
-                })
-                .to_string(),
+                details_json: json_text(&RunStopPayload {
+                    schema: RUN_SCHEMA,
+                    schema_version: 1,
+                    run: RunJson::of(&record),
+                    stop: "pending",
+                }),
             });
         }
         std::thread::sleep(RUN_POLL);
@@ -287,13 +287,12 @@ fn stop(
         StopStarted::Settled => "settled-interrupted",
     };
     if json {
-        return Ok(serde_json::json!({
-            "schema": RUN_SCHEMA,
-            "schema_version": 1,
-            "run": run_json(&settled),
-            "stop": how,
-        })
-        .to_string());
+        return Ok(json_text(&RunStopPayload {
+            schema: RUN_SCHEMA,
+            schema_version: 1,
+            run: RunJson::of(&settled),
+            stop: how,
+        }));
     }
     Ok(format!(
         "run {} is {} (stop: {how})",
@@ -322,15 +321,18 @@ fn stop_foreground(record: &RunRecord, wait: Duration, json: bool) -> Result<Str
             std::thread::sleep(RUN_POLL);
         }
         if json {
-            let mut run = run_json(record);
-            run["state"] = "not-recorded".into();
-            run["pid"] = serde_json::Value::Null;
-            return Ok(serde_json::json!({
-                "schema": RUN_SCHEMA, "schema_version": 1,
-                "run": run, "stop": "signalled-owner", "custody": "released",
-                "outcome": "not-recorded",
-            })
-            .to_string());
+            return Ok(json_text(&ForegroundStopPayload {
+                schema: RUN_SCHEMA,
+                schema_version: 1,
+                run: UnrecordedRunJson {
+                    run: RunJson::of(record),
+                    state: "not-recorded",
+                    pid: None,
+                },
+                stop: "signalled-owner",
+                custody: "released",
+                outcome: "not-recorded",
+            }));
         }
         return Ok(format!(
             "run {}: owner signalled, custody released; outcome not recorded (foreground)",
@@ -374,12 +376,14 @@ fn stop_foreground(record: &RunRecord, wait: Duration, json: bool) -> Result<Str
     };
     let Some(settled) = settled else {
         if json {
-            return Ok(serde_json::json!({
-                "schema": RUN_SCHEMA, "schema_version": 1,
-                "run": run_json(record), "stop": "settled-by-sentinel",
-                "custody": "released", "settlement": "not-recorded",
-            })
-            .to_string());
+            return Ok(json_text(&SentinelStopPayload {
+                schema: RUN_SCHEMA,
+                schema_version: 1,
+                run: RunJson::of(record),
+                stop: "settled-by-sentinel",
+                custody: "released",
+                settlement: "not-recorded",
+            }));
         }
         return Ok(format!(
             "run {}: custody released by its sentinel; no outcome was recorded",
@@ -387,12 +391,14 @@ fn stop_foreground(record: &RunRecord, wait: Duration, json: bool) -> Result<Str
         ));
     };
     if json {
-        return Ok(serde_json::json!({
-            "schema": RUN_SCHEMA, "schema_version": 1,
-            "run": run_json(&settled), "stop": "settled-by-sentinel",
-            "custody": "released", "settlement": "recorded",
-        })
-        .to_string());
+        return Ok(json_text(&SentinelStopPayload {
+            schema: RUN_SCHEMA,
+            schema_version: 1,
+            run: RunJson::of(&settled),
+            stop: "settled-by-sentinel",
+            custody: "released",
+            settlement: "recorded",
+        }));
     }
     Ok(format!(
         "run {} settled by its sentinel: {} (cleanup {})",
@@ -683,14 +689,16 @@ fn logs(
     let record = find(checkout, selector)?;
     if record.foreground() || record.is_terminal_record() {
         return Ok(if json {
-            serde_json::json!({
-                "schema": LOGS_SCHEMA, "schema_version": 1, "run": run_json(&record),
-                "settled": record.closed(), "logs_available": false,
-                "reason": "foreground-no-retained-log",
-                "stdout": StreamJson::new(from.stdout).json(from.stdout),
-                "stderr": StreamJson::new(from.stderr).json(from.stderr),
+            json_text(&ForegroundLogsPayload {
+                schema: LOGS_SCHEMA,
+                schema_version: 1,
+                run: RunJson::of(&record),
+                settled: record.closed(),
+                logs_available: false,
+                reason: "foreground-no-retained-log",
+                stdout: StreamJson::new(from.stdout).view(from.stdout),
+                stderr: StreamJson::new(from.stderr).view(from.stderr),
             })
-            .to_string()
         } else if record.is_terminal_record() {
             format!(
                 "run {} settled as {} (foreground terminal record); no retained log",
@@ -722,15 +730,16 @@ fn logs(
         let record = match &ending {
             Ending::Settled(record) | Ending::Open(record) => record,
         };
-        let payload = serde_json::json!({
-            "schema": LOGS_SCHEMA,
-            "schema_version": 1,
-            "run": run_json(record),
-            "settled": matches!(ending, Ending::Settled(_)),
-            "logs_available": !logs_gone,
-            "stdout": streams[0].json(offsets.stdout),
-            "stderr": streams[1].json(offsets.stderr),
-        });
+        let payload = serde_json::to_value(LogsPayload {
+            schema: LOGS_SCHEMA,
+            schema_version: 1,
+            run: RunJson::of(record),
+            settled: matches!(ending, Ending::Settled(_)),
+            logs_available: !logs_gone,
+            stdout: streams[0].view(offsets.stdout),
+            stderr: streams[1].view(offsets.stderr),
+        })
+        .unwrap_or_default();
         return match ending {
             Ending::Settled(record) if keep_following && record.exit_code() != 0 => {
                 Err(RunnerError::RunControl {
@@ -820,14 +829,18 @@ impl StreamJson {
         }
     }
 
-    fn json(&self, next: u64) -> serde_json::Value {
-        serde_json::json!({
-            "from": self.from,
-            "next_offset": next,
-            "data_base64": base64::engine::general_purpose::STANDARD.encode(&self.bytes),
-            "expired": self.expired.iter().map(|(from, to)| serde_json::json!({"from": from, "to": to})).collect::<Vec<_>>(),
-            "truncated_at": self.truncated_at,
-        })
+    fn view(&self, next: u64) -> StreamView {
+        StreamView {
+            from: self.from,
+            next_offset: next,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(&self.bytes),
+            expired: self
+                .expired
+                .iter()
+                .map(|&(from, to)| ExpiredRange { from, to })
+                .collect(),
+            truncated_at: self.truncated_at,
+        }
     }
 }
 
@@ -849,16 +862,15 @@ fn release(
         Ok(outcome) => {
             if effigy_kernel::supervise::park::wait_released(root, &outcome.run, wait) {
                 if json {
-                    return Ok(serde_json::json!({
-                        "schema": RUN_SCHEMA,
-                        "schema_version": 1,
-                        "run": outcome.run,
-                        "task": outcome.task,
-                        "checkout": outcome.checkout,
-                        "sentinel_pid": outcome.sentinel_pid,
-                        "release": "released",
-                    })
-                    .to_string());
+                    return Ok(json_text(&ReleasedPayload {
+                        schema: RUN_SCHEMA,
+                        schema_version: 1,
+                        run: &outcome.run,
+                        task: &outcome.task,
+                        checkout: &outcome.checkout,
+                        sentinel_pid: outcome.sentinel_pid,
+                        release: "released",
+                    }));
                 }
                 return Ok(format!(
                     "run {} released (task {}, sentinel pid {}); custody dropped",
@@ -886,25 +898,17 @@ fn release(
                      that sentinel to drop its gates, or retry `{command}`. An older sentinel \
                      that never wrote a parked snapshot cannot handle the request"
                 ),
-                details_json: serde_json::json!({
-                    "schema": RUN_SCHEMA,
-                    "schema_version": 1,
-                    "run": outcome.run,
-                    "task": outcome.task,
-                    "checkout": outcome.checkout,
-                    "sentinel_pid": outcome.sentinel_pid,
-                    "release": "requested",
-                    "holder": holder.as_ref().map(|holder| serde_json::json!({
-                        "run": holder.run,
-                        "task": holder.task,
-                        "sentinel_pid": holder.sentinel_pid,
-                        "owner_pid": holder.owner_pid,
-                        "checkout": holder.checkout,
-                        "state": holder.state,
-                    })),
-                    "release_command": command,
-                })
-                .to_string(),
+                details_json: json_text(&ReleaseRequestedPayload {
+                    schema: RUN_SCHEMA,
+                    schema_version: 1,
+                    run: &outcome.run,
+                    task: &outcome.task,
+                    checkout: &outcome.checkout,
+                    sentinel_pid: outcome.sentinel_pid,
+                    release: "requested",
+                    holder: holder.as_ref().map(HolderView::of),
+                    release_command: &command,
+                }),
             })
         }
         Err(error) => Err(RunnerError::task_invocation(error.to_string())),
@@ -918,28 +922,27 @@ fn acknowledge(checkout: &Path, selector: &str, json: bool) -> Result<String, Ru
     let record = find(checkout, selector)?;
     let outcome = acknowledge_run(&record)?;
     if json {
-        return Ok(serde_json::json!({
-            "schema": RUN_SCHEMA,
-            "schema_version": 1,
-            "run": outcome.run.to_string(),
-            "task": record.task,
-            "acknowledged": true,
-            "acknowledged_at_epoch_ms": outcome.acknowledged_at_ms,
-            "removed_interpolation_files": outcome
+        return Ok(json_text(&AcknowledgedPayload {
+            schema: RUN_SCHEMA,
+            schema_version: 1,
+            run: outcome.run.to_string(),
+            task: &record.task,
+            acknowledged: true,
+            acknowledged_at_epoch_ms: outcome.acknowledged_at_ms,
+            removed_interpolation_files: outcome
                 .removed_interpolation_files
                 .iter()
                 .map(|path| path.display().to_string())
-                .collect::<Vec<_>>(),
-            "skipped_interpolation_files": outcome
+                .collect(),
+            skipped_interpolation_files: outcome
                 .skipped_interpolation_files
                 .iter()
-                .map(|entry| serde_json::json!({
-                    "path": entry.path.as_ref().map(|path| path.display().to_string()),
-                    "reason": entry.reason,
-                }))
-                .collect::<Vec<_>>(),
-        })
-        .to_string());
+                .map(|entry| SkippedCleanupView {
+                    path: entry.path.as_ref().map(|path| path.display().to_string()),
+                    reason: entry.reason.clone(),
+                })
+                .collect(),
+        }));
     }
     let task_note = if record.task.is_empty() {
         String::new()
@@ -998,23 +1001,15 @@ fn parked_or_unknown(record: &RunRecord, reason: &str) -> RunnerError {
                 holder.named(),
                 holder.release_command()
             ),
-            details_json: serde_json::json!({
-                "schema": RUN_SCHEMA,
-                "schema_version": 1,
-                "selector": run,
-                "state": "unknown",
-                "reason": reason,
-                "holder": {
-                    "run": holder.run,
-                    "task": holder.task,
-                    "sentinel_pid": holder.sentinel_pid,
-                    "owner_pid": holder.owner_pid,
-                    "checkout": holder.checkout,
-                    "state": holder.state,
-                },
-                "release_command": holder.release_command(),
-            })
-            .to_string(),
+            details_json: json_text(&UnknownHolderPayload {
+                schema: RUN_SCHEMA,
+                schema_version: 1,
+                selector: &run,
+                state: "unknown",
+                reason,
+                holder: HolderView::of(&holder),
+                release_command: holder.release_command(),
+            }),
         };
     }
     unknown(&run, reason)
@@ -1049,14 +1044,13 @@ fn not_found(selector: &str) -> RunnerError {
         detail: format!(
             "run `{selector}`: not recorded (foreground or expired); no live holder or retained journal record was found"
         ),
-        details_json: serde_json::json!({
-            "schema": RUN_SCHEMA,
-            "schema_version": 1,
-            "selector": selector,
-            "state": "not-found",
-            "recording": "not-recorded",
-        })
-        .to_string(),
+        details_json: json_text(&NotFoundPayload {
+            schema: RUN_SCHEMA,
+            schema_version: 1,
+            selector,
+            state: "not-found",
+            recording: "not-recorded",
+        }),
     }
 }
 
@@ -1067,33 +1061,239 @@ fn unknown(selector: &str, reason: &str) -> RunnerError {
             "run `{selector}`: outcome unknown, because runtime evidence cannot be verified ({reason}). \
              The run itself is unaffected; check it with `effigy run status {selector}`"
         ),
-        details_json: serde_json::json!({
-            "schema": RUN_SCHEMA,
-            "schema_version": 1,
-            "selector": selector,
-            "state": "unknown",
-            "reason": reason,
-        })
-        .to_string(),
+        details_json: json_text(&UnknownPayload {
+            schema: RUN_SCHEMA,
+            schema_version: 1,
+            selector,
+            state: "unknown",
+            reason,
+        }),
     }
 }
 
-fn run_json(record: &RunRecord) -> serde_json::Value {
-    let mut value = serde_json::to_value(&record.view).unwrap_or_default();
-    if let Some(map) = value.as_object_mut() {
-        map.insert("task".to_owned(), record.task.clone().into());
-        map.insert(
-            "exit_code".to_owned(),
-            if record.is_terminal_record() {
-                record.view.exit_code.into()
+/// A run as the envelopes report it: the journal view, plus its task and the
+/// exit code the record proves. `exit_code` is always present (null when
+/// unproven), so it replaces the view's skipped-when-absent key.
+#[derive(Serialize)]
+struct RunJson<'a> {
+    #[serde(flatten)]
+    view: &'a RunView,
+    task: &'a str,
+    exit_code: Option<i32>,
+}
+
+impl<'a> RunJson<'a> {
+    fn of(record: &'a RunRecord) -> Self {
+        Self {
+            view: &record.view,
+            task: &record.task,
+            exit_code: if record.is_terminal_record() {
+                record.view.exit_code
             } else if record.terminal() {
-                record.exit_code().into()
+                Some(record.exit_code())
             } else {
-                serde_json::Value::Null
+                None
             },
-        );
+        }
     }
-    value
+}
+
+/// A run after a foreground stop. The owner was signalled, so no state or pid
+/// is recorded: these keys replace the view's own.
+#[derive(Serialize)]
+struct UnrecordedRunJson<'a> {
+    #[serde(flatten)]
+    run: RunJson<'a>,
+    state: &'static str,
+    pid: Option<u32>,
+}
+
+/// The host or checkout listing. `coverage` says what the listing could see.
+#[derive(Serialize)]
+struct RunsPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    scope: &'static str,
+    runs: Vec<RunJson<'a>>,
+    coverage: RunsCoverage<'a>,
+}
+
+#[derive(Serialize)]
+struct RunsCoverage<'a> {
+    kind: &'static str,
+    observed_roots: usize,
+    complete: bool,
+    omitted: &'a [String],
+}
+
+#[derive(Serialize)]
+struct RunPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    run: RunJson<'a>,
+}
+
+/// A stop response, or the pending stop a timed-out wait reports.
+#[derive(Serialize)]
+struct RunStopPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    run: RunJson<'a>,
+    stop: &'static str,
+}
+
+/// A foreground run settled by its sentinel, which may not have recorded an outcome.
+#[derive(Serialize)]
+struct SentinelStopPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    run: RunJson<'a>,
+    stop: &'static str,
+    custody: &'static str,
+    settlement: &'static str,
+}
+
+#[derive(Serialize)]
+struct ForegroundStopPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    run: UnrecordedRunJson<'a>,
+    stop: &'static str,
+    custody: &'static str,
+    outcome: &'static str,
+}
+
+#[derive(Serialize)]
+struct StreamView {
+    from: u64,
+    next_offset: u64,
+    data_base64: String,
+    expired: Vec<ExpiredRange>,
+    truncated_at: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ExpiredRange {
+    from: u64,
+    to: u64,
+}
+
+#[derive(Serialize)]
+struct ForegroundLogsPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    run: RunJson<'a>,
+    settled: bool,
+    logs_available: bool,
+    reason: &'static str,
+    stdout: StreamView,
+    stderr: StreamView,
+}
+
+#[derive(Serialize)]
+struct LogsPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    run: RunJson<'a>,
+    settled: bool,
+    logs_available: bool,
+    stdout: StreamView,
+    stderr: StreamView,
+}
+
+#[derive(Serialize)]
+struct ReleasedPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    run: &'a str,
+    task: &'a str,
+    checkout: &'a str,
+    sentinel_pid: u32,
+    release: &'static str,
+}
+
+#[derive(Serialize)]
+struct ReleaseRequestedPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    run: &'a str,
+    task: &'a str,
+    checkout: &'a str,
+    sentinel_pid: u32,
+    release: &'static str,
+    holder: Option<HolderView<'a>>,
+    release_command: &'a str,
+}
+
+/// The parked holder a release or an unknown outcome names.
+#[derive(Serialize)]
+struct HolderView<'a> {
+    run: &'a str,
+    task: &'a str,
+    sentinel_pid: u32,
+    owner_pid: u32,
+    checkout: &'a str,
+    state: &'a str,
+}
+
+impl<'a> HolderView<'a> {
+    fn of(holder: &'a ParkedHolder) -> Self {
+        Self {
+            run: &holder.run,
+            task: &holder.task,
+            sentinel_pid: holder.sentinel_pid,
+            owner_pid: holder.owner_pid,
+            checkout: &holder.checkout,
+            state: &holder.state,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AcknowledgedPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    run: String,
+    task: &'a str,
+    acknowledged: bool,
+    acknowledged_at_epoch_ms: i64,
+    removed_interpolation_files: Vec<String>,
+    skipped_interpolation_files: Vec<SkippedCleanupView>,
+}
+
+#[derive(Serialize)]
+struct SkippedCleanupView {
+    path: Option<String>,
+    reason: String,
+}
+
+#[derive(Serialize)]
+struct UnknownHolderPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    selector: &'a str,
+    state: &'static str,
+    reason: &'a str,
+    holder: HolderView<'a>,
+    release_command: String,
+}
+
+#[derive(Serialize)]
+struct NotFoundPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    selector: &'a str,
+    state: &'static str,
+    recording: &'static str,
+}
+
+#[derive(Serialize)]
+struct UnknownPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    selector: &'a str,
+    state: &'static str,
+    reason: &'a str,
 }
 
 #[cfg(test)]

@@ -11,10 +11,47 @@ use effigy_deps::{
     DependencyStatusReport, ObservedState, PackageManager, ReadOnlyProcess, RepoLinkStateStore,
     StdReadOnlyProcess,
 };
-use serde_json::json;
+use serde::Serialize;
 
 use super::command_context::{current_working_dir, resolve_active_repo_root};
+use super::render::json_text;
 use super::RunnerError;
+
+/// A link or unlink result. `report` is the operation's own report, embedded whole.
+#[derive(Serialize)]
+struct DepsOperationPayload<'a, R: Serialize> {
+    schema: &'static str,
+    schema_version: u8,
+    command: &'static str,
+    repo_root: &'a Path,
+    manager: &'static str,
+    library_path: &'a Path,
+    dry_run: bool,
+    report: &'a R,
+}
+
+#[derive(Serialize)]
+struct DepsStatusPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    command: &'static str,
+    repo_root: &'a Path,
+    manager: Option<&'static str>,
+    detected_managers: Vec<&'static str>,
+    summary: DepsStatusSummary,
+    links: &'a [DependencyLinkReport],
+}
+
+#[derive(Serialize)]
+struct DepsStatusSummary {
+    total: usize,
+    missing: usize,
+    healthy: usize,
+    drifted: usize,
+    conflict: usize,
+    warnings: usize,
+    errors: usize,
+}
 
 mod pin;
 
@@ -148,17 +185,16 @@ fn run_bun_link(
 
 fn render_bun_link(repo_root: &Path, report: &BunLinkOperationReport, output_json: bool) -> String {
     if output_json {
-        return json!({
-            "schema": "effigy.deps.link.v1",
-            "schema_version": 1,
-            "command": "deps link bun",
-            "repo_root": repo_root,
-            "manager": "bun",
-            "library_path": report.plan.operation.key.library_path,
-            "dry_run": report.plan.operation.dry_run,
-            "report": report,
-        })
-        .to_string();
+        return json_text(&DepsOperationPayload {
+            schema: "effigy.deps.link.v1",
+            schema_version: 1,
+            command: "deps link bun",
+            repo_root,
+            manager: "bun",
+            library_path: &report.plan.operation.key.library_path,
+            dry_run: report.plan.operation.dry_run,
+            report,
+        });
     }
 
     let mut lines = vec![
@@ -336,17 +372,16 @@ fn render_bun_unlink(
     output_json: bool,
 ) -> String {
     if output_json {
-        return json!({
-            "schema": "effigy.deps.unlink.v1",
-            "schema_version": 1,
-            "command": "deps unlink bun",
-            "repo_root": repo_root,
-            "manager": "bun",
-            "library_path": report.plan.operation.key.library_path,
-            "dry_run": report.plan.operation.dry_run,
-            "report": report,
-        })
-        .to_string();
+        return json_text(&DepsOperationPayload {
+            schema: "effigy.deps.unlink.v1",
+            schema_version: 1,
+            command: "deps unlink bun",
+            repo_root,
+            manager: "bun",
+            library_path: &report.plan.operation.key.library_path,
+            dry_run: report.plan.operation.dry_run,
+            report,
+        });
     }
 
     let mut lines = vec![
@@ -481,17 +516,16 @@ fn render_cargo_unlink(
     output_json: bool,
 ) -> String {
     if output_json {
-        return json!({
-            "schema": "effigy.deps.unlink.v1",
-            "schema_version": 1,
-            "command": "deps unlink cargo",
-            "repo_root": repo_root,
-            "manager": "cargo",
-            "library_path": report.plan.operation.key.library_path,
-            "dry_run": report.plan.operation.dry_run,
-            "report": report,
-        })
-        .to_string();
+        return json_text(&DepsOperationPayload {
+            schema: "effigy.deps.unlink.v1",
+            schema_version: 1,
+            command: "deps unlink cargo",
+            repo_root,
+            manager: "cargo",
+            library_path: &report.plan.operation.key.library_path,
+            dry_run: report.plan.operation.dry_run,
+            report,
+        });
     }
 
     let mut lines = vec![
@@ -636,17 +670,16 @@ fn render_cargo_link(
     output_json: bool,
 ) -> String {
     if output_json {
-        return json!({
-            "schema": "effigy.deps.link.v1",
-            "schema_version": 1,
-            "command": "deps link cargo",
-            "repo_root": repo_root,
-            "manager": "cargo",
-            "library_path": report.plan.operation.key.library_path,
-            "dry_run": report.plan.operation.dry_run,
-            "report": report,
-        })
-        .to_string();
+        return json_text(&DepsOperationPayload {
+            schema: "effigy.deps.link.v1",
+            schema_version: 1,
+            command: "deps link cargo",
+            repo_root,
+            manager: "cargo",
+            library_path: &report.plan.operation.key.library_path,
+            dry_run: report.plan.operation.dry_run,
+            report,
+        });
     }
 
     let mut lines = vec![
@@ -839,20 +872,19 @@ fn render_deps_status(
 ) -> String {
     let reported_manager = status_manager_label(manager, detected_managers);
     if output_json {
-        return json!({
-            "schema": "effigy.deps.status.v1",
-            "schema_version": 1,
-            "command": "deps status",
-            "repo_root": repo_root,
-            "manager": reported_manager,
-            "detected_managers": detected_managers
+        return json_text(&DepsStatusPayload {
+            schema: "effigy.deps.status.v1",
+            schema_version: 1,
+            command: "deps status",
+            repo_root,
+            manager: reported_manager,
+            detected_managers: detected_managers
                 .iter()
                 .map(|manager| manager.as_str())
-                .collect::<Vec<_>>(),
-            "summary": status_summary(report),
-            "links": report.links,
-        })
-        .to_string();
+                .collect(),
+            summary: status_summary(report),
+            links: &report.links,
+        });
     }
 
     let mut lines = vec![
@@ -994,7 +1026,7 @@ fn render_link_text(lines: &mut Vec<String>, link: &DependencyLinkReport) {
     }
 }
 
-fn status_summary(report: &DependencyStatusReport) -> serde_json::Value {
+fn status_summary(report: &DependencyStatusReport) -> DepsStatusSummary {
     let count = |state| {
         report
             .links
@@ -1002,17 +1034,25 @@ fn status_summary(report: &DependencyStatusReport) -> serde_json::Value {
             .filter(|link| link.observed.state == state)
             .count()
     };
-    json!({
-        "total": report.links.len(),
-        "missing": count(ObservedState::Missing),
-        "healthy": count(ObservedState::Healthy),
-        "drifted": count(ObservedState::Drifted),
-        "conflict": count(ObservedState::Conflict),
-        "warnings": report.links.iter().flat_map(|link| &link.observed.drift)
-            .filter(|finding| finding.severity == DependencyHealthSeverity::Warning).count(),
-        "errors": report.links.iter().flat_map(|link| &link.observed.drift)
-            .filter(|finding| finding.severity == DependencyHealthSeverity::Error).count(),
-    })
+    DepsStatusSummary {
+        total: report.links.len(),
+        missing: count(ObservedState::Missing),
+        healthy: count(ObservedState::Healthy),
+        drifted: count(ObservedState::Drifted),
+        conflict: count(ObservedState::Conflict),
+        warnings: report
+            .links
+            .iter()
+            .flat_map(|link| &link.observed.drift)
+            .filter(|finding| finding.severity == DependencyHealthSeverity::Warning)
+            .count(),
+        errors: report
+            .links
+            .iter()
+            .flat_map(|link| &link.observed.drift)
+            .filter(|finding| finding.severity == DependencyHealthSeverity::Error)
+            .count(),
+    }
 }
 
 fn domain_manager(manager: DepsManager) -> PackageManager {
@@ -1062,6 +1102,8 @@ mod tests {
     use std::cell::RefCell;
     use std::fs;
     use std::process::Command;
+
+    use serde_json::json;
 
     #[cfg(unix)]
     use effigy_deps::{bun_registration_path, BunConsumerReference};

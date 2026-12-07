@@ -90,6 +90,17 @@ shared plumbing, command facades and core modules, and ratchets existing
 non-plumbing edges. Remove an allowed edge when its last reference disappears;
 new edges require an explicit baseline change. The gate excludes test-only code.
 
+## Runner JSON contracts
+
+`qa:architecture:json-contracts` checks production `src/runner/` JSON. Every
+`effigy.<name>.v<N>` schema literal must be indexed in
+`docs/knowledge/contracts/json-schema-index.json`, or listed in
+`config/json-contracts-ratchet.json` as an internal wire format or as an
+unindexed CLI schema. Hand-built `json!(` and `.as_object_mut()` payloads are
+ratcheted per file. Build new `--json` output as a `#[derive(Serialize)]`
+payload struct, and index a schema once a contract doc covers it: an entry
+moves out of the ratchet when it is indexed. The gate excludes test-only code.
+
 ## Workspace Crates
 
 ### Surface and presentation
