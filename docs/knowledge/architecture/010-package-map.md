@@ -82,6 +82,14 @@ references stay in `src/runner/gateway_client/`, `src/runner/gateway_command/`
 and `src/bin/effigy.rs`. Among workspace crates only `effigy-containers` may
 depend on `barge-containers`. Dev dependencies are excluded from layering.
 
+## Runner module boundaries
+
+`qa:architecture:runner-boundaries` checks production references between
+top-level `src/runner/` modules. `config/runner-boundaries.json` classifies
+shared plumbing, command facades and core modules, and ratchets existing
+non-plumbing edges. Remove an allowed edge when its last reference disappears;
+new edges require an explicit baseline change. The gate excludes test-only code.
+
 ## Workspace Crates
 
 ### Surface and presentation

@@ -1,0 +1,307 @@
+{
+  "shared_plumbing": [
+    "command_context",
+    "entrypoints",
+    "environment",
+    "error",
+    "feedback",
+    "manifest",
+    "owned_children",
+    "render",
+    "runtime_session_context",
+    "util"
+  ],
+  "command_facades": [
+    "bundle_command",
+    "changelog_command",
+    "contracts_command",
+    "defer_command",
+    "deploy_command",
+    "deps_command",
+    "docs_command",
+    "exec_command",
+    "format_command",
+    "gateway_command",
+    "qa_group_command",
+    "release_command",
+    "rhai_command",
+    "script_command",
+    "secrets_command",
+    "service_command",
+    "skill_command",
+    "state_command",
+    "tasks_command",
+    "uninstall_command"
+  ],
+  "core_modules": [
+    "bootstrap_command",
+    "builtin_ports",
+    "container_command",
+    "container_runtime",
+    "container_runtime_prep",
+    "db_seed",
+    "db_services",
+    "deferral",
+    "doctor_ports",
+    "embedded_runner",
+    "execute",
+    "fs_relay",
+    "gateway_client",
+    "host_process",
+    "interactive_session",
+    "managed_color",
+    "managed_listener_readiness",
+    "managed_run",
+    "managed_secrets",
+    "managed_shell",
+    "managed_wait",
+    "program_fallback",
+    "run_control",
+    "scratch",
+    "secret_environment",
+    "secret_session",
+    "secret_vault",
+    "state_command_artifact",
+    "task_engine",
+    "task_secrets",
+    "workspace_client",
+    "workspace_command"
+  ],
+  "allowed_edges": {
+    "bootstrap_command": [
+      "bundle_command",
+      "execute",
+      "gateway_client"
+    ],
+    "builtin_ports": [
+      "deferral",
+      "doctor_ports",
+      "exec_command",
+      "execute",
+      "scratch",
+      "task_engine",
+      "tasks_command"
+    ],
+    "container_command": [
+      "bundle_command",
+      "container_runtime",
+      "container_runtime_prep",
+      "db_seed",
+      "db_services",
+      "exec_command",
+      "fs_relay",
+      "gateway_client",
+      "gateway_command",
+      "host_process",
+      "managed_run",
+      "managed_wait",
+      "scratch",
+      "script_command",
+      "secret_session",
+      "secret_vault",
+      "state_command_artifact",
+      "task_engine",
+      "workspace_command"
+    ],
+    "container_runtime": [
+      "task_engine"
+    ],
+    "container_runtime_prep": [
+      "container_command",
+      "exec_command",
+      "gateway_command",
+      "workspace_command"
+    ],
+    "db_seed": [
+      "container_command",
+      "container_runtime_prep",
+      "db_services",
+      "execute"
+    ],
+    "defer_command": [
+      "deferral",
+      "execute"
+    ],
+    "deferral": [
+      "bundle_command",
+      "container_command",
+      "container_runtime_prep",
+      "exec_command",
+      "execute",
+      "task_engine"
+    ],
+    "deploy_command": [
+      "script_command"
+    ],
+    "doctor_ports": [
+      "container_command",
+      "deferral",
+      "exec_command",
+      "execute",
+      "fs_relay",
+      "gateway_client",
+      "gateway_command",
+      "scratch",
+      "task_engine",
+      "workspace_command"
+    ],
+    "entrypoints": [
+      "bundle_command",
+      "execute",
+      "run_control",
+      "workspace_client"
+    ],
+    "environment": [
+      "container_command",
+      "fs_relay",
+      "host_process",
+      "task_engine",
+      "workspace_command"
+    ],
+    "error": [
+      "gateway_client",
+      "host_process",
+      "task_engine"
+    ],
+    "exec_command": [
+      "container_command",
+      "container_runtime",
+      "container_runtime_prep",
+      "managed_secrets",
+      "task_engine",
+      "workspace_command"
+    ],
+    "execute": [
+      "builtin_ports",
+      "container_command",
+      "container_runtime",
+      "container_runtime_prep",
+      "deferral",
+      "exec_command",
+      "gateway_client",
+      "managed_color",
+      "managed_run",
+      "managed_secrets",
+      "managed_wait",
+      "program_fallback",
+      "run_control",
+      "scratch",
+      "secret_session",
+      "task_engine",
+      "task_secrets",
+      "workspace_client",
+      "workspace_command"
+    ],
+    "format_command": [
+      "task_engine"
+    ],
+    "fs_relay": [
+      "container_runtime",
+      "host_process"
+    ],
+    "gateway_client": [
+      "task_engine"
+    ],
+    "gateway_command": [
+      "gateway_client"
+    ],
+    "host_process": [
+      "gateway_client",
+      "managed_color",
+      "managed_listener_readiness",
+      "managed_wait",
+      "secret_environment",
+      "secret_session",
+      "task_engine"
+    ],
+    "managed_run": [
+      "container_command",
+      "container_runtime_prep",
+      "execute",
+      "fs_relay",
+      "gateway_client",
+      "host_process",
+      "managed_color",
+      "managed_secrets",
+      "managed_wait",
+      "secret_session",
+      "task_engine"
+    ],
+    "managed_secrets": [
+      "task_engine"
+    ],
+    "managed_shell": [
+      "managed_secrets"
+    ],
+    "managed_wait": [
+      "task_engine"
+    ],
+    "program_fallback": [
+      "scratch"
+    ],
+    "qa_group_command": [
+      "task_engine"
+    ],
+    "run_control": [
+      "task_engine"
+    ],
+    "scratch": [
+      "task_engine"
+    ],
+    "script_command": [
+      "container_command",
+      "container_runtime_prep",
+      "embedded_runner",
+      "execute"
+    ],
+    "secrets_command": [
+      "execute",
+      "secret_session",
+      "secret_vault"
+    ],
+    "skill_command": [
+      "execute"
+    ],
+    "state_command": [
+      "state_command_artifact"
+    ],
+    "task_engine": [
+      "container_command",
+      "container_runtime",
+      "deferral",
+      "managed_run",
+      "program_fallback",
+      "scratch",
+      "secret_session"
+    ],
+    "task_secrets": [
+      "execute",
+      "secret_session",
+      "secret_vault",
+      "secrets_command"
+    ],
+    "tasks_command": [
+      "deferral",
+      "execute",
+      "qa_group_command",
+      "task_engine"
+    ],
+    "uninstall_command": [
+      "container_command"
+    ],
+    "workspace_client": [
+      "container_runtime"
+    ],
+    "workspace_command": [
+      "container_command",
+      "container_runtime_prep",
+      "exec_command",
+      "execute",
+      "fs_relay",
+      "interactive_session",
+      "secret_session",
+      "task_engine",
+      "workspace_client"
+    ]
+  }
+}
