@@ -239,7 +239,13 @@ pub fn shutdown_container(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), ContainerExecError> {
-    shutdown_container_with_progress(repo_root, policy, false, &mut |_| {})
+    shutdown_container_with_progress(repo_root, policy, false, &mut |_| {})?;
+    // This wrapper owns no post-teardown steps, so it releases the profile's
+    // VirtioFS references here, once, at the end of its own teardown
+    // (effigy#1241). Callers with post-teardown inventory or volume commands
+    // use `shutdown_container_with_progress` and release after those complete.
+    super::colima_runtime::release_colima_virtiofs_references_after_teardown(repo_root, policy);
+    Ok(())
 }
 
 pub fn run_docker_capture(
