@@ -972,3 +972,30 @@ fn cli_json_mode_deploy_export_railway_wraps_export_payload() {
     assert_eq!(parsed["result"]["provider"], "railway");
     assert_eq!(parsed["result"]["plan"], true);
 }
+
+#[test]
+fn cli_json_mode_deploy_status_preserves_manifest_parse_warning() {
+    let root = temp_workspace("cli-json-deploy-status-invalid-manifest");
+    fs::write(root.join("effigy.toml"), "[manifest]\nunknown_key = true\n")
+        .expect("write invalid manifest");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "deploy", "status", "production", "--repo"])
+        .arg(&root)
+        .env("NO_COLOR", "1")
+        .output_owned()
+        .expect("run deploy status");
+
+    assert!(output.status.success(), "{output:?}");
+    let parsed: Value = serde_json::from_slice(&output.stdout).expect("json envelope");
+    assert_eq!(parsed["schema"], "effigy.command.v1");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["result"]["schema"], "effigy.deploy.status.v1");
+    let warning = parsed["result"]["warnings"][0]
+        .as_str()
+        .expect("status warning");
+    assert!(
+        warning.starts_with("provider status skipped: strict manifest parse failed in "),
+        "got: {warning}"
+    );
+}

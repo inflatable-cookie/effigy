@@ -25,6 +25,20 @@ pub struct StaleLocalInstall {
     pub current_identity: String,
 }
 
+impl StaleLocalInstall {
+    /// Operator-facing diagnostic appended to manifest parse failures when a
+    /// repository-local install is behind the checkout.
+    pub fn behind_checkout_notice(&self) -> String {
+        format!(
+            "repository-local install is behind this checkout: {} records {}, but {} is at {}\nrefresh it from the checkout root with: cargo run --bin effigy -- install:local",
+            self.executable.display(),
+            self.installed_identity,
+            self.repo_root.display(),
+            self.current_identity
+        )
+    }
+}
+
 /// Reports a stale repository-local install for the running executable when
 /// the manifest at `failing_manifest` could not be parsed: the executable is
 /// the failing manifest's checkout `.local-install/bin/effigy`, its recorded

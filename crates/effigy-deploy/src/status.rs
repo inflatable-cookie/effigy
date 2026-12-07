@@ -159,3 +159,70 @@ fn deploy_status_provider_report(
         }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use effigy_rhai::RhaiSecretPolicy;
+    use serde_json::Value;
+
+    use super::{run_deploy_status, DeployScriptRunner};
+    use crate::DeployError;
+
+    struct NoopScriptRunner;
+
+    impl DeployScriptRunner for NoopScriptRunner {
+        fn run_script(
+            &self,
+            _repo_root: &Path,
+            _task_name: &str,
+            _file: &Path,
+            _args: &[String],
+            _policy: RhaiSecretPolicy<'_>,
+        ) -> Result<(), DeployError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deploy_status_with_invalid_manifest_section_preserves_runner_warning() {
+        let root = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            root.path().join("effigy.toml"),
+            "[manifest]\nunknown_key = true\n",
+        )
+        .expect("write manifest");
+
+        let json = run_deploy_status(root.path(), "production", true, &NoopScriptRunner)
+            .expect("status succeeds with warning");
+        let parsed: Value = serde_json::from_str(&json).expect("decode status json");
+        assert_eq!(parsed["schema"], "effigy.deploy.status.v1");
+        assert!(parsed["provider_status"].is_null());
+        let warning = parsed["warnings"][0]
+            .as_str()
+            .expect("status records a warning");
+        assert!(
+            warning.starts_with("provider status skipped: strict manifest parse failed in "),
+            "got: {warning}"
+        );
+    }
+
+    #[test]
+    fn deploy_status_with_invalid_top_level_toml_preserves_parse_warning() {
+        let root = tempfile::tempdir().expect("temp dir");
+        std::fs::write(root.path().join("effigy.toml"), "invalid = [")
+            .expect("write malformed manifest");
+
+        let json = run_deploy_status(root.path(), "production", true, &NoopScriptRunner)
+            .expect("status succeeds with warning");
+        let parsed: Value = serde_json::from_str(&json).expect("decode status json");
+        let warning = parsed["warnings"][0]
+            .as_str()
+            .expect("status records a warning");
+        assert!(
+            warning.starts_with("provider status skipped: failed to parse "),
+            "got: {warning}"
+        );
+    }
+}

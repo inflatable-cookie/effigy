@@ -6,7 +6,7 @@ use effigy_rhai::RhaiSecretPolicy;
 
 use super::command_context::resolve_active_repo_root;
 use super::error::RunnerError;
-use super::manifest::map_manifest_error;
+use super::manifest::map_manifest_error_with_stale;
 use super::script_command::execute_repo_rhai_script_with_secret_policy;
 
 struct RunnerDeployScriptRunner;
@@ -29,7 +29,10 @@ impl From<DeployError> for RunnerError {
     fn from(value: DeployError) -> Self {
         match value {
             DeployError::TaskInvocation(message) => Self::TaskInvocation(message),
-            DeployError::Manifest(error) => map_manifest_error(error),
+            DeployError::Manifest {
+                error,
+                stale_local_install,
+            } => map_manifest_error_with_stale(error, stale_local_install),
             DeployError::StructuredJson(failure) => {
                 Self::structured_json(failure.payload, failure.pretty, failure.human, None)
             }
