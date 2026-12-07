@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 
-use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use rhai::{Dynamic, EvalAltResult, Map, Position};
 use serde_json::Value;
 
@@ -184,18 +183,6 @@ pub(crate) fn run_process_streaming_with_options(
         }
     };
 
-    if resolved.stdin_file.is_none() {
-        match run_process_streaming_with_pty(program, args, &resolved) {
-            Ok(result) => return Ok(result),
-            Err(error) => {
-                debug_assert!(
-                    !error.to_string().is_empty(),
-                    "pty streaming fallback should preserve the underlying error"
-                );
-            }
-        }
-    }
-
     let mut process = ProcessCommand::new(program);
     process.args(args);
     if resolved.stdin_file.is_none() {
@@ -218,68 +205,6 @@ pub(crate) fn run_process_streaming_with_options(
         .status()
         .map_err(|error| rhai_runtime_error(error.to_string()))?;
     Ok(process_status_map(status))
-}
-
-fn run_process_streaming_with_pty(
-    program: &str,
-    args: &[String],
-    options: &ProcessExecutionOptions,
-) -> Result<Map, Box<EvalAltResult>> {
-    use std::io::{self, Read, Write};
-
-    let pty_system = native_pty_system();
-    let pair = pty_system
-        .openpty(PtySize::default())
-        .map_err(|error| rhai_runtime_error(error.to_string()))?;
-
-    let mut command = CommandBuilder::new(program);
-    command.args(args);
-    command.cwd(&options.cwd);
-    for (key, value) in &options.env {
-        command.env(key, value);
-    }
-    if let Some(path) = local_node_bin_path_env(&options.cwd) {
-        command.env("PATH", path);
-    }
-
-    let mut child = pair
-        .slave
-        .spawn_command(command)
-        .map_err(|error| rhai_runtime_error(error.to_string()))?;
-    drop(pair.slave);
-
-    let mut reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|error| rhai_runtime_error(error.to_string()))?;
-    let reader_thread = std::thread::spawn(move || -> std::io::Result<()> {
-        let mut stdout = io::stdout().lock();
-        let mut buffer = [0_u8; 8192];
-        loop {
-            let read = reader.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
-            stdout.write_all(&buffer[..read])?;
-            stdout.flush()?;
-        }
-        Ok(())
-    });
-
-    let status = child
-        .wait()
-        .map_err(|error| rhai_runtime_error(error.to_string()))?;
-    reader_thread
-        .join()
-        .map_err(|_| rhai_runtime_error("pty reader thread panicked"))?
-        .map_err(|error| rhai_runtime_error(error.to_string()))?;
-
-    Ok(process_status_and_streams_map(
-        status.exit_code().into(),
-        status.success(),
-        String::new(),
-        String::new(),
-    ))
 }
 
 pub(crate) fn run_process_teeing(
