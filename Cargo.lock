@@ -36,6 +36,7 @@ checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -227,7 +228,7 @@ dependencies = [
 [[package]]
 name = "barge"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=ef4af12d781a6dbd36f0ee9406f78e536e5ff697#ef4af12d781a6dbd36f0ee9406f78e536e5ff697"
+source = "git+https://github.com/inflatable-cookie/barge?rev=0035a8004433f468b356f46f4fdb28a09e0288ee#0035a8004433f468b356f46f4fdb28a09e0288ee"
 dependencies = [
  "libc",
  "plist",
@@ -238,7 +239,7 @@ dependencies = [
 [[package]]
 name = "barge-containers"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=ef4af12d781a6dbd36f0ee9406f78e536e5ff697#ef4af12d781a6dbd36f0ee9406f78e536e5ff697"
+source = "git+https://github.com/inflatable-cookie/barge?rev=0035a8004433f468b356f46f4fdb28a09e0288ee#0035a8004433f468b356f46f4fdb28a09e0288ee"
 dependencies = [
  "barge",
  "getrandom 0.4.3",
@@ -253,7 +254,7 @@ dependencies = [
 [[package]]
 name = "barge-gateway"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=ef4af12d781a6dbd36f0ee9406f78e536e5ff697#ef4af12d781a6dbd36f0ee9406f78e536e5ff697"
+source = "git+https://github.com/inflatable-cookie/barge?rev=0035a8004433f468b356f46f4fdb28a09e0288ee#0035a8004433f468b356f46f4fdb28a09e0288ee"
 dependencies = [
  "hickory-proto",
  "http-body-util",
@@ -276,7 +277,7 @@ dependencies = [
 [[package]]
 name = "barge-machine"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=ef4af12d781a6dbd36f0ee9406f78e536e5ff697#ef4af12d781a6dbd36f0ee9406f78e536e5ff697"
+source = "git+https://github.com/inflatable-cookie/barge?rev=0035a8004433f468b356f46f4fdb28a09e0288ee#0035a8004433f468b356f46f4fdb28a09e0288ee"
 dependencies = [
  "barge",
  "chacha20poly1305 0.10.1",
@@ -287,7 +288,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "ureq",
  "x25519-dalek",
@@ -1020,7 +1021,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "time",
  "tokio",
@@ -1119,7 +1120,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "siphasher",
  "tempfile",
  "toml",
@@ -1157,7 +1158,7 @@ dependencies = [
  "ratatui-core",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "toml",
 ]
@@ -1288,7 +1289,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "syn 3.0.10",
  "tempfile",
  "unicode-normalization",
@@ -1328,7 +1329,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "time",
  "toml",
@@ -1358,7 +1359,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "time",
  "toml",
@@ -1483,7 +1484,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "toml",
 ]
 
@@ -3073,9 +3074,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -3631,7 +3632,7 @@ version = "8.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "915e33dccbe7deb2b8a342dc4c517503fe85e0230ddbae40a4fb0220493dad9b"
 dependencies = [
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "walkdir",
 ]
 
@@ -3915,9 +3916,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -4197,7 +4198,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

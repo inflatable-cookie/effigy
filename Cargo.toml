@@ -45,10 +45,10 @@ license = "MIT"
 
 [workspace.dependencies]
 effigy-deploy = { path = "crates/effigy-deploy" }
-barge = { git = "https://github.com/inflatable-cookie/barge", rev = "ef4af12d781a6dbd36f0ee9406f78e536e5ff697" }
-barge-containers = { git = "https://github.com/inflatable-cookie/barge", rev = "ef4af12d781a6dbd36f0ee9406f78e536e5ff697" }
-barge-gateway = { git = "https://github.com/inflatable-cookie/barge", rev = "ef4af12d781a6dbd36f0ee9406f78e536e5ff697" }
-barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "ef4af12d781a6dbd36f0ee9406f78e536e5ff697", default-features = false }
+barge = { git = "https://github.com/inflatable-cookie/barge", rev = "0035a8004433f468b356f46f4fdb28a09e0288ee" }
+barge-containers = { git = "https://github.com/inflatable-cookie/barge", rev = "0035a8004433f468b356f46f4fdb28a09e0288ee" }
+barge-gateway = { git = "https://github.com/inflatable-cookie/barge", rev = "0035a8004433f468b356f46f4fdb28a09e0288ee" }
+barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "0035a8004433f468b356f46f4fdb28a09e0288ee", default-features = false }
 
 [workspace.lints]
 
@@ -57,10 +57,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(effigy_shared_process)"] }
 
 # Custody fingerprints the real CLI in development proofs. Keep the cryptographic
 # compressor optimized, as in release builds, even for large debug executables.
-[profile.dev.package."sha2:0.11.2"]
+[profile.dev.package."sha2:0.11.3"]
 opt-level = 3
 
-[profile.test.package."sha2:0.11.2"]
+[profile.test.package."sha2:0.11.3"]
 opt-level = 3
 
 # Every secrets test runs at least one argon2id KDF (19 MiB, t=2). Optimising
