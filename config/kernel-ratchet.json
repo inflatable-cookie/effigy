@@ -83,6 +83,18 @@
       "std.fs.OpenOptions.write": 2,
       "std::fs::remove_file": 1
     },
+    "crates/effigy-deploy/src/code_ref.rs": {
+      "std.process.Command.new": 1,
+      "std.process.Command.output": 1
+    },
+    "crates/effigy-deploy/src/provider/phase.rs": {
+      "std::env::remove_var": 1,
+      "std::env::set_var": 2,
+      "std::fs::write": 1
+    },
+    "crates/effigy-deploy/src/report.rs": {
+      "std::fs::write": 1
+    },
     "crates/effigy-deps/src/bun_apply.rs": {
       "std::fs::remove_file": 2,
       "std::fs::rename": 2
@@ -285,18 +297,6 @@
     "src/runner/deferral/run.rs": {
       "std.process.Command.new": 1,
       "std.process.Command.status": 1
-    },
-    "src/runner/deploy_command/code_ref.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.output": 1
-    },
-    "src/runner/deploy_command/provider/phase.rs": {
-      "std::env::remove_var": 1,
-      "std::env::set_var": 2,
-      "std::fs::write": 1
-    },
-    "src/runner/deploy_command/report.rs": {
-      "std::fs::write": 1
     },
     "src/runner/doctor_ports.rs": {
       "std.process.Command.new": 1,

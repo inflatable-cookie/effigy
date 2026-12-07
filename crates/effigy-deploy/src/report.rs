@@ -5,7 +5,7 @@ use effigy_state::{path_display, safe_path_component};
 use serde::Serialize;
 use serde_json::{to_value, Value};
 
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 
 use super::provider::DeployProviderProvenance;
 
@@ -183,20 +183,20 @@ pub(super) fn write_json_report<T: Serialize>(
     repo_root: &Path,
     paths: &[&Path],
     report: &T,
-) -> Result<(), RunnerError> {
+) -> Result<(), DeployError> {
     let encoded = serde_json::to_string_pretty(report)
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
+        .map_err(|error| DeployError::task_invocation(error.to_string()))?;
     for path in paths {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| {
-                RunnerError::task_invocation(format!(
+                DeployError::task_invocation(format!(
                     "failed to create deploy report directory {}: {error}",
                     parent.display()
                 ))
             })?;
         }
         fs::write(path, format!("{encoded}\n")).map_err(|error| {
-            RunnerError::task_invocation(format!(
+            DeployError::task_invocation(format!(
                 "failed to write deploy report {}: {error}",
                 path_display(path, repo_root)
             ))
@@ -205,21 +205,21 @@ pub(super) fn write_json_report<T: Serialize>(
     Ok(())
 }
 
-pub(super) fn read_optional_json(path: &Path) -> Result<Option<Value>, RunnerError> {
+pub(super) fn read_optional_json(path: &Path) -> Result<Option<Value>, DeployError> {
     if !path.exists() {
         return Ok(None);
     }
     let text = fs::read_to_string(path).map_err(|error| {
-        RunnerError::task_invocation(format!("failed to read {}: {error}", path.display()))
+        DeployError::task_invocation(format!("failed to read {}: {error}", path.display()))
     })?;
     let value = serde_json::from_str(&text).map_err(|error| {
-        RunnerError::task_invocation(format!("failed to parse {}: {error}", path.display()))
+        DeployError::task_invocation(format!("failed to parse {}: {error}", path.display()))
     })?;
     Ok(Some(value))
 }
 
-pub(super) fn json_value<T: Serialize>(value: &T) -> Result<Value, RunnerError> {
-    to_value(value).map_err(|error| RunnerError::task_invocation(error.to_string()))
+pub(super) fn json_value<T: Serialize>(value: &T) -> Result<Value, DeployError> {
+    to_value(value).map_err(|error| DeployError::task_invocation(error.to_string()))
 }
 
 #[cfg(test)]

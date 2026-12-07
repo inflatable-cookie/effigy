@@ -7,9 +7,9 @@ use super::model::derive::derive_deploy_model;
 use super::model::production::reserved_local_domains;
 use super::model::*;
 use super::provider::context::{build_provider_context, DeployProviderContextRequest};
-use super::provider::phase::run_provider_export;
+use super::provider::phase::{run_provider_export, DeployScriptRunner};
 use super::provider::{resolve_provider_package, DeployProviderFetch};
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 
 pub(super) fn run_deploy_export(
     repo_root: &Path,
@@ -18,7 +18,8 @@ pub(super) fn run_deploy_export(
     path: &Path,
     plan: bool,
     output_json: bool,
-) -> Result<String, RunnerError> {
+    script_runner: &dyn DeployScriptRunner,
+) -> Result<String, DeployError> {
     let config = load_deploy_config(repo_root)?;
     let resolved_env = config.resolve_environment(env)?;
     let model = derive_deploy_model(repo_root, resolved_env.name.as_deref())?;
@@ -27,7 +28,7 @@ pub(super) fn run_deploy_export(
     if let Some(env_config) = resolved_env.config.as_ref() {
         let env_provider = env_config.provider.adapter();
         if env_provider != provider_name {
-            return Err(RunnerError::task_invocation(format!(
+            return Err(DeployError::task_invocation(format!(
                 "deploy environment `{}` is configured for provider `{env_provider}`, not `{provider_name}`",
                 resolved_env.name_or_unscoped()
             )));
@@ -39,7 +40,7 @@ pub(super) fn run_deploy_export(
     if model.environment_state.as_deref() == Some("production") {
         let reserved = reserved_local_domains(&model.domains, &model.services);
         if !reserved.is_empty() {
-            return Err(RunnerError::task_invocation(format!(
+            return Err(DeployError::task_invocation(format!(
                 "deploy export refused: production environment `{}` declares reserved local domains {}; declare provider-managed hosts under `[deploy.{}.model]`",
                 resolved_env.name_or_unscoped(),
                 reserved
@@ -61,7 +62,7 @@ pub(super) fn run_deploy_export(
     };
     let package = resolve_provider_package(repo_root, provider_name, &config.providers, fetch)?
         .ok_or_else(|| {
-            RunnerError::task_invocation(format!(
+            DeployError::task_invocation(format!(
                 "deploy provider `{provider_name}` is not configured under `[deploy.providers]`"
             ))
         })?;
@@ -101,7 +102,14 @@ pub(super) fn run_deploy_export(
         plan,
     })?;
 
-    let report = run_provider_export(repo_root, provider_name, &package, context, plan)?;
+    let report = run_provider_export(
+        repo_root,
+        provider_name,
+        &package,
+        context,
+        plan,
+        script_runner,
+    )?;
 
     let mut warnings = collect_model_warnings(&model);
     for warning in package.warnings.iter() {
@@ -139,7 +147,7 @@ pub(super) fn run_deploy_export(
             warnings,
         })
         .map_err(|error| {
-            RunnerError::task_invocation(format!("failed to encode deploy export result: {error}"))
+            DeployError::task_invocation(format!("failed to encode deploy export result: {error}"))
         });
     }
 

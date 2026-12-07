@@ -11,21 +11,21 @@ use super::inputs::deploy_execution_inputs;
 use super::provider::context::{
     build_provider_context, provider_package_policy_blockers, DeployProviderContextRequest,
 };
-use super::provider::phase::run_provider_preflight;
+use super::provider::phase::{run_provider_preflight, DeployScriptRunner};
 use super::provider::report::DeployProviderCheckStatus;
 use super::provider::{DeployProviderFetch, DeployProviderPackage};
 use super::report::*;
 use super::text::render_deploy_plan_text;
-use crate::runner::error::RunnerError;
-use crate::runner::render::render_command_result;
+use crate::{render_command_result, DeployError};
 
 pub(super) fn run_deploy_plan(
     repo_root: &Path,
     env: &str,
     write_report: bool,
     output_json: bool,
-) -> Result<String, RunnerError> {
-    let mut report = build_deploy_plan(repo_root, env)?;
+    script_runner: &dyn DeployScriptRunner,
+) -> Result<String, DeployError> {
+    let mut report = build_deploy_plan(repo_root, env, script_runner)?;
     if write_report {
         let paths = deploy_report_paths(repo_root, env, &report.deployment_id);
         report.written_report_path = Some(path_display(&paths.latest_path, repo_root));
@@ -62,7 +62,11 @@ fn seconds_since_epoch(started: SystemTime) -> u64 {
         .as_secs()
 }
 
-fn build_deploy_plan(repo_root: &Path, env: &str) -> Result<DeployPlanReport, RunnerError> {
+fn build_deploy_plan(
+    repo_root: &Path,
+    env: &str,
+    script_runner: &dyn DeployScriptRunner,
+) -> Result<DeployPlanReport, DeployError> {
     // A plan is a preview: it resolves the provider package offline, from the
     // cache alone, and refuses rather than fetching when the cache is missing.
     let (env_config, model, provider_package) =
@@ -94,6 +98,7 @@ fn build_deploy_plan(repo_root: &Path, env: &str) -> Result<DeployPlanReport, Ru
         &env_config,
         &model,
         provider_package.as_ref(),
+        script_runner,
     )?;
     blockers.extend(provider_preflight.blockers.clone());
     let hooks = env_config
@@ -164,7 +169,8 @@ fn provider_preflight_report(
     env_config: &ManifestDeployEnvConfig,
     model: &super::model::DeployModel,
     provider_package: Option<&DeployProviderPackage>,
-) -> Result<DeployProviderPreflightReport, RunnerError> {
+    script_runner: &dyn DeployScriptRunner,
+) -> Result<DeployProviderPreflightReport, DeployError> {
     let provider = env_config.provider.adapter().trim().to_ascii_lowercase();
     let Some(package) = provider_package else {
         return Ok(DeployProviderPreflightReport {
@@ -217,6 +223,7 @@ fn provider_preflight_report(
         &provider,
         package,
         deploy_provider_context("preflight", env, env_config, model, package)?,
+        script_runner,
     )? {
         checks.extend(report.checks.into_iter().map(|check| DeployProviderCheck {
             name: check.name,
@@ -297,7 +304,7 @@ pub(super) fn deploy_provider_context(
     env_config: &ManifestDeployEnvConfig,
     model: &super::model::DeployModel,
     package: &DeployProviderPackage,
-) -> Result<Value, RunnerError> {
+) -> Result<Value, DeployError> {
     build_provider_context(DeployProviderContextRequest {
         phase,
         env,

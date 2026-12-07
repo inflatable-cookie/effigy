@@ -5,7 +5,7 @@ use super::{DeployDomain, DeployService, DeployWarning, PROVENANCE_MISSING, PROV
 /// Hostname suffixes that only resolve on a development machine.
 const RESERVED_LOCAL_DOMAINS: [&str; 3] = [".test", ".localhost", ".local"];
 
-pub(in crate::runner::deploy_command) fn reserved_local_domains(
+pub(crate) fn reserved_local_domains(
     domains: &[DeployDomain],
     services: &[DeployService],
 ) -> Vec<(String, String)> {
@@ -150,8 +150,8 @@ mod tests {
     use super::{
         reserved_local_domains, suppress_development_domains, suppress_development_values,
     };
-    use crate::runner::deploy_command::model::vocabulary::{BackingServiceMode, ServiceRuntime};
-    use crate::runner::deploy_command::model::{
+    use crate::model::vocabulary::{BackingServiceMode, ServiceRuntime};
+    use crate::model::{
         DeployBackingService, DeployCommandStep, DeployDomain, DeployService, PROVENANCE_MISSING,
         PROVENANCE_SHARED,
     };

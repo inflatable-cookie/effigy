@@ -3,7 +3,7 @@ use std::path::Path;
 use super::config::{load_deploy_config, ManifestDeployEnvConfig};
 use super::model::derive::derive_deploy_model;
 use super::provider::{resolve_provider_package, DeployProviderFetch, DeployProviderPackage};
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 
 pub(super) fn deploy_execution_inputs(
     repo_root: &Path,
@@ -15,11 +15,11 @@ pub(super) fn deploy_execution_inputs(
         super::model::DeployModel,
         Option<DeployProviderPackage>,
     ),
-    RunnerError,
+    DeployError,
 > {
     let config = load_deploy_config(repo_root)?;
     let env_config = config.envs.get(env).cloned().ok_or_else(|| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "deploy environment `{env}` is not defined in `[deploy]`; available environments: {}",
             config.envs.keys().cloned().collect::<Vec<_>>().join(", ")
         ))

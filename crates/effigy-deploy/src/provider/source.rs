@@ -4,7 +4,7 @@ use effigy_core::git_exec::run_git_output;
 use effigy_core::git_source::{canonical_git_cache_identity, sanitize_cache_segment, sha256_hex};
 
 use super::{DeployProviderFetch, DeployProviderProvenance};
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 
 pub(super) fn resolve_git_provider_source(
     repo_root: &Path,
@@ -14,7 +14,7 @@ pub(super) fn resolve_git_provider_source(
     rev: Option<&str>,
     fetch: DeployProviderFetch,
     warnings: &mut Vec<String>,
-) -> Result<(PathBuf, DeployProviderProvenance), RunnerError> {
+) -> Result<(PathBuf, DeployProviderProvenance), DeployError> {
     let reference = reference.map(str::trim).filter(|value| !value.is_empty());
     let pinned = rev.map(|rev| pinned_rev(provider_name, rev)).transpose()?;
     let cache_key = match (&pinned, reference) {
@@ -45,7 +45,7 @@ pub(super) fn resolve_git_provider_source(
     let commit = git_head(&local_path)?;
     if let Some(pinned) = &pinned {
         if commit.as_deref() != Some(pinned.as_str()) {
-            return Err(RunnerError::task_invocation(format!(
+            return Err(DeployError::task_invocation(format!(
                 "deploy provider `{provider_name}` checkout at {} resolved commit {} instead of pinned rev {pinned}",
                 local_path.display(),
                 commit.as_deref().unwrap_or("<none>")
@@ -65,13 +65,13 @@ pub(super) fn resolve_git_provider_source(
     ))
 }
 
-fn pinned_rev(provider_name: &str, rev: &str) -> Result<String, RunnerError> {
+fn pinned_rev(provider_name: &str, rev: &str) -> Result<String, DeployError> {
     let rev = rev.trim().to_ascii_lowercase();
     let full_sha = matches!(rev.len(), 40 | 64) && rev.bytes().all(|byte| byte.is_ascii_hexdigit());
     if full_sha {
         return Ok(rev);
     }
-    Err(RunnerError::task_invocation(format!(
+    Err(DeployError::task_invocation(format!(
         "deploy provider `{provider_name}` source `rev` must be a full commit SHA (40 hex characters), not `{rev}`; use `ref` for a moving branch or tag"
     )))
 }
@@ -104,7 +104,7 @@ struct GitCheckoutRequest<'a> {
 
 fn ensure_git_checkout(
     request: GitCheckoutRequest<'_>,
-) -> Result<GitCheckoutResolution, RunnerError> {
+) -> Result<GitCheckoutResolution, DeployError> {
     let GitCheckoutRequest {
         repo_root,
         provider_name,
@@ -115,7 +115,7 @@ fn ensure_git_checkout(
         local_path,
     } = request;
     if local_path.exists() && !local_path.is_dir() {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deploy provider `{provider_name}` cache path exists but is not a directory: {}",
             local_path.display()
         )));
@@ -123,7 +123,7 @@ fn ensure_git_checkout(
     let fresh_clone = !local_path.join(".git").is_dir();
     if fetch == DeployProviderFetch::Offline {
         if fresh_clone {
-            return Err(RunnerError::task_invocation(offline_provider_message(
+            return Err(DeployError::task_invocation(offline_provider_message(
                 provider_name,
                 local_path,
                 "there is no cached checkout for it",
@@ -144,7 +144,7 @@ fn ensure_git_checkout(
             materialize_checkout(local_path, Some(pinned))?;
             return Ok(GitCheckoutResolution::Cached);
         }
-        return Err(RunnerError::task_invocation(offline_provider_message(
+        return Err(DeployError::task_invocation(offline_provider_message(
             provider_name,
             local_path,
             &format!(
@@ -156,7 +156,7 @@ fn ensure_git_checkout(
     if fresh_clone {
         if let Some(parent) = local_path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
-                RunnerError::task_invocation(format!(
+                DeployError::task_invocation(format!(
                     "failed to create deploy provider cache directory {}: {error}",
                     parent.display()
                 ))
@@ -221,7 +221,7 @@ fn ensure_git_checkout(
 /// required file, so for an already-correct HEAD its absence proves the working
 /// tree is not materialized. An explicit commit is always checked out because
 /// the cache may hold another commit's files.
-fn materialize_checkout(local_path: &Path, commit: Option<&str>) -> Result<(), RunnerError> {
+fn materialize_checkout(local_path: &Path, commit: Option<&str>) -> Result<(), DeployError> {
     if commit.is_none() && local_path.join("provider.toml").is_file() {
         return Ok(());
     }
@@ -240,17 +240,17 @@ fn offline_provider_message(provider_name: &str, local_path: &Path, detail: &str
     )
 }
 
-fn git_head(local_path: &Path) -> Result<Option<String>, RunnerError> {
+fn git_head(local_path: &Path) -> Result<Option<String>, DeployError> {
     let output = run_git_output(
         Some(local_path),
         &["rev-parse", "--verify", "--quiet", "HEAD"],
         |error| {
-            RunnerError::task_invocation(format!(
+            DeployError::task_invocation(format!(
                 "failed to run git for deploy provider package in {}: {error}",
                 local_path.display()
             ))
         },
-        |detail| RunnerError::task_invocation(format!("{detail} for deploy provider package")),
+        |detail| DeployError::task_invocation(format!("{detail} for deploy provider package")),
     );
     match output {
         Ok(output) => {
@@ -271,17 +271,17 @@ fn git_rev_exists(local_path: &Path, reference: &str) -> bool {
     .is_ok()
 }
 
-fn run_git(manifest_root: &Path, cwd: Option<&Path>, args: &[&str]) -> Result<(), RunnerError> {
+fn run_git(manifest_root: &Path, cwd: Option<&Path>, args: &[&str]) -> Result<(), DeployError> {
     run_git_output(
         cwd,
         args,
         |error| {
-            RunnerError::task_invocation(format!(
+            DeployError::task_invocation(format!(
                 "failed to run git for deploy provider package in {}: {error}",
                 manifest_root.display()
             ))
         },
-        |detail| RunnerError::task_invocation(format!("{detail} for deploy provider package")),
+        |detail| DeployError::task_invocation(format!("{detail} for deploy provider package")),
     )
     .map(|_| ())
 }

@@ -5,29 +5,29 @@ use std::path::{Path, PathBuf};
 use effigy_ui::steps::ProgressSource;
 use serde::{Deserialize, Serialize};
 
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 use descriptor::{
     read_provider_descriptor, validate_capability_paths, validate_provider_name,
     DeployProviderDescriptor,
 };
 
-pub(in crate::runner::deploy_command) mod context;
-pub(in crate::runner::deploy_command) mod descriptor;
-pub(in crate::runner::deploy_command) mod phase;
-pub(in crate::runner::deploy_command) mod report;
-pub(in crate::runner::deploy_command) mod source;
+pub(crate) mod context;
+pub(crate) mod descriptor;
+pub(crate) mod phase;
+pub(crate) mod report;
+pub(crate) mod source;
 
 use source::resolve_git_provider_source;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::runner::deploy_command) struct ManifestDeployProviderConfig {
+pub(crate) struct ManifestDeployProviderConfig {
     pub source: DeployProviderSource,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
-pub(in crate::runner::deploy_command) enum DeployProviderSource {
+pub(crate) enum DeployProviderSource {
     Path {
         dir: String,
     },
@@ -47,7 +47,7 @@ pub(in crate::runner::deploy_command) enum DeployProviderSource {
 
 /// Whether resolving a provider package may use the network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runner::deploy_command) enum DeployProviderFetch {
+pub(crate) enum DeployProviderFetch {
     /// Use the cached checkout only: never clone or fetch. A working tree can
     /// still be materialized from objects the cache already holds.
     Offline,
@@ -58,7 +58,7 @@ pub(in crate::runner::deploy_command) enum DeployProviderFetch {
 
 /// Where a resolved provider package came from, and exactly which commit ran.
 #[derive(Debug, Clone, Serialize)]
-pub(in crate::runner::deploy_command) struct DeployProviderProvenance {
+pub(crate) struct DeployProviderProvenance {
     /// `path` or `git`.
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -74,7 +74,7 @@ pub(in crate::runner::deploy_command) struct DeployProviderProvenance {
 }
 
 impl DeployProviderProvenance {
-    pub(in crate::runner::deploy_command) fn path() -> Self {
+    pub(crate) fn path() -> Self {
         Self {
             kind: "path".to_owned(),
             url: None,
@@ -86,7 +86,7 @@ impl DeployProviderProvenance {
     }
 
     /// Short human label for the resolved commit and how it was obtained.
-    pub(in crate::runner::deploy_command) fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match (&self.commit, self.resolution.as_str()) {
             (Some(commit), "cached") => format!("cached checkout at commit {commit}"),
             (Some(commit), "fetched") => format!("fetched commit {commit}"),
@@ -98,7 +98,7 @@ impl DeployProviderProvenance {
 }
 
 #[derive(Debug, Clone)]
-pub(in crate::runner::deploy_command) struct DeployProviderPackage {
+pub(crate) struct DeployProviderPackage {
     pub root: PathBuf,
     pub descriptor: DeployProviderDescriptor,
     pub provenance: DeployProviderProvenance,
@@ -110,12 +110,12 @@ pub(in crate::runner::deploy_command) struct DeployProviderPackage {
 /// cache, so it draws a live step: `resolving deploy provider acme (offline)`,
 /// waiting on the exact source and pin. A path source resolves at once and
 /// ends in one line. Its failure is what a deploy refuses on.
-pub(in crate::runner::deploy_command) fn resolve_provider_package(
+pub(crate) fn resolve_provider_package(
     repo_root: &Path,
     provider_name: &str,
     providers: &BTreeMap<String, ManifestDeployProviderConfig>,
     fetch: DeployProviderFetch,
-) -> Result<Option<DeployProviderPackage>, RunnerError> {
+) -> Result<Option<DeployProviderPackage>, DeployError> {
     validate_provider_name(provider_name)?;
     let Some(config) = providers.get(provider_name) else {
         return Ok(None);
@@ -187,10 +187,7 @@ fn provider_source_awaiting(url: &str, reference: Option<&str>, rev: Option<&str
 
 /// `resolving deploy provider acme (offline)`: the label says which source
 /// policy is in force, because "offline" explains a cache miss.
-pub(in crate::runner::deploy_command) fn resolving_provider_label(
-    provider_name: &str,
-    fetch: DeployProviderFetch,
-) -> String {
+pub(crate) fn resolving_provider_label(provider_name: &str, fetch: DeployProviderFetch) -> String {
     let mode = match fetch {
         DeployProviderFetch::Offline => "offline",
         DeployProviderFetch::Online => "online",
@@ -199,7 +196,7 @@ pub(in crate::runner::deploy_command) fn resolving_provider_label(
 }
 
 /// One line naming where the provider came from and exactly which commit ran.
-pub(in crate::runner::deploy_command) fn provider_resolved_summary(
+pub(crate) fn provider_resolved_summary(
     provider_name: &str,
     provenance: &DeployProviderProvenance,
 ) -> String {
@@ -214,7 +211,7 @@ fn resolve_provider_package_inner(
     provider_name: &str,
     config: &ManifestDeployProviderConfig,
     fetch: DeployProviderFetch,
-) -> Result<DeployProviderPackage, RunnerError> {
+) -> Result<DeployProviderPackage, DeployError> {
     let mut warnings = Vec::new();
     let (root, provenance) = match &config.source {
         DeployProviderSource::Path { dir } => {
@@ -230,21 +227,21 @@ fn resolve_provider_package_inner(
             &mut warnings,
         )?,
         DeployProviderSource::Oci { url } => {
-            return Err(RunnerError::task_invocation(format!(
+            return Err(DeployError::task_invocation(format!(
                 "deploy provider `{provider_name}` uses OCI source `{url}`, which Effigy cannot materialize yet\nnext: declare a `path` or `git` source for `{provider_name}` in `[deploy.providers]`"
             )));
         }
     };
     let descriptor = read_provider_descriptor(&root)?;
     if descriptor.provider.schema != "effigy.deploy-provider.v1" {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deploy provider `{provider_name}` declares descriptor schema `{}`, not `effigy.deploy-provider.v1`\nnext: update the provider package at {} to the v1 descriptor",
             descriptor.provider.schema,
             root.display()
         )));
     }
     if descriptor.provider.name != provider_name {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deploy provider `{provider_name}` resolved a descriptor that names itself `{}`\nnext: make `[deploy.providers.{provider_name}]` point at that provider's package, or fix the descriptor's `provider.name`",
             descriptor.provider.name
         )));

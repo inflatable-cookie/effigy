@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use super::manifest::{ManifestDeployModelBackingService, ManifestDeployModelService};
 use super::DeployWarning;
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 
 /// Service runtimes the deployment model understands.
 ///
@@ -17,7 +17,7 @@ use crate::runner::error::RunnerError;
 /// provider packages use it instead of approximating a static site as `Node`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(in crate::runner::deploy_command) enum ServiceRuntime {
+pub(crate) enum ServiceRuntime {
     Static,
     Node,
     Bun,
@@ -72,7 +72,7 @@ impl ServiceRuntime {
 /// the operator supplies an endpoint Effigy does not provision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(in crate::runner::deploy_command) enum BackingServiceMode {
+pub(crate) enum BackingServiceMode {
     Managed,
     External,
 }
@@ -99,9 +99,9 @@ impl BackingServiceMode {
 /// one of them.
 pub(super) fn decode_service_runtime(
     service: &ManifestDeployModelService,
-) -> Result<ServiceRuntime, RunnerError> {
+) -> Result<ServiceRuntime, DeployError> {
     ServiceRuntime::parse(&service.runtime).ok_or_else(|| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "service `{}` declares unsupported runtime `{}` in `[deploy.model.services]`; allowed runtimes: {}",
             service.name,
             service.runtime,
@@ -114,9 +114,9 @@ pub(super) fn decode_service_runtime(
 /// not one of them.
 pub(super) fn decode_backing_mode(
     service: &ManifestDeployModelBackingService,
-) -> Result<BackingServiceMode, RunnerError> {
+) -> Result<BackingServiceMode, DeployError> {
     BackingServiceMode::parse(&service.mode).ok_or_else(|| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "backing service `{}` declares unsupported mode `{}` in `[deploy.model.backing_services]`; allowed modes: {}",
             service.name,
             service.mode,
@@ -161,10 +161,8 @@ mod tests {
         decode_backing_mode, decode_service_runtime, static_site_approximation_notice,
         BackingServiceMode, ServiceRuntime,
     };
-    use crate::runner::deploy_command::model::manifest::{
-        ManifestDeployModelBackingService, ManifestDeployModelService,
-    };
-    use crate::runner::deploy_command::model::DeployWarning;
+    use crate::model::manifest::{ManifestDeployModelBackingService, ManifestDeployModelService};
+    use crate::model::DeployWarning;
 
     fn service(runtime: &str) -> ManifestDeployModelService {
         ManifestDeployModelService {

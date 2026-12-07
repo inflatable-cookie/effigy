@@ -6,23 +6,23 @@ use serde_json::Value;
 
 use super::inputs::deploy_execution_inputs;
 use super::plan::deploy_provider_context;
-use super::provider::phase::run_provider_status;
+use super::provider::phase::{run_provider_status, DeployScriptRunner};
 use super::provider::{DeployProviderFetch, DeployProviderProvenance};
 use super::report::*;
 use super::text::{render_deploy_history_text, render_deploy_status_text};
-use crate::runner::error::RunnerError;
-use crate::runner::render::render_command_result;
+use crate::{render_command_result, DeployError};
 
 pub(super) fn run_deploy_status(
     repo_root: &Path,
     env: &str,
     output_json: bool,
-) -> Result<String, RunnerError> {
+    script_runner: &dyn DeployScriptRunner,
+) -> Result<String, DeployError> {
     let active_path = deploy_active_path(repo_root, env);
     let latest_path = deploy_latest_path(repo_root, env);
     let active = read_optional_json(&active_path)?;
     let latest = read_optional_json(&latest_path)?;
-    let provider = deploy_status_provider_report(repo_root, env)?;
+    let provider = deploy_status_provider_report(repo_root, env, script_runner)?;
     let report = DeployStatusReport {
         schema: STATUS_SCHEMA.to_owned(),
         schema_version: 1,
@@ -48,20 +48,20 @@ pub(super) fn run_deploy_history(
     env: &str,
     limit: Option<usize>,
     output_json: bool,
-) -> Result<String, RunnerError> {
+) -> Result<String, DeployError> {
     let history_dir = deploy_history_dir(repo_root, env);
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
     if history_dir.exists() {
         let read_dir = fs::read_dir(&history_dir).map_err(|error| {
-            RunnerError::task_invocation(format!(
+            DeployError::task_invocation(format!(
                 "failed to read deploy history directory {}: {error}",
                 history_dir.display()
             ))
         })?;
         for entry in read_dir {
             let entry = entry.map_err(|error| {
-                RunnerError::task_invocation(format!(
+                DeployError::task_invocation(format!(
                     "failed to read deploy history entry in {}: {error}",
                     history_dir.display()
                 ))
@@ -126,7 +126,8 @@ struct DeployStatusProviderObservation {
 fn deploy_status_provider_report(
     repo_root: &Path,
     env: &str,
-) -> Result<DeployStatusProviderObservation, RunnerError> {
+    script_runner: &dyn DeployScriptRunner,
+) -> Result<DeployStatusProviderObservation, DeployError> {
     // Status observes a live provider, so it may refresh the cached checkout.
     match deploy_execution_inputs(repo_root, env, DeployProviderFetch::Online) {
         Ok((env_config, model, Some(provider_package))) => {
@@ -135,6 +136,7 @@ fn deploy_status_provider_report(
                 env_config.provider.adapter(),
                 &provider_package,
                 deploy_provider_context("status", env, &env_config, &model, &provider_package)?,
+                script_runner,
             )?;
             Ok(DeployStatusProviderObservation {
                 provider_status: report.map(|report| json_value(&report)).transpose()?,

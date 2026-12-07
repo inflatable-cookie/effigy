@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Command as ProcessCommand;
 
 use super::report::DeployCodeRef;
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 
 /// The forms `code_ref` accepts, as the refusal names them.
 const CODE_REF_FORMS: &str =
@@ -18,7 +18,7 @@ const CODE_REF_FORMS: &str =
 pub(super) fn resolve_code_ref(
     repo_root: &Path,
     requested: &str,
-) -> Result<DeployCodeRef, RunnerError> {
+) -> Result<DeployCodeRef, DeployError> {
     if requested == "release-tag" {
         let tag = git_output(repo_root, &["describe", "--tags", "--abbrev=0"]).ok();
         let commit = git_output(repo_root, &["rev-parse", tag.as_deref().unwrap_or("HEAD")]).ok();
@@ -34,7 +34,7 @@ pub(super) fn resolve_code_ref(
         "branch" | "tag" => git_output(repo_root, &["rev-parse", value]).ok(),
         "sha" => Some(value.to_owned()),
         other => {
-            return Err(RunnerError::task_invocation(format!(
+            return Err(DeployError::task_invocation(format!(
                 "deploy environment `code_ref = \"{requested}\"` names unsupported kind `{other}`; use one of {CODE_REF_FORMS}"
             )))
         }
@@ -47,14 +47,14 @@ pub(super) fn resolve_code_ref(
     })
 }
 
-fn git_output(repo_root: &Path, args: &[&str]) -> Result<String, RunnerError> {
+fn git_output(repo_root: &Path, args: &[&str]) -> Result<String, DeployError> {
     let output = ProcessCommand::new("git")
         .args(args)
         .current_dir(repo_root)
         .output()
-        .map_err(|error| RunnerError::task_invocation(format!("failed to run git: {error}")))?;
+        .map_err(|error| DeployError::task_invocation(format!("failed to run git: {error}")))?;
     if !output.status.success() {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "git {} failed: {}",
             args.join(" "),
             String::from_utf8_lossy(&output.stderr).trim()

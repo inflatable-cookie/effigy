@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::report::APPLY_SCHEMA;
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 
 // Refuse before manifest/provider resolution: even preflight can acquire packages
 // or execute scripts. No deployment effect or success record is permitted here.
@@ -9,7 +9,7 @@ pub(super) fn refuse_deploy_execution(
     operation: &str,
     env: &str,
     output_json: bool,
-) -> Result<String, RunnerError> {
+) -> Result<String, DeployError> {
     let message = format!(
         "`deploy {operation}` is not yet supported in v0.15; no deployment was executed. Full execution design is tracked in the deploy lane (Q-003)."
     );
@@ -30,7 +30,7 @@ pub(super) fn refuse_deploy_execution(
                 human.evidence(*item)
             })
             .next_action(next_action);
-        Err(RunnerError::structured_json(
+        Err(DeployError::structured_json(
             json!({
                 "schema": APPLY_SCHEMA,
                 "schema_version": 1,
@@ -45,10 +45,9 @@ pub(super) fn refuse_deploy_execution(
             }),
             false,
             human,
-            None,
         ))
     } else {
-        Err(RunnerError::task_invocation(format!(
+        Err(DeployError::task_invocation(format!(
             "{message}\n{}\nnext: {next_action}",
             obligations.join("\n")
         )))

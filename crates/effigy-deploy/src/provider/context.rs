@@ -5,22 +5,22 @@ use serde_json::{to_value, Value};
 
 use super::descriptor::DeployProviderPolicy;
 use super::DeployProviderPackage;
-use crate::runner::deploy_command::model::DeployModel;
-use crate::runner::error::RunnerError;
+use crate::model::DeployModel;
+use crate::DeployError;
 
-pub(in crate::runner::deploy_command) struct DeployProviderContextRequest<'a> {
-    pub(in crate::runner::deploy_command) phase: &'a str,
-    pub(in crate::runner::deploy_command) env: &'a str,
-    pub(in crate::runner::deploy_command) provider: Value,
-    pub(in crate::runner::deploy_command) provider_project: Option<&'a str>,
-    pub(in crate::runner::deploy_command) package: &'a DeployProviderPackage,
-    pub(in crate::runner::deploy_command) state: Option<&'a str>,
-    pub(in crate::runner::deploy_command) code_ref: &'a str,
-    pub(in crate::runner::deploy_command) release_policy: &'a str,
-    pub(in crate::runner::deploy_command) artifact_policy: &'a str,
-    pub(in crate::runner::deploy_command) model: &'a DeployModel,
-    pub(in crate::runner::deploy_command) export_path: Option<&'a Path>,
-    pub(in crate::runner::deploy_command) plan: bool,
+pub(crate) struct DeployProviderContextRequest<'a> {
+    pub(crate) phase: &'a str,
+    pub(crate) env: &'a str,
+    pub(crate) provider: Value,
+    pub(crate) provider_project: Option<&'a str>,
+    pub(crate) package: &'a DeployProviderPackage,
+    pub(crate) state: Option<&'a str>,
+    pub(crate) code_ref: &'a str,
+    pub(crate) release_policy: &'a str,
+    pub(crate) artifact_policy: &'a str,
+    pub(crate) model: &'a DeployModel,
+    pub(crate) export_path: Option<&'a Path>,
+    pub(crate) plan: bool,
 }
 
 #[derive(Serialize)]
@@ -56,9 +56,9 @@ struct DeployProviderContextDeploy<'a> {
     artifact_policy: &'a str,
 }
 
-pub(in crate::runner::deploy_command) fn build_provider_context(
+pub(crate) fn build_provider_context(
     request: DeployProviderContextRequest<'_>,
-) -> Result<Value, RunnerError> {
+) -> Result<Value, DeployError> {
     let context = DeployProviderContext {
         schema: "effigy.deploy-provider.context.v1",
         phase: request.phase,
@@ -84,11 +84,11 @@ pub(in crate::runner::deploy_command) fn build_provider_context(
         plan: request.plan,
     };
     to_value(context).map_err(|error| {
-        RunnerError::task_invocation(format!("failed to encode deploy provider context: {error}"))
+        DeployError::task_invocation(format!("failed to encode deploy provider context: {error}"))
     })
 }
 
-pub(in crate::runner::deploy_command) fn provider_package_policy_blockers(
+pub(crate) fn provider_package_policy_blockers(
     provider: &str,
     policy: &DeployProviderPolicy,
 ) -> Vec<String> {

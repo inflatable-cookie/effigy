@@ -22,6 +22,7 @@ members = [
     "crates/effigy-tasks",
     "crates/effigy-tui",
     "crates/effigy-containers",
+    "crates/effigy-deploy",
     "crates/effigy-deps",
     "crates/effigy-release",
     "crates/effigy-rhai",
@@ -43,6 +44,7 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+effigy-deploy = { path = "crates/effigy-deploy" }
 barge = { git = "https://github.com/inflatable-cookie/barge", rev = "ef4af12d781a6dbd36f0ee9406f78e536e5ff697" }
 barge-containers = { git = "https://github.com/inflatable-cookie/barge", rev = "ef4af12d781a6dbd36f0ee9406f78e536e5ff697" }
 barge-gateway = { git = "https://github.com/inflatable-cookie/barge", rev = "ef4af12d781a6dbd36f0ee9406f78e536e5ff697" }
@@ -112,6 +114,7 @@ effigy-context = { path = "crates/effigy-context" }
 effigy-containers = { path = "crates/effigy-containers" }
 effigy-core = { path = "crates/effigy-core" }
 effigy-data = { path = "crates/effigy-data" }
+effigy-deploy.workspace = true
 effigy-deps = { path = "crates/effigy-deps" }
 effigy-doctor = { path = "crates/effigy-doctor" }
 effigy-docs-policy = { path = "crates/effigy-docs-policy" }

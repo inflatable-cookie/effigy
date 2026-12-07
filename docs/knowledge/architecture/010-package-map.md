@@ -73,8 +73,8 @@ this map. Dependencies point down through these layers:
 - **3 Task core and domains:** tasks and execution form the task core, with
   execution allowed to depend on tasks. Containers, release, rhai, managed and
   contracts are isolated domain peers above the task core.
-- **4 Facades:** runtime, builtin and doctor may depend on lower layers, but
-  not one another.
+- **4 Facades:** runtime, builtin, doctor and deploy may depend on lower layers,
+  but not one another.
 
 All names above carry the `effigy-` prefix. The retired `effigy-gateway` is
 forbidden. Only the root crate consumes `barge-gateway`; its production Rust
@@ -135,6 +135,7 @@ loader.
 | Crate | Responsibility |
 | --- | --- |
 | `effigy-bootstrap` | bootstrap repo bring-up model and helpers |
+| `effigy-deploy` | deployment model derivation, external provider-package resolution and Rhai phase execution, plan/status/history/export surfaces, and deploy report schemas |
 | `effigy-release` | release orchestration helpers |
 | `effigy-changelog` | changelog parsing, extraction, and release-note support |
 | `effigy-contracts` | contract file loading, project `[contracts]` configuration, and contract-surface helpers |
@@ -204,12 +205,13 @@ loader.
 
 | Module | Responsibility |
 | --- | --- |
-| [`src/runner/deploy_command/mod.rs`](../../../src/runner/deploy_command/mod.rs) | `deploy` dispatch only: one arm per subcommand, naming the module that answers it |
-| [`src/runner/deploy_command/model/`](../../../src/runner/deploy_command/model/mod.rs) | managed deployment-model vocabulary: `deploy.model.v1` output, `[deploy.model]` manifest wire shapes, per-environment override merging and provenance, derivation, the closed runtime/backing-service mode sets, development-value suppression |
-| [`src/runner/deploy_command/provider/`](../../../src/runner/deploy_command/provider/mod.rs) | external provider-package vocabulary: package identity and resolution, `provider.toml` descriptor, path/git source materialization and cache, Rhai phase invocation and its workspace, phase-report contract, phase context document |
-| [`src/runner/deploy_command/plan.rs`](../../../src/runner/deploy_command/plan.rs), [`status.rs`](../../../src/runner/deploy_command/status.rs), [`export.rs`](../../../src/runner/deploy_command/export.rs) | the read and transaction command surfaces; `deploy model` and `deploy export` stay static derivation and export |
-| [`src/runner/deploy_command/report.rs`](../../../src/runner/deploy_command/report.rs) | report schemas, active/latest/history path conventions, JSON read/write; `path_display` and `safe_path_component` come from `effigy-state` |
-| [`src/runner/deploy_command/text.rs`](../../../src/runner/deploy_command/text.rs) | human-facing deploy rendering |
+| [`src/runner/deploy_command.rs`](../../../src/runner/deploy_command.rs) | thin runner adapter: resolves active repo root, supplies the Rhai script runner callback, and maps `DeployError` to `RunnerError` |
+| [`crates/effigy-deploy/src/lib.rs`](../../../crates/effigy-deploy/src/lib.rs) | `deploy` dispatch only: one arm per subcommand, naming the module that answers it |
+| [`crates/effigy-deploy/src/model/`](../../../crates/effigy-deploy/src/model/mod.rs) | managed deployment-model vocabulary: `deploy.model.v1` output, `[deploy.model]` manifest wire shapes, per-environment override merging and provenance, derivation, the closed runtime/backing-service mode sets, development-value suppression |
+| [`crates/effigy-deploy/src/provider/`](../../../crates/effigy-deploy/src/provider/mod.rs) | external provider-package vocabulary: package identity and resolution, `provider.toml` descriptor, path/git source materialization and cache, Rhai phase invocation and its workspace, phase-report contract, phase context document |
+| [`crates/effigy-deploy/src/plan.rs`](../../../crates/effigy-deploy/src/plan.rs), [`status.rs`](../../../crates/effigy-deploy/src/status.rs), [`export.rs`](../../../crates/effigy-deploy/src/export.rs) | the read and transaction command surfaces; `deploy model` and `deploy export` stay static derivation and export |
+| [`crates/effigy-deploy/src/report.rs`](../../../crates/effigy-deploy/src/report.rs) | report schemas, active/latest/history path conventions, JSON read/write; `path_display` and `safe_path_component` come from `effigy-state` |
+| [`crates/effigy-deploy/src/text.rs`](../../../crates/effigy-deploy/src/text.rs) | human-facing deploy rendering |
 
 Report paths, JSON schemas and the provider context/report contracts are stable
 across internal moves. Provider-specific live behavior, resource provisioning

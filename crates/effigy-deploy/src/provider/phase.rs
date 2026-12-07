@@ -8,15 +8,27 @@ use serde_json::Value;
 
 use super::report::{validate_provider_phase_report, DeployProviderPhaseReport};
 use super::DeployProviderPackage;
-use crate::runner::error::RunnerError;
-use crate::runner::script_command::execute_repo_rhai_script_with_secret_policy;
+use crate::DeployError;
 
-pub(in crate::runner::deploy_command) fn run_provider_preflight(
+/// Host callback for executing a deploy provider's Rhai script under a secret policy.
+pub trait DeployScriptRunner {
+    fn run_script(
+        &self,
+        repo_root: &Path,
+        task_name: &str,
+        file: &Path,
+        args: &[String],
+        policy: RhaiSecretPolicy<'_>,
+    ) -> Result<(), DeployError>;
+}
+
+pub(crate) fn run_provider_preflight(
     repo_root: &Path,
     provider_name: &str,
     package: &DeployProviderPackage,
     context: Value,
-) -> Result<Option<DeployProviderPhaseReport>, RunnerError> {
+    script_runner: &dyn DeployScriptRunner,
+) -> Result<Option<DeployProviderPhaseReport>, DeployError> {
     let Some(script) = &package.descriptor.capabilities.preflight else {
         return Ok(None);
     };
@@ -28,15 +40,17 @@ pub(in crate::runner::deploy_command) fn run_provider_preflight(
         script,
         context,
         true,
+        script_runner,
     )
 }
 
-pub(in crate::runner::deploy_command) fn run_provider_status(
+pub(crate) fn run_provider_status(
     repo_root: &Path,
     provider_name: &str,
     package: &DeployProviderPackage,
     context: Value,
-) -> Result<Option<DeployProviderPhaseReport>, RunnerError> {
+    script_runner: &dyn DeployScriptRunner,
+) -> Result<Option<DeployProviderPhaseReport>, DeployError> {
     let Some(script) = &package.descriptor.capabilities.status else {
         return Ok(None);
     };
@@ -48,18 +62,20 @@ pub(in crate::runner::deploy_command) fn run_provider_status(
         script,
         context,
         false,
+        script_runner,
     )
 }
 
-pub(in crate::runner::deploy_command) fn run_provider_export(
+pub(crate) fn run_provider_export(
     repo_root: &Path,
     provider_name: &str,
     package: &DeployProviderPackage,
     context: Value,
     plan: bool,
-) -> Result<DeployProviderPhaseReport, RunnerError> {
+    script_runner: &dyn DeployScriptRunner,
+) -> Result<DeployProviderPhaseReport, DeployError> {
     let Some(script) = &package.descriptor.capabilities.export else {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deploy provider `{provider_name}` package does not declare an export capability"
         )));
     };
@@ -71,9 +87,10 @@ pub(in crate::runner::deploy_command) fn run_provider_export(
         script,
         context,
         plan,
+        script_runner,
     )?
     .ok_or_else(|| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "deploy provider `{provider_name}` export capability did not produce a report"
         ))
     })
@@ -81,6 +98,7 @@ pub(in crate::runner::deploy_command) fn run_provider_export(
 
 /// `plan` phases are previews: they run with no secret access at all, so a
 /// provider script that asks for a secret fails instead of reaching the vault.
+#[allow(clippy::too_many_arguments)]
 fn run_provider_phase(
     repo_root: &Path,
     provider_name: &str,
@@ -89,9 +107,10 @@ fn run_provider_phase(
     script: &str,
     context: Value,
     plan: bool,
-) -> Result<Option<DeployProviderPhaseReport>, RunnerError> {
+    script_runner: &dyn DeployScriptRunner,
+) -> Result<Option<DeployProviderPhaseReport>, DeployError> {
     let _guard = provider_script_env_lock().lock().map_err(|error| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "failed to lock deploy provider script environment: {error}"
         ))
     })?;
@@ -115,7 +134,7 @@ fn run_provider_phase(
             report_path.display().to_string(),
         ),
     ]);
-    execute_repo_rhai_script_with_secret_policy(
+    script_runner.run_script(
         repo_root,
         &format!("deploy-provider:{provider_name}:{phase}"),
         &package.root.join(script),
@@ -123,18 +142,18 @@ fn run_provider_phase(
         secret_policy,
     )?;
     if !report_path.is_file() {
-        return Err(RunnerError::task_invocation(format!(
+        return Err(DeployError::task_invocation(format!(
             "deploy provider `{provider_name}` {phase} script did not write a provider report"
         )));
     }
     let raw = std::fs::read_to_string(&report_path).map_err(|error| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "failed to read deploy provider `{provider_name}` {phase} report {}: {error}",
             report_path.display()
         ))
     })?;
     let report = serde_json::from_str::<DeployProviderPhaseReport>(&raw).map_err(|error| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "failed to parse deploy provider `{provider_name}` {phase} report: {error}"
         ))
     })?;
@@ -170,7 +189,7 @@ fn provider_phase_workspace(
     repo_root: &Path,
     provider_name: &str,
     phase: &str,
-) -> Result<ProviderPhaseWorkspace, RunnerError> {
+) -> Result<ProviderPhaseWorkspace, DeployError> {
     let provider_dir = repo_root
         .join(".effigy/state/deploy/provider")
         .join(provider_name);
@@ -181,7 +200,7 @@ fn provider_phase_workspace(
         .unwrap_or_default();
     let path = provider_dir.join(format!("{millis}-{phase}"));
     std::fs::create_dir_all(&path).map_err(|error| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "failed to create deploy provider `{provider_name}` {phase} workspace {}: {error}",
             path.display()
         ))
@@ -243,12 +262,12 @@ fn plan_mode_secret_refusal(provider_name: &str, phase: &str) -> String {
     )
 }
 
-fn write_provider_json(path: &Path, value: &Value) -> Result<(), RunnerError> {
+fn write_provider_json(path: &Path, value: &Value) -> Result<(), DeployError> {
     let raw = serde_json::to_string_pretty(value).map_err(|error| {
-        RunnerError::task_invocation(format!("failed to encode deploy provider context: {error}"))
+        DeployError::task_invocation(format!("failed to encode deploy provider context: {error}"))
     })?;
     std::fs::write(path, raw).map_err(|error| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "failed to write deploy provider context {}: {error}",
             path.display()
         ))

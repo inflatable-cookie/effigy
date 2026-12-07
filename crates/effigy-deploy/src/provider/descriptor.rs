@@ -2,11 +2,11 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::runner::error::RunnerError;
+use crate::DeployError;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::runner::deploy_command) struct DeployProviderDescriptor {
+pub(crate) struct DeployProviderDescriptor {
     pub provider: DeployProviderMetadata,
     #[serde(default)]
     pub capabilities: DeployProviderCapabilities,
@@ -16,7 +16,7 @@ pub(in crate::runner::deploy_command) struct DeployProviderDescriptor {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::runner::deploy_command) struct DeployProviderMetadata {
+pub(crate) struct DeployProviderMetadata {
     pub schema: String,
     pub name: String,
     pub display_name: String,
@@ -25,7 +25,7 @@ pub(in crate::runner::deploy_command) struct DeployProviderMetadata {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub(in crate::runner::deploy_command) struct DeployProviderCapabilities {
+pub(crate) struct DeployProviderCapabilities {
     #[serde(default)]
     pub checklist: Option<String>,
     #[serde(default)]
@@ -42,7 +42,7 @@ pub(in crate::runner::deploy_command) struct DeployProviderCapabilities {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-pub(in crate::runner::deploy_command) struct DeployProviderPolicy {
+pub(crate) struct DeployProviderPolicy {
     #[serde(default)]
     pub creates_projects: bool,
     #[serde(default)]
@@ -59,16 +59,16 @@ pub(in crate::runner::deploy_command) struct DeployProviderPolicy {
 
 pub(super) fn read_provider_descriptor(
     root: &Path,
-) -> Result<DeployProviderDescriptor, RunnerError> {
+) -> Result<DeployProviderDescriptor, DeployError> {
     let path = root.join("provider.toml");
     let raw = std::fs::read_to_string(&path).map_err(|error| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "failed to read deploy provider descriptor {}: {error}",
             path.display()
         ))
     })?;
     toml::from_str(&raw).map_err(|error| {
-        RunnerError::task_invocation(format!(
+        DeployError::task_invocation(format!(
             "failed to parse deploy provider descriptor {}: {error}",
             path.display()
         ))
@@ -79,7 +79,7 @@ pub(super) fn validate_capability_paths(
     root: &Path,
     provider_name: &str,
     capabilities: &DeployProviderCapabilities,
-) -> Result<(), RunnerError> {
+) -> Result<(), DeployError> {
     for (phase, path) in [
         ("checklist", &capabilities.checklist),
         ("export", &capabilities.export),
@@ -94,7 +94,7 @@ pub(super) fn validate_capability_paths(
         validate_provider_relative_path(provider_name, phase, path)?;
         let resolved = root.join(path);
         if !resolved.is_file() {
-            return Err(RunnerError::task_invocation(format!(
+            return Err(DeployError::task_invocation(format!(
                 "deploy provider `{provider_name}` capability `{phase}` points to missing script {}",
                 resolved.display()
             )));
@@ -103,7 +103,7 @@ pub(super) fn validate_capability_paths(
     Ok(())
 }
 
-pub(super) fn validate_provider_name(provider_name: &str) -> Result<(), RunnerError> {
+pub(super) fn validate_provider_name(provider_name: &str) -> Result<(), DeployError> {
     let valid = !provider_name.is_empty()
         && provider_name
             .bytes()
@@ -111,7 +111,7 @@ pub(super) fn validate_provider_name(provider_name: &str) -> Result<(), RunnerEr
     if valid {
         return Ok(());
     }
-    Err(RunnerError::task_invocation(format!(
+    Err(DeployError::task_invocation(format!(
         "deploy provider `{provider_name}` has an invalid id; use ASCII letters, numbers, `.`, `_`, or `-`"
     )))
 }
@@ -120,7 +120,7 @@ pub(super) fn validate_provider_relative_path(
     provider_name: &str,
     phase: &str,
     path: &str,
-) -> Result<(), RunnerError> {
+) -> Result<(), DeployError> {
     let candidate = Path::new(path);
     let valid = !candidate.is_absolute()
         && candidate
@@ -129,7 +129,7 @@ pub(super) fn validate_provider_relative_path(
     if valid {
         return Ok(());
     }
-    Err(RunnerError::task_invocation(format!(
+    Err(DeployError::task_invocation(format!(
         "deploy provider `{provider_name}` capability `{phase}` must be a package-relative file path"
     )))
 }
