@@ -52,7 +52,6 @@
     "effigy.managed.host-listener-state.v1",
     "effigy.managed.host-process-spec.v1",
     "effigy.managed.host-process-stop.v1",
-    "effigy.managed.status.v1",
     "effigy.workspace-context.v1"
   ],
   "unindexed_cli_schemas": [
@@ -80,6 +79,7 @@
     "effigy.gateway.command.v1",
     "effigy.gateway.status.v1",
     "effigy.lock-wait.v2",
+    "effigy.managed.status.v1",
     "effigy.rhai.config.effective.v1",
     "effigy.rhai.config.get.v1",
     "effigy.rhai.config.raw.v1",

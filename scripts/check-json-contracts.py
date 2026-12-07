@@ -84,7 +84,11 @@ def sorted_unique(value, label):
 def check(root):
     schemas, counts = scan(root)
     index = load_json(root / "docs/knowledge/contracts/json-schema-index.json")
-    indexed = {entry["schema"] for entry in index.get("schemas", [])} | set(index.get("payload_schemas", {}))
+    indexed = set(index.get("payload_schemas", {}))
+    for entry in index.get("schemas", []):
+        indexed.add(entry["schema"])
+        if "payload_schema" in entry:
+            indexed.add(entry["payload_schema"])
     config = load_json(root / "config/json-contracts-ratchet.json")
     if not isinstance(config, dict) or set(config) != CONFIG_KEYS:
         raise ValueError(f"config must contain exactly: {', '.join(sorted(CONFIG_KEYS))}")
@@ -183,6 +187,12 @@ def self_test():
 
     found = findings_for(files={"src/runner/new.rs": 'const N: &str = "effigy.foo.v1";\n'})
     assert found == ["unclassified schema effigy.foo.v1: index it in docs/knowledge/contracts/json-schema-index.json or classify it in config/json-contracts-ratchet.json"], found
+
+    # A row may name a payload schema before payload_schemas lists it.
+    payload_index = json.loads(json.dumps(INDEX_TEMPLATE))
+    payload_index["schemas"][0]["payload_schema"] = "effigy.payload-only.v1"
+    found = findings_for(index=payload_index, files={"src/runner/new.rs": 'const P: &str = "effigy.payload-only.v1";\n'})
+    assert found == [], found
 
     found = findings_for(config=config_with(internal_wire_schemas=["effigy.gone.v1", "effigy.internal.v1"]))
     assert found == ["stale schema effigy.gone.v1: no longer a literal in production src/runner"], found
