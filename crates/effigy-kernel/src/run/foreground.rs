@@ -562,7 +562,7 @@ mod tests {
             .env(OWNER_HOME, home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::null());
         let child = command.spawn().expect("start the owner test process");
         let mut owner_child = OwnerChild(child);
         let marker = home.path().join(FINISH_ACKNOWLEDGED);
