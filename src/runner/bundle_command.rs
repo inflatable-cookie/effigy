@@ -1,15 +1,16 @@
 use effigy_cli::{BundleArgs, BundleSubcommand};
 use effigy_manifest::{
-    inspect_bundle_source, sync_bundle_source, BundleSourceType, SourceProgress,
-    SourceProgressEvent, TASK_MANIFEST_FILE,
+    inspect_bundle_source, sync_bundle_source, BundleSourceInspectReport, BundleSourceType,
+    SourceCompatibilityFallback, SourceProgress, SourceProgressEvent, TASK_MANIFEST_FILE,
 };
 use effigy_ui::steps::{ProgressFrame, ProgressSource, Step};
-use serde_json::json;
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use super::error::RunnerError;
+use super::render::json_text;
 
 /// Syntax-only classification shared by binary signal setup and dev dispatch.
 /// It does not resolve a manifest or acquire source authority. `container up`
@@ -204,6 +205,48 @@ pub(super) fn run_bundle(args: BundleArgs) -> Result<String, RunnerError> {
     }
 }
 
+/// `effigy bundle inspect --json` for the active source.
+#[derive(Serialize)]
+struct BundleInspectPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    ok: bool,
+    mode: &'static str,
+    /// Always `null` in the active-source shape.
+    bundle: Option<&'static str>,
+    source: BundleInspectSource<'a>,
+}
+
+#[derive(Serialize)]
+struct BundleInspectSource<'a> {
+    source_type: BundleSourceType,
+    source_path: &'a Path,
+    local_path: &'a Path,
+    version_hint: Option<&'a str>,
+    stale: bool,
+    manifest_path: &'a Path,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compatibility_fallback: Option<&'a SourceCompatibilityFallback>,
+}
+
+/// `effigy bundle sync --json`.
+#[derive(Serialize)]
+struct BundleSyncPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    ok: bool,
+    source_type: BundleSourceType,
+    source_path: &'a Path,
+    local_path: Option<&'a Path>,
+    version_hint: Option<&'a str>,
+    changed: bool,
+    applicable: bool,
+    manifest_path: &'a Path,
+    sources: &'a BTreeMap<String, BundleSourceInspectReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
 fn run_active_bundle_inspect(
     repo_override: Option<&Path>,
     output_json: bool,
@@ -222,25 +265,23 @@ fn run_active_bundle_inspect(
     };
 
     if output_json {
-        let mut source = serde_json::Map::new();
-        source.insert("source_type".to_owned(), json!(report.source_type));
-        source.insert("source_path".to_owned(), json!(report.source_path));
-        source.insert("local_path".to_owned(), json!(report.local_path));
-        source.insert("version_hint".to_owned(), json!(report.version_hint));
-        source.insert("stale".to_owned(), json!(report.stale));
-        source.insert("manifest_path".to_owned(), json!(manifest_path));
-        if let Some(fallback) = &report.fallback {
-            source.insert("compatibility_fallback".to_owned(), json!(fallback));
-        }
-        return Ok(json!({
-            "schema": "effigy.bundle.inspect.v1",
-            "schema_version": 1,
-            "ok": true,
-            "mode": "active-source",
-            "bundle": null,
-            "source": source,
-        })
-        .to_string());
+        let payload = BundleInspectPayload {
+            schema: "effigy.bundle.inspect.v1",
+            schema_version: 1,
+            ok: true,
+            mode: "active-source",
+            bundle: None,
+            source: BundleInspectSource {
+                source_type: report.source_type,
+                source_path: &report.source_path,
+                local_path: &report.local_path,
+                version_hint: report.version_hint.as_deref(),
+                stale: report.stale,
+                manifest_path: &manifest_path,
+                compatibility_fallback: report.fallback.as_ref(),
+            },
+        };
+        return Ok(json_text(&payload));
     }
 
     let mut lines = vec![
@@ -275,22 +316,21 @@ fn run_bundle_sync(output_json: bool) -> Result<String, RunnerError> {
     };
 
     if output_json {
-        let mut payload = serde_json::Map::new();
-        payload.insert("schema".to_owned(), json!("effigy.bundle.sync.v1"));
-        payload.insert("schema_version".to_owned(), json!(1));
-        payload.insert("ok".to_owned(), json!(true));
-        payload.insert("source_type".to_owned(), json!(report.source_type));
-        payload.insert("source_path".to_owned(), json!(report.source_path));
-        payload.insert("local_path".to_owned(), json!(report.local_path));
-        payload.insert("version_hint".to_owned(), json!(report.version_hint));
-        payload.insert("changed".to_owned(), json!(report.changed));
-        payload.insert("applicable".to_owned(), json!(report.applicable));
-        payload.insert("manifest_path".to_owned(), json!(manifest_path));
-        payload.insert("sources".to_owned(), json!(report.sources));
-        if !report.notes.is_empty() {
-            payload.insert("notes".to_owned(), json!(report.notes));
-        }
-        return Ok(serde_json::Value::Object(payload).to_string());
+        let payload = BundleSyncPayload {
+            schema: "effigy.bundle.sync.v1",
+            schema_version: 1,
+            ok: true,
+            source_type: report.source_type,
+            source_path: &report.source_path,
+            local_path: report.local_path.as_deref(),
+            version_hint: report.version_hint.as_deref(),
+            changed: report.changed,
+            applicable: report.applicable,
+            manifest_path: &manifest_path,
+            sources: &report.sources,
+            notes: report.notes.clone(),
+        };
+        return Ok(json_text(&payload));
     }
 
     let mut lines = vec![format!(

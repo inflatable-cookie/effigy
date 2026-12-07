@@ -1,11 +1,12 @@
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::Duration;
 
-use barge_gateway::{Paths, RouteEntry, Status};
+use barge_gateway::{Owner, Paths, RouteEntry, Stats, Status};
 use effigy_cli::{GatewayArgs, GatewayPrivateArgs, GatewaySubcommand};
-use serde_json::{json, Value};
+use serde::Serialize;
 use tokio::time::{sleep, timeout};
 
 use super::error::RunnerError;
@@ -17,6 +18,7 @@ use super::gateway_client::{
     connect_optional, desired::load_desired_routes, ensure_connected_and_reconcile, read_status,
     runtime, status_sync, GatewayClientError, ReconcileReport,
 };
+use super::render::json_text;
 
 mod daemon;
 mod elevation;
@@ -258,15 +260,14 @@ async fn down(location: &GatewayLocation, output_json: bool) -> Result<String, G
                 ));
             }
             return Ok(if output_json {
-                json!({
-                    "schema": "effigy.gateway.command.v1",
-                    "command": "down",
-                    "running": false,
-                    "pid": null,
-                    "legacy_gateway_detected": true,
-                    "migration_hint": legacy::MIGRATION_HINT,
+                json_text(&LegacyDownPayload {
+                    schema: GATEWAY_COMMAND_SCHEMA,
+                    command: "down",
+                    running: false,
+                    pid: None,
+                    legacy_gateway_detected: true,
+                    migration_hint: legacy::MIGRATION_HINT,
                 })
-                .to_string()
             } else {
                 legacy::MIGRATION_HINT.to_owned()
             });
@@ -325,15 +326,142 @@ async fn stop_effigy_host(paths: &Paths) -> Result<Option<u32>, GatewayClientErr
     Ok(Some(status.pid))
 }
 
+/// Every `effigy gateway` command result names this schema. These payloads
+/// carry no `schema_version`.
+const GATEWAY_COMMAND_SCHEMA: &str = "effigy.gateway.command.v1";
+
+#[derive(Serialize)]
+struct LegacyDownPayload {
+    schema: &'static str,
+    command: &'static str,
+    running: bool,
+    pid: Option<u32>,
+    legacy_gateway_detected: bool,
+    migration_hint: &'static str,
+}
+
+#[derive(Serialize)]
+struct DownPayload {
+    schema: &'static str,
+    command: &'static str,
+    running: bool,
+    pid: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct ReconcilePayload<'a> {
+    schema: &'static str,
+    command: &'a str,
+    running: bool,
+    identity: &'a str,
+    pid: u32,
+    dns_addr: SocketAddr,
+    proxy_addr: SocketAddr,
+    https_addr: SocketAddr,
+    private: bool,
+    gateway_dir: &'a Path,
+    client_ca_file: Option<PathBuf>,
+    route_count: usize,
+    registered: usize,
+    already_present: usize,
+    withdrawn: usize,
+    skipped_gone: usize,
+    warnings: Vec<String>,
+}
+
+/// One route as `gateway status` reports it: the live gateway's record, or the
+/// desired route when no gateway is running.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum StatusRoute {
+    Live(LiveRouteJson),
+    Desired(DesiredRouteJson),
+}
+
+impl StatusRoute {
+    fn domain(&self) -> &str {
+        match self {
+            Self::Live(route) => &route.domain,
+            Self::Desired(route) => &route.domain,
+        }
+    }
+
+    /// The HTTP upstream, or the TCP alias target for a TCP-only route.
+    fn upstream(&self) -> Option<&str> {
+        match self {
+            Self::Live(route) => route.target.as_deref().or(route.tcp_target.as_deref()),
+            Self::Desired(route) => route.target.as_deref().or(route.tcp_target.as_deref()),
+        }
+    }
+
+    fn source(&self) -> &str {
+        match self {
+            Self::Live(route) => &route.source,
+            Self::Desired(route) => &route.source,
+        }
+    }
+
+    fn tls(&self) -> bool {
+        match self {
+            Self::Live(route) => route.tls,
+            Self::Desired(route) => route.tls,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LiveRouteJson {
+    domain: String,
+    target: Option<String>,
+    source: String,
+    project: String,
+    owner: Owner,
+    tls: bool,
+    tcp_addr: Option<SocketAddrV4>,
+    dns_ip: Option<Ipv4Addr>,
+    tcp_port: Option<u16>,
+    tcp_target: Option<String>,
+    expires_at_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct DesiredRouteJson {
+    domain: String,
+    target: Option<String>,
+    project: String,
+    source: String,
+    dns_ip: Option<Ipv4Addr>,
+    tcp_port: Option<u16>,
+    tcp_target: Option<String>,
+    tls: bool,
+}
+
+#[derive(Serialize)]
+struct StatusPayload<'a> {
+    schema: &'static str,
+    running: bool,
+    legacy_gateway_detected: bool,
+    identity: Option<&'a str>,
+    pid: Option<u32>,
+    dns_addr: Option<SocketAddr>,
+    proxy_addr: Option<SocketAddr>,
+    https_addr: Option<SocketAddr>,
+    private: bool,
+    client_ca_file: Option<PathBuf>,
+    route_count: usize,
+    desired_route_count: usize,
+    routes: Vec<StatusRoute>,
+    stats: Option<&'a Stats>,
+}
+
 fn render_down(pid: Option<u32>, output_json: bool) -> String {
     if output_json {
-        json!({
-            "schema": "effigy.gateway.command.v1",
-            "command": "down",
-            "running": false,
-            "pid": pid,
+        json_text(&DownPayload {
+            schema: GATEWAY_COMMAND_SCHEMA,
+            command: "down",
+            running: false,
+            pid,
         })
-        .to_string()
     } else {
         match pid {
             Some(pid) => format!("Effigy gateway stopped (PID {pid})"),
@@ -356,26 +484,25 @@ fn render_reconcile(
                 "the host stopped after reconciliation",
             )
         })?;
-        return Ok(json!({
-            "schema": "effigy.gateway.command.v1",
-            "command": command,
-            "running": true,
-            "identity": host.identity,
-            "pid": host.pid,
-            "dns_addr": host.endpoints.dns,
-            "proxy_addr": host.endpoints.http,
-            "https_addr": host.endpoints.https,
-            "private": location.is_private(),
-            "gateway_dir": location.paths.state,
-            "client_ca_file": location.private_ca_file(),
-            "route_count": host.stats.routes,
-            "registered": report.registered.len(),
-            "already_present": report.already_present.len(),
-            "withdrawn": report.withdrawn.len(),
-            "skipped_gone": report.skipped_gone.len(),
-            "warnings": warnings,
-        })
-        .to_string());
+        return Ok(json_text(&ReconcilePayload {
+            schema: GATEWAY_COMMAND_SCHEMA,
+            command,
+            running: true,
+            identity: &host.identity,
+            pid: host.pid,
+            dns_addr: host.endpoints.dns,
+            proxy_addr: host.endpoints.http,
+            https_addr: host.endpoints.https,
+            private: location.is_private(),
+            gateway_dir: &location.paths.state,
+            client_ca_file: location.private_ca_file(),
+            route_count: host.stats.routes,
+            registered: report.registered.len(),
+            already_present: report.already_present.len(),
+            withdrawn: report.withdrawn.len(),
+            skipped_gone: report.skipped_gone.len(),
+            warnings,
+        }));
     }
     let mut output = format!(
         "Gateway is running\nRoutes: {} registered, {} already present, {} withdrawn, {} skipped for missing checkouts",
@@ -402,7 +529,10 @@ async fn status(
             })?;
             (
                 Some(host),
-                routes.iter().map(live_route_json).collect::<Vec<_>>(),
+                routes
+                    .iter()
+                    .map(|entry| StatusRoute::Live(live_route(entry)))
+                    .collect::<Vec<_>>(),
             )
         }
         None => (
@@ -410,38 +540,37 @@ async fn status(
             desired
                 .iter()
                 .map(|route| {
-                    json!({
-                        "domain": route.domain,
-                        "target": route.target,
-                        "project": route.project,
-                        "source": route.source,
-                        "dns_ip": route.dns_ip,
-                        "tcp_port": route.tcp_port,
-                        "tcp_target": route.tcp_target,
-                        "tls": route.tls,
+                    StatusRoute::Desired(DesiredRouteJson {
+                        domain: route.domain.clone(),
+                        target: route.target.clone(),
+                        project: route.project.clone(),
+                        source: route.source.clone(),
+                        dns_ip: route.dns_ip,
+                        tcp_port: route.tcp_port,
+                        tcp_target: route.tcp_target.clone(),
+                        tls: route.tls,
                     })
                 })
                 .collect(),
         ),
     };
     if output_json {
-        return Ok(json!({
-            "schema": "effigy.gateway.status.v1",
-            "running": host.is_some(),
-            "legacy_gateway_detected": legacy_gateway_detected,
-            "identity": host.as_ref().map(|host| &host.identity),
-            "pid": host.as_ref().map(|host| host.pid),
-            "dns_addr": host.as_ref().map(|host| host.endpoints.dns),
-            "proxy_addr": host.as_ref().map(|host| host.endpoints.http),
-            "https_addr": host.as_ref().map(|host| host.endpoints.https),
-            "private": location.is_private(),
-            "client_ca_file": location.private_ca_file(),
-            "route_count": routes.len(),
-            "desired_route_count": desired.len(),
-            "routes": routes,
-            "stats": host.as_ref().map(|host| &host.stats),
-        })
-        .to_string());
+        return Ok(json_text(&StatusPayload {
+            schema: "effigy.gateway.status.v1",
+            running: host.is_some(),
+            legacy_gateway_detected,
+            identity: host.as_ref().map(|host| host.identity.as_str()),
+            pid: host.as_ref().map(|host| host.pid),
+            dns_addr: host.as_ref().map(|host| host.endpoints.dns),
+            proxy_addr: host.as_ref().map(|host| host.endpoints.http),
+            https_addr: host.as_ref().map(|host| host.endpoints.https),
+            private: location.is_private(),
+            client_ca_file: location.private_ca_file(),
+            route_count: routes.len(),
+            desired_route_count: desired.len(),
+            routes,
+            stats: host.as_ref().map(|host| &host.stats),
+        }));
     }
     let mut output = match host {
         Some(host) => render_host(&host),
@@ -455,17 +584,13 @@ async fn status(
         desired.len()
     );
     for route in routes {
-        let target = route["target"]
-            .as_str()
-            .or_else(|| route["tcp_target"].as_str())
-            .unwrap_or("no upstream");
         let _ = write!(
             output,
             "\n- {} -> {} ({}, TLS {})",
-            route["domain"].as_str().unwrap_or_default(),
-            target,
-            route["source"].as_str().unwrap_or_default(),
-            if route["tls"] == true { "on" } else { "off" },
+            route.domain(),
+            route.upstream().unwrap_or("no upstream"),
+            route.source(),
+            if route.tls() { "on" } else { "off" },
         );
     }
     Ok(output)
@@ -481,19 +606,19 @@ fn render_host(host: &Status) -> String {
     )
 }
 
-fn live_route_json(entry: &RouteEntry) -> Value {
+fn live_route(entry: &RouteEntry) -> LiveRouteJson {
     let route = &entry.route;
-    json!({
-        "domain": route.name,
-        "target": route.upstream,
-        "source": route.owner.tool,
-        "project": route.owner.token,
-        "owner": route.owner,
-        "tls": route.tls,
-        "tcp_addr": entry.tcp_addr,
-        "dns_ip": entry.tcp_addr.map(|address| *address.ip()),
-        "tcp_port": entry.tcp_addr.map(|address| address.port()),
-        "tcp_target": route.tcp.as_ref().map(|alias| &alias.target),
-        "expires_at_ms": entry.expires_at_ms,
-    })
+    LiveRouteJson {
+        domain: route.name.clone(),
+        target: route.upstream.clone(),
+        source: route.owner.tool.clone(),
+        project: route.owner.token.clone(),
+        owner: route.owner.clone(),
+        tls: route.tls,
+        tcp_addr: entry.tcp_addr,
+        dns_ip: entry.tcp_addr.map(|address| *address.ip()),
+        tcp_port: entry.tcp_addr.map(|address| address.port()),
+        tcp_target: route.tcp.as_ref().map(|alias| alias.target.clone()),
+        expires_at_ms: entry.expires_at_ms,
+    }
 }

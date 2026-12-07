@@ -1690,12 +1690,15 @@
 "qa:architecture:crate-dag" = { visibility = "internal", group = "Maintenance", description = "Enforce workspace crate layers and the Barge gateway boundary.", run = "python3 -I -B scripts/check-crate-dag.py" }
 "test:architecture:runner-boundaries-controls" = { durable = true, visibility = "internal", group = "Maintenance", description = "Prove the runner boundary gate detects forbidden imports and stale exceptions.", run = "python3 -I -B scripts/check-runner-boundaries.py --self-test" }
 "qa:architecture:runner-boundaries" = { visibility = "internal", group = "Maintenance", description = "Ratchet production dependencies between runner modules.", run = "python3 -I -B scripts/check-runner-boundaries.py" }
-"qa:architecture" = { visibility = "public", group = "Validation", description = "Guard crate and runner layers, Barge boundaries, the kernel ratchet, runtime-container drift and container exec readiness.", run = [
+"test:architecture:json-contracts-controls" = { durable = true, visibility = "internal", group = "Maintenance", description = "Prove the JSON contract gate detects unclassified schemas, overlaps, stale entries and ad-hoc json! growth.", run = "python3 -I -B scripts/check-json-contracts.py --self-test" }
+"qa:architecture:json-contracts" = { visibility = "internal", group = "Maintenance", description = "Register every production runner schema ID and ratchet hand-built json! payloads.", run = "python3 -I -B scripts/check-json-contracts.py" }
+"qa:architecture" = { visibility = "public", group = "Validation", description = "Guard crate and runner layers, Barge boundaries, the kernel ratchet, JSON contracts, runtime-container drift and container exec readiness.", run = [
   { task = "qa:kernel-ratchet" },
   { task = "qa:architecture:runtime-container-drift" },
   { task = "qa:architecture:barge-container-boundary" },
   { task = "qa:architecture:crate-dag" },
   { task = "qa:architecture:runner-boundaries" },
+  { task = "qa:architecture:json-contracts" },
   { task = "qa:architecture:container-exec-readiness" },
 ] }
 

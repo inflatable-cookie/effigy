@@ -1,6 +1,15 @@
+use serde::Serialize;
 use serde_json::Value;
 
 use super::RunnerError;
+
+/// Encodes a typed JSON envelope. It goes through `Value`, so the keys keep the
+/// sorted order every envelope has always been written in.
+pub(in crate::runner) fn json_text<T: Serialize>(payload: &T) -> String {
+    serde_json::to_value(payload)
+        .unwrap_or_default()
+        .to_string()
+}
 
 pub(in crate::runner) fn render_command_result(
     output_json: bool,
