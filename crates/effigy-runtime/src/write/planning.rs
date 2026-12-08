@@ -396,4 +396,26 @@ mod shutdown_release_tests {
              each teardown path releases once at its end: {calls:?}"
         );
     }
+
+    #[test]
+    fn runtime_shutdown_step_forwards_progress_events() {
+        use effigy_containers::exec::ComposeStepEventExt as _;
+
+        let env = FakeColimaShutdownEnv::install();
+        let colima = env.calls.parent().expect("temp root").join("bin/colima");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf ' Container demo-web-1  Stopping\\n Container demo-web-1  Removing\\n' >&2\nexit 0\n",
+            env.calls.display()
+        );
+        std::fs::write(&colima, script).expect("rewrite fake colima");
+        let policy = env.policy();
+        let mut labels = Vec::new();
+
+        run_shutdown_compose_with_progress(&env.root, &policy, &mut |event| {
+            labels.push(event.label(&policy.project_name));
+        })
+        .expect("shutdown with progress");
+
+        assert_eq!(labels, vec!["stopping web", "removing web"]);
+    }
 }

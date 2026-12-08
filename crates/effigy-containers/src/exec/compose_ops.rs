@@ -8,7 +8,7 @@
 //! [`super::retained`] under Effigy kernel custody (`RetainedComposeOwner`).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -33,6 +33,76 @@ use crate::compose::{compose_fileless_for_repo, compose_for_repo, compose_target
 use crate::EffectiveContainerPolicy;
 
 const DEFAULT_COMPOSE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_STOP_GRACE_SECS: u64 = 10;
+const SHUTDOWN_SERVICE_OVERHEAD_SECS: u64 = 5;
+const SHUTDOWN_BASE_BUFFER_SECS: u64 = 30;
+const MAX_CONTAINER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn declared_service_count_for_policy(policy: &EffectiveContainerPolicy) -> usize {
+    let mut services = BTreeSet::new();
+    let mut had_unreadable = false;
+    for file in &policy.compose_files {
+        let Ok(body) = policy.read_compose(file) else {
+            had_unreadable = true;
+            continue;
+        };
+        if crate::policy::restart::visit_compose_services(&body, |name, _| {
+            services.insert(name.to_owned());
+        })
+        .is_err()
+        {
+            had_unreadable = true;
+        }
+    }
+    if services.is_empty() && had_unreadable {
+        1
+    } else {
+        services.len()
+    }
+}
+
+/// Compute the Compose shutdown timeout scaled by unique declared services.
+///
+/// Floors at [`CONTAINER_SHUTDOWN_TIMEOUT`] (60s) and caps at 300s.
+pub fn shutdown_timeout_for_policy(policy: &EffectiveContainerPolicy) -> Duration {
+    shutdown_timeout_for_policy_with_grace(policy, None)
+}
+
+pub(super) fn shutdown_timeout_for_policy_with_grace(
+    policy: &EffectiveContainerPolicy,
+    grace_secs: Option<u32>,
+) -> Duration {
+    let service_count =
+        u64::try_from(declared_service_count_for_policy(policy)).unwrap_or(u64::MAX);
+    let per_service_grace = grace_secs.map_or(DEFAULT_STOP_GRACE_SECS, u64::from);
+    let per_service_budget = per_service_grace.saturating_add(SHUTDOWN_SERVICE_OVERHEAD_SECS);
+    let scaled_secs = service_count
+        .saturating_mul(per_service_budget)
+        .saturating_add(SHUTDOWN_BASE_BUFFER_SECS);
+    Duration::from_secs(scaled_secs)
+        .clamp(CONTAINER_SHUTDOWN_TIMEOUT, MAX_CONTAINER_SHUTDOWN_TIMEOUT)
+}
+
+fn map_compose_down_error(
+    command: &str,
+    timeout: Duration,
+    error: barge_containers::Error,
+) -> ContainerExecError {
+    match error {
+        barge_containers::Error::Deadline(operation) => {
+            let timeout_label = super::colima_runtime::format_timeout_duration(timeout);
+            ContainerExecError::Failure {
+                command: command.to_owned(),
+                code: None,
+                stdout: String::new(),
+                stderr: format!(
+                    "[effigy] command timed out after {timeout_label}: {operation} exceeded its deadline\nsome containers may still finish stopping in the background; re-running `effigy container down` settles state and removes any remaining gateway routes"
+                ),
+            }
+        }
+        other => map_barge_error(command, other),
+    }
+}
 
 /// Map a Barge error into [`ContainerExecError`], preserving Effigy's
 /// `"command timed out"` classification text and bounded captured output.
@@ -141,9 +211,10 @@ pub fn shutdown_container_with_progress(
     let mut down_options = DownOptions::default();
     down_options.remove_volumes = remove_volumes;
     down_options.remove_orphans = true;
+    let shutdown_timeout = shutdown_timeout_for_policy_with_grace(policy, down_options.grace_secs);
     compose
-        .down_with_progress(&down_options, CONTAINER_SHUTDOWN_TIMEOUT, progress)
-        .map_err(|error| map_barge_error("docker compose down", error))?;
+        .down_with_progress(&down_options, shutdown_timeout, progress)
+        .map_err(|error| map_compose_down_error("docker compose down", shutdown_timeout, error))?;
     Ok(())
 }
 
@@ -621,10 +692,14 @@ pub(super) fn run_parsed_compose_via_barge(
             down_options.remove_volumes = remove_volumes;
             down_options.remove_orphans = remove_orphans;
             down_options.grace_secs = grace_secs;
+            let down_timeout = match deadline {
+                Some(_) => timeout,
+                None => shutdown_timeout_for_policy_with_grace(policy, down_options.grace_secs),
+            };
             compose
-                .down_with_progress(&down_options, timeout, |_| {})
+                .down_with_progress(&down_options, down_timeout, |_| {})
                 .map(|()| success_output())
-                .map_err(|error| map_barge_error(label, error))
+                .map_err(|error| map_compose_down_error(label, down_timeout, error))
         }
         ParsedComposeSubcommand::Kill(options) => {
             let compose = build_compose(repo_root, policy, label)?;

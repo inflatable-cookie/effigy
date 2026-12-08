@@ -523,3 +523,151 @@ fn virtiofs_release_after_teardown_runs_the_guest_cache_drop_once() {
         "one release must run one guest cache drop: {calls:?}"
     );
 }
+
+fn compose_yaml_with_services(names: &[&str]) -> String {
+    let mut body = String::from("services:\n");
+    for name in names {
+        body.push_str(&format!("  {name}:\n    image: alpine\n"));
+    }
+    body
+}
+
+#[test]
+fn shutdown_timeout_for_policy_uses_60s_floor_for_zero_one_and_two_services() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let empty_policy = crate::policy::model::test_policy(root);
+    assert_eq!(
+        shutdown_timeout_for_policy(&empty_policy),
+        Duration::from_secs(60)
+    );
+
+    for services in [&[][..], &["web"][..], &["web", "db"][..]] {
+        let compose = root.join(format!("compose-{}.yml", services.len()));
+        fs::write(&compose, compose_yaml_with_services(services)).expect("write compose");
+        let mut policy = crate::policy::model::test_policy(root);
+        policy.compose_files = vec![compose];
+        assert_eq!(
+            shutdown_timeout_for_policy(&policy),
+            Duration::from_secs(60),
+            "service count {} must hit 60s floor",
+            services.len()
+        );
+    }
+}
+
+#[test]
+fn shutdown_timeout_for_policy_scales_with_service_count_and_deduplicates_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let five_compose = root.join("five.yml");
+    fs::write(
+        &five_compose,
+        compose_yaml_with_services(&["web", "api", "worker", "db", "redis"]),
+    )
+    .expect("write five");
+    let mut five_policy = crate::policy::model::test_policy(root);
+    five_policy.compose_files = vec![five_compose.clone()];
+    assert_eq!(
+        shutdown_timeout_for_policy(&five_policy),
+        Duration::from_secs(105)
+    );
+    assert_eq!(
+        shutdown_timeout_for_policy_with_grace(&five_policy, Some(20)),
+        Duration::from_secs(155)
+    );
+
+    let seven_compose = root.join("seven.yml");
+    fs::write(
+        &seven_compose,
+        compose_yaml_with_services(&["web", "api", "worker", "cron", "db", "redis", "mailpit"]),
+    )
+    .expect("write seven");
+    let mut seven_policy = crate::policy::model::test_policy(root);
+    seven_policy.compose_files = vec![seven_compose];
+    assert_eq!(
+        shutdown_timeout_for_policy(&seven_policy),
+        Duration::from_secs(135)
+    );
+
+    let override_compose = root.join("override.yml");
+    fs::write(
+        &override_compose,
+        compose_yaml_with_services(&["web", "db", "proxy", "search"]),
+    )
+    .expect("write override");
+    let mut multi_policy = crate::policy::model::test_policy(root);
+    multi_policy.compose_files = vec![five_compose, override_compose];
+    assert_eq!(
+        shutdown_timeout_for_policy(&multi_policy),
+        Duration::from_secs(135)
+    );
+}
+
+#[test]
+fn shutdown_timeout_for_policy_caps_large_stacks_at_300s() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let names = (0..20)
+        .map(|index| format!("svc-{index}"))
+        .collect::<Vec<_>>();
+    let refs = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let compose = root.join("large.yml");
+    fs::write(&compose, compose_yaml_with_services(&refs)).expect("write large");
+    let mut policy = crate::policy::model::test_policy(root);
+    policy.compose_files = vec![compose];
+
+    assert_eq!(
+        shutdown_timeout_for_policy(&policy),
+        Duration::from_secs(300)
+    );
+}
+
+#[test]
+fn shutdown_timeout_for_policy_falls_back_gracefully_for_missing_or_invalid_compose_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+
+    let mut missing_policy = crate::policy::model::test_policy(root);
+    missing_policy.compose_files = vec![root.join("missing.compose.yml")];
+    assert_eq!(
+        shutdown_timeout_for_policy(&missing_policy),
+        Duration::from_secs(60)
+    );
+    assert_eq!(
+        shutdown_timeout_for_policy_with_grace(&missing_policy, Some(60)),
+        Duration::from_secs(95)
+    );
+
+    let invalid = root.join("invalid.compose.yml");
+    fs::write(&invalid, "services: [\n").expect("write invalid yaml");
+    let mut invalid_policy = crate::policy::model::test_policy(root);
+    invalid_policy.compose_files = vec![invalid];
+    assert_eq!(
+        shutdown_timeout_for_policy(&invalid_policy),
+        Duration::from_secs(60)
+    );
+}
+
+#[test]
+fn compose_down_deadline_error_states_timeout_and_background_settlement_guidance() {
+    let error = map_compose_down_error(
+        "docker compose down",
+        Duration::from_secs(135),
+        barge_containers::Error::Deadline("compose down"),
+    );
+
+    assert!(error_is_timeout(&error), "unexpected error: {error}");
+    let rendered = error.to_string();
+    assert!(rendered.contains("135s"), "{rendered}");
+    assert!(
+        rendered.contains("finish stopping in the background"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("re-running `effigy container down` settles state and removes any remaining gateway routes"),
+        "{rendered}"
+    );
+}

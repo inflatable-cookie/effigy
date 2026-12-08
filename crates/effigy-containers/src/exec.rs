@@ -51,7 +51,7 @@ pub use colima_runtime::{
 pub use compose_ops::{
     compose_ps_for_policy, prepare_compose_logs_command, run_compose_exec_for_policy,
     run_compose_logs_for_policy, run_compose_up_with_env_owner, shutdown_container_with_progress,
-    ComposeUpRequest,
+    shutdown_timeout_for_policy, ComposeUpRequest,
 };
 pub use compose_progress::{
     parse_compose_step_event, parse_progress, service_from_container_name, ComposeStepEvent,
