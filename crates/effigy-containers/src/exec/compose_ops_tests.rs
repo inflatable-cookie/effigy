@@ -653,9 +653,13 @@ fn shutdown_timeout_for_policy_falls_back_gracefully_for_missing_or_invalid_comp
 
 #[test]
 fn compose_down_deadline_error_states_timeout_and_background_settlement_guidance() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut policy = crate::policy::model::test_policy(temp.path());
+    policy.name = "staging".to_owned();
+
     let error = map_compose_down_error(
         "docker compose down",
-        "staging",
+        &policy,
         Duration::from_secs(135),
         barge_containers::Error::Deadline("compose down"),
     );
@@ -678,9 +682,10 @@ fn compose_down_deadline_error_states_timeout_and_background_settlement_guidance
         "named environment recovery must preserve `staging`: {rendered}"
     );
 
+    policy.name.clear();
     let unnamed_error = map_compose_down_error(
         "docker compose down",
-        "",
+        &policy,
         Duration::from_secs(60),
         barge_containers::Error::Deadline("compose down"),
     );
@@ -729,5 +734,72 @@ fn compose_down_timeout_through_barge_preserves_selected_environment_name() {
     assert!(
         rendered.contains("re-running `effigy container staging down` settles state and removes any remaining gateway routes"),
         "{rendered}"
+    );
+}
+
+#[test]
+fn compose_down_timeout_through_barge_for_inline_workspace_avoids_named_container_command() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("demo");
+    fs::create_dir_all(root.join(".git")).expect("mkdir demo repo");
+    let bin_dir = write_fake_docker(temp.path(), "#!/bin/sh\nsleep 5\n");
+    let _guard = PathGuard::with_docker_bin(&bin_dir);
+    let inline = effigy_manifest::ManifestInlineWorkspaceContainerConfig {
+        image: Some("alpine:3.20".to_owned()),
+        mount: Some("./:/workspace".to_owned()),
+        extra: Default::default(),
+    };
+    let policy = crate::load_inline_workspace_container_policy(&root, "dev__app", &inline, None)
+        .expect("inline workspace policy");
+    assert!(policy.is_inline_workspace());
+
+    let deadline_rendered = map_compose_down_error(
+        "docker compose down",
+        &policy,
+        Duration::from_secs(60),
+        barge_containers::Error::Deadline("compose down"),
+    )
+    .to_string();
+    assert!(deadline_rendered.contains("60s"), "{deadline_rendered}");
+    assert!(
+        deadline_rendered.contains("inline workspace `dev__app`"),
+        "{deadline_rendered}"
+    );
+    assert!(
+        deadline_rendered.contains(&policy.project_name),
+        "{deadline_rendered}"
+    );
+    assert!(
+        !deadline_rendered.contains("effigy container "),
+        "inline workspace recovery must not recommend a named container command: {deadline_rendered}"
+    );
+
+    let error = run_parsed_compose_via_barge(
+        &root,
+        &policy,
+        ParsedComposeSubcommand::Down {
+            remove_volumes: false,
+            remove_orphans: true,
+            grace_secs: None,
+        },
+        "docker compose down",
+        &[],
+        None,
+        &mut |_| {},
+        Some(Instant::now() + Duration::from_millis(150)),
+        None,
+    )
+    .expect_err("timed-out inline workspace compose down must surface deadline error");
+
+    assert!(error_is_timeout(&error), "unexpected error: {error}");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("inline workspace `dev__app`"),
+        "{rendered}"
+    );
+    assert!(rendered.contains(&policy.project_name), "{rendered}");
+    assert!(
+        !rendered.contains("effigy container "),
+        "inline workspace recovery must not recommend `effigy container <name> down`: {rendered}"
     );
 }

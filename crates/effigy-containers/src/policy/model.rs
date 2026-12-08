@@ -76,6 +76,16 @@ pub struct EffectiveContainerPolicy {
     pub fs_events: EffectiveFsEventsConfig,
 }
 
+impl EffectiveContainerPolicy {
+    /// Whether this policy was synthesized for an inline workspace container
+    /// rather than loaded from a `[containers.<name>]` declaration.
+    pub fn is_inline_workspace(&self) -> bool {
+        self.render
+            .as_ref()
+            .is_some_and(|render| matches!(render.request, super::render::Request::Inline { .. }))
+    }
+}
+
 /// Coalescing window, in milliseconds, applied when `debounce_ms` is omitted.
 pub const DEFAULT_FS_EVENTS_DEBOUNCE_MS: u64 = 100;
 
