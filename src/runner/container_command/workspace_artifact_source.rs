@@ -304,7 +304,8 @@ fn count_source_files(directory: &Path, prefix: &str) -> Result<usize, RunnerErr
                 directory.display()
             ))
         })?;
-        let name = entry.file_name().to_string_lossy().replace('\\', "/");
+        // Directory entries are single components; Unix backslashes are name data.
+        let name = entry.file_name().to_string_lossy().into_owned();
         let relative = if prefix.is_empty() {
             name.clone()
         } else {
@@ -543,7 +544,8 @@ fn remove_unaccounted_tree(
                 directory.display()
             ))
         })?;
-        let name = entry.file_name().to_string_lossy().replace('\\', "/");
+        // Directory entries are single components; Unix backslashes are name data.
+        let name = entry.file_name().to_string_lossy().into_owned();
         let relative = if prefix.is_empty() {
             name.clone()
         } else {
@@ -703,7 +705,8 @@ fn workspace_closure(caller: &Path, closure: ClosureMode) -> Result<WorkspaceClo
         let mut fields = meta.split(' ');
         let mode = fields.next().unwrap_or_default();
         let object = fields.next().unwrap_or_default();
-        let relative = relative.replace('\\', "/");
+        // Git already uses `/` between components; a Unix backslash is literal path data.
+        let relative = relative.to_owned();
         if excluded_path(&relative) {
             continue;
         }
@@ -1341,6 +1344,71 @@ mod working_tree_tests {
         repo
     }
 
+    fn staging_policy(
+        repo_root: &Path,
+    ) -> effigy_containers::policy::model::EffectiveContainerPolicy {
+        use effigy_containers::policy::model::{
+            EffectiveComposeSource, EffectiveContainerPolicy, EffectiveFsEventsConfig,
+        };
+        use effigy_manifest::{
+            ManifestContainerDriver, ManifestContainerOnTaskExit, ManifestContainerSecretDelivery,
+            ManifestContainerShutdownMode, ManifestContainerStartup,
+        };
+
+        EffectiveContainerPolicy {
+            render: None,
+            repo_root: repo_root.to_path_buf(),
+            name: "tracked-backslash".to_owned(),
+            driver: ManifestContainerDriver::Colima,
+            startup: ManifestContainerStartup::Detached,
+            profile: "test-profile".to_owned(),
+            compose_source: EffectiveComposeSource::Direct,
+            compose_files: Vec::new(),
+            managed_volumes: Vec::new(),
+            borrowed_volumes: Vec::new(),
+            data_peers: Vec::new(),
+            data_from: None,
+            shared_services: Vec::new(),
+            project_name: "tracked-backslash-test".to_owned(),
+            primary_service: "app".to_owned(),
+            dns_domain: None,
+            dns_base_domain: None,
+            runtime_host_key: None,
+            dns_tls: false,
+            dns_port: None,
+            dns_routes: Vec::new(),
+            service_aliases: Vec::new(),
+            declared_ports: Vec::new(),
+            ports_declared_explicitly: false,
+            declared_mounts: Vec::new(),
+            declared_media_mounts: Vec::new(),
+            workspace_source: effigy_containers::artifact_source::WorkspaceSource::Checkout,
+            pull_production_hook: None,
+            health_check: None,
+            health_timeout_secs: 60,
+            secret_delivery: ManifestContainerSecretDelivery::ComposeEnv,
+            secret_runtime_dir: None,
+            source_secret_runtime_for_deferrals: false,
+            workspace_user: None,
+            workspace_home: None,
+            on_task_exit: ManifestContainerOnTaskExit::Stop,
+            shutdown: ManifestContainerShutdownMode::Graceful,
+            detach_timeout_secs: 10,
+            host_processes: Vec::new(),
+            fs_events: EffectiveFsEventsConfig::default(),
+        }
+    }
+
+    fn stage_plan(mount_root: &Path, project: &str) -> StagePlan {
+        let stage_root = mount_root.join("effigy-builder-source").join(project);
+        StagePlan {
+            mount_root: mount_root.to_path_buf(),
+            source: stage_root.join("source"),
+            manifest: stage_root.join("stage.json"),
+            stage_root,
+        }
+    }
+
     fn names(source: &AuthorizedSource) -> Vec<String> {
         source.files.iter().map(|(path, _)| path.clone()).collect()
     }
@@ -1483,6 +1551,45 @@ mod working_tree_tests {
         assert!(
             !executable(&source, "private\\data.txt"),
             "the untracked file keeps its own mode"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_source_stages_literal_backslash_path_without_reading_ignored_slash_path() {
+        let repo = checkout();
+        std::fs::write(repo.path().join(".gitignore"), "private/\n").unwrap();
+        git(repo.path(), &["add", ".gitignore"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "ignore private"]);
+        std::fs::create_dir_all(repo.path().join("private")).unwrap();
+        std::fs::write(
+            repo.path().join("private/data.txt"),
+            b"ignored secret bytes\n",
+        )
+        .unwrap();
+        let tracked_bytes = b"tracked source bytes\n";
+        std::fs::write(repo.path().join("private\\data.txt"), tracked_bytes).unwrap();
+        git(repo.path(), &["add", "--all"]);
+        git(
+            repo.path(),
+            &["commit", "--quiet", "-m", "track literal backslash path"],
+        );
+
+        let mount_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(mount_root.path()).unwrap();
+        let policy = staging_policy(repo.path());
+        let plan = stage_plan(mount_root.path(), &policy.project_name);
+
+        stage(repo.path(), &policy, &plan).unwrap();
+
+        assert_eq!(
+            std::fs::read(plan.source.join("private\\data.txt")).unwrap(),
+            tracked_bytes,
+            "the staged file carries the exact bytes of the tracked Git path"
+        );
+        assert!(
+            !plan.source.join("private/data.txt").exists(),
+            "the ignored file at the slash path is not staged"
         );
     }
 
