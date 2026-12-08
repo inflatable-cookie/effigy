@@ -16,8 +16,8 @@ use barge_machine::{FetchedOutput, OutputSelector, RunEvent};
 use effigy_core::git_source::sha256_hex;
 
 use crate::runner::container_command::barge_remote_build::{
-    declared_outputs, execute, git_source, outputs_cap, run_request, write_patch, Gate, GitSource,
-    LeaseGuard, RemoteTransport, Settled, Site,
+    declared_outputs, execute, git_source, git_source_for_remote_task, outputs_cap, run_request,
+    write_patch, Gate, GitSource, LeaseGuard, RemoteTransport, Settled, Site,
 };
 use crate::runner::error::RunnerError;
 
@@ -823,4 +823,100 @@ fn workspace_command_remote_source_leaves_excluded_tracked_paths_out_of_the_remo
         "{text}"
     );
     assert_eq!(text.matches("deleted file mode").count(), 2, "{text}");
+}
+
+#[test]
+fn workspace_command_remote_task_source_ships_untracked_files_and_keeps_untracked_secrets_home() {
+    let repo = git_repo_with_origin();
+    // A tracked edit that declares a new module, the new module beside it, and an
+    // executable script: local execution compiles all of them, so a general remote
+    // task ships all of them.
+    std::fs::write(repo.path().join("kept.txt"), "two\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("src")).unwrap();
+    std::fs::write(repo.path().join("src/new_mod.rs"), "pub fn fresh() {}\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("scripts")).unwrap();
+    std::fs::write(repo.path().join("scripts/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            repo.path().join("scripts/run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    // Never sent: ignored, Effigy's own state, local secret files and a link.
+    std::fs::write(repo.path().join(".gitignore"), "target/\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("target")).unwrap();
+    std::fs::write(repo.path().join("target/ignored.rs"), "ignored\n").unwrap();
+    std::fs::create_dir_all(repo.path().join(".effigy")).unwrap();
+    std::fs::write(repo.path().join(".effigy/state.json"), "{}\n").unwrap();
+    std::fs::write(repo.path().join(".env"), "TOKEN=root\n").unwrap();
+    std::fs::write(repo.path().join(".env.local"), "TOKEN=local\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+    std::fs::write(repo.path().join("sub/secret.env"), "TOKEN=nested\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(repo.path().join("kept.txt"), repo.path().join("link.txt")).unwrap();
+
+    let source = git_source_for_remote_task(repo.path())
+        .unwrap()
+        .expect("still a checkout");
+
+    assert!(source.dirty, "an untracked source file differs from HEAD");
+    assert_eq!(
+        tree_paths(repo.path(), &source.tree),
+        vec![
+            ".gitignore".to_owned(),
+            "kept.txt".to_owned(),
+            "scripts/run.sh".to_owned(),
+            "src/new_mod.rs".to_owned(),
+        ],
+        "the tree is the whole working-tree closure and nothing else"
+    );
+    #[cfg(unix)]
+    {
+        let listing = Command::new("git")
+            .current_dir(repo.path())
+            .args(["ls-tree", "-r", &source.tree])
+            .output()
+            .unwrap();
+        let entries = String::from_utf8_lossy(&listing.stdout).into_owned();
+        let script = entries
+            .lines()
+            .find(|line| line.ends_with("\tscripts/run.sh"))
+            .unwrap_or_else(|| panic!("`scripts/run.sh` is in the tree: {entries}"));
+        assert!(
+            script.starts_with("100755 "),
+            "the untracked executable keeps its mode: {script}"
+        );
+    }
+
+    let patch = repo.path().join("source.patch");
+    write_patch(repo.path(), &source, &patch).unwrap();
+    let text = std::fs::read_to_string(&patch).unwrap();
+    assert!(
+        text.contains("+two") && text.contains("src/new_mod.rs") && text.contains("scripts/run.sh"),
+        "the patch carries the dirty edit and both untracked source files: {text}"
+    );
+    for secret in [
+        "secret.env",
+        "do-not-send",
+        ".env.local",
+        ".effigy/state.json",
+        "target/ignored.rs",
+        "link.txt",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "the patch carries no `{secret}`: {text}"
+        );
+    }
+
+    // The release artifact contract is untouched: its tree stays tracked-only,
+    // so neither the untracked source nor the untracked `.gitignore` appears.
+    let tracked = git_source(repo.path()).unwrap().expect("still a checkout");
+    assert_eq!(
+        tree_paths(repo.path(), &tracked.tree),
+        vec!["kept.txt".to_owned()]
+    );
 }
