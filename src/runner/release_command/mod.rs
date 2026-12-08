@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use effigy_cli::{ReleaseArgs, ReleaseSubcommand};
 use effigy_release::{
     load_release_config, release_gate_run_payload, release_plan_payload, release_run_payload,
@@ -76,10 +74,8 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
             }
         }
         ReleaseSubcommand::Plan { version_override } => {
-            let requested_version_override = parse_release_plan_version_override(
-                &resolved.resolved_root,
-                version_override.as_deref(),
-            )?;
+            let requested_version_override =
+                parse_version_override(version_override.as_deref(), "`release --plan --version`")?;
             let plan = collect_release_plan(&resolved, requested_version_override)?;
             if args.output_json {
                 let payload = release_plan_payload(&plan);
@@ -101,7 +97,12 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
                 Err(RunnerError::task_invocation(rendered))
             }
         }
-        ReleaseSubcommand::Run { to } => {
+        ReleaseSubcommand::Run {
+            to,
+            version_override,
+        } => {
+            let version_override =
+                parse_version_override(version_override.as_deref(), "`release run --version`")?;
             let stage = match to.as_deref() {
                 None => None,
                 Some(value) => Some(ReleaseStage::parse(value).ok_or_else(|| {
@@ -112,12 +113,12 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
             };
             render_release_run(
                 args.output_json,
-                release_run_action(&resolved, ReleaseAction::Run, stage)?,
+                release_run_action(&resolved, ReleaseAction::Run, stage, version_override)?,
             )
         }
         ReleaseSubcommand::ResumeRun { run } => render_release_run(
             args.output_json,
-            release_run_action(&resolved, ReleaseAction::Resume { run }, None)?,
+            release_run_action(&resolved, ReleaseAction::Resume { run }, None, None)?,
         ),
         ReleaseSubcommand::Settle { run } => {
             let home = effigy_release::release_home()?;
@@ -131,7 +132,7 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
         }
         ReleaseSubcommand::Approve { run } => render_release_run(
             args.output_json,
-            release_run_action(&resolved, ReleaseAction::Approve { run }, None)?,
+            release_run_action(&resolved, ReleaseAction::Approve { run }, None, None)?,
         ),
         ReleaseSubcommand::Decide { run, published } => render_release_run(
             args.output_json,
@@ -145,6 +146,7 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
                         TargetDecision::NotPublished
                     },
                 },
+                None,
                 None,
             )?,
         ),
@@ -230,13 +232,13 @@ fn render_release_run(
     }
 }
 
-/// Parse `release --plan --version` before any resolution, so an unparseable
-/// version names the flag rather than a version file.
-fn parse_release_plan_version_override(
-    repo_root: &Path,
+/// Parse a `--version <SEMVER>` flag before any resolution, so an unparseable
+/// version names the flag rather than a version file. `flag` names the
+/// command in the error.
+fn parse_version_override(
     raw_version: Option<&str>,
+    flag: &str,
 ) -> Result<Option<semver::Version>, RunnerError> {
-    let _ = repo_root;
     let Some(raw_version) = raw_version else {
         return Ok(None);
     };
@@ -244,7 +246,7 @@ fn parse_release_plan_version_override(
         .map(Some)
         .map_err(|error| {
             RunnerError::task_invocation(format!(
-                "invalid `release --plan --version`: `{}` is not valid semver: {error}",
+                "invalid {flag}: `{}` is not valid semver: {error}",
                 raw_version.trim()
             ))
         })

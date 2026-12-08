@@ -100,6 +100,7 @@ where
     let mut args = args.into_iter();
     let mut common = CommonArgs::default();
     let mut to: Option<String> = None;
+    let mut version_override: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -111,12 +112,23 @@ where
                     },
                 )?);
             }
+            "--version" => {
+                version_override = Some(next_required_value(
+                    &mut args,
+                    CliParseError::MissingFlagValue {
+                        flag: "--version".to_owned(),
+                    },
+                )?);
+            }
             other => shared_flag_arm!(other, &mut args, common, HelpTopic::Release),
         }
     }
 
     Ok(Command::Release(ReleaseArgs {
-        subcommand: ReleaseSubcommand::Run { to },
+        subcommand: ReleaseSubcommand::Run {
+            to,
+            version_override,
+        },
         repo_override: common.repo_override,
         output_json: common.output_json,
     }))

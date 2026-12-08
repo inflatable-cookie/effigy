@@ -25,7 +25,7 @@ const RELEASE_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
     usage: text_lines![
         "effigy release status [--repo <PATH>] [--check-gates] [--json]",
         "effigy release --plan [--repo <PATH>] [--version <SEMVER>] [--json]",
-        "effigy release run [--repo <PATH>] [--to <STAGE>] [--json]",
+        "effigy release run [--repo <PATH>] [--to <STAGE>] [--version <SEMVER>] [--json]",
         "effigy release resume [--repo <PATH>] <RUN> [--json]",
         "effigy release settle [--repo <PATH>] <RUN> [--json]",
         "effigy release approve [--repo <PATH>] <RUN> [--json]",
@@ -53,6 +53,7 @@ const RELEASE_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
         "effigy release --plan --version 0.2.8",
         "effigy release run",
         "effigy release run --to certify",
+        "effigy release run --version 0.12.0",
         "effigy release resume 4f3c2b1a",
         "effigy release approve 4f3c2b1a",
         "effigy release decide 4f3c2b1a --published",
@@ -72,6 +73,6 @@ const RELEASE_OPTIONS: &[(&str, &str)] = option_rows![
     "--to <STAGE>" => "Stop the release Run after this stage boundary: validate, pre-gates, prepare, certify, publish, verify or closeout (default closeout)",
     "--published" => "With `release decide`: the unknown `task` target published the candidate",
     "--not-published" => "With `release decide`: the unknown `task` target did not publish the candidate",
-    "--version <SEMVER>" => "Override the changelog-derived selected version for `release --plan`",
+    "--version <SEMVER>" => "Cut this version instead of the changelog-derived one, for `release --plan` and `release run`. The release needs exactly one `semver` identity, and the version must be greater than the current version and absent from CHANGELOG.md",
     "--yes" => "With `release abort`: confirm the discard. Without it, abort checks its gates and changes nothing",
 ];

@@ -270,3 +270,214 @@ fn a_new_fragment_after_the_plan_is_refused_too() {
         "{error}"
     );
 }
+
+/// A Run that cuts `version` instead of the changelog-derived one.
+fn run_with_version(
+    fixture: &Fixture,
+    effects: &mut TestEffects,
+    version: &str,
+) -> ReleaseRunOutcome {
+    let mut request = request(fixture, ReleaseAction::Run, None);
+    request.version_override = Some(semver::Version::parse(version).expect("override version"));
+    effects.bind_invocation(&ReleaseAction::Run, None);
+    run_release(&request, effects).expect("release invocation")
+}
+
+/// The message a refused `--version` Run gives: an error from the Run itself,
+/// or the blockers the Run recorded before it mutated anything.
+fn refused_run(fixture: &Fixture, version: &str) -> String {
+    let mut effects = TestEffects::new(&fixture.root);
+    let mut request = request(fixture, ReleaseAction::Run, None);
+    request.version_override = Some(semver::Version::parse(version).expect("override version"));
+    effects.bind_invocation(&ReleaseAction::Run, None);
+    match run_release(&request, &mut effects) {
+        Err(error) => error.to_string(),
+        Ok(outcome) => {
+            assert_ne!(outcome.record.status, ReleaseRunStatus::Complete);
+            assert_eq!(
+                outcome.record.candidate_commit, None,
+                "nothing was prepared"
+            );
+            assert!(effects.pushes.is_empty(), "nothing was pushed");
+            outcome.record.errors.join("; ")
+        }
+    }
+}
+
+#[test]
+fn a_run_version_override_cuts_the_named_version_and_folds_fragments_under_it() {
+    let fixture = fragment_fixture("frag-version");
+    // The fixture's certify gate proves 0.2.5; this Run cuts 0.3.0.
+    write(
+        &fixture.root,
+        "gates/certify.sh",
+        "#!/bin/sh\nset -e\ngrep -q 'version = \"0.3.0\"' Cargo.toml\necho certified\n",
+    );
+    commit_all(&fixture.root, "certify 0.3.0");
+    let mut effects = TestEffects::new(&fixture.root);
+    effects.artifact_path = Some("dist/app-0.3.0.tgz".to_owned());
+
+    let outcome = run_with_version(&fixture, &mut effects, "0.3.0");
+
+    assert!(
+        outcome.succeeded(),
+        "run failed: {:?}",
+        outcome.record.errors
+    );
+    assert_eq!(outcome.record.status, ReleaseRunStatus::Complete);
+    let cargo = std::fs::read_to_string(fixture.root.join("Cargo.toml")).expect("Cargo.toml");
+    assert!(cargo.contains("version = \"0.3.0\""), "{cargo}");
+    let changelog =
+        std::fs::read_to_string(fixture.root.join("CHANGELOG.md")).expect("CHANGELOG.md");
+    assert!(
+        changelog.contains("## [Unreleased]\n\n## [0.3.0] - "),
+        "{changelog}"
+    );
+    assert!(
+        changelog.contains(
+            "### Added\n- Add two.\n\n### Fixed\n- Fix one.\n\n### Security\n- Harden three.\n\n## [0.2.4] - 2026-10-01"
+        ),
+        "fragments fold under the named version: {changelog}"
+    );
+    for consumed in [
+        "changelog.d/804-fixed-one.fixed.md",
+        "changelog.d/805-added-two.added.md",
+        "changelog.d/806-security-three.security.md",
+    ] {
+        assert!(
+            !fixture.root.join(consumed).exists(),
+            "{consumed} must be consumed"
+        );
+    }
+    let tags = remote_tags(&fixture);
+    assert!(tags.contains_key("v0.3.0"), "{tags:?}");
+    assert!(!tags.contains_key("v0.2.5"), "{tags:?}");
+}
+
+#[test]
+fn a_run_version_override_refuses_a_tag_that_already_exists_locally() {
+    let fixture = fragment_fixture("frag-version-tag");
+    git(&fixture.root, &["tag", "v0.3.0"]);
+
+    let message = refused_run(&fixture, "0.3.0");
+
+    assert!(
+        message.contains("release tag already exists locally: v0.3.0"),
+        "{message}"
+    );
+    assert!(remote_tags(&fixture).is_empty());
+}
+
+#[test]
+fn a_run_version_override_refuses_a_version_not_above_the_current_one() {
+    let fixture = fragment_fixture("frag-version-not-above");
+    let before = fragment_bytes(&fixture.root);
+
+    let message = refused_run(&fixture, "0.2.4");
+
+    assert!(
+        message.contains("must be greater than current version 0.2.4"),
+        "{message}"
+    );
+    assert_eq!(fragment_bytes(&fixture.root), before);
+}
+
+#[test]
+fn a_run_version_override_refuses_a_version_the_changelog_already_released() {
+    let fixture = fragment_fixture("frag-version-released");
+    write(
+        &fixture.root,
+        "CHANGELOG.md",
+        "# Changelog\n\n## [Unreleased]\n\n## [0.3.0] - 2026-10-02\n\n### Fixed\n- Shipped already.\n\n## [0.2.4] - 2026-10-01\n\n### Fixed\n- A previous release.\n",
+    );
+    commit_all(&fixture.root, "released 0.3.0");
+
+    let message = refused_run(&fixture, "0.3.0");
+
+    assert!(
+        message.contains("the changelog already contains release version 0.3.0"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_run_version_override_refuses_more_than_one_leading_semver_identity() {
+    let fixture = fixture("version-two-leaders");
+    two_identity_project(&fixture);
+    write(
+        &fixture.root,
+        "effigy.toml",
+        r#"[release]
+changelog = "CHANGELOG.md"
+
+[release.identities.core]
+version-file = "packages/core/package.json"
+tag-format = "core-v{version}"
+
+[release.identities.react]
+version-file = "packages/react/package.json"
+tag-format = "react-v{version}"
+
+[release.targets.tags]
+kind = "tag"
+"#,
+    );
+    commit_all(&fixture.root, "two independent identities");
+
+    let message = refused_run(&fixture, "2.0.0");
+
+    assert!(
+        message.contains("this release declares 2 (core, react)"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_run_version_override_moves_a_follower_to_the_leaders_version() {
+    let fixture = fixture("version-follower");
+    two_identity_project(&fixture);
+    let mut effects = TestEffects::new(&fixture.root);
+
+    let outcome = run_with_version(&fixture, &mut effects, "2.0.0");
+
+    assert!(
+        outcome.succeeded(),
+        "run failed: {:?}",
+        outcome.record.errors
+    );
+    let tags = remote_tags(&fixture);
+    assert!(tags.contains_key("core-v2.0.0"), "{tags:?}");
+    assert!(tags.contains_key("react-v2.0.0"), "{tags:?}");
+    assert!(!tags.contains_key("core-v1.1.0"), "{tags:?}");
+    let react = std::fs::read_to_string(fixture.root.join("packages/react/package.json"))
+        .expect("react package.json");
+    assert!(react.contains("\"version\": \"2.0.0\""), "{react}");
+}
+
+#[test]
+fn a_run_version_override_is_refused_while_a_run_is_unfinished() {
+    let fixture = fixture("version-unfinished");
+    two_identity_project(&fixture);
+    let mut effects = TestEffects::new(&fixture.root);
+    // The second tag push never happens, so the first Run stops unfinished.
+    effects.failed_push_on = Some(2);
+    let first = run(&fixture, &mut effects, ReleaseAction::Run, None);
+    assert_ne!(first.record.status, ReleaseRunStatus::Complete);
+
+    let error = run_release(
+        &{
+            let mut request = request(&fixture, ReleaseAction::Run, None);
+            request.version_override = Some(semver::Version::parse("2.0.0").expect("version"));
+            request
+        },
+        &mut effects,
+    )
+    .expect_err("an unfinished Run keeps its candidate, so the override is refused");
+
+    assert!(
+        error
+            .to_string()
+            .contains("applies only when a release Run starts"),
+        "{error}"
+    );
+}

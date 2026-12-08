@@ -569,6 +569,7 @@ fn request(
         home: fixture.home.clone(),
         action,
         to,
+        version_override: None,
     }
 }
 

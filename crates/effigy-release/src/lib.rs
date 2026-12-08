@@ -15,9 +15,10 @@ pub use model::{
     ReleaseContext, ReleaseError, ReleaseGateRun, ReleaseStatus,
 };
 pub use pipeline::{
-    plan_release_pipeline, resolve_release_pipeline, GateStage, IdentityKind, ReleaseArtifactPlan,
-    ReleaseIdentityPlan, ReleasePipeline, ReleasePipelinePlan, ReleaseRunSummary, ResolvedArtifact,
-    ResolvedIdentity, ResolvedTarget, TargetKind, RELEASE_STAGES,
+    plan_release_pipeline, plan_release_pipeline_with_version, resolve_release_pipeline, GateStage,
+    IdentityKind, ReleaseArtifactPlan, ReleaseIdentityPlan, ReleasePipeline, ReleasePipelinePlan,
+    ReleaseRunSummary, ResolvedArtifact, ResolvedIdentity, ResolvedTarget, TargetKind,
+    RELEASE_STAGES,
 };
 use prepare_helpers::{apply_bump, unreleased_counts};
 pub use prepare_helpers::{

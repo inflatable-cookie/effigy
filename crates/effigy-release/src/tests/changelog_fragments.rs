@@ -146,3 +146,157 @@ fn a_symlinked_fragment_directory_blocks_the_plan_without_being_followed() {
         );
     }
 }
+
+fn override_version(text: &str) -> semver::Version {
+    semver::Version::parse(text).expect("override version")
+}
+
+fn identity<'a>(
+    plan: &'a crate::ReleasePipelinePlan,
+    name: &str,
+) -> &'a crate::ReleaseIdentityPlan {
+    plan.identities
+        .iter()
+        .find(|identity| identity.name == name)
+        .unwrap_or_else(|| panic!("identity {name} in plan"))
+}
+
+fn write_two_identity_manifest(root: &Path, follower: bool) {
+    let follows = if follower { "follows = \"core\"\n" } else { "" };
+    fs::write(
+        root.join("effigy.toml"),
+        format!(
+            "[release]\nchangelog = \"CHANGELOG.md\"\n\n[release.identities.core]\nversion-file = \"core/package.json\"\ntag-format = \"core-v{{version}}\"\n\n[release.identities.react]\nversion-file = \"react/package.json\"\ntag-format = \"react-v{{version}}\"\n{follows}"
+        ),
+    )
+    .expect("manifest");
+    for package in ["core", "react"] {
+        fs::create_dir_all(root.join(package)).expect("package directory");
+        fs::write(
+            root.join(package).join("package.json"),
+            format!("{{\n  \"name\": \"{package}\",\n  \"version\": \"0.2.4\"\n}}\n"),
+        )
+        .expect("package.json");
+    }
+}
+
+#[test]
+fn a_version_override_replaces_the_proposed_version_and_its_tag() {
+    let root = fragment_repo(
+        "override-proposal",
+        &[("804-fixed-one.fixed.md", "Fix one.\n")],
+    );
+
+    let plan = crate::plan_release_pipeline_with_version(&root, Some(&override_version("0.3.0")))
+        .expect("release plan with override");
+
+    let app = &plan.identities[0];
+    assert_eq!(
+        app.next_version.as_ref().map(ToString::to_string),
+        Some("0.3.0".to_owned())
+    );
+    assert_eq!(app.tag.as_deref(), Some("v0.3.0"));
+    assert!(
+        app.files.iter().any(|file| file.ends_with("VERSION")),
+        "the version file is planned: {:?}",
+        app.files
+    );
+}
+
+#[test]
+fn a_version_override_refuses_a_version_not_above_the_current_one() {
+    let root = fragment_repo(
+        "override-not-above",
+        &[("804-fixed-one.fixed.md", "Fix one.\n")],
+    );
+
+    for version in ["0.2.3", "0.2.4"] {
+        let error =
+            crate::plan_release_pipeline_with_version(&root, Some(&override_version(version)))
+                .expect_err("a version at or below current must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("must be greater than current version 0.2.4"),
+            "{version}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_version_override_refuses_a_version_the_changelog_already_released() {
+    let root = fragment_repo(
+        "override-released",
+        &[("804-fixed-one.fixed.md", "Fix one.\n")],
+    );
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\n## [Unreleased]\n\n## [0.3.0] - 2026-10-02\n\n### Fixed\n- Shipped already.\n\n## [0.2.4] - 2026-10-01\n\n### Fixed\n- A previous release.\n",
+    )
+    .expect("changelog");
+
+    let error = crate::plan_release_pipeline_with_version(&root, Some(&override_version("0.3.0")))
+        .expect_err("an already-released version must be refused");
+
+    assert!(
+        error
+            .to_string()
+            .contains("the changelog already contains release version 0.3.0"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_version_override_refuses_more_than_one_leading_semver_identity() {
+    let root = fragment_repo(
+        "override-two-leaders",
+        &[("804-fixed-one.fixed.md", "Fix one.\n")],
+    );
+    write_two_identity_manifest(&root, false);
+
+    let error = crate::plan_release_pipeline_with_version(&root, Some(&override_version("0.3.0")))
+        .expect_err("two independent semver identities must be refused");
+
+    assert!(
+        error
+            .to_string()
+            .contains("this release declares 2 (core, react)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_follower_takes_the_overridden_version_under_its_own_tag_format() {
+    let root = fragment_repo(
+        "override-follower",
+        &[("804-fixed-one.fixed.md", "Fix one.\n")],
+    );
+    write_two_identity_manifest(&root, true);
+
+    let plan = crate::plan_release_pipeline_with_version(&root, Some(&override_version("0.3.0")))
+        .expect("release plan with override");
+
+    for name in ["core", "react"] {
+        assert_eq!(
+            identity(&plan, name)
+                .next_version
+                .as_ref()
+                .map(ToString::to_string),
+            Some("0.3.0".to_owned()),
+            "{name} is released at the leader's overridden version"
+        );
+    }
+    assert_eq!(identity(&plan, "core").tag.as_deref(), Some("core-v0.3.0"));
+    assert_eq!(
+        identity(&plan, "react").tag.as_deref(),
+        Some("react-v0.3.0")
+    );
+    assert!(
+        identity(&plan, "react")
+            .files
+            .iter()
+            .any(|file| file.ends_with("react/package.json")),
+        "the follower's version file is planned: {:?}",
+        identity(&plan, "react").files
+    );
+}

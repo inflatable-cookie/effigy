@@ -377,9 +377,16 @@ surface and the choices §4 left open; §12 records the Run.
   resume <run>` the third; each refuses with that replacement. The repo selector
   `release:prepare` becomes `release:run`, which runs `release run --to
   certify` under the same heavy admission.
-- **`--plan --version` applies to the single `semver` identity.** It is the
-  successor of the retired `simulate --version`, and refuses a release with
-  more than one `semver` identity, because one flag cannot say which it means.
+- **`--version <SEMVER>` applies to the single `semver` identity, on both
+  `--plan` and `run`.** It is the successor of the retired `simulate --version`.
+  The identity is the one no other identity `follows`; its followers take the
+  overridden version and their own tag formats. A release with more than one
+  such leader refuses it, because one flag cannot say which it means. The
+  override moves forward from the current version and cannot reuse a version
+  `CHANGELOG.md` already releases; a tag that already exists locally refuses the
+  Run before any write. `run --version` applies when a Run starts: while an
+  unfinished Run exists it is refused, because `release resume` keeps the
+  frozen candidate.
 
 ## 12. Implementation record: the Run
 

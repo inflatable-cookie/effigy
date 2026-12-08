@@ -785,6 +785,17 @@ pub(crate) fn load_changelog_source(
 /// Resolve the whole pipeline, including each identity's next version, without
 /// mutating anything.
 pub fn plan_release_pipeline(root: &Path) -> Result<ReleasePipelinePlan, ReleaseError> {
+    plan_release_pipeline_with_version(root, None)
+}
+
+/// Resolve the pipeline with `version_override` applied to its single `semver`
+/// identity (`--version`, contract 054 §4.3). The override lands before
+/// followers bind and before tags are checked, so followers inherit the
+/// overridden version and the tag collision check tests the overridden tag.
+pub fn plan_release_pipeline_with_version(
+    root: &Path,
+    version_override: Option<&semver::Version>,
+) -> Result<ReleasePipelinePlan, ReleaseError> {
     let pipeline = resolve_release_pipeline(root)?;
     let changelog_in_use = has_semver_identity(&pipeline.identities);
     // Changelog bump rules apply only to `semver` identities (contract 054
@@ -858,6 +869,10 @@ pub fn plan_release_pipeline(root: &Path) -> Result<ReleasePipelinePlan, Release
             initial_tag_current_version,
             &mut blockers,
         )?);
+    }
+    let existing_changelog_versions = changelog_release_versions(parsed_changelog.as_ref());
+    if let Some(version) = version_override {
+        apply_version_override(&mut identities, &existing_changelog_versions, version)?;
     }
     bind_followers(&mut identities, &mut blockers);
 
@@ -939,16 +954,7 @@ pub fn plan_release_pipeline(root: &Path) -> Result<ReleasePipelinePlan, Release
         changelog_fragments,
         unreleased_counts: counts,
         unreleased_empty,
-        existing_changelog_versions: parsed_changelog
-            .as_ref()
-            .map(|parsed| {
-                parsed
-                    .releases
-                    .iter()
-                    .filter_map(|release| release.version.as_ref().map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default(),
+        existing_changelog_versions,
         identities,
         gates: pipeline.gates.clone(),
         artifacts,
@@ -1052,6 +1058,80 @@ fn release_plan_without_version(
     }
 }
 
+fn changelog_release_versions(parsed: Option<&changelog::Changelog>) -> Vec<String> {
+    parsed
+        .map(|parsed| {
+            parsed
+                .releases
+                .iter()
+                .filter_map(|release| release.version.as_ref().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Apply `--version` to the single leading `semver` identity, the one that no
+/// other identity `follows`. Followers take its version when they bind. One
+/// flag cannot say which leader it means, so a release with zero or several
+/// leaders refuses it. The override must move forward from the current
+/// version, and it cannot reuse a version the changelog already released.
+fn apply_version_override(
+    identities: &mut [ReleaseIdentityPlan],
+    existing_changelog_versions: &[String],
+    version: &semver::Version,
+) -> Result<(), ReleaseError> {
+    let leaders = identities
+        .iter()
+        .enumerate()
+        .filter(|(_, identity)| identity.kind == IdentityKind::Semver && identity.follows.is_none())
+        .map(|(index, identity)| (index, identity.name.clone()))
+        .collect::<Vec<_>>();
+    let [(index, name)] = leaders.as_slice() else {
+        return Err(ReleaseError::TaskInvocation(format!(
+            "`--version {version}` needs exactly one `semver` identity that does not `follows` another; this release declares {} ({})",
+            leaders.len(),
+            leaders
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    };
+    let identity = &mut identities[*index];
+    let Some(current) = identity.current_version.clone() else {
+        return Err(ReleaseError::TaskInvocation(format!(
+            "`--version {version}` needs a changelog-derived next version for identity `{name}`"
+        )));
+    };
+    // `== current` stays legal only when the plan already resolves to it: that
+    // is the `initial-tag-current-version` release with no changelog history.
+    let permits_current = identity.next_version.as_ref() == Some(&current);
+    if version < &current || (version == &current && !permits_current) {
+        return Err(ReleaseError::TaskInvocation(format!(
+            "invalid `--version`: {version} must be greater than current version {current}"
+        )));
+    }
+    if existing_changelog_versions
+        .iter()
+        .any(|existing| existing == &version.to_string())
+    {
+        return Err(ReleaseError::TaskInvocation(format!(
+            "invalid `--version`: the changelog already contains release version {version}"
+        )));
+    }
+    identity.tag = identity
+        .tag_format
+        .as_deref()
+        .map(|format| format_release_tag(format, version));
+    identity.next_version = Some(version.clone());
+    identity.files = identity
+        .version_source
+        .iter()
+        .map(|source| source.path.clone())
+        .collect();
+    Ok(())
+}
+
 /// A follower takes its leader's resolved version, so the pair moves together.
 ///
 /// Contract 054 §4.2 says `follows` means "bump together with core; omit for
@@ -1107,6 +1187,11 @@ fn bind_followers(identities: &mut [ReleaseIdentityPlan], blockers: &mut Vec<Str
             identity.files.clear();
             continue;
         };
+        identity.files = identity
+            .version_source
+            .iter()
+            .map(|source| source.path.clone())
+            .collect();
         if let Some(current) = &identity.current_version {
             if version <= *current {
                 blockers.push(format!(

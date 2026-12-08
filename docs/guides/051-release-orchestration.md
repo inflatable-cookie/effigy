@@ -108,7 +108,7 @@ Current built-in release commands:
   - the whole pipeline with no mutation: identities with their current and next
     versions, files to change, gates by stage, artifacts, targets and approval
     checkpoints; accepts `--version <SEMVER>` for a single `semver` identity
-- `effigy release run [--to <stage>]`
+- `effigy release run [--to <stage>] [--version <SEMVER>]`
   - start a release Run, or continue the active one, up to `--to` (default
     `closeout`). `validate` checks a clean tree, the changelog, the version
     sources and that no tag already exists; `pre-gates` runs `stage = "pre"`
@@ -527,6 +527,7 @@ effigy release --plan --version 0.2.8
 effigy release status --check-gates
 effigy release run --to certify     # prepare and certify, publish nothing
 effigy release run                  # the whole Run, including tags
+effigy release run --version 0.12.0 # cut 0.12.0 instead of the fragment-implied patch
 effigy release receipt
 # Effigy binary releases only, after the Run published and verified:
 effigy release:verify:install --tag vX.Y.Z
@@ -588,6 +589,7 @@ What each step is for:
    - the whole pipeline, no mutation, no state file
    - optional `--version <SEMVER>` keeps the same no-write contract while
      previewing a deliberate valid override for the single `semver` identity
+     (the leader that no other identity `follows`)
 2. `status --check-gates`
    - release readiness from current repo state plus gates
    - an empty `[Unreleased]` section means there is nothing to release, not

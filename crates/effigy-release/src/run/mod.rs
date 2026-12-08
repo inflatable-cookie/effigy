@@ -211,8 +211,8 @@ use time::OffsetDateTime;
 
 use crate::model::{FileMutationApply, FileMutationPlan};
 use crate::pipeline::{
-    plan_release_pipeline, GateStage, IdentityKind, ReleaseIdentityPlan, ReleasePipelinePlan,
-    TargetKind,
+    plan_release_pipeline_with_version, GateStage, IdentityKind, ReleaseIdentityPlan,
+    ReleasePipelinePlan, TargetKind,
 };
 use crate::prepare_helpers::build_sync_mutations;
 use crate::version::{build_version_mutation_detail_lines, render_updated_version_contents};
@@ -250,6 +250,9 @@ pub struct ReleaseRunRequest {
     pub action: ReleaseAction,
     /// The stage boundary to stop after. Defaults to `closeout`.
     pub to: Option<ReleaseStage>,
+    /// `--version`: the version to cut instead of the changelog-derived one.
+    /// Applies when a Run starts; a resumed Run keeps its frozen candidate.
+    pub version_override: Option<semver::Version>,
 }
 
 /// The result of one invocation: the durable record after it, and its receipt.
@@ -356,9 +359,31 @@ fn run_release_with_budget(
     // that will perform the work. A waiter never acts on a predecessor's
     // checkpoint or clears its candidate before admission.
     let prepared = (|| {
-        let plan = plan_release_pipeline(&request.repo_root)?;
+        let plan = plan_release_pipeline_with_version(
+            &request.repo_root,
+            request.version_override.as_ref(),
+        )?;
         let checkpoint = session.read_checkpoint()?;
         let existing = state.read_record()?;
+        // An unfinished Run keeps its frozen candidate, so a `--version` it
+        // would ignore is refused rather than silently dropped.
+        if let (Some(version), Some(record)) = (&request.version_override, &existing) {
+            if matches!(request.action, ReleaseAction::Run)
+                && record.status != ReleaseRunStatus::Complete
+            {
+                return Err(ReleaseError::TaskInvocation(format!(
+                    "`--version {version}` applies only when a release Run starts, and release Run {} is unfinished (stage `{}`); `effigy release resume {}` continues it, and `effigy release abort {}` discards it first",
+                    record.release_id,
+                    if record.stage.is_empty() {
+                        ReleaseStage::Validate.label()
+                    } else {
+                        &record.stage
+                    },
+                    record.release_id,
+                    record.release_id,
+                )));
+            }
+        }
         // A crash between the record and receipt writes leaves receipt.json one
         // checkpoint behind. Opening the Run rewrites it from the record, so the
         // file catches up before any stage runs.
