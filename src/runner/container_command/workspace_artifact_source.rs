@@ -13,6 +13,11 @@
 //! ignored and untracked files, and submodule contents are excluded by rule and
 //! recorded as excluded. A symlink, a missing tracked file or a path that cannot
 //! be read refuses with the concrete cause instead of staging something else.
+//!
+//! [`working_tree_source`] is the companion closure a general remote task ships:
+//! the same tracked closure extended with the checkout's untracked, non-ignored
+//! files, so a newly written source file reaches the machine as it reaches local
+//! execution (effigy#1244). The release Linux artifact closure stays tracked-only.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -70,7 +75,7 @@ pub(in crate::runner) fn stage(
     // checkout's own record, or a child with nothing in it to adopt. A real
     // directory at the derived path proves nothing on its own.
     let previous = prove_owned_child(repo_root, plan, &binding)?;
-    let closure = workspace_closure(&caller)?;
+    let closure = workspace_closure(&caller, ClosureMode::TrackedOnly)?;
     // This staging's host writes are exactly the closure's bytes, and the
     // closure is known before the first file is written (effigy#743). Refusing
     // here keeps the shared mount's write surface finite without inventing a
@@ -601,33 +606,68 @@ struct WorkspaceClosure {
     bytes: u64,
 }
 
+/// Which paths a closure carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClosureMode {
+    /// The tracked working tree alone: the release Linux artifact contract, and
+    /// the set the closure digest covers (effigy#715).
+    TrackedOnly,
+    /// The tracked working tree plus this checkout's untracked, non-ignored
+    /// files: what a general remote task ships (effigy#1244).
+    WorkingTree,
+}
+
 /// Expose the closure digest without making its inventory representation public
 /// to the artifact transfer boundary.
 pub(in crate::runner) fn workspace_source_digest(caller: &Path) -> Result<String, RunnerError> {
-    Ok(workspace_closure(caller)?.digest)
+    Ok(workspace_closure(caller, ClosureMode::TrackedOnly)?.digest)
 }
 
-/// The entries of the authorized source closure, the set the digest covers:
-/// tracked regular files with their executable bit, and submodules with the
-/// commit they record. Untracked and excluded paths never appear.
+/// The entries of a source closure: regular files with their executable bit,
+/// and submodules with the commit they record. Which paths appear depends on the
+/// closure that produced them; excluded paths never do.
+#[derive(Debug)]
 pub(in crate::runner) struct AuthorizedSource {
     pub(in crate::runner) files: Vec<(String, bool)>,
     pub(in crate::runner) submodules: Vec<(String, String)>,
 }
 
+/// The authorized source closure: the checkout's tracked working tree alone.
+/// Untracked and excluded paths never appear, so a release Linux artifact build
+/// compiles exactly the source its contract names.
 pub(in crate::runner) fn authorized_source(caller: &Path) -> Result<AuthorizedSource, RunnerError> {
-    let closure = workspace_closure(caller)?;
-    Ok(AuthorizedSource {
+    Ok(authorized_from(workspace_closure(
+        caller,
+        ClosureMode::TrackedOnly,
+    )?))
+}
+
+/// The working-tree source closure a general remote task ships: the tracked
+/// working tree plus the checkout's untracked, non-ignored files, so a file that
+/// was just written reaches the remote machine as it reaches local execution
+/// (effigy#1244). Effigy's private state, local secret files, ignored paths,
+/// symlinks and other non-regular entries never appear.
+pub(in crate::runner) fn working_tree_source(
+    caller: &Path,
+) -> Result<AuthorizedSource, RunnerError> {
+    Ok(authorized_from(workspace_closure(
+        caller,
+        ClosureMode::WorkingTree,
+    )?))
+}
+
+fn authorized_from(closure: WorkspaceClosure) -> AuthorizedSource {
+    AuthorizedSource {
         files: closure
             .files
             .iter()
             .map(|(path, file)| (path.clone(), file.executable))
             .collect(),
         submodules: closure.submodules.into_iter().collect(),
-    })
+    }
 }
 
-fn workspace_closure(caller: &Path) -> Result<WorkspaceClosure, RunnerError> {
+fn workspace_closure(caller: &Path, closure: ClosureMode) -> Result<WorkspaceClosure, RunnerError> {
     let output = effigy_core::git_exec::run_git_output(
         Some(caller),
         &["ls-files", "-s", "-z"],
@@ -664,10 +704,7 @@ fn workspace_closure(caller: &Path) -> Result<WorkspaceClosure, RunnerError> {
         let mode = fields.next().unwrap_or_default();
         let object = fields.next().unwrap_or_default();
         let relative = relative.replace('\\', "/");
-        if STAGE_EXCLUDED_PREFIXES
-            .iter()
-            .any(|prefix| relative == prefix.trim_end_matches('/') || relative.starts_with(prefix))
-        {
+        if excluded_path(&relative) {
             continue;
         }
         let path = caller.join(&relative);
@@ -695,6 +732,13 @@ fn workspace_closure(caller: &Path) -> Result<WorkspaceClosure, RunnerError> {
                 path.display()
             )));
         }
+        // A general remote task's cap bounds its whole working-tree closure, so
+        // tracked bytes decide it here, whether or not any untracked file is
+        // added (effigy#1244). The release artifact closure keeps its own check
+        // in `stage`, after the closure is known.
+        if closure == ClosureMode::WorkingTree {
+            working_tree_cap(bytes_total + metadata.len())?;
+        }
         let bytes = std::fs::read(&path).map_err(|error| {
             refusal(format!(
                 "tracked source `{}` is unreadable: {error}",
@@ -710,6 +754,9 @@ fn workspace_closure(caller: &Path) -> Result<WorkspaceClosure, RunnerError> {
                 executable,
             },
         );
+    }
+    if closure == ClosureMode::WorkingTree {
+        add_untracked_files(caller, &mut files, &mut bytes_total)?;
     }
     let head = effigy_core::git_exec::run_git_output(
         Some(caller),
@@ -739,6 +786,131 @@ fn workspace_closure(caller: &Path) -> Result<WorkspaceClosure, RunnerError> {
         digest,
         bytes: bytes_total,
     })
+}
+
+/// Whether a closure path is excluded by rule: Effigy's private state, local
+/// secret files and Git's own directory, as `STAGE_EXCLUDED_PREFIXES` declares
+/// them for the tracked closure.
+fn excluded_path(relative: &str) -> bool {
+    STAGE_EXCLUDED_PREFIXES
+        .iter()
+        .any(|prefix| relative == prefix.trim_end_matches('/') || relative.starts_with(prefix))
+}
+
+/// Whether an untracked path may never enter a remote tree.
+///
+/// The tracked closure applies `STAGE_EXCLUDED_PREFIXES` to the path as a whole.
+/// An untracked file is placed by the working tree rather than by Git, so the
+/// same safety and secret rules are applied per component: a `.effigy` or `.git`
+/// directory anywhere on the path belongs to Effigy or Git, and a local secret
+/// file is recognised by its own name wherever it sits.
+fn untracked_path_excluded(relative: &str) -> bool {
+    if excluded_path(relative)
+        || relative
+            .split('/')
+            .any(|component| component == ".effigy" || component == ".git")
+    {
+        return true;
+    }
+    let name = relative
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name == ".env" || name.starts_with(".env.") || name.ends_with(".env")
+}
+
+/// The declared staged-source cap bounds a general remote task's whole
+/// working-tree closure: the tracked bytes and every untracked file it adds.
+fn working_tree_cap(bytes: u64) -> Result<(), RunnerError> {
+    if bytes > STAGED_SOURCE_CAP_BYTES {
+        return Err(refusal(format!(
+            "this checkout's working-tree source closure is {bytes} bytes, above the declared {STAGED_SOURCE_CAP_BYTES}-byte staged-source cap; nothing is sent"
+        )));
+    }
+    Ok(())
+}
+
+/// Extend the closure with this checkout's untracked, non-ignored files, so a
+/// newly written source file reaches a general remote task the way it reaches
+/// local execution (effigy#1244).
+///
+/// A symlink or other non-regular entry is skipped rather than followed: it
+/// could carry an unaccounted path into the machine, and an unrelated one must
+/// not stop the task. The declared staged-source cap still bounds the whole
+/// closure, and is checked before any untracked file is read or hashed.
+fn add_untracked_files(
+    caller: &Path,
+    files: &mut BTreeMap<String, StagedFile>,
+    bytes_total: &mut u64,
+) -> Result<(), RunnerError> {
+    let output = effigy_core::git_exec::run_git_output(
+        Some(caller),
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        |error| {
+            refusal(format!(
+                "cannot list the untracked source of `{}`: {error}",
+                caller.display()
+            ))
+        },
+        |detail| {
+            refusal(format!(
+                "cannot list the untracked source of `{}`: {detail}",
+                caller.display()
+            ))
+        },
+    )?;
+    for record in output.stdout.split(|byte| *byte == 0) {
+        // A path that is not UTF-8 cannot be carried by the closure's inventory
+        // or a Git tree; it is skipped rather than failing the whole task.
+        let Ok(relative) = std::str::from_utf8(record) else {
+            continue;
+        };
+        // The listed path is opened exactly as Git named it. On Unix a file name
+        // may contain a literal backslash, and rewriting it (or any other part
+        // of it) would open a different path than Git listed: with `private/`
+        // ignored, the literal untracked `private\data.txt` would read the
+        // ignored `private/data.txt` and send its contents to the machine. A key
+        // the tracked closure already names stays that closure's own entry.
+        if relative.is_empty() || untracked_path_excluded(relative) || files.contains_key(relative)
+        {
+            continue;
+        }
+        let path = caller.join(relative);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            // A path the working tree no longer carries is not source.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(refusal(format!(
+                    "untracked source `{}` is unreadable: {error}",
+                    path.display()
+                )))
+            }
+        };
+        // `symlink_metadata` describes the entry itself, so a link is never
+        // followed into whatever it names.
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            continue;
+        }
+        // Refuse from the file's own size, before it is read or hashed.
+        working_tree_cap(*bytes_total + metadata.len())?;
+        let bytes = std::fs::read(&path).map_err(|error| {
+            refusal(format!(
+                "untracked source `{}` is unreadable: {error}",
+                path.display()
+            ))
+        })?;
+        *bytes_total += bytes.len() as u64;
+        files.insert(
+            relative.to_owned(),
+            StagedFile {
+                sha256: sha256_hex(&bytes),
+                executable: is_executable(&metadata),
+            },
+        );
+    }
+    Ok(())
 }
 
 /// The ordered `path sha256` inventory (and the submodule pins) as one digest.
@@ -841,7 +1013,7 @@ pub(in crate::runner) fn verify_source_unchanged(
         .clone()
         .require_complete()
         .map_err(refusal)?;
-    let current = workspace_closure(&staged.manifest.caller)?;
+    let current = workspace_closure(&staged.manifest.caller, ClosureMode::TrackedOnly)?;
     if current.digest != staged.manifest.closure {
         return Err(refusal(format!(
             "the checkout `{}` changed while the builder compiled the recorded source (closure `{}` now, `{}` compiled); the produced artifact is not published, run again",
@@ -1119,5 +1291,225 @@ mod publication_tests {
         assert!(publish(root, b"0.14.1\n".to_vec()).is_err());
         assert_eq!(std::fs::read(&binary).unwrap(), b"prior artifact");
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched");
+    }
+}
+
+#[cfg(test)]
+mod working_tree_tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "effigy test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "effigy test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// A checkout with an origin, a tracked source tree and one ignored directory.
+    fn checkout() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "--quiet"]);
+        git(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/effigy.git",
+            ],
+        );
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/lib.rs"), "mod old;\n").unwrap();
+        std::fs::write(repo.path().join("kept.txt"), "one\n").unwrap();
+        std::fs::write(repo.path().join(".gitignore"), "target/\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "--quiet", "-m", "base"]);
+        repo
+    }
+
+    fn names(source: &AuthorizedSource) -> Vec<String> {
+        source.files.iter().map(|(path, _)| path.clone()).collect()
+    }
+
+    fn executable(source: &AuthorizedSource, path: &str) -> bool {
+        source
+            .files
+            .iter()
+            .find(|(name, _)| name == path)
+            .map(|(_, executable)| *executable)
+            .unwrap_or_else(|| panic!("`{path}` is not in the closure"))
+    }
+
+    #[test]
+    fn working_tree_source_carries_untracked_files_and_keeps_secrets_ignored_paths_and_links_home()
+    {
+        let repo = checkout();
+        // A tracked file that now declares a module, and the untracked module it
+        // declares: local execution compiles both, so the remote closure must too.
+        std::fs::write(repo.path().join("src/lib.rs"), "mod old;\nmod new_mod;\n").unwrap();
+        std::fs::write(repo.path().join("src/new_mod.rs"), "pub fn fresh() {}\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("scripts")).unwrap();
+        std::fs::write(repo.path().join("scripts/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                repo.path().join("scripts/run.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        // Everything below must never leave the host: an ignored path, Effigy's
+        // own state, local secret files at any depth, and a link.
+        std::fs::create_dir_all(repo.path().join("target")).unwrap();
+        std::fs::write(repo.path().join("target/ignored.rs"), "ignored\n").unwrap();
+        std::fs::create_dir_all(repo.path().join(".effigy")).unwrap();
+        std::fs::write(repo.path().join(".effigy/state.json"), "{}\n").unwrap();
+        std::fs::write(repo.path().join(".env"), "TOKEN=root\n").unwrap();
+        std::fs::write(repo.path().join(".env.local"), "TOKEN=local\n").unwrap();
+        std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+        std::fs::write(repo.path().join("sub/secret.env"), "TOKEN=nested\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(repo.path().join("kept.txt"), repo.path().join("link.txt"))
+            .unwrap();
+
+        let source = working_tree_source(repo.path()).unwrap();
+
+        assert_eq!(
+            names(&source),
+            vec![
+                ".gitignore".to_owned(),
+                "kept.txt".to_owned(),
+                "scripts/run.sh".to_owned(),
+                "src/lib.rs".to_owned(),
+                "src/new_mod.rs".to_owned(),
+            ],
+            "the working-tree closure is the tracked tree plus untracked source, and nothing else"
+        );
+        #[cfg(unix)]
+        assert!(
+            executable(&source, "scripts/run.sh"),
+            "an untracked executable keeps its executable bit"
+        );
+        assert!(!executable(&source, "src/new_mod.rs"));
+        assert!(
+            source.submodules.is_empty(),
+            "no submodule is recorded in this checkout"
+        );
+
+        // The tracked-only closure is unchanged: it never carries untracked files.
+        let tracked = authorized_source(repo.path()).unwrap();
+        assert_eq!(
+            names(&tracked),
+            vec![
+                ".gitignore".to_owned(),
+                "kept.txt".to_owned(),
+                "src/lib.rs".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn working_tree_source_refuses_an_untracked_file_above_the_staged_source_cap() {
+        let repo = checkout();
+        let huge = repo.path().join("huge.bin");
+        // Sparse, and never read: the cap is checked from the file's own size
+        // before any untracked file is read or hashed.
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(STAGED_SOURCE_CAP_BYTES + 1).unwrap();
+        drop(file);
+
+        let error = working_tree_source(repo.path()).unwrap_err();
+
+        assert!(error.to_string().contains("staged-source cap"), "{error}");
+    }
+
+    #[test]
+    fn working_tree_source_refuses_a_tracked_closure_above_the_staged_source_cap() {
+        let repo = checkout();
+        // The tracked file is the only source: the cap must still decide it, with
+        // no untracked file in the checkout at all. Sparse and never read, so the
+        // refusal comes from the size before any byte is hashed.
+        let huge = repo.path().join("kept.txt");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(STAGED_SOURCE_CAP_BYTES + 1).unwrap();
+        drop(file);
+
+        let error = working_tree_source(repo.path()).unwrap_err();
+
+        assert!(error.to_string().contains("staged-source cap"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_source_opens_the_path_git_listed_not_a_backslash_rewrite() {
+        let repo = checkout();
+        git(repo.path(), &["rm", "--quiet", "kept.txt"]);
+        // `private/` is ignored; the untracked entry is a different file whose
+        // name contains a literal backslash. Rewriting the listed path to
+        // `private/data.txt` would read the ignored file and send it.
+        std::fs::write(repo.path().join(".gitignore"), "private/\n").unwrap();
+        git(repo.path(), &["add", ".gitignore"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "ignore private"]);
+        std::fs::create_dir_all(repo.path().join("private")).unwrap();
+        std::fs::write(repo.path().join("private/data.txt"), "TOKEN=never-sent\n").unwrap();
+        std::fs::write(repo.path().join("private\\data.txt"), "benign\n").unwrap();
+
+        let source = working_tree_source(repo.path()).unwrap();
+
+        assert_eq!(
+            names(&source),
+            vec![
+                ".gitignore".to_owned(),
+                "private\\data.txt".to_owned(),
+                "src/lib.rs".to_owned(),
+            ],
+            "the ignored file is never a closure entry, and the literal name Git listed is"
+        );
+        assert!(
+            !executable(&source, "private\\data.txt"),
+            "the untracked file keeps its own mode"
+        );
+    }
+
+    #[test]
+    fn untracked_path_exclusion_covers_secret_names_at_any_depth() {
+        for excluded in [
+            ".env",
+            ".env.local",
+            "sub/.env.production",
+            "secret.env",
+            "sub/secret.env",
+            ".effigy/state.json",
+            "sub/.effigy/state.json",
+            ".git/config",
+        ] {
+            assert!(
+                untracked_path_excluded(excluded),
+                "`{excluded}` is excluded"
+            );
+        }
+        for included in [
+            "src/new_mod.rs",
+            "environment.rs",
+            "scripts/run.sh",
+            "src/env.rs",
+        ] {
+            assert!(!untracked_path_excluded(included), "`{included}` is source");
+        }
     }
 }

@@ -16,8 +16,9 @@ use barge_machine::{FetchedOutput, OutputSelector, RunEvent};
 use effigy_core::git_source::sha256_hex;
 
 use crate::runner::container_command::barge_remote_build::{
-    declared_outputs, execute, git_source, outputs_cap, run_request, write_patch, Gate, GitSource,
-    LeaseGuard, RemoteTransport, Settled, Site,
+    declared_outputs, execute, git_quoted_path, git_source, git_source_for_remote_task,
+    outputs_cap, run_request, write_patch, Gate, GitSource, LeaseGuard, RemoteTransport, Settled,
+    Site,
 };
 use crate::runner::error::RunnerError;
 
@@ -823,4 +824,266 @@ fn workspace_command_remote_source_leaves_excluded_tracked_paths_out_of_the_remo
         "{text}"
     );
     assert_eq!(text.matches("deleted file mode").count(), 2, "{text}");
+}
+
+#[test]
+fn workspace_command_remote_task_source_ships_untracked_files_and_keeps_untracked_secrets_home() {
+    let repo = git_repo_with_origin();
+    // A tracked edit that declares a new module, the new module beside it, and an
+    // executable script: local execution compiles all of them, so a general remote
+    // task ships all of them.
+    std::fs::write(repo.path().join("kept.txt"), "two\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("src")).unwrap();
+    std::fs::write(repo.path().join("src/new_mod.rs"), "pub fn fresh() {}\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("scripts")).unwrap();
+    std::fs::write(repo.path().join("scripts/run.sh"), "#!/bin/sh\necho hi\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            repo.path().join("scripts/run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    // Never sent: ignored, Effigy's own state, local secret files and a link.
+    std::fs::write(repo.path().join(".gitignore"), "target/\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("target")).unwrap();
+    std::fs::write(repo.path().join("target/ignored.rs"), "ignored\n").unwrap();
+    std::fs::create_dir_all(repo.path().join(".effigy")).unwrap();
+    std::fs::write(repo.path().join(".effigy/state.json"), "{}\n").unwrap();
+    std::fs::write(repo.path().join(".env"), "TOKEN=root\n").unwrap();
+    std::fs::write(repo.path().join(".env.local"), "TOKEN=local\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+    std::fs::write(repo.path().join("sub/secret.env"), "TOKEN=nested\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(repo.path().join("kept.txt"), repo.path().join("link.txt")).unwrap();
+
+    let source = git_source_for_remote_task(repo.path())
+        .unwrap()
+        .expect("still a checkout");
+
+    assert!(source.dirty, "an untracked source file differs from HEAD");
+    assert_eq!(
+        tree_paths(repo.path(), &source.tree),
+        vec![
+            ".gitignore".to_owned(),
+            "kept.txt".to_owned(),
+            "scripts/run.sh".to_owned(),
+            "src/new_mod.rs".to_owned(),
+        ],
+        "the tree is the whole working-tree closure and nothing else"
+    );
+    #[cfg(unix)]
+    {
+        let listing = Command::new("git")
+            .current_dir(repo.path())
+            .args(["ls-tree", "-r", &source.tree])
+            .output()
+            .unwrap();
+        let entries = String::from_utf8_lossy(&listing.stdout).into_owned();
+        let script = entries
+            .lines()
+            .find(|line| line.ends_with("\tscripts/run.sh"))
+            .unwrap_or_else(|| panic!("`scripts/run.sh` is in the tree: {entries}"));
+        assert!(
+            script.starts_with("100755 "),
+            "the untracked executable keeps its mode: {script}"
+        );
+    }
+
+    let patch = repo.path().join("source.patch");
+    write_patch(repo.path(), &source, &patch).unwrap();
+    let text = std::fs::read_to_string(&patch).unwrap();
+    assert!(
+        text.contains("+two") && text.contains("src/new_mod.rs") && text.contains("scripts/run.sh"),
+        "the patch carries the dirty edit and both untracked source files: {text}"
+    );
+    for secret in [
+        "secret.env",
+        "do-not-send",
+        ".env.local",
+        ".effigy/state.json",
+        "target/ignored.rs",
+        "link.txt",
+    ] {
+        assert!(
+            !text.contains(secret),
+            "the patch carries no `{secret}`: {text}"
+        );
+    }
+
+    // The release artifact contract is untouched: its tree stays tracked-only,
+    // so neither the untracked source nor the untracked `.gitignore` appears.
+    let tracked = git_source(repo.path()).unwrap().expect("still a checkout");
+    assert_eq!(
+        tree_paths(repo.path(), &tracked.tree),
+        vec!["kept.txt".to_owned()]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_command_remote_task_source_never_reads_an_ignored_file_behind_a_backslash_name() {
+    let repo = git_repo_with_origin();
+    // `private/` is ignored, and it holds the secret. The untracked entry Git
+    // lists is a different file whose name carries a literal backslash: naming
+    // the listed path exactly is what keeps the ignored bytes home.
+    std::fs::write(repo.path().join(".gitignore"), "private/\n").unwrap();
+    git(repo.path(), &["add", ".gitignore"]);
+    git(repo.path(), &["commit", "--quiet", "-m", "ignore private"]);
+    std::fs::create_dir_all(repo.path().join("private")).unwrap();
+    std::fs::write(repo.path().join("private/data.txt"), "TOKEN=never-sent\n").unwrap();
+    std::fs::write(repo.path().join("private\\data.txt"), "benign\n").unwrap();
+
+    let source = git_source_for_remote_task(repo.path())
+        .unwrap()
+        .expect("still a checkout");
+
+    // `git ls-tree` quotes an unusual name, so the names are read NUL-separated.
+    let listing = Command::new("git")
+        .current_dir(repo.path())
+        .args(["ls-tree", "-r", "--name-only", "-z", &source.tree])
+        .output()
+        .unwrap();
+    let entries = listing.stdout;
+    let tree_names: Vec<String> = entries
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    assert_eq!(
+        tree_names,
+        vec![
+            ".gitignore".to_owned(),
+            "kept.txt".to_owned(),
+            "private\\data.txt".to_owned(),
+        ],
+        "the tree carries the listed name and never the ignored path"
+    );
+    let shown = Command::new("git")
+        .current_dir(repo.path())
+        .args(["show", &format!("{}:private\\data.txt", source.tree)])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout),
+        "benign\n",
+        "the entry carries the listed file's own bytes"
+    );
+
+    let patch = repo.path().join("source.patch");
+    write_patch(repo.path(), &source, &patch).unwrap();
+    let text = std::fs::read_to_string(&patch).unwrap();
+    assert!(
+        text.contains("+benign"),
+        "the patch carries the untracked file's own content: {text}"
+    );
+    assert!(
+        !text.contains("never-sent") && !text.contains("private/data.txt"),
+        "the patch carries nothing from the ignored directory: {text}"
+    );
+}
+
+#[test]
+fn workspace_command_remote_source_quotes_paths_for_gits_stdin_paths_input() {
+    // `hash-object --stdin-paths` is line-oriented and dequotes a line that
+    // starts with a quote, so every path is sent in Git's own quoted form.
+    assert_eq!(git_quoted_path("src/new_mod.rs"), "\"src/new_mod.rs\"");
+    assert_eq!(
+        git_quoted_path("\"private/data.txt\""),
+        "\"\\\"private/data.txt\\\"\"",
+        "a name that is itself quoted cannot be read as quoted input"
+    );
+    assert_eq!(git_quoted_path("a\\b"), "\"a\\\\b\"");
+    assert_eq!(
+        git_quoted_path("caf\u{e9}.txt"),
+        "\"caf\\303\\251.txt\"",
+        "non-ASCII bytes are escaped, never re-encoded"
+    );
+    assert_eq!(git_quoted_path("tab\there"), "\"tab\\there\"");
+    assert_eq!(git_quoted_path("bell\u{7}"), "\"bell\\a\"");
+    assert_eq!(git_quoted_path("ctl\u{1}7"), "\"ctl\\0017\"");
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_command_remote_task_source_never_reads_an_ignored_file_behind_a_quoted_name() {
+    let repo = git_repo_with_origin();
+    // `private/` is ignored and holds the secret. The untracked entry Git lists
+    // is a different file whose whole name is literally `"private/data.txt"`: a
+    // directory named `"private` and a file named `data.txt"`. Sent raw to
+    // `hash-object --stdin-paths`, Git would dequote it to the ignored path.
+    std::fs::write(repo.path().join(".gitignore"), "private/\n").unwrap();
+    git(repo.path(), &["add", ".gitignore"]);
+    git(repo.path(), &["commit", "--quiet", "-m", "ignore private"]);
+    std::fs::create_dir_all(repo.path().join("private")).unwrap();
+    std::fs::write(repo.path().join("private/data.txt"), "TOKEN=never-sent\n").unwrap();
+    std::fs::create_dir_all(repo.path().join("\"private")).unwrap();
+    std::fs::write(repo.path().join("\"private/data.txt\""), "benign\n").unwrap();
+
+    let source = git_source_for_remote_task(repo.path())
+        .unwrap()
+        .expect("still a checkout");
+
+    // `git ls-tree` quotes an unusual name, so the tree is read NUL-separated and
+    // the entry's own object is fetched by id rather than by a path expression.
+    let listing = Command::new("git")
+        .current_dir(repo.path())
+        .args(["ls-tree", "-r", "-z", &source.tree])
+        .output()
+        .unwrap();
+    let raw = listing.stdout;
+    let mut names = Vec::new();
+    let mut objects = Vec::new();
+    for entry in raw
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+    {
+        let text = String::from_utf8_lossy(entry).into_owned();
+        let (meta, name) = text.split_once('\t').expect("a tree entry has a path");
+        names.push(name.to_owned());
+        objects.push(
+            meta.split_whitespace()
+                .nth(2)
+                .expect("a tree entry has an object")
+                .to_owned(),
+        );
+    }
+    assert_eq!(
+        names,
+        vec![
+            // A quote sorts before `.` in the tree's byte order.
+            "\"private/data.txt\"".to_owned(),
+            ".gitignore".to_owned(),
+            "kept.txt".to_owned(),
+        ],
+        "the tree carries the listed name and never the ignored path"
+    );
+    let quoted = names
+        .iter()
+        .position(|name| name == "\"private/data.txt\"")
+        .expect("the quoted name is a tree entry");
+    let shown = Command::new("git")
+        .current_dir(repo.path())
+        .args(["cat-file", "blob", &objects[quoted]])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout),
+        "benign\n",
+        "the entry carries the listed file's own bytes"
+    );
+
+    let patch = repo.path().join("source.patch");
+    write_patch(repo.path(), &source, &patch).unwrap();
+    let text = std::fs::read_to_string(&patch).unwrap();
+    assert!(
+        text.contains("+benign"),
+        "the patch carries the untracked file's own content: {text}"
+    );
+    assert!(
+        !text.contains("never-sent"),
+        "the patch carries nothing from the ignored directory: {text}"
+    );
 }

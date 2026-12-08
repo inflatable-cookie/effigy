@@ -168,7 +168,7 @@ fn preflight(checkout: &Path, cwd: &Path) -> Result<Requirements, String> {
     {
         return Err("the checkout has no `origin` or HEAD to reproduce".to_owned());
     }
-    let closure = workspace_artifact_source::authorized_source(checkout)
+    let closure = workspace_artifact_source::working_tree_source(checkout)
         .map_err(|error| error.to_string())?;
     if let Some(problem) = submodule_problem(checkout)? {
         return Err(problem);
@@ -343,7 +343,7 @@ fn dispatch_remote(
     // below that happen before the machine is asked to run anything.
     let mut held = LeaseGuard::hold(&transport, lease);
     let checkout = effigy_core::worktree_scope::checkout_root(command.cwd);
-    let source = match remote_build::git_source(&checkout) {
+    let source = match remote_build::git_source_for_remote_task(&checkout) {
         Ok(Some(source)) => source,
         Ok(None) => {
             return fall_back(
@@ -2422,6 +2422,25 @@ mod tests {
             preflight(&app, &app.join("web/app")).expect("ships"),
             Requirements {
                 cwd: Some("web/app".to_owned()),
+                submodules: None
+            }
+        );
+    }
+
+    #[test]
+    fn remote_task_preflight_ships_untracked_source_and_skips_an_untracked_link() {
+        let dir = tempfile::tempdir().expect("fixtures");
+        let app = plain_checkout(dir.path());
+        std::fs::create_dir_all(app.join("src")).expect("src");
+        // A file written just before the task ships with it, as it would locally.
+        std::fs::write(app.join("src/new_mod.rs"), "pub fn fresh() {}\n").expect("new module");
+        // An unrelated untracked link is skipped, never followed and never fatal.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(app.join("README"), app.join("link.txt")).expect("link");
+        assert_eq!(
+            preflight(&app, &app).expect("ships"),
+            Requirements {
+                cwd: None,
                 submodules: None
             }
         );

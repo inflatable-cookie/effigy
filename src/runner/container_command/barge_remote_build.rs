@@ -2,14 +2,16 @@
 //!
 //! When `run-targets.json` declares a remote machine for the requested Linux
 //! target, the same builder script runs in a private work tree on that machine.
-//! The machine receives exactly the authorized source closure of the checkout:
-//! tracked files at their working-tree bytes, the set the closure digest covers.
-//! Untracked files, ignored files and excluded paths never enter the tree or the
-//! patch, so they never leave the host. The three artifact roles come back as
-//! declared outputs. Each is checked against the size and digest the machine
-//! recorded, and the checkout and host identity are rechecked after the transfer
-//! and before the atomic publish. Partial or unverified bytes never reach the
-//! artifact path.
+//! A release artifact build receives exactly the authorized source closure of the
+//! checkout: tracked files at their working-tree bytes, the set the closure digest
+//! covers. Untracked files, ignored files and excluded paths never enter that
+//! tree or its patch, so they never leave the host. A general remote task uses
+//! `git_source_for_remote_task` instead, whose closure also carries the checkout's
+//! untracked, non-ignored source files (effigy#1244). The three artifact roles
+//! come back as declared outputs. Each is checked against the size and digest the
+//! machine recorded, and the checkout and host identity are rechecked after the
+//! transfer and before the atomic publish. Partial or unverified bytes never
+//! reach the artifact path.
 //!
 //! Fallback follows Barge's rule. A confirmed infrastructure failure before the
 //! command starts falls back to local placement. Any outcome after start is an
@@ -59,7 +61,7 @@ pub(in crate::runner) struct GitSource {
     pub(in crate::runner) repo: String,
     /// HEAD's commit, the base the machine starts from.
     pub(in crate::runner) base: String,
-    /// The tree of the authorized source closure.
+    /// The tree of the source closure this run ships.
     pub(in crate::runner) tree: String,
     /// Whether `tree` differs from the base's tree, so a patch carries the rest.
     pub(in crate::runner) dirty: bool,
@@ -84,7 +86,28 @@ pub(in crate::runner) fn remote_targets_declared(targets: &RunTargetsView) -> bo
 
 /// The checkout's Git identity, or `None` when it has no `origin` or no HEAD to
 /// name it by. Without one, a build has nothing a machine can reproduce.
+///
+/// This is the release artifact contract: the tree is the tracked working tree
+/// alone, so an untracked file never leaves the host.
 pub(in crate::runner) fn git_source(checkout: &Path) -> Result<Option<GitSource>, RunnerError> {
+    git_source_of(checkout, workspace_artifact_source::authorized_source)
+}
+
+/// The checkout's Git identity for a general remote task, whose closure is the
+/// tracked working tree plus the checkout's untracked, non-ignored files
+/// (effigy#1244): a source file written just before the task reaches the machine
+/// as it reaches local execution.
+pub(in crate::runner) fn git_source_for_remote_task(
+    checkout: &Path,
+) -> Result<Option<GitSource>, RunnerError> {
+    git_source_of(checkout, workspace_artifact_source::working_tree_source)
+}
+
+/// The Git identity a machine reproduces from `source_of`'s closure.
+fn git_source_of(
+    checkout: &Path,
+    source_of: fn(&Path) -> Result<workspace_artifact_source::AuthorizedSource, RunnerError>,
+) -> Result<Option<GitSource>, RunnerError> {
     let Some(repo) = git_text(checkout, None, &["remote", "get-url", "origin"])? else {
         return Ok(None);
     };
@@ -107,7 +130,7 @@ pub(in crate::runner) fn git_source(checkout: &Path) -> Result<Option<GitSource>
     if repo.is_empty() {
         return Ok(None);
     }
-    let tree = closure_tree(checkout)?;
+    let tree = closure_tree_of(checkout, &source_of(checkout)?)?;
     Ok(Some(GitSource {
         repo,
         base,
@@ -116,13 +139,24 @@ pub(in crate::runner) fn git_source(checkout: &Path) -> Result<Option<GitSource>
     }))
 }
 
-/// The tree of exactly the authorized source closure: each closure file at its
-/// working-tree bytes, read raw as the closure digest reads them, and each
-/// closure submodule at its recorded commit. Nothing else enters it: untracked
-/// files, staged deletions, and excluded tracked paths are all absent. A private
-/// index in scratch leaves the checkout's own index untouched.
+/// The tree of exactly the authorized source closure: the release artifact
+/// contract's tracked working tree.
 fn closure_tree(checkout: &Path) -> Result<String, RunnerError> {
-    let source = workspace_artifact_source::authorized_source(checkout)?;
+    closure_tree_of(
+        checkout,
+        &workspace_artifact_source::authorized_source(checkout)?,
+    )
+}
+
+/// The tree of exactly `source`: each closure file at its working-tree bytes,
+/// read raw as the closure digest reads them, and each closure submodule at its
+/// recorded commit. Nothing else enters it: ignored files, staged deletions, and
+/// excluded tracked paths are all absent. A private index in scratch leaves the
+/// checkout's own index untouched.
+fn closure_tree_of(
+    checkout: &Path,
+    source: &workspace_artifact_source::AuthorizedSource,
+) -> Result<String, RunnerError> {
     let scratch = tempfile::Builder::new()
         .prefix("effigy-remote-index-")
         .tempdir_in(scratch_root())
@@ -146,7 +180,9 @@ fn closure_tree(checkout: &Path) -> Result<String, RunnerError> {
                     "source path `{path}` contains a newline and cannot enter the remote tree"
                 )));
             }
-            paths.push_str(path);
+            // Quoted, so Git reads back exactly the path this closure validated
+            // and never another file the same line could spell.
+            paths.push_str(&git_quoted_path(path));
             paths.push('\n');
         }
         let hashed = checked(
@@ -189,6 +225,41 @@ fn closure_tree(checkout: &Path) -> Result<String, RunnerError> {
         "write the source closure's tree",
     )?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Git's own C-quoted spelling of one path: the encoding
+/// `hash-object --stdin-paths` reads back.
+///
+/// That input is line-oriented and dequotes a line starting with `"`, so a raw
+/// path is ambiguous. With `private/` ignored, a file literally named
+/// `"private/data.txt"` would be read as the quoted `private/data.txt` and the
+/// ignored file's bytes hashed under the untracked name (effigy#1244). Quoting
+/// every path removes the ambiguity, and every quote, backslash, control or
+/// non-ASCII byte is escaped, so Git unquotes exactly the bytes Git listed.
+pub(in crate::runner) fn git_quoted_path(path: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('"');
+    for byte in path.bytes() {
+        match byte {
+            b'"' => quoted.push_str("\\\""),
+            b'\\' => quoted.push_str("\\\\"),
+            b'\x07' => quoted.push_str("\\a"),
+            b'\x08' => quoted.push_str("\\b"),
+            b'\t' => quoted.push_str("\\t"),
+            b'\n' => quoted.push_str("\\n"),
+            b'\x0b' => quoted.push_str("\\v"),
+            b'\x0c' => quoted.push_str("\\f"),
+            b'\r' => quoted.push_str("\\r"),
+            b' '..=b'~' => quoted.push(char::from(byte)),
+            byte => {
+                let _ = write!(quoted, "\\{byte:03o}");
+            }
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Write the binary patch that turns `source.base` into `source.tree`. Git
