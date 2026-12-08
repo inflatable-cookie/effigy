@@ -14,8 +14,15 @@ use super::down::run_container_down_command;
 use super::status::run_container_status_command;
 use super::up::run_container_up;
 use crate::contract_test_support::{clean_fixture_environment, with_cwd, EnvGuard};
+use crate::runner::bringup_counts::{self, Count};
+use crate::runner::container_runtime_prep::{
+    activate_container_runtime_for_task, ActivationRequest, ContainerTaskActivation,
+};
 use crate::runner::fs_relay::{start_session, RelayInvocation};
 use crate::runner::host_process::stack_fs_relay_running;
+use crate::runner::runtime_session_context::{
+    current_runtime_session_context, LeaseRefreshPolicy, RuntimeSessionContext,
+};
 
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 state="@STATE@"
@@ -414,6 +421,7 @@ fn up_repairs_detached_named_volume_once_and_preserves_data() {
                             holders: &[],
                             reconcile_shared_services: true,
                         },
+                        false,
                     )
                 })
                 .map(|()| String::new())
@@ -499,6 +507,7 @@ fn a_live_holder_prevents_detached_volume_recreation() {
                         holders: &[],
                         reconcile_shared_services: true,
                     },
+                    false,
                 )
             })
             .map(|()| String::new())
@@ -574,4 +583,216 @@ fn compose_env_secret_delivery_recreates_only_when_values_change() {
         .unwrap()
         .contains("delivery-sentinel-secret"));
     fixture.down();
+}
+
+/// The fake runtime with a workspace whose named volume the container may or
+/// may not have attached. `mounted` says whether the volume is attached,
+/// `reattach` whether a recreate reattaches it.
+fn named_volume_fixture(mounted: bool, reattach: bool) -> RelayFixture {
+    let fixture = RelayFixture::new("");
+    let mut manifest = fs::read_to_string(fixture.repo.join("effigy.toml")).expect("manifest");
+    manifest.push_str("\n[systems]\ndefault = 'dev'\n[systems.dev]\ndefault_workspace = 'app'\n[systems.dev.workspaces.app]\ncontainer = 'dev'\nworking_dir = '/workspace'\nuser = 'dev'\nhome = '/home/dev'\n");
+    fs::write(fixture.repo.join("effigy.toml"), manifest).expect("manifest");
+    crate::runner::test_support::migrate_declared_compose_files(&fixture.repo);
+    fs::write(
+        fixture.state.join("mountinfo"),
+        if mounted {
+            "1 0 0:1 / /workspace/.effigy/state rw - ext4 /dev/a rw\n2 0 0:2 / /workspace/.effigy/secrets rw - ext4 /dev/b rw\n"
+        } else {
+            "1 0 0:1 / /workspace/.effigy/state rw - ext4 /dev/a rw\n"
+        },
+    )
+    .expect("mountinfo");
+    if reattach {
+        fs::write(fixture.state.join("reattach"), "").expect("reattach");
+    }
+    // No host mountpoint is seeded: an isolated mount point that is a link on
+    // the host is refused while no stack runs, and a fresh start has none.
+    fs::write(fixture.state.join("volume"), "volume data").expect("volume data");
+    fixture
+}
+
+/// Publication runs its guest work in a separate test; these tests count the
+/// passes, which are recorded before the skip.
+fn skip_guest_handoff() -> EnvGuard {
+    EnvGuard::set_many(&[(
+        "EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF",
+        Some("1".to_owned()),
+    )])
+}
+
+fn recreates(fixture: &RelayFixture) -> usize {
+    fixture
+        .read("args.log")
+        .lines()
+        .filter(|line| line.contains("--force-recreate"))
+        .count()
+}
+
+/// The workspace session's activation, as `effigy workspace` runs it.
+fn activate_workspace(
+    fixture: &RelayFixture,
+) -> Result<ContainerTaskActivation, crate::runner::error::RunnerError> {
+    let policy = fixture.policy();
+    let current = current_runtime_session_context();
+    with_cwd(&fixture.repo, || {
+        activate_container_runtime_for_task(
+            &fixture.repo,
+            &policy,
+            ActivationRequest {
+                container_name: Some("dev"),
+                repo_override: Some(fixture.repo.clone()),
+                route: effigy_runtime_plan::RuntimeActivationRoute::Workspace,
+                session_context: RuntimeSessionContext {
+                    lease_refresh_policy: LeaseRefreshPolicy::SkipRefresh,
+                    public_workspace_cleanup: current.public_workspace_cleanup,
+                    data_seed_session: current.data_seed_session,
+                },
+                reconcile_shared_services: true,
+            },
+        )
+    })
+}
+
+#[test]
+fn clean_named_volume_container_up_waits_for_readiness_once() {
+    let fixture = named_volume_fixture(true, false);
+    let _skip = skip_guest_handoff();
+    bringup_counts::reset();
+    fixture.up(false).expect("clean container up");
+    assert_eq!(bringup_counts::read(Count::Readiness), 1, "readiness waits");
+    assert_eq!(recreates(&fixture), 0);
+    assert!(
+        bringup_counts::read(Count::PhaseObserved) >= 1,
+        "the one readiness wait publishes its phases to the managed waits"
+    );
+}
+
+#[test]
+fn repaired_named_volume_container_up_measures_readiness_again() {
+    let fixture = named_volume_fixture(false, true);
+    let _skip = skip_guest_handoff();
+    bringup_counts::reset();
+    fixture.up(false).expect("repaired container up");
+    assert_eq!(recreates(&fixture), 1);
+    assert_eq!(
+        bringup_counts::read(Count::Readiness),
+        2,
+        "a recreate measures readiness again after the repair"
+    );
+    assert!(
+        bringup_counts::read(Count::PhaseObserved) >= 2,
+        "both readiness waits publish their phases"
+    );
+}
+
+#[test]
+fn a_live_holder_defers_the_apply_and_warns_once() {
+    let fixture = named_volume_fixture(true, false);
+    let _skip = skip_guest_handoff();
+    fixture.up(false).expect("activate environment");
+    let policy = fixture.policy();
+    let mut holder =
+        crate::runner::environment::Held::begin(&fixture.repo, &policy, "fixture task")
+            .expect("begin holder")
+            .expect("host holder");
+    assert!(holder.attach_active().expect("attach holder"));
+    bringup_counts::reset();
+    fixture.up(false).expect("up under a live holder");
+    assert_eq!(
+        bringup_counts::read(Count::HeldWarning),
+        1,
+        "a run that holds the environment defers the edit and is named"
+    );
+    assert_eq!(
+        bringup_counts::read(Count::Reconcile),
+        1,
+        "the deferred apply still goes through the environment gate once"
+    );
+    drop(holder);
+}
+
+#[test]
+fn fresh_workspace_handoff_applies_and_publishes_once() {
+    let fixture = named_volume_fixture(true, false);
+    let _skip = skip_guest_handoff();
+    bringup_counts::reset();
+    let activation = activate_workspace(&fixture).expect("activate workspace");
+    assert!(
+        !activation.system_was_running,
+        "the workspace starts the stack"
+    );
+    assert_eq!(
+        bringup_counts::read(Count::Reconcile),
+        1,
+        "container up's apply is the only apply"
+    );
+    assert_eq!(
+        bringup_counts::read(Count::Publication),
+        1,
+        "container up's activation is the only publication"
+    );
+    assert_eq!(
+        bringup_counts::read(Count::HeldWarning),
+        0,
+        "the workspace's own session is not a competing holder"
+    );
+    let policy = fixture.policy();
+    with_cwd(&fixture.repo, || {
+        crate::runner::workspace_command::finish_workspace_handoff_after_activation(
+            &fixture.repo,
+            &policy,
+            Some("dev"),
+            Some(fixture.repo.clone()),
+            Some("true"),
+        )
+    })
+    .expect("workspace handoff");
+    assert_eq!(
+        bringup_counts::read(Count::Publication),
+        1,
+        "the handoff opens no second publication pass"
+    );
+    assert_eq!(bringup_counts::read(Count::Reconcile), 1);
+    assert_eq!(bringup_counts::read(Count::HeldWarning), 0);
+    drop(activation);
+}
+
+#[test]
+fn running_workspace_handoff_reconciles_then_publishes_once() {
+    let fixture = named_volume_fixture(true, false);
+    let _skip = skip_guest_handoff();
+    fixture.up(false).expect("stack already running");
+    bringup_counts::reset();
+    let activation = activate_workspace(&fixture).expect("activate running workspace");
+    assert!(
+        activation.system_was_running,
+        "the stack was already running"
+    );
+    assert_eq!(
+        bringup_counts::read(Count::Reconcile),
+        1,
+        "a running stack keeps its one apply"
+    );
+    assert_eq!(bringup_counts::read(Count::Publication), 1);
+    assert_eq!(
+        bringup_counts::read(Count::Readiness),
+        0,
+        "nothing was brought up"
+    );
+    assert_eq!(bringup_counts::read(Count::HeldWarning), 0);
+    let policy = fixture.policy();
+    with_cwd(&fixture.repo, || {
+        crate::runner::workspace_command::finish_workspace_handoff_after_activation(
+            &fixture.repo,
+            &policy,
+            Some("dev"),
+            Some(fixture.repo.clone()),
+            Some("true"),
+        )
+    })
+    .expect("workspace handoff");
+    assert_eq!(bringup_counts::read(Count::Publication), 1);
+    assert_eq!(bringup_counts::read(Count::Reconcile), 1);
+    drop(activation);
 }

@@ -21,6 +21,7 @@ use effigy_kernel::id::RunId;
 use effigy_kernel::observe::{Observed, UnknownReason};
 use effigy_kernel::run::AttachMode;
 
+use crate::runner::bringup_counts;
 use crate::runner::container_command::barge_lifecycle;
 use crate::runner::error::RunnerError;
 
@@ -334,6 +335,7 @@ pub(in crate::runner) fn reconcile_owned(
         Instant,
     ) -> Result<(), BackendError>,
 ) -> Result<BringUp, RunnerError> {
+    bringup_counts::bump(bringup_counts::Count::Reconcile);
     let env = env_ref(policy)?;
     let ctx = context(&policy.repo_root)?;
     prepare_apply(repo_root, policy)?;
@@ -419,15 +421,18 @@ fn finish_reconcile(
     outcome: engine::BringUp,
 ) -> Result<BringUp, RunnerError> {
     match &outcome.applied {
-        Applied::HeldByRuns(holders) => eprintln!(
-            "[warn] environment `{}` is held by {}; the edit applies on the next up. The runs using it stay attached",
-            policy.name,
-            holders
-                .iter()
-                .map(|run| format!("run {run}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Applied::HeldByRuns(holders) => {
+            bringup_counts::bump(bringup_counts::Count::HeldWarning);
+            eprintln!(
+                "[warn] environment `{}` is held by {}; the edit applies on the next up. The runs using it stay attached",
+                policy.name,
+                holders
+                    .iter()
+                    .map(|run| format!("run {run}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
         Applied::ReconciledUnreadableHolders(reason) => eprintln!(
             "[warn] environment `{}` holder list could not be read ({reason}); the edit was applied without checking for runs that hold it",
             policy.name
@@ -1100,6 +1105,27 @@ fn stop_idle(
         barge_lifecycle::return_torn_down_stack(&policy.profile, &policy.project_name);
         Ok(())
     })
+}
+
+/// Whether every run in `runs` is attached to the environment's active record.
+///
+/// A session's run id is minted for one command, so its presence in the record
+/// proves that an activation of this command published the generation and
+/// attached the session (`environment::activate` does both in one run). An
+/// empty set proves nothing.
+pub(in crate::runner) fn runs_attached(policy: &EffectiveContainerPolicy, runs: &[RunId]) -> bool {
+    if runs.is_empty() {
+        return false;
+    }
+    let Some(record) = record(policy) else {
+        return false;
+    };
+    record.active()
+        && matches!(
+            record.holders,
+            Observed::Verified(ref holders, _)
+                if runs.iter().all(|run| holders.iter().any(|holder| holder.run == *run))
+        )
 }
 
 /// The notice for a stack a command started and holds.

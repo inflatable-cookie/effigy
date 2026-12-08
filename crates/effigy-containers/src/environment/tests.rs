@@ -1249,9 +1249,9 @@ fn bring_ups_after_inactive_states_reconcile_and_settle() {
     assert_store_sound(&ctx2);
 
     // Phase 3: one live step per transition names the gate it waits for and
-    // each reconcile phase, and the run ends with its own settlement line.
-    // The frame text itself is proven by `environment::reconcile::tests`;
-    // this pins the finish lines a piped run sees.
+    // each reconcile phase. A successful transition clears its step, so a
+    // piped run sees no finish line for it (effigy#1246). The frame text itself
+    // is proven by `environment::reconcile::tests`.
     let home3 = home();
     let root3 = root(home3.path());
     let ctx3 = EnvContext::new(&root3, CancelToken::default()).unwrap();
@@ -1268,15 +1268,9 @@ fn bring_ups_after_inactive_states_reconcile_and_settle() {
         )
     });
     assert_eq!(applied.unwrap(), Applied::Reconciled);
-    // Two runs, so the apply run and the activation each end with their own
-    // settlement, and an admission contributes no separate line.
-    assert_eq!(
-        lines,
-        vec![
-            "✓ environment `stack` settled".to_owned(),
-            "✓ environment `stack` settled".to_owned(),
-        ]
-    );
+    // The apply run and the activation settle without a line each: an internal
+    // transition does not repeat `settled` for the command that runs it.
+    assert!(lines.is_empty(), "{lines:?}");
 }
 
 /// A stop is one line: the transition owns the step, and the backend effect's
@@ -1317,10 +1311,9 @@ fn a_stop_is_one_step_with_moving_sub_steps() {
         &["stopping web · 8s", "removing web · 8s"],
         "the effect's reports move the transition's own line"
     );
-    assert_eq!(
-        lines,
-        vec!["✓ environment `stack` settled".to_owned()],
-        "one step, not nested steps: {lines:?}"
+    assert!(
+        lines.is_empty(),
+        "a successful stop clears its one step: {lines:?}"
     );
 }
 

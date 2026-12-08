@@ -268,6 +268,7 @@ fn running_workspace_prepare_pty_helper() {
         &policy,
         Some("web"),
         start,
+        false,
     ) {
         Ok(()) => println!("the running stack delivered its required secret"),
         Err(error) => {

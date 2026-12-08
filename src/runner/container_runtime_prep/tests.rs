@@ -1248,6 +1248,7 @@ fn exec_prep_ensures_the_docker_backend_without_invoking_colima() {
             holders: &[],
             reconcile_shared_services: false,
         },
+        false,
     )
     .expect_err("the fixture declares no exec target");
 

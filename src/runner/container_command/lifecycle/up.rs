@@ -160,6 +160,17 @@ fn run_container_up_inner(
         let observation = std::cell::Cell::new(None);
         let compose_steps =
             std::cell::RefCell::new(ComposeSteps::new(plan.policy.project_name.clone()));
+        // The readiness the detached-mount repair measured on this bring-up,
+        // so a clean bring-up waits for readiness once (effigy#1246).
+        let measured_readiness = MeasuredReadiness::default();
+        // Readiness phases reach the managed waits from the first wait the repair
+        // runs, so a clean bring-up and a repaired one publish the same progress.
+        let mut observe_phase = |state: &effigy_core::managed_waits::EntryState| {
+            crate::runner::bringup_counts::bump(
+                crate::runner::bringup_counts::Count::PhaseObserved,
+            );
+            host_waits.observe_environment_phase(state, std::time::Instant::now());
+        };
         // The Compose apply runs under this reconcile run's own retained
         // custody: a value-bearing VM launch is spawned by the Env Run that
         // holds `Gate(Env)`, never by a direct child (effigy#1003).
@@ -231,7 +242,7 @@ fn run_container_up_inner(
                 let repair = if has_named_volumes {
                     verify_and_repair_detached_mounts(
                         || {
-                            wait_for_container_ready(
+                            let health = wait_for_container_ready(
                                 &plan.policy,
                                 Some(&plan.stop_flag),
                                 observation
@@ -244,8 +255,9 @@ fn run_container_up_inner(
                                             readiness::ObservationBudget::HealthTimeout
                                         }
                                     }),
-                                None,
+                                Some(&mut observe_phase),
                             )?;
+                            measured_readiness.record(health);
                             crate::runner::container_runtime_prep::ensure_primary_service_binding(
                                 repo_root,
                                 &plan.policy,
@@ -257,6 +269,8 @@ fn run_container_up_inner(
                         },
                         |mounts| {
                             crate::runner::environment::ensure_mount_repair_unheld(&plan.policy)?;
+                            // The recreate replaces the containers that readiness measured.
+                            measured_readiness.forget();
                             eprintln!("[info] detached named-volume mount(s) {}; recreating service `{}` to reattach them while preserving named volumes", mounts.join(", "), plan.policy.primary_service);
                             let recreate_request = ComposeUpRequest {
                                 detached: true,
@@ -346,24 +360,25 @@ fn run_container_up_inner(
         }
 
         operation.stage = Some("readiness");
-        let mut observe_phase = |state: &effigy_core::managed_waits::EntryState| {
-            host_waits.observe_environment_phase(state, std::time::Instant::now());
-        };
-        let health = wait_for_container_ready(
-            &plan.policy,
-            Some(&plan.stop_flag),
-            observation
-                .get()
-                .map(readiness::ObservationBudget::Until)
-                .unwrap_or_else(|| {
-                    if unbounded_test_observation_budget() {
-                        readiness::ObservationBudget::Unbounded
-                    } else {
-                        readiness::ObservationBudget::HealthTimeout
-                    }
-                }),
-            Some(&mut observe_phase),
-        )?;
+        // A clean bring-up measured readiness during the repair above; a
+        // detached-mount recreate forgot it, and then readiness runs again.
+        let health = measured_readiness.settle(|| {
+            wait_for_container_ready(
+                &plan.policy,
+                Some(&plan.stop_flag),
+                observation
+                    .get()
+                    .map(readiness::ObservationBudget::Until)
+                    .unwrap_or_else(|| {
+                        if unbounded_test_observation_budget() {
+                            readiness::ObservationBudget::Unbounded
+                        } else {
+                            readiness::ObservationBudget::HealthTimeout
+                        }
+                    }),
+                Some(&mut observe_phase),
+            )
+        })?;
         host_waits.environment_ready(std::time::Instant::now());
         if container_up_stop_requested(&plan) {
             return render_container_up_interrupted(repo_root, &plan);
@@ -691,6 +706,30 @@ pub(super) fn complete_container_up_runtime_integrations(
 /// own bounded command budget. Bounded-refusal proofs use their own budgets.
 fn unbounded_test_observation_budget() -> bool {
     std::env::var_os("EFFIGY_TEST_CONTAINER_UP_UNBOUNDED_OBSERVATIONS").is_some()
+}
+
+/// The readiness one bring-up's repair measured last, or nothing once a
+/// recreate has replaced the containers it measured.
+#[derive(Default)]
+pub(super) struct MeasuredReadiness<T>(std::cell::RefCell<Option<T>>);
+
+impl<T> MeasuredReadiness<T> {
+    pub(super) fn record(&self, value: T) {
+        *self.0.borrow_mut() = Some(value);
+    }
+
+    pub(super) fn forget(&self) {
+        self.0.borrow_mut().take();
+    }
+
+    /// The measured value, or `wait`'s own when nothing was measured since the
+    /// last recreate.
+    pub(super) fn settle<E>(self, wait: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        match self.0.into_inner() {
+            Some(value) => Ok(value),
+            None => wait(),
+        }
+    }
 }
 
 /// One activation may recreate the primary service at most once.
