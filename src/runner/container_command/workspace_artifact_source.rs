@@ -1576,9 +1576,9 @@ mod working_tree_tests {
         );
 
         let mount_root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(mount_root.path()).unwrap();
+        let mount_root_path = mount_root.path().canonicalize().unwrap();
         let policy = staging_policy(repo.path());
-        let plan = stage_plan(mount_root.path(), &policy.project_name);
+        let plan = stage_plan(&mount_root_path, &policy.project_name);
 
         stage(repo.path(), &policy, &plan).unwrap();
 
