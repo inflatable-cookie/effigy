@@ -1987,3 +1987,197 @@ fn run_acknowledge_reports_skipped_pending_interpolation_and_distinguishes_termi
         "{terminal_err}"
     );
 }
+
+/// A signalled foreground stop whose custody gate is still held past the wait
+/// window must say the signal was delivered and point at `run status` — never
+/// that the run is unaffected or that no signal was sent (effigy#1259). Both
+/// the parked-snapshot and the snapshot-free shapes keep the existing unknown
+/// JSON payload fields.
+#[test]
+fn signalled_foreground_pending_custody_names_the_signal_and_the_status_recheck() {
+    let directory = tempfile::tempdir().expect("checkout");
+    let target = target(directory.path(), "signalled-pending");
+    let memory = TaskRun::begin_foreground(TaskRunRequest {
+        target: &target,
+        lock_wait_ms: 0,
+        custody: false,
+        scratch: false,
+        managed_run_token: None,
+        args: &[],
+        key: None,
+        admission: None,
+        cwd: None,
+    })
+    .expect("foreground admitted");
+    let id = memory.id();
+    let record = found(directory.path(), id).expect("the held run is readable");
+    assert_eq!(record.view.state, "running");
+
+    let wait = Duration::from_millis(50);
+    let error = signalled_pending_custody(
+        &record,
+        wait,
+        "the verified foreground owner was signalled but custody has not released its gate",
+    );
+    let RunnerError::RunControl {
+        code,
+        detail,
+        details_json,
+    } = error
+    else {
+        panic!("expected run-control unknown, got {error:?}");
+    };
+    assert_eq!(code, 1);
+    assert!(
+        detail.contains("stop signal was delivered to the verified foreground owner"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("custody has not released its gate within 50 ms"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(&format!("effigy run status {id}")),
+        "{detail}"
+    );
+    assert!(!detail.contains("unaffected"), "{detail}");
+    assert!(!detail.contains("No signal was sent"), "{detail}");
+    let envelope: serde_json::Value = serde_json::from_str(&details_json).expect("envelope");
+    assert_eq!(envelope["schema"], "effigy.run.v1");
+    assert_eq!(envelope["schema_version"], 1);
+    assert_eq!(envelope["selector"], id.to_string());
+    assert_eq!(envelope["state"], "unknown");
+    assert!(
+        envelope["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("signalled")),
+        "{envelope}"
+    );
+    assert!(envelope.get("holder").is_none(), "{envelope}");
+    let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// The parked-snapshot shape of the signalled-pending-custody error still
+/// names the holder and the release command alongside the delivered signal
+/// (effigy#1259).
+#[test]
+fn signalled_foreground_pending_custody_names_a_parked_holder() {
+    let directory = tempfile::tempdir().expect("checkout");
+    let target = target(directory.path(), "signalled-parked");
+    let memory = TaskRun::begin_foreground(TaskRunRequest {
+        target: &target,
+        lock_wait_ms: 0,
+        custody: false,
+        scratch: false,
+        managed_run_token: None,
+        args: &[],
+        key: None,
+        admission: None,
+        cwd: None,
+    })
+    .expect("foreground admitted");
+    let id = memory.id();
+    write_parked_snapshot(
+        directory.path(),
+        &id.to_string(),
+        "signalled-parked",
+        Vec::new(),
+    );
+    let record = found(directory.path(), id).expect("the held run is readable");
+
+    let error = signalled_pending_custody(
+        &record,
+        Duration::from_millis(50),
+        "the verified foreground owner was signalled but custody has not released its gate",
+    );
+    let RunnerError::RunControl {
+        code,
+        detail,
+        details_json,
+    } = error
+    else {
+        panic!("expected run-control unknown, got {error:?}");
+    };
+    assert_eq!(code, 1);
+    assert!(
+        detail.contains("stop signal was delivered to the verified foreground owner"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(&format!("effigy run status {id}")),
+        "{detail}"
+    );
+    assert!(detail.contains("sentinel pid"), "{detail}");
+    assert!(
+        detail.contains(&format!("effigy run release {id}")),
+        "{detail}"
+    );
+    assert!(!detail.contains("unaffected"), "{detail}");
+    assert!(!detail.contains("No signal was sent"), "{detail}");
+    let envelope: serde_json::Value = serde_json::from_str(&details_json).expect("envelope");
+    assert_eq!(envelope["schema"], "effigy.run.v1");
+    assert_eq!(envelope["schema_version"], 1);
+    assert_eq!(envelope["selector"], id.to_string());
+    assert_eq!(envelope["state"], "unknown");
+    assert!(
+        envelope["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("signalled")),
+        "{envelope}"
+    );
+    assert!(
+        envelope["holder"]["sentinel_pid"].as_u64().is_some(),
+        "{envelope}"
+    );
+    assert!(
+        envelope["release_command"]
+            .as_str()
+            .is_some_and(|command| command.contains(&id.to_string())),
+        "{envelope}"
+    );
+    let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// The un-signalled paths keep their existing wording: `unknown` still says
+/// the run itself is unaffected, and `parked_or_unknown` with a snapshot
+/// still says no signal was sent (effigy#1259).
+#[test]
+fn unsignalled_unknown_paths_keep_their_existing_wording() {
+    let unaffected = unknown("run-9", "the store was busy");
+    let RunnerError::RunControl { detail, .. } = unaffected else {
+        panic!("expected run-control unknown");
+    };
+    assert!(detail.contains("The run itself is unaffected"), "{detail}");
+
+    let directory = tempfile::tempdir().expect("checkout");
+    let target = target(directory.path(), "unsignalled-parked");
+    let memory = TaskRun::begin_foreground(TaskRunRequest {
+        target: &target,
+        lock_wait_ms: 0,
+        custody: false,
+        scratch: false,
+        managed_run_token: None,
+        args: &[],
+        key: None,
+        admission: None,
+        cwd: None,
+    })
+    .expect("foreground admitted");
+    let id = memory.id();
+    write_parked_snapshot(
+        directory.path(),
+        &id.to_string(),
+        "unsignalled-parked",
+        Vec::new(),
+    );
+    let record = found(directory.path(), id).expect("the held run is readable");
+    let error = parked_or_unknown(&record, "foreground owner is no longer verified");
+    let RunnerError::RunControl { detail, .. } = error else {
+        panic!("expected run-control unknown");
+    };
+    assert!(detail.contains("No signal was sent"), "{detail}");
+    let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
