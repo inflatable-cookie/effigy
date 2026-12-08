@@ -2234,6 +2234,40 @@ fn cli_release_plan_json_mode_rejects_invalid_version_override() {
 }
 
 #[test]
+fn cli_release_run_rejects_invalid_version_override_before_any_run() {
+    let root = temp_workspace("cli-release-run-invalid-version");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
+    )
+    .expect("write cargo manifest");
+    fs::write(
+        root.join("CHANGELOG.md"),
+        "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n### Fixed\n- Run the release with a version\n\n## [0.2.4] - 2026-03-10\n\n### Fixed\n- Prior release\n",
+    )
+    .expect("write changelog");
+    fs::write(
+        root.join("effigy.toml"),
+        "[release]\nchangelog = \"CHANGELOG.md\"\ntag-format = \"release-{version}\"\n",
+    )
+    .expect("write manifest");
+
+    let output = run_json_cli_command(&root, &["release", "run", "--version", "not-a-version"]);
+    let parsed = parse_stdout_json(&output);
+
+    assert!(!output.status.success());
+    assert_eq!(parsed["ok"], false);
+    assert!(parsed["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .contains("invalid `release run --version`"));
+    assert!(
+        !root.join(".effigy").exists(),
+        "a refused flag writes no release state"
+    );
+}
+
+#[test]
 fn cli_release_plan_does_not_run_gates_or_write_state() {
     let root = temp_workspace("cli-release-plan-no-gates");
     fs::write(

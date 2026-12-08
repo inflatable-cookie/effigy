@@ -183,7 +183,7 @@ fn render_command_help_preserves_each_option_panel() {
                 "repo tasks",
                 "effigy release --plan",
                 "effigy release --plan [--repo <PATH>] [--version <SEMVER>] [--json]",
-                "effigy release run [--repo <PATH>] [--to <STAGE>] [--json]",
+                "effigy release run [--repo <PATH>] [--to <STAGE>] [--version <SEMVER>] [--json]",
                 "--to <STAGE>",
                 "--plan",
                 "--version <SEMVER>",

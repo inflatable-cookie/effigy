@@ -783,9 +783,12 @@ pub enum ReleaseSubcommand {
     Plan {
         version_override: Option<String>,
     },
-    /// `effigy release run [--to <stage>]`: one durable Run (054 §3, §5).
+    /// `effigy release run [--to <stage>] [--version <SEMVER>]`: one durable
+    /// Run (054 §3, §5). `--version` cuts the named version instead of the
+    /// changelog-derived one, for a single `semver` identity.
     Run {
         to: Option<String>,
+        version_override: Option<String>,
     },
     /// `effigy release resume <run>`: continue from the last checkpoint.
     ResumeRun {

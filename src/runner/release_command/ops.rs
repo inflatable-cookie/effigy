@@ -3,8 +3,9 @@ use std::path::Path;
 
 use effigy_core::resolver::ResolvedTarget;
 use effigy_release::{
-    collect_release_gate_run, collect_release_status as collect_release_status_via_release,
-    gate_outcome_word, git_head_sha, plan_release_pipeline as plan_release_pipeline_via_release,
+    active_release_version_override, collect_release_gate_run,
+    collect_release_status as collect_release_status_via_release, gate_outcome_word, git_head_sha,
+    plan_release_pipeline_with_version as plan_release_pipeline_with_version_via_release,
     release_home as release_home_via_release, release_receipt_for_run,
     run_release_gates_with_observer, run_release_with_observer, GateExecutionReport, GateObserver,
     GateResult, GitEffects, ReleaseAction, ReleaseGateRun, ReleasePipelinePlan, ReleaseRunOutcome,
@@ -24,7 +25,19 @@ pub(super) fn collect_release_status(
 ) -> Result<ReleaseStatus, RunnerError> {
     // Status resolves the pipeline instead of the shorthand context, so a
     // release with no `semver` identity (contract 054 §4.3) still reports.
-    let plan = plan_release_pipeline_via_release(&resolved.resolved_root)?;
+    // An unfinished Run planned with its recorded `--version`; status reports
+    // that candidate, not the changelog's suggestion. Status is a diagnostic,
+    // so an unavailable home or unreadable record leaves the override unknown
+    // here, and the status payload reports that state itself.
+    let version_override = release_home_via_release().ok().and_then(|home| {
+        active_release_version_override(&home, &resolved.resolved_root)
+            .ok()
+            .flatten()
+    });
+    let plan = plan_release_pipeline_with_version_via_release(
+        &resolved.resolved_root,
+        version_override.as_ref(),
+    )?;
     if check_gates && !plan.gates.is_empty() {
         emit_release_progress_line("checking release gates for status");
     }
@@ -44,71 +57,10 @@ pub(super) fn collect_release_plan(
     resolved: &ResolvedTarget,
     version_override: Option<semver::Version>,
 ) -> Result<ReleasePipelinePlan, RunnerError> {
-    let mut plan = plan_release_pipeline_via_release(&resolved.resolved_root)?;
-    if let Some(version) = version_override {
-        apply_release_plan_version_override(&mut plan, &version)?;
-    }
-    Ok(plan)
-}
-
-/// Apply `release --plan --version` to the single `semver` identity.
-///
-/// The override is the successor of `release simulate --version`: it reports
-/// what the pipeline would resolve to, and writes nothing. A release with more
-/// than one `semver` identity refuses it, because one flag cannot say which
-/// identity it means.
-fn apply_release_plan_version_override(
-    plan: &mut ReleasePipelinePlan,
-    version: &semver::Version,
-) -> Result<(), RunnerError> {
-    let semver_identities = plan
-        .identities
-        .iter()
-        .enumerate()
-        .filter(|(_, identity)| identity.kind == effigy_release::IdentityKind::Semver)
-        .map(|(index, identity)| (index, identity.name.clone()))
-        .collect::<Vec<_>>();
-    let [(index, name)] = semver_identities.as_slice() else {
-        return Err(RunnerError::task_invocation(format!(
-            "`release --plan --version` needs exactly one `semver` identity; this release declares {} ({})",
-            semver_identities.len(),
-            semver_identities
-                .iter()
-                .map(|(_, name)| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    };
-    let name = name.clone();
-    let identity = &mut plan.identities[*index];
-    let Some(current) = identity.current_version.clone() else {
-        return Err(RunnerError::task_invocation(format!(
-            "`release --plan --version` needs a changelog-derived next version for identity `{name}`"
-        )));
-    };
-    // `== current` stays legal only when the plan already resolves to it: that
-    // is the `initial-tag-current-version` release with no changelog history.
-    let permits_current = identity.next_version.as_ref() == Some(&current);
-    if version < &current || (version == &current && !permits_current) {
-        return Err(RunnerError::task_invocation(format!(
-            "invalid `release --plan --version`: {version} must be greater than current version {current}"
-        )));
-    }
-    if plan
-        .existing_changelog_versions
-        .iter()
-        .any(|existing| existing == &version.to_string())
-    {
-        return Err(RunnerError::task_invocation(format!(
-            "invalid `release --plan --version`: the changelog already contains release version {version}"
-        )));
-    }
-    identity.tag = identity
-        .tag_format
-        .as_deref()
-        .map(|format| effigy_release::format_release_tag(format, version));
-    identity.next_version = Some(version.clone());
-    Ok(())
+    Ok(plan_release_pipeline_with_version_via_release(
+        &resolved.resolved_root,
+        version_override.as_ref(),
+    )?)
 }
 
 /// Run, resume or approve a release Run (contract 054 §3, §5).
@@ -116,6 +68,7 @@ pub(super) fn release_run_action(
     resolved: &ResolvedTarget,
     action: ReleaseAction,
     to: Option<ReleaseStage>,
+    version_override: Option<semver::Version>,
 ) -> Result<ReleaseRunOutcome, RunnerError> {
     let home = release_home_via_release()?;
     let progress = ProgressSource::new(
@@ -128,6 +81,7 @@ pub(super) fn release_run_action(
         home,
         action,
         to,
+        version_override,
     };
     let mut effects = GitEffects::new(&resolved.resolved_root);
     let mut observer = ReleaseRunSteps {

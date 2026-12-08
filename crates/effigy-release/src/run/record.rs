@@ -275,6 +275,10 @@ pub struct ReleaseRecord {
     /// The prepared commit: the candidate's source (contract 054 §2).
     pub candidate_commit: Option<String>,
     pub identities: Vec<RecordIdentity>,
+    /// The `--version` the Run started with. Every continuation plans with it,
+    /// so a resumed Run re-derives the candidate versions it froze at validate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_override: Option<String>,
     pub artifacts: Vec<RecordArtifact>,
     pub gates: Vec<RecordGate>,
     pub targets: Vec<RecordTarget>,
@@ -304,6 +308,7 @@ impl ReleaseRecord {
             source_commit: None,
             candidate_commit: None,
             identities: Vec::new(),
+            version_override: None,
             artifacts: Vec::new(),
             gates: Vec::new(),
             targets: Vec::new(),

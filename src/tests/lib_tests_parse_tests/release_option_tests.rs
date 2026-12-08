@@ -42,9 +42,51 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
             Command::Release(ReleaseArgs {
                 subcommand: ReleaseSubcommand::Run {
                     to: Some("certify".to_owned()),
+                    version_override: None,
                 },
                 repo_override: Some(PathBuf::from("/tmp/repo")),
                 output_json: true,
+            }),
+        ),
+        (
+            &["release", "run", "--version", "0.12.0"],
+            Command::Release(ReleaseArgs {
+                subcommand: ReleaseSubcommand::Run {
+                    to: None,
+                    version_override: Some("0.12.0".to_owned()),
+                },
+                repo_override: None,
+                output_json: false,
+            }),
+        ),
+        (
+            &[
+                "release",
+                "run",
+                "--to",
+                "prepare",
+                "--version",
+                "0.12.0",
+                "--json",
+            ],
+            Command::Release(ReleaseArgs {
+                subcommand: ReleaseSubcommand::Run {
+                    to: Some("prepare".to_owned()),
+                    version_override: Some("0.12.0".to_owned()),
+                },
+                repo_override: None,
+                output_json: true,
+            }),
+        ),
+        (
+            &["release", "run", "--version", "0.18.0", "--to", "certify"],
+            Command::Release(ReleaseArgs {
+                subcommand: ReleaseSubcommand::Run {
+                    to: Some("certify".to_owned()),
+                    version_override: Some("0.18.0".to_owned()),
+                },
+                repo_override: None,
+                output_json: false,
             }),
         ),
         (
