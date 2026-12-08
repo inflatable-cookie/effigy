@@ -359,14 +359,10 @@ fn run_release_with_budget(
     // that will perform the work. A waiter never acts on a predecessor's
     // checkpoint or clears its candidate before admission.
     let prepared = (|| {
-        let plan = plan_release_pipeline_with_version(
-            &request.repo_root,
-            request.version_override.as_ref(),
-        )?;
         let checkpoint = session.read_checkpoint()?;
         let existing = state.read_record()?;
-        // An unfinished Run keeps its frozen candidate, so a `--version` it
-        // would ignore is refused rather than silently dropped.
+        // A second `--version` would be dropped by the unfinished Run it
+        // cannot change, so it is refused rather than ignored.
         if let (Some(version), Some(record)) = (&request.version_override, &existing) {
             if matches!(request.action, ReleaseAction::Run)
                 && record.status != ReleaseRunStatus::Complete
@@ -384,6 +380,16 @@ fn run_release_with_budget(
                 )));
             }
         }
+        // An unfinished Run plans with the version it recorded, so a resume
+        // re-derives the candidate versions it froze at validate.
+        let version_override = match &existing {
+            Some(record) if record.status != ReleaseRunStatus::Complete => {
+                recorded_version_override(record)?
+            }
+            _ => request.version_override.clone(),
+        };
+        let plan =
+            plan_release_pipeline_with_version(&request.repo_root, version_override.as_ref())?;
         // A crash between the record and receipt writes leaves receipt.json one
         // checkpoint behind. Opening the Run rewrites it from the record, so the
         // file catches up before any stage runs.
@@ -555,6 +561,45 @@ enum Continuation {
     Nothing(ReleaseRecord),
 }
 
+/// A record for a Run that starts now, carrying the `--version` it was given.
+fn fresh_record(request: &ReleaseRunRequest) -> ReleaseRecord {
+    let mut record = ReleaseRecord::new("", &request.repo_root, &now());
+    record.version_override = request.version_override.as_ref().map(ToString::to_string);
+    record
+}
+
+/// The `--version` a record was started with, parsed back to a version.
+fn recorded_version_override(
+    record: &ReleaseRecord,
+) -> Result<Option<semver::Version>, ReleaseError> {
+    record
+        .version_override
+        .as_deref()
+        .map(|text| {
+            semver::Version::parse(text).map_err(|error| {
+                ReleaseError::TaskInvocation(format!(
+                    "release Run {} records an unreadable `--version` `{text}`: {error}",
+                    record.release_id
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// The `--version` an unfinished release Run planned with, so `release status`
+/// reports the candidate that Run will publish. `None` when no Run is unfinished.
+pub fn active_release_version_override(
+    home: &Path,
+    repo_root: &Path,
+) -> Result<Option<semver::Version>, ReleaseError> {
+    match read_release_record(home, repo_root)? {
+        Some(record) if record.status != ReleaseRunStatus::Complete => {
+            recorded_version_override(&record)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Decide the record to continue and the first stage to execute.
 fn continue_record(
     request: &ReleaseRunRequest,
@@ -597,7 +642,7 @@ fn continue_record(
             )));
         }
         return Ok(Continuation::RunFrom(
-            ReleaseRecord::new("", &request.repo_root, &now()),
+            fresh_record(request),
             ReleaseStage::Validate,
         ));
     };
@@ -621,7 +666,7 @@ fn continue_record(
         ReleaseAction::Run => {
             if record.status == ReleaseRunStatus::Complete {
                 return Ok(Continuation::RunFrom(
-                    ReleaseRecord::new("", &request.repo_root, &now()),
+                    fresh_record(request),
                     ReleaseStage::Validate,
                 ));
             }
@@ -1150,7 +1195,46 @@ impl<'a, 's> Runner<'a, 's> {
     }
 
     fn prepare_mutations(&mut self) -> Result<Vec<FileMutationPlan>, ReleaseError> {
-        plan_prepare_mutations(self.plan)
+        let mutations = plan_prepare_mutations(self.plan)?;
+        self.check_frozen_identities()?;
+        Ok(mutations)
+    }
+
+    /// Re-planning must still resolve the identities validate froze. A
+    /// continuation whose plan has moved refuses before any file is written.
+    fn check_frozen_identities(&self) -> Result<(), ReleaseError> {
+        for recorded in self
+            .record
+            .identities
+            .iter()
+            .filter(|identity| identity.kind == IdentityKind::Semver.label())
+        {
+            let planned = self
+                .plan
+                .identities
+                .iter()
+                .find(|identity| identity.name == recorded.name);
+            let planned_version = planned
+                .and_then(|identity| identity.next_version.as_ref())
+                .map(ToString::to_string);
+            let planned_tag = planned.and_then(|identity| identity.tag.clone());
+            if planned.is_none()
+                || planned_version != recorded.identity
+                || planned_tag != recorded.tag
+            {
+                return Err(ReleaseError::TaskInvocation(format!(
+                    "release Run {} froze identity `{}` at {} (tag {}) at validate, but planning now resolves {} (tag {}); the Run cannot continue from this plan. `effigy release abort {}` discards it, and the next `effigy release run` starts fresh",
+                    self.record.release_id,
+                    recorded.name,
+                    recorded.identity.as_deref().unwrap_or("no version"),
+                    recorded.tag.as_deref().unwrap_or("none"),
+                    planned_version.as_deref().unwrap_or("no version"),
+                    planned_tag.as_deref().unwrap_or("none"),
+                    self.record.release_id,
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn semver_identities(&self) -> Vec<ReleaseIdentityPlan> {

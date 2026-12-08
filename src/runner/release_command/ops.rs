@@ -3,8 +3,8 @@ use std::path::Path;
 
 use effigy_core::resolver::ResolvedTarget;
 use effigy_release::{
-    collect_release_gate_run, collect_release_status as collect_release_status_via_release,
-    gate_outcome_word, git_head_sha, plan_release_pipeline as plan_release_pipeline_via_release,
+    active_release_version_override, collect_release_gate_run,
+    collect_release_status as collect_release_status_via_release, gate_outcome_word, git_head_sha,
     plan_release_pipeline_with_version as plan_release_pipeline_with_version_via_release,
     release_home as release_home_via_release, release_receipt_for_run,
     run_release_gates_with_observer, run_release_with_observer, GateExecutionReport, GateObserver,
@@ -25,7 +25,14 @@ pub(super) fn collect_release_status(
 ) -> Result<ReleaseStatus, RunnerError> {
     // Status resolves the pipeline instead of the shorthand context, so a
     // release with no `semver` identity (contract 054 §4.3) still reports.
-    let plan = plan_release_pipeline_via_release(&resolved.resolved_root)?;
+    // An unfinished Run planned with its recorded `--version`; status reports
+    // that candidate, not the changelog's suggestion.
+    let version_override =
+        active_release_version_override(&release_home_via_release()?, &resolved.resolved_root)?;
+    let plan = plan_release_pipeline_with_version_via_release(
+        &resolved.resolved_root,
+        version_override.as_ref(),
+    )?;
     if check_gates && !plan.gates.is_empty() {
         emit_release_progress_line("checking release gates for status");
     }

@@ -73,6 +73,6 @@ const RELEASE_OPTIONS: &[(&str, &str)] = option_rows![
     "--to <STAGE>" => "Stop the release Run after this stage boundary: validate, pre-gates, prepare, certify, publish, verify or closeout (default closeout)",
     "--published" => "With `release decide`: the unknown `task` target published the candidate",
     "--not-published" => "With `release decide`: the unknown `task` target did not publish the candidate",
-    "--version <SEMVER>" => "Cut this version instead of the changelog-derived one, for `release --plan` and `release run`. The release needs exactly one `semver` identity, and the version must be greater than the current version and absent from CHANGELOG.md",
+    "--version <SEMVER>" => "Cut this version instead of the changelog-derived one, for `release --plan` and `release run`. It applies to the one `semver` identity that no other identity follows; the version must be greater than the current version and absent from CHANGELOG.md. A Run records it, so `release resume` continues under the same version",
     "--yes" => "With `release abort`: confirm the discard. Without it, abort checks its gates and changes nothing",
 ];

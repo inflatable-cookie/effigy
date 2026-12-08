@@ -384,9 +384,11 @@ surface and the choices §4 left open; §12 records the Run.
   such leader refuses it, because one flag cannot say which it means. The
   override moves forward from the current version and cannot reuse a version
   `CHANGELOG.md` already releases; a tag that already exists locally refuses the
-  Run before any write. `run --version` applies when a Run starts: while an
-  unfinished Run exists it is refused, because `release resume` keeps the
-  frozen candidate.
+  Run before any write. A Run records its `--version`, so `release resume`,
+  `approve` and `decide` re-derive the same candidate versions, and `release
+  status` reports them. While an unfinished Run exists, a second `run --version`
+  is refused. Prepare refuses to continue if re-planning no longer resolves the
+  identities validate froze.
 
 ## 12. Implementation record: the Run
 

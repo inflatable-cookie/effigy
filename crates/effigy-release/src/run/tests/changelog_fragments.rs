@@ -481,3 +481,60 @@ fn a_run_version_override_is_refused_while_a_run_is_unfinished() {
         "{error}"
     );
 }
+
+#[test]
+fn a_version_override_is_recorded_and_a_resume_from_before_prepare_cuts_the_same_version() {
+    let fixture = fragment_fixture("frag-version-resume");
+    write(
+        &fixture.root,
+        "gates/certify.sh",
+        "#!/bin/sh\nset -e\ngrep -q 'version = \"0.3.0\"' Cargo.toml\necho certified\n",
+    );
+    commit_all(&fixture.root, "certify 0.3.0");
+    let mut effects = TestEffects::new(&fixture.root);
+    effects.artifact_path = Some("dist/app-0.3.0.tgz".to_owned());
+    let version = semver::Version::parse("0.3.0").expect("version");
+
+    // Stop at validate, before prepare writes anything.
+    let mut stopping = request(&fixture, ReleaseAction::Run, Some(ReleaseStage::Validate));
+    stopping.version_override = Some(version.clone());
+    effects.bind_invocation(&ReleaseAction::Run, Some(ReleaseStage::Validate));
+    let stopped = run_release(&stopping, &mut effects).expect("release invocation");
+    assert_ne!(
+        stopped.record.status,
+        ReleaseRunStatus::Complete,
+        "{:?}",
+        stopped.record.errors
+    );
+    assert_eq!(stopped.record.version_override.as_deref(), Some("0.3.0"));
+    assert_eq!(
+        stopped.record.identities[0].identity.as_deref(),
+        Some("0.3.0")
+    );
+    assert_eq!(stopped.record.identities[0].tag.as_deref(), Some("v0.3.0"));
+    assert_eq!(
+        active_release_version_override(&fixture.home, &fixture.root).expect("active override"),
+        Some(version)
+    );
+
+    // The resume carries no flag, yet cuts the version the Run recorded.
+    let resumed = resume(&fixture, &mut effects);
+
+    assert!(
+        resumed.succeeded(),
+        "resume failed: {:?}",
+        resumed.record.errors
+    );
+    assert_eq!(resumed.record.status, ReleaseRunStatus::Complete);
+    let cargo = std::fs::read_to_string(fixture.root.join("Cargo.toml")).expect("Cargo.toml");
+    assert!(cargo.contains("version = \"0.3.0\""), "{cargo}");
+    let changelog =
+        std::fs::read_to_string(fixture.root.join("CHANGELOG.md")).expect("CHANGELOG.md");
+    assert!(
+        changelog.contains("## [Unreleased]\n\n## [0.3.0] - "),
+        "{changelog}"
+    );
+    let tags = remote_tags(&fixture);
+    assert!(tags.contains_key("v0.3.0"), "{tags:?}");
+    assert!(!tags.contains_key("v0.2.5"), "{tags:?}");
+}

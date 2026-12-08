@@ -1087,14 +1087,21 @@ fn apply_version_override(
         .map(|(index, identity)| (index, identity.name.clone()))
         .collect::<Vec<_>>();
     let [(index, name)] = leaders.as_slice() else {
+        let declared = if leaders.is_empty() {
+            "0".to_owned()
+        } else {
+            format!(
+                "{} ({})",
+                leaders.len(),
+                leaders
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         return Err(ReleaseError::TaskInvocation(format!(
-            "`--version {version}` needs exactly one `semver` identity that does not `follows` another; this release declares {} ({})",
-            leaders.len(),
-            leaders
-                .iter()
-                .map(|(_, name)| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "`--version {version}` needs exactly one `semver` identity that no other identity `follows`; this release declares {declared}"
         )));
     };
     let identity = &mut identities[*index];
@@ -1124,12 +1131,27 @@ fn apply_version_override(
         .as_deref()
         .map(|format| format_release_tag(format, version));
     identity.next_version = Some(version.clone());
+    identity.bump = Some(override_bump(&current, version).to_string());
     identity.files = identity
         .version_source
         .iter()
         .map(|source| source.path.clone())
         .collect();
     Ok(())
+}
+
+/// The bump the override cuts, measured from the current version. It replaces
+/// the changelog's suggestion, so `bump` describes the release being cut.
+fn override_bump(current: &semver::Version, version: &semver::Version) -> BumpKind {
+    if version == current {
+        BumpKind::None
+    } else if version.major != current.major {
+        BumpKind::Major
+    } else if version.minor != current.minor {
+        BumpKind::Minor
+    } else {
+        BumpKind::Patch
+    }
 }
 
 /// A follower takes its leader's resolved version, so the pair moves together.
