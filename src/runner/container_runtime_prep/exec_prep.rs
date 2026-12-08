@@ -33,11 +33,18 @@ use super::validation::validate_policy_runtime;
 /// (effigy#1036). The prompt that used to hide under this apply is what
 /// changed: an optional-only resolution no longer asks for a passphrase, and a
 /// required one asks visibly.
+///
+/// `attached_by_bring_up` is the proof that a bring-up this command just ran
+/// already applied the stack, published the guest and attached `start.holders`
+/// (see `environment::runs_attached`). The apply and the second activation are
+/// then redundant and are skipped; readiness, permission and alias steps still
+/// run. Every other caller passes `false`.
 pub(in crate::runner) fn prepare_container_exec_runtime(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     container_name: Option<&str>,
     start: StartPolicy<'_>,
+    attached_by_bring_up: bool,
 ) -> Result<(), RunnerError> {
     validate_policy_runtime(repo_root, policy)?;
     let (_runtime_started, _colima_bringup_guard) =
@@ -51,6 +58,9 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
     run_runtime_prep_steps(
         || Ok(()),
         || {
+            if attached_by_bring_up {
+                return Ok(());
+            }
             // Task preparation runs the same apply as `container up`: the
             // shared services are started first, the same secrets reach the
             // same Compose args, and Compose recreates only changed services
@@ -62,10 +72,6 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
                 repo_root,
                 policy,
                 start.retention,
-                // The runs this activation attaches are its own: a stack a
-                // `container up` in this activation just started already holds
-                // them, so their presence is not a competing holder (effigy#1246).
-                &crate::runner::environment::attaching_runs(start.holders),
                 |run, effect, deadline| {
                     prepare_runtime_mounts_stage(repo_root, policy).and_then(|()| run_task_apply(
                         repo_root,
@@ -174,11 +180,17 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
         },
         |binding| reconcile_runtime_aliases_stage(repo_root, policy, &binding),
     )?;
-    if let Some(bring_up) = bring_up {
-        crate::runner::environment::activate(&bring_up, policy, start.holders)?;
-    } else {
+    match bring_up {
+        Some(bring_up) => {
+            crate::runner::environment::activate(&bring_up, policy, start.holders)?;
+        }
+        // The bring-up's activation already published the guest and attached
+        // these runs, so a second activation would repeat both.
+        None if attached_by_bring_up => {}
         // Reusing an already-running stack still prepares through Gate(Env).
-        crate::runner::workspace_command::publish_workspace_guest(repo_root, policy)?;
+        None => {
+            crate::runner::workspace_command::publish_workspace_guest(repo_root, policy)?;
+        }
     }
     Ok(())
 }

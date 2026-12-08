@@ -193,6 +193,7 @@ pub(super) fn publish_workspace_guest_in(
     run: &mut effigy_containers::environment::EnvRun<'_>,
     artifact: Option<&HostWorkspaceArtifact>,
 ) -> Result<Option<PreparedWorkspaceGuest>, RunnerError> {
+    crate::runner::bringup_counts::bump(crate::runner::bringup_counts::Count::Publication);
     if std::env::var_os("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF").is_some() {
         return Ok(None);
     }

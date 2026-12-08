@@ -1,4 +1,5 @@
 mod bootstrap_command;
+mod bringup_counts;
 mod builtin_ports;
 pub(crate) mod bundle_command;
 mod changelog_command;

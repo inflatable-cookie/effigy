@@ -163,6 +163,14 @@ fn run_container_up_inner(
         // The readiness the detached-mount repair measured on this bring-up,
         // so a clean bring-up waits for readiness once (effigy#1246).
         let measured_readiness = MeasuredReadiness::default();
+        // Readiness phases reach the managed waits from the first wait the repair
+        // runs, so a clean bring-up and a repaired one publish the same progress.
+        let mut observe_phase = |state: &effigy_core::managed_waits::EntryState| {
+            crate::runner::bringup_counts::bump(
+                crate::runner::bringup_counts::Count::PhaseObserved,
+            );
+            host_waits.observe_environment_phase(state, std::time::Instant::now());
+        };
         // The Compose apply runs under this reconcile run's own retained
         // custody: a value-bearing VM launch is spawned by the Env Run that
         // holds `Gate(Env)`, never by a direct child (effigy#1003).
@@ -170,7 +178,6 @@ fn run_container_up_inner(
             repo_root,
             &plan.policy,
             retention,
-            &environment::attaching_runs(holders),
             |run, effect, deadline| {
                 if let Err(error) =
                     crate::runner::container_command::secret_env::stage_container_secret_runtime(
@@ -248,7 +255,7 @@ fn run_container_up_inner(
                                             readiness::ObservationBudget::HealthTimeout
                                         }
                                     }),
-                                None,
+                                Some(&mut observe_phase),
                             )?;
                             measured_readiness.record(health);
                             crate::runner::container_runtime_prep::ensure_primary_service_binding(
@@ -353,9 +360,6 @@ fn run_container_up_inner(
         }
 
         operation.stage = Some("readiness");
-        let mut observe_phase = |state: &effigy_core::managed_waits::EntryState| {
-            host_waits.observe_environment_phase(state, std::time::Instant::now());
-        };
         // A clean bring-up measured readiness during the repair above; a
         // detached-mount recreate forgot it, and then readiness runs again.
         let health = measured_readiness.settle(|| {

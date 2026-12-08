@@ -29,6 +29,7 @@ pub(in crate::runner::container_command) fn wait_for_container_ready(
     budget: crate::runner::container_command::readiness::ObservationBudget,
     waits: crate::runner::container_command::readiness::PhaseObserver<'_>,
 ) -> Result<Option<&'static str>, RunnerError> {
+    crate::runner::bringup_counts::bump(crate::runner::bringup_counts::Count::Readiness);
     let readiness = crate::runner::container_command::readiness::await_services_ready(
         &policy.repo_root,
         policy,

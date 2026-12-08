@@ -281,7 +281,7 @@ pub(super) fn effective_workspace_repo_override(
     repo_override.or_else(|| Some(repo_root.to_path_buf()))
 }
 
-pub(super) fn finish_workspace_handoff_after_activation(
+pub(in crate::runner) fn finish_workspace_handoff_after_activation(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     container_name: Option<&str>,

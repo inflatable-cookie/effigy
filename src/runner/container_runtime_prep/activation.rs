@@ -90,11 +90,16 @@ pub(in crate::runner) fn ensure_container_runtime_prepared(
         },
     )?;
 
+    // A stack this command just brought up has already been applied and
+    // attached to these runs by that bring-up: the proof is the attachment,
+    // not the start, because an interrupted bring-up attaches nothing.
+    let attached_by_bring_up = crate::runner::environment::runs_attached(policy, start.holders);
     prepare_container_exec_runtime(
         repo_root,
         policy,
         container_name.or(Some(policy.name.as_str())),
         start,
+        attached_by_bring_up,
     )?;
     Ok(system_was_running)
 }
