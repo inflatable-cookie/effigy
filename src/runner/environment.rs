@@ -316,7 +316,7 @@ pub(in crate::runner) fn reconcile(
         },
     )
     .map_err(error)?;
-    finish_reconcile(policy, &env, outcome)
+    finish_reconcile(policy, &env, outcome, &[])
 }
 
 /// [`reconcile`] for an apply that must spawn under the reconcile run's own
@@ -328,6 +328,7 @@ pub(in crate::runner) fn reconcile_owned(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     retention: Retention,
+    own: &[RunId],
     apply: impl FnOnce(
         &mut effigy_kernel::run::Run<'_>,
         &effigy_kernel::ctx::EffectContext,
@@ -364,7 +365,7 @@ pub(in crate::runner) fn reconcile_owned(
         },
     )
     .map_err(error)?;
-    finish_reconcile(policy, &env, outcome)
+    finish_reconcile(policy, &env, outcome, own)
 }
 
 /// The one `Up` a bring-up's apply describes, shared by both reconcile paths.
@@ -413,21 +414,44 @@ fn prepare_isolated_mount_points(
         })
 }
 
+/// The runs that hold an environment this activation is about to attach
+/// (`holders`), plus the run an activation was asked to attach on its behalf.
+pub(in crate::runner) fn attaching_runs(holders: &[RunId]) -> Vec<RunId> {
+    holders.iter().copied().chain(requested_holder()).collect()
+}
+
+/// The holders that are not among `own`. A run this activation attaches is
+/// not a competing holder: an apply that follows a just-started stack would
+/// otherwise warn that the activation's own session holds the environment.
+pub(in crate::runner) fn foreign_holders(holders: &[RunId], own: &[RunId]) -> Vec<RunId> {
+    holders
+        .iter()
+        .copied()
+        .filter(|holder| !own.contains(holder))
+        .collect()
+}
+
 fn finish_reconcile(
     policy: &EffectiveContainerPolicy,
     env: &EnvRef,
     outcome: engine::BringUp,
+    own: &[RunId],
 ) -> Result<BringUp, RunnerError> {
     match &outcome.applied {
-        Applied::HeldByRuns(holders) => eprintln!(
-            "[warn] environment `{}` is held by {}; the edit applies on the next up. The runs using it stay attached",
-            policy.name,
-            holders
-                .iter()
-                .map(|run| format!("run {run}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Applied::HeldByRuns(holders) => {
+            let foreign = foreign_holders(holders, own);
+            if !foreign.is_empty() {
+                eprintln!(
+                    "[warn] environment `{}` is held by {}; the edit applies on the next up. The runs using it stay attached",
+                    policy.name,
+                    foreign
+                        .iter()
+                        .map(|run| format!("run {run}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
         Applied::ReconciledUnreadableHolders(reason) => eprintln!(
             "[warn] environment `{}` holder list could not be read ({reason}); the edit was applied without checking for runs that hold it",
             policy.name
@@ -535,10 +559,9 @@ pub(in crate::runner) fn activate(
 ) -> Result<(), RunnerError> {
     let ctx = context(&bring_up.repo_root)?;
     let mode = record_mode(&ctx, &bring_up.env);
-    let holders = holders
-        .iter()
-        .chain(requested_holder().iter())
-        .map(|run| (*run, mode))
+    let holders = attaching_runs(holders)
+        .into_iter()
+        .map(|run| (run, mode))
         .collect::<Vec<_>>();
     // The guest artifact is acquired before the activation run opens (§8.9).
     let artifact =
@@ -1124,6 +1147,18 @@ pub(in crate::runner) fn emit_held_notice(container_name: &str) {
 mod tests {
     use super::*;
     use crate::contract_test_support::{lock_test, EnvGuard};
+
+    /// The run this activation attaches is not a competing holder, so its
+    /// presence alone raises no `held by` warning; another run still does.
+    #[test]
+    fn foreign_holders_excludes_the_activations_own_runs() {
+        let own = RunId::new(1, [1; 10]).expect("own run id");
+        let other = RunId::new(2, [2; 10]).expect("other run id");
+        assert!(foreign_holders(&[own], &[own]).is_empty());
+        assert_eq!(foreign_holders(&[own, other], &[own]), vec![other]);
+        assert_eq!(foreign_holders(&[other], &[own]), vec![other]);
+        assert_eq!(foreign_holders(&[other], &[]), vec![other]);
+    }
     use effigy_containers::environment::Retention;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;

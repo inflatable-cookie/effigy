@@ -62,6 +62,10 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
                 repo_root,
                 policy,
                 start.retention,
+                // The runs this activation attaches are its own: a stack a
+                // `container up` in this activation just started already holds
+                // them, so their presence is not a competing holder (effigy#1246).
+                &crate::runner::environment::attaching_runs(start.holders),
                 |run, effect, deadline| {
                     prepare_runtime_mounts_stage(repo_root, policy).and_then(|()| run_task_apply(
                         repo_root,

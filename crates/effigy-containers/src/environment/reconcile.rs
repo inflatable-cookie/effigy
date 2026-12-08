@@ -1449,7 +1449,11 @@ impl<'r> EnvRun<'r> {
         let settled = self.run.settle_recoverable(&cleanup, &mut EnvSettlement);
         let outcome = match settled {
             Ok(outcome) => {
-                self.step.succeed(&format!("environment `{env}` settled"));
+                // A successful transition is internal to the command that runs
+                // it: every activation and apply would otherwise print its own
+                // `settled` line (effigy#1246). Its live step clears, and a
+                // failure still names the environment below.
+                self.step.finish_clear();
                 Ok(outcome)
             }
             Err((error, run)) => {

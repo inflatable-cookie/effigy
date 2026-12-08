@@ -283,14 +283,16 @@ fn publish_workspace_guest_effect(
     .ok_or_else(|| RunnerError::task_invocation("declared workspace publication returned no guest"))
 }
 
-/// Prepare from the resolved policy: the workspace handoff's Prepare path.
+/// The workspace handoff's Prepare path, after its activation. That activation
+/// already published the guest for this generation (its environment apply
+/// activates and publishes), so a second publication pass is not opened here
+/// (effigy#1246). Permissions are checked once more before the shell opens.
 pub(super) fn ensure_workspace_provisioning_ready(
     workspace_repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     container_name: Option<&str>,
     repo_override: Option<PathBuf>,
 ) -> Result<(), RunnerError> {
-    publish_workspace_guest(workspace_repo_root, policy)?;
     ensure_workspace_permissions_ready(workspace_repo_root, policy, container_name, repo_override)
 }
 

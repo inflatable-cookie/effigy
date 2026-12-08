@@ -2088,3 +2088,75 @@ fn detached_named_volume_repair_is_bounded_and_preserves_data() {
         );
     }
 }
+
+/// A clean named-volume bring-up waits for readiness once: the repair's own
+/// measurement is the one readiness it reports. A detached-mount recreate
+/// forgets that measurement, so readiness runs again after the repair.
+#[test]
+fn readiness_is_measured_once_unless_a_recreate_replaces_it() {
+    use super::up::{verify_and_repair_detached_mounts, MeasuredReadiness};
+    use std::cell::Cell;
+
+    let measure = |waits: &Cell<u32>| {
+        waits.set(waits.get() + 1);
+        Ok::<_, RunnerError>(Some("healthy"))
+    };
+
+    // Clean: verify measures readiness, nothing recreates, and the final wait
+    // reuses the measurement.
+    let waits = Cell::new(0);
+    let measured = MeasuredReadiness::default();
+    verify_and_repair_detached_mounts(
+        || {
+            measured.record(measure(&waits)?);
+            Ok(())
+        },
+        |_| panic!("a clean bring-up never recreates"),
+    )
+    .expect("clean repair");
+    let health = measured.settle(|| measure(&waits)).expect("settled");
+    assert_eq!(health, Some("healthy"));
+    assert_eq!(waits.get(), 1, "clean bring-up waits once");
+
+    // Detached: the first measurement is forgotten by the recreate, and the
+    // verify that follows it measures again, so readiness runs twice in all.
+    let waits = Cell::new(0);
+    let recreates = Cell::new(0);
+    let detached = Cell::new(true);
+    let measured = MeasuredReadiness::default();
+    verify_and_repair_detached_mounts(
+        || {
+            measured.record(measure(&waits)?);
+            if detached.replace(false) {
+                return Err(RunnerError::DetachedNamedVolumes {
+                    mounts: vec!["/workspace/node_modules".into()],
+                    detail: "detached from the running container".into(),
+                });
+            }
+            Ok(())
+        },
+        |_| {
+            measured.forget();
+            recreates.set(recreates.get() + 1);
+            Ok(())
+        },
+    )
+    .expect("repaired");
+    let health = measured.settle(|| measure(&waits)).expect("settled");
+    assert_eq!(health, Some("healthy"));
+    assert_eq!(recreates.get(), 1);
+    assert_eq!(
+        waits.get(),
+        2,
+        "a recreate re-runs readiness after the repair"
+    );
+
+    // A recreate that is never followed by a successful verify leaves nothing
+    // to reuse, so the final wait is the only measurement taken after it.
+    let waits = Cell::new(0);
+    let measured: MeasuredReadiness<Option<&str>> = MeasuredReadiness::default();
+    measured.forget();
+    let health = measured.settle(|| measure(&waits)).expect("settled");
+    assert_eq!(health, Some("healthy"));
+    assert_eq!(waits.get(), 1);
+}
