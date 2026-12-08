@@ -66,7 +66,7 @@ verify_workflow() {
   run_url="$5"
 
   if [ "$run_sha" != "$candidate_sha" ]; then
-    echo "release blocked: hosted CI run #$run_id of $workflow is for commit $run_sha, not candidate commit $candidate_sha" >&2
+    echo "release blocked: hosted CI run #$run_id is for commit $run_sha, not candidate commit $candidate_sha (workflow $workflow)" >&2
     return 1
   fi
   if [ "$run_status" != "completed" ]; then
