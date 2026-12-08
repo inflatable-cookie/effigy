@@ -14,7 +14,8 @@ use crate::runner::workspace_client::context::{
 use crate::runner::workspace_command::artifact_acquisition::{
     acquire_linux_workspace_effigy_artifact_with, check_acquired_artifact,
     ensure_local_linux_workspace_effigy_artifact, linux_workspace_artifact_lock_path,
-    prepare_workspace_artifact_with, ArtifactHost, ARTIFACT_LOCK_WAIT,
+    prepare_workspace_artifact_with, ArtifactFileLock, ArtifactHost, ARTIFACT_LOCK_FRAMES,
+    ARTIFACT_LOCK_WAIT,
 };
 use crate::runner::workspace_command::artifact_plan::{
     artifact_plan, ArtifactPlan, LinuxWorkspaceArtifactSource, LinuxWorkspaceTarget,
@@ -972,6 +973,53 @@ fn a_producer_killed_mid_build_publishes_nothing_and_releases_its_lock() {
 }
 
 #[test]
+fn artifact_lock_is_silent_without_contention_and_records_the_holder() {
+    let root = linux_artifact_fixture("lock-uncontended");
+    let path = root.join("artifact.lock");
+    std::fs::write(&path, "pid=999999999\nstale metadata\n").expect("stale metadata");
+    let (lock, lines) = effigy_ui::steps::capture_lines(|| {
+        ArtifactFileLock::acquire(&path, "fixture artifact").expect("acquire lock")
+    });
+    assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("holder metadata"),
+        format!("pid={}\n", std::process::id())
+    );
+    drop(lock);
+}
+
+#[test]
+fn artifact_lock_wait_names_holder_and_clears_on_acquire() {
+    let root = linux_artifact_fixture("lock-contended");
+    let path = root.join("artifact.lock");
+    let holder = ArtifactFileLock::acquire(&path, "fixture artifact").expect("holder lock");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let waiter_path = path.clone();
+    let waiter = std::thread::spawn(move || {
+        ARTIFACT_LOCK_FRAMES.with(|frames| *frames.borrow_mut() = Some(sender));
+        effigy_ui::steps::capture_lines(|| {
+            ArtifactFileLock::acquire(&waiter_path, "fixture artifact")
+                .expect("waiter acquires lock")
+        })
+    });
+    let frame = receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("wait stage observed");
+    assert!(frame.contains("waiting for artifact lock"), "{frame}");
+    assert!(
+        frame.contains(&format!("holder PID {}", std::process::id())),
+        "{frame}"
+    );
+    drop(holder);
+    let (lock, lines) = waiter.join().expect("waiter thread");
+    assert!(
+        lines.is_empty(),
+        "successful wait clears its stage: {lines:?}"
+    );
+    drop(lock);
+}
+
+#[test]
 fn a_waiter_that_gives_up_builds_and_publishes_nothing() {
     let root = linux_artifact_fixture("waiter-gives-up");
     let host = host_at(&root.join(".local-install/bin/effigy"), VERIFIED_BUILD);
@@ -986,6 +1034,7 @@ fn a_waiter_that_gives_up_builds_and_publishes_nothing() {
         .open(&lock_path)
         .expect("holder file");
     holder.try_lock().expect("holder takes the lock");
+    std::fs::write(&lock_path, "pid=12345\n").expect("holder metadata");
     ARTIFACT_LOCK_WAIT.with(|wait| wait.set(Some(std::time::Duration::from_millis(50))));
 
     let error = ensure_local_linux_workspace_effigy_artifact(&host, &root, X86)
@@ -994,6 +1043,12 @@ fn a_waiter_that_gives_up_builds_and_publishes_nothing() {
     drop(holder);
 
     assert!(error.to_string().contains("timed out waiting"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("is still held (holder PID 12345)"),
+        "{error}"
+    );
     assert_eq!(
         build_count(&root),
         0,

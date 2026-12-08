@@ -17,9 +17,11 @@ use crate::runner::command_context::current_working_dir;
 use crate::runner::workspace_client::context::{
     GuestWorkspace, WorkspaceContainerIdentity, HOST_REPREPARE_COMMAND,
 };
-use crate::runner::workspace_command::emit_workspace_info;
+use crate::runner::workspace_command::{emit_workspace_info, WorkspaceOpProgress};
 use crate::runner::RunnerError;
 use effigy_containers::EffectiveContainerPolicy;
+use effigy_ui::steps::ProgressFrame;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 const LINUX_WORKSPACE_ARTIFACT_LOCK_WAIT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(300);
@@ -236,7 +238,7 @@ impl ArtifactFileLock {
                 ))
             })?;
         }
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
@@ -248,26 +250,85 @@ impl ArtifactFileLock {
                 ))
             })?;
         let deadline = std::time::Instant::now() + artifact_lock_wait_timeout();
+        let mut progress: Option<WorkspaceOpProgress> = None;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Self { _held: file }),
-                Err(std::fs::TryLockError::WouldBlock) => {}
+                Ok(()) => {
+                    if let Some(progress) = progress.take() {
+                        progress.finish_clear();
+                    }
+                    file.set_len(0)
+                        .and_then(|()| writeln!(file, "pid={}", std::process::id()))
+                        .map_err(|error| {
+                            RunnerError::task_invocation(format!(
+                                "cannot write holder metadata to lock `{}` for {what}: {error}",
+                                path.display()
+                            ))
+                        })?;
+                    return Ok(Self { _held: file });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let holder = artifact_lock_holder(path);
+                    let wait = artifact_lock_wait_description(path, holder);
+                    let progress = progress
+                        .get_or_insert_with(|| WorkspaceOpProgress::start(false, &wait, false));
+                    progress.update(|_| artifact_lock_wait_frame(&wait));
+                    #[cfg(test)]
+                    ARTIFACT_LOCK_FRAMES.with(|frames| {
+                        if let Some(sender) = frames.borrow().as_ref() {
+                            let _ =
+                                sender.send(progress.frame_at(std::time::Duration::from_secs(3)));
+                        }
+                    });
+                }
                 Err(std::fs::TryLockError::Error(error)) => {
-                    return Err(RunnerError::task_invocation(format!(
+                    let error = RunnerError::task_invocation(format!(
                         "cannot lock `{}` for {what}: {error}",
                         path.display()
-                    )))
+                    ));
+                    if let Some(progress) = progress.take() {
+                        progress.fail_error(&error);
+                    }
+                    return Err(error);
                 }
             }
             if std::time::Instant::now() >= deadline {
-                return Err(RunnerError::task_invocation(format!(
-                    "timed out waiting for another {what} to finish; lock `{}` is still held",
+                let holder = artifact_lock_holder(path)
+                    .map(|pid| format!(" (holder PID {pid})"))
+                    .unwrap_or_default();
+                let error = RunnerError::task_invocation(format!(
+                    "timed out waiting for another {what} to finish; lock `{}` is still held{holder}",
                     path.display()
-                )));
+                ));
+                if let Some(progress) = progress.take() {
+                    progress.fail_error(&error);
+                }
+                return Err(error);
             }
             std::thread::sleep(LINUX_WORKSPACE_ARTIFACT_LOCK_WAIT_POLL_INTERVAL);
         }
     }
+}
+
+fn artifact_lock_holder(path: &Path) -> Option<u32> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    contents.lines().find_map(|line| {
+        line.strip_prefix("pid=")?
+            .parse::<u32>()
+            .ok()
+            .filter(|pid| *pid != 0)
+    })
+}
+
+fn artifact_lock_wait_description(path: &Path, holder: Option<u32>) -> String {
+    let holder = holder
+        .map(|pid| format!(" (holder PID {pid})"))
+        .unwrap_or_default();
+    format!("artifact lock `{}`{holder}", path.display())
+}
+
+fn artifact_lock_wait_frame(wait: &str) -> ProgressFrame {
+    ProgressFrame::new(format!("waiting for {wait}")).waiting_for(wait)
 }
 
 /// How long a waiter blocks on another preparation's lock before it gives up.
@@ -284,6 +345,8 @@ fn artifact_lock_wait_timeout() -> std::time::Duration {
 // Tests shorten the lock wait to exercise the give-up path without sleeping.
 #[cfg(test)]
 thread_local! {
+    pub(super) static ARTIFACT_LOCK_FRAMES: std::cell::RefCell<Option<std::sync::mpsc::Sender<String>>> =
+        const { std::cell::RefCell::new(None) };
     pub(super) static ARTIFACT_LOCK_WAIT: std::cell::Cell<Option<std::time::Duration>> =
         const { std::cell::Cell::new(None) };
 }
