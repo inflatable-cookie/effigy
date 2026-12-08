@@ -36,6 +36,7 @@ use crate::{
 
 const DOCKER_PS_FORMAT: &str = "{{.Names}}\t{{.Status}}\t{{.Ports}}\t{{.Label \"com.docker.compose.project\"}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Label \"com.docker.compose.service\"}}\t{{.Label \"com.docker.compose.oneoff\"}}";
 const DOCKER_STATS_FORMAT: &str = "{{ json . }}";
+/// Minimum floor for Compose shutdown and bound for single-container stop/kill/update operations.
 pub(super) const CONTAINER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPOSE_PS_TIMEOUT: Duration = Duration::from_secs(30);
 /// One bounded retry for the stopped-inclusive project inventory. The read is

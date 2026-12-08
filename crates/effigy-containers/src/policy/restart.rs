@@ -322,6 +322,27 @@ fn update_verified_container(
     )
 }
 
+/// Parse a Compose YAML document and invoke `visit` for each string-keyed
+/// service declared under top-level `services:`.
+pub(crate) fn visit_compose_services(
+    body: &str,
+    mut visit: impl FnMut(&str, &serde_yaml::Value),
+) -> Result<(), serde_yaml::Error> {
+    let document: serde_yaml::Value = serde_yaml::from_str(body)?;
+    let Some(services) = document
+        .get("services")
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Ok(());
+    };
+    for (name, service) in services {
+        if let Some(name) = name.as_str() {
+            visit(name, service);
+        }
+    }
+    Ok(())
+}
+
 /// The services these Compose files define without declaring `restart:`,
 /// merged the way Compose merges them: a policy any file declares wins.
 fn undeclared_services(compose_files: &[PathBuf]) -> Result<BTreeSet<String>, String> {
@@ -330,23 +351,13 @@ fn undeclared_services(compose_files: &[PathBuf]) -> Result<BTreeSet<String>, St
     for file in compose_files {
         let body = std::fs::read_to_string(file)
             .map_err(|error| format!("{}: {error}", file.display()))?;
-        let document: serde_yaml::Value =
-            serde_yaml::from_str(&body).map_err(|error| format!("{}: {error}", file.display()))?;
-        let Some(services) = document
-            .get("services")
-            .and_then(|value| value.as_mapping())
-        else {
-            continue;
-        };
-        for (name, service) in services {
-            let Some(name) = name.as_str() else {
-                continue;
-            };
+        visit_compose_services(&body, |name, service| {
             match service.get("restart") {
                 Some(_) => declared.insert(name.to_owned()),
                 None => defined.insert(name.to_owned()),
             };
-        }
+        })
+        .map_err(|error| format!("{}: {error}", file.display()))?;
     }
     defined.retain(|name| !declared.contains(name));
     Ok(defined)
