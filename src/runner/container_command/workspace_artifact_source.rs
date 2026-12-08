@@ -667,7 +667,7 @@ fn authorized_from(closure: WorkspaceClosure) -> AuthorizedSource {
     }
 }
 
-fn workspace_closure(caller: &Path, mode: ClosureMode) -> Result<WorkspaceClosure, RunnerError> {
+fn workspace_closure(caller: &Path, closure: ClosureMode) -> Result<WorkspaceClosure, RunnerError> {
     let output = effigy_core::git_exec::run_git_output(
         Some(caller),
         &["ls-files", "-s", "-z"],
@@ -732,6 +732,13 @@ fn workspace_closure(caller: &Path, mode: ClosureMode) -> Result<WorkspaceClosur
                 path.display()
             )));
         }
+        // A general remote task's cap bounds its whole working-tree closure, so
+        // tracked bytes decide it here, whether or not any untracked file is
+        // added (effigy#1244). The release artifact closure keeps its own check
+        // in `stage`, after the closure is known.
+        if closure == ClosureMode::WorkingTree {
+            working_tree_cap(bytes_total + metadata.len())?;
+        }
         let bytes = std::fs::read(&path).map_err(|error| {
             refusal(format!(
                 "tracked source `{}` is unreadable: {error}",
@@ -748,7 +755,7 @@ fn workspace_closure(caller: &Path, mode: ClosureMode) -> Result<WorkspaceClosur
             },
         );
     }
-    if mode == ClosureMode::WorkingTree {
+    if closure == ClosureMode::WorkingTree {
         add_untracked_files(caller, &mut files, &mut bytes_total)?;
     }
     let head = effigy_core::git_exec::run_git_output(
@@ -813,6 +820,17 @@ fn untracked_path_excluded(relative: &str) -> bool {
     name == ".env" || name.starts_with(".env.") || name.ends_with(".env")
 }
 
+/// The declared staged-source cap bounds a general remote task's whole
+/// working-tree closure: the tracked bytes and every untracked file it adds.
+fn working_tree_cap(bytes: u64) -> Result<(), RunnerError> {
+    if bytes > STAGED_SOURCE_CAP_BYTES {
+        return Err(refusal(format!(
+            "this checkout's working-tree source closure is {bytes} bytes, above the declared {STAGED_SOURCE_CAP_BYTES}-byte staged-source cap; nothing is sent"
+        )));
+    }
+    Ok(())
+}
+
 /// Extend the closure with this checkout's untracked, non-ignored files, so a
 /// newly written source file reaches a general remote task the way it reaches
 /// local execution (effigy#1244).
@@ -848,11 +866,17 @@ fn add_untracked_files(
         let Ok(relative) = std::str::from_utf8(record) else {
             continue;
         };
-        let relative = relative.replace('\\', "/");
-        if relative.is_empty() || untracked_path_excluded(&relative) {
+        // The listed path is opened exactly as Git named it. On Unix a file name
+        // may contain a literal backslash, and rewriting it (or any other part
+        // of it) would open a different path than Git listed: with `private/`
+        // ignored, the literal untracked `private\data.txt` would read the
+        // ignored `private/data.txt` and send its contents to the machine. A key
+        // the tracked closure already names stays that closure's own entry.
+        if relative.is_empty() || untracked_path_excluded(relative) || files.contains_key(relative)
+        {
             continue;
         }
-        let path = caller.join(&relative);
+        let path = caller.join(relative);
         let metadata = match std::fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             // A path the working tree no longer carries is not source.
@@ -869,11 +893,8 @@ fn add_untracked_files(
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             continue;
         }
-        if *bytes_total + metadata.len() > STAGED_SOURCE_CAP_BYTES {
-            return Err(refusal(format!(
-                "this checkout's working-tree source closure is above the declared {STAGED_SOURCE_CAP_BYTES}-byte staged-source cap; it is refused before any file is read or sent"
-            )));
-        }
+        // Refuse from the file's own size, before it is read or hashed.
+        working_tree_cap(*bytes_total + metadata.len())?;
         let bytes = std::fs::read(&path).map_err(|error| {
             refusal(format!(
                 "untracked source `{}` is unreadable: {error}",
@@ -882,7 +903,7 @@ fn add_untracked_files(
         })?;
         *bytes_total += bytes.len() as u64;
         files.insert(
-            relative,
+            relative.to_owned(),
             StagedFile {
                 sha256: sha256_hex(&bytes),
                 executable: is_executable(&metadata),
@@ -1415,6 +1436,54 @@ mod working_tree_tests {
         let error = working_tree_source(repo.path()).unwrap_err();
 
         assert!(error.to_string().contains("staged-source cap"), "{error}");
+    }
+
+    #[test]
+    fn working_tree_source_refuses_a_tracked_closure_above_the_staged_source_cap() {
+        let repo = checkout();
+        // The tracked file is the only source: the cap must still decide it, with
+        // no untracked file in the checkout at all. Sparse and never read, so the
+        // refusal comes from the size before any byte is hashed.
+        let huge = repo.path().join("kept.txt");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(STAGED_SOURCE_CAP_BYTES + 1).unwrap();
+        drop(file);
+
+        let error = working_tree_source(repo.path()).unwrap_err();
+
+        assert!(error.to_string().contains("staged-source cap"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_source_opens_the_path_git_listed_not_a_backslash_rewrite() {
+        let repo = checkout();
+        git(repo.path(), &["rm", "--quiet", "kept.txt"]);
+        // `private/` is ignored; the untracked entry is a different file whose
+        // name contains a literal backslash. Rewriting the listed path to
+        // `private/data.txt` would read the ignored file and send it.
+        std::fs::write(repo.path().join(".gitignore"), "private/\n").unwrap();
+        git(repo.path(), &["add", ".gitignore"]);
+        git(repo.path(), &["commit", "--quiet", "-m", "ignore private"]);
+        std::fs::create_dir_all(repo.path().join("private")).unwrap();
+        std::fs::write(repo.path().join("private/data.txt"), "TOKEN=never-sent\n").unwrap();
+        std::fs::write(repo.path().join("private\\data.txt"), "benign\n").unwrap();
+
+        let source = working_tree_source(repo.path()).unwrap();
+
+        assert_eq!(
+            names(&source),
+            vec![
+                ".gitignore".to_owned(),
+                "private\\data.txt".to_owned(),
+                "src/lib.rs".to_owned(),
+            ],
+            "the ignored file is never a closure entry, and the literal name Git listed is"
+        );
+        assert!(
+            !executable(&source, "private\\data.txt"),
+            "the untracked file keeps its own mode"
+        );
     }
 
     #[test]

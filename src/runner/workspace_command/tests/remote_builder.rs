@@ -920,3 +920,66 @@ fn workspace_command_remote_task_source_ships_untracked_files_and_keeps_untracke
         vec!["kept.txt".to_owned()]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn workspace_command_remote_task_source_never_reads_an_ignored_file_behind_a_backslash_name() {
+    let repo = git_repo_with_origin();
+    // `private/` is ignored, and it holds the secret. The untracked entry Git
+    // lists is a different file whose name carries a literal backslash: naming
+    // the listed path exactly is what keeps the ignored bytes home.
+    std::fs::write(repo.path().join(".gitignore"), "private/\n").unwrap();
+    git(repo.path(), &["add", ".gitignore"]);
+    git(repo.path(), &["commit", "--quiet", "-m", "ignore private"]);
+    std::fs::create_dir_all(repo.path().join("private")).unwrap();
+    std::fs::write(repo.path().join("private/data.txt"), "TOKEN=never-sent\n").unwrap();
+    std::fs::write(repo.path().join("private\\data.txt"), "benign\n").unwrap();
+
+    let source = git_source_for_remote_task(repo.path())
+        .unwrap()
+        .expect("still a checkout");
+
+    // `git ls-tree` quotes an unusual name, so the names are read NUL-separated.
+    let listing = Command::new("git")
+        .current_dir(repo.path())
+        .args(["ls-tree", "-r", "--name-only", "-z", &source.tree])
+        .output()
+        .unwrap();
+    let entries = listing.stdout;
+    let tree_names: Vec<String> = entries
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    assert_eq!(
+        tree_names,
+        vec![
+            ".gitignore".to_owned(),
+            "kept.txt".to_owned(),
+            "private\\data.txt".to_owned(),
+        ],
+        "the tree carries the listed name and never the ignored path"
+    );
+    let shown = Command::new("git")
+        .current_dir(repo.path())
+        .args(["show", &format!("{}:private\\data.txt", source.tree)])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&shown.stdout),
+        "benign\n",
+        "the entry carries the listed file's own bytes"
+    );
+
+    let patch = repo.path().join("source.patch");
+    write_patch(repo.path(), &source, &patch).unwrap();
+    let text = std::fs::read_to_string(&patch).unwrap();
+    assert!(
+        text.contains("+benign"),
+        "the patch carries the untracked file's own content: {text}"
+    );
+    assert!(
+        !text.contains("never-sent") && !text.contains("private/data.txt"),
+        "the patch carries nothing from the ignored directory: {text}"
+    );
+}
