@@ -101,9 +101,10 @@ pub fn load(changelog_path: &Path) -> FragmentSet {
     };
     names.sort();
 
-    // `.md` files are the only candidates; `.gitkeep` and other files are not
-    // entries. Names compare case-insensitively so a case-only pair is refused
-    // as ambiguous rather than ordered by accident.
+    // Only `.md` files are fragments; `.gitkeep` is the adoption marker and
+    // any other entry without the `.md` extension is a stray file, refused
+    // like Northstar's `changelog.py`. Names compare case-insensitively so a
+    // case-only pair is refused as ambiguous rather than ordered by accident.
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     for name in names {
         let Some(file_name) = name.to_str().map(str::to_owned) else {
@@ -114,9 +115,14 @@ pub fn load(changelog_path: &Path) -> FragmentSet {
             ));
             continue;
         };
-        if file_name.ends_with(".md") {
-            candidates.push((file_name.clone(), dir.join(&file_name)));
+        if file_name == ".gitkeep" {
+            continue;
         }
+        if !file_name.ends_with(".md") {
+            set.problems.push(fragment_name_problem(&file_name));
+            continue;
+        }
+        candidates.push((file_name.clone(), dir.join(&file_name)));
     }
 
     let mut by_lower: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -254,6 +260,15 @@ fn fragment_problem(file_name: &str, reason: &str, remedy: &str) -> ValidationDi
         rule: "fragment-malformed",
         message: format!("{FRAGMENT_DIR}/{file_name} {reason}"),
         suggestion: Some(remedy.to_owned()),
+    }
+}
+
+fn fragment_name_problem(file_name: &str) -> ValidationDiagnostic {
+    ValidationDiagnostic {
+        line: 0,
+        rule: "fragment-name",
+        message: format!("{FRAGMENT_DIR}/{file_name} expected .md extension (<name>.<type>.md)"),
+        suggestion: Some("rename to <name>.<type>.md or remove it".to_owned()),
     }
 }
 

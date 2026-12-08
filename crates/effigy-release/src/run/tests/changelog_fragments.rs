@@ -144,15 +144,18 @@ fn a_fragment_that_cannot_be_removed_rolls_back_the_whole_fold() {
     // them. A privileged account can still delete, so the proof is then skipped
     // rather than faked.
     let folder = fixture.root.join("changelog.d");
-    // Tracked, so the tree is clean when the Run starts.
-    let probe = folder.join("probe.txt");
+    // The enforcement probe lives in a sibling directory so `changelog.d/`
+    // stays valid (stray non-`.md` files are fragment blockers). Tracked,
+    // so the tree is clean when the Run starts.
+    let probe_dir = fixture.root.join("chmod-probe.d");
+    std::fs::create_dir_all(&probe_dir).expect("probe dir");
+    let probe = probe_dir.join("probe.txt");
     std::fs::write(&probe, "probe\n").expect("probe");
     commit_all(&fixture.root, "probe");
-    set_mode(&folder, 0o555);
+    set_mode(&probe_dir, 0o555);
     let enforced = std::fs::remove_file(&probe).is_err();
-    set_mode(&folder, 0o755);
+    set_mode(&probe_dir, 0o755);
     if !enforced {
-        let _ = std::fs::remove_file(&probe);
         return;
     }
     set_mode(&folder, 0o555);
