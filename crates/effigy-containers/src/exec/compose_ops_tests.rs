@@ -655,6 +655,7 @@ fn shutdown_timeout_for_policy_falls_back_gracefully_for_missing_or_invalid_comp
 fn compose_down_deadline_error_states_timeout_and_background_settlement_guidance() {
     let error = map_compose_down_error(
         "docker compose down",
+        "staging",
         Duration::from_secs(135),
         barge_containers::Error::Deadline("compose down"),
     );
@@ -667,7 +668,66 @@ fn compose_down_deadline_error_states_timeout_and_background_settlement_guidance
         "{rendered}"
     );
     assert!(
-        rendered.contains("re-running `effigy container down` settles state and removes any remaining gateway routes"),
+        rendered.contains(
+            "re-running `effigy container staging down` settles state and removes any remaining gateway routes"
+        ),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("`effigy container down`"),
+        "named environment recovery must preserve `staging`: {rendered}"
+    );
+
+    let unnamed_error = map_compose_down_error(
+        "docker compose down",
+        "",
+        Duration::from_secs(60),
+        barge_containers::Error::Deadline("compose down"),
+    );
+    assert!(
+        unnamed_error
+            .to_string()
+            .contains("re-running `effigy container down`"),
+        "{unnamed_error}"
+    );
+}
+
+#[test]
+fn compose_down_timeout_through_barge_preserves_selected_environment_name() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    fs::write(
+        root.join("compose.yml"),
+        "services:\n  app:\n    image: alpine\n",
+    )
+    .expect("write compose");
+    let bin_dir = write_fake_docker(root, "#!/bin/sh\nsleep 5\n");
+    let _guard = PathGuard::with_docker_bin(&bin_dir);
+    let mut policy = crate::policy::model::test_policy(root);
+    policy.name = "staging".to_owned();
+    policy.compose_files = vec![root.join("compose.yml")];
+
+    let error = run_parsed_compose_via_barge(
+        root,
+        &policy,
+        ParsedComposeSubcommand::Down {
+            remove_volumes: false,
+            remove_orphans: true,
+            grace_secs: None,
+        },
+        "docker compose down",
+        &[],
+        None,
+        &mut |_| {},
+        Some(Instant::now() + Duration::from_millis(150)),
+        None,
+    )
+    .expect_err("timed-out compose down must surface deadline error");
+
+    assert!(error_is_timeout(&error), "unexpected error: {error}");
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("re-running `effigy container staging down` settles state and removes any remaining gateway routes"),
         "{rendered}"
     );
 }

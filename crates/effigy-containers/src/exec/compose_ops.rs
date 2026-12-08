@@ -83,20 +83,31 @@ pub(super) fn shutdown_timeout_for_policy_with_grace(
         .clamp(CONTAINER_SHUTDOWN_TIMEOUT, MAX_CONTAINER_SHUTDOWN_TIMEOUT)
 }
 
+fn container_down_retry_command(environment: &str) -> String {
+    let trimmed = environment.trim();
+    if trimmed.is_empty() {
+        "effigy container down".to_owned()
+    } else {
+        format!("effigy container {trimmed} down")
+    }
+}
+
 fn map_compose_down_error(
     command: &str,
+    environment: &str,
     timeout: Duration,
     error: barge_containers::Error,
 ) -> ContainerExecError {
     match error {
         barge_containers::Error::Deadline(operation) => {
             let timeout_label = super::colima_runtime::format_timeout_duration(timeout);
+            let retry_command = container_down_retry_command(environment);
             ContainerExecError::Failure {
                 command: command.to_owned(),
                 code: None,
                 stdout: String::new(),
                 stderr: format!(
-                    "[effigy] command timed out after {timeout_label}: {operation} exceeded its deadline\nsome containers may still finish stopping in the background; re-running `effigy container down` settles state and removes any remaining gateway routes"
+                    "[effigy] command timed out after {timeout_label}: {operation} exceeded its deadline\nsome containers may still finish stopping in the background; re-running `{retry_command}` settles state and removes any remaining gateway routes"
                 ),
             }
         }
@@ -214,7 +225,9 @@ pub fn shutdown_container_with_progress(
     let shutdown_timeout = shutdown_timeout_for_policy_with_grace(policy, down_options.grace_secs);
     compose
         .down_with_progress(&down_options, shutdown_timeout, progress)
-        .map_err(|error| map_compose_down_error("docker compose down", shutdown_timeout, error))?;
+        .map_err(|error| {
+            map_compose_down_error("docker compose down", &policy.name, shutdown_timeout, error)
+        })?;
     Ok(())
 }
 
@@ -699,7 +712,7 @@ pub(super) fn run_parsed_compose_via_barge(
             compose
                 .down_with_progress(&down_options, down_timeout, |_| {})
                 .map(|()| success_output())
-                .map_err(|error| map_compose_down_error(label, down_timeout, error))
+                .map_err(|error| map_compose_down_error(label, &policy.name, down_timeout, error))
         }
         ParsedComposeSubcommand::Kill(options) => {
             let compose = build_compose(repo_root, policy, label)?;
