@@ -202,3 +202,40 @@ fn a_record_under_a_root_named_effigy_stays_in_the_swept_namespace() {
     assert_eq!(report.removed, 1, "{report:?}");
     assert!(!path.exists(), "a later sweep retires the record");
 }
+
+/// An explicit non-default `TMPDIR` keeps the failed-step record inside the
+/// caller's temp directory, even with a configured `[scratch]` root: the
+/// global root's `effigy/failed-steps/` gains nothing.
+#[test]
+fn an_explicit_tmpdir_keeps_the_failed_step_record_out_of_the_configured_root() {
+    let configured = tempfile::tempdir().expect("configured root");
+    let caller = tempfile::tempdir().expect("caller temp");
+    let run = effigy_kernel::id::RunId::new(0, [13; 10]).expect("run id");
+    let retained = crate::runner::scratch::with_test_scratch(
+        Some(configured.path().to_path_buf()),
+        false,
+        || {
+            crate::runner::scratch::with_test_scope(caller.path(), || {
+                crate::runner::scratch::retain_step_output(&run, "out", "err", false)
+            })
+        },
+    );
+    let path = std::path::Path::new(
+        retained
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("full failed-step output: "))
+            .expect("retained path"),
+    )
+    .to_path_buf();
+    assert!(
+        path.starts_with(caller.path()),
+        "the record stays in the caller's temp: {}",
+        path.display()
+    );
+    assert!(path.exists(), "the record was written");
+    assert!(
+        !configured.path().join("effigy/failed-steps").exists(),
+        "nothing was created under the configured root"
+    );
+}
