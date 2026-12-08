@@ -469,6 +469,15 @@ mod inventory_tests {
         }
     }
 
+    fn running_ps_timeout() -> ContainerExecError {
+        ContainerExecError::Failure {
+            command: "runtime ps".to_owned(),
+            code: None,
+            stdout: String::new(),
+            stderr: "[effigy] command timed out after 30s".to_owned(),
+        }
+    }
+
     fn output() -> Output {
         std::process::Command::new("true")
             .output()
@@ -521,6 +530,95 @@ mod inventory_tests {
         .expect_err("a refused runtime stays refused");
         assert_eq!(calls.get(), 1);
         assert!(!error.to_string().contains("timed out twice"));
+    }
+
+    #[test]
+    fn an_unbounded_running_ps_timeout_retries_once_and_accepts_the_response() {
+        let calls = Cell::new(0);
+        let result = capture_runtime_ps_with_optional_deadline(None, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err(running_ps_timeout())
+            } else {
+                Ok(output())
+            }
+        })
+        .expect("the second runtime ps observation answers");
+
+        assert!(result.status.success());
+        assert!(
+            parse_running_compose_containers(&String::from_utf8_lossy(&result.stdout))
+                .expect("an empty runtime ps response is valid")
+                .is_empty()
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn an_unbounded_running_ps_non_timeout_failure_is_never_retried() {
+        let calls = Cell::new(0);
+        let error = capture_runtime_ps_with_optional_deadline(None, || {
+            calls.set(calls.get() + 1);
+            Err(ContainerExecError::Failure {
+                command: "runtime ps".to_owned(),
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "Cannot connect to the Docker daemon".to_owned(),
+            })
+        })
+        .expect_err("a failed runtime ps stays failed");
+
+        assert_eq!(calls.get(), 1);
+        assert!(!error.to_string().contains("timed out twice"));
+    }
+
+    #[test]
+    fn an_unbounded_running_ps_refusal_is_never_retried() {
+        let calls = Cell::new(0);
+        let error = capture_runtime_ps_with_optional_deadline(None, || {
+            calls.set(calls.get() + 1);
+            Err(ContainerExecError::Refusal {
+                command: "runtime ps".to_owned(),
+                reason: "inventory was malformed".to_owned(),
+            })
+        })
+        .expect_err("a refused runtime ps stays refused");
+
+        assert_eq!(calls.get(), 1);
+        assert!(error.to_string().contains("refused"));
+    }
+
+    #[test]
+    fn two_unbounded_running_ps_timeouts_keep_the_timeout_details() {
+        let calls = Cell::new(0);
+        let error = capture_runtime_ps_with_optional_deadline(None, || {
+            calls.set(calls.get() + 1);
+            Err(running_ps_timeout())
+        })
+        .expect_err("two runtime ps timeouts fail closed");
+
+        assert_eq!(calls.get(), 2);
+        let text = error.to_string();
+        assert!(
+            text.contains("command `runtime ps` timed out twice"),
+            "{text}"
+        );
+        assert!(text.contains("command timed out after 30s"), "{text}");
+    }
+
+    #[test]
+    fn a_deadline_bound_running_ps_timeout_is_not_retried_after_expiry() {
+        let calls = Cell::new(0);
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let error = capture_runtime_ps_with_optional_deadline(Some(deadline), || {
+            calls.set(calls.get() + 1);
+            std::thread::sleep(Duration::from_millis(30));
+            Err(running_ps_timeout())
+        })
+        .expect_err("the single deadline-bound runtime ps call times out");
+
+        assert_eq!(calls.get(), 1);
+        assert!(crate::exec::process::error_is_timeout(&error));
     }
 
     fn row(project_name: &str, working_dir: &str) -> RunningComposeContainer {

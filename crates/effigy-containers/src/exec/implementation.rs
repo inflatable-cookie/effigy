@@ -39,10 +39,9 @@ const DOCKER_STATS_FORMAT: &str = "{{ json . }}";
 /// Minimum floor for Compose shutdown and bound for single-container stop/kill/update operations.
 pub(super) const CONTAINER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPOSE_PS_TIMEOUT: Duration = Duration::from_secs(30);
-/// One bounded retry for the stopped-inclusive project inventory. The read is
-/// a pure observation, so a retry cannot duplicate an effect, and a second
-/// timeout still refuses: this is not a longer timeout.
-const INVENTORY_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+/// One bounded retry for runtime inventory reads; changing it affects the
+/// pause before a read-only observation is attempted again after a timeout.
+const RUNTIME_PS_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 /// Bound for stopping and removing one stale owned container a deleted or
 /// restarted profile left behind.
 const DOCKER_GLOBAL_RUNTIME_LABEL: &str = "docker";
@@ -327,14 +326,16 @@ pub fn list_running_compose_containers_for_policy(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<Vec<RunningComposeContainer>, ContainerExecError> {
-    let output = capture_runtime_command(
-        repo_root,
-        policy,
-        &project_ps_args(policy.project_name.as_str(), false),
-        "runtime ps",
-        None,
-        None,
-    )?;
+    let output = capture_runtime_ps_with_optional_deadline(None, || {
+        capture_runtime_command(
+            repo_root,
+            policy,
+            &project_ps_args(policy.project_name.as_str(), false),
+            "runtime ps",
+            None,
+            None,
+        )
+    })?;
 
     Ok(
         parse_running_compose_containers(&String::from_utf8_lossy(&output.stdout))?
@@ -433,14 +434,16 @@ pub fn list_running_compose_containers_for_policy_with_deadline(
     policy: &EffectiveContainerPolicy,
     deadline: Option<Instant>,
 ) -> Result<Vec<RunningComposeContainer>, ContainerExecError> {
-    let output = capture_runtime_command(
-        repo_root,
-        policy,
-        &project_ps_args(policy.project_name.as_str(), false),
-        "runtime ps",
-        None,
-        deadline,
-    )?;
+    let output = capture_runtime_ps_with_optional_deadline(deadline, || {
+        capture_runtime_command(
+            repo_root,
+            policy,
+            &project_ps_args(policy.project_name.as_str(), false),
+            "runtime ps",
+            None,
+            deadline,
+        )
+    })?;
 
     Ok(
         parse_running_compose_containers(&String::from_utf8_lossy(&output.stdout))?
@@ -612,7 +615,7 @@ fn retry_inventory_once(
 ) -> Result<Output, ContainerExecError> {
     match run() {
         Err(error) if super::process::error_is_timeout(&error) => {
-            std::thread::sleep(INVENTORY_RETRY_BACKOFF);
+            std::thread::sleep(RUNTIME_PS_RETRY_BACKOFF);
             run().map_err(|second| match second {
                 ContainerExecError::Failure {
                     command,
@@ -629,6 +632,43 @@ fn retry_inventory_once(
                 },
                 other => other,
             })
+        }
+        result => result,
+    }
+}
+
+/// Retry an unbounded runtime `ps` observation once after a timeout.
+/// Caller-supplied deadlines keep their original single-spawn contract.
+fn capture_runtime_ps_with_optional_deadline(
+    deadline: Option<Instant>,
+    mut run: impl FnMut() -> Result<Output, ContainerExecError>,
+) -> Result<Output, ContainerExecError> {
+    if deadline.is_some() {
+        return run();
+    }
+
+    match run() {
+        Err(first) if super::process::error_is_timeout(&first) => {
+            std::thread::sleep(RUNTIME_PS_RETRY_BACKOFF);
+            match run() {
+                Err(second) if super::process::error_is_timeout(&second) => match second {
+                    ContainerExecError::Failure {
+                        command,
+                        code,
+                        stdout,
+                        stderr,
+                    } => Err(ContainerExecError::Failure {
+                        command,
+                        code,
+                        stdout,
+                        stderr: format!(
+                            "{stderr}\n[effigy] command `runtime ps` timed out twice; first timeout: {first}"
+                        ),
+                    }),
+                    other => Err(other),
+                },
+                result => result,
+            }
         }
         result => result,
     }
