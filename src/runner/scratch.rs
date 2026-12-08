@@ -246,15 +246,17 @@ fn retain_record(run: &effigy_kernel::id::RunId, body: &str) -> std::io::Result<
 
 /// The durable directory this run's failed-step records live in: the
 /// configured scratch root's `effigy/failed-steps/<run id>/`. `None` when the
-/// operator configured no root, scratch is disabled, or the directory cannot
-/// be created; the caller then keeps the record in the run's own temp.
+/// operator configured no root, scratch is disabled, the caller supplied an
+/// explicit non-default `TMPDIR` (so the record stays inside the caller's
+/// temp), or the directory cannot be created; the caller then keeps the
+/// record in the run's own temp.
 ///
 /// The `effigy/` segment is the namespace, not a suffix the root already
 /// carries: it is what a later sweep descends into, so a record left directly
 /// under a root named `effigy` would sit beside the namespace and never be
 /// judged. A doubled segment in such a root is the intended layout.
 fn failed_steps_dir(run: &effigy_kernel::id::RunId) -> Option<PathBuf> {
-    let config = config().filter(|_| !disabled_by_env())?;
+    let config = config().filter(|_| !disabled_by_env() && temp_env_is_default())?;
     let dir = config
         .root
         .join(NAMESPACE)
