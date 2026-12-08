@@ -117,6 +117,43 @@ fn each_malformed_fragment_is_a_named_diagnostic_and_is_left_out() {
 }
 
 #[test]
+fn gitkeep_is_the_adoption_marker_and_never_an_entry() {
+    let scratch = Scratch::new("gitkeep");
+    let changelog = changelog_beside(&scratch);
+    scratch.write("changelog.d/.gitkeep", "");
+
+    let set = load(&changelog);
+    assert!(set.adopted);
+    assert!(set.fragments.is_empty());
+    assert!(set.problems.is_empty(), "{:?}", set.problems);
+}
+
+#[test]
+fn a_stray_non_md_file_is_a_named_fragment_name_diagnostic() {
+    for file in ["notes.txt", "804-fix.fixed.bak"] {
+        let scratch = Scratch::new("stray");
+        let changelog = changelog_beside(&scratch);
+        scratch.write(&format!("changelog.d/{file}"), "Stray.\n");
+        let set = load(&changelog);
+        assert!(set.fragments.is_empty(), "{file} must not fold");
+        assert_eq!(set.problems.len(), 1, "{file}: {:?}", set.problems);
+        let problem = &set.problems[0];
+        assert_eq!(problem.rule, "fragment-name", "{file}");
+        assert!(
+            problem.message.contains(&format!("changelog.d/{file}")),
+            "the diagnostic must name the file: {}",
+            problem.message
+        );
+        assert!(
+            problem.message.contains(".md"),
+            "the diagnostic must mention the expected extension: {}",
+            problem.message
+        );
+        assert!(problem.suggestion.is_some(), "{file} needs a remedy");
+    }
+}
+
+#[test]
 fn a_non_utf8_fragment_is_refused() {
     let scratch = Scratch::new("utf8");
     let changelog = changelog_beside(&scratch);

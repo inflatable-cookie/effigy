@@ -1,0 +1,1 @@
+Refuse stray non-`.md` files in `changelog.d/` as `fragment-name` diagnostics instead of silently ignoring them, so an accidental `notes.txt` or editor backup blocks release planning with a rename-or-remove remedy like Northstar's `changelog.py`.
