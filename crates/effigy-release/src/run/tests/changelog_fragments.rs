@@ -538,3 +538,85 @@ fn a_version_override_is_recorded_and_a_resume_from_before_prepare_cuts_the_same
     assert!(tags.contains_key("v0.3.0"), "{tags:?}");
     assert!(!tags.contains_key("v0.2.5"), "{tags:?}");
 }
+
+#[test]
+fn a_resume_refuses_before_any_write_when_planning_no_longer_resolves_the_frozen_tag() {
+    let fixture = fragment_fixture("frag-version-frozen");
+    write(
+        &fixture.root,
+        "gates/certify.sh",
+        "#!/bin/sh\nset -e\ngrep -q 'version = \"0.3.0\"' Cargo.toml\necho certified\n",
+    );
+    commit_all(&fixture.root, "certify 0.3.0");
+    let mut effects = TestEffects::new(&fixture.root);
+    effects.artifact_path = Some("dist/app-0.3.0.tgz".to_owned());
+    let version = semver::Version::parse("0.3.0").expect("version");
+
+    // Validate freezes 0.3.0 under v0.3.0, then the Run stops before prepare.
+    let mut stopping = request(&fixture, ReleaseAction::Run, Some(ReleaseStage::Validate));
+    stopping.version_override = Some(version);
+    effects.bind_invocation(&ReleaseAction::Run, Some(ReleaseStage::Validate));
+    let stopped = run_release(&stopping, &mut effects).expect("release invocation");
+    assert_eq!(
+        stopped.record.identities[0].tag.as_deref(),
+        Some("v0.3.0"),
+        "{:?}",
+        stopped.record.errors
+    );
+
+    // Re-planning now resolves the same version under a different tag. The
+    // change is committed, so the tree stays clean and only the plan moves.
+    let manifest = std::fs::read_to_string(fixture.root.join("effigy.toml")).expect("effigy.toml");
+    assert!(
+        manifest.contains("tag-format = \"v{version}\""),
+        "{manifest}"
+    );
+    write(
+        &fixture.root,
+        "effigy.toml",
+        &manifest.replace(
+            "tag-format = \"v{version}\"",
+            "tag-format = \"rel-{version}\"",
+        ),
+    );
+    commit_all(&fixture.root, "retag the release");
+    let before = fragment_bytes(&fixture.root);
+
+    let message = match run_release(
+        &request(
+            &fixture,
+            ReleaseAction::Resume {
+                run: stopped.record.release_id.clone(),
+            },
+            None,
+        ),
+        &mut effects,
+    ) {
+        Err(error) => error.to_string(),
+        Ok(outcome) => {
+            assert_ne!(outcome.record.status, ReleaseRunStatus::Complete);
+            assert_eq!(
+                outcome.record.candidate_commit, None,
+                "nothing was prepared"
+            );
+            outcome.record.errors.join("; ")
+        }
+    };
+
+    assert!(
+        message.contains("froze identity") && message.contains("at 0.3.0 (tag v0.3.0)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("planning now resolves 0.3.0 (tag rel-0.3.0)"),
+        "{message}"
+    );
+    assert_eq!(
+        fragment_bytes(&fixture.root),
+        before,
+        "no version file, changelog or fragment changed"
+    );
+    let cargo = std::fs::read_to_string(fixture.root.join("Cargo.toml")).expect("Cargo.toml");
+    assert!(cargo.contains("version = \"0.2.4\""), "{cargo}");
+    assert!(remote_tags(&fixture).is_empty(), "nothing was published");
+}

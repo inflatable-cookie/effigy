@@ -1912,3 +1912,112 @@ fn publish_binaries_fails_closed_when_dispatch_returns_no_run_url() {
         );
     }
 }
+
+/// The release fixture cut to `0.3.0`: its certify gate and artifact name
+/// follow the override instead of the fragment-implied `0.2.5`.
+fn writable_release_project_cut_to_0_3_0(root: &Path) {
+    writable_release_project(root);
+    let manifest = fs::read_to_string(root.join("effigy.toml")).expect("effigy.toml");
+    fs::write(root.join("effigy.toml"), manifest.replace("0.2.5", "0.3.0")).expect("effigy.toml");
+}
+
+#[test]
+fn release_run_version_override_is_reported_by_status_and_a_resume_cuts_the_same_version() {
+    let root = temp_workspace("release-run-version-override");
+    writable_release_project_cut_to_0_3_0(&root);
+    init_git_repo(&root);
+    git_commit_all(&root, "fixture");
+    let remote = attach_bare_remote(&root);
+    let home = temp_workspace("release-run-version-override-home");
+
+    // Stop at validate: the Run freezes 0.3.0 and publishes nothing.
+    let stopped = run_release_cli(
+        &root,
+        &home,
+        &["release", "run", "--version", "0.3.0", "--to", "validate"],
+    );
+    let stopped_ok = stopped.status.success();
+    let stopped = parse_stdout_json(&stopped);
+    assert!(stopped_ok, "{stopped}");
+    assert_eq!(stopped["result"]["receipt"]["release"]["status"], "paused");
+    assert_eq!(stopped["result"]["receipt"]["published"], false);
+    let run_id = stopped["result"]["receipt"]["release"]["id"]
+        .as_str()
+        .expect("release id")
+        .to_owned();
+
+    // Status reports the candidate the unfinished Run will publish.
+    let status = parse_stdout_json(&run_release_cli(&root, &home, &["release", "status"]));
+    let status = if status["result"].is_null() {
+        status["error"]["details"].clone()
+    } else {
+        status["result"].clone()
+    };
+    assert_eq!(status["next_version"], "0.3.0", "{status}");
+    assert_eq!(status["tag"], "v0.3.0", "{status}");
+
+    // A resume carries no flag, yet publishes the version the Run recorded.
+    let resumed = run_release_cli(&root, &home, &["release", "resume", &run_id]);
+    let resumed_ok = resumed.status.success();
+    let resumed = parse_stdout_json(&resumed);
+    assert!(resumed_ok, "{resumed}");
+    assert_eq!(
+        resumed["result"]["receipt"]["release"]["status"],
+        "complete"
+    );
+    assert_eq!(resumed["result"]["receipt"]["published"], true);
+    assert!(fs::read_to_string(root.join("Cargo.toml"))
+        .expect("Cargo.toml")
+        .contains("version = \"0.3.0\""));
+    assert!(fs::read_to_string(root.join("CHANGELOG.md"))
+        .expect("CHANGELOG.md")
+        .contains("## [0.3.0] - "));
+    let candidate = git_stdout(&root, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git_stdout(&remote, &["rev-parse", "refs/tags/v0.3.0^{commit}"]),
+        candidate
+    );
+    assert!(git_stdout(&remote, &["tag", "--list", "v0.2.5"]).is_empty());
+}
+
+#[test]
+fn release_plan_version_override_reports_the_bump_it_cuts_in_json() {
+    let root = temp_workspace("release-plan-version-bump");
+    writable_release_project(&root);
+    init_git_repo(&root);
+    git_commit_all(&root, "fixture");
+    let home = temp_workspace("release-plan-version-bump-home");
+
+    let plan = run_release_cli(&root, &home, &["release", "--plan", "--version", "0.3.0"]);
+    let plan_ok = plan.status.success();
+    let plan = parse_stdout_json(&plan);
+    assert!(plan_ok, "{plan}");
+    let identity = &plan["result"]["identities"][0];
+    assert_eq!(identity["next_version"], "0.3.0");
+    assert_eq!(identity["tag"], "v0.3.0");
+    assert_eq!(identity["bump"], "minor", "{plan}");
+}
+
+#[test]
+fn release_status_still_reports_without_an_absolute_home() {
+    let root = temp_workspace("release-status-no-home");
+    writable_release_project(&root);
+    init_git_repo(&root);
+    git_commit_all(&root, "fixture");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .arg("--json")
+        .arg("--repo")
+        .arg(&root)
+        .args(["release", "status"])
+        .env_remove("HOME")
+        .env("NO_COLOR", "1")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .output_owned()
+        .expect("run effigy");
+    let succeeded = output.status.success();
+    let parsed = parse_stdout_json(&output);
+
+    assert!(succeeded, "{parsed}");
+    assert_eq!(parsed["result"]["schema"], "effigy.release.status.v1");
+}

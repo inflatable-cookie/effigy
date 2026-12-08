@@ -26,9 +26,14 @@ pub(super) fn collect_release_status(
     // Status resolves the pipeline instead of the shorthand context, so a
     // release with no `semver` identity (contract 054 §4.3) still reports.
     // An unfinished Run planned with its recorded `--version`; status reports
-    // that candidate, not the changelog's suggestion.
-    let version_override =
-        active_release_version_override(&release_home_via_release()?, &resolved.resolved_root)?;
+    // that candidate, not the changelog's suggestion. Status is a diagnostic,
+    // so an unavailable home or unreadable record leaves the override unknown
+    // here, and the status payload reports that state itself.
+    let version_override = release_home_via_release().ok().and_then(|home| {
+        active_release_version_override(&home, &resolved.resolved_root)
+            .ok()
+            .flatten()
+    });
     let plan = plan_release_pipeline_with_version_via_release(
         &resolved.resolved_root,
         version_override.as_ref(),

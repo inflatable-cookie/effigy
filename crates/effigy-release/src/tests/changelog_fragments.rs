@@ -196,6 +196,11 @@ fn a_version_override_replaces_the_proposed_version_and_its_tag() {
         Some("0.3.0".to_owned())
     );
     assert_eq!(app.tag.as_deref(), Some("v0.3.0"));
+    assert_eq!(
+        app.bump.as_deref(),
+        Some("minor"),
+        "0.2.4 -> 0.3.0 cuts a minor, not the patch the fragments suggest"
+    );
     assert!(
         app.files.iter().any(|file| file.ends_with("VERSION")),
         "the version file is planned: {:?}",
@@ -298,5 +303,23 @@ fn a_follower_takes_the_overridden_version_under_its_own_tag_format() {
             .any(|file| file.ends_with("react/package.json")),
         "the follower's version file is planned: {:?}",
         identity(&plan, "react").files
+    );
+}
+
+#[test]
+fn a_version_override_reports_the_bump_it_cuts_from_the_current_version() {
+    // Fragments suggest a patch; each override reports the bump it actually cuts.
+    let root = fragment_repo("override-bump", &[("804-fixed-one.fixed.md", "Fix one.\n")]);
+    for (version, bump) in [("0.2.5", "patch"), ("0.3.0", "minor")] {
+        let plan =
+            crate::plan_release_pipeline_with_version(&root, Some(&override_version(version)))
+                .expect("release plan with override");
+        assert_eq!(plan.identities[0].bump.as_deref(), Some(bump), "{version}");
+    }
+    let plan = crate::plan_release_pipeline(&root).expect("release plan");
+    assert_eq!(
+        plan.identities[0].bump.as_deref(),
+        Some("patch"),
+        "fragments suggest patch"
     );
 }
