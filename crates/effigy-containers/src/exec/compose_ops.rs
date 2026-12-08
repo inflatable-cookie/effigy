@@ -34,8 +34,8 @@ use crate::EffectiveContainerPolicy;
 
 const DEFAULT_COMPOSE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(600);
 const DEFAULT_STOP_GRACE_SECS: u64 = 10;
-const SHUTDOWN_SERVICE_OVERHEAD_SECS: u64 = 5;
-const SHUTDOWN_BASE_BUFFER_SECS: u64 = 30;
+const SHUTDOWN_SERVICE_OVERHEAD_SECS: u64 = 15;
+const SHUTDOWN_BASE_BUFFER_SECS: u64 = 60;
 const MAX_CONTAINER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn declared_service_count_for_policy(policy: &EffectiveContainerPolicy) -> usize {

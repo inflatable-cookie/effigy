@@ -533,7 +533,7 @@ fn compose_yaml_with_services(names: &[&str]) -> String {
 }
 
 #[test]
-fn shutdown_timeout_for_policy_uses_60s_floor_for_zero_one_and_two_services() {
+fn shutdown_timeout_for_policy_uses_60s_floor_and_scales_one_and_two_services() {
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path();
 
@@ -543,16 +543,17 @@ fn shutdown_timeout_for_policy_uses_60s_floor_for_zero_one_and_two_services() {
         Duration::from_secs(60)
     );
 
-    for services in [&[][..], &["web"][..], &["web", "db"][..]] {
+    for (services, expected_secs) in [(&[][..], 60), (&["web"][..], 85), (&["web", "db"][..], 110)]
+    {
         let compose = root.join(format!("compose-{}.yml", services.len()));
         fs::write(&compose, compose_yaml_with_services(services)).expect("write compose");
         let mut policy = crate::policy::model::test_policy(root);
         policy.compose_files = vec![compose];
         assert_eq!(
             shutdown_timeout_for_policy(&policy),
-            Duration::from_secs(60),
-            "service count {} must hit 60s floor",
-            services.len()
+            Duration::from_secs(expected_secs),
+            "unexpected timeout for service count {}",
+            services.len(),
         );
     }
 }
@@ -572,11 +573,11 @@ fn shutdown_timeout_for_policy_scales_with_service_count_and_deduplicates_files(
     five_policy.compose_files = vec![five_compose.clone()];
     assert_eq!(
         shutdown_timeout_for_policy(&five_policy),
-        Duration::from_secs(105)
+        Duration::from_secs(185)
     );
     assert_eq!(
         shutdown_timeout_for_policy_with_grace(&five_policy, Some(20)),
-        Duration::from_secs(155)
+        Duration::from_secs(235)
     );
 
     let seven_compose = root.join("seven.yml");
@@ -589,7 +590,7 @@ fn shutdown_timeout_for_policy_scales_with_service_count_and_deduplicates_files(
     seven_policy.compose_files = vec![seven_compose];
     assert_eq!(
         shutdown_timeout_for_policy(&seven_policy),
-        Duration::from_secs(135)
+        Duration::from_secs(235)
     );
 
     let override_compose = root.join("override.yml");
@@ -602,7 +603,7 @@ fn shutdown_timeout_for_policy_scales_with_service_count_and_deduplicates_files(
     multi_policy.compose_files = vec![five_compose, override_compose];
     assert_eq!(
         shutdown_timeout_for_policy(&multi_policy),
-        Duration::from_secs(135)
+        Duration::from_secs(235)
     );
 }
 
@@ -634,11 +635,11 @@ fn shutdown_timeout_for_policy_falls_back_gracefully_for_missing_or_invalid_comp
     missing_policy.compose_files = vec![root.join("missing.compose.yml")];
     assert_eq!(
         shutdown_timeout_for_policy(&missing_policy),
-        Duration::from_secs(60)
+        Duration::from_secs(85)
     );
     assert_eq!(
         shutdown_timeout_for_policy_with_grace(&missing_policy, Some(60)),
-        Duration::from_secs(95)
+        Duration::from_secs(135)
     );
 
     let invalid = root.join("invalid.compose.yml");
@@ -647,7 +648,7 @@ fn shutdown_timeout_for_policy_falls_back_gracefully_for_missing_or_invalid_comp
     invalid_policy.compose_files = vec![invalid];
     assert_eq!(
         shutdown_timeout_for_policy(&invalid_policy),
-        Duration::from_secs(60)
+        Duration::from_secs(85)
     );
 }
 
