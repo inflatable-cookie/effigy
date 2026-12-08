@@ -543,11 +543,8 @@ fn shutdown_timeout_for_policy_uses_60s_floor_and_scales_one_and_two_services() 
         Duration::from_secs(60)
     );
 
-    for (services, expected_secs) in [
-        (&[][..], 60),
-        (&["web"][..], 85),
-        (&["web", "db"][..], 110),
-    ] {
+    for (services, expected_secs) in [(&[][..], 60), (&["web"][..], 85), (&["web", "db"][..], 110)]
+    {
         let compose = root.join(format!("compose-{}.yml", services.len()));
         fs::write(&compose, compose_yaml_with_services(services)).expect("write compose");
         let mut policy = crate::policy::model::test_policy(root);
