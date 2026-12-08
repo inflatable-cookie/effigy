@@ -41,9 +41,11 @@ When a human explicitly asks for a release:
 
 1. Confirm the clean candidate commit is pushed to `main`, then record
    `candidate_sha=$(git rev-parse HEAD)`.
-2. `gh workflow run ci.yml --ref main`
-3. Find the `workflow_dispatch` run whose `headSha` equals `$candidate_sha`,
-   then run `gh run watch <RUN_ID> --exit-status`.
+2. Dispatch both hosted CI workflows:
+   `gh workflow run ci.yml --ref main` and
+   `gh workflow run ci-macos.yml --ref main`.
+3. Find the `workflow_dispatch` run from each workflow whose `headSha` equals
+   `$candidate_sha`, then watch both with `gh run watch <RUN_ID> --exit-status`.
 4. `effigy release --plan`
 5. `effigy release status --check-gates`
 6. `effigy release run --to certify`
@@ -63,18 +65,19 @@ When a human explicitly asks for a release:
 Use this query to select the run; never substitute a merely recent green run:
 
 ```sh
-gh run list --workflow ci.yml --branch main --commit "$candidate_sha" \
+gh run list --workflow <WORKFLOW> --branch main --commit "$candidate_sha" \
   --event workflow_dispatch --limit 20 \
   --json databaseId,headSha,status,conclusion,url
 ```
 
-Exactly one run must match: zero or several refuse and name the candidates.
-Effigy's configured `ci` release gate is the repo task `release:ci-evidence`
-(`config/tasks.toml`), and it checks that same exact-SHA invariant against
+Run the query once for each workflow. Exactly one run per workflow must match:
+zero or several refuse and name the candidates. Effigy's configured `ci`
+release gate is the repo task `release:ci-evidence` (`config/tasks.toml`), and
+it checks that same exact-SHA invariant for both workflows against
 `$EFFIGY_RELEASE_COMMIT`, the commit the gate stage gates. Missing, pending,
-red, or different-commit evidence fails the gate. Local release gates then
-validate deterministic release file mutations; they do not replace hosted CI
-on the candidate source.
+red, or different-commit evidence from either workflow fails the gate. Local
+release gates then validate deterministic release file mutations; they do not
+replace hosted CI on the candidate source.
 
 A provider gate is a project task: declare it in `[tasks]` and wire it under
 `[release.gates]` with `task = "<name>"`. The runner exports

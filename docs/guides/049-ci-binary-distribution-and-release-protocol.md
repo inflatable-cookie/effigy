@@ -32,7 +32,8 @@ detail.
 - Release posture: use exact versions in consumer CI instead of relying on this
   guide to imply a moving "current" number
 - Active workflows in `.github/workflows/`:
-  - `ci.yml` — pull-request or on-demand validation (format, clippy, tests)
+  - `ci.yml` — pull-request or on-demand Linux validation (format, clippy, tests)
+  - `ci-macos.yml` — pull-request or on-demand macOS test validation
   - `release-binaries.yml` — explicit annotated-tag dispatch: gates → build → GitHub Release → Homebrew tap
   - `json-contracts.yml` — pull-request or on-demand JSON contract and docs link validation
 - Distribution channels:
@@ -284,16 +285,19 @@ and resolve the failure before continuing.
 1. **Prove the candidate commit in hosted CI.**
    - Start from a clean `main` checkout whose `HEAD` is already pushed.
    - Record `candidate_sha=$(git rev-parse HEAD)`.
-   - Dispatch `gh workflow run ci.yml --ref main`.
-   - Select the one `workflow_dispatch` run for the exact commit:
-     `gh run list --workflow ci.yml --branch main --commit "$candidate_sha" --event workflow_dispatch --limit 20 --json databaseId,headSha,status,conclusion,url`.
-   - Exactly one run must match. Never take the newest one: a sibling dispatch
-     of the same commit is a different run, so zero or several matches refuse
-     and name the candidates.
-   - Verify `headSha` equals `$candidate_sha`, then run
+   - Dispatch both workflows: `gh workflow run ci.yml --ref main` and
+     `gh workflow run ci-macos.yml --ref main`.
+   - For each workflow, select its `workflow_dispatch` run for the exact
+     commit with `gh run list --workflow <WORKFLOW> --branch main --commit
+     "$candidate_sha" --event workflow_dispatch --limit 20 --json
+     databaseId,headSha,status,conclusion,url`.
+   - Exactly one run per workflow must match. Never take the newest one: a
+     sibling dispatch of the same commit is a different run, so zero or several
+     matches refuse and name the candidates.
+   - Verify each `headSha` equals `$candidate_sha`, then watch both runs with
      `gh run watch <RUN_ID> --exit-status`.
-   - Stop on a missing, pending, red, cancelled, or different-commit run.
-     A recent green run for another SHA is not release evidence.
+   - Stop if either run is missing, pending, red, cancelled, or for a different
+     commit. A recent green run for another SHA is not release evidence.
 
 2. **Determine the release version.**
    - Run `effigy release status --check-gates` first.
@@ -350,9 +354,10 @@ and resolve the failure before continuing.
    - Otherwise execute `effigy release gates`.
    - All gates must pass. If any fail, fix the issue and re-run.
    - Do not proceed until gates pass cleanly.
-   - Effigy's `ci` gate rechecks that the successful manual `ci.yml` run
-     belongs to the exact candidate source SHA. Hosted CI proves the source;
-     the remaining local gates prove deterministic release-file mutations.
+   - Effigy's `ci` gate rechecks that the successful manual `ci.yml` and
+     `ci-macos.yml` runs belong to the exact candidate source SHA. Hosted CI
+     proves the source; the remaining local gates prove deterministic
+     release-file mutations.
 
 6. **Commit the version bump and release notes.**
    - Single commit with message: `release: vX.Y.Z`
@@ -424,7 +429,8 @@ All release workflows are now active in `.github/workflows/`:
 
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
-| `ci.yml` | PR, manual | Format, clippy, tests |
+| `ci.yml` | PR, manual | Linux format, clippy, tests |
+| `ci-macos.yml` | PR, manual | macOS tests |
 | `release-binaries.yml` | Manual with existing annotated tag | Gates → build → release → Homebrew tap |
 | `json-contracts.yml` | PR, manual | JSON contract and docs link validation |
 

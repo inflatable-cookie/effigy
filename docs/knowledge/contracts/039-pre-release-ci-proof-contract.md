@@ -13,8 +13,8 @@ not a substitute for CI.
 Before release simulation, gate-checked status, prepare, or execute:
 
 - the working source is a clean commit already pushed to `main`
-- `ci.yml` was manually dispatched for that commit
-- the completed run has `event = workflow_dispatch`, `headBranch = main`, the
+- both `ci.yml` and `ci-macos.yml` were manually dispatched for that commit
+- each completed run has `event = workflow_dispatch`, `headBranch = main`, the
   exact candidate `headSha`, and `conclusion = success`
 - missing, queued, running, red, cancelled, stale, or different-SHA evidence
   blocks the release
@@ -51,11 +51,12 @@ gates.
 
 ## Ownership
 
-- `.github/workflows/ci.yml` owns the hosted board and manual trigger
+- `.github/workflows/ci.yml` owns the Linux hosted board and manual trigger
+- `.github/workflows/ci-macos.yml` owns the macOS test board and manual trigger
 - `release:ci-evidence` (`config/tasks.toml`) is this repository's `ci` gate
-  task; `scripts/check-release-ci.sh` owns its exact-SHA evidence lookup and
-  refuses zero or several `workflow_dispatch` runs for the commit rather than
-  taking the newest
+  task; `scripts/check-release-ci.sh` owns exact-SHA evidence lookup for both
+  workflows and refuses zero or several `workflow_dispatch` runs per workflow
+  rather than taking the newest
 - the release engine owns `EFFIGY_RELEASE_COMMIT`, the commit each gate stage
   must prove, and nothing provider-specific
 - `config/release.toml` makes the `ci` task a required release gate
@@ -63,7 +64,8 @@ gates.
 
 ## Validation
 
-- the checker passes only when `gh run list` returns the current `HEAD`
+- the checker passes only when `gh run list` returns exactly one green run for
+  each workflow at the current `HEAD`
 - a missing or different SHA fails with direct dispatch remediation
 - self-hosted release config includes the `ci` gate
 - both skill copies and active release guides put hosted CI before release

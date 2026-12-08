@@ -95,15 +95,17 @@ Start from clean, pushed `main`. Preparation is human-authorized and works on
 the real checkout, so its mutations and prepared-source fingerprints stay in
 place.
 
-1. Record `candidate_sha=$(git rev-parse HEAD)` and dispatch
-   `gh workflow run ci.yml --ref main`. Select the `workflow_dispatch` run for
-   that exact SHA with
-   `gh run list --workflow ci.yml --branch main --commit "$candidate_sha" --event workflow_dispatch --limit 20 --json databaseId,headSha,status,conclusion,url`,
-   and require exactly one match: `scripts/check-release-ci.sh` refuses zero or
-   several and names the candidates, because a sibling dispatch of the same
-   commit is a different run. Verify `headSha` and wait with
+1. Record `candidate_sha=$(git rev-parse HEAD)` and dispatch both hosted CI
+   workflows: `gh workflow run ci.yml --ref main` and
+   `gh workflow run ci-macos.yml --ref main`. For each workflow, select its
+   `workflow_dispatch` run for that exact SHA with
+   `gh run list --workflow <WORKFLOW> --branch main --commit "$candidate_sha" --event workflow_dispatch --limit 20 --json databaseId,headSha,status,conclusion,url`,
+   and require exactly one match. `scripts/check-release-ci.sh` checks both
+   workflows independently, refusing zero or several runs and naming the
+   candidates, because a sibling dispatch of the same commit is a different
+   run. Verify each `headSha` and wait for both runs with
    `gh run watch <RUN_ID> --exit-status`. Missing, pending, red, cancelled or
-   different-commit evidence blocks release.
+   different-commit evidence from either workflow blocks release.
 2. Run `effigy release status --check-gates` and `effigy release --plan`, then
    confirm the target version with the operator. During `v0.x`, PATCH is for
    compatible fixes; MINOR may break behavior with explicit migration notes. A
@@ -124,7 +126,7 @@ place.
 ## Execute
 
 1. Run `effigy release gates`; fix any failure and rerun. The `ci` gate checks
-   the hosted run against the exact candidate source SHA.
+   both hosted CI runs against the exact candidate source SHA.
 2. `effigy release run` continues the Run from its `certify` checkpoint and
    stops at the `publish` approval checkpoint. `effigy release approve <run>`
    records the approval and continues: `publish` pushes the annotated
@@ -151,13 +153,14 @@ repository's `config/tasks.toml` (`release:ci-evidence`) wired under
 `[release.gates]`, exactly as a consumer project declares its own. The runner
 exports the commit the gate must prove as `EFFIGY_RELEASE_COMMIT` — the source
 commit at `pre-gates`, the prepared candidate at `certify` — and the task
-accepts only one successful `workflow_dispatch` run of its workflow for that
-exact commit in this repository. The newest run on the ref never substitutes:
-a sibling dispatch, re-dispatch or re-run is a different run and refuses.
-Identical trees at another SHA are insufficient. Missing, pending, failed,
-ambiguous, wrong-repository or wrong-SHA evidence exits non-zero and fails the
-gate stage, so nothing publishes behind it; `effigy release resume` re-runs
-that gate.
+accepts exactly one successful `workflow_dispatch` run of each workflow,
+`ci.yml` and `ci-macos.yml`, for that exact commit in this repository. The
+newest run on the ref never substitutes: a sibling dispatch, re-dispatch or
+re-run is a different run and refuses. Identical trees at another SHA are
+insufficient. Missing, pending, failed, ambiguous, wrong-repository or
+wrong-SHA evidence from either workflow exits non-zero and fails the gate
+stage, so nothing publishes behind it; `effigy release resume` re-runs that
+gate.
 
 ## Changelog fragments
 

@@ -518,8 +518,10 @@ Recommended operator flow:
 ```sh
 candidate_sha="$(git rev-parse HEAD)"
 gh workflow run ci.yml --ref main
-# Select the workflow_dispatch run whose headSha equals $candidate_sha.
-gh run watch <RUN_ID> --exit-status
+gh workflow run ci-macos.yml --ref main
+# Select each workflow_dispatch run whose headSha equals $candidate_sha.
+gh run watch <CI_RUN_ID> --exit-status
+gh run watch <CI_MACOS_RUN_ID> --exit-status
 effigy release --plan
 effigy release --plan --version 0.2.8
 effigy release status --check-gates
@@ -534,21 +536,22 @@ The candidate must be a clean commit already pushed to `main`. Select its CI
 run with:
 
 ```sh
-gh run list --workflow ci.yml --branch main --commit "$candidate_sha" \
+gh run list --workflow <WORKFLOW> --branch main --commit "$candidate_sha" \
   --event workflow_dispatch --limit 20 \
   --json databaseId,headSha,status,conclusion,url,createdAt
 ```
 
-There must be exactly one `workflow_dispatch` run for the candidate SHA.
+Run this query separately for `ci.yml` and `ci-macos.yml`. There must be
+exactly one `workflow_dispatch` run for the candidate SHA from each workflow.
 Never take the newest run: a sibling dispatch of the same commit is a
 different run, so zero matches or several matches refuse and name the
 candidates instead of choosing one. Effigy's self-hosted `ci` release gate
 (`release:ci-evidence` in `config/tasks.toml`, running
-`scripts/check-release-ci.sh`) applies the same rule to
-`$EFFIGY_RELEASE_COMMIT`, the commit the gate stage gates. Missing,
-pending, red, cancelled, or different-commit evidence fails the gate. The other
-local gates validate the deterministic version, changelog, and lockfile
-mutations after hosted CI has proved the source commit.
+`scripts/check-release-ci.sh`) applies the same rule to both workflows for
+`$EFFIGY_RELEASE_COMMIT`, the commit the gate stage gates. Missing, pending,
+red, cancelled, or different-commit evidence from either workflow fails the
+gate. The other local gates validate the deterministic version, changelog,
+and lockfile mutations after hosted CI has proved the source commit.
 
 For Effigy's own binary publication, the Run's second target does the
 dispatch. `[release.targets.binaries]` is a `task` target whose publish task is
@@ -727,9 +730,10 @@ ci = { task = "release:ci-evidence" }
 
 - the task proves `$EFFIGY_RELEASE_COMMIT`, the commit the gate stage gates
 - a GitHub lookup uses authenticated `gh run list --repo <origin-owner/name>`
-- exactly one `workflow_dispatch` run for that commit is required: zero or
-  several refuse rather than taking the newest, because a sibling dispatch,
-  re-dispatch or re-run is a different run
+- exactly one `workflow_dispatch` run of both `ci.yml` and `ci-macos.yml` for
+  that commit is required: zero or several for either workflow refuse rather
+  than taking the newest, because a sibling dispatch, re-dispatch or re-run is
+  a different run
 - missing, pending, failed, ambiguous, wrong-repository or wrong-SHA evidence
   fails the gate; `status --check-gates` and `release gates` share that verdict
 - the gate belongs in the stage whose commit it proves: `pre` for the source
