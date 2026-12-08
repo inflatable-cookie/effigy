@@ -45,10 +45,10 @@ license = "MIT"
 
 [workspace.dependencies]
 effigy-deploy = { path = "crates/effigy-deploy" }
-barge = { git = "https://github.com/inflatable-cookie/barge", rev = "7ff6116a7007a2de126976cffc2f164a6e570b9d" }
-barge-containers = { git = "https://github.com/inflatable-cookie/barge", rev = "7ff6116a7007a2de126976cffc2f164a6e570b9d" }
-barge-gateway = { git = "https://github.com/inflatable-cookie/barge", rev = "7ff6116a7007a2de126976cffc2f164a6e570b9d" }
-barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "7ff6116a7007a2de126976cffc2f164a6e570b9d", default-features = false }
+barge = { git = "https://github.com/inflatable-cookie/barge", rev = "8c90180b633f46b9aa97398faa18db929a9f3ac1" }
+barge-containers = { git = "https://github.com/inflatable-cookie/barge", rev = "8c90180b633f46b9aa97398faa18db929a9f3ac1" }
+barge-gateway = { git = "https://github.com/inflatable-cookie/barge", rev = "8c90180b633f46b9aa97398faa18db929a9f3ac1" }
+barge-machine = { git = "https://github.com/inflatable-cookie/barge", rev = "8c90180b633f46b9aa97398faa18db929a9f3ac1", default-features = false }
 
 [workspace.lints]
 
