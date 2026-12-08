@@ -1062,6 +1062,10 @@
 # Reference, Acow, gateway or service is started. No live Colima instance is
 # started.
 "test:workspace:effigy-build" = { durable = true, visibility = "internal", group = "Maintenance", run = "sh scripts/oxide-selector.sh build --bin effigy" }
+"test:workspace:focused" = { durable = true, visibility = "internal", group = "Maintenance", run = [
+  { task = "test:workspace:effigy-build" },
+  { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/environment-nextest.toml --user-config-file none -p effigy --lib --no-fail-fast --retries 0 --no-tests fail {args} workspace_command::", timeout_ms = 1800000 },
+] }
 "test:container:bounded-exec" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { id = "bounded-exec-parser", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-cli --lib -E 'test(command_parsing::container::tests::)' --no-fail-fast --retries 0 --no-tests fail --no-capture", timeout_ms = 600000 },
   { id = "bounded-exec-reader", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(exec_command::bounded::)' --no-fail-fast --retries 0 --no-tests fail --no-capture", timeout_ms = 600000 },

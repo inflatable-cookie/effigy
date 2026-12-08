@@ -839,17 +839,20 @@ esac
         // The selector builds the CLI before this proof runs. Cargo keeps it
         // beside the test binary; Oxide runs test binaries from a shared slot
         // pool and uplifts the final binary to the workspace target dir
-        // (Oxide #106), so look in both places.
+        // (Oxide #106), so look in both places. Oxide's default profile is
+        // `quick`, while focused tests may also use `debug`.
         let executable = std::env::current_exe().unwrap();
         let profile_dir = executable.parent().unwrap().parent().unwrap();
         let target = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
-        let candidates = [profile_dir.join("effigy"), target.join("debug/effigy")];
+        let candidates = compiled_cli_candidates(profile_dir, &target);
         let found = candidates.iter().find(|candidate| candidate.is_file());
         match found {
             Some(binary) => binary.clone(),
-            None => panic!("build the artifact-recovery selector prerequisite: {candidates:?}"),
+            None => panic!(
+                "artifact-recovery tests require the Effigy CLI; build it with `effigy test:environment:builder-recovery` or `effigy test:workspace:effigy-build`, or exclude them with `-E 'test(workspace_command::) - test(builder_recovery::)'`. Checked candidates: {candidates:?}"
+            ),
         }
     }
 
@@ -1050,6 +1053,23 @@ esac
             "{colima}"
         );
     }
+}
+
+fn compiled_cli_candidates(profile_dir: &Path, target: &Path) -> [PathBuf; 3] {
+    [
+        profile_dir.join("effigy"),
+        target.join("quick/effigy"),
+        target.join("debug/effigy"),
+    ]
+}
+
+#[test]
+fn compiled_cli_candidates_include_oxide_quick_profile() {
+    let candidates = compiled_cli_candidates(Path::new("slot/debug"), Path::new("target"));
+
+    assert_eq!(candidates[0], Path::new("slot/debug/effigy"));
+    assert_eq!(candidates[1], Path::new("target/quick/effigy"));
+    assert_eq!(candidates[2], Path::new("target/debug/effigy"));
 }
 
 /// The one source this declaration binds: the checkout itself, or its owned
