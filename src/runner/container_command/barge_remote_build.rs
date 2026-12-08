@@ -180,7 +180,9 @@ fn closure_tree_of(
                     "source path `{path}` contains a newline and cannot enter the remote tree"
                 )));
             }
-            paths.push_str(path);
+            // Quoted, so Git reads back exactly the path this closure validated
+            // and never another file the same line could spell.
+            paths.push_str(&git_quoted_path(path));
             paths.push('\n');
         }
         let hashed = checked(
@@ -223,6 +225,41 @@ fn closure_tree_of(
         "write the source closure's tree",
     )?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Git's own C-quoted spelling of one path: the encoding
+/// `hash-object --stdin-paths` reads back.
+///
+/// That input is line-oriented and dequotes a line starting with `"`, so a raw
+/// path is ambiguous. With `private/` ignored, a file literally named
+/// `"private/data.txt"` would be read as the quoted `private/data.txt` and the
+/// ignored file's bytes hashed under the untracked name (effigy#1244). Quoting
+/// every path removes the ambiguity, and every quote, backslash, control or
+/// non-ASCII byte is escaped, so Git unquotes exactly the bytes Git listed.
+pub(in crate::runner) fn git_quoted_path(path: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('"');
+    for byte in path.bytes() {
+        match byte {
+            b'"' => quoted.push_str("\\\""),
+            b'\\' => quoted.push_str("\\\\"),
+            b'\x07' => quoted.push_str("\\a"),
+            b'\x08' => quoted.push_str("\\b"),
+            b'\t' => quoted.push_str("\\t"),
+            b'\n' => quoted.push_str("\\n"),
+            b'\x0b' => quoted.push_str("\\v"),
+            b'\x0c' => quoted.push_str("\\f"),
+            b'\r' => quoted.push_str("\\r"),
+            b' '..=b'~' => quoted.push(char::from(byte)),
+            byte => {
+                let _ = write!(quoted, "\\{byte:03o}");
+            }
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Write the binary patch that turns `source.base` into `source.tree`. Git
