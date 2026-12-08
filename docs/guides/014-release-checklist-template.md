@@ -21,9 +21,11 @@ Owner: `name/team`
 ## 2) Quality Gates
 
 - [ ] Clean candidate commit is pushed to `main`; exact SHA recorded.
-- [ ] Manually dispatched `ci.yml` run for that exact SHA completes green:
+- [ ] Manually dispatched `ci.yml` and `ci-macos.yml` runs for that exact SHA
+  both complete green:
   - [ ] `gh workflow run ci.yml --ref main`
-  - [ ] matching run watched with `gh run watch <RUN_ID> --exit-status`
+  - [ ] `gh workflow run ci-macos.yml --ref main`
+  - [ ] both matching runs watched with `gh run watch <RUN_ID> --exit-status`
 - [ ] Release preflight passes:
   - [ ] `effigy release:preflight --tag v0.__.__` (Effigy repo task)
 - [ ] Safe release simulation passes:

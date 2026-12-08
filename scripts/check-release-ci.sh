@@ -1,7 +1,7 @@
 #!/bin/sh
 
-# The release's hosted CI gate: exactly one `workflow_dispatch` run of
-# `ci.yml`, for the exact release candidate.
+# The release's hosted CI gate: exactly one `workflow_dispatch` run of each
+# hosted CI workflow, `ci.yml` and `ci-macos.yml`, for the exact candidate.
 #
 # A gate is an ordinary repo task, so the runner tells it which commit to
 # prove (`EFFIGY_RELEASE_COMMIT`, contract 054 §3). Run by hand, the work
@@ -26,55 +26,61 @@ if [ "$head_sha" != "$candidate_sha" ]; then
 fi
 # One line per run: "<databaseId> <headSha> <status> <conclusion>-or-dash <url>".
 # `--commit` and `--event` already narrow the query; the gate re-checks the SHA.
-runs="$(
-  gh run list \
-    --workflow ci.yml \
-    --branch main \
-    --commit "$candidate_sha" \
-    --event workflow_dispatch \
-    --limit 20 \
-    --json databaseId,headSha,status,conclusion,url \
-    --jq '.[] | "\(.databaseId) \(.headSha) \(.status) \(.conclusion // "-") \(.url)"'
-)"
+verify_workflow() {
+  workflow="$1"
+  runs="$(
+    gh run list \
+      --workflow "$workflow" \
+      --branch main \
+      --commit "$candidate_sha" \
+      --event workflow_dispatch \
+      --limit 20 \
+      --json databaseId,headSha,status,conclusion,url \
+      --jq '.[] | "\(.databaseId) \(.headSha) \(.status) \(.conclusion // "-") \(.url)"'
+  )"
 
-if [ -z "$runs" ]; then
-  echo "release blocked: no workflow_dispatch run of ci.yml exists for candidate commit $candidate_sha" >&2
-  echo "dispatch ci.yml on main for this exact commit, wait for success, then retry" >&2
-  exit 1
-fi
+  if [ -z "$runs" ]; then
+    echo "release blocked: no workflow_dispatch run of $workflow exists for candidate commit $candidate_sha" >&2
+    echo "dispatch $workflow on main for this exact commit, wait for success, then retry" >&2
+    return 1
+  fi
 
-count="$(printf '%s\n' "$runs" | wc -l | tr -d ' ')"
-if [ "$count" -ne 1 ]; then
-  echo "release blocked: $count workflow_dispatch runs of ci.yml exist for candidate commit $candidate_sha, so this release cannot tell which run it started" >&2
-  echo "candidate runs:" >&2
-  printf '%s\n' "$runs" | while read -r run_id run_sha run_status run_conclusion run_url; do
-    printf '  run #%s %s (%s/%s)\n' "$run_id" "$run_url" "$run_status" "$run_conclusion" >&2
-  done
-  echo "wait for the other dispatch to finish, or re-dispatch once and retry when only this release's run is live" >&2
-  exit 1
-fi
+  count="$(printf '%s\n' "$runs" | wc -l | tr -d ' ')"
+  if [ "$count" -ne 1 ]; then
+    echo "release blocked: $count workflow_dispatch runs of $workflow exist for candidate commit $candidate_sha, so this release cannot tell which run it started" >&2
+    echo "candidate runs:" >&2
+    printf '%s\n' "$runs" | while read -r run_id run_sha run_status run_conclusion run_url; do
+      printf '  run #%s %s (%s/%s)\n' "$run_id" "$run_url" "$run_status" "$run_conclusion" >&2
+    done
+    echo "wait for the other dispatch to finish, or re-dispatch once and retry when only this release's run is live" >&2
+    return 1
+  fi
 
-# The fields carry no spaces, so word splitting reads them back.
-# shellcheck disable=SC2086
-set -- $runs
-run_id="$1"
-run_sha="$2"
-run_status="$3"
-run_conclusion="$4"
-run_url="$5"
+  # The fields carry no spaces, so word splitting reads them back.
+  # shellcheck disable=SC2086
+  set -- $runs
+  run_id="$1"
+  run_sha="$2"
+  run_status="$3"
+  run_conclusion="$4"
+  run_url="$5"
 
-if [ "$run_sha" != "$candidate_sha" ]; then
-  echo "release blocked: hosted CI run #$run_id is for commit $run_sha, not candidate commit $candidate_sha" >&2
-  exit 1
-fi
-if [ "$run_status" != "completed" ]; then
-  echo "release blocked: hosted CI run #$run_id for candidate commit $candidate_sha is $run_status, not completed" >&2
-  echo "wait for $run_url, then retry" >&2
-  exit 1
-fi
-if [ "$run_conclusion" != "success" ]; then
-  echo "release blocked: hosted CI run #$run_id for candidate commit $candidate_sha concluded $run_conclusion" >&2
-  exit 1
-fi
+  if [ "$run_sha" != "$candidate_sha" ]; then
+    echo "release blocked: hosted CI run #$run_id is for commit $run_sha, not candidate commit $candidate_sha (workflow $workflow)" >&2
+    return 1
+  fi
+  if [ "$run_status" != "completed" ]; then
+    echo "release blocked: hosted CI run #$run_id of $workflow for candidate commit $candidate_sha is $run_status, not completed" >&2
+    echo "wait for $run_url, then retry" >&2
+    return 1
+  fi
+  if [ "$run_conclusion" != "success" ]; then
+    echo "release blocked: hosted CI run #$run_id of $workflow for candidate commit $candidate_sha concluded $run_conclusion" >&2
+    return 1
+  fi
 
-echo "CI is green for candidate commit $candidate_sha (run #$run_id $run_url)"
+  echo "$workflow is green for candidate commit $candidate_sha (run #$run_id $run_url)"
+}
+
+verify_workflow ci.yml
+verify_workflow ci-macos.yml

@@ -119,9 +119,9 @@ effigy secrets import infra/local.env --json
 
 ## Release inspection (read-only)
 
-First prove the clean, pushed candidate commit through a manually dispatched
-`ci.yml` run. Release inspection checks that exact-SHA proof; it does not
-accept a green run from another commit.
+First prove the clean, pushed candidate commit through manually dispatched
+`ci.yml` and `ci-macos.yml` runs. Release inspection checks both exact-SHA
+runs; it does not accept a green run from another commit.
 
 ```bash
 effigy release --plan                  # dry-run the release flow
