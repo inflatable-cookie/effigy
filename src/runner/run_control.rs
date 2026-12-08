@@ -312,8 +312,9 @@ fn stop_foreground(record: &RunRecord, wait: Duration, json: bool) -> Result<Str
         let started = Instant::now();
         while !record.foreground_released() {
             if started.elapsed() >= wait {
-                return Err(parked_or_unknown(
+                return Err(signalled_pending_custody(
                     record,
+                    wait,
                     "the verified foreground owner was signalled but custody has not released its \
                      gate",
                 ));
@@ -1013,6 +1014,55 @@ fn parked_or_unknown(record: &RunRecord, reason: &str) -> RunnerError {
         };
     }
     unknown(&run, reason)
+}
+
+/// A foreground stop whose signal was delivered to the verified owner, but
+/// whose custody gate is still held past the wait window. Unlike the
+/// un-signalled `parked_or_unknown` / `unknown` paths, this must never claim
+/// the run is unaffected or that no signal was sent: the signal went out,
+/// and the caller must recheck cancellation with `effigy run status`.
+/// (effigy#1259)
+fn signalled_pending_custody(record: &RunRecord, wait: Duration, reason: &str) -> RunnerError {
+    let run = record.view.run_id.clone();
+    if let Some(holder) = record.parked_snapshot() {
+        return RunnerError::RunControl {
+            code: 1,
+            detail: format!(
+                "run `{run}`: outcome unknown, because runtime evidence cannot be verified ({reason}). \
+                 The stop signal was delivered to the verified foreground owner, but custody has not \
+                 released its gate within {} ms; recheck cancellation with `effigy run status {run}`. \
+                 Holder: {}. Release with `{}`",
+                wait.as_millis(),
+                holder.named(),
+                holder.release_command()
+            ),
+            details_json: json_text(&UnknownHolderPayload {
+                schema: RUN_SCHEMA,
+                schema_version: 1,
+                selector: &run,
+                state: "unknown",
+                reason,
+                holder: HolderView::of(&holder),
+                release_command: holder.release_command(),
+            }),
+        };
+    }
+    RunnerError::RunControl {
+        code: 1,
+        detail: format!(
+            "run `{run}`: outcome unknown, because runtime evidence cannot be verified ({reason}). \
+             The stop signal was delivered to the verified foreground owner, but custody has not \
+             released its gate within {} ms; recheck cancellation with `effigy run status {run}`",
+            wait.as_millis(),
+        ),
+        details_json: json_text(&UnknownPayload {
+            schema: RUN_SCHEMA,
+            schema_version: 1,
+            selector: &run,
+            state: "unknown",
+            reason,
+        }),
+    }
 }
 
 fn find(checkout: &Path, selector: &str) -> Result<RunRecord, RunnerError> {
