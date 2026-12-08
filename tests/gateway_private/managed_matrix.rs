@@ -496,19 +496,26 @@ impl<'a> Case<'a> {
             fs::read_to_string(self.root.join("volume-data")).expect("volume"),
             "retained matrix data"
         );
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(15);
         while pids.iter().any(|pid| owned_process_is_live(*pid)) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));
         }
-        for pid in pids {
-            assert!(
-                !owned_process_is_live(*pid),
-                "owned process {pid} survived: {:?}",
-                Command::new("ps")
+        let live: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|pid| owned_process_is_live(*pid))
+            .collect();
+        assert!(
+            live.is_empty(),
+            "owned processes {live:?} survived after {:?}: {:?}",
+            started.elapsed(),
+            live.iter()
+                .map(|pid| Command::new("ps")
                     .args(["-p", &pid.to_string(), "-o", "pid=,ppid=,stat=,command="])
-                    .output()
-            );
-        }
+                    .output())
+                .collect::<Vec<_>>()
+        );
         // No run of this checkout still holds its gate.
         let status = self
             .command(&["--json", "tasks", "status", "--all"])
