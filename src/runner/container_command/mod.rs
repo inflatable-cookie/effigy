@@ -75,6 +75,7 @@ pub(in crate::runner) mod support;
 #[cfg(test)]
 pub(super) mod test_support;
 mod volume;
+pub(in crate::runner) mod oxide_cross_build;
 pub(in crate::runner) mod workspace_artifact_builder;
 pub(in crate::runner) mod workspace_artifact_source;
 pub(in crate::runner) mod workspace_integrations;

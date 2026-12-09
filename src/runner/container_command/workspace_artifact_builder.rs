@@ -42,6 +42,7 @@ use crate::runner::task_engine::TaskRun;
 
 use super::barge_lifecycle::{self, LeaseIntent};
 use super::barge_remote_build;
+use super::oxide_cross_build;
 use super::workspace_artifact_source;
 
 /// Whether the builder's environment is recorded as retained: its record
@@ -870,7 +871,16 @@ pub(in crate::runner) fn build(repo_root: &Path, command: &[String]) -> Result<(
     let triple = release_triple()?;
     let previous_lease =
         effigy_containers::recorded_barge_lease(repo_root, &policy.profile, &policy.project_name);
-    let placement = match barge_lifecycle::resolve_builder(&policy, &triple, command)? {
+    // With an Oxide cross route, a container placement is deferred: Oxide's
+    // tiers run first and the Colima builder is reserved only if they decline.
+    let defer_container = oxide_cross_build::eligible(&triple);
+    let placement = match barge_lifecycle::resolve_builder_placement(
+        &policy,
+        &triple,
+        command,
+        true,
+        defer_container,
+    )? {
         Some(barge_lifecycle::BuilderPlacement::Remote(remote)) => {
             match barge_remote_build::build(*remote, repo_root, &triple, &stop)? {
                 barge_remote_build::Settled::Published => return Ok(()),
@@ -878,9 +888,28 @@ pub(in crate::runner) fn build(repo_root: &Path, command: &[String]) -> Result<(
                 // the remote lease is already returned.
                 barge_remote_build::Settled::FallBackLocal { reason } => {
                     eprintln!("[warn] remote Linux workspace artifact build fell back to local placement: {reason}");
-                    barge_lifecycle::resolve_builder_local(&policy, &triple, command)?
+                    barge_lifecycle::resolve_builder_placement(
+                        &policy,
+                        &triple,
+                        command,
+                        false,
+                        defer_container,
+                    )?
                 }
             }
+        }
+        other => other,
+    };
+    let placement = match placement {
+        None if defer_container => {
+            if oxide_cross_build::build(repo_root, &policy, &triple, &check_interruption)?
+                == oxide_cross_build::Outcome::Published
+            {
+                return Ok(());
+            }
+            // No Oxide tier applied: the container placement that deferral left
+            // open is reserved now, exactly as an undeferred resolution would.
+            barge_lifecycle::resolve_builder_local(&policy, &triple, command)?
         }
         other => other,
     };
@@ -1779,5 +1808,345 @@ mod tests {
                 "probe must scale du kilobytes with POSIX integer arithmetic"
             );
         }
+    }
+}
+
+/// Oxide tier coverage: the ladder's gates, the `oxide targets` report, and the
+/// tier runner driven by a stub `oxide` through the real publication path.
+#[cfg(test)]
+mod oxide_tier_tests {
+    use std::path::{Path, PathBuf};
+
+    use crate::runner::container_command::oxide_cross_build::{self, Outcome};
+    use crate::runner::container_command::workspace_artifact_source::workspace_source_digest;
+    use crate::runner::error::RunnerError;
+
+    const X86_GNU: &str = "x86_64-unknown-linux-gnu";
+    const STUB_BYTES: &str = "effigy-stub-binary";
+
+    fn ok() -> Result<(), RunnerError> {
+        Ok(())
+    }
+
+    fn ready_report(triple: &str) -> String {
+        format!(
+            r#"{{"schema":"oxide.targets/1","targets":["{triple}"],"zigbuild":{{"available":true,"targets":["{triple}"]}}}}"#
+        )
+    }
+
+    #[test]
+    fn oxide_cross_labels_follow_the_gnu_arch_and_skip_musl() {
+        assert_eq!(
+            oxide_cross_build::cross_label("aarch64-unknown-linux-gnu").as_deref(),
+            Some("cross-aarch64-gnu")
+        );
+        assert_eq!(
+            oxide_cross_build::cross_label(X86_GNU).as_deref(),
+            Some("cross-x86_64-gnu")
+        );
+        assert_eq!(
+            oxide_cross_build::cross_label("x86_64-unknown-linux-musl"),
+            None
+        );
+        assert_eq!(
+            oxide_cross_build::cross_label("aarch64-unknown-linux-musl"),
+            None
+        );
+    }
+
+    #[test]
+    fn oxide_targets_report_gates_the_local_tier_on_schema_and_readiness() {
+        let ready = ready_report(X86_GNU);
+        assert_eq!(oxide_cross_build::targets_ready(&ready, X86_GNU), Ok(true));
+        // A target the zig toolchain does not list is not ready.
+        assert_eq!(
+            oxide_cross_build::targets_ready(&ready, "aarch64-unknown-linux-gnu"),
+            Ok(false)
+        );
+        let unavailable = ready.replace(r#""available":true"#, r#""available":false"#);
+        assert_eq!(
+            oxide_cross_build::targets_ready(&unavailable, X86_GNU),
+            Ok(false)
+        );
+        let other_schema = ready.replace("oxide.targets/1", "oxide.targets/2");
+        assert!(oxide_cross_build::targets_ready(&other_schema, X86_GNU).is_err());
+        assert!(oxide_cross_build::targets_ready("not json", X86_GNU).is_err());
+    }
+
+    #[test]
+    fn oxide_escapes_and_container_fixtures_keep_the_container_route() {
+        let none = |_: &str| None::<String>;
+        assert!(!oxide_cross_build::excluded(none));
+        let escape = |name: &str| (name == "EFFIGY_OXIDE_ESCAPE").then(|| "cargo".to_owned());
+        assert!(oxide_cross_build::excluded(escape));
+        // Only the exact escape value excludes; any other value keeps Oxide.
+        let other = |name: &str| (name == "EFFIGY_OXIDE_ESCAPE").then(|| "1".to_owned());
+        assert!(!oxide_cross_build::excluded(other));
+        let builder = |name: &str| {
+            (name == "EFFIGY_WORKSPACE_ARTIFACT_BUILDER").then(|| "container".to_owned())
+        };
+        assert!(oxide_cross_build::excluded(builder));
+        let fixture = |name: &str| (name == "EFFIGY_TEST_CONTAINERS_HOME").then(|| "/x".to_owned());
+        assert!(oxide_cross_build::excluded(fixture));
+    }
+
+    #[test]
+    fn oxide_remote_tier_needs_the_exact_opt_in_value() {
+        assert!(!oxide_cross_build::remote_opted_in(None));
+        assert!(!oxide_cross_build::remote_opted_in(Some("0")));
+        assert!(!oxide_cross_build::remote_opted_in(Some("true")));
+        assert!(oxide_cross_build::remote_opted_in(Some("1")));
+    }
+
+    #[test]
+    fn oxide_absent_or_musl_leaves_the_container_route_quietly() {
+        let repo = oxide_checkout();
+        let missing = std::path::Path::new("/nonexistent/effigy-test-oxide");
+        let outcome = oxide_cross_build::build_tiers(
+            missing.as_os_str(),
+            repo.path(),
+            X86_GNU,
+            false,
+            || panic!("no remote probe without a working oxide"),
+            &ok,
+        )
+        .expect("quiet fallthrough");
+        assert_eq!(outcome, Outcome::NotPlaced);
+        let musl = oxide_cross_build::build_tiers(
+            missing.as_os_str(),
+            repo.path(),
+            "x86_64-unknown-linux-musl",
+            true,
+            || panic!("musl has no cross route"),
+            &ok,
+        )
+        .expect("musl is not placed");
+        assert_eq!(musl, Outcome::NotPlaced);
+        assert!(!artifact_path(repo.path(), X86_GNU).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oxide_local_tier_publishes_binary_receipt_and_sidecar_through_publication() {
+        let repo = oxide_checkout();
+        let (_stub, program, _log) = stub_oxide(X86_GNU, false, None);
+        let outcome = oxide_cross_build::build_tiers(
+            program.as_os_str(),
+            repo.path(),
+            X86_GNU,
+            false,
+            || panic!("the remote probe must not run without the opt-in"),
+            &ok,
+        )
+        .expect("local Oxide tier publishes");
+        assert_eq!(outcome, Outcome::Published);
+
+        let artifact = artifact_path(repo.path(), X86_GNU);
+        assert_eq!(std::fs::read(&artifact).unwrap(), STUB_BYTES.as_bytes());
+        let receipt = std::fs::read_to_string(receipt_path(repo.path(), X86_GNU)).unwrap();
+        let digest = effigy_core::git_source::sha256_hex(STUB_BYTES.as_bytes());
+        assert!(receipt.contains(&format!("sha256={digest}\n")), "{receipt}");
+        assert!(
+            receipt.contains("build_kind=workspace-artifact\n"),
+            "{receipt}"
+        );
+        assert!(
+            receipt.contains(&format!("release_triple={X86_GNU}\n")),
+            "{receipt}"
+        );
+        let source = workspace_source_digest(repo.path()).unwrap();
+        assert!(
+            receipt.contains(&format!("source_closure_sha256={source}\n")),
+            "{receipt}"
+        );
+        let sidecar = std::fs::read_to_string(sidecar_path(repo.path(), X86_GNU)).unwrap();
+        assert_eq!(
+            sidecar,
+            format!("{}\n", effigy_core::build_info::active_version())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oxide_source_change_during_the_build_refuses_publication() {
+        let repo = oxide_checkout();
+        let (_stub, program, _log) =
+            stub_oxide(X86_GNU, false, Some(r"printf 'changed\n' > kept.txt"));
+        let error = oxide_cross_build::build_tiers(
+            program.as_os_str(),
+            repo.path(),
+            X86_GNU,
+            false,
+            || false,
+            &ok,
+        )
+        .expect_err("a changed source must not publish");
+        assert!(
+            error
+                .to_string()
+                .contains("source changed during the build"),
+            "{error}"
+        );
+        assert!(!artifact_path(repo.path(), X86_GNU).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oxide_remote_tier_is_skipped_without_the_opt_in() {
+        let repo = oxide_checkout();
+        let (_stub, program, log) = stub_oxide(X86_GNU, false, None);
+        let outcome = oxide_cross_build::build_tiers(
+            program.as_os_str(),
+            repo.path(),
+            X86_GNU,
+            false,
+            || panic!("the remote probe must not run without the opt-in"),
+            &ok,
+        )
+        .expect("local publish");
+        assert_eq!(outcome, Outcome::Published);
+        let calls = stub_calls(&log);
+        assert!(
+            calls.iter().all(|call| !call.contains("--platform")),
+            "{calls:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oxide_failed_remote_build_falls_back_to_the_local_tier() {
+        let repo = oxide_checkout();
+        let (_stub, program, log) = stub_oxide(X86_GNU, true, None);
+        let outcome = oxide_cross_build::build_tiers(
+            program.as_os_str(),
+            repo.path(),
+            X86_GNU,
+            true,
+            || true,
+            &ok,
+        )
+        .expect("the local tier publishes after the remote failure");
+        assert_eq!(outcome, Outcome::Published);
+        let calls = stub_calls(&log);
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.ends_with("--platform linux+label=cross-x86_64-gnu")),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("build ") && !call.contains("--platform")),
+            "{calls:?}"
+        );
+        assert_eq!(
+            std::fs::read(artifact_path(repo.path(), X86_GNU)).unwrap(),
+            STUB_BYTES.as_bytes()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oxide_interruption_stops_before_the_local_fallback() {
+        let repo = oxide_checkout();
+        let (_stub, program, log) = stub_oxide(X86_GNU, true, None);
+        let interrupted = || Err(RunnerError::task_invocation("interrupted"));
+        let error = oxide_cross_build::build_tiers(
+            program.as_os_str(),
+            repo.path(),
+            X86_GNU,
+            true,
+            || true,
+            &interrupted,
+        )
+        .expect_err("an interrupted run stops");
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        let calls = stub_calls(&log);
+        assert!(
+            calls
+                .iter()
+                .all(|call| !call.starts_with("build ") || call.contains("--platform")),
+            "{calls:?}"
+        );
+        assert!(!artifact_path(repo.path(), X86_GNU).exists());
+    }
+
+    fn artifact_path(repo: &Path, triple: &str) -> PathBuf {
+        repo.join(".effigy/linux-release/artifacts")
+            .join(format!("effigy-{triple}"))
+    }
+
+    fn receipt_path(repo: &Path, triple: &str) -> PathBuf {
+        repo.join(".effigy/linux-release/artifacts")
+            .join(format!("effigy-{triple}.receipt"))
+    }
+
+    fn sidecar_path(repo: &Path, triple: &str) -> PathBuf {
+        repo.join(".effigy/linux-release/artifacts")
+            .join(format!("effigy-{triple}.active-version"))
+    }
+
+    #[cfg(unix)]
+    fn stub_calls(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A stub `oxide`: `targets --json` reports the triple ready, and `build`
+    /// writes its binary where Oxide leaves one. `fail_remote` fails a
+    /// `--platform` build; `tamper` runs inside the build before the output.
+    #[cfg(unix)]
+    fn stub_oxide(
+        triple: &str,
+        fail_remote: bool,
+        tamper: Option<&str>,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let program = dir.path().join("oxide");
+        let remote_failure = if fail_remote { "exit 1" } else { ":" };
+        let tamper = tamper.unwrap_or(":");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$1\" in\n  targets)\n    cat <<'JSON'\n{report}\nJSON\n    ;;\n  build)\n    case \"$*\" in\n      *--platform*) {remote_failure} ;;\n    esac\n    {tamper}\n    mkdir -p 'target/{triple}/release'\n    printf '%s' '{STUB_BYTES}' > 'target/{triple}/release/effigy'\n    ;;\n  *) exit 2 ;;\nesac\n",
+            log = log.display(),
+            report = ready_report(triple),
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, program, log)
+    }
+
+    /// A checkout with one tracked file, as the source closure requires.
+    fn oxide_checkout() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "--quiet"]);
+        std::fs::write(repo.path().join("kept.txt"), "one\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "--quiet", "-m", "base"]);
+        repo
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "effigy test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "effigy test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
