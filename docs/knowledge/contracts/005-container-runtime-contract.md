@@ -1331,6 +1331,8 @@ Repeated commands in one worktree reuse the token. Recreating a worktree at the
 same path creates a new token. Without `stable_ports`, the primary checkout
 keeps its existing project name and explicit-port behavior.
 
+`effigy bootstrap --ephemeral` marks a full clone in local Git config before setup, seed or start; an already scoped checkout needs no new marker. A plan does not write it. For an unmarked full clone, bootstrap checks declared non-shared projects and gateway claims for another checkout before those phases. It offers isolation on an interactive terminal and otherwise refuses a detected collision with the `--ephemeral` remedy. Volume-only evidence requires no prior environment record, so an existing primary checkout can bootstrap again. Live inventory never starts a stopped Colima profile.
+
 `effigy container scope --json` is the policy-independent checkout identity
 query for archive callers. It resolves the selected checkout before deletion
 without loading a container declaration, starting a backend, or inspecting

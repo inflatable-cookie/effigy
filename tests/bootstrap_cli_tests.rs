@@ -143,7 +143,7 @@ fn bootstrap_help_is_command_specific() {
     assert!(stdout.contains("bootstrap Help"), "{stdout}");
     assert!(
         stdout.contains(
-            "effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--seed|--no-seed] [--no-start] [--plan] [--json]"
+            "effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--seed|--no-seed] [--no-start] [--ephemeral] [--plan] [--json]"
         ),
         "{stdout}"
     );

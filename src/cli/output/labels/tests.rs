@@ -77,6 +77,7 @@ fn command_kind_and_name_maps_command_variants() {
         no_start: false,
         seed: false,
         no_seed: false,
+        ephemeral: false,
         plan: true,
         output_json: false,
     });

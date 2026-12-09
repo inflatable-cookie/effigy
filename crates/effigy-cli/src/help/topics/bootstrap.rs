@@ -17,7 +17,7 @@ const BOOTSTRAP_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
         "Nothing resets a working copy: an existing destination, pinned source or submodule with local changes or at another commit is reported as drift and left untouched.",
     ],
     usage: text_lines![
-        "effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--seed|--no-seed] [--no-start] [--plan] [--json]",
+        "effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--seed|--no-seed] [--no-start] [--ephemeral] [--plan] [--json]",
         "effigy bootstrap",
         "effigy --json bootstrap <GIT_URL> --plan",
     ],
@@ -28,6 +28,7 @@ const BOOTSTRAP_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
         "--seed" => "Run the ordered seed entries (including in an existing checkout)",
         "--no-seed" => "Skip seed entries",
         "--no-start" => "Run the repo's `setup` selectors but skip its `start` selector",
+        "--ephemeral" => "Isolate this clone's containers, volumes and gateway routes",
         "--plan" => "List the clone, sources, submodules, setup, seed and start without changing anything",
     ],
     trailing_common_options: &[
@@ -40,5 +41,6 @@ const BOOTSTRAP_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
         "effigy bootstrap git@github.com:Cumberland-BS/cbs.git --branch main",
         "effigy bootstrap",
         "effigy bootstrap --no-start",
+        "effigy bootstrap --ephemeral",
     ],
 };

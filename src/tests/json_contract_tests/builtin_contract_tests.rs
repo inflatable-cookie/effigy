@@ -46,6 +46,7 @@ fn bootstrap_plan_json_contract_has_versioned_shape() {
             no_start: false,
             seed: false,
             no_seed: false,
+            ephemeral: false,
             plan: true,
             output_json: true,
         }))

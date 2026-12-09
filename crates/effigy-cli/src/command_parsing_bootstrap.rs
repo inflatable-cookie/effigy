@@ -24,6 +24,7 @@ where
             no_start: false,
             seed: false,
             no_seed: false,
+            ephemeral: false,
             plan: false,
             output_json: false,
         }));
@@ -41,6 +42,7 @@ where
     let mut no_start = false;
     let mut seed = false;
     let mut no_seed = false;
+    let mut ephemeral = false;
     let mut plan = false;
     let mut output_json = false;
 
@@ -50,6 +52,7 @@ where
             "--no-start" => no_start = true,
             "--seed" => seed = true,
             "--no-seed" => no_seed = true,
+            "--ephemeral" => ephemeral = true,
             "--plan" => plan = true,
             "--path" => {
                 path = Some(PathBuf::from(next_required_value(
@@ -120,6 +123,7 @@ where
         no_start,
         seed,
         no_seed,
+        ephemeral,
         plan,
         output_json,
     }))

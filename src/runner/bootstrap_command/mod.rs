@@ -24,6 +24,7 @@ use crate::runner::runtime_session_context::{
 
 use super::error::RunnerError;
 
+mod collision;
 mod prerequisites;
 
 pub(in crate::runner) fn run_bootstrap_with_cwd(
@@ -48,6 +49,8 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
         start_requested,
     )
     .map_err(map_bootstrap_error)?;
+    request.ephemeral = args.ephemeral;
+    request.runtime_scope = scope_label(&request.destination, args.ephemeral)?;
     request.seed_requested = seed_requested;
     request.start_skip_reason = start_skip_reason;
 
@@ -83,6 +86,13 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
                     &missing,
                 )));
             }
+            collision::decide(
+                checkout,
+                args.ephemeral,
+                interactive && !args.output_json,
+                || collision::collisions(checkout, &manifest),
+                collision::prompt,
+            )?;
             Ok::<_, BootstrapError>(manifest.bootstrap)
         },
         |repo_root, selector, phase| {
@@ -103,11 +113,25 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
             })
         },
         |event| {
+            if args.ephemeral {
+                if let BootstrapProgressEvent::RootCheckoutFinished { destination, .. } = &event {
+                    effigy_core::worktree_scope::mark_ephemeral_clone(destination).map_err(
+                        |error| {
+                            BootstrapError::task_invocation(format!(
+                                "cannot enable ephemeral scope: {error}"
+                            ))
+                        },
+                    )?;
+                }
+            }
             progress.borrow_mut().handle(event);
             Ok::<(), BootstrapError>(())
         },
     )
     .map_err(map_bootstrap_error)?;
+
+    result.request.runtime_scope = scope_label(&result.request.destination, false)?;
+    result.request.ephemeral = result.request.runtime_scope == "ephemeral";
 
     if !result.start_ran && (!result.seed_ran.is_empty() || !result.setup_ran.is_empty()) {
         let phase = if result.seed_ran.is_empty() {
@@ -124,6 +148,22 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
         crate_render_bootstrap_result(&result, args.output_json),
         args.output_json,
     ))
+}
+
+fn scope_label(checkout: &Path, requested: bool) -> Result<String, RunnerError> {
+    use effigy_core::worktree_scope::{resolve, ScopeKind};
+    if !checkout.exists() {
+        return Ok(if requested { "ephemeral" } else { "primary" }.to_owned());
+    }
+    let scope =
+        resolve(checkout).map_err(|error| RunnerError::task_invocation(error.to_string()))?;
+    Ok(match scope.map(|scope| scope.kind) {
+        Some(ScopeKind::LinkedWorktree) => "linked-worktree",
+        Some(ScopeKind::EphemeralClone) => "ephemeral",
+        None if requested => "ephemeral",
+        None => "primary",
+    }
+    .to_owned())
 }
 
 /// Inventory the checkout's declared environments rather than stopping a

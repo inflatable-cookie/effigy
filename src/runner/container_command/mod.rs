@@ -52,7 +52,7 @@ pub(in crate::runner) mod data_credentials;
 #[cfg(test)]
 #[path = "data_custody_tests.rs"]
 mod data_custody_tests;
-mod gateway_registration;
+pub(in crate::runner) mod gateway_registration;
 mod handover;
 mod hosts;
 mod lifecycle;
@@ -61,7 +61,7 @@ mod migrate;
 pub(in crate::runner) mod oxide_cross_build;
 pub(in crate::runner) mod policy;
 mod profile;
-mod profile_inventory;
+pub(in crate::runner) mod profile_inventory;
 mod readiness;
 mod render;
 mod restart;

@@ -37,6 +37,8 @@ pub struct BootstrapRequest {
     pub destination_source: &'static str,
     pub branch: Option<String>,
     pub start_requested: bool,
+    pub ephemeral: bool,
+    pub runtime_scope: String,
     pub seed_requested: bool,
     pub start_skip_reason: Option<&'static str>,
 }
@@ -203,6 +205,8 @@ pub fn resolve_bootstrap_request(
             destination_source: "existing-checkout",
             branch: None,
             start_requested,
+            ephemeral: false,
+            runtime_scope: "primary".to_owned(),
             seed_requested: false,
             start_skip_reason: None,
         });
@@ -223,6 +227,8 @@ pub fn resolve_bootstrap_request(
         destination_source,
         branch: branch.map(str::to_owned),
         start_requested,
+        ephemeral: false,
+        runtime_scope: "primary".to_owned(),
         seed_requested: false,
         start_skip_reason: None,
     })
@@ -454,6 +460,8 @@ pub fn render_bootstrap_plan(plan: &BootstrapPlan, output_json: bool) -> String 
         "destination": plan.request.destination.display().to_string(),
         "destination_source": plan.request.destination_source,
         "branch": plan.request.branch,
+        "ephemeral": plan.request.ephemeral,
+        "runtime_scope": plan.request.runtime_scope,
         "manifest_found": plan.manifest_found,
         "manifest_unreadable": plan.manifest_unreadable,
         "plan": {
@@ -486,6 +494,7 @@ pub fn render_bootstrap_plan(plan: &BootstrapPlan, output_json: bool) -> String 
                 .unwrap_or("(existing checkout)")
         ),
         format!("destination: {}", plan.request.destination.display()),
+        format!("runtime scope: {}", plan.request.runtime_scope),
         format!(
             "branch: {}",
             plan.request
@@ -562,6 +571,8 @@ pub fn render_bootstrap_result(result: &BootstrapExecutionResult, output_json: b
         "destination": result.request.destination.display().to_string(),
         "destination_source": result.request.destination_source,
         "branch": result.request.branch,
+        "ephemeral": result.request.ephemeral,
+        "runtime_scope": result.request.runtime_scope,
         "root_repo_state": result.root_repo_state,
         "manifest_found": result.manifest_found,
         "manifest": {
@@ -616,6 +627,7 @@ pub fn render_bootstrap_result(result: &BootstrapExecutionResult, output_json: b
                 .unwrap_or("(existing checkout)")
         ),
         format!("destination: {}", result.request.destination.display()),
+        format!("runtime scope: {}", result.request.runtime_scope),
         format!("root repo: {}", result.root_repo_state),
     ];
     if !result.manifest_found {

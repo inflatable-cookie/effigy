@@ -105,7 +105,7 @@ effigy bootstrap
 ## CLI
 
 ```text
-effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--seed|--no-seed] [--no-start] [--plan] [--json]
+effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--seed|--no-seed] [--no-start] [--ephemeral] [--plan] [--json]
 ```
 
 - `--path <DIR>`: use this destination instead of the URL-derived directory.
@@ -257,3 +257,7 @@ release and printed one deprecation notice per manifest; v0.16 refuses each
 `[bootstrap]` spelling with the replacement above, so `effigy tasks`, selectors,
 `container`, `test` and every other command stop at the manifest until it is
 migrated. See [guide 085](085-v0.15.0-consumer-migration.md).
+
+Use `--ephemeral` for a second full clone to isolate its containers, named volumes and gateway routes. When an unmarked clone would collide with an existing instance, bootstrap prompts to enable isolation; non-interactive runs refuse and suggest `--ephemeral`. A plan never writes the marker.
+
+If bootstrap cannot read the gateway route store or resolve a declared container policy, it stops before setup so a potential collision is not missed. A stopped or unavailable Colima runtime is skipped without starting it.

@@ -445,6 +445,7 @@ pub struct BootstrapArgs {
     pub no_start: bool,
     pub seed: bool,
     pub no_seed: bool,
+    pub ephemeral: bool,
     pub plan: bool,
     pub output_json: bool,
 }
