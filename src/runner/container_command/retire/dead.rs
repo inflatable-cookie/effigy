@@ -70,10 +70,13 @@ impl DeadScope {
 }
 
 /// The text `effigy container retire --dead` prints without `--json`: one block
-/// per retired checkout, and one warning per label it could not read.
+/// per retired checkout, and one warning per label it could not read. The
+/// clean summary appears only when nothing was retired *and* every label was
+/// readable: an unreadable label may name a dead checkout, so it is never
+/// reported as "no dead stacks".
 fn render_dead_retirement(scopes: &[DeadScope], unknown: &[String]) -> String {
     let mut blocks = Vec::new();
-    if scopes.is_empty() {
+    if scopes.is_empty() && unknown.is_empty() {
         blocks.push(NO_DEAD_STACKS.to_owned());
     }
     blocks.extend(scopes.iter().map(|scope| scope.text.clone()));
@@ -285,15 +288,33 @@ mod tests {
             "/a/../b: the checkout label is not an absolute path".to_owned(),
         ];
         let text = render_dead_retirement(&[], &unknown);
-        assert!(text.starts_with(NO_DEAD_STACKS), "{text}");
-        for entry in &unknown {
-            assert!(
-                text.contains(&format!(
-                    "[warn] skipped unreadable checkout label: {entry}"
-                )),
-                "{text}"
-            );
-        }
+        // An unreadable label may name a dead checkout, so no clean summary is
+        // claimed while any label could not be read.
+        assert!(!text.contains(NO_DEAD_STACKS), "{text}");
+        assert_eq!(
+            text.split("\n\n").collect::<Vec<_>>(),
+            unknown
+                .iter()
+                .map(|entry| format!("[warn] skipped unreadable checkout label: {entry}"))
+                .collect::<Vec<_>>(),
+            "{text}"
+        );
+        assert_human(&text);
+    }
+
+    #[test]
+    fn a_human_run_keeps_retired_blocks_and_unreadable_labels_together() {
+        let scope = DeadScope::new("/w/gone", true, &retired("gone-web-1"), None);
+        let unknown = vec!["relative/path: the checkout label is not an absolute path".to_owned()];
+        let text = render_dead_retirement(std::slice::from_ref(&scope), &unknown);
+        let blocks = text.split("\n\n").collect::<Vec<_>>();
+        assert_eq!(blocks.len(), 2, "{text}");
+        assert!(blocks[0].contains("removed container gone-web-1"), "{text}");
+        assert!(
+            blocks[1].starts_with("[warn] skipped unreadable checkout label: relative/path"),
+            "{text}"
+        );
+        assert!(!text.contains(NO_DEAD_STACKS), "{text}");
         assert_human(&text);
     }
 }

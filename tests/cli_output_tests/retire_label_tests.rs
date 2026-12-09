@@ -615,6 +615,28 @@ fn dead_retire_renders_human_text_without_json_and_keeps_the_schema_with_it() {
         vec!["dead-web-1".to_owned()]
     );
     assert_eq!(report["unknown"], serde_json::json!([]));
+
+    // An unreadable label may name a dead checkout, so a run that could not read
+    // every label warns and never claims there are no dead stacks.
+    append(
+        &fixture.state.join("containers"),
+        "unreadable-web-1|app-unreadable|relative/path",
+    );
+    let output = fixture.run_human(&["container", "retire", "--dead", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        stdout.contains("[warn] skipped unreadable checkout label: relative/path"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("no dead checkout stacks found"),
+        "an unreadable label is not a clean scan: {stdout}"
+    );
+    assert!(
+        serde_json::from_str::<Value>(&stdout).is_err(),
+        "not a JSON document: {stdout}"
+    );
 }
 
 #[test]
