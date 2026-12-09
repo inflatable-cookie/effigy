@@ -1103,3 +1103,56 @@ fn concurrent_release_downloads_share_one_fetch() {
         bytes.as_bytes()
     );
 }
+
+#[test]
+fn co_located_guest_is_verified_without_a_producer_or_identity() {
+    let root = linux_artifact_fixture("co-located");
+    let host = host_at(&root.join("bin/effigy"), "exit 91");
+    let guest = root.join("bin/guest/x86_64-unknown-linux-gnu/effigy");
+    write_linux_artifact(&guest, "guest bytes", None);
+    std::fs::write(
+        workspace_effigy_active_version_file(&guest),
+        effigy_core::build_info::active_version(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace_artifact_receipt_path(&guest),
+        format!(
+            "release_triple={}\nsha256={}\n",
+            X86.release_triple(),
+            sha256_text(b"guest bytes").trim_start_matches("sha256:")
+        ),
+    )
+    .unwrap();
+    let acquired = acquire_linux_workspace_effigy_artifact_with(
+        &host,
+        &root,
+        &root,
+        LinuxWorkspaceArtifactSource::Local,
+        X86,
+    )
+    .expect("reuse verified guest");
+    assert_eq!(acquired.artifact, guest);
+    check_acquired_artifact(&acquired, X86).expect("reverify guest");
+    assert!(!workspace_effigy_install_identity_file(&guest).exists());
+    std::fs::write(&guest, "tampered").unwrap();
+    assert!(check_acquired_artifact(&acquired, X86).is_err());
+    assert!(acquire_linux_workspace_effigy_artifact_with(
+        &host,
+        &root,
+        &root,
+        LinuxWorkspaceArtifactSource::Local,
+        X86
+    )
+    .is_err());
+    std::fs::write(&guest, "guest bytes").unwrap();
+    std::fs::write(workspace_effigy_active_version_file(&guest), "stale").unwrap();
+    assert!(acquire_linux_workspace_effigy_artifact_with(
+        &host,
+        &root,
+        &root,
+        LinuxWorkspaceArtifactSource::Local,
+        X86
+    )
+    .is_err());
+}

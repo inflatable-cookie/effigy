@@ -252,6 +252,10 @@ fn allowed_first_party_process_script(relative: &str, contents: &str) -> bool {
         "scripts/build-local-bin.rhai" => {
             contents.contains("process::stream(program, process_args, options)")
         }
+        "scripts/build-local-linux-guest.rhai" => {
+            contents.contains("process::run(program, process_args)")
+                && contents.contains(r#"process::stream("sh", remote)"#)
+        }
         "scripts/install-local-bin-links.rhai" => contents.contains("process::run("),
         "scripts/activate-local-bin.rhai" => {
             contents.contains("process::run(program, process_args)")

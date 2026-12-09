@@ -111,6 +111,8 @@ new_fixture() {
   previous_version="$repo/.local-install/bin/effigy.previous.version"
   mkdir -p "$repo/scripts" "$home" "$stubs"
   cp "$here/scripts/build-local-bin.rhai" \
+    "$here/scripts/build-local-linux-guest.rhai" \
+    "$here/scripts/activate-local-linux-guest.rhai" \
     "$here/scripts/local-codesign.sh" \
     "$here/scripts/install-local-bin-links.rhai" \
     "$here/scripts/activate-local-bin.rhai" \
@@ -128,9 +130,16 @@ alias = "effigy"
 
 [tasks]
 "install:local" = { visibility = "internal", group = "Maintenance", run = [
-  { id = "build", rhai = "scripts/build-local-bin.rhai" },
+  { id = "build", concurrency = 2, parallel = [
+    { id = "host", rhai = "scripts/build-local-bin.rhai" },
+    { id = "linux-guest", rhai = "scripts/build-local-linux-guest.rhai" },
+  ] },
   { id = "launcher", rhai = "scripts/install-local-bin-links.rhai" },
   { id = "activate", rhai = "scripts/activate-local-bin.rhai" },
+] }
+"install:local:linux" = { run = [
+  { rhai = "scripts/build-local-linux-guest.rhai" },
+  { rhai = "scripts/activate-local-linux-guest.rhai" },
 ] }
 TOML
   : >"$log"
@@ -150,9 +159,18 @@ fi
 if [ "${STUB_OXIDE_OMIT_ARTIFACT:-}" = "1" ]; then
   exit 0
 fi
-mkdir -p target/release
-printf '%s\n' "${STUB_RELEASE_BODY:-release-1}" >target/release/effigy
-chmod 0755 target/release/effigy
+target=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "--target" ] && target=$arg
+  [ "$arg" = "--platform" ] && [ "${STUB_OXIDE_REMOTE_FAIL:-}" = 1 ] && exit 5
+  prev=$arg
+done
+dir=target/release
+[ -n "$target" ] && dir=target/$target/release
+mkdir -p "$dir"
+printf '%s\n' "${STUB_RELEASE_BODY:-release-1}" >"$dir/effigy"
+chmod 0755 "$dir/effigy"
 STUB
   cat >"$stubs/cargo" <<'STUB'
 #!/bin/sh
@@ -163,7 +181,7 @@ STUB
   cat >"$stubs/uname" <<'STUB'
 #!/bin/sh
 printf 'uname %s\n' "$*" >>"$FIXTURE_LOG"
-printf '%s\n' "${STUB_UNAME:-Darwin}"
+if [ "${1:-}" = "-m" ]; then echo "${STUB_ARCH:-x86_64}"; else printf '%s\n' "${STUB_UNAME:-Darwin}"; fi
 STUB
   cat >"$stubs/security" <<'STUB'
 #!/bin/sh
@@ -280,10 +298,11 @@ run_install() { # [env assignment ...]
   # an extra call that no install step made.
   (cd "$repo" && env -u GITHUB_ACTIONS -u EFFIGY_OXIDE_ESCAPE \
     HOME="$home" OXIDE_POOL="$fx/pool" FIXTURE_LOG="$log" FIXTURE_KEYCHAIN="$keychain" \
+    EFFIGY_INSTALL_LINUX_TARGETS=off \
     GIT_CEILING_DIRECTORIES="$fx" \
     REAL_CP="$real_cp" REAL_MV="$real_mv" REAL_CHMOD="$real_chmod" \
     PATH="$stubs:/usr/bin:/bin:/usr/sbin:/sbin" \
-    "$@" "${parent_binary:-$binary}" install:local) >"$out" 2>&1
+    "$@" "${parent_binary:-$binary}" "${install_task:-install:local}") >"$out" 2>&1
 }
 
 # Run the signing helper itself, against the same private keychain.
@@ -701,6 +720,40 @@ check_eq "retry of the same build exits 0" "$?" 0
 check_file_eq "retry of the same build keeps the rollback binary" "$previous" "release-1"
 check_file_eq "retry of the same build keeps the rollback version" "$previous_version" "v1.2.3+local.unknown"
 check_contains "retry names why the rollback binary was kept" "$out" "keeping the existing rollback binary"
+
+
+# Guest builds use fresh fixtures and exercise remote placement and activation.
+new_fixture
+run_install EFFIGY_INSTALL_LINUX_TARGETS= STUB_OXIDE_REMOTE_FAIL=1
+rc=$?
+guest="$repo/.local-install/bin/guest/x86_64-unknown-linux-gnu/effigy"
+check_eq "guest fallback install exits 0" "$rc" 0
+check_contains "remote cross-build is attempted" "$log" "--platform linux+label=cross-x86_64-gnu"
+check_contains "local cross-build follows" "$log" "--target x86_64-unknown-linux-gnu --glibc 2.35"
+check_file_eq "guest version matches host" "$guest.active-version" "$(cat "$active_version")"
+check_eq "guest receipt hashes activated bytes" "$(receipt_field "$guest.receipt" sha256)" "$(file_hash "$guest")"
+new_fixture
+run_install EFFIGY_INSTALL_LINUX_TARGETS= EFFIGY_OXIDE_REMOTE_CROSS=0
+check_eq "local placement install exits 0" "$?" 0
+check_absent "remote placement is disabled" "$log" "--platform"
+new_fixture
+run_install EFFIGY_INSTALL_LINUX_TARGETS=off
+check_eq "guest opt-out exits 0" "$?" 0
+check_contains "guest opt-out is reported" "$out" "skipped Linux guest binary"
+new_fixture
+run_install EFFIGY_INSTALL_LINUX_TARGETS='aarch64-unknown-linux-musl, x86_64-unknown-linux-gnu'
+check_eq "multiple guest install exits 0" "$?" 0
+[ -f "$repo/.local-install/bin/guest/aarch64-unknown-linux-musl/effigy" ] && ok "musl guest activated" || fail "musl guest missing"
+[ -f "$repo/.local-install/bin/guest/x86_64-unknown-linux-gnu/effigy" ] && ok "gnu guest activated" || fail "gnu guest missing"
+
+new_fixture
+install_task=install:local:linux
+run_install EFFIGY_INSTALL_LINUX_TARGETS=x86_64-unknown-linux-musl
+rc=$?
+install_task=install:local
+check_eq "standalone guest install exits 0" "$rc" 0
+[ -f "$repo/.local-install/bin/guest/x86_64-unknown-linux-musl/effigy" ] && ok "standalone guest activated" || fail "standalone guest missing"
+[ ! -e "$active" ] && ok "standalone install does not build host" || fail "standalone installed host"
 
 echo
 if [ "$fails" -eq 0 ]; then

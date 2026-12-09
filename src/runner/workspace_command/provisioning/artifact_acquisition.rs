@@ -7,8 +7,8 @@ use super::artifact_plan::{
 use super::artifact_receipt::{
     describe_linux_workspace_artifact_refusal, linux_workspace_artifact_produced_since,
     linux_workspace_artifact_producer_receipt_is_fresh, linux_workspace_effigy_artifact_is_current,
-    workspace_effigy_local_install_identity, workspace_effigy_release_install_identity,
-    write_artifact_identity,
+    verify_guest_artifact, workspace_effigy_local_install_identity,
+    workspace_effigy_release_install_identity, write_artifact_identity,
 };
 use super::artifact_release::ensure_downloaded_linux_workspace_effigy_artifact;
 use super::guest_io::ComposeWorkspaceGuest;
@@ -36,6 +36,7 @@ pub(in crate::runner) struct HostWorkspaceArtifact {
     /// The install identity the bytes are current for: the checkout identity for
     /// a development build, the release identity for a download.
     pub(in crate::runner) install_identity: String,
+    co_located: bool,
 }
 
 /// Acquire the declared workspace artifact before opening activation (§8.9).
@@ -107,6 +108,9 @@ pub(super) fn check_acquired_artifact(
             artifact.target.release_triple(),
         )));
     }
+    if artifact.co_located {
+        return verify_guest_artifact(&artifact.artifact, target).map(|_| ());
+    }
     if !linux_workspace_effigy_artifact_is_current(
         &artifact.artifact,
         target,
@@ -128,6 +132,42 @@ pub(super) fn acquire_linux_workspace_effigy_artifact_with(
     source: LinuxWorkspaceArtifactSource,
     target: LinuxWorkspaceTarget,
 ) -> Result<HostWorkspaceArtifact, RunnerError> {
+    // A local install carries its own verified guest, independent of checkout discovery.
+    let local_stamp = super::artifact_receipt::read_trimmed_identity_file(
+        &super::artifact_receipt::workspace_effigy_active_version_file(host_binary),
+    )
+    .is_some_and(|version| version.contains("+local."));
+    let install_path = host_binary
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == ".local-install");
+    let build_path = host_binary.parent().is_some_and(|profile| {
+        profile
+            .file_name()
+            .is_some_and(|name| name == "debug" || name == "release")
+            && profile
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == "target")
+    });
+    if source != LinuxWorkspaceArtifactSource::Download
+        && (source == LinuxWorkspaceArtifactSource::Local
+            || local_stamp
+            || install_path
+            || build_path)
+    {
+        if let Some(artifact) = co_located_guest_artifact_path(host_binary, target) {
+            if verify_guest_artifact(&artifact, target).is_ok() {
+                return Ok(HostWorkspaceArtifact {
+                    target,
+                    artifact,
+                    install_identity: String::new(),
+                    co_located: true,
+                });
+            }
+        }
+    }
     match artifact_plan(host_binary, workspace_repo_root, cwd, source)? {
         ArtifactPlan::Build { checkout } => {
             ensure_local_linux_workspace_effigy_artifact(host_binary, &checkout, target)
@@ -136,8 +176,22 @@ pub(super) fn acquire_linux_workspace_effigy_artifact_with(
             target,
             artifact: ensure_downloaded_linux_workspace_effigy_artifact(target)?,
             install_identity: workspace_effigy_release_install_identity(),
+            co_located: false,
         }),
     }
+}
+
+fn co_located_guest_artifact_path(
+    host_binary: &Path,
+    target: LinuxWorkspaceTarget,
+) -> Option<PathBuf> {
+    Some(
+        host_binary
+            .parent()?
+            .join("guest")
+            .join(target.release_triple())
+            .join("effigy"),
+    )
 }
 
 pub(in crate::runner) fn local_artifact_identity(
@@ -208,6 +262,7 @@ fn bind_verified_linux_workspace_effigy_artifact(
         target,
         artifact: artifact_path.to_path_buf(),
         install_identity: install_identity.to_owned(),
+        co_located: false,
     })
 }
 

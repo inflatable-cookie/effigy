@@ -59,7 +59,10 @@ diagnostics on an owned synthetic tree; it does not replace the live check.
 - `install:local` builds this checkout's optimized release binary through
   `oxide build --release --bin effigy` and installs the exact release binary
   Oxide uplifts to `target/release/effigy`; a missing release output fails
-  instead of falling back to another profile or to Cargo.
+  instead of falling back to another profile or to Cargo. In parallel it builds
+  the selected Linux guests through Oxide and activates them beside the host.
+  `install:local:linux` builds and activates guests without rebuilding the host;
+  `EFFIGY_INSTALL_LINUX_TARGETS` selects supported triples or `off`.
   `EFFIGY_OXIDE_ESCAPE=cargo effigy install:local` runs the same build as plain
   Cargo and produces the same `target/release/effigy`. Signing the activated
   copy (guide 010) runs after that build, through `scripts/local-codesign.sh`,
@@ -85,6 +88,7 @@ diagnostics on an owned synthetic tree; it does not replace the live check.
 
 | Route | Kind | Rule | Reason |
 | --- | --- | --- | --- |
+| `scripts/build-local-linux-guest.rhai` | transitioned | — | Guest builds use the Oxide selector; the Cargo escape omits Oxide-only cross-build options. |
 | `scripts/oxide-selector.sh` | transitioned | — | The one place that spells a plain Cargo command: it owns the `EFFIGY_OXIDE_ESCAPE=cargo` and `GITHUB_ACTIONS=true` escapes and the private-HOME `OXIDE_POOL` pass-through for every routed selector. |
 | `release.gates.format` | genuine exception | 8 | `config/release.toml` stays on Cargo until formal v0.15: release workflow callers, and hosted runners have no Oxide. |
 | `release.gates.test` | genuine exception | 8 | Release gate uses the hosted CI nextest configuration for process isolation, followed by Cargo doc tests. Hosted runners have no Oxide. |
