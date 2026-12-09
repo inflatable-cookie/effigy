@@ -1118,8 +1118,11 @@ fn each_scoped_managed_session_connects_to_only_its_own_test_database() {
     )) else {
         return;
     };
-    with_private_gateway("scoped-managed-database-reach", || {
-        let primary = primary_checkout("scoped-managed-database-reach");
+    // The private gateway binds `control.sock` directly in this home, so the
+    // name has to stay short enough for macOS's 104-byte `SUN_LEN` even under a
+    // `/var/folders/.../T/` temp root.
+    with_private_gateway("smdb-reach", || {
+        let primary = primary_checkout("smdb-reach");
         let one = linked_worktree(&primary, "worktree-one");
         let two = linked_worktree(&primary, "worktree-two");
         let primary_alias = "postgres.acme.test".to_owned();
