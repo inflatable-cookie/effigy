@@ -292,6 +292,7 @@ fn start(group: &TaskRun, index: usize, member: PoolMember) -> Result<Launch, Ru
         Running::start(
             &mut run,
             PlainCommand {
+                remote_command: None,
                 command: &member.command,
                 cwd: &member.cwd,
                 env: member.overrides,

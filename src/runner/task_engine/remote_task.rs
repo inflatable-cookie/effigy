@@ -289,7 +289,11 @@ fn placement_request(
         source: empty_source(),
         version: RunVersion::V2,
         prepare: None,
-        command: vec!["sh".to_owned(), "-c".to_owned(), command.command.to_owned()],
+        command: vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            remote_script(command).to_owned(),
+        ],
         cwd: None,
         command_offline: false,
         env: BTreeMap::new(),
@@ -559,7 +563,7 @@ fn request_source(
         env_places_marker.as_deref(),
         true,
     );
-    let script = join_shell_preamble(&command_preamble, command.command);
+    let script = join_shell_preamble(&command_preamble, remote_script(command));
     request.command = vec!["sh".to_owned(), "-c".to_owned(), script];
     let prepare_preamble = remote_effective_env_preamble(
         &env_plan.explicit_path,
@@ -568,8 +572,12 @@ fn request_source(
         env_places_marker.as_deref(),
         false,
     );
-    request.prepare =
-        prepare_command_with_preamble(checkout, command.cwd, command.command, &prepare_preamble)?;
+    request.prepare = prepare_command_with_preamble(
+        checkout,
+        command.cwd,
+        remote_script(command),
+        &prepare_preamble,
+    )?;
     if !source.dirty {
         return Ok(None);
     }
@@ -823,6 +831,12 @@ fn env_assignment(
     } else {
         format!("{key}={fallback_value}\nexport {key}")
     }
+}
+
+/// The shell text a remote machine runs: the placement form when the run has
+/// one, so `{repo}` is the machine's own `"${PWD}"` rather than this host's path.
+fn remote_script<'a>(command: &PlainCommand<'a>) -> &'a str {
+    command.remote_command.unwrap_or(command.command)
 }
 
 fn join_shell_preamble(preamble: &[String], command: &str) -> String {
@@ -1483,6 +1497,7 @@ mod tests {
 
     fn command<'a>(command: &'a str, cwd: &'a Path) -> PlainCommand<'a> {
         PlainCommand {
+            remote_command: None,
             command,
             cwd,
             env: Vec::new(),
@@ -1581,6 +1596,62 @@ mod tests {
                 "unified v2 dispatch keeps command `{text}`"
             );
         }
+    }
+
+    #[test]
+    fn remote_task_request_sends_the_placement_form_and_never_the_host_path() {
+        let dir = tempfile::tempdir().expect("checkout");
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
+        let cwd = root.join("apps/farmyard");
+        std::fs::create_dir_all(&cwd).expect("nested catalog");
+
+        let host_command = format!("cd {} && bun test", cwd.display());
+        let remote = r#"cd "${PWD}" && bun test"#;
+        let mut spec = command(&host_command, &cwd);
+        spec.remote_command = Some(remote);
+
+        let mut request = placement_request(
+            "linux-x86_64",
+            &spec,
+            RunOwner::Checkout(root.to_path_buf()),
+        )
+        .expect("request");
+        assert_eq!(request.command, vec!["sh", "-c", remote]);
+        let source = GitSource {
+            repo: "git@example.com:org/repo.git".to_owned(),
+            base: "a".repeat(40),
+            tree: "b".repeat(40),
+            dirty: false,
+        };
+        request_source(&mut request, &source, root, &spec).expect("request source");
+
+        let script = request.command.last().expect("remote script");
+        assert!(script.ends_with(remote), "{script}");
+        assert!(!script.contains(&root.display().to_string()), "{script}");
+        // The local form keeps the host path for the local run and its labels.
+        assert_eq!(spec.command, host_command);
+    }
+
+    #[test]
+    fn remote_task_placement_form_falls_back_to_cwd_for_lockfile_detection() {
+        let dir = tempfile::tempdir().expect("checkout");
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
+        let cwd = root.join("apps/farmyard");
+        std::fs::create_dir_all(&cwd).expect("nested catalog");
+        std::fs::write(cwd.join("bun.lock"), "").expect("bun.lock");
+
+        // `"${PWD}"` names no literal directory, so no target is resolved from it
+        // and detection falls back to the task's own working directory.
+        let remote = r#"cd "${PWD}" && bun test"#;
+        assert!(command_target_dirs(root, &cwd, remote).is_empty());
+        let prepare = prepare_command(root, &cwd, remote)
+            .expect("prepare")
+            .expect("bun lockfile in cwd");
+        let script = prepare.last().expect("prepare script");
+        assert!(script.contains("apps/farmyard"), "{script}");
+        assert!(script.contains("bun install --frozen-lockfile"), "{script}");
     }
 
     #[test]

@@ -132,7 +132,8 @@ pub(in crate::runner) fn run_standard_task(
         };
         let built = command::build_task_command(preflight, selection, &env_schema_resolved)?;
         let plain_env_keys = built.plain_env_keys.clone();
-        let context = ExecutionTaskContext::new(preflight, selection, built.command);
+        let context =
+            ExecutionTaskContext::new(preflight, selection, built.command, built.remote_command);
         run_standard_task_inner(
             preflight,
             selection,
@@ -787,7 +788,8 @@ pub(in crate::runner) fn run_sequence_container_command(
     };
     let built = command::build_task_command(preflight, &selected, &None)?;
     let plain_env_keys = built.plain_env_keys.clone();
-    let context = ExecutionTaskContext::new(preflight, &selected, built.command);
+    let context =
+        ExecutionTaskContext::new(preflight, &selected, built.command, built.remote_command);
     let tree = super::super::sequence_run::resolve_tree(preflight, &selected)?;
     run_standard_task_inner(
         preflight,

@@ -484,6 +484,7 @@ mod tests {
         let exit = run_plain(
             &mut run,
             PlainCommand {
+                remote_command: None,
                 command: "sleep 60",
                 cwd: root.path(),
                 env: Vec::new(),
@@ -555,6 +556,7 @@ mod tests {
         let exit = run_plain(
             &mut run,
             PlainCommand {
+                remote_command: None,
                 command: "touch must-not-exist",
                 cwd: root.path(),
                 env: Vec::new(),
@@ -810,6 +812,7 @@ mod tests {
             let exit = run_plain(
                 &mut run,
                 PlainCommand {
+                    remote_command: None,
                     command: "printf same",
                     cwd: root.path(),
                     env: Vec::new(),

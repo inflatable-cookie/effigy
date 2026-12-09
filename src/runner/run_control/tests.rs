@@ -94,6 +94,7 @@ fn start(root: &Path, task: &str, key: &RunKey, command: &str) -> std::thread::J
         let exit = run_plain(
             &mut run,
             PlainCommand {
+                remote_command: None,
                 command: &command,
                 cwd: &root,
                 env: Vec::new(),

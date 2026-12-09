@@ -39,8 +39,29 @@ pub fn render_step_command(command: &str, context: RunSpecContext<'_>) -> String
 
 pub fn render_remote_step_command(command: &str, context: RunSpecContext<'_>) -> String {
     let args_rendered = render_template_args(context.args_raw);
-    let rendered = replace_remote_project_tokens(command).replace("{args}", &args_rendered);
-    render_bundle_template_tokens(&rendered, context.bundle_root)
+    render_remote_template(command, context.bundle_root, &args_rendered)
+}
+
+/// Renders a command template for a remote placement. `{project}` and `{repo}`
+/// become `"${PWD}"`, quoted for the shell context they appear in, so no host
+/// path reaches the machine.
+pub fn render_remote_template(
+    command: &str,
+    bundle_root: Option<&Path>,
+    args_rendered: &str,
+) -> String {
+    let rendered = replace_remote_project_tokens(command).replace("{args}", args_rendered);
+    render_bundle_template_tokens(&rendered, bundle_root)
+}
+
+/// Renders one task command for a remote placement: the body as
+/// `render_remote_step_command` does, and the task's own environment wrapped
+/// with the same remote expansion, so neither carries a host path.
+pub fn render_remote_task_command(command: &str, context: RunSpecContext<'_>) -> String {
+    let rendered = render_remote_step_command(command, context);
+    let mut env = context.task_env.clone();
+    effigy_core::host_alias::resolve_env(&mut env, context.host_env_aliases);
+    wrap_remote_command_with_task_env(rendered, &env, &BTreeMap::new())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,9 +360,53 @@ mod tests {
 
     use super::{
         render_builtin_task_reference_invocation, render_command_template,
-        render_remote_step_command, render_rhai_step_invocation, wrap_remote_command_with_task_env,
+        render_remote_step_command, render_remote_task_command, render_rhai_step_invocation,
+        wrap_remote_command_with_task_env,
     };
     use crate::RunSpecContext;
+
+    #[test]
+    fn remote_task_command_expands_repo_to_the_machine_pwd_in_body_and_env() {
+        let env = BTreeMap::from([("ROOT".to_owned(), "{repo}/data".to_owned())]);
+        let env_profiles = BTreeMap::<String, ManifestEnvEntry>::new();
+        let catalogs = Vec::new();
+        let args = Vec::new();
+        let host = Path::new("/host/checkout/apps/farmyard");
+        let ctx = RunSpecContext {
+            task_name: "farmyard/check",
+            task_env: &env,
+            task_env_file: None,
+            env_profiles: &env_profiles,
+            args_rendered: "",
+            args_raw: &args,
+            repo_root: host,
+            bundle_root: None,
+            catalogs: &catalogs,
+            task_scope_cwd: host,
+            invocation_cwd: host,
+            runtime_env_schema_override: None,
+            host_env_aliases: &[],
+            depth: 0,
+            resolver: &|_, _, _| unreachable!("resolver"),
+        };
+
+        let remote = render_remote_task_command(r#"cd {repo} && printf '%s\n' "$ROOT""#, ctx);
+        assert!(remote.contains(r#"cd "${PWD}""#), "{remote}");
+        assert!(!remote.contains("/host/checkout"), "{remote}");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work_dir = dir.path().canonicalize().expect("canonicalize work dir");
+        let out = std::process::Command::new("sh")
+            .args(["-c", &remote])
+            .current_dir(&work_dir)
+            .output()
+            .expect("run remote command");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{}/data\n", work_dir.display())
+        );
+    }
 
     #[test]
     fn command_template_expands_bundle_root_tokens() {

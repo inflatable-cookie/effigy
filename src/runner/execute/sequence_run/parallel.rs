@@ -119,7 +119,7 @@ pub(super) fn resolve(
             let position = index + 1;
             let action =
                 match resolve_step_action(member, preflight, selection, passthrough, ancestors)? {
-                    StepAction::Command(_)
+                    StepAction::Command { .. }
                         if !crate::runner::execute::pipeline::standard::runs_plain_host_command(
                             preflight, selection,
                         ) =>
@@ -288,11 +288,13 @@ pub(super) fn execute(
             secrets,
         } = member;
         let label = member_label(&declaration);
+        // Parallel members run as pool processes, which never place remotely.
         let PreparedCommand {
             command,
             cwd,
             mut overrides,
             effigy_argv,
+            ..
         } = prepare_command(
             action,
             context.preflight,

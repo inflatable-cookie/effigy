@@ -47,6 +47,10 @@ const REQUEST_POLL: Duration = Duration::from_millis(250);
 
 pub(in crate::runner) struct PlainCommand<'a> {
     pub(in crate::runner) command: &'a str,
+    /// The same command rendered for a remote Barge placement (`"${PWD}"` in
+    /// place of `{repo}`). Placement sends this form when set; the local
+    /// `command` still runs on this host and labels every error.
+    pub(in crate::runner) remote_command: Option<&'a str>,
     pub(in crate::runner) cwd: &'a Path,
     /// Overrides on top of this process's environment. Secrets stay out of
     /// argv and are redacted from any capture (K12).
