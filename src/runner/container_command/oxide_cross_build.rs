@@ -256,6 +256,7 @@ pub(super) fn build_tiers(
     let Some(report) = probe_targets(program, repo_root) else {
         return Ok(Outcome::NotPlaced);
     };
+    let local_ready = targets_ready(&report, triple).unwrap_or(false);
     if remote_opt_in && remote_available() {
         eprintln!(
             "[info] Linux workspace artifact placement: remote Oxide cross-build (`linux+label={label}`)"
@@ -271,13 +272,19 @@ pub(super) fn build_tiers(
             Ok(()) => return Ok(Outcome::Published),
             Err(error) => {
                 check_interruption()?;
-                eprintln!(
-                    "[warn] remote Oxide cross-build failed; trying local Oxide cross-build: {error}"
-                );
+                if local_ready {
+                    eprintln!(
+                        "[warn] remote Oxide cross-build failed; trying local Oxide cross-build: {error}"
+                    );
+                } else {
+                    eprintln!(
+                        "[warn] remote Oxide cross-build failed and no local Oxide cross-build is ready; using the container: {error}"
+                    );
+                }
             }
         }
     }
-    if !targets_ready(&report, triple).unwrap_or(false) {
+    if !local_ready {
         return Ok(Outcome::NotPlaced);
     }
     eprintln!(

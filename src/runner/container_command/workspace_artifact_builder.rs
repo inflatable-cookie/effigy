@@ -2048,6 +2048,25 @@ mod oxide_tier_tests {
 
     #[cfg(unix)]
     #[test]
+    fn oxide_failed_local_build_returns_its_error_instead_of_the_container() {
+        let repo = oxide_checkout();
+        // The tamper line exits before the output is written: a failed local build.
+        let (_stub, program, _log) = stub_oxide(X86_GNU, false, Some("exit 1"));
+        let error = oxide_cross_build::build_tiers(
+            program.as_os_str(),
+            repo.path(),
+            X86_GNU,
+            false,
+            || false,
+            &ok,
+        )
+        .expect_err("a failed local Oxide build is an error, not a container fallthrough");
+        assert!(error.to_string().contains("oxide build exited"), "{error}");
+        assert!(!artifact_path(repo.path(), X86_GNU).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn oxide_interruption_stops_before_the_local_fallback() {
         let repo = oxide_checkout();
         let (_stub, program, log) = stub_oxide(X86_GNU, true, None);
