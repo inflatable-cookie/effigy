@@ -1,5 +1,6 @@
 {
   "shared_plumbing": [
+    "bringup_counts",
     "command_context",
     "entrypoints",
     "environment",
@@ -70,6 +71,7 @@
   "allowed_edges": {
     "bootstrap_command": [
       "bundle_command",
+      "container_command",
       "execute",
       "gateway_client"
     ],
