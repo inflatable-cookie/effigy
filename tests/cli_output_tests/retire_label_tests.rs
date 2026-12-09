@@ -189,6 +189,22 @@ impl Fixture {
     pub(super) fn retire(&self, args: &[&str]) -> (bool, Value) {
         report(&self.run(args))
     }
+
+    /// A run without `--json`: the command's own human text on stdout.
+    pub(super) fn run_human(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .arg("--repo")
+            .arg(&self.root)
+            .args(args)
+            .env("NO_COLOR", "1")
+            .env("HOME", &self.home)
+            .env("EFFIGY_TEST_CONTAINERS_HOME", self.home.join(".effigy"))
+            .env("EFFIGY_COMPOSE_BACKEND", "docker")
+            .env("EFFIGY_TEST_RUNTIME_STATE", &self.state)
+            .env("PATH", &self.path)
+            .output_owned()
+            .expect("run effigy without --json")
+    }
 }
 
 /// The payload of one CLI run: a command's own report, from its success
@@ -554,6 +570,51 @@ fn dead_retire_removes_only_the_stacks_whose_checkout_is_gone() {
         "{report}"
     );
     fs::remove_dir_all(&dead_checkout).ok();
+}
+
+#[test]
+fn dead_retire_renders_human_text_without_json_and_keeps_the_schema_with_it() {
+    let fixture = Fixture::new("effigy-retire-dead-human-text-");
+    let dead_scope = "dddddddddddddddddddddddddddddddd";
+    let dead_checkout = fixture.root().join("dead-worktree");
+    fs::create_dir_all(&dead_checkout).expect("dead checkout before retirement");
+    let dead = dead_checkout.display().to_string();
+    let dead_stack = format!("dead-web-1|app-dead-wt-dddddddddddd|{dead}||{dead_scope}");
+    append(&fixture.state.join("containers"), &dead_stack);
+    fs::remove_dir_all(&dead_checkout).expect("remove dead worktree");
+
+    let output = fixture.run_human(&["container", "retire", "--dead", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        !stdout.trim_start().starts_with('{'),
+        "a run without --json is human text: {stdout}"
+    );
+    assert!(
+        serde_json::from_str::<Value>(&stdout).is_err(),
+        "not a JSON document: {stdout}"
+    );
+    assert!(stdout.contains(&format!("checkout: {dead}")), "{stdout}");
+    assert!(stdout.contains("removed container dead-web-1"), "{stdout}");
+    assert!(
+        stdout.contains("[ok] retired 1 owned runtime resource(s)"),
+        "{stdout}"
+    );
+
+    // `--json` still emits the unchanged dead-retirement schema for the same stack.
+    append(&fixture.state.join("containers"), &dead_stack);
+    let (ok, report) = fixture.retire(&["container", "retire", "--dead", "--yes"]);
+    assert!(ok, "{report}");
+    assert_eq!(report["schema"], "effigy.container.retire-dead.v1");
+    assert_eq!(report["schema_version"], 2);
+    let scopes = report["scopes"].as_array().expect("scope rows");
+    assert_eq!(scopes.len(), 1, "{report}");
+    assert_eq!(scopes[0]["checkout"], dead);
+    assert_eq!(
+        names(&scopes[0]["report"]["removed"]),
+        vec!["dead-web-1".to_owned()]
+    );
+    assert_eq!(report["unknown"], serde_json::json!([]));
 }
 
 #[test]
