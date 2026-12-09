@@ -955,6 +955,7 @@ fn prepare_command_with_preamble(
     preamble: &[String],
 ) -> Result<Option<Vec<String>>, RunnerError> {
     let mut steps = Vec::new();
+    let command = &detection_text(command);
     let target_dirs = command_target_dirs(checkout, cwd, command);
     let rust_manifests = detect_rust_manifests(checkout, cwd, command, &target_dirs)?;
     for rel_manifest in rust_manifests {
@@ -1178,6 +1179,24 @@ fn extract_manifest_paths(command: &str) -> Vec<String> {
         index += 1;
     }
     paths
+}
+
+/// The shell text a task runs, without the `env … sh -c '<body>'` wrapper that
+/// carries its environment. Target detection reads `cd` segments and manifest
+/// paths from that text, and a wrapped body is otherwise one quoted word, so an
+/// env-wrapped task would lose the targets its bare body has.
+fn detection_text(command: &str) -> String {
+    let tokens = shell_tokens(command);
+    if tokens.first().map(String::as_str) == Some("env") {
+        if let Some(index) = tokens.iter().position(|token| token == "sh") {
+            if tokens.get(index + 1).map(String::as_str) == Some("-c") {
+                if let Some(body) = tokens.get(index + 2) {
+                    return body.clone();
+                }
+            }
+        }
+    }
+    command.to_owned()
 }
 
 fn command_target_dirs(checkout: &Path, cwd: &Path, command: &str) -> Vec<PathBuf> {
@@ -1682,6 +1701,81 @@ mod tests {
         );
         assert!(script.contains("sub/Cargo.toml"), "{script}");
         assert!(!script.contains(&root.display().to_string()), "{script}");
+    }
+
+    #[test]
+    fn detection_text_reads_the_body_of_an_env_wrapped_task() {
+        assert_eq!(
+            detection_text("env 'ROOT=/repo/data' sh -c 'cd /repo/sub && bun test'"),
+            "cd /repo/sub && bun test"
+        );
+        assert_eq!(
+            detection_text("cd /repo/sub && bun test"),
+            "cd /repo/sub && bun test"
+        );
+    }
+
+    #[test]
+    fn remote_task_prepare_detects_targets_through_the_task_env_wrapper() {
+        use crate::runner::execute::api::build_execution_preflight;
+        use crate::runner::execute::{
+            build_task_command, resolve_task_selection, SelectionResolution,
+        };
+        use effigy_cli::TaskInvocation;
+
+        let dir = tempfile::tempdir().expect("checkout");
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
+        std::fs::create_dir_all(root.join("sub")).expect("nested target");
+        std::fs::write(root.join("sub/bun.lock"), "").expect("bun.lock");
+        // A task-level env makes the local command `env … sh -c '<body>'`. The
+        // lockfile sits only in `sub`, reached by the body's `cd`.
+        std::fs::write(
+            root.join("effigy.toml"),
+            "[tasks.check]\nplatform = \"any\"\nrun_in = \"host\"\nrun = \"cd {repo}/sub && bun test\"\nenv = { ROOT = \"{repo}/data\" }\n",
+        )
+        .expect("manifest");
+        let invocation = TaskInvocation {
+            options: None,
+            name: "check".to_owned(),
+            args: Vec::new(),
+        };
+        let preflight = build_execution_preflight(&invocation, root.to_path_buf())
+            .expect("read-only preflight");
+        let SelectionResolution::Selected { selection, .. } =
+            resolve_task_selection(&invocation, &preflight).expect("select task")
+        else {
+            panic!("expected selected fixture task");
+        };
+        let built = build_task_command(&preflight, &selection, &None).expect("task command");
+        assert!(built.command.starts_with("env "), "{}", built.command);
+        let remote = built.remote_command.as_deref().expect("remote form");
+
+        let mut spec = command(&built.command, root);
+        spec.remote_command = Some(remote);
+        let mut request = placement_request(
+            "linux-x86_64",
+            &spec,
+            RunOwner::Checkout(root.to_path_buf()),
+        )
+        .expect("request");
+        let source = GitSource {
+            repo: "git@example.com:org/repo.git".to_owned(),
+            base: "a".repeat(40),
+            tree: "b".repeat(40),
+            dirty: false,
+        };
+        request_source(&mut request, &source, root, &spec).expect("request source");
+
+        let prepare = request
+            .prepare
+            .as_ref()
+            .expect("nested lockfile is prepared");
+        let script = prepare.last().expect("prepare script");
+        assert!(script.contains("bun install --frozen-lockfile"), "{script}");
+        assert!(!script.contains(&root.display().to_string()), "{script}");
+        let sent = request.command.last().expect("remote script");
+        assert!(!sent.contains(&root.display().to_string()), "{sent}");
     }
 
     #[test]
