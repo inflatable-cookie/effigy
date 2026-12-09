@@ -964,6 +964,49 @@ fn every_checkpoint_resumes_with_the_same_candidate() {
 }
 
 #[test]
+fn resume_with_a_version_override_continues_after_prepare() {
+    let fixture = fixture("version-override-resume");
+    single_identity_project(&fixture);
+    let mut effects = TestEffects::new(&fixture.root);
+    effects.artifact_path = Some("dist/app-0.2.5.tgz".to_owned());
+    let version = semver::Version::parse("0.2.5").expect("override version");
+    let started = ReleaseRunRequest {
+        repo_root: fixture.root.clone(),
+        home: fixture.home.clone(),
+        action: ReleaseAction::Run,
+        to: Some(ReleaseStage::Prepare),
+        version_override: Some(version),
+    };
+    effects.bind_invocation(&started.action, started.to);
+    let stopped = run_release(&started, &mut effects).expect("release invocation");
+    assert_eq!(stopped.record.status, ReleaseRunStatus::Paused);
+    assert_eq!(stopped.record.stage, ReleaseStage::Prepare.label());
+    assert!(
+        stopped.record.candidate_commit.is_some(),
+        "prepare must commit before the resume"
+    );
+
+    // Prepare already bumped the version files, so re-planning with the
+    // recorded `--version` would refuse it as no longer greater than current.
+    // The resume plans without the override and runs through closeout.
+    let outcome = resume(&fixture, &mut effects);
+    assert!(
+        outcome.succeeded(),
+        "resume after prepare with --version failed: {:?}",
+        outcome.record.errors
+    );
+    assert_eq!(outcome.record.status, ReleaseRunStatus::Complete);
+    assert_eq!(outcome.record.stage, ReleaseStage::Closeout.label());
+    assert_eq!(
+        outcome.record.candidate_commit, stopped.record.candidate_commit,
+        "the resume must keep the prepared candidate"
+    );
+    let tags = remote_tags(&fixture);
+    let tag = outcome.record.identities[0].tag.clone().expect("tag");
+    assert_eq!(tags.get(&tag), outcome.record.candidate_commit.as_ref());
+}
+
+#[test]
 fn a_changed_candidate_artifact_refuses_the_publish() {
     let fixture = fixture("digest");
     single_identity_project(&fixture);

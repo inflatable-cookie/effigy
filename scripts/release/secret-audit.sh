@@ -17,7 +17,7 @@ export LC_ALL=C
 
 SCHEMA=effigy.release.secret-audit.v1
 VERSION=2
-BUDGET=300
+BUDGET=600
 BASE=""
 EXPECTED_BASE=""
 CACHE_DIR=""
@@ -31,7 +31,7 @@ usage:
 
   --base TAG      release tag that bounds history (default: nearest v* tag reachable from HEAD)
   --base-sha SHA  expected commit of the release tag
-  --budget N      total seconds for the whole audit (default 300)
+  --budget N      total seconds for the whole audit (default 600)
   --cache-dir DIR where complete results are cached (default .effigy/release/secret-audit)
 USAGE
 }

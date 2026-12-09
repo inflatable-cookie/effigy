@@ -175,6 +175,8 @@ if requested.to_lower() == "off" || requested.to_lower() == "none" {
         let built = false;
         if gnu && !escape && env("EFFIGY_OXIDE_REMOTE_CROSS") != "0" {
             let remote = build_args;
+            remote.insert(2, "--admission-budget");
+            remote.insert(3, "60s");
             remote.push("--platform");
             let arch = if str::starts_with(triple, "aarch64-") { "aarch64" } else { "x86_64" };
             remote.push("linux+label=cross-" + arch + "-gnu");

@@ -381,10 +381,16 @@ fn run_release_with_budget(
             }
         }
         // An unfinished Run plans with the version it recorded, so a resume
-        // re-derives the candidate versions it froze at validate.
+        // re-derives the candidate versions it froze at validate. Once prepare
+        // has committed the bumped version files, the recorded override no
+        // longer exceeds the current version, so the resume plans without it.
         let version_override = match &existing {
             Some(record) if record.status != ReleaseRunStatus::Complete => {
-                recorded_version_override(record)?
+                if record.candidate_commit.is_some() {
+                    None
+                } else {
+                    recorded_version_override(record)?
+                }
             }
             _ => request.version_override.clone(),
         };

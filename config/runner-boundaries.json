@@ -326,7 +326,6 @@
       "execute",
       "fs_relay",
       "interactive_session",
-      "secret_session",
       "task_engine",
       "workspace_client"
     ]
