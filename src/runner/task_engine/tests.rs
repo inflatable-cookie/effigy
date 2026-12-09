@@ -181,6 +181,7 @@ fn sequence_durable_stop_request_cancels_active_custody_and_settles_child() {
         run_plain(
             &mut child,
             PlainCommand {
+                remote_command: None,
                 command: "sleep 30",
                 cwd: root.path(),
                 env: vec![],
@@ -230,6 +231,7 @@ fn sequence_pending_stop_starts_no_next_workload() {
         run_plain(
             &mut child,
             PlainCommand {
+                remote_command: None,
                 command: "touch should-not-exist",
                 cwd: root.path(),
                 env: vec![],
@@ -283,6 +285,7 @@ fn read_temp(run: &mut TaskRun, work: &Path) -> (String, bool) {
     let exit = run_plain(
         run,
         PlainCommand {
+            remote_command: None,
             command: "printf '%s\\n' \"$TMPDIR\"; printf probe > \"${TMPDIR:-.}/effigy-probe\"",
             cwd: work,
             env: vec![],
@@ -448,6 +451,7 @@ fn a_relayed_command_leaves_its_failing_output_in_the_step_record() {
         let exit = crate::runner::task_engine::run_effigy_child(
             &mut run,
             PlainCommand {
+                remote_command: None,
                 command: script,
                 cwd: work.path(),
                 env: vec![],

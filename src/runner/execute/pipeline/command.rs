@@ -10,7 +10,7 @@ use crate::runner::execute::runtime_inputs::effective_runtime_inputs;
 use crate::runner::execute::workspace_seeded::inside_container_handoff;
 use crate::runner::util::render_passthrough_args;
 use effigy_env::resolver::ResolvedEnv;
-use effigy_managed::run_spec::{render_task_run_spec, RunSpecContext};
+use effigy_managed::run_spec::{render_remote_task_command, render_task_run_spec, RunSpecContext};
 use effigy_manifest::{ManifestManagedRun, TaskSelection};
 use std::path::PathBuf;
 
@@ -18,6 +18,10 @@ use std::path::PathBuf;
 /// resolution a host run still owes the secret values it delivers beside it.
 pub(in crate::runner) struct TaskCommand {
     pub(in crate::runner) command: String,
+    /// The same run rendered for a remote Barge placement: `{repo}` and
+    /// `{project}` expand to `"${EFFIGY_TASK_ROOT}"`, so no host path is sent. `None` for a
+    /// `task:` reference or a sequence, which have no single shell command.
+    pub(in crate::runner) remote_command: Option<String>,
     /// Every env key the rendered command delivers itself, so a secret of the
     /// same name is never delivered — or proved — beside it.
     pub(in crate::runner) plain_env_keys: std::collections::BTreeSet<String>,
@@ -50,6 +54,7 @@ pub(in crate::runner) fn build_task_command(
         if reference.starts_with("task:") && !preflight.plan {
             return Ok(TaskCommand {
                 command: reference.clone(),
+                remote_command: None,
                 plain_env_keys: Default::default(),
                 host_aliases: None,
             });
@@ -61,6 +66,7 @@ pub(in crate::runner) fn build_task_command(
         return Ok(TaskCommand {
             host_aliases: None,
             plain_env_keys: std::collections::BTreeSet::new(),
+            remote_command: None,
             command: format!(
                 "sequence ({} ordered steps): {}",
                 steps.len(),
@@ -90,37 +96,42 @@ pub(in crate::runner) fn build_task_command(
         (None, true) => host_plan_env_aliases(preflight, selection)?,
         (None, false) => Vec::new(),
     };
-    let command = render_task_run_spec(
-        run_spec,
-        RunSpecContext {
-            task_name: &preflight.selector.task_name,
-            task_env: &merged_env,
-            task_env_file: selection.task.env_file.as_ref(),
-            env_profiles: &selection.catalog.manifest.env,
-            args_rendered: &args_rendered,
-            args_raw: &preflight.runtime_args_exec.passthrough,
-            repo_root: &task_execution_root,
-            bundle_root: selection.catalog.bundle_root.as_deref(),
-            catalogs: &preflight.catalogs,
-            task_scope_cwd: &selection.catalog.catalog_root,
-            invocation_cwd: &preflight.invocation_cwd,
-            runtime_env_schema_override,
-            host_env_aliases: &host_env_aliases,
-            depth: 0,
-            resolver: &effigy_routing::resolve_task_selection,
-        },
-    )
-    .map_err(RunnerError::from)?;
+    let spec_ctx = RunSpecContext {
+        task_name: &preflight.selector.task_name,
+        task_env: &merged_env,
+        task_env_file: selection.task.env_file.as_ref(),
+        env_profiles: &selection.catalog.manifest.env,
+        args_rendered: &args_rendered,
+        args_raw: &preflight.runtime_args_exec.passthrough,
+        repo_root: &task_execution_root,
+        bundle_root: selection.catalog.bundle_root.as_deref(),
+        catalogs: &preflight.catalogs,
+        task_scope_cwd: &selection.catalog.catalog_root,
+        invocation_cwd: &preflight.invocation_cwd,
+        runtime_env_schema_override,
+        host_env_aliases: &host_env_aliases,
+        depth: 0,
+        resolver: &effigy_routing::resolve_task_selection,
+    };
+    let command = render_task_run_spec(run_spec, spec_ctx).map_err(RunnerError::from)?;
+    let source_root = preflight
+        .task_source
+        .as_ref()
+        .map(|source| source.source_root.as_path());
+    // Barge may place this command on another machine, where `{repo}` is not
+    // this checkout's path. The remote form renders `{repo}` as `"${EFFIGY_TASK_ROOT}"`; the
+    // local form stays for local runs and labels.
+    let remote_command = match run_spec {
+        ManifestManagedRun::Command(raw) if !raw.starts_with("task:") => Some(
+            render_skill_placeholder(render_remote_task_command(raw, spec_ctx), source_root),
+        ),
+        _ => None,
+    };
     Ok(TaskCommand {
         host_aliases,
         plain_env_keys: merged_env.keys().cloned().collect(),
-        command: render_skill_placeholder(
-            command,
-            preflight
-                .task_source
-                .as_ref()
-                .map(|source| source.source_root.as_path()),
-        ),
+        command: render_skill_placeholder(command, source_root),
+        remote_command,
     })
 }
 
@@ -270,6 +281,10 @@ env = { ROOT = "{repo}/data", ALIAS = "{project}" }
     }
 
     fn command(root: &Path, selector: &str, args: Vec<String>) -> String {
+        built_command(root, selector, args).command
+    }
+
+    fn built_command(root: &Path, selector: &str, args: Vec<String>) -> TaskCommand {
         let invocation = TaskInvocation {
             options: None,
             name: selector.to_owned(),
@@ -282,9 +297,7 @@ env = { ROOT = "{repo}/data", ALIAS = "{project}" }
         else {
             panic!("expected selected fixture task");
         };
-        build_task_command(&preflight, &selection, &None)
-            .expect("render task command")
-            .command
+        build_task_command(&preflight, &selection, &None).expect("render task command")
     }
 
     #[test]
@@ -379,5 +392,49 @@ container = "owned"
         assert!(rendered.contains("ROOT=/owned-catalog/data"), "{rendered}");
         assert!(!rendered.contains("/workspace with"));
         assert!(!rendered.contains("/owned-catalog/packages"));
+    }
+
+    /// A platform-any shell task in a nested catalog, the shape that sent a
+    /// Mac worktree path to a Linux machine (effigy#1262).
+    fn remote_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("private manifest fixture");
+        fs::create_dir_all(dir.path().join("apps/farmyard")).expect("catalog");
+        fs::write(
+            dir.path().join("effigy.toml"),
+            "[catalog.members]\nfarmyard = \"apps/farmyard\"\n",
+        )
+        .expect("root manifest");
+        fs::write(
+            dir.path().join("apps/farmyard/effigy.toml"),
+            r#"[catalog]
+alias = "farmyard"
+[tasks.check]
+platform = "any"
+run_in = "host"
+run = "cd {repo} && bun ../scripts/tasks/host-rust-runner.ts {args}"
+env = { ROOT = "{repo}/data" }
+"#,
+        )
+        .expect("nested manifest");
+        dir
+    }
+
+    #[test]
+    fn remote_command_renders_repo_as_the_machine_pwd_while_local_keeps_the_host_path() {
+        let fixture = remote_fixture();
+        let root = fs::canonicalize(fixture.path()).expect("canonical fixture");
+        let built = built_command(&root, "farmyard/check", vec![]);
+        // The task runs from its nested catalog, so `{repo}` is that catalog.
+        let host = root.join("apps/farmyard").display().to_string();
+
+        assert!(built.command.contains(&host), "{}", built.command);
+        assert!(built.command.contains(&format!("{host}/data")));
+        let remote = built
+            .remote_command
+            .expect("a shell task has a remote form");
+        assert!(remote.contains(r#"cd "${EFFIGY_TASK_ROOT}""#), "{remote}");
+        assert!(remote.contains("host-rust-runner.ts"), "{remote}");
+        assert!(!remote.contains(&host), "no host path in {remote}");
+        assert!(!remote.contains(&root.display().to_string()), "{remote}");
     }
 }

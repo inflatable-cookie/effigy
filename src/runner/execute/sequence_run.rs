@@ -15,6 +15,7 @@ use crate::runner::task_engine::{
 use effigy_cli::{Command, TaskInvocation};
 use effigy_env::{resolver::ResolvedEnv, secret::SecretString};
 use effigy_kernel::outcome::WorkloadOutcome;
+use effigy_managed::run_spec::render_remote_template;
 use effigy_managed::{render_step_command_template, StepEnvAccumulator};
 use effigy_manifest::{
     ManifestManagedRun, ManifestManagedRunStep, ManifestTaskAdmission, TaskSelection,
@@ -368,7 +369,7 @@ fn resolve_steps(
         })
         .collect::<Result<Vec<_>, RunnerError>>()?;
     let foreground = steps.iter().all(|step| match &step.action {
-        StepAction::Command(_) | StepAction::Noop => true,
+        StepAction::Command { .. } | StepAction::Noop => true,
         StepAction::Rhai { .. } => false,
         StepAction::Helper { foreground, .. } => *foreground,
         StepAction::Exec { .. } => false,
@@ -920,7 +921,7 @@ fn execute_step(
                 exit.workload,
             ))
         }
-        StepAction::Command(command)
+        StepAction::Command { command, .. }
             if !super::pipeline::standard::runs_plain_host_command(preflight, selection) =>
         {
             super::pipeline::standard::run_sequence_container_command(
@@ -932,12 +933,14 @@ fn execute_step(
             let helper = matches!(action, StepAction::Rhai { .. } | StepAction::Helper { .. });
             let PreparedCommand {
                 command,
+                remote_command,
                 cwd,
                 overrides,
                 effigy_argv,
             } = prepare_command(action, preflight, selection, root, owner)?;
             let plain = PlainCommand {
                 command: &command,
+                remote_command: remote_command.as_deref(),
                 cwd: &cwd,
                 env: overrides,
                 capture: preflight.output_json || helper,
@@ -982,6 +985,9 @@ fn execute_step(
 struct PreparedCommand {
     /// The shell command, or the display form of `effigy_argv`.
     command: String,
+    /// The remote-placement form of a shell command; `None` for Effigy's own
+    /// child processes, which never place remotely.
+    remote_command: Option<String>,
     cwd: PathBuf,
     overrides: Vec<(String, EnvOverride)>,
     /// Set when the process is Effigy's own child.
@@ -1011,8 +1017,15 @@ fn prepare_command(
     let rhai = matches!(action, StepAction::Rhai { .. });
     let mut cwd = root.to_path_buf();
     let mut argv = Vec::new();
+    let mut remote_command = None;
     let command = match action {
-        StepAction::Command(command) => command,
+        StepAction::Command {
+            command,
+            remote_command: remote,
+        } => {
+            remote_command = Some(remote);
+            command
+        }
         StepAction::Helper {
             argv: resolved,
             cwd: selected,
@@ -1088,6 +1101,7 @@ fn prepare_command(
     }
     Ok(PreparedCommand {
         command,
+        remote_command,
         cwd,
         overrides,
         effigy_argv: (!argv.is_empty())
@@ -1121,7 +1135,11 @@ fn nested_exit(output: String, capture: bool) -> Result<StepExit, RunnerError> {
 }
 
 enum StepAction {
-    Command(String),
+    Command {
+        command: String,
+        /// The same step rendered for a remote placement: `{repo}` is `"${EFFIGY_TASK_ROOT}"`.
+        remote_command: String,
+    },
     Task(Box<ResolvedTask>),
     Helper {
         argv: Vec<String>,
@@ -1146,6 +1164,22 @@ fn gates_startup(action: &StepAction, position: usize, total: usize) -> bool {
         if argv.iter().any(|arg| arg == "container") && argv.iter().any(|arg| arg == "up"))
 }
 
+/// A shell step in its local form, with the remote-placement form of the same
+/// template beside it. `{repo}` in the remote form is the machine's `"${EFFIGY_TASK_ROOT}"`.
+fn shell_step(
+    template: &str,
+    local: String,
+    preflight: &ExecutionPreflight,
+    selection: &TaskSelection<'_>,
+    args: &str,
+) -> StepAction {
+    let remote = render_remote_template(template, selection.catalog.bundle_root.as_deref(), args);
+    StepAction::Command {
+        command: render_skill_token(local, preflight),
+        remote_command: render_skill_token(remote, preflight),
+    }
+}
+
 fn resolve_step_action(
     step: &ManifestManagedRunStep,
     preflight: &ExecutionPreflight,
@@ -1166,13 +1200,14 @@ fn resolve_step_action(
             {
                 return resolve_task_step(task_ref, preflight, selection, ancestors);
             }
+            let args = effigy_tasks::render_template_args(passthrough);
             let rendered = render_step_command_template(
                 command,
                 preflight.task_execution_root(&selection.catalog.catalog_root),
                 selection.catalog.bundle_root.as_deref(),
-                &effigy_tasks::render_template_args(passthrough),
+                &args,
             );
-            Ok(StepAction::Command(render_skill_token(rendered, preflight)))
+            Ok(shell_step(command, rendered, preflight, selection, &args))
         }
         ManifestManagedRunStep::Step(table) => {
             let table = table.as_ref();
@@ -1182,13 +1217,14 @@ fn resolve_step_action(
                 table.rhai.as_deref(),
             ) {
                 (Some(run), None, None) => {
+                    let args = effigy_tasks::render_template_args(passthrough);
                     let rendered = render_step_command_template(
                         run,
                         preflight.task_execution_root(&selection.catalog.catalog_root),
                         selection.catalog.bundle_root.as_deref(),
-                        &effigy_tasks::render_template_args(passthrough),
+                        &args,
                     );
-                    Ok(StepAction::Command(render_skill_token(rendered, preflight)))
+                    Ok(shell_step(run, rendered, preflight, selection, &args))
                 }
                 (None, Some(task_ref), None) => {
                     resolve_task_step(task_ref, preflight, selection, ancestors)
@@ -1463,7 +1499,7 @@ fn parse_builtin_step_command(
 #[cfg(test)]
 mod tests {
     use super::parse_builtin_step_command;
-    use super::{gates_startup, resolve_task_step, sequence_step_label, StepAction};
+    use super::{gates_startup, resolve_task_step, resolve_tree, sequence_step_label, StepAction};
     use effigy_cli::Command;
     use std::path::{Path, PathBuf};
 
@@ -1643,7 +1679,10 @@ mod tests {
 
     #[test]
     fn startup_gate_covers_pre_workload_and_terminal_container_activation() {
-        let command = StepAction::Command("serve".into());
+        let command = StepAction::Command {
+            command: "serve".into(),
+            remote_command: "serve".into(),
+        };
         assert!(gates_startup(&command, 1, 2));
         assert!(!gates_startup(&command, 2, 2));
         let activation = StepAction::Helper {
@@ -1816,5 +1855,62 @@ mod tests {
         };
         assert_eq!(child.preflight.invocation.name, "desktop/db:migrate");
         assert_eq!(child.preflight.invocation_cwd, root);
+    }
+
+    #[test]
+    fn shell_steps_carry_a_placement_form_that_names_the_machine_pwd_not_the_host() {
+        use crate::runner::execute::api::build_execution_preflight;
+        use crate::runner::execute::selection::{resolve_task_selection, SelectionResolution};
+        use effigy_cli::TaskInvocation;
+
+        let dir = tempfile::tempdir().expect("fixture");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical fixture");
+        std::fs::create_dir_all(root.join("apps/farmyard")).expect("catalog");
+        std::fs::write(
+            root.join("effigy.toml"),
+            "[catalog.members]\nfarmyard = \"apps/farmyard\"\n",
+        )
+        .expect("root manifest");
+        std::fs::write(
+            root.join("apps/farmyard/effigy.toml"),
+            r#"[catalog]
+alias = "farmyard"
+[tasks.lifecycle]
+run_in = "host"
+run = ["cd {repo} && printf '%s\n' ready", { run = "cd {repo} && printf '%s\n' step" }]
+"#,
+        )
+        .expect("nested manifest");
+        let invocation = TaskInvocation {
+            options: None,
+            name: "farmyard/lifecycle".to_owned(),
+            args: Vec::new(),
+        };
+        let preflight =
+            build_execution_preflight(&invocation, root.clone()).expect("read-only preflight");
+        let SelectionResolution::Selected { selection, .. } =
+            resolve_task_selection(&invocation, &preflight).expect("select task")
+        else {
+            panic!("expected selected fixture task");
+        };
+        let tree = resolve_tree(&preflight, &selection).expect("resolve steps");
+
+        let host = root.display().to_string();
+        assert_eq!(tree.steps.len(), 2);
+        for step in &tree.steps {
+            let StepAction::Command {
+                command,
+                remote_command,
+            } = &step.action
+            else {
+                panic!("expected a shell step");
+            };
+            assert!(command.contains(&host), "{command}");
+            assert!(
+                remote_command.contains(r#"cd "${EFFIGY_TASK_ROOT}""#),
+                "{remote_command}"
+            );
+            assert!(!remote_command.contains(&host), "{remote_command}");
+        }
     }
 }

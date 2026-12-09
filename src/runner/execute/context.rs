@@ -14,6 +14,8 @@ pub(super) struct ExecutionTaskContext<'a> {
     pub(super) selection: &'a TaskSelection<'a>,
     pub(super) repo_for_task: PathBuf,
     pub(super) command: String,
+    /// The remote-placement form of `command`, when the run has one.
+    pub(super) remote_command: Option<String>,
 }
 
 impl<'a> ExecutionTaskContext<'a> {
@@ -21,6 +23,7 @@ impl<'a> ExecutionTaskContext<'a> {
         preflight: &'a ExecutionPreflight,
         selection: &'a TaskSelection<'a>,
         command: String,
+        remote_command: Option<String>,
     ) -> Self {
         Self {
             resolved: &preflight.resolved,
@@ -30,11 +33,16 @@ impl<'a> ExecutionTaskContext<'a> {
                 .task_execution_root(&selection.catalog.catalog_root)
                 .to_path_buf(),
             command,
+            remote_command,
         }
     }
 
     pub(super) fn command(&self) -> &str {
         &self.command
+    }
+
+    pub(super) fn remote_command(&self) -> Option<&str> {
+        self.remote_command.as_deref()
     }
 
     pub(super) fn repo_for_task(&self) -> &Path {
