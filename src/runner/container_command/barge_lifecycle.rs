@@ -442,6 +442,7 @@ pub(in crate::runner) fn hold_for_session(policy: &EffectiveContainerPolicy) {
 
 /// Stop holding this stack's lease in this process. The reservation stays, and
 /// a sweep may reclaim it.
+#[cfg(test)]
 pub(in crate::runner) fn release_hold(policy: &EffectiveContainerPolicy) {
     held().remove(&stack_key(policy));
 }

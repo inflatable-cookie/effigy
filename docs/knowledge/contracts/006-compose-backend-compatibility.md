@@ -136,17 +136,7 @@ Target compatibility case:
 - `runtime_prep_recovers_missing_sibling_services_before_dispatch`
 
 
-### Workspace artifact builder execution
-
-Expected product guarantee:
-
-- an already running, strictly owned Linux builder can build the current bound
-  source of this checkout, and the artifact identity it reports is fresh
-
-Backend status:
-
-- Compose and nerdctl can report a container as running while its mounts or
-  project membership have moved; a build must not trust a name
+### Owned-container exec binding and retired Linux artifact builder
 
 Effigy ownership:
 
@@ -173,207 +163,18 @@ Target compatibility case:
   no-route activation through policy admission, readiness, registration and
   native exec, including replacement and sibling-state preservation.
 
-Direct Compose labels come from the supported ownership override, never from a
-hardcoded checkout in the builder YAML. The maintained
-`workspace:linux:artifact` task uses the builder-only
-`container::workspace_artifact_build(args)` operation. An already running owned
-builder can build current bound source even after the source changed. This is
-execution-only recovery: it claims no Compose activation, starts nothing and
-stops nothing.
-
-The operation serializes callers with the existing lock machinery, lists the
-selected project including stopped containers, requires exactly one builder,
-and inspects its full ID, project/service, explicit checkout and exact scope.
-It requires one writable bind of this canonical checkout at `/workspace`, no
-shadowing mounts below it, and no published ports. It reverifies that identity
-and bind at the native ID-targeted exec boundary under the original observation
-deadline. Unknown, foreign, missing, stopped, malformed or changing identities
-refuse without adoption, restart, teardown, marker removal or publication. A
-retained admission with no container refuses; a first activation with neither
-container nor admission uses the ordinary container manager. Existing runtime
-drift checks remain in force. No VM recovery or broad cleanup is added.
-
-### The builder's source when the profile cannot reach the checkout
-
-A VM sees only the host paths its Colima profile shares. A development checkout
-outside every shared mount therefore has no source a bind can carry: the
-container runtime creates an empty directory for the inaccessible path and the
-build compiles nothing. The maintained `linux-release` environment declares
-`workspace_source = "staged"` (effigy#715), and the producer resolves the source
-from the profile's own configuration, which it reads and never writes:
-
-- A writable profile mount that contains the checkout keeps the checkout's own
-  path as the source. Nothing is staged and nothing changes.
-- Otherwise the only existing writable profile mount hosts one owned child for
-  this checkout: `<mount>/effigy-builder-source/<project>/source`, bound at
-  `/workspace`, with its binding record beside it. An absent, unreadable or
-  ambiguous profile config is refused by name rather than guessed at, and no
-  mount, profile setting or VM is ever added or changed.
-
-The owned child is never guessed at. Before anything below the mount is
-created, written or removed, the producer proves ownership: either the child's
-`stage.json` record names this canonical checkout, its scope, project and
-profile, or the child does not exist yet (or is an empty directory) and this
-producer creates it. A directory at the derived path is not proof, so a child
-that already holds entries without this checkout's record refuses whole —
-nothing in it is written, cleaned, adopted or published — and so does a record
-belonging to another checkout, scope, project or profile. A pre-existing link or
-file in the owned chain is refused rather than followed, unlinked or replaced.
-The record is written before the first file lands, so an interrupted run leaves
-this checkout's own record rather than an unowned tree. That early record is
-`pending`: it proves ownership and claims no closure, a reader that needs the
-staged source refuses it, and only a `complete` record — written after every
-file and the inventory were verified — describes written bytes. Recovery never
-trusts the record for content: a staged file is rewritten whenever its bytes or
-its executable bit no longer carry the closure's entry — a mode-only change in
-the caller is a changed input, not a reuse — so an interruption during an
-incremental refresh (a pending record naming newer digests while the tree still
-holds older bytes) is completed by the next run instead of refusing forever, and
-the whole-closure verification checks each staged file's mode as well as its
-digest. The same record
-carries the Compose render generation staged beside the source, and render
-staging shares the one ownership rule.
-
-The staged closure is the checkout's tracked working tree — every path
-`git ls-files` reports, read from the working tree so uncommitted development
-edits are part of the build — with a digest per file and one digest over the
-ordered inventory. It is never a recursive copy: Effigy's own `.effigy` state,
-local secret files, ignored and untracked paths and submodule contents are
-excluded by rule and recorded as excluded; submodule pins are recorded as
-evidence, and a symlink or an unreadable tracked path refuses with its concrete
-cause. `stage.json` records the canonical checkout, its scope, project and
-profile, the closure digest, the caller's `HEAD` and every file digest, so the
-producer can name exactly which caller inputs it snapshotted. A record naming
-another checkout, scope or project is refused before any write.
-
-A profile that cannot reach the checkout also cannot reach the Compose inputs:
-the render lives under the checkout's `.effigy/state/objects` and a
-`colima nerdctl -- compose` client reads `-f` files and the project directory
-from inside the VM. The same owned child therefore also carries the published
-render closure at `<stage>/render/<render-digest>`, byte-for-byte, and every
-activation and exec of that environment names those files. The render digest is
-unchanged, so admission, records and generation reuse are unaffected; one
-generation is kept at a time, and a superseded generation is removed as a
-directory or a link, never through one.
-
-Ordinary incremental builds keep one staged directory, so the caller's project
-identity and the builder's cargo target stay stable, while changed source is
-refreshed in place and source that is no longer tracked is removed. Staging and
-cleanup treat a link as an entry, never as a path to follow: a link in the
-staged tree is unlinked, its target is untouched, and a tracked directory that
-a stale alias occupies becomes the real directory the closure names. The owned
-chain is created one component at a time from the profile's mount — which must
-be a real directory of its own — so an alias planted between the mount and the
-owned child is unlinked rather than followed, and the finished chain's canonical
-path must still be inside that mount. Nothing outside the owned child is
-created, replaced or removed by staging. Before
-compiling, the build asks the container, through its verified immutable ID,
-whether `/workspace` carries the whole closure: the inventory inside the bound
-tree must carry the digest this build recorded, every listed file must match
-its digest, and the source-file count must equal the recorded count. An empty
-auto-created VM directory, another source, a changed or missing file and an
-unaccounted extra file all refuse by name instead of becoming a build error.
-Only bytes the build's own producer receipt blesses for the requested target
-and the host's version are copied back into the checkout's artifact directory,
-atomically and in the order the existing freshness checks read them. Before any
-byte is copied back, the whole binding is re-proved: the caller's current
-tracked closure must still hash to the digest that was compiled and the staged
-tree must still carry every recorded digest. A caller edit, a concurrent writer
-or a changed staged tree during a long build therefore publishes nothing and
-says which side moved.
-
-A builder retained from the pre-staging declaration binds the checkout's own
-unreachable path. The maintained activation replaces exactly that checkout's
-container with the staged bind once; the builder is never adopted, exec'd,
-hand-removed or relabelled, and a builder bound to another source still refuses.
-
-The builder remains detached after success or failure, preserving its cache
-volumes and completed artifacts for retry. Its original image may be unable to
-compile newer source; a failed build then remains a failure and grants no
-artifact identity. The maintained task and the host Prepare both keep their
-receipt, target, digest and freshness checks. The host Prepare runs this task
-for a development host, once per stale artifact, before publication starts;
-publication never runs it. A development artifact is current only while the
-host's install identity matches the one it was bound to, so a same-version
-incremental rebuild makes it stale. Source selection and release-cache
-eligibility are specified in [052 §8.9](052-runtime-kernel-contract.md#89-binary-provisioning).
-
-The maintained Linux builder uses the stable private Compose project base
-`effigy-artifact-builder-v1` with a checkout-scoped suffix: the ordinary
-worktree/ephemeral-clone generation token where the checkout is runtime-scoped,
-and a canonical-checkout digest (`-co-`) for an unmarked primary checkout. The
-builder therefore owns exactly one project per exact source checkout, including
-primary checkouts, and two checkouts on one host never query, reuse or collide
-with each other's builder. The suffix is not a new namespace per source
-version, upgrade or retry: the same checkout keeps one identity across ordinary
-incremental builds, and its builder is reused by its strictly verified
-immutable ID. This is a one-time namespace migration from `effigy-linux-release`
-and from the previously unscoped primary-checkout spelling, not a per-build
-change. Names never prove ownership: the full-ID, project, service, oneoff,
-running, checkout/scope, working-directory, read-only source bind, exact owned
-mount set (one `/workspace` bind and two cargo cache volumes, nothing else) and
-SYS_ADMIN-drop checks all stay in force, so a same-spelled impostor or a builder
-of another checkout's source is refused rather than adopted. The drop witness is
-backend-specific. Docker: HostConfig CapDrop contains SYS_ADMIN, CapAdd empty,
-Privileged false. Colima nerdctl: nerdctl's compatibility inspect rebuilds CapDrop
-only from the 14 default capabilities, so a dropped SYS_ADMIN is never listed there
-and the live report reads `CapDrop: []`. The witness is instead the native OCI spec
-of the same full ID (`nerdctl inspect --mode=native`), where no process capability
-beyond containerd's default set may appear in bounding, effective, permitted,
-inheritable or ambient; CAP_SYS_ADMIN is the case that matters for remount. Every entry
-must be a kernel capability name (the v6.12 uapi list), and the output must hold
-exactly one record for the verified ID with only the five OCI sets. The
-compatibility record must state `Privileged` as a boolean and `CapAdd` as a list,
-and `CapAdd` must be empty and the container unprivileged; a missing or malformed
-field refuses. `nerdctl exec` inherits the stored spec's
-process sets (only `exec --privileged` rewrites them), so that is the boundary the
-witness observes. A missing, malformed, replaced-ID or failed native read refuses
-the builder without replacing it. Artifact paths and the task interface
-are unchanged.
-
-A refused builder observation names the concrete cause (malformed JSON, a wrong
-record count, a short id, a missing name or `State.Status`, an ownership or
-bind mismatch) and never presents a validation refusal as a process exit code
-or a signal; only a command that actually ended reports its termination. The
-diagnostic stays bounded to identity facts and is secret-safe.
-
-A builder this checkout created and never started is the Colima nerdctl
-never-started shape: its listing says `Created`, and its inspect has an empty
-`State.Status` with `Running`, `Paused` and `Restarting` false, `Pid` 0 and
-empty `StartedAt`, `FinishedAt` and `Error`. That shape is accepted only under
-the Colima nerdctl backend, only in the current project namespace, and only
-when the checkout's generation label matches the checkout root, its fence
-names the same device, and its own `/workspace` bind, exactly its two cargo
-caches and no published ports all match. The staged-source build then replaces
-that one builder through the maintained activation, re-observing the same full
-ID immediately before the transition, and proves the new running identity
-before it builds. Empty status alone never authorizes a start, exec,
-replacement or stop; a running, paused, restarting, changed or foreign
-identity is refused.
-
-Legacy `effigy-linux-release` containers and their admission records, cache
-volumes and other retained data are left untouched, whether absent, labelled,
-or ambiguous. A pre-label nerdctl container lacks the checkout/scope and oneoff
-labels; a named `compose run` can reproduce its native name and metadata, and
-the old admission does not record its native ID. That evidence cannot prove a
-non-oneoff association. Effigy therefore never adopts, executes in, relabels,
-stops or recreates that old builder during an explicit
-`workspace:linux:artifact` build.
-No user reset or cleanup is required. Later operator cleanup is separate and
-optional. The new project uses separate named caches, so the first build may
-need image/dependency downloads and additional disk space; old caches remain.
-
-A collision in the new project is not an empty project: missing, foreign,
-mixed or contradictory ownership evidence still refuses before activation or
-exec. No generic ownership check or ordinary application drift guard is
-relaxed. Two checkouts in the same old namespace are separated by the
-checkout-scoped suffix before any list, so neither builder's resources are
-inspected, executed in, stopped, relabelled, mounted into or adopted by the
-other. Private transport fixtures exercise the shipped declaration, the
-native legacy shape and named-oneoff counterexample, the ordinary and bounded
-handoffs, repeat upgrades, another checkout's retained builder in the old
-project, and failures; they do not attest live consumer
-recovery.
+Note (effigy#1268, effigy#1269): the former in-product on-demand Linux workspace
+artifact builder (`workspace:linux:artifact`, `container::workspace_artifact_build(args)`,
+and the Colima `effigy-release` builder container) has been retired. Local
+development installs build and co-locate Linux guest binaries ahead of time via
+`effigy install:local` / `effigy install:local:linux`, and container boot
+performs only a read-only verified lookup at
+`<host_binary.parent()>/guest/<triple>/effigy` (or
+`EFFIGY_WORKSPACE_GUEST_BINARY=<path>`), while published release binaries
+continue to download and verify the GitHub Release asset (see
+[052 §8.9](052-runtime-kernel-contract.md#89-binary-provisioning)). Pre-existing
+user containers or legacy `effigy-linux-release` resources remain untouched by
+container boot.
 
 ### Container-local TCP alias visibility
 

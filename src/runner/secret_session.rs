@@ -3,8 +3,10 @@ use effigy_secrets::SecretValue;
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(test)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(test)]
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
