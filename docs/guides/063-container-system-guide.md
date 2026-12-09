@@ -843,26 +843,18 @@ builds never share a builder with another checkout's source. A runtime-scoped
 checkout keeps its generation token instead, and the flag cannot be combined
 with `share_runtime_identity = true`.
 
-The builder also declares `workspace_source = "staged"`. A VM reaches only the
-host paths its Colima profile shares, so a checkout outside every shared mount
-binds the checkout's staged source closure under the profile's own writable
-mount instead of a host path the VM would silently replace with an empty
-directory. The closure is the tracked working tree, with uncommitted edits and
-without Effigy state, secret files, ignored or untracked paths or submodule
-contents; `effigy workspace:linux:artifact` refreshes it before each build,
-proves through the container that the bound bytes are that closure, and copies
-only the receipt-verified artifact back. Those steps belong to the container
-builder: a gnu Linux artifact that Oxide can cross-build is built by Oxide
-instead, under the same receipt and source-closure checks, and the container
-is the fallback. Within Oxide the remote tier comes first: it builds on a Barge
-machine that advertises the cross label, which needs Oxide 0.9.1 or newer
-there, and `EFFIGY_OXIDE_REMOTE_CROSS=0` opts out to the local zig toolchain.
-No such machine, an offline Barge or a failed remote build falls through to
-that local tier, and the container still runs when neither tier applies.
-Inside a shared mount the checkout's own path stays bound and nothing is
-staged. Build contexts that name the
-checkout also use that staged tree, so the guest can read the Dockerfile;
-relative Dockerfile names and unrelated build fields stay unchanged. Runtime
+Containers that declare `workspace_source = "staged"` bind a staged source
+closure under the Colima profile's own writable mount instead of a host path the
+VM would silently replace with an empty directory. Inside a shared mount the
+checkout's own path stays bound and nothing is staged. Build contexts that name
+the checkout also use that staged tree, so the guest can read the Dockerfile;
+relative Dockerfile names and unrelated build fields stay unchanged. For local
+development installs, Linux guest binaries are built ahead of time by
+`effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS=<triple> effigy
+install:local:linux`) and co-located beside the host binary at
+`<host_binary.parent()>/guest/<triple>/effigy` (or overridden via
+`EFFIGY_WORKSPACE_GUEST_BINARY=<path>`), so container boot performs only a
+read-only lookup. Runtime
 path checks run after Compose staging and judge the effective source and
 Compose inputs, rather than rejecting a temporary checkout whose staged paths
 are reachable. The profile configuration is only read: no mount, profile

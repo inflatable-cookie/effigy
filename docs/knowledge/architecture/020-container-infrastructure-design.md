@@ -679,8 +679,7 @@ duplicate locks or parse `run-targets.json` itself.
 The gate also records the remaining raw runtime command sites and why they stay
 at the runner edge: `doctor_ports.rs` performs bounded Colima health checks and
 reads the user's Docker context; `permissions_gnu_accept.rs` creates and removes
-the explicitly scoped GNU acceptance container; `workspace_artifact_builder.rs`
-reads the Colima VM log after a suspected build OOM; and
+the explicitly scoped GNU acceptance container; and
 `gateway_registration/mod.rs` performs the confirmed profile restart and
 bounded reachability checks during gateway recovery. The profile and uninstall
 commands retain direct Colima lifecycle and inventory operations, while

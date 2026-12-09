@@ -561,21 +561,20 @@ Use `container profile reset-runtime` when:
 - multiple services are stuck in a bad state
 - `repair` did not resolve the issue
 
-### Symptom: `colima [profile=effigy-release] is not running`, or a Colima profile was deleted
+### Symptom: `colima [profile=effigy] is not running`, or a Colima profile was deleted
 
 A deleted or stopped profile is repaired on the next command that needs it, so
 there is no manual start step:
 
 ```sh
-colima delete --profile effigy-release
+colima delete --profile effigy
 effigy dev          # recreates the profile with Effigy's managed settings
 ```
 
 The run prints one line for what it did (`creating Colima profile … (first use,
 or it was deleted)` or `starting Colima profile …`) and one line naming what
 the deletion lost: that profile's containers, images and volumes. The
-containers the run needs are rebuilt afterwards; `effigy-release` (the Linux
-workspace artifact builder's profile) is recreated the same way as `effigy`.
+containers the run needs are rebuilt afterwards.
 
 Do not start the profile by hand with a bare `colima start <profile>`. That
 misses the managed arguments (`--ssh-agent`, the DNS fallbacks, managed

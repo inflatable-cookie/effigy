@@ -1,6 +1,5 @@
 //! Fetch and authenticate published release artifacts under a per-target cache lock.
 
-use super::artifact_acquisition::ArtifactFileLock;
 use super::artifact_plan::LinuxWorkspaceTarget;
 use super::artifact_receipt::{
     digest_matches, read_trimmed_identity_file, verify_guest_artifact,
@@ -14,7 +13,11 @@ use crate::runner::RunnerError;
 use effigy_ui::steps::ProgressFrame;
 #[cfg(test)]
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+const RELEASE_CACHE_LOCK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const RELEASE_CACHE_LOCK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 /// The published checksum the release download authenticates its bytes with.
 const RELEASE_CHECKSUM_SUFFIX: &str = ".sha256";
 const EFFIGY_RELEASE_REPO_BASE_URL: &str = "https://github.com/inflatable-cookie/effigy";
@@ -42,7 +45,7 @@ pub(super) fn ensure_downloaded_linux_workspace_effigy_artifact(
     })?;
     // One fetch per cache: a concurrent preparation waits here, then reuses the
     // bytes the first one verified and published, instead of racing its rename.
-    let _fetch = ArtifactFileLock::acquire(
+    let _fetch = ReleaseCacheLock::acquire(
         &cache_path.with_extension("lock"),
         &format!(
             "linux workspace release download of `{}`",
@@ -289,8 +292,8 @@ fn published_release_checksum(
         .map_err(|error| {
             RunnerError::task_invocation(format!(
                 "the release publishes no checksum at `{checksum_url}` ({error}); the workspace \
-                 guest artifact cannot be authenticated. Rebuild it locally with \
-                 `effigy workspace:linux:artifact`, or publish a checksum beside the release \
+                 guest artifact cannot be authenticated. Install locally with \
+                 `effigy install:local`, or publish a checksum beside the release \
                  artifact"
             ))
         })
@@ -323,4 +326,65 @@ fn published_release_checksum(
         )));
     }
     Ok(digest.to_owned())
+}
+
+/// Exclusive lock on a release download cache path so concurrent release
+/// preparations share a single fetch instead of racing the rename.
+struct ReleaseCacheLock {
+    _held: std::fs::File,
+}
+
+impl ReleaseCacheLock {
+    fn acquire(path: &Path, what: &str) -> Result<Self, RunnerError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                RunnerError::task_invocation(format!(
+                    "cannot create lock directory `{}` for {what}: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map_err(|error| {
+                RunnerError::task_invocation(format!(
+                    "cannot open lock `{}` for {what}: {error}",
+                    path.display()
+                ))
+            })?;
+        let deadline = std::time::Instant::now() + RELEASE_CACHE_LOCK_WAIT_TIMEOUT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    file.set_len(0)
+                        .and_then(|()| writeln!(file, "pid={}", std::process::id()))
+                        .map_err(|error| {
+                            RunnerError::task_invocation(format!(
+                                "cannot write holder metadata to lock `{}` for {what}: {error}",
+                                path.display()
+                            ))
+                        })?;
+                    return Ok(Self { _held: file });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(RunnerError::task_invocation(format!(
+                            "timed out waiting for another {what} to finish; lock `{}` is still held",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(RELEASE_CACHE_LOCK_POLL_INTERVAL);
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(RunnerError::task_invocation(format!(
+                        "cannot lock `{}` for {what}: {error}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
 }

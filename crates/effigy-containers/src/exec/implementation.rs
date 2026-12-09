@@ -575,14 +575,6 @@ pub use ownership::{
     verify_shared_render_container, OwnershipContext, VerifiedComposeContainer,
 };
 
-mod workspace_builder;
-pub use workspace_builder::{
-    expected_workspace_source, observed_workspace_artifact_builder,
-    verify_workspace_artifact_builder, verify_workspace_artifact_builder_declaration,
-    workspace_artifact_builder_preparation, ObservedWorkspaceArtifactBuilder,
-    WorkspaceBuilderPreparation,
-};
-
 pub fn list_compose_containers_for_project_including_stopped(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,

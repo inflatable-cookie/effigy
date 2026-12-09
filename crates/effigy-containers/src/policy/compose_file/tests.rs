@@ -126,21 +126,6 @@ fn linux_release_renders_identically_before_and_after_migration() {
     // Comments and unrelated keys survive.
     assert!(manifest.contains("# Stable private builder protocol identity"));
     assert!(manifest.contains("project_name = \"effigy-artifact-builder-v1\""));
-    // The repository's own migrated declaration is exactly what migrate writes.
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let committed = repo.join("infra/dev/catalog/linux-release-builder");
-    assert_eq!(
-        std::fs::read_to_string(committed.join("service.toml")).unwrap(),
-        fragment.service_toml
-    );
-    assert_eq!(
-        std::fs::read_to_string(committed.join("compose.fragment.yml")).unwrap(),
-        fragment.compose_fragment
-    );
-    assert_eq!(
-        std::fs::read_to_string(repo.join("config/containers.toml")).unwrap(),
-        manifest
-    );
 }
 
 #[test]

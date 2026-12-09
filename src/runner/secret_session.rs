@@ -448,9 +448,8 @@ pub(in crate::runner) fn take_child_grant() -> Option<ChildGrant> {
 
 /// Hand a grant to a plain `Command` child. The descriptor stays open until
 /// the `Command` drops, so the child always finds it at spawn time.
-///
-/// The host's own artifact producer, `workspace:linux:artifact`, reads its
-/// access from this descriptor, never from its environment or argv.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(in crate::runner) fn grant_command(command: &mut Command) {
     let Some(grant) = take_child_grant() else {
         return;
@@ -460,6 +459,7 @@ pub(in crate::runner) fn grant_command(command: &mut Command) {
 
 /// [`grant_command`] for a grant the caller already took, so a proof can pin
 /// the descriptor the child receives.
+#[cfg(test)]
 fn grant_command_with(command: &mut Command, reader: OwnedFd) {
     command.env(SECRET_GRANT_ENV, "1");
     let slot = reader.as_raw_fd();

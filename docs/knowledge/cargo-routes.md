@@ -96,7 +96,6 @@ diagnostics on an owned synthetic tree; it does not replace the live check.
 | `release.gates.build` | genuine exception | 8 | Same: `config/release.toml` gate caller. |
 | `release.gates.smoke` | genuine exception | 8 | Same: `config/release.toml` gate caller. |
 | `scripts/release/checks.sh` | genuine exception | 8 | Release check caller: it proves `cargo install --git … --tag` of the released binary, which is Cargo's own install surface. |
-| `scripts/build-linux-workspace-artifact.rhai` | genuine exception | 8 | Tier 4 container fallback: when native and Oxide cross-build tiers are unavailable, the Linux release artifact is built inside the release container with a container-local `CARGO_TARGET_DIR`. |
 | `scripts/worktree-lifecycle.sh` | genuine exception | 8 | Paseo worktree setup/teardown hook (a warm-merge-style hook) pins `CARGO_TARGET_DIR=target/worktree-hooks` so `CARGO_TARGET_DIR` and `.cargo/config.toml` cannot move the staged binary between the two shells. |
 | `scripts/test_hygiene_guards.py` | genuine exception | 8 | Cargo is the subject: owned synthetic-tree proofs of the Cargo-route detector; every `cargo` word is a fixture string or assertion, and the cases run the copied detector rather than Cargo. |
 | `tests/scripts/worktree-lifecycle-hooks.sh` | genuine exception | 8 | Cargo is the subject: every case runs against a stub `cargo` that records the pinned target directory and the arguments. |

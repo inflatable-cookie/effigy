@@ -1166,7 +1166,7 @@ mod tests {
     fn long_refusal_keeps_every_artifact_identity_field() {
         let identity = "local:v9.9.9:2:3";
         let cause = format!(
-            "{} host identity `{identity}`, artifact version `v0.0.0`, artifact identity `{identity}`, rebuild with `effigy workspace:linux:artifact`",
+            "{} host identity `{identity}`, artifact version `v0.0.0`, artifact identity `{identity}`, install with `effigy install:local`",
             "workspace refusal detail ".repeat(24)
         );
         let rendered = HumanError::new("workspace artifact is not current")
@@ -1176,7 +1176,7 @@ mod tests {
             rendered.contains(&format!("artifact identity `{identity}`")),
             "{rendered}"
         );
-        assert!(rendered.contains("rebuild with `effigy workspace:linux:artifact`"));
+        assert!(rendered.contains("install with `effigy install:local`"));
     }
 
     #[test]

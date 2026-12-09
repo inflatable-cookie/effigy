@@ -392,27 +392,6 @@ fn rhai_surface_functions_are_listed_once_with_one_signature() {
 }
 
 #[test]
-fn workspace_artifact_build_descriptor_keeps_the_host_signature() {
-    let function = crate::surface::rhai_surface_functions()
-        .into_iter()
-        .find(|function| {
-            function.module == crate::surface::MODULE_CONTAINER
-                && function.name == "workspace_artifact_build"
-        })
-        .expect("container::workspace_artifact_build surface entry");
-    assert_eq!(
-        function.signature, "container::workspace_artifact_build(args)",
-        "the hand-written host signature must win over the generic descriptor projection"
-    );
-
-    let descriptor = crate::surface::rhai_feature_descriptor(
-        crate::surface::FEATURE_CONTAINER_WORKSPACE_ARTIFACT_BUILD,
-    )
-    .expect("workspace artifact build feature descriptor");
-    assert!(matches!(descriptor.dispatch, RhaiFeatureDispatch::Runner));
-}
-
-#[test]
 fn rhai_surface_feature_descriptors_cover_feature_names() {
     let names = FEATURE_NAMES.iter().copied().collect::<BTreeSet<_>>();
     let descriptor_names = rhai_feature_descriptors()

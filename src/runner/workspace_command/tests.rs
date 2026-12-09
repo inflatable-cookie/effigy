@@ -1,8 +1,6 @@
 use effigy_ui::steps::ProgressFrame;
 mod artifact_acquisition;
-mod builder_recovery;
 mod provisioning_guest;
-mod remote_builder;
 
 use super::*;
 use crate::contract_test_support::EnvGuard;
@@ -14,21 +12,16 @@ use crate::runner::runtime_session_context::{
 };
 use crate::runner::test_support::effective_container_policy;
 use crate::runner::workspace_command::artifact_acquisition::{
-    acquire_linux_workspace_effigy_artifact_with, ensure_local_linux_workspace_effigy_artifact,
-    resolve_local_workspace_effigy_freshness_anchor, run_linux_workspace_effigy_artifact_build,
+    acquire_linux_workspace_effigy_artifact_with, ArtifactHost,
 };
-use crate::runner::workspace_command::artifact_plan::persist_effigy_source_repo_root;
 use crate::runner::workspace_command::artifact_plan::{
-    configured_effigy_repo_root, configured_linux_workspace_artifact_source,
-    discover_effigy_repo_root, resolve_local_effigy_repo_root_from_paths, sibling_effigy_repo_root,
-    LinuxWorkspaceArtifactSource, LinuxWorkspaceTarget, EFFIGY_WORKSPACE_ARTIFACT_SOURCE_ENV,
+    configured_linux_workspace_artifact_source, LinuxWorkspaceArtifactSource, LinuxWorkspaceTarget,
+    EFFIGY_WORKSPACE_ARTIFACT_SOURCE_ENV,
 };
 use crate::runner::workspace_command::artifact_receipt::{
-    describe_linux_workspace_artifact_refusal, linux_workspace_effigy_artifact_is_current,
-    linux_workspace_effigy_artifact_receipt_matches_target, read_trimmed_identity_file,
-    read_trimmed_workspace_effigy_active_version, workspace_artifact_receipt_path,
-    workspace_effigy_active_version_file, workspace_effigy_install_identity_file,
-    workspace_effigy_local_install_identity, workspace_effigy_release_install_identity,
+    linux_workspace_effigy_artifact_is_current, read_trimmed_workspace_effigy_active_version,
+    workspace_artifact_receipt_path, workspace_effigy_active_version_file,
+    workspace_effigy_install_identity_file, workspace_effigy_release_install_identity,
 };
 use crate::runner::workspace_command::artifact_release::{
     linux_workspace_effigy_cache_path, linux_workspace_effigy_release_url,
@@ -174,21 +167,13 @@ use std::path::Path;
 
 /// Fresh repo-shaped fixture, exclusively owned by this test invocation.
 fn linux_artifact_fixture(label: &str) -> std::path::PathBuf {
-    let root = effigy_test_support::Fixture::thread_lifetime(&format!("effigy-artifact-{label}-"))
-        .expect("fresh private artifact fixture");
-    std::fs::create_dir_all(root.join("config")).expect("mkdir config");
-    std::fs::write(root.join("effigy.toml"), "").expect("write manifest");
-    std::fs::write(root.join("config/tasks.toml"), "").expect("write tasks");
-    std::fs::write(root.join("config/containers.toml"), "").expect("write containers");
-    root
+    effigy_test_support::Fixture::thread_lifetime(&format!("effigy-artifact-{label}-"))
+        .expect("fresh private artifact fixture")
 }
 
-/// Writes an artifact with an optional identity sidecar. The receipt names the
-/// x86_64 target and the version sidecar is a deliberately old value.
 fn write_linux_artifact(artifact: &Path, bytes: &str, identity: Option<&str>) {
     std::fs::create_dir_all(artifact.parent().expect("artifacts dir")).expect("mkdir artifacts");
     std::fs::write(artifact, bytes).expect("write artifact");
-    set_modified_time(artifact, std::time::SystemTime::UNIX_EPOCH);
     write_linux_artifact_receipt(artifact, LinuxWorkspaceTarget::X86_64Gnu.release_triple());
     std::fs::write(
         workspace_effigy_active_version_file(artifact),
@@ -201,35 +186,6 @@ fn write_linux_artifact(artifact: &Path, bytes: &str, identity: Option<&str>) {
             format!("{identity}\n"),
         )
         .expect("write identity");
-    }
-}
-
-fn set_modified_time(path: &Path, modified: std::time::SystemTime) {
-    std::fs::File::open(path)
-        .expect("open file to set its fixture timestamp")
-        .set_times(std::fs::FileTimes::new().set_modified(modified))
-        .expect("set fixture timestamp");
-}
-
-fn assert_file_text(path: &Path, expected: &str) {
-    assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
-}
-
-fn assert_artifact_identity(artifact: &Path, expected: &str) {
-    let path = workspace_effigy_install_identity_file(artifact);
-    assert_eq!(read_trimmed_identity_file(&path).as_deref(), Some(expected));
-}
-
-fn assert_artifact_sidecars(artifact: &Path, identity: &str, version: &str) {
-    let path = workspace_effigy_active_version_file(artifact);
-    assert_artifact_identity(artifact, identity);
-    assert_eq!(read_trimmed_identity_file(&path).as_deref(), Some(version));
-}
-
-fn task_invocation_detail(error: crate::runner::error::RunnerError) -> String {
-    match error {
-        crate::runner::error::RunnerError::TaskInvocation(detail) => detail,
-        other => panic!("expected task invocation refusal, got {other:?}"),
     }
 }
 
@@ -248,354 +204,6 @@ fn write_linux_artifact_receipt(artifact: &Path, triple: &str) {
         format!("release_triple={triple}\ncompleted_at=2026-10-15T00:00:00Z\n"),
     )
     .expect("write receipt");
-}
-
-/// Private fake host. Its body is the whole shell program, so each test chooses
-/// exactly what the supported build does: fresh output, stale output, or failure.
-fn fake_effigy_host(root: &Path, body: &str) -> std::path::PathBuf {
-    let host = root.join("effigy-host");
-    std::fs::write(
-        &host,
-        format!(
-            "#!/bin/sh\nset -eu\nEFFIGY_FIXTURE_ACTIVE_VERSION={}\n{body}\n",
-            effigy_core::shell::shell_quote(&effigy_core::build_info::active_version())
-        ),
-    )
-    .expect("write host");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&host).expect("stat host").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&host, perms).expect("chmod host");
-    }
-    host
-}
-
-const FRESH_X86_BUILD: &str = r#"touch built.marker
-[ "$1" = "workspace:linux:artifact" ] || exit 2
-mkdir -p .effigy/linux-release/artifacts
-printf 'fresh-bytes\n' > .effigy/linux-release/artifacts/effigy-x86_64-unknown-linux-gnu
-printf '%s\n' "$EFFIGY_FIXTURE_ACTIVE_VERSION" > .effigy/linux-release/artifacts/effigy-x86_64-unknown-linux-gnu.active-version
-digest=$(sha256sum .effigy/linux-release/artifacts/effigy-x86_64-unknown-linux-gnu | cut -d' ' -f1)
-printf 'release_triple=x86_64-unknown-linux-gnu\nsha256=%s\ncompleted_at=%s\nsource_closure_sha256=%064d\n' "$digest" "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" 1 > .effigy/linux-release/artifacts/effigy-x86_64-unknown-linux-gnu.receipt"#;
-
-const STALE_IDENTITY: &str = "local:v0.0.0:1:1";
-
-#[test]
-fn linux_artifact_current_identity_reuses_without_build() {
-    let root = linux_artifact_fixture("reuse");
-    let host = fake_effigy_host(&root, "touch built.marker\nexit 9");
-    let expected = workspace_effigy_local_install_identity(&host).expect("host identity");
-    let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    write_current_linux_artifact(&artifact, "current-bytes", &expected);
-
-    let resolved =
-        ensure_local_linux_workspace_effigy_artifact(&host, &root, LinuxWorkspaceTarget::X86_64Gnu)
-            .map(|bound| bound.artifact)
-            .expect("reuse current artifact");
-
-    assert_eq!(resolved, artifact);
-    assert!(
-        !root.join("built.marker").exists(),
-        "a current artifact must not start a build"
-    );
-    assert_artifact_identity(&artifact, &expected);
-    assert!(linux_workspace_effigy_artifact_receipt_matches_target(
-        &artifact,
-        LinuxWorkspaceTarget::X86_64Gnu
-    ));
-    assert_file_text(&artifact, "current-bytes");
-}
-
-#[test]
-fn linux_artifact_matching_identity_cannot_overwrite_stale_or_missing_version() {
-    for version in [Some("v0.0.0-stale"), None] {
-        let root = linux_artifact_fixture("version-mismatch");
-        let host = fake_effigy_host(&root, "exit 9");
-        let expected = workspace_effigy_local_install_identity(&host).unwrap();
-        let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-        write_linux_artifact(&artifact, "old bytes", Some(&expected));
-        let sidecar = workspace_effigy_active_version_file(&artifact);
-        if version.is_none() {
-            std::fs::remove_file(&sidecar).unwrap();
-        }
-        ensure_local_linux_workspace_effigy_artifact(&host, &root, LinuxWorkspaceTarget::X86_64Gnu)
-            .map(|bound| bound.artifact)
-            .expect_err("matching identity cannot bless a conflicting/unknown version");
-        assert_eq!(read_trimmed_identity_file(&sidecar).as_deref(), version);
-        assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "old bytes");
-    }
-}
-
-#[test]
-fn linux_artifact_newer_host_rebuilds_and_binds_fresh_identity() {
-    let root = linux_artifact_fixture("newer-host");
-    let host = fake_effigy_host(&root, "exit 9");
-    let old_identity = workspace_effigy_local_install_identity(&host).expect("old identity");
-    let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    write_linux_artifact(&artifact, "old-bytes", Some(&old_identity));
-
-    let host = fake_effigy_host(&root, FRESH_X86_BUILD);
-    let new_identity = workspace_effigy_local_install_identity(&host).expect("new identity");
-    assert_ne!(old_identity, new_identity);
-
-    let resolved =
-        ensure_local_linux_workspace_effigy_artifact(&host, &root, LinuxWorkspaceTarget::X86_64Gnu)
-            .map(|bound| bound.artifact)
-            .expect("rebuild stale artifact");
-
-    assert_eq!(resolved, artifact);
-    assert_file_text(&artifact, "fresh-bytes\n");
-    assert_artifact_sidecars(
-        &artifact,
-        &new_identity,
-        &effigy_core::build_info::active_version(),
-    );
-}
-
-#[test]
-fn linux_artifact_successful_build_without_fresh_output_is_refused() {
-    let root = linux_artifact_fixture("exit-zero");
-    let host = fake_effigy_host(&root, "touch built.marker\nexit 0");
-    let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    write_linux_artifact(&artifact, "old-bytes", Some(STALE_IDENTITY));
-    let error =
-        ensure_local_linux_workspace_effigy_artifact(&host, &root, LinuxWorkspaceTarget::X86_64Gnu)
-            .map(|bound| bound.artifact)
-            .expect_err("exit zero without fresh output must not hand off");
-
-    assert!(root.join("built.marker").exists(), "the build must run");
-    let message = error.to_string();
-    assert!(
-        message.contains("did not produce a current artifact"),
-        "{message}"
-    );
-    assert!(message.contains("rebuild with `EFFIGY_LINUX_RELEASE_TRIPLE=x86_64-unknown-linux-gnu effigy workspace:linux:artifact`"), "{message}");
-    assert_artifact_sidecars(&artifact, STALE_IDENTITY, "v0.0.0-stale");
-    assert!(root.join("built.marker").exists(), "the failed build ran");
-    assert_file_text(&artifact, "old-bytes");
-}
-
-#[test]
-fn linux_artifact_no_op_rebuild_after_version_bump_is_bound() {
-    // A no-op build returns identical bytes but writes a fresh receipt for this
-    // checkout's staged source, even when the prior version label is stale.
-    let root = linux_artifact_fixture("noop-current");
-    let host = fake_effigy_host(
-        &root,
-        r#"artifact=.effigy/linux-release/artifacts/effigy-x86_64-unknown-linux-gnu
-touch "$artifact"
-printf '%s\n' "$EFFIGY_FIXTURE_ACTIVE_VERSION" > "$artifact.active-version"
-digest=$(sha256sum "$artifact" | cut -d' ' -f1)
-printf 'release_triple=x86_64-unknown-linux-gnu\nsha256=%s\ncompleted_at=%s\nsource_closure_sha256=%064d\n' "$digest" "$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)" 1 > "$artifact.receipt"
-exit 0"#,
-    );
-    let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    write_linux_artifact(&artifact, "current-bytes", Some(STALE_IDENTITY));
-    let bound =
-        ensure_local_linux_workspace_effigy_artifact(&host, &root, LinuxWorkspaceTarget::X86_64Gnu)
-            .map(|bound| bound.artifact)
-            .expect("identical current-version bytes from a successful rebuild are bound");
-    assert_eq!(bound, artifact);
-    assert_ne!(
-        read_trimmed_identity_file(&workspace_effigy_install_identity_file(&artifact)).as_deref(),
-        Some(STALE_IDENTITY),
-        "the install identity is rebound to this host"
-    );
-    assert_eq!(
-        read_trimmed_identity_file(&workspace_effigy_install_identity_file(&artifact)).as_deref(),
-        Some(
-            workspace_effigy_local_install_identity(&host)
-                .unwrap()
-                .as_str()
-        )
-    );
-    assert_file_text(&artifact, "current-bytes");
-}
-
-#[test]
-fn linux_artifact_unchanged_bytes_without_fresh_producer_evidence_stay_refused_on_retry() {
-    let root = linux_artifact_fixture("unproven-noop-retry");
-    let host = fake_effigy_host(
-        &root,
-        r#"touch built.marker
-artifact=.effigy/linux-release/artifacts/effigy-x86_64-unknown-linux-gnu
-touch "$artifact"
-printf '%s\n' "$EFFIGY_FIXTURE_ACTIVE_VERSION" > "$artifact.active-version"
-exit 0"#,
-    );
-    let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    write_linux_artifact(&artifact, "same-bytes", Some(STALE_IDENTITY));
-
-    for attempt in 1..=2 {
-        let error = ensure_local_linux_workspace_effigy_artifact(
-            &host,
-            &root,
-            LinuxWorkspaceTarget::X86_64Gnu,
-        )
-        .expect_err("an unchanged artifact without fresh receipt evidence must be refused");
-        assert!(error
-            .to_string()
-            .contains("did not produce a current artifact"));
-        assert!(root.join("built.marker").is_file(), "attempt {attempt} ran");
-    }
-    assert_eq!(
-        read_trimmed_identity_file(&workspace_effigy_install_identity_file(&artifact)).as_deref(),
-        Some(STALE_IDENTITY),
-        "a refusal must not bind the artifact to the new host identity"
-    );
-}
-
-#[test]
-fn linux_artifact_wrong_target_build_output_is_refused() {
-    let root = linux_artifact_fixture("wrong-target");
-    let host = fake_effigy_host(
-        &root,
-        r#"touch built.marker
-mkdir -p .effigy/linux-release/artifacts
-printf 'fresh-bytes\n' > .effigy/linux-release/artifacts/effigy-x86_64-unknown-linux-gnu
-printf 'release_triple=aarch64-unknown-linux-gnu\ncompleted_at=2026-10-15T00:00:00Z\n' > .effigy/linux-release/artifacts/effigy-x86_64-unknown-linux-gnu.receipt"#,
-    );
-    let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    write_linux_artifact(&artifact, "old-bytes", Some(STALE_IDENTITY));
-    let error =
-        ensure_local_linux_workspace_effigy_artifact(&host, &root, LinuxWorkspaceTarget::X86_64Gnu)
-            .map(|bound| bound.artifact)
-            .expect_err("wrong-target receipt must not hand off");
-
-    let message = error.to_string();
-    assert!(
-        message.contains("did not produce a current artifact"),
-        "{message}"
-    );
-    assert!(message.contains("names another target"), "{message}");
-    assert!(root.join("built.marker").exists(), "the build ran");
-    assert_file_text(&artifact, "fresh-bytes\n");
-    assert_artifact_sidecars(&artifact, STALE_IDENTITY, "v0.0.0-stale");
-    assert!(!linux_workspace_effigy_artifact_receipt_matches_target(
-        &artifact,
-        LinuxWorkspaceTarget::X86_64Gnu
-    ));
-}
-
-#[test]
-fn linux_artifact_failed_build_never_reuses_stale_bytes() {
-    let root = linux_artifact_fixture("failed-build");
-    let host = fake_effigy_host(&root, "touch built.marker\nexit 3");
-    let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    write_linux_artifact(&artifact, "old-bytes", Some(STALE_IDENTITY));
-
-    let error =
-        ensure_local_linux_workspace_effigy_artifact(&host, &root, LinuxWorkspaceTarget::X86_64Gnu)
-            .map(|bound| bound.artifact)
-            .expect_err("failed build must refuse stale bytes");
-
-    let message = error.to_string();
-    assert!(message.contains("is not current"), "{message}");
-    assert!(
-        message.contains(&format!("artifact identity `{STALE_IDENTITY}`")),
-        "{message}"
-    );
-    assert!(
-        message.contains(&format!(
-            "host version `{}`",
-            effigy_core::build_info::active_version()
-        )),
-        "{message}"
-    );
-    assert_file_text(&artifact, "old-bytes");
-    assert_eq!(
-        read_trimmed_identity_file(&workspace_effigy_install_identity_file(&artifact)).as_deref(),
-        Some(STALE_IDENTITY)
-    );
-    assert_eq!(
-        read_trimmed_identity_file(&workspace_effigy_active_version_file(&artifact)).as_deref(),
-        Some("v0.0.0-stale")
-    );
-    assert!(root.join("built.marker").is_file(), "the failing build ran");
-}
-
-#[test]
-fn linux_artifact_unlabelled_bytes_are_never_stamped_current() {
-    let root = linux_artifact_fixture("unlabelled");
-    let host = fake_effigy_host(&root, "touch built.marker\nexit 3");
-    let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    write_linux_artifact(&artifact, "unknown-bytes", None);
-
-    let error =
-        ensure_local_linux_workspace_effigy_artifact(&host, &root, LinuxWorkspaceTarget::X86_64Gnu)
-            .map(|bound| bound.artifact)
-            .expect_err("unlabelled bytes must not hand off");
-
-    assert!(error.to_string().contains("artifact identity `unknown`"));
-    assert!(!workspace_effigy_install_identity_file(&artifact).exists());
-    assert_eq!(
-        read_trimmed_identity_file(&workspace_effigy_active_version_file(&artifact)).as_deref(),
-        Some("v0.0.0-stale")
-    );
-    assert_eq!(
-        std::fs::read_to_string(&artifact).expect("unlabelled bytes"),
-        "unknown-bytes"
-    );
-    assert!(
-        root.join("built.marker").is_file(),
-        "the replacement build ran"
-    );
-}
-
-#[test]
-fn linux_artifact_is_current_only_by_identity_and_receipt_not_timestamps() {
-    let root = linux_artifact_fixture("identity-only");
-    let host = fake_effigy_host(&root, "exit 9");
-    let expected = workspace_effigy_local_install_identity(&host).expect("host identity");
-    let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    let target = LinuxWorkspaceTarget::X86_64Gnu;
-
-    write_linux_artifact(&artifact, "bytes", Some(STALE_IDENTITY));
-    // A freshly rewritten file with an unmatched identity is still stale.
-    write_linux_artifact(&artifact, "bytes", Some(STALE_IDENTITY));
-    set_modified_time(
-        &artifact,
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(3600),
-    );
-    assert!(!linux_workspace_effigy_artifact_is_current(
-        &artifact, target, &expected
-    ));
-
-    write_current_linux_artifact(&artifact, "bytes", &expected);
-    assert!(linux_workspace_effigy_artifact_is_current(
-        &artifact, target, &expected
-    ));
-
-    write_linux_artifact_receipt(&artifact, LinuxWorkspaceTarget::Aarch64Gnu.release_triple());
-    assert!(!linux_workspace_effigy_artifact_is_current(
-        &artifact, target, &expected
-    ));
-}
-
-#[test]
-fn linux_artifact_refusal_reports_versions_identities_and_rebuild_command() {
-    let root = linux_artifact_fixture("refusal");
-    let artifact = root.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    write_linux_artifact(&artifact, "bytes", None);
-
-    let detail = describe_linux_workspace_artifact_refusal(
-        &artifact,
-        LinuxWorkspaceTarget::X86_64Gnu,
-        "local:v9.9.9:2:3",
-        &root,
-    );
-
-    assert_eq!(
-        detail,
-        format!(
-            "linux workspace artifact `{}` is not current for `x86_64-unknown-linux-gnu`: host version `{}`, host identity `local:v9.9.9:2:3`, artifact version `v0.0.0-stale`, artifact identity `unknown`, artifact receipt matches target; rebuild with `EFFIGY_LINUX_RELEASE_TRIPLE=x86_64-unknown-linux-gnu effigy workspace:linux:artifact` from `{}`",
-            artifact.display(),
-            effigy_core::build_info::active_version(),
-            root.display()
-        )
-    );
 }
 
 #[test]
@@ -627,26 +235,6 @@ fn linux_release_cache_is_current_only_when_identity_names_this_release() {
 }
 
 #[test]
-fn discover_effigy_repo_root_walks_up_to_repo_markers() {
-    let root = std::env::temp_dir().join(format!(
-        "effigy-workspace-root-discovery-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(root.join("config")).expect("mkdir config");
-    std::fs::create_dir_all(root.join("target/debug")).expect("mkdir debug");
-    std::fs::write(root.join("effigy.toml"), "").expect("write manifest");
-    std::fs::write(root.join("config/tasks.toml"), "").expect("write tasks");
-    std::fs::write(root.join("config/containers.toml"), "").expect("write containers");
-
-    let discovered = discover_effigy_repo_root(Some(root.join("target/debug").as_path()))
-        .expect("discover repo root");
-    assert_eq!(discovered, root);
-}
-
-#[test]
 fn linux_workspace_release_url_matches_published_artifact_shape() {
     assert_eq!(
         linux_workspace_effigy_release_url(LinuxWorkspaceTarget::X86_64Gnu),
@@ -662,71 +250,6 @@ fn linux_workspace_release_url_matches_published_artifact_shape() {
             env!("CARGO_PKG_VERSION")
         )
     );
-}
-
-#[test]
-fn linux_workspace_artifact_build_runs_built_in_task_with_target_env() {
-    let root = std::env::temp_dir().join(format!(
-        "effigy-linux-rehearsal-dispatch-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&root).expect("mkdir root");
-
-    let args_path = root.join("args.txt");
-    let env_path = root.join("env.txt");
-    let host = root.join("effigy-host");
-    std::fs::write(
-        &host,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf '%s\\n' \"$EFFIGY_LINUX_RELEASE_TRIPLE\" > '{}'\n",
-            args_path.display(),
-            env_path.display()
-        ),
-    )
-    .expect("write host");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&host).expect("stat host").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&host, perms).expect("chmod host");
-    }
-
-    run_linux_workspace_effigy_artifact_build(&host, &root, LinuxWorkspaceTarget::X86_64Gnu)
-        .expect("run artifact build");
-
-    let args = std::fs::read_to_string(args_path).expect("read args");
-    let env = std::fs::read_to_string(env_path).expect("read env");
-
-    assert_eq!(args.trim(), "workspace:linux:artifact");
-    assert_eq!(env.trim(), "x86_64-unknown-linux-gnu");
-}
-
-#[test]
-fn local_workspace_effigy_freshness_anchor_prefers_newest_repo_local_build() {
-    let root = std::env::temp_dir().join(format!(
-        "effigy-workspace-anchor-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    let host = root.join("outside-effigy");
-    let target_debug = root.join("target/debug/effigy");
-    let local_install = root.join(".local-install/bin/effigy");
-    for path in [&target_debug, &local_install] {
-        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir parent");
-    }
-    std::fs::write(&host, "host").expect("write host");
-    std::fs::write(&target_debug, "debug").expect("write target debug");
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    std::fs::write(&local_install, "local-install").expect("write local install");
-
-    let anchor = resolve_local_workspace_effigy_freshness_anchor(&host, &root);
-    assert_eq!(anchor, local_install);
 }
 
 #[test]
@@ -761,7 +284,7 @@ fn workspace_artifact_source_accepts_download_aliases() {
 }
 
 #[test]
-fn workspace_artifact_source_download_bypasses_discoverable_local_repo() {
+fn workspace_artifact_source_download_uses_cached_release_artifact() {
     let temp_home = std::env::temp_dir().join(format!(
         "effigy-workspace-artifact-source-home-{}",
         std::time::SystemTime::now()
@@ -779,19 +302,6 @@ fn workspace_artifact_source_download_bypasses_discoverable_local_repo() {
             .expect("time")
             .as_nanos()
     ));
-    let workspace = root.join("consumer");
-    let local_effigy = root.join("effigy");
-    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
-    std::fs::create_dir_all(local_effigy.join("config")).expect("mkdir config");
-    std::fs::write(local_effigy.join("effigy.toml"), "").expect("write manifest");
-    std::fs::write(local_effigy.join("config/tasks.toml"), "").expect("write tasks");
-    std::fs::write(local_effigy.join("config/containers.toml"), "").expect("write containers");
-    let local_artifact =
-        local_effigy.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    std::fs::create_dir_all(local_artifact.parent().expect("artifact parent"))
-        .expect("mkdir artifact parent");
-    std::fs::write(&local_artifact, "local-artifact").expect("write local artifact");
-
     let cache_path =
         linux_workspace_effigy_cache_path(LinuxWorkspaceTarget::X86_64Gnu).expect("cache path");
     std::fs::create_dir_all(cache_path.parent().expect("cache parent"))
@@ -821,15 +331,14 @@ fn workspace_artifact_source_download_bypasses_discoverable_local_repo() {
         EFFIGY_WORKSPACE_ARTIFACT_SOURCE_ENV,
         Some("download".to_owned()),
     )]);
-    let host = root.join("bin").join("effigy");
-    let bound = acquire_linux_workspace_effigy_artifact_with(
-        &host,
-        &workspace,
-        &workspace,
-        LinuxWorkspaceArtifactSource::Download,
-        LinuxWorkspaceTarget::X86_64Gnu,
-    )
-    .expect("resolve artifact");
+    let host = ArtifactHost {
+        binary: root.join("bin").join("effigy"),
+        source: LinuxWorkspaceArtifactSource::Download,
+        guest_override: None,
+    };
+    let bound =
+        acquire_linux_workspace_effigy_artifact_with(&host, LinuxWorkspaceTarget::X86_64Gnu)
+            .expect("resolve artifact");
     let artifact = bound.artifact;
 
     assert_eq!(artifact, cache_path);
@@ -845,55 +354,6 @@ fn workspace_artifact_source_download_bypasses_discoverable_local_repo() {
         identity_contents.trim(),
         workspace_effigy_release_install_identity()
     );
-}
-
-#[test]
-fn resolve_local_effigy_repo_root_ignores_cached_download_artifact_in_auto_mode() {
-    let temp_home = std::env::temp_dir().join(format!(
-        "effigy-workspace-artifact-auto-home-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&temp_home).expect("mkdir temp home");
-    let _home = EnvGuard::set_many(&[("HOME", Some(temp_home.display().to_string()))]);
-
-    let root = std::env::temp_dir().join(format!(
-        "effigy-workspace-artifact-auto-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    let workspace = root.join("workspace-app-reference");
-    let local_effigy = root.join("effigy");
-    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
-    std::fs::create_dir_all(local_effigy.join("config")).expect("mkdir config");
-    std::fs::write(local_effigy.join("effigy.toml"), "").expect("write manifest");
-    std::fs::write(local_effigy.join("config/tasks.toml"), "").expect("write tasks");
-    std::fs::write(local_effigy.join("config/containers.toml"), "").expect("write containers");
-    let local_artifact =
-        local_effigy.join(LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path());
-    std::fs::create_dir_all(local_artifact.parent().expect("artifact parent"))
-        .expect("mkdir artifact parent");
-    std::fs::write(&local_artifact, "local-artifact").expect("write local artifact");
-
-    let cache_path =
-        linux_workspace_effigy_cache_path(LinuxWorkspaceTarget::X86_64Gnu).expect("cache path");
-    std::fs::create_dir_all(cache_path.parent().expect("cache parent"))
-        .expect("mkdir cache parent");
-    std::fs::write(&cache_path, "downloaded-artifact").expect("write cache artifact");
-    std::fs::write(
-        workspace_effigy_install_identity_file(&cache_path),
-        format!("{}\n", workspace_effigy_release_install_identity()),
-    )
-    .expect("write cache identity");
-
-    let _env = EnvGuard::set_many(&[(EFFIGY_WORKSPACE_ARTIFACT_SOURCE_ENV, None)]);
-    let resolved = resolve_local_effigy_repo_root_from_paths(&workspace, None, None);
-
-    assert_eq!(resolved, Some(local_effigy));
 }
 
 #[test]
@@ -935,8 +395,8 @@ fn linux_workspace_target_maps_the_image_platform_and_libc() {
         "x86_64-unknown-linux-musl"
     );
     assert_ne!(
-        LinuxWorkspaceTarget::X86_64Musl.artifact_relative_path(),
-        LinuxWorkspaceTarget::X86_64Gnu.artifact_relative_path(),
+        LinuxWorkspaceTarget::X86_64Musl.cache_relative_dir(),
+        LinuxWorkspaceTarget::X86_64Gnu.cache_relative_dir(),
         "a musl image never selects the glibc artifact"
     );
 
@@ -955,140 +415,6 @@ fn linux_workspace_target_maps_the_image_platform_and_libc() {
         error.contains("has no pinned Linux guest artifact"),
         "{error}"
     );
-}
-
-#[test]
-fn sibling_effigy_repo_root_discovers_adjacent_and_nested_projects_checkouts() {
-    // Adjacent workspace and Effigy checkouts.
-    let parent = std::env::temp_dir().join(format!(
-        "effigy-sibling-root-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    let workspace = parent.join("workspace-app-reference");
-    let effigy = parent.join("effigy");
-    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
-    write_effigy_checkout(&effigy);
-    assert_eq!(
-        sibling_effigy_repo_root(&workspace).as_deref(),
-        Some(effigy.as_path())
-    );
-
-    // A workspace nested below an ancestor's projects/effigy checkout.
-    let root = std::env::temp_dir().join(format!(
-        "effigy-projects-sibling-root-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    let workspace = root.join("legacy/sites/contactpatch");
-    let effigy = root.join("projects/effigy");
-    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
-    write_effigy_checkout(&effigy);
-    assert_eq!(
-        sibling_effigy_repo_root(&workspace).as_deref(),
-        Some(effigy.as_path())
-    );
-}
-
-fn write_effigy_checkout(root: &Path) {
-    std::fs::create_dir_all(root.join("config")).expect("mkdir config");
-    std::fs::write(root.join("effigy.toml"), "").expect("write manifest");
-    std::fs::write(root.join("config/tasks.toml"), "").expect("write tasks");
-    std::fs::write(root.join("config/containers.toml"), "").expect("write containers");
-}
-
-#[test]
-fn configured_effigy_repo_root_reads_host_pointer_file() {
-    let temp_home = std::env::temp_dir().join(format!(
-        "effigy-configured-source-home-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    let effigy = temp_home.join("projects/effigy");
-    std::fs::create_dir_all(effigy.join("config")).expect("mkdir config");
-    std::fs::write(effigy.join("effigy.toml"), "").expect("write manifest");
-    std::fs::write(effigy.join("config/tasks.toml"), "").expect("write tasks");
-    std::fs::write(effigy.join("config/containers.toml"), "").expect("write containers");
-    std::fs::create_dir_all(temp_home.join(".effigy")).expect("mkdir .effigy");
-    std::fs::write(
-        temp_home.join(".effigy/source.toml"),
-        format!("repo_root = \"{}\"\n", effigy.display()),
-    )
-    .expect("write source config");
-
-    let _home = EnvGuard::set_many(&[("HOME", Some(temp_home.display().to_string()))]);
-
-    let discovered = configured_effigy_repo_root().expect("configured repo root");
-
-    assert_eq!(discovered, effigy);
-}
-
-#[test]
-fn resolve_local_effigy_repo_root_prefers_live_sibling_checkout_over_configured_pointer() {
-    let temp_home = std::env::temp_dir().join(format!(
-        "effigy-source-priority-home-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(temp_home.join(".effigy")).expect("mkdir .effigy");
-    let _home = EnvGuard::set_many(&[("HOME", Some(temp_home.display().to_string()))]);
-
-    let root = std::env::temp_dir().join(format!(
-        "effigy-source-priority-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    let workspace = root.join("workspace-app-reference");
-    let sibling_effigy = root.join("effigy");
-    let configured_effigy = temp_home.join("old-effigy");
-    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
-    for repo in [&sibling_effigy, &configured_effigy] {
-        std::fs::create_dir_all(repo.join("config")).expect("mkdir config");
-        std::fs::write(repo.join("effigy.toml"), "").expect("write manifest");
-        std::fs::write(repo.join("config/tasks.toml"), "").expect("write tasks");
-        std::fs::write(repo.join("config/containers.toml"), "").expect("write containers");
-    }
-    std::fs::write(
-        temp_home.join(".effigy/source.toml"),
-        format!("repo_root = \"{}\"\n", configured_effigy.display()),
-    )
-    .expect("write source config");
-
-    let resolved = resolve_local_effigy_repo_root_from_paths(&workspace, None, None);
-
-    assert_eq!(resolved, Some(sibling_effigy));
-}
-
-#[test]
-fn persist_effigy_source_repo_root_writes_host_pointer_file() {
-    let temp_home = std::env::temp_dir().join(format!(
-        "effigy-persisted-source-home-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    let effigy = temp_home.join("projects/effigy");
-    write_effigy_checkout(&effigy);
-
-    let _home = EnvGuard::set_many(&[("HOME", Some(temp_home.display().to_string()))]);
-
-    persist_effigy_source_repo_root(&effigy).expect("persist source config");
-    let raw =
-        std::fs::read_to_string(temp_home.join(".effigy/source.toml")).expect("read source config");
-
-    assert_eq!(raw, format!("repo_root = \"{}\"\n", effigy.display()));
-    assert_eq!(configured_effigy_repo_root(), Some(effigy));
 }
 
 #[test]
@@ -1347,32 +673,6 @@ fn workspace_effigy_active_version_reader_trims_and_ignores_missing_files() {
     );
 }
 
-#[test]
-fn workspace_effigy_local_install_identity_tracks_anchor_metadata() {
-    let root = std::env::temp_dir().join(format!(
-        "effigy-workspace-install-identity-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&root).expect("mkdir root");
-    let anchor = root.join("effigy");
-    std::fs::write(&anchor, "v1").expect("write anchor");
-
-    let first = workspace_effigy_local_install_identity(&anchor).expect("first identity");
-    assert!(first.starts_with("local:v"));
-    assert_eq!(first.split(':').count(), 4);
-
-    std::fs::write(&anchor, "v2-with-different-size").expect("rewrite anchor");
-    let second = workspace_effigy_local_install_identity(&anchor).expect("second identity");
-
-    assert_ne!(first, second);
-    assert_eq!(first.split(':').nth(2), Some("2"));
-    let expected_length = "v2-with-different-size".len().to_string();
-    assert_eq!(second.split(':').nth(2), Some(expected_length.as_str()));
-}
-
 /// Prepare consumes an already produced artifact: a same-version artifact with
 /// the producer receipt for this target is current, and another version's
 /// bytes are not (contract 052 §8.2, §8.9).
@@ -1439,7 +739,7 @@ fn local_artifact_receipts_remain_current_for_each_target() {
     ];
     let mut artifacts = Vec::new();
     for target in targets {
-        let artifact = root.join(target.artifact_relative_path());
+        let artifact = root.join(target.cache_relative_dir()).join("effigy");
         write_current_linux_artifact(&artifact, target.release_triple(), "fixture-host");
         write_linux_artifact_receipt(&artifact, target.release_triple());
         artifacts.push((artifact, target));

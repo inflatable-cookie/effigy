@@ -7,6 +7,7 @@ use crate::runner::workspace_client::context::{
 use crate::runner::RunnerError;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
 /// Whether a computed lowercase hex digest is the one a `sha256:<hex>` pin
 /// names.
 pub(super) fn digest_matches(pinned: &str, computed_hex: &str) -> bool {
@@ -35,19 +36,22 @@ pub(in crate::runner) fn verify_guest_artifact_until(
     )?
     .ok_or_else(|| {
         RunnerError::task_invocation(format!(
-            "linux workspace artifact `{}` records no version; run \
-             `{HOST_REPREPARE_COMMAND}` on the host to rebuild it",
-            artifact.display()
+            "linux workspace artifact `{}` records no version; run `effigy install:local` \
+             (or `EFFIGY_INSTALL_LINUX_TARGETS={} effigy install:local:linux`) on the host",
+            artifact.display(),
+            target.release_triple(),
         ))
     })?;
     let host_version = effigy_core::build_info::active_version();
     if version != host_version {
         return Err(RunnerError::task_invocation(format!(
             "linux workspace artifact `{}` is version {} but this host runs {}; run \
-             `{HOST_REPREPARE_COMMAND}` on the host to re-prepare the workspace",
+             `effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS={} effigy \
+             install:local:linux`) on the host",
             artifact.display(),
             version,
-            host_version
+            host_version,
+            target.release_triple(),
         )));
     }
     let digest = linux_workspace_artifact_digest(artifact, || {
@@ -61,8 +65,8 @@ pub(in crate::runner) fn verify_guest_artifact_until(
     })?
     .ok_or_else(|| {
         RunnerError::task_invocation(format!(
-            "linux workspace artifact `{}` is missing; run `{HOST_REPREPARE_COMMAND}` on the \
-                 host to re-prepare the workspace",
+            "linux workspace artifact `{}` is missing; run `{HOST_REPREPARE_COMMAND}` or \
+             `effigy install:local` on the host",
             artifact.display()
         ))
     })?;
@@ -71,27 +75,29 @@ pub(in crate::runner) fn verify_guest_artifact_until(
     if receipt.get("release_triple").map(String::as_str) != Some(target.release_triple()) {
         return Err(RunnerError::task_invocation(format!(
             "linux workspace artifact `{}` has no receipt naming target `{}`; run \
-             `EFFIGY_LINUX_RELEASE_TRIPLE={} effigy workspace:linux:artifact` on the host",
+             `effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS={} effigy \
+             install:local:linux`) on the host",
             artifact.display(),
             target.release_triple(),
-            target.release_triple()
+            target.release_triple(),
         )));
     }
     let recorded = receipt.get("sha256").ok_or_else(|| {
         RunnerError::task_invocation(format!(
             "linux workspace artifact receipt for `{}` names no digest, so its bytes cannot be \
-             authenticated; rebuild it with `EFFIGY_LINUX_RELEASE_TRIPLE={} effigy \
-             workspace:linux:artifact`",
+             authenticated; run `effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS={} \
+             effigy install:local:linux`) on the host",
             artifact.display(),
-            target.release_triple()
+            target.release_triple(),
         ))
     })?;
     if !digest_matches(&digest, recorded) {
         return Err(RunnerError::task_invocation(format!(
             "linux workspace artifact `{}` is {digest} but its receipt records sha256:{recorded}; \
-             rebuild it with `EFFIGY_LINUX_RELEASE_TRIPLE={} effigy workspace:linux:artifact`",
+             run `effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS={} effigy \
+             install:local:linux`) on the host",
             artifact.display(),
-            target.release_triple()
+            target.release_triple(),
         )));
     }
     Ok(GuestBinaryIdentity {
@@ -191,103 +197,11 @@ pub(super) fn linux_workspace_effigy_artifact_is_current(
             == Some(expected_identity.trim())
 }
 
-/// Require a rewritten artifact and current version/target receipt after the build.
-pub(super) fn linux_workspace_artifact_produced_since(
-    artifact_path: &Path,
-    target: LinuxWorkspaceTarget,
-    started: std::time::SystemTime,
-) -> bool {
-    let written = std::fs::metadata(artifact_path)
-        .and_then(|metadata| metadata.modified())
-        .is_ok_and(|modified| modified >= started);
-    written
-        && read_trimmed_identity_file(&workspace_effigy_active_version_file(artifact_path))
-            .as_deref()
-            == Some(effigy_core::build_info::active_version().as_str())
-        && linux_workspace_effigy_artifact_receipt_matches_target(artifact_path, target)
-}
-
-/// A fresh producer receipt binds a successful build to this checkout's staged
-/// source closure. The timestamp has subsecond precision so a refused attempt
-/// cannot make a same-second retry look fresh from its sidecar writes.
-pub(super) fn linux_workspace_artifact_producer_receipt_is_fresh(
-    artifact_path: &Path,
-    target: LinuxWorkspaceTarget,
-    started: std::time::SystemTime,
-) -> bool {
-    let Ok(receipt) = workspace_artifact_receipt(artifact_path) else {
-        return false;
-    };
-    if receipt.get("release_triple").map(String::as_str) != Some(target.release_triple())
-        || !receipt.get("source_closure_sha256").is_some_and(|digest| {
-            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-        })
-    {
-        return false;
-    }
-    let Some(recorded_digest) = receipt.get("sha256") else {
-        return false;
-    };
-    if !linux_workspace_artifact_digest(artifact_path, || true)
-        .ok()
-        .flatten()
-        .is_some_and(|actual| {
-            render_digest(actual)
-                .strip_prefix("sha256:")
-                .is_some_and(|hex| hex.eq_ignore_ascii_case(recorded_digest))
-        })
-    {
-        return false;
-    }
-    let Some(completed_at) = receipt
-        .get("completed_at")
-        .and_then(|value| {
-            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
-        })
-        .and_then(|value| i64::try_from(value.unix_timestamp_nanos()).ok())
-    else {
-        return false;
-    };
-    started
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_nanos()).ok())
-        .is_some_and(|started| completed_at >= started)
-}
-
 pub(super) fn read_trimmed_identity_file(path: &Path) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
         .map(|raw| raw.trim().to_owned())
         .filter(|raw| !raw.is_empty())
-}
-
-/// Name what is stale and the supported rebuild. Reports host and artifact
-/// versions and identities, with `unknown` where a sidecar is absent.
-pub(super) fn describe_linux_workspace_artifact_refusal(
-    artifact_path: &Path,
-    target: LinuxWorkspaceTarget,
-    expected_identity: &str,
-    effigy_repo_root: &Path,
-) -> String {
-    let artifact_version =
-        read_trimmed_identity_file(&workspace_effigy_active_version_file(artifact_path))
-            .unwrap_or_else(|| "unknown".to_owned());
-    let artifact_identity =
-        read_trimmed_identity_file(&workspace_effigy_install_identity_file(artifact_path))
-            .unwrap_or_else(|| "unknown".to_owned());
-    let receipt = if linux_workspace_effigy_artifact_receipt_matches_target(artifact_path, target) {
-        "matches target"
-    } else {
-        "missing or names another target"
-    };
-    format!(
-        "linux workspace artifact `{path}` is not current for `{triple}`: host version `{host}`, host identity `{expected_identity}`, artifact version `{artifact_version}`, artifact identity `{artifact_identity}`, artifact receipt {receipt}; rebuild with `EFFIGY_LINUX_RELEASE_TRIPLE={triple} effigy workspace:linux:artifact` from `{root}`",
-        path = artifact_path.display(),
-        triple = target.release_triple(),
-        host = effigy_core::build_info::active_version(),
-        root = effigy_repo_root.display(),
-    )
 }
 
 /// Write the producer receipt an artifact is authenticated against.
@@ -351,38 +265,6 @@ pub(super) fn write_artifact_identity(binary: &Path, identity: &str) -> Result<(
 
 pub(super) fn workspace_effigy_release_install_identity() -> String {
     format!("release:v{}", effigy_core::build_info::active_version())
-}
-
-pub(super) fn workspace_effigy_local_install_identity(
-    freshness_anchor: &Path,
-) -> Result<String, RunnerError> {
-    let metadata = std::fs::metadata(freshness_anchor).map_err(|error| {
-        RunnerError::task_invocation(format!(
-            "failed to stat workspace effigy freshness anchor `{}`: {error}",
-            freshness_anchor.display()
-        ))
-    })?;
-    let modified = metadata.modified().map_err(|error| {
-        RunnerError::task_invocation(format!(
-            "failed to read workspace effigy freshness anchor mtime `{}`: {error}",
-            freshness_anchor.display()
-        ))
-    })?;
-    let modified_nanos = modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| {
-            RunnerError::task_invocation(format!(
-                "workspace effigy freshness anchor mtime predates unix epoch `{}`: {error}",
-                freshness_anchor.display()
-            ))
-        })?
-        .as_nanos();
-    Ok(format!(
-        "local:v{}:{}:{}",
-        effigy_core::build_info::active_version(),
-        metadata.len(),
-        modified_nanos
-    ))
 }
 
 pub(super) fn linux_workspace_effigy_artifact_receipt_matches_target(
