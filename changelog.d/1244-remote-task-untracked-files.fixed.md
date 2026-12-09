@@ -1,1 +1,0 @@
-General remote task execution now ships newly created, untracked, non-ignored working-tree files to the remote machine, so a new source file alongside an edit to a tracked file builds there as it does locally. Ignored files, `.effigy` and `.git` paths, `.env` secrets and untracked symlinks stay on the host, and release Linux artifact builds remain tracked-only.

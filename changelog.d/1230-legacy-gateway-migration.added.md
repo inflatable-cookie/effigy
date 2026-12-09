@@ -1,1 +1,0 @@
-Effigy gateway setup now migrates v0.16 and v0.17 installations in place and carries over custom DNS suffixes. Use `effigy gateway setup --remove` to retire the old setup before switching to Barge. Gateway commands and doctor point to both options when they detect legacy state without a current host.

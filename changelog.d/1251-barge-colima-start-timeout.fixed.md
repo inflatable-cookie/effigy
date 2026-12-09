@@ -1,1 +1,0 @@
-Bumped the pinned `barge*` workspace dependencies to `8c90180b633f` so Colima starts tolerate slow machines: the start timeout grows from 90s to 180s and a timed-out start rechecks the profile status before failing.
