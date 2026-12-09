@@ -1,1 +1,0 @@
-Failed-step records now stay inside the caller's explicit non-default `TMPDIR` instead of writing under the configured `[scratch]` root's `effigy/failed-steps/`, so worker-assigned temp directories keep their own failure logs.

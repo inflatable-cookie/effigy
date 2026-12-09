@@ -1,1 +1,0 @@
-The Linux workspace artifact builder now reads its run targets and collects its remote outputs through Barge's run layer. A remote build whose transferred output does not match its run record now fails closed with Barge's digest message. CLI flags, JSON output and artifact paths are unchanged.
