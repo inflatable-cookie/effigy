@@ -1,0 +1,1 @@
+A task whose platform selects a Barge target now runs there when the account declares run targets: Effigy sends the checkout, runs the command in its working directory, forwards only the task's explicit environment, and returns the remote exit status and output. Commands that invoke Oxide or read `OXIDE_PLATFORM` stay on this host, and so do test suites for now.

@@ -1,0 +1,1 @@
+Scaled Compose shutdown deadlines with more per-service and base-buffer time for multi-service stacks, giving Colima and VirtioFS-backed teardown additional headroom while retaining the 60-second floor and 300-second cap.

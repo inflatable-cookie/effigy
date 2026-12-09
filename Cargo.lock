@@ -959,7 +959,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "effigy"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "anstyle",
  "barge",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-bootstrap"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-manifest",
  "effigy-test-support",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-builtin"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "anstyle",
  "effigy-catalog",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-catalog"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "indexmap",
  "minijinja",
@@ -1086,14 +1086,14 @@ dependencies = [
 
 [[package]]
 name = "effigy-changelog"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "semver",
 ]
 
 [[package]]
 name = "effigy-cli"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "barge",
  "crossterm",
@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-containers"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "barge",
  "barge-containers",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-context"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-core",
  "effigy-test-support",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-contracts"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-cli",
  "effigy-json-schema",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-core"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-test-support",
  "hex",
@@ -1164,11 +1164,11 @@ dependencies = [
 
 [[package]]
 name = "effigy-data"
-version = "0.18.0"
+version = "0.17.0"
 
 [[package]]
 name = "effigy-deploy"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-cli",
  "effigy-core",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-deps"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-core",
  "fs2",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-docs-policy"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-manifest",
  "effigy-test-support",
@@ -1213,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-doctor"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "anstream",
  "effigy-cli",
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-env"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "regex",
  "tempfile",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-exec"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-execution"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-context",
  "effigy-core",
@@ -1268,7 +1268,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-json-schema"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "jsonschema",
  "serde_json",
@@ -1276,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-kernel"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-core",
  "effigy-test-support",
@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-managed"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-core",
  "effigy-env",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-manifest"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "barge",
  "effigy-core",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-process"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-test-support",
  "libc",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-release"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-changelog",
  "effigy-core",
@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-rhai"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "anstyle",
  "base64 0.23.1",
@@ -1396,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-routing"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-core",
  "effigy-manifest",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-runtime"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "anstyle",
  "effigy-catalog",
@@ -1431,11 +1431,11 @@ dependencies = [
 
 [[package]]
 name = "effigy-runtime-plan"
-version = "0.18.0"
+version = "0.17.0"
 
 [[package]]
 name = "effigy-scan"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-manifest",
  "globset",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-secrets"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "argon2",
  "chacha20poly1305 0.11.0",
@@ -1463,7 +1463,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-state"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-test-support",
  "serde",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-tasks"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "anstyle",
  "effigy-core",
@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-test-support"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "effigy-kernel",
  "libc",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-tui"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "effigy-ui"
-version = "0.18.0"
+version = "0.17.0"
 dependencies = [
  "anstyle",
  "effigy-core",

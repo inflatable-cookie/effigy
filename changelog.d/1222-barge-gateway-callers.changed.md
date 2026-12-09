@@ -1,0 +1,1 @@
+Container, managed listener, host alias, doctor, and bootstrap commands now use the Barge gateway control socket and Effigy’s desired route record. Barge acknowledges live route registration after preparing its TLS certificate and TCP alias, and Effigy reconciles changes made while the host was stopped.
