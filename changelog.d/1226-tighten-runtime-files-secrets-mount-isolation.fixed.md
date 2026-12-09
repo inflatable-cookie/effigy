@@ -1,0 +1,1 @@
+Fixed workspace mount isolation to restrict the `runtime-files` secret mount exemption under `/run/effigy` strictly to `/run/effigy/secrets` and reject dangling symlinks at `.effigy/runtime/secrets/<container>`.

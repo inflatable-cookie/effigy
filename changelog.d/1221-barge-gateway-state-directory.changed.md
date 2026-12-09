@@ -1,0 +1,1 @@
+Workspace containers now trust a Barge gateway CA only from the state directory Barge itself resolves (`BARGE_STATE_DIR`, otherwise the platform default), which is where the gateway Barge `8dee76f9` installs keeps it; the hard-coded `~/.barge` fallback is gone, and `mkcert -CAROOT` stays the fallback when no Barge CA is present.

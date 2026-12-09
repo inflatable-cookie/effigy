@@ -1,0 +1,1 @@
+Fixed `effigy release resume` after `prepare` for runs started with `--version`: once prepare has committed the bumped version files, the resume no longer re-passes the recorded override into release planning, so it does not fail with `invalid --version` and instead continues through certify, publish, verify and closeout.
