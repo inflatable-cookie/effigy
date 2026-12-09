@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub(in crate::runner) struct LaunchInputs {
     env: Vec<(String, EnvOverride)>,
+    /// The raw `{repo}`/`{project}` values behind `env`, for a remote
+    /// placement that expands them on the machine it runs on.
+    remote_env: Vec<(String, String)>,
     platform: Option<Option<String>>,
     capture: bool,
     deadline: Option<Instant>,
@@ -27,6 +30,7 @@ impl SpawnScope {
             .with(|scopes| scopes.borrow().last().cloned())
             .unwrap_or_else(|| LaunchInputs {
                 env: Vec::new(),
+                remote_env: Vec::new(),
                 platform: None,
                 capture: false,
                 deadline: effigy_core::run_deadline::workload_ceiling(),
@@ -46,16 +50,21 @@ impl SpawnScope {
         Self
     }
 
+    /// Enter a step's scope: `env` is what the child spawns with here, and
+    /// `remote_env` is the raw `{repo}`/`{project}` values behind it, which a
+    /// remote placement expands on the machine a placement picks.
     pub(in crate::runner) fn enter(
         env: &BTreeMap<String, String>,
         secrets: Option<&[(&str, &SecretString)]>,
+        remote_env: &[(String, String)],
         capture: bool,
         timeout_ms: Option<u64>,
     ) -> Self {
+        let secrets = secrets.unwrap_or_default();
         let entries = env
             .iter()
             .map(|(key, value)| (key.clone(), EnvOverride::Plain(value.clone())))
-            .chain(secrets.unwrap_or_default().iter().map(|(key, value)| {
+            .chain(secrets.iter().map(|(key, value)| {
                 (
                     (*key).to_owned(),
                     EnvOverride::Secret(value.expose().to_owned()),
@@ -63,6 +72,13 @@ impl SpawnScope {
             }))
             .collect::<Vec<_>>();
         let mut inputs = Self::capture();
+        // This scope's values replace a parent's under the same key, so a
+        // parent's raw placeholder is dropped unless this scope restates it.
+        // An inherited placeholder must never outlive the value it explained.
+        inputs.remote_env.retain(|(key, _)| {
+            !env.contains_key(key) && !secrets.iter().any(|(secret, _)| *secret == key)
+        });
+        inputs.remote_env.extend(remote_env.iter().cloned());
         inputs.env = inputs
             .env
             .into_iter()
@@ -96,6 +112,18 @@ pub(super) fn entries() -> Vec<(String, EnvOverride)> {
             .borrow()
             .last()
             .map(|inputs| inputs.env.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// The raw `{repo}`/`{project}` values this scope inherits, beside the expanded
+/// ones in `entries`. A remote placement expands them to its own checkout.
+pub(in crate::runner) fn remote_entries() -> Vec<(String, String)> {
+    SCOPES.with(|scopes| {
+        scopes
+            .borrow()
+            .last()
+            .map(|inputs| inputs.remote_env.clone())
             .unwrap_or_default()
     })
 }
@@ -169,12 +197,12 @@ mod tests {
             effigy_core::run_deadline::RunDeadline::from_origin(origin, 30_000).expect("deadline");
         effigy_core::run_deadline::clear_clock_for_tests();
         effigy_core::run_deadline::inject_for_tests(Some(deadline));
-        let root = SpawnScope::enter(&BTreeMap::new(), None, false, None);
+        let root = SpawnScope::enter(&BTreeMap::new(), None, &[], false, None);
         assert_eq!(
             SpawnScope::capture().deadline,
             Some(deadline.workload_ceiling())
         );
-        let step = SpawnScope::enter(&BTreeMap::new(), None, false, Some(600_000));
+        let step = SpawnScope::enter(&BTreeMap::new(), None, &[], false, Some(600_000));
         assert_eq!(
             SpawnScope::capture().deadline,
             Some(deadline.workload_ceiling()),
@@ -214,6 +242,7 @@ mod tests {
         let parent_at = Instant::now() + Duration::from_secs(10);
         let parent = LaunchInputs {
             env: vec![("KEY".into(), EnvOverride::Secret("parent".into()))],
+            remote_env: vec![],
             platform: None,
             capture: true,
             deadline: Some(parent_at),
@@ -227,6 +256,7 @@ mod tests {
             let _child = SpawnScope::enter(
                 &BTreeMap::from([("KEY".into(), "child".into())]),
                 None,
+                &[],
                 true,
                 Some(timeout),
             );

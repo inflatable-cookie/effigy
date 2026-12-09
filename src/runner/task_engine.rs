@@ -71,6 +71,7 @@ pub(in crate::runner) use remote_task::remote_env_for_tests;
 pub(in crate::runner) use run::after_key_lookup_for_test;
 pub(in crate::runner) use run::{fresh_request_id, fresh_run_id, request_run_stop};
 pub(in crate::runner) use spawn_env::remaining as remaining_lifetime;
+pub(in crate::runner) use spawn_env::remote_entries as spawn_remote_env;
 pub(in crate::runner) use spawn_env::{
     apply_platform, nested_capture, platform_override, spawn_plain_env, LaunchInputs, SpawnScope,
 };

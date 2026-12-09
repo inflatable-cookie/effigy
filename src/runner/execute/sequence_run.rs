@@ -627,18 +627,21 @@ fn run_steps(
             } else {
                 secrets
             };
-            let _env = SpawnScope::enter(&env, step_secret_slice, preflight.output_json, timeout);
+            let _env = SpawnScope::enter(
+                &env,
+                step_secret_slice,
+                &remote_env,
+                preflight.output_json,
+                timeout,
+            );
             let launch = SpawnScope::capture();
             match work {
                 Work::Single(action) => execute_step(
                     action,
-                    StepContext {
-                        preflight,
-                        selection,
-                        root,
-                        owner: (task_name, passthrough),
-                        remote_env: &remote_env,
-                    },
+                    preflight,
+                    selection,
+                    root,
+                    (task_name, passthrough),
                     &launch,
                     &mut child,
                 ),
@@ -965,30 +968,15 @@ fn sequence_step_progress(label: &str, step_id: &str) -> ProgressSource {
 
 type StepExit = (i32, String, String, WorkloadOutcome);
 
-/// What one step's spawn needs beyond the action itself: the run's files, the
-/// owner it reports under, and the raw values a remote placement re-renders on
-/// the machine.
-struct StepContext<'a> {
-    preflight: &'a ExecutionPreflight,
-    selection: &'a TaskSelection<'a>,
-    root: &'a Path,
-    owner: (&'a str, &'a [String]),
-    remote_env: &'a [(String, String)],
-}
-
 fn execute_step(
     action: StepAction,
-    context: StepContext<'_>,
+    preflight: &ExecutionPreflight,
+    selection: &TaskSelection<'_>,
+    root: &Path,
+    owner: (&str, &[String]),
     launch: &crate::runner::task_engine::LaunchInputs,
     run: &mut TaskRun,
 ) -> Result<StepExit, RunnerError> {
-    let StepContext {
-        preflight,
-        selection,
-        root,
-        owner,
-        remote_env,
-    } = context;
     match action {
         StepAction::Noop => Ok((0, String::new(), String::new(), WorkloadOutcome::Succeeded)),
         StepAction::Task(child) => {
@@ -1028,10 +1016,13 @@ fn execute_step(
                 overrides,
                 effigy_argv,
             } = prepare_command(action, preflight, selection, root, owner)?;
+            // The scope's raw placeholders are what a remote placement expands
+            // on the machine; a nested task step inherits them through it.
+            let remote_env = crate::runner::task_engine::spawn_remote_env();
             let plain = PlainCommand {
                 command: &command,
                 remote_command: remote_command.as_deref(),
-                remote_env,
+                remote_env: &remote_env,
                 cwd: &cwd,
                 env: overrides,
                 capture: preflight.output_json || helper,
@@ -2112,5 +2103,126 @@ run = [{ run = "printf '%s\n' seeded", env = { DATA_DIR = "{repo}/data", ROOT = 
             assert!(script.contains(expected), "{expected}: {script}");
         }
         assert!(!script.contains(&host), "{script}");
+    }
+
+    #[test]
+    fn a_task_reference_step_hands_its_raw_env_to_the_nested_run() {
+        use crate::runner::execute::api::build_execution_preflight;
+        use crate::runner::execute::selection::{resolve_task_selection, SelectionResolution};
+        use crate::runner::task_engine::{
+            remote_env_for_tests, spawn_plain_env, spawn_remote_env, PlainCommand, SpawnScope,
+        };
+        use effigy_cli::TaskInvocation;
+        use effigy_managed::StepEnvAccumulator;
+
+        let dir = tempfile::tempdir().expect("fixture");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical fixture");
+        std::fs::write(
+            root.join("effigy.toml"),
+            r#"[tasks.build]
+run_in = "host"
+run = "printf '%s\n' built"
+
+[tasks.farming]
+run_in = "host"
+run = [{ task = "build", env = { DATA_DIR = "{repo}/data", ROOT = "{project}" } }]
+"#,
+        )
+        .expect("root manifest");
+        let invocation = TaskInvocation {
+            options: None,
+            name: "farming".to_owned(),
+            args: Vec::new(),
+        };
+        let preflight =
+            build_execution_preflight(&invocation, root.clone()).expect("read-only preflight");
+        let SelectionResolution::Selected { selection, .. } =
+            resolve_task_selection(&invocation, &preflight).expect("select task")
+        else {
+            panic!("expected the fixture task");
+        };
+        let tree = resolve_tree(&preflight, &selection).expect("resolve steps");
+        assert!(
+            matches!(tree.steps[0].action, StepAction::Task(_)),
+            "the step must run its referenced task"
+        );
+
+        let mut chain = StepEnvAccumulator::new(None, None).expect("accumulator");
+        chain
+            .apply_from_step(
+                &invocation.name,
+                &tree.steps[0].declaration,
+                &selection.catalog.manifest.env,
+                &root,
+                &preflight.catalogs,
+            )
+            .expect("step environment");
+        let forms = super::step_env_forms(
+            &std::collections::BTreeMap::new(),
+            chain.chained_env(),
+            &root,
+            None,
+        );
+        let host = root.display().to_string();
+        assert_eq!(
+            forms.local.get("DATA_DIR").map(String::as_str),
+            Some(format!("{host}/data").as_str())
+        );
+
+        // `run_steps` enters the step's scope, then `ResolvedTask::run` inherits
+        // the captured launch for the nested task.
+        let scope = SpawnScope::enter(&forms.local, None, &forms.remote, false, None);
+        let launch = SpawnScope::capture();
+        let nested = SpawnScope::inherit(&launch);
+        assert_eq!(
+            spawn_plain_env().get("DATA_DIR").map(String::as_str),
+            Some(format!("{host}/data").as_str()),
+            "the nested run still delivers this host's checkout path locally"
+        );
+        let remote_env = spawn_remote_env();
+        assert_eq!(
+            remote_env
+                .iter()
+                .find(|(key, _)| key == "DATA_DIR")
+                .map(|(_, value)| value.as_str()),
+            Some("{repo}/data")
+        );
+
+        // The nested task's own placement reads those raw values from the scope.
+        let spec = PlainCommand {
+            command: "printf '%s\n' built",
+            remote_command: None,
+            remote_env: &remote_env,
+            cwd: &root,
+            env: Vec::new(),
+            capture: true,
+            timeout_ms: None,
+        };
+        let (env, _) = remote_env_for_tests(&root, &spec, true);
+        assert_eq!(
+            env.get("DATA_DIR").map(String::as_str),
+            Some("${BARGE_WORK_DIR}/data")
+        );
+        assert_eq!(
+            env.get("ROOT").map(String::as_str),
+            Some("${BARGE_WORK_DIR}")
+        );
+        assert!(env.values().all(|value| !value.contains(&host)), "{env:?}");
+        let (_, script) = remote_env_for_tests(&root, &spec, false);
+        assert!(!script.contains(&host), "{script}");
+        drop(nested);
+
+        // A step of the nested run that sets the key to a plain value drops the
+        // inherited placeholder, so the machine never gets a stale expansion.
+        let shadowed =
+            std::collections::BTreeMap::from([("DATA_DIR".to_owned(), format!("{host}/shadow"))]);
+        let _nested_step = SpawnScope::enter(&shadowed, None, &[], false, None);
+        assert!(
+            spawn_remote_env().iter().all(|(key, _)| key != "DATA_DIR"),
+            "{:?}",
+            spawn_remote_env()
+        );
+        drop(_nested_step);
+        drop(scope);
     }
 }
