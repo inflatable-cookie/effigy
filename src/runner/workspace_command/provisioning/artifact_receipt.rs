@@ -47,7 +47,7 @@ pub(in crate::runner) fn verify_guest_artifact_until(
         return Err(RunnerError::task_invocation(format!(
             "linux workspace artifact `{}` is version {} but this host runs {}; run \
              `effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS={} effigy \
-             install:local:linux`) on the host",
+             install:local:linux`) and `{HOST_REPREPARE_COMMAND}` on the host",
             artifact.display(),
             version,
             host_version,

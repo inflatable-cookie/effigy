@@ -610,6 +610,7 @@ fn a_release_cache_with_a_bad_checksum_publishes_nothing() {
 const CONTAINER_MODE_MANIFEST: &str = r#"
 [containers.web]
 primary_service = "app"
+working_dir = "/workspace"
 
 [systems.dev]
 default_workspace = "app"

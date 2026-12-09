@@ -245,14 +245,6 @@ fn keep(policy: &EffectiveContainerPolicy, lease: ContainerLease) {
 }
 
 impl Reservation {
-    /// A resolution may adopt a reservation owned by an existing stack. Only
-    /// a fresh reservation may be settled when this attempt fails.
-    pub(in crate::runner) fn settle_resolved_failure(&self, policy: &EffectiveContainerPolicy) {
-        if self.fresh {
-            self.settle_failed(policy, true);
-        }
-    }
-
     /// After a failed bring-up, free the slot at once unless the stack still
     /// runs. `applied` is whether Compose may have changed anything.
     pub(in crate::runner) fn settle_failed(
@@ -452,17 +444,6 @@ pub(in crate::runner) fn hold_for_session(policy: &EffectiveContainerPolicy) {
 /// a sweep may reclaim it.
 pub(in crate::runner) fn release_hold(policy: &EffectiveContainerPolicy) {
     held().remove(&stack_key(policy));
-}
-
-/// Whether the lease `id` was returned: its stack was torn down by Effigy.
-pub(in crate::runner) fn lease_was_returned(id: &str) -> Result<bool, RunnerError> {
-    let Some(barge) = open_wired_barge()? else {
-        return Ok(false);
-    };
-    let leases = barge
-        .container_status()
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
-    Ok(!leases.iter().any(|lease| lease.id == id))
 }
 
 /// The file an idle reaper signals on, when this process holds the lease it

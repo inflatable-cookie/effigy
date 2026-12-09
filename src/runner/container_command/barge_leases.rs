@@ -139,14 +139,6 @@ pub(in crate::runner) fn sweep_profile_leases_with(
 ) -> Result<SweepReport, RunnerError> {
     leases::sweep_profile_leases(barge, runtime, profile, &sweep_options(barge)).map_err(error)
 }
-pub(in crate::runner) fn sweep_ended_profile_leases_with(
-    barge: Option<&Barge>,
-    runtime: &dyn LeaseRuntime,
-    profile: &str,
-) -> Result<SweepReport, RunnerError> {
-    leases::sweep_ended_profile_leases(barge, runtime, profile, &sweep_options(barge))
-        .map_err(error)
-}
 pub(in crate::runner) fn sweep_all_running_profiles_with(
     barge: Option<&Barge>,
     runtime: &dyn LeaseRuntime,

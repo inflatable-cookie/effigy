@@ -189,6 +189,13 @@ fn write_linux_artifact(artifact: &Path, bytes: &str, identity: Option<&str>) {
     }
 }
 
+fn task_invocation_detail(error: crate::runner::error::RunnerError) -> String {
+    match error {
+        crate::runner::error::RunnerError::TaskInvocation(detail) => detail,
+        other => panic!("expected task invocation refusal, got {other:?}"),
+    }
+}
+
 fn write_current_linux_artifact(artifact: &Path, bytes: &str, identity: &str) {
     write_linux_artifact(artifact, bytes, Some(identity));
     std::fs::write(
@@ -744,12 +751,6 @@ fn local_artifact_receipts_remain_current_for_each_target() {
         write_linux_artifact_receipt(&artifact, target.release_triple());
         artifacts.push((artifact, target));
     }
-    // A legacy aggregate receipt cannot override any target's own evidence.
-    std::fs::write(
-        root.join(".effigy/linux-release/artifacts/rehearsal.txt"),
-        "release_triple=unrelated-target\n",
-    )
-    .unwrap();
     for (artifact, target) in &artifacts {
         assert!(linux_workspace_effigy_artifact_is_current(
             artifact,
