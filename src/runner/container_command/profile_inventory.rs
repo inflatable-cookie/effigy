@@ -110,7 +110,7 @@ pub(in crate::runner::container_command) fn list_containers(
 
 pub(in crate::runner) struct VolumeRow {
     pub(in crate::runner) name: String,
-    pub(in crate::runner::container_command) project: Option<String>,
+    pub(in crate::runner) project: Option<String>,
     pub(in crate::runner::container_command) checkout: Option<String>,
     pub(in crate::runner::container_command) repo_root: Option<String>,
     pub(in crate::runner::container_command) scope: Option<String>,

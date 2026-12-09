@@ -28,7 +28,7 @@ const BOOTSTRAP_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
         "--seed" => "Run the ordered seed entries (including in an existing checkout)",
         "--no-seed" => "Skip seed entries",
         "--no-start" => "Run the repo's `setup` selectors but skip its `start` selector",
-        "--ephemeral" => "Isolate this clone’s containers, volumes and gateway routes",
+        "--ephemeral" => "Isolate this clone's containers, volumes and gateway routes",
         "--plan" => "List the clone, sources, submodules, setup, seed and start without changing anything",
     ],
     trailing_common_options: &[

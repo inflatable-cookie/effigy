@@ -604,33 +604,207 @@ fn collision_owner_checks_respect_prior_records_and_checkout_labels() {
     ));
 }
 
+#[derive(Default)]
+struct FakeCollisionProbe {
+    routes: Vec<super::collision::RouteEvidence>,
+    running: bool,
+    containers: Vec<super::collision::ContainerEvidence>,
+    volumes: Vec<super::collision::VolumeEvidence>,
+    container_reads: usize,
+    volume_reads: usize,
+}
+
+impl super::collision::CollisionProbe for FakeCollisionProbe {
+    fn routes(&mut self) -> Vec<super::collision::RouteEvidence> {
+        self.routes.clone()
+    }
+    fn running(&mut self) -> bool {
+        self.running
+    }
+    fn containers(&mut self) -> Vec<super::collision::ContainerEvidence> {
+        self.container_reads += 1;
+        self.containers.clone()
+    }
+    fn volumes(&mut self) -> Vec<super::collision::VolumeEvidence> {
+        self.volume_reads += 1;
+        self.volumes.clone()
+    }
+}
+
+fn probe_fixture(root: &Path, has_record: bool, probe: &mut FakeCollisionProbe) -> Vec<String> {
+    super::collision::probe_environment(
+        root,
+        "app",
+        &["app.test".into()],
+        &["custom".into()],
+        has_record,
+        probe,
+    )
+}
+
 #[test]
-fn collision_evidence_distinguishes_foreign_routes_and_fresh_volumes() {
-    let (_fixture, root) = owned_root("bootstrap-evidence-");
+fn collision_probe_skips_stopped_runtime_but_still_checks_gateway() {
+    let (_fixture, root) = owned_root("bootstrap-probe-stopped-");
     let root = root.canonicalize().unwrap();
-    let own = root.to_str().unwrap();
-    assert!(!super::collision::route_collides(
-        &root, "app.test", "app.test", own
-    ));
-    assert!(super::collision::route_collides(
-        &root, "app.test", "app.test", "/other"
-    ));
-    assert!(!super::collision::route_collides(
-        &root,
-        "app.test",
-        "other.test",
-        "/other"
-    ));
-    assert!(super::collision::volume_collides(
-        "app_db", "app", false, false
-    ));
-    assert!(super::collision::volume_collides(
-        "custom", "app", true, false
-    ));
-    assert!(!super::collision::volume_collides(
-        "app_db", "app", false, true
-    ));
-    assert!(!super::collision::volume_collides(
-        "other_db", "app", false, false
-    ));
+    let mut probe = FakeCollisionProbe {
+        routes: vec![super::collision::RouteEvidence {
+            domain: "app.test".into(),
+            owner: "/other".into(),
+        }],
+        ..Default::default()
+    };
+    let found = probe_fixture(&root, false, &mut probe);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("gateway route `app.test`"));
+    assert_eq!((probe.container_reads, probe.volume_reads), (0, 0));
+}
+
+#[test]
+fn collision_probe_covers_foreign_and_owning_resources() {
+    use super::collision::{ContainerEvidence, RouteEvidence, VolumeEvidence};
+    let (_fixture, root) = owned_root("bootstrap-probe-owners-");
+    let root = root.canonicalize().unwrap();
+    let own = root.to_string_lossy().into_owned();
+    let mut probe = FakeCollisionProbe {
+        routes: vec![RouteEvidence {
+            domain: "app.test".into(),
+            owner: own.clone(),
+        }],
+        running: true,
+        containers: vec![ContainerEvidence {
+            name: "app-db".into(),
+            owner: Some(own),
+        }],
+        volumes: vec![VolumeEvidence {
+            name: "app_db".into(),
+            project: Some("app".into()),
+        }],
+        ..Default::default()
+    };
+    assert!(probe_fixture(&root, true, &mut probe).is_empty());
+    assert_eq!((probe.container_reads, probe.volume_reads), (1, 0));
+    let found = probe_fixture(&root, false, &mut probe);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("volume `app_db`"));
+    probe.containers[0].owner = Some("/other".into());
+    probe.volumes[0].project = Some("app_admin".into());
+    let found = probe_fixture(&root, false, &mut probe);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].contains("container `app-db`") && found[0].contains("/other"));
+    probe.volumes[0].project = None;
+    assert_eq!(probe_fixture(&root, false, &mut probe).len(), 2);
+}
+
+#[test]
+fn detected_collision_flows_through_prompt_and_already_ephemeral_is_a_noop() {
+    let (_fixture, root) = owned_root("bootstrap-probe-decision-");
+    let project = root.join("app");
+    write_project(&project, "");
+    let canonical = project.canonicalize().unwrap();
+    let mut probe = FakeCollisionProbe {
+        routes: vec![super::collision::RouteEvidence {
+            domain: "app.test".into(),
+            owner: "/other".into(),
+        }],
+        ..Default::default()
+    };
+    super::collision::decide(
+        &project,
+        false,
+        true,
+        || Ok(probe_fixture(&canonical, false, &mut probe)),
+        |found| {
+            assert!(found[0].contains("app.test"));
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert!(effigy_core::worktree_scope::is_runtime_scoped(&project).unwrap());
+    super::collision::decide(
+        &project,
+        false,
+        true,
+        || panic!("already ephemeral must not probe"),
+        |_| panic!("already ephemeral must not prompt"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn probed_collision_is_refused_without_confirmation() {
+    use super::collision::{ContainerEvidence, VolumeEvidence};
+    let (_fixture, root) = owned_root("bootstrap-probe-refusal-");
+    let project = root.join("app");
+    write_project(&project, "");
+    let canonical = project.canonicalize().unwrap();
+    for interactive in [true, false] {
+        let mut probe = FakeCollisionProbe {
+            running: true,
+            containers: vec![ContainerEvidence {
+                name: "db".into(),
+                owner: Some("/other".into()),
+            }],
+            volumes: vec![VolumeEvidence {
+                name: "app_db".into(),
+                project: Some("app".into()),
+            }],
+            ..Default::default()
+        };
+        let error = super::collision::decide(
+            &project,
+            false,
+            interactive,
+            || Ok(probe_fixture(&canonical, false, &mut probe)),
+            |_| Ok(false),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("container `db`")
+                && error.contains("volume `app_db`")
+                && error.contains("--ephemeral"),
+            "{error}"
+        );
+        assert!(effigy_core::worktree_scope::resolve(&project)
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
+fn owning_checkout_bootstrap_decision_does_not_prompt() {
+    use super::collision::{ContainerEvidence, RouteEvidence, VolumeEvidence};
+    let (_fixture, root) = owned_root("bootstrap-owner-rerun-");
+    let project = root.join("app");
+    write_project(&project, "");
+    let canonical = project.canonicalize().unwrap();
+    let owner = canonical.to_string_lossy().into_owned();
+    let mut probe = FakeCollisionProbe {
+        running: true,
+        routes: vec![RouteEvidence {
+            domain: "app.test".into(),
+            owner: owner.clone(),
+        }],
+        containers: vec![ContainerEvidence {
+            name: "app-db".into(),
+            owner: Some(owner),
+        }],
+        volumes: vec![VolumeEvidence {
+            name: "app_db".into(),
+            project: Some("app".into()),
+        }],
+        ..Default::default()
+    };
+    super::collision::decide(
+        &project,
+        false,
+        true,
+        || Ok(probe_fixture(&canonical, true, &mut probe)),
+        |_| panic!("owning checkout must not prompt"),
+    )
+    .expect("owning checkout proceeds");
+    assert_eq!(probe.volume_reads, 0);
+    assert!(effigy_core::worktree_scope::resolve(&project)
+        .unwrap()
+        .is_none());
 }
