@@ -567,20 +567,10 @@ pub fn list_running_compose_containers_for_policy_with_timeout(
 /// and a missing `oneoff` is accepted (the inspected identity still rejects
 /// one-off containers).
 mod ownership;
-pub(super) use ownership::declared_service_names;
-use ownership::{compose_binding_labels, inspect_owned_binding_args};
 pub use ownership::{
     compose_stack_is_running, owned_service_listing_args, shared_render_identity,
     verify_owned_running_compose_identities, verify_owned_running_compose_rows,
     verify_shared_render_container, OwnershipContext, VerifiedComposeContainer,
-};
-
-mod workspace_builder;
-pub use workspace_builder::{
-    expected_workspace_source, observed_workspace_artifact_builder,
-    verify_workspace_artifact_builder, verify_workspace_artifact_builder_declaration,
-    workspace_artifact_builder_preparation, ObservedWorkspaceArtifactBuilder,
-    WorkspaceBuilderPreparation,
 };
 
 pub fn list_compose_containers_for_project_including_stopped(

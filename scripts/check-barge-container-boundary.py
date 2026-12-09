@@ -304,10 +304,6 @@ _ALLOWED_RAW_CALLS: dict[tuple[str, str, str], tuple[int, str]] = {
         2,
         "create and remove the explicitly scoped GNU acceptance container",
     ),
-    ("Command::new", "src/runner/container_command/workspace_artifact_builder.rs", "colima"): (
-        1,
-        "read the Colima VM kernel log after a suspected build OOM",
-    ),
     ("Command::new", "src/runner/container_command/gateway_registration/mod.rs", "colima"): (
         1,
         "perform the confirmed profile restart during gateway recovery",
@@ -450,14 +446,6 @@ def scan_tree(root: Path) -> list[str]:
                         )
 
             if relpath == _RUN_TARGET_PROBE:
-                if not re.search(r"\.run_targets\s*\(", source):
-                    findings.append(
-                        f"{relpath}: missing Barge::run_targets() placement boundary"
-                    )
-                if not re.search(r"\.run_resolve\s*\(", source):
-                    findings.append(
-                        f"{relpath}: missing Barge run_resolve() placement boundary"
-                    )
                 if _RUN_TARGET_READ.search(source):
                     findings.append(
                         f"{relpath}: direct run-target file reads/parsing must stay behind Barge APIs"

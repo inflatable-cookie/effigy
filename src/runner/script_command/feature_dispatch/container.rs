@@ -12,8 +12,7 @@ use crate::runner::error::RunnerError;
 pub(super) fn handles(feature: &str) -> bool {
     matches!(
         feature,
-        FEATURE_CONTAINER_WORKSPACE_ARTIFACT_BUILD
-            | FEATURE_CONTAINER_STATUS
+        FEATURE_CONTAINER_STATUS
             | FEATURE_CONTAINER_LOGS
             | FEATURE_CONTAINER_RESET
             | FEATURE_CONTAINER_DATA
@@ -35,13 +34,6 @@ pub(super) fn dispatch(
     options: Value,
 ) -> Result<String, RunnerError> {
     match feature {
-        FEATURE_CONTAINER_WORKSPACE_ARTIFACT_BUILD => {
-            crate::runner::container_command::workspace_artifact_builder::build(
-                repo_root,
-                &string_array(&options, "command")?,
-            )?;
-            Ok(serde_json::json!({"success": true}).to_string())
-        }
         FEATURE_CONTAINER_STATUS => {
             if let Some(name) = string_option(&options, "name")? {
                 run_container_json(

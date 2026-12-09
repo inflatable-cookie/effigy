@@ -89,7 +89,7 @@ failure_count += check_no_unlisted_matches(
     ["src/runner", "crates/effigy-runtime/src"],
     `Command::new\("(docker|colima|nerdctl)"`,
     #{ glob: "*.rs" },
-    `^(src/runner/doctor_ports\.rs|src/runner/workspace_command/permissions_gnu_accept\.rs|src/runner/container_command/gateway_registration/mod\.rs|src/runner/container_command/workspace_artifact_builder\.rs)$`,
+    `^(src/runner/doctor_ports\.rs|src/runner/workspace_command/permissions_gnu_accept\.rs|src/runner/container_command/gateway_registration/mod\.rs)$`,
 );
 
 failure_count += check_no_unlisted_matches(

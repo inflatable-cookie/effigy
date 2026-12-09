@@ -149,9 +149,6 @@ pub struct VerifiedComposeContainer {
     pub(super) scope: Option<String>,
     pub(super) profile: String,
     pub(super) backend: crate::compose::ComposeBackend,
-    // Preserve the strict builder witness, not an expired earlier probe budget.
-    // Every reinspection uses its current caller's unchanged deadline.
-    pub(super) workspace_artifact_builder: bool,
 }
 
 impl VerifiedComposeContainer {
@@ -169,18 +166,12 @@ impl VerifiedComposeContainer {
         policy: &EffectiveContainerPolicy,
         deadline: Instant,
     ) -> Result<(), ContainerExecError> {
-        let current = if self.workspace_artifact_builder {
-            vec![verify_workspace_artifact_builder(
-                repo_root, policy, &self.row, deadline,
-            )?]
-        } else {
-            verify_owned_running_compose_identities(
-                repo_root,
-                policy,
-                std::slice::from_ref(&self.row),
-                deadline,
-            )?
-        };
+        let current = verify_owned_running_compose_identities(
+            repo_root,
+            policy,
+            std::slice::from_ref(&self.row),
+            deadline,
+        )?;
         if current.len() == 1
             && current[0].id == self.id
             && current[0].checkout == self.checkout
@@ -740,7 +731,6 @@ impl OwnershipContext {
             }
         }
         Ok(VerifiedComposeContainer {
-            workspace_artifact_builder: false,
             row: current,
             id: identity.id,
             checkout: self.canonical.clone(),

@@ -362,7 +362,6 @@ fn repository_manifests_validate() {
     for path in [
         "effigy.toml",
         "config/tasks.toml",
-        "config/containers.toml",
         "config/scan.toml",
         "config/release.toml",
         "crates/effigy-catalog/starters/minimal/effigy.toml",

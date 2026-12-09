@@ -48,16 +48,6 @@ pub const STAGE_EXCLUDED_PREFIXES: [&str; 3] = [".effigy/", ".env", ".git/"];
 /// never the directory's retained allocation.
 pub const STAGED_SOURCE_CAP_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Declared per-file caps on the artifact build's one writable host export
-/// (effigy#743): the produced binary, its producer receipt and its active-version
-/// sidecar. The build checks them before it writes into the shared mount and the
-/// copy-back refuses to read or publish a file above its cap.
-pub const ARTIFACT_BINARY_CAP_BYTES: u64 = 200 * 1024 * 1024;
-pub const ARTIFACT_RECEIPT_CAP_BYTES: u64 = 64 * 1024;
-pub const ARTIFACT_SIDECAR_CAP_BYTES: u64 = 4 * 1024;
-/// The one directory inside `/workspace` the build exports into.
-pub const ARTIFACT_EXPORT_DIR: &str = ".effigy/linux-release/artifacts";
-
 /// How an environment declares its `/workspace` source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

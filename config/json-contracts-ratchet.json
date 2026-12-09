@@ -17,7 +17,6 @@
     "src/runner/container_command/support/gateway_aliases.rs": 3,
     "src/runner/container_command/support/report_annotations.rs": 10,
     "src/runner/container_command/support/shared_services.rs": 1,
-    "src/runner/container_command/workspace_artifact_builder.rs": 1,
     "src/runner/db_seed.rs": 2,
     "src/runner/deps_command/pin.rs": 1,
     "src/runner/exec_command/mod.rs": 1,
@@ -32,7 +31,6 @@
     "src/runner/managed_run/environment.rs": 3,
     "src/runner/managed_secrets.rs": 1,
     "src/runner/qa_group_command/mod.rs": 1,
-    "src/runner/script_command/feature_dispatch/container.rs": 1,
     "src/runner/script_command/feature_dispatch/inspect.rs": 3,
     "src/runner/service_command.rs": 5,
     "src/runner/skill_command.rs": 3,
@@ -46,7 +44,6 @@
   },
   "internal_wire_schemas": [
     "effigy.admission-request.v1",
-    "effigy.builder-write-boundary.v1",
     "effigy.farmyard-artifact-handoff.v1",
     "effigy.guest-probe.v1",
     "effigy.managed.host-listener-state.v1",

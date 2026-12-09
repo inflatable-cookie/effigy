@@ -218,7 +218,6 @@ loader.
 | [`src/runner/container_command/data.rs`](../../../src/runner/container_command/data.rs) | container data command glue over `effigy-data`, `effigy-state::artifact`, and runtime IO adapters |
 | [`src/runner/db_seed.rs`](../../../src/runner/db_seed.rs) | bootstrap and task-facing DB seed glue over `effigy-data` source normalization, artifact staging, and task execution requests |
 | [`src/runner/state_command_artifact.rs`](../../../src/runner/state_command_artifact.rs) | `effigy state artifact` command glue over `effigy_state::artifact` refs, OCI transport, staging, and capture plans |
-| [`src/runner/container_command/workspace_artifact_builder.rs`](../../../src/runner/container_command/workspace_artifact_builder.rs) | source-bound Linux builder staging and build adapter, including the Colima VM OOM-kill diagnostic read |
 
 ### Deploy surfaces
 

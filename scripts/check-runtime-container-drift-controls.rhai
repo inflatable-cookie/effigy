@@ -103,7 +103,7 @@ let glob = #{ glob: "*.rs" };
 
 let cwd_allow = `^src/runner/(command_context/cwd|exec_command/tests)\.rs$`;
 let backend_allow = `^(src/runner/doctor_ports\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/argv\.rs|src/runner/container_command/lifecycle/prepare\.rs|src/runner/container_command/gateway_registration/mod\.rs)$`;
-let raw_allow = `^(src/runner/doctor_ports\.rs|src/runner/workspace_command/permissions_gnu_accept\.rs|src/runner/container_command/gateway_registration/mod\.rs|src/runner/container_command/workspace_artifact_builder\.rs)$`;
+let raw_allow = `^(src/runner/doctor_ports\.rs|src/runner/workspace_command/permissions_gnu_accept\.rs|src/runner/container_command/gateway_registration/mod\.rs)$`;
 let compose_allow = `^(crates/effigy-runtime/src/container_manager\.rs|src/runner/managed_shell\.rs|src/runner/exec_command/transport\.rs|src/runner/exec_command/transport/colima\.rs|src/runner/deferral/run\.rs|src/runner/execute/pipeline/managed\.rs|src/runner/container_command/support/shared_compose\.rs|src/runner/container_command/support/shared_services\.rs|src/runner/workspace_command/provisioning/guest_io\.rs)$`;
 
 require_contains(guard_source, cwd_allow, "cwd allowlist regex");
@@ -150,10 +150,6 @@ fs::write_file(
 fs::write_file(
     path::join(runner, "container_command/gateway_registration/mod.rs"),
     "fn adapter() {\n    let _ = resolve_compose_backend();\n    let _ = std::process::Command::new(\"colima\");\n}\n",
-);
-fs::write_file(
-    path::join(runner, "container_command/workspace_artifact_builder.rs"),
-    "fn adapter() { let _ = std::process::Command::new(\"colima\"); }\n",
 );
 fs::write_file(
     path::join(runner, "container_command/lifecycle/up.rs"),
@@ -255,7 +251,6 @@ expect_rejected("backend", backend_hits, "src/runner/environment.rs");
 let raw_hits = unexpected_matches(fixture, shared_roots, raw_pattern, glob, raw_allow);
 expect_allowed("raw runtime", raw_hits, "src/runner/doctor_ports.rs");
 expect_allowed("raw runtime", raw_hits, "src/runner/container_command/gateway_registration/mod.rs");
-expect_allowed("raw runtime", raw_hits, "src/runner/container_command/workspace_artifact_builder.rs");
 expect_rejected("raw runtime", raw_hits, "src/runner/bootstrap_command/mod.rs");
 expect_allowed("raw runtime", raw_hits, "src/runner/workspace_command/permissions_gnu_accept.rs");
 expect_rejected("raw runtime", raw_hits, "src/runner/workspace_command/permissions.rs");

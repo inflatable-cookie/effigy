@@ -393,16 +393,18 @@ Behavior:
     sits nearby.
 - `download` takes the release asset. It refuses on a development install,
   because the published release is not that build's artifact; use `auto` there.
-- `local` names a checkout explicitly and builds there. It uses a current
-  artifact and rebuilds a stale one; it does not fall back to a download.
-- A development install whose checkout cannot be proven refuses under `auto` and
-  `download` and names `effigy install:local`. See the precise
+- `local` requires a co-located Linux guest binary beside the host executable
+  (`<host_binary.parent()>/guest/<triple>/effigy`, built by
+  `effigy install:local` / `effigy install:local:linux`) or an explicit
+  `EFFIGY_WORKSPACE_GUEST_BINARY=<path>` override; it never builds on demand or
+  falls back to a download.
+- A local/dev host binary whose co-located guest binary is missing, stale, or
+  unverified refuses fast and points the operator to `effigy install:local` (or
+  `EFFIGY_INSTALL_LINUX_TARGETS=<triple> effigy install:local:linux`). See the
+  precise
   [source selection rules](../knowledge/contracts/052-runtime-kernel-contract.md#89-binary-provisioning).
   Entry verification afterwards is pure reads; it never builds, downloads or
   reinstalls the guest.
-- the checkout-local builder, its cache volumes and its namespace migration
-  belong to the explicit `workspace:linux:artifact` task. See the
-  [builder ownership contract](../knowledge/contracts/006-compose-backend-compatibility.md#workspace-artifact-builder-execution).
 
 ### Manual substrate control
 

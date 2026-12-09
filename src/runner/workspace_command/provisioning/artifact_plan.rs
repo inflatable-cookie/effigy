@@ -3,10 +3,11 @@
 use super::artifact_receipt::{read_trimmed_identity_file, workspace_effigy_active_version_file};
 use crate::runner::workspace_client::context::HOST_REPREPARE_COMMAND;
 use crate::runner::RunnerError;
-use effigy_core::repo_markers::has_task_manifest;
 use std::path::{Path, PathBuf};
+
 pub(super) const EFFIGY_WORKSPACE_ARTIFACT_SOURCE_ENV: &str =
     "EFFIGY_WORKSPACE_EFFIGY_ARTIFACT_SOURCE";
+pub(super) const EFFIGY_WORKSPACE_GUEST_BINARY_ENV: &str = "EFFIGY_WORKSPACE_GUEST_BINARY";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runner) enum LinuxWorkspaceTarget {
@@ -17,18 +18,14 @@ pub(in crate::runner) enum LinuxWorkspaceTarget {
 }
 
 /// The declared source policy (§8.9). Auto follows proven host provenance;
-/// Local builds the selected checkout; Download refuses local host builds.
+/// Local requires a co-located or overridden local guest binary; Download
+/// uses the published GitHub Release artifact and refuses local host builds.
 /// Acquisition happens before publication and never at task entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LinuxWorkspaceArtifactSource {
     Auto,
     Local,
     Download,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(super) struct EffigySourceConfig {
-    pub(super) repo_root: String,
 }
 
 impl LinuxWorkspaceTarget {
@@ -75,144 +72,131 @@ impl LinuxWorkspaceTarget {
         })
     }
 
-    pub(super) fn artifact_relative_path(self) -> PathBuf {
-        PathBuf::from(".effigy/linux-release/artifacts")
-            .join(format!("effigy-{}", self.release_triple()))
-    }
-
     pub(super) fn cache_relative_dir(self) -> PathBuf {
         PathBuf::from(".effigy/workspace-bin/linux").join(self.release_triple())
     }
 }
 
-/// The selected producer: a proven development checkout or a published release.
-/// A nearby checkout alone never establishes host provenance.
+/// The selected read-only lookup source: an explicit override, a co-located
+/// local guest binary beside the host executable, or a published release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ArtifactPlan {
-    Build { checkout: PathBuf },
+    LocalOverride(PathBuf),
+    CoLocated(PathBuf),
     Download,
 }
 
 /// The host facts that decide the [`ArtifactPlan`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostProvenance {
-    /// Installed by `install:local` or built in a checkout's `target/` tree.
-    Checkout(PathBuf),
-    /// Stamped as a `+local.` build whose checkout cannot be proven.
-    UnprovenLocal,
+    /// Installed by `install:local`, built in a `target/{debug,release}` tree,
+    /// or stamped as a `+local.` build.
+    Local,
     /// A published release or a plain install.
     Release,
 }
 
-/// Select the declared local checkout or follow host provenance.
+/// Select the read-only guest binary source from host provenance, source
+/// policy, and any explicit `EFFIGY_WORKSPACE_GUEST_BINARY` override.
 /// A local host build never substitutes a published release.
 pub(super) fn artifact_plan(
     host_binary: &Path,
-    workspace_repo_root: &Path,
-    cwd: &Path,
     source: LinuxWorkspaceArtifactSource,
+    guest_override: Option<&Path>,
+    target: LinuxWorkspaceTarget,
 ) -> Result<ArtifactPlan, RunnerError> {
+    if let Some(override_path) = guest_override {
+        if source == LinuxWorkspaceArtifactSource::Download {
+            return Err(RunnerError::task_invocation(format!(
+                "{EFFIGY_WORKSPACE_ARTIFACT_SOURCE_ENV}=download cannot be combined with \
+                 {EFFIGY_WORKSPACE_GUEST_BINARY_ENV}"
+            )));
+        }
+        return Ok(ArtifactPlan::LocalOverride(override_path.to_path_buf()));
+    }
+
     match (source, host_provenance(host_binary)) {
-        (LinuxWorkspaceArtifactSource::Local, _) => {
-            let checkout = resolve_local_effigy_repo_root_from_paths(
-                workspace_repo_root,
-                host_binary.parent(),
-                Some(cwd),
-            )
-            .ok_or_else(|| {
+        (LinuxWorkspaceArtifactSource::Local, _)
+        | (LinuxWorkspaceArtifactSource::Auto, HostProvenance::Local) => {
+            let path = co_located_guest_artifact_path(host_binary, target).ok_or_else(|| {
                 RunnerError::task_invocation(format!(
-                    "{EFFIGY_WORKSPACE_ARTIFACT_SOURCE_ENV}=local found no Effigy checkout to \
-                     build the workspace artifact from; run from that checkout, or use `auto` or \
-                     `download`"
+                    "cannot resolve co-located Linux guest binary path beside `{}` for `{}`; \
+                     run `effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS={} effigy \
+                     install:local:linux`)",
+                    host_binary.display(),
+                    target.release_triple(),
+                    target.release_triple(),
                 ))
             })?;
-            Ok(ArtifactPlan::Build { checkout })
-        }
-        (LinuxWorkspaceArtifactSource::Auto, HostProvenance::Checkout(checkout)) => {
-            Ok(ArtifactPlan::Build { checkout })
+            Ok(ArtifactPlan::CoLocated(path))
         }
         (
             LinuxWorkspaceArtifactSource::Auto | LinuxWorkspaceArtifactSource::Download,
             HostProvenance::Release,
         ) => Ok(ArtifactPlan::Download),
-        (LinuxWorkspaceArtifactSource::Download, HostProvenance::Checkout(_)) => {
+        (LinuxWorkspaceArtifactSource::Download, HostProvenance::Local) => {
             Err(RunnerError::task_invocation(format!(
                 "{EFFIGY_WORKSPACE_ARTIFACT_SOURCE_ENV}=download would substitute the published \
                  release for this local Effigy build, which has no release artifact; use `auto` \
-                 to build this checkout's artifact, or `local`"
+                 or `local`, and run `effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS={} \
+                 effigy install:local:linux`)",
+                target.release_triple(),
             )))
         }
-        (
-            LinuxWorkspaceArtifactSource::Auto | LinuxWorkspaceArtifactSource::Download,
-            HostProvenance::UnprovenLocal,
-        ) => Err(RunnerError::task_invocation(
-            "this local Effigy build has no provable checkout, so no workspace artifact can be \
-             built for it, and the published release is not its artifact; run `effigy \
-             install:local` from its checkout",
-        )),
     }
 }
 
+pub(super) fn co_located_guest_artifact_path(
+    host_binary: &Path,
+    target: LinuxWorkspaceTarget,
+) -> Option<PathBuf> {
+    Some(
+        host_binary
+            .parent()?
+            .join("guest")
+            .join(target.release_triple())
+            .join("effigy"),
+    )
+}
+
 /// The provenance of the running host, from its executable's location and its
-/// install stamp. Nearby checkouts are not provenance.
+/// install stamp. Nearby checkouts are never inspected.
 fn host_provenance(host_binary: &Path) -> HostProvenance {
-    if let Some(checkout) =
-        checkout_of_local_install(host_binary).or_else(|| checkout_of_build_tree(host_binary))
-    {
-        return HostProvenance::Checkout(checkout);
+    if is_local_install_path(host_binary) || is_build_tree_path(host_binary) {
+        return HostProvenance::Local;
     }
     let stamped = read_trimmed_identity_file(&workspace_effigy_active_version_file(host_binary));
     if stamped.is_some_and(|version| version.contains("+local.")) {
-        return HostProvenance::UnprovenLocal;
+        return HostProvenance::Local;
     }
     HostProvenance::Release
 }
 
 /// `<checkout>/.local-install/bin/effigy`, the path `install:local` activates.
-fn checkout_of_local_install(host_binary: &Path) -> Option<PathBuf> {
-    let bin = host_binary.parent()?;
-    let install = bin.parent()?;
-    if !path_named(bin, "bin") || !path_named(install, ".local-install") {
-        return None;
-    }
-    let checkout = install.parent()?;
-    looks_like_effigy_repo_root(checkout).then(|| checkout.to_path_buf())
+fn is_local_install_path(host_binary: &Path) -> bool {
+    let Some(bin) = host_binary.parent() else {
+        return false;
+    };
+    let Some(install) = bin.parent() else {
+        return false;
+    };
+    path_named(bin, "bin") && path_named(install, ".local-install")
 }
 
 /// `<checkout>/target/{debug,release}/effigy`, a checkout's own build output.
-fn checkout_of_build_tree(host_binary: &Path) -> Option<PathBuf> {
-    let profile = host_binary.parent()?;
-    let target = profile.parent()?;
-    let checkout = target.parent()?;
+fn is_build_tree_path(host_binary: &Path) -> bool {
+    let Some(profile) = host_binary.parent() else {
+        return false;
+    };
+    let Some(target) = profile.parent() else {
+        return false;
+    };
     let profile_is_build = path_named(profile, "debug") || path_named(profile, "release");
-    if !profile_is_build || !path_named(target, "target") {
-        return None;
-    }
-    looks_like_effigy_repo_root(checkout).then(|| checkout.to_path_buf())
+    profile_is_build && path_named(target, "target")
 }
 
 fn path_named(path: &Path, name: &str) -> bool {
     path.file_name().is_some_and(|file| file == name)
-}
-
-pub(super) fn resolve_local_effigy_repo_root_from_paths(
-    workspace_repo_root: &Path,
-    current_exe_parent: Option<&Path>,
-    cwd: Option<&Path>,
-) -> Option<PathBuf> {
-    if let Some(effigy_repo_root) = discover_effigy_repo_root(current_exe_parent) {
-        return Some(effigy_repo_root);
-    }
-
-    if let Some(effigy_repo_root) = discover_effigy_repo_root(cwd) {
-        return Some(effigy_repo_root);
-    }
-
-    if let Some(effigy_repo_root) = sibling_effigy_repo_root(workspace_repo_root) {
-        return Some(effigy_repo_root);
-    }
-
-    configured_effigy_repo_root()
 }
 
 pub(super) fn configured_linux_workspace_artifact_source(
@@ -231,80 +215,11 @@ pub(super) fn configured_linux_workspace_artifact_source(
     }
 }
 
-pub(super) fn sibling_effigy_repo_root(workspace_repo_root: &Path) -> Option<PathBuf> {
-    for ancestor in workspace_repo_root.ancestors().skip(1) {
-        for candidate in nearby_effigy_repo_candidates(ancestor) {
-            if looks_like_effigy_repo_root(&candidate) {
-                return Some(candidate);
-            }
-        }
+pub(super) fn configured_workspace_guest_binary() -> Option<PathBuf> {
+    let raw = std::env::var_os(EFFIGY_WORKSPACE_GUEST_BINARY_ENV)?;
+    let trimmed = raw.to_string_lossy().trim().to_owned();
+    if trimmed.is_empty() {
+        return None;
     }
-    None
-}
-
-pub(super) fn nearby_effigy_repo_candidates(base: &Path) -> [PathBuf; 2] {
-    [base.join("effigy"), base.join("projects").join("effigy")]
-}
-
-pub(super) fn configured_effigy_repo_root() -> Option<PathBuf> {
-    let path = effigy_source_config_path().ok()?;
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let config = toml::from_str::<EffigySourceConfig>(&raw).ok()?;
-    let repo_root = PathBuf::from(config.repo_root);
-    looks_like_effigy_repo_root(&repo_root).then_some(repo_root)
-}
-
-#[cfg(test)]
-pub(super) fn persist_effigy_source_repo_root(repo_root: &Path) -> Result<(), RunnerError> {
-    let path = effigy_source_config_path()?;
-    let parent = path.parent().ok_or_else(|| {
-        RunnerError::task_invocation(format!(
-            "effigy source config path has no parent: `{}`",
-            path.display()
-        ))
-    })?;
-    std::fs::create_dir_all(parent).map_err(|error| {
-        RunnerError::task_invocation(format!(
-            "failed to create effigy source config directory `{}`: {error}",
-            parent.display()
-        ))
-    })?;
-    let body = toml::to_string_pretty(&EffigySourceConfig {
-        repo_root: repo_root.display().to_string(),
-    })
-    .map_err(|error| {
-        RunnerError::task_invocation(format!(
-            "failed to serialize effigy source config for `{}`: {error}",
-            repo_root.display()
-        ))
-    })?;
-    std::fs::write(&path, body).map_err(|error| {
-        RunnerError::task_invocation(format!(
-            "failed to write effigy source config `{}`: {error}",
-            path.display()
-        ))
-    })
-}
-
-pub(super) fn effigy_source_config_path() -> Result<PathBuf, RunnerError> {
-    let home = std::env::var_os("HOME").ok_or_else(|| {
-        RunnerError::task_invocation("HOME is not set; cannot resolve effigy source config path")
-    })?;
-    Ok(PathBuf::from(home).join(".effigy").join("source.toml"))
-}
-
-pub(super) fn discover_effigy_repo_root(start: Option<&Path>) -> Option<PathBuf> {
-    let mut current = start?;
-    loop {
-        if looks_like_effigy_repo_root(current) {
-            return Some(current.to_path_buf());
-        }
-        current = current.parent()?;
-    }
-}
-
-pub(super) fn looks_like_effigy_repo_root(path: &Path) -> bool {
-    has_task_manifest(path)
-        && path.join("config/tasks.toml").is_file()
-        && path.join("config/containers.toml").is_file()
+    Some(PathBuf::from(trimmed))
 }

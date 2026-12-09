@@ -76,11 +76,14 @@ Linux GNU compatibility policy:
   still calls the retired `effigy release check-binary` command until an
   approved workflow edit replaces that step, so a publication needs that edit
   first (see the release contract).
-- Effigy now also has one local rehearsal path for this on developer machines:
-  `effigy release:linux:rehearse`. That selector uses the same checkout-owned
-  builder as `workspace:linux:artifact`: `/workspace` is read-only, compile
-  output stays in the builder's private tree, and the host publishes the capped
-  artifacts.
+- Local Linux guest binaries for development installs are built ahead of time by
+  `effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS=<triple> effigy
+  install:local:linux`) and co-located beside the host binary at
+  `<host_binary.parent()>/guest/<triple>/effigy`; container boot performs only a
+  read-only lookup against that verified guest (or
+  `EFFIGY_WORKSPACE_GUEST_BINARY=<path>`). The former on-demand
+  `workspace:linux:artifact` and `release:linux:rehearse` container builder
+  tasks have been retired.
 
 Binary naming convention:
 

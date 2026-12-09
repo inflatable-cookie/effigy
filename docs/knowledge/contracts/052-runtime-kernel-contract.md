@@ -3164,19 +3164,20 @@ records; the guest reads them and never regenerates them.
     fetch through a lock beside the cache file. A failed or unverified download
     publishes nothing and leaves an older cache untouched. A release host never builds from
     source, even when a checkout is nearby.
-  - `local` names a checkout explicitly and builds there, reusing a current
-    artifact. `download` takes the release asset on a release host and refuses on
-    a development host, whose release would not be its artifact. A `+local.`
-    host with no provable checkout can reuse a verified co-located guest under
-    `auto`; otherwise it refuses under `auto` and `download`.
-- Publication consumes only current bytes. It re-checks the target and the
-  install identity of a checkout-produced artifact, or re-verifies a co-located
-  guest, authenticates the bytes against their receipt, and refuses changes. It never builds or
-  downloads, and an unauthenticated artifact publishes nothing.
-- No run-time build or download: task, exec and terminal entry never fetch
-  or compile Effigy or look for a sibling checkout. The host Prepare produces
-  the artifact through the `workspace:linux:artifact` producer, which records the
-  same digest receipt, and publication never runs a producer.
+  - `local` requires a verified co-located guest binary beside the host
+    executable (`<host_binary.parent()>/guest/<triple>/effigy`, built by
+    `effigy install:local` / `effigy install:local:linux`) or an explicit
+    `EFFIGY_WORKSPACE_GUEST_BINARY=<path>` override. `download` takes the
+    published release asset on a release host and refuses on a local/development
+    host, whose release would not be its artifact.
+- Publication consumes only verified bytes. It re-checks the target and
+  authenticates the bytes against their receipt, and refuses changes. It never
+  builds or downloads, and an unauthenticated artifact publishes nothing.
+- No run-time build or download: container boot never compiles Effigy or
+  discovers sibling checkouts. Local builds read their co-located guest binary
+  (or `EFFIGY_WORKSPACE_GUEST_BINARY`) and fail fast with actionable
+  `effigy install:local` guidance when missing or stale; published release
+  binaries download and verify the GitHub Release asset.
 - A version or protocol mismatch between client, context and server refuses
   before any effect, naming the host re-prepare command. Guest artifact
   installation never replaces the live executable under an active run.

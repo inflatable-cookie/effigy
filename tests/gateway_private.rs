@@ -32,7 +32,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use time::{macros::format_description, OffsetDateTime};
+use time::OffsetDateTime;
 
 const EFFIGY: &str = env!("CARGO_BIN_EXE_effigy");
 
@@ -7697,16 +7697,15 @@ exit 0
 /// The checkout-shaped private host whose build is this run's Effigy, with the
 /// Linux guest artifact and the producer-shaped receipt that authenticates it.
 ///
-/// The workspace handoff takes the guest artifact from the local checkout on a
-/// development host; it refuses to substitute the published release for a local
-/// build (effigy#701). A hard link (a copy when the volumes differ) at
-/// `<root>/target/debug/effigy` makes this run's own build look exactly like a
-/// developer checkout's build output, so provenance is genuine and nothing is
-/// downloaded. The artifact bytes are never executed - the private guest adapter
-/// stands in for the guest - and its receipt carries the field set the local
-/// producer writes (`scripts/build-linux-workspace-artifact.rhai`): the two
-/// paths, the target, the digest of those exact bytes,
-/// `build_kind=workspace-artifact` and `completed_at`.
+/// The workspace handoff takes the guest artifact from the co-located guest
+/// directory beside the local host binary (`<host_binary.parent()>/guest/<triple>/effigy`);
+/// it refuses to substitute the published release for a local build (effigy#701).
+/// A hard link (a copy when the volumes differ) at `<root>/target/debug/effigy`
+/// makes this run's own build look like a local build output, so provenance is
+/// genuine and nothing is downloaded. The artifact bytes are never executed -
+/// the private guest adapter stands in for the guest - and its receipt carries
+/// the fields the guest verifier reads (`release_triple`, `sha256`,
+/// `build_kind=local-install`).
 struct LocalEffigyHost {
     binary: PathBuf,
     artifact: PathBuf,
@@ -7719,40 +7718,17 @@ fn seed_local_effigy_host(fixture: &Path) -> LocalEffigyHost {
     use sha2::{Digest, Sha256};
 
     let root = fixture.join("effigy-local-host");
-    fs::create_dir_all(root.join("config")).expect("local host config directory");
     fs::create_dir_all(root.join("target/debug")).expect("local host build directory");
-    // The markers a checkout carries, so discovery resolves this private root
-    // instead of the developer's real checkout behind the test binary.
-    fs::write(root.join("effigy.toml"), "").expect("local host manifest");
-    crate::compose_migration::migrate_declared(&root);
-    fs::write(root.join("config/tasks.toml"), "").expect("local host tasks");
-    fs::write(root.join("config/containers.toml"), "").expect("local host containers");
     let binary = root.join("target/debug/effigy");
     if fs::hard_link(EFFIGY, &binary).is_err() {
         // Separate volumes cannot share an inode; a copy is the same build.
         fs::copy(EFFIGY, &binary).expect("copy this run's Effigy build into the private host");
     }
 
-    // The local artifact's install identity is its freshness anchor's size and
-    // modification time, exactly what `workspace_effigy_local_install_identity`
-    // records. The anchor is this private host's `target/debug/effigy`: there is
-    // no `.local-install` install here.
-    let anchor = fs::metadata(&binary).expect("local host build metadata");
-    let modified = anchor
-        .modified()
-        .expect("local host build mtime")
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("local host build mtime after the epoch")
-        .as_nanos();
-    let identity = format!(
-        "local:v{}:{}:{}",
-        effigy_core::build_info::active_version(),
-        anchor.len(),
-        modified
-    );
     let artifact = root
-        .join(".effigy/linux-release/artifacts")
-        .join(format!("effigy-{LOCAL_GUEST_TARGET}"));
+        .join("target/debug/guest")
+        .join(LOCAL_GUEST_TARGET)
+        .join("effigy");
     fs::create_dir_all(artifact.parent().expect("private artifact parent"))
         .expect("private local artifact directory");
     let digest = Sha256::digest(LOCAL_GUEST_BYTES)
@@ -7765,23 +7741,10 @@ fn seed_local_effigy_host(fixture: &Path) -> LocalEffigyHost {
         effigy_core::build_info::active_version(),
     )
     .expect("local artifact version");
-    fs::write(artifact.with_extension("install-identity"), &identity)
-        .expect("local artifact install identity");
-    // The same field set the local producer writes
-    // (`scripts/build-linux-workspace-artifact.rhai`): the two paths, the
-    // target, the digest, `build_kind=workspace-artifact` and its completion
-    // time. A receipt with invented fields or kinds would not be the producer's.
-    let completed_at = OffsetDateTime::now_utc()
-        .format(format_description!(
-            "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
-        ))
-        .expect("UTC RFC 3339 timestamp formats");
     fs::write(
         artifact.with_extension("receipt"),
         format!(
-            "binary={binary}\ncopied_binary={artifact}\nrelease_triple={LOCAL_GUEST_TARGET}\nsha256={digest}\nbuild_kind=workspace-artifact\ncompleted_at={completed_at}\n",
-            binary = binary.display(),
-            artifact = artifact.display(),
+            "release_triple={LOCAL_GUEST_TARGET}\nsha256={digest}\nbuild_kind=local-install\n",
         ),
     )
     .expect("local artifact producer receipt");

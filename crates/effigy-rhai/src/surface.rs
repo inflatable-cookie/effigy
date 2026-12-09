@@ -88,7 +88,6 @@ pub const FEATURE_CONFIG_USER_UNSET: &str = "config.user_unset";
 pub const FEATURE_STATE_ARTIFACT_INSPECT: &str = "state.artifact_inspect";
 pub const FEATURE_STATE_ARTIFACT_STAGE: &str = "state.artifact_stage";
 pub const FEATURE_STATE_ARTIFACT_CAPTURE: &str = "state.artifact_capture";
-pub const FEATURE_CONTAINER_WORKSPACE_ARTIFACT_BUILD: &str = "container.workspace_artifact_build";
 pub const FEATURE_CONTAINER_STATUS: &str = "container.status";
 pub const FEATURE_CONTAINER_LOGS: &str = "container.logs";
 pub const FEATURE_CONTAINER_RESET: &str = "container.reset";
@@ -146,7 +145,6 @@ pub const FEATURE_NAMES: &[&str] = &[
     FEATURE_CONFIG_USER_GET,
     FEATURE_CONFIG_USER_SET,
     FEATURE_CONFIG_USER_UNSET,
-    FEATURE_CONTAINER_WORKSPACE_ARTIFACT_BUILD,
     FEATURE_CONTAINER_STATUS,
     FEATURE_CONTAINER_LOGS,
     FEATURE_CONTAINER_RESET,
@@ -246,7 +244,6 @@ pub const FEATURE_DESCRIPTORS: &[RhaiFeatureDescriptor] = &[
     runner_feature(FEATURE_CONFIG_USER_GET),
     runner_feature(FEATURE_CONFIG_USER_SET),
     runner_feature(FEATURE_CONFIG_USER_UNSET),
-    runner_feature(FEATURE_CONTAINER_WORKSPACE_ARTIFACT_BUILD),
     runner_feature(FEATURE_CONTAINER_STATUS),
     runner_feature(FEATURE_CONTAINER_LOGS),
     runner_feature(FEATURE_CONTAINER_RESET),
@@ -318,7 +315,7 @@ pub struct RhaiSurfaceFunction {
 pub fn rhai_surface_functions() -> Vec<RhaiSurfaceFunction> {
     let mut functions = EXTRA_SURFACE_FUNCTIONS.to_vec();
     // A feature may have a hand-written surface entry with its exact host
-    // signature (for example `container::workspace_artifact_build(args)`).
+    // signature (for example `container::up(name, detach)`).
     // That entry wins over the generic descriptor projection so the catalog
     // never lists one callable twice with two signatures.
     functions.extend(
@@ -972,13 +969,6 @@ const EXTRA_SURFACE_FUNCTIONS: &[RhaiSurfaceFunction] = &[
         signature: "task::run_json(task, args)",
         description: "Run a manifest task and parse JSON output.",
         safety: "depends-on-task",
-    },
-    RhaiSurfaceFunction {
-        module: MODULE_CONTAINER,
-        name: "workspace_artifact_build",
-        signature: "container::workspace_artifact_build(args)",
-        description: "Build through the owned Linux workspace artifact builder without readmitting retained inputs.",
-        safety: "runtime-mutation",
     },
     RhaiSurfaceFunction {
         module: MODULE_CONTAINER,
