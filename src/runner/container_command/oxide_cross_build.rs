@@ -2,9 +2,10 @@
 //!
 //! After native placement, a gnu Linux artifact is built by Oxide before the
 //! Colima container fallback. The remote tier runs on a Barge machine that
-//! advertises the cross label and is opt-in with `EFFIGY_OXIDE_REMOTE_CROSS=1`;
-//! the local tier runs with the zig toolchain and is the default. Both publish
-//! through the same verification the native builder uses.
+//! advertises the cross label and is enabled by default, which needs Oxide
+//! 0.9.1 or newer there; `EFFIGY_OXIDE_REMOTE_CROSS=0` opts out. The local tier
+//! runs with the zig toolchain. Both publish through the same verification the
+//! native builder uses.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
@@ -24,7 +25,7 @@ use super::workspace_artifact_source;
 /// The glibc floor every Oxide cross-built gnu artifact targets.
 pub(in crate::runner) const GLIBC_FLOOR: &str = "2.35";
 const PROGRAM_ENV: &str = "EFFIGY_OXIDE_BIN";
-const REMOTE_OPT_IN_ENV: &str = "EFFIGY_OXIDE_REMOTE_CROSS";
+const REMOTE_CROSS_ENV: &str = "EFFIGY_OXIDE_REMOTE_CROSS";
 const TARGETS_SCHEMA: &str = "oxide.targets/1";
 
 /// What the Oxide tiers did for one build.
@@ -57,10 +58,12 @@ pub(super) fn excluded(lookup: impl Fn(&str) -> Option<String>) -> bool {
         || lookup("EFFIGY_TEST_COLIMA_ARGS_FILE").is_some()
 }
 
-/// The remote tier is opt-in until the Oxide that Barge machines run carries
-/// remote cross-builds; only the exact value `1` enables it.
-pub(super) fn remote_opted_in(value: Option<&str>) -> bool {
-    value == Some("1")
+/// The remote tier is on by default now that Barge machines run an Oxide that
+/// carries remote cross-builds (0.9.1 or newer); only the exact value `0`
+/// opts out. A missing machine, offline Barge or older remote Oxide still
+/// falls through to the local tier rather than failing the build.
+pub(super) fn remote_enabled(value: Option<&str>) -> bool {
+    value != Some("0")
 }
 
 fn program() -> OsString {
@@ -237,16 +240,17 @@ fn build_and_publish(
 
 /// Run the Oxide tiers in ladder order for a gnu Linux `triple`.
 ///
-/// Remote (opt-in) is tried first. A failed remote build falls through to local
-/// unless the run was interrupted. The local tier returns its own error, since
-/// the container would only fail the same compile. Without a working `oxide`,
-/// or without a ready local target, the outcome is `NotPlaced` and the caller
-/// runs the container. `remote_available` is consulted only when opted in.
+/// Remote (enabled by default, `EFFIGY_OXIDE_REMOTE_CROSS=0` opts out) is tried
+/// first. A failed remote build falls through to local unless the run was
+/// interrupted. The local tier returns its own error, since the container would
+/// only fail the same compile. Without a working `oxide`, or without a ready
+/// local target, the outcome is `NotPlaced` and the caller runs the container.
+/// `remote_available` is consulted only when the remote tier is enabled.
 pub(super) fn build_tiers(
     program: &OsStr,
     repo_root: &Path,
     triple: &str,
-    remote_opt_in: bool,
+    remote_enabled: bool,
     remote_available: impl FnOnce() -> bool,
     check_interruption: &dyn Fn() -> Result<(), RunnerError>,
 ) -> Result<Outcome, RunnerError> {
@@ -257,7 +261,7 @@ pub(super) fn build_tiers(
         return Ok(Outcome::NotPlaced);
     };
     let local_ready = targets_ready(&report, triple).unwrap_or(false);
-    if remote_opt_in && remote_available() {
+    if remote_enabled && remote_available() {
         eprintln!(
             "[info] Linux workspace artifact placement: remote Oxide cross-build (`linux+label={label}`)"
         );
@@ -295,19 +299,20 @@ pub(super) fn build_tiers(
 }
 
 /// The Oxide tiers for this checkout's build of `triple`, with the real `oxide`
-/// program and the environment's remote opt-in.
+/// program and the environment's remote-cross setting (enabled unless
+/// `EFFIGY_OXIDE_REMOTE_CROSS=0`).
 pub(in crate::runner) fn build(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     triple: &str,
     check_interruption: &dyn Fn() -> Result<(), RunnerError>,
 ) -> Result<Outcome, RunnerError> {
-    let remote_opt_in = remote_opted_in(std::env::var(REMOTE_OPT_IN_ENV).ok().as_deref());
+    let remote_enabled = remote_enabled(std::env::var(REMOTE_CROSS_ENV).ok().as_deref());
     build_tiers(
         &program(),
         repo_root,
         triple,
-        remote_opt_in,
+        remote_enabled,
         || remote_cross_target_known(policy, triple),
         check_interruption,
     )

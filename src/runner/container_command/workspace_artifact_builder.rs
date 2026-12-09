@@ -1891,11 +1891,12 @@ mod oxide_tier_tests {
     }
 
     #[test]
-    fn oxide_remote_tier_needs_the_exact_opt_in_value() {
-        assert!(!oxide_cross_build::remote_opted_in(None));
-        assert!(!oxide_cross_build::remote_opted_in(Some("0")));
-        assert!(!oxide_cross_build::remote_opted_in(Some("true")));
-        assert!(oxide_cross_build::remote_opted_in(Some("1")));
+    fn oxide_remote_tier_is_enabled_by_default_with_an_explicit_opt_out() {
+        assert!(oxide_cross_build::remote_enabled(None));
+        assert!(oxide_cross_build::remote_enabled(Some("1")));
+        // Only the exact value `0` opts out; any other value keeps the tier on.
+        assert!(oxide_cross_build::remote_enabled(Some("true")));
+        assert!(!oxide_cross_build::remote_enabled(Some("0")));
     }
 
     #[test]
@@ -1935,7 +1936,7 @@ mod oxide_tier_tests {
             repo.path(),
             X86_GNU,
             false,
-            || panic!("the remote probe must not run without the opt-in"),
+            || panic!("the remote probe must not run for the local tier"),
             &ok,
         )
         .expect("local Oxide tier publishes");
@@ -1992,15 +1993,17 @@ mod oxide_tier_tests {
 
     #[cfg(unix)]
     #[test]
-    fn oxide_remote_tier_is_skipped_without_the_opt_in() {
+    fn oxide_remote_tier_is_skipped_when_the_opt_out_is_set() {
         let repo = oxide_checkout();
         let (_stub, program, log) = stub_oxide(X86_GNU, false, None);
+        let enabled = oxide_cross_build::remote_enabled(Some("0"));
+        assert!(!enabled);
         let outcome = oxide_cross_build::build_tiers(
             program.as_os_str(),
             repo.path(),
             X86_GNU,
-            false,
-            || panic!("the remote probe must not run without the opt-in"),
+            enabled,
+            || panic!("the remote probe must not run when opted out"),
             &ok,
         )
         .expect("local publish");
@@ -2014,14 +2017,18 @@ mod oxide_tier_tests {
 
     #[cfg(unix)]
     #[test]
-    fn oxide_failed_remote_build_falls_back_to_the_local_tier() {
+    fn oxide_default_remote_failure_falls_back_to_the_local_tier() {
         let repo = oxide_checkout();
         let (_stub, program, log) = stub_oxide(X86_GNU, true, None);
+        // The default setting enables the remote tier; its failure is still
+        // clean, so the local Oxide cross-build publishes.
+        let enabled = oxide_cross_build::remote_enabled(None);
+        assert!(enabled);
         let outcome = oxide_cross_build::build_tiers(
             program.as_os_str(),
             repo.path(),
             X86_GNU,
-            true,
+            enabled,
             || true,
             &ok,
         )
