@@ -1,1 +1,0 @@
-Platform constraints in task defaults, task tables, test suites, and `--platform` now accept Barge capability needs such as `+display`, `+gpu`, `+cores=8`, `+memory=16g`, `+vram=512m`, and `+label=oxide`.

@@ -1,1 +1,0 @@
-Bootstrap can mark a clone ephemeral with `--ephemeral`, isolating its containers, named volumes and gateway routes. It also detects existing instances and prompts to isolate an unmarked clone, or refuses in non-interactive mode.
