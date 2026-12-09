@@ -673,6 +673,10 @@ fn contains_project_placeholder(value: &str) -> bool {
 /// `PATH` is reserved by `barged` and never sent in `RunRequest.env`; instead
 /// any explicit `PATH` override is captured for the shell preamble, while
 /// default runs prepend remote `node_modules/.bin` after `prepare`.
+///
+/// `PlainCommand::remote_env` ranks last, above the spawn scope and the explicit
+/// overrides: it carries the raw `{repo}`/`{project}` values a sequence step
+/// resolved, so this host's checkout path never reaches the machine.
 fn remote_env_for_request(
     checkout: &Path,
     command: &PlainCommand<'_>,
@@ -687,7 +691,13 @@ fn remote_env_for_request(
 
     let scoped = super::spawn_env::entries()
         .into_iter()
-        .chain(command.env.iter().cloned());
+        .chain(command.env.iter().cloned())
+        .chain(
+            command
+                .remote_env
+                .iter()
+                .map(|(key, value)| (key.clone(), EnvOverride::Plain(value.clone()))),
+        );
     for (key, value) in scoped {
         if key == OXIDE_PLATFORM
             || crate::runner::secret_session::is_session_access_key(OsStr::new(&key))
@@ -747,6 +757,32 @@ fn remote_env_for_request(
         explicit_path,
         deferred_shell_env,
     })
+}
+
+/// The environment and shell script one remote placement sends for `command`,
+/// for the test that proves a sequence step's placeholders reach the machine
+/// as places instead of this host's checkout path.
+#[cfg(test)]
+pub(in crate::runner) fn remote_env_for_tests(
+    checkout: &Path,
+    command: &PlainCommand<'_>,
+    supports_env_places: bool,
+) -> (BTreeMap<String, String>, String) {
+    let plan = remote_env_for_request(checkout, command, supports_env_places).expect("env plan");
+    let rel_cwd = relative_cwd(checkout, command.cwd).expect("cwd");
+    let marker = env_places_marker_key(&plan);
+    let preamble = remote_effective_env_preamble(
+        &plan.explicit_path,
+        &plan.deferred_shell_env,
+        rel_cwd.as_deref(),
+        marker.as_deref(),
+        false,
+    );
+    let mut env = plan.env;
+    if let Some(marker) = marker {
+        env.insert(marker, "1".to_owned());
+    }
+    (env, join_shell_preamble(&preamble, remote_script(command)))
 }
 
 fn remote_effective_env_preamble(
@@ -1518,6 +1554,7 @@ mod tests {
     fn command<'a>(command: &'a str, cwd: &'a Path) -> PlainCommand<'a> {
         PlainCommand {
             remote_command: None,
+            remote_env: &[],
             command,
             cwd,
             env: Vec::new(),

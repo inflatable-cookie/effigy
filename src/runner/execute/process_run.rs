@@ -33,6 +33,7 @@ pub(super) fn run_task_process(
         PlainCommand {
             command: context.command(),
             remote_command: context.remote_command(),
+            remote_env: &[],
             cwd: context.repo_for_task(),
             env,
             capture: output_json,

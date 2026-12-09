@@ -1,0 +1,1 @@
+A sequence step's `env` values now reach a Barge machine with `{repo}` and `{project}` expanded there, not with this host's checkout path. Before, a step such as `env = { DATA_DIR = "{repo}/data" }` sent the host path in the remote request, so the step read a directory the machine does not have. The local run still receives the host's checkout path, which is unchanged.

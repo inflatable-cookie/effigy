@@ -51,6 +51,11 @@ pub(in crate::runner) struct PlainCommand<'a> {
     /// place of `{repo}`). Placement sends this form when set; the local
     /// `command` still runs on this host and labels every error.
     pub(in crate::runner) remote_command: Option<&'a str>,
+    /// Overrides that still carry `{repo}` or `{project}` raw, so a remote
+    /// placement expands them to its own checkout. They rank above the spawn
+    /// scope's already-expanded values for the remote request only; a local
+    /// spawn keeps the scope as it is.
+    pub(in crate::runner) remote_env: &'a [(String, String)],
     pub(in crate::runner) cwd: &'a Path,
     /// Overrides on top of this process's environment. Secrets stay out of
     /// argv and are redacted from any capture (K12).

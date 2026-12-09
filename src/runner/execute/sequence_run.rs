@@ -485,7 +485,7 @@ fn run_steps(
             .id()
             .map_or_else(|| (index + 1).to_string(), str::to_owned);
         let subject = step_subject(&step);
-        let (step_env, step_secrets) = environment.apply(&mut env, &step)?;
+        let (forms, step_secrets) = environment.apply(&mut env, &step)?;
         let work = match action {
             StepAction::Parallel(group) => {
                 let members = group
@@ -495,7 +495,7 @@ fn run_steps(
                         // A member's own environment stays its own: it never
                         // reaches a sibling or a later step.
                         let mut env = env.clone();
-                        let (member_env, member_secrets) =
+                        let (forms, member_secrets) =
                             environment.apply(&mut env, &member.declaration)?;
                         let secrets = match member_secrets {
                             Some(secrets) => secrets,
@@ -504,7 +504,7 @@ fn run_steps(
                         Ok(parallel::PlannedMember {
                             action: member.action,
                             declaration: member.declaration,
-                            env: member_env,
+                            env: forms.local,
                             secrets,
                         })
                     })
@@ -517,14 +517,17 @@ fn run_steps(
             }
             action => Work::Single(action),
         };
-        planned.push((
+        planned.push(PlannedStep {
             work,
-            step_env,
+            env: forms.local,
+            // A parallel group runs as pool processes, which never place
+            // remotely; its members keep their own environment.
+            remote_env: forms.remote,
             label,
-            step.timeout_ms(),
+            timeout_ms: step.timeout_ms(),
             subject,
-            step_secrets,
-        ));
+            secrets: step_secrets,
+        });
     }
     let mut report = SequenceReport {
         code: 0,
@@ -541,9 +544,16 @@ fn run_steps(
         .ok()
         .filter(|name| !name.is_empty())
         .zip(crate::runner::managed_wait::WaitPublisher::from_run(run, None).ok());
-    for (index, (work, env, label, timeout, subject, step_secrets)) in
-        planned.into_iter().enumerate()
-    {
+    for (index, step) in planned.into_iter().enumerate() {
+        let PlannedStep {
+            work,
+            env,
+            remote_env,
+            label,
+            timeout_ms: timeout,
+            subject,
+            secrets: step_secrets,
+        } = step;
         if report.code != 0 {
             report
                 .steps
@@ -622,10 +632,13 @@ fn run_steps(
             match work {
                 Work::Single(action) => execute_step(
                     action,
-                    preflight,
-                    selection,
-                    root,
-                    (task_name, passthrough),
+                    StepContext {
+                        preflight,
+                        selection,
+                        root,
+                        owner: (task_name, passthrough),
+                        remote_env: &remote_env,
+                    },
                     &launch,
                     &mut child,
                 ),
@@ -762,6 +775,21 @@ enum Work {
     Parallel(parallel::PlannedParallel),
 }
 
+/// One planned step beside the environment it receives and the raw values a
+/// remote placement re-renders on the machine it runs on.
+struct PlannedStep {
+    work: Work,
+    /// The environment the step spawns with: this host's checkout path resolved.
+    env: BTreeMap<String, String>,
+    /// The values that still name `{repo}` or `{project}` raw, so a remote
+    /// placement expands them there instead of receiving a host path.
+    remote_env: Vec<(String, String)>,
+    label: String,
+    timeout_ms: Option<u64>,
+    subject: Option<String>,
+    secrets: StepSecrets,
+}
+
 fn owned_secrets(secrets: Option<&[(&str, &SecretString)]>) -> Vec<(String, SecretString)> {
     secrets
         .unwrap_or_default()
@@ -783,6 +811,14 @@ struct StepEnvironment<'a> {
 
 type StepSecrets = Option<Vec<(String, SecretString)>>;
 
+/// A step's environment in the two forms it is delivered in: `local` names
+/// this host's checkout, `remote` keeps `{repo}` and `{project}` raw for the
+/// machine a placement picks.
+struct StepEnvForms {
+    local: BTreeMap<String, String>,
+    remote: Vec<(String, String)>,
+}
+
 impl StepEnvironment<'_> {
     /// Adds `step`'s directives to `chain` and returns what the step receives.
     /// The secrets are `None` when the task's own delivery applies unchanged.
@@ -790,7 +826,7 @@ impl StepEnvironment<'_> {
         &mut self,
         chain: &mut StepEnvAccumulator,
         step: &ManifestManagedRunStep,
-    ) -> Result<(BTreeMap<String, String>, StepSecrets), RunnerError> {
+    ) -> Result<(StepEnvForms, StepSecrets), RunnerError> {
         chain.apply_from_step(
             self.task_name,
             step,
@@ -798,18 +834,17 @@ impl StepEnvironment<'_> {
             self.root,
             &self.preflight.catalogs,
         )?;
-        let mut step_env = self.task_env.clone();
-        step_env.extend(chain.chained_env().clone());
-        for value in step_env.values_mut() {
-            *value = value
-                .replace("{repo}", &self.root.display().to_string())
-                .replace("{project}", &self.root.display().to_string());
-            if let Some(source) = &self.preflight.task_source {
-                *value = value.replace("{skill}", &source.source_root.display().to_string());
-            }
-        }
+        let mut forms = step_env_forms(
+            &self.task_env,
+            chain.chained_env(),
+            self.root,
+            self.preflight
+                .task_source
+                .as_ref()
+                .map(|source| source.source_root.as_path()),
+        );
         if let Some(resolver) = self.host_aliases.as_mut() {
-            resolver.resolve_plain_env(&mut step_env)?;
+            resolver.resolve_plain_env(&mut forms.local)?;
         }
         // A step whose own environment delivers a key wins over a secret of
         // the same name, so that secret is neither delivered again nor proved
@@ -818,7 +853,7 @@ impl StepEnvironment<'_> {
         let mut step_secrets = None;
         let delivered = match self.host_aliases.as_mut() {
             Some(resolver) => Some(resolver.resolve_delivered_env(
-                &step_env.keys().cloned().collect::<BTreeSet<_>>(),
+                &forms.local.keys().cloned().collect::<BTreeSet<_>>(),
                 self.secrets.unwrap_or_default(),
                 std::iter::empty(),
                 true,
@@ -830,11 +865,51 @@ impl StepEnvironment<'_> {
                 step_secrets = Some(secret_env);
             }
             for (key, value) in inherited {
-                step_env.entry(key).or_insert(value);
+                forms.local.entry(key).or_insert(value);
             }
         }
-        Ok((step_env, step_secrets))
+        Ok((forms, step_secrets))
     }
+}
+
+/// A step's environment resolved twice: once for this host, where `{repo}` and
+/// `{project}` name its checkout, and once as the raw placeholders a remote
+/// placement expands to its own checkout. `{skill}` names a source only this
+/// host has, so it stays resolved in both forms.
+fn step_env_forms(
+    task_env: &BTreeMap<String, String>,
+    chained: &BTreeMap<String, String>,
+    root: &Path,
+    skill_root: Option<&Path>,
+) -> StepEnvForms {
+    let mut merged = task_env.clone();
+    merged.extend(
+        chained
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    let skill_root = skill_root.map(|path| path.display().to_string());
+    let host = root.display().to_string();
+    let mut local = BTreeMap::new();
+    let mut remote = Vec::new();
+    for (key, value) in merged {
+        let raw = match &skill_root {
+            Some(skill_root) => value.replace("{skill}", skill_root),
+            None => value,
+        };
+        if contains_project_placeholder(&raw) {
+            remote.push((key.clone(), raw.clone()));
+        }
+        local.insert(
+            key,
+            raw.replace("{repo}", &host).replace("{project}", &host),
+        );
+    }
+    StepEnvForms { local, remote }
+}
+
+fn contains_project_placeholder(value: &str) -> bool {
+    value.contains("{project}") || value.contains("{repo}")
 }
 
 /// A human subject from an explicit ID, task reference or command.
@@ -890,15 +965,30 @@ fn sequence_step_progress(label: &str, step_id: &str) -> ProgressSource {
 
 type StepExit = (i32, String, String, WorkloadOutcome);
 
+/// What one step's spawn needs beyond the action itself: the run's files, the
+/// owner it reports under, and the raw values a remote placement re-renders on
+/// the machine.
+struct StepContext<'a> {
+    preflight: &'a ExecutionPreflight,
+    selection: &'a TaskSelection<'a>,
+    root: &'a Path,
+    owner: (&'a str, &'a [String]),
+    remote_env: &'a [(String, String)],
+}
+
 fn execute_step(
     action: StepAction,
-    preflight: &ExecutionPreflight,
-    selection: &TaskSelection<'_>,
-    root: &Path,
-    owner: (&str, &[String]),
+    context: StepContext<'_>,
     launch: &crate::runner::task_engine::LaunchInputs,
     run: &mut TaskRun,
 ) -> Result<StepExit, RunnerError> {
+    let StepContext {
+        preflight,
+        selection,
+        root,
+        owner,
+        remote_env,
+    } = context;
     match action {
         StepAction::Noop => Ok((0, String::new(), String::new(), WorkloadOutcome::Succeeded)),
         StepAction::Task(child) => {
@@ -941,6 +1031,7 @@ fn execute_step(
             let plain = PlainCommand {
                 command: &command,
                 remote_command: remote_command.as_deref(),
+                remote_env,
                 cwd: &cwd,
                 env: overrides,
                 capture: preflight.output_json || helper,
@@ -1912,5 +2003,114 @@ run = ["cd {repo} && printf '%s\n' ready", { run = "cd {repo} && printf '%s\n' s
             );
             assert!(!remote_command.contains(&host), "{remote_command}");
         }
+    }
+
+    #[test]
+    fn sequence_step_env_keeps_host_paths_local_and_sends_places_remotely() {
+        use crate::runner::execute::api::build_execution_preflight;
+        use crate::runner::execute::selection::{resolve_task_selection, SelectionResolution};
+        use crate::runner::task_engine::{remote_env_for_tests, PlainCommand};
+        use effigy_cli::TaskInvocation;
+        use effigy_managed::StepEnvAccumulator;
+
+        let dir = tempfile::tempdir().expect("fixture");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical fixture");
+        std::fs::write(
+            root.join("effigy.toml"),
+            r#"[tasks.farming]
+run_in = "host"
+run = [{ run = "printf '%s\n' seeded", env = { DATA_DIR = "{repo}/data", ROOT = "{project}" } }]
+"#,
+        )
+        .expect("root manifest");
+        let invocation = TaskInvocation {
+            options: None,
+            name: "farming".to_owned(),
+            args: Vec::new(),
+        };
+        let preflight =
+            build_execution_preflight(&invocation, root.clone()).expect("read-only preflight");
+        let SelectionResolution::Selected { selection, .. } =
+            resolve_task_selection(&invocation, &preflight).expect("select task")
+        else {
+            panic!("expected the fixture task");
+        };
+        let tree = resolve_tree(&preflight, &selection).expect("resolve steps");
+
+        let mut chain = StepEnvAccumulator::new(None, None).expect("accumulator");
+        chain
+            .apply_from_step(
+                &invocation.name,
+                &tree.steps[0].declaration,
+                &selection.catalog.manifest.env,
+                &root,
+                &preflight.catalogs,
+            )
+            .expect("step environment");
+        let forms = super::step_env_forms(
+            &std::collections::BTreeMap::new(),
+            chain.chained_env(),
+            &root,
+            None,
+        );
+
+        // The local step keeps this host's checkout path, exactly as before.
+        let host = root.display().to_string();
+        let local = std::process::Command::new("sh")
+            .args(["-c", r#"printf '%s\n' "$DATA_DIR" "$ROOT""#])
+            .envs(&forms.local)
+            .output()
+            .expect("run the local step environment");
+        assert!(local.status.success(), "{local:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&local.stdout),
+            format!("{host}/data\n{host}\n")
+        );
+        // The remote form still names the placeholders, so no host path travels.
+        assert!(
+            forms.remote.iter().all(|(_, value)| !value.contains(&host)),
+            "{:?}",
+            forms.remote
+        );
+
+        let spec = PlainCommand {
+            command: "printf '%s\n' seeded",
+            remote_command: None,
+            remote_env: &forms.remote,
+            cwd: &root,
+            env: Vec::new(),
+            capture: true,
+            timeout_ms: None,
+        };
+
+        // A daemon that places env values in the request rewrites them there.
+        let (places_env, _) = remote_env_for_tests(&root, &spec, true);
+        assert_eq!(
+            places_env.get("DATA_DIR").map(String::as_str),
+            Some("${BARGE_WORK_DIR}/data")
+        );
+        assert_eq!(
+            places_env.get("ROOT").map(String::as_str),
+            Some("${BARGE_WORK_DIR}")
+        );
+        assert!(
+            places_env.values().all(|value| !value.contains(&host)),
+            "{places_env:?}"
+        );
+
+        // A daemon that cannot place them runs the shell preamble instead,
+        // selecting the machine's working directory at execution time.
+        let (preamble_env, script) = remote_env_for_tests(&root, &spec, false);
+        assert!(!preamble_env.contains_key("DATA_DIR"), "{preamble_env:?}");
+        assert!(!preamble_env.contains_key("ROOT"), "{preamble_env:?}");
+        for expected in [
+            r#"DATA_DIR="${BARGE_WORK_DIR:-}"'/data'"#,
+            r#"DATA_DIR="$PWD"'/data'"#,
+            r#"ROOT="${BARGE_WORK_DIR:-}""#,
+            r#"ROOT="$PWD""#,
+        ] {
+            assert!(script.contains(expected), "{expected}: {script}");
+        }
+        assert!(!script.contains(&host), "{script}");
     }
 }
