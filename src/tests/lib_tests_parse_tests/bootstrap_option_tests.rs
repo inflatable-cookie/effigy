@@ -34,3 +34,19 @@ fn parse_bootstrap_rejects_unknown_flags() {
     let error = parse(&["bootstrap", "--bogus"]).expect_err("unknown flag");
     assert!(error.to_string().contains("--bogus"), "{error}");
 }
+
+#[test]
+fn parse_bootstrap_ephemeral_combinations() {
+    for argv in [
+        &["bootstrap", "--ephemeral"][..],
+        &["bootstrap", "--ephemeral", "--plan"][..],
+        &[
+            "bootstrap",
+            "https://example.com/app.git",
+            "--seed",
+            "--ephemeral",
+        ][..],
+    ] {
+        assert!(bootstrap_args(parse(argv).expect("parse")).ephemeral);
+    }
+}

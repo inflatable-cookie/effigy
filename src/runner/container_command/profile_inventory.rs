@@ -108,8 +108,8 @@ pub(in crate::runner::container_command) fn list_containers(
         .collect())
 }
 
-pub(in crate::runner::container_command) struct VolumeRow {
-    pub(in crate::runner::container_command) name: String,
+pub(in crate::runner) struct VolumeRow {
+    pub(in crate::runner) name: String,
     pub(in crate::runner::container_command) project: Option<String>,
     pub(in crate::runner::container_command) checkout: Option<String>,
     pub(in crate::runner::container_command) repo_root: Option<String>,
@@ -136,7 +136,7 @@ impl VolumeRow {
 /// Every volume on the backend, with the labels and persist flag ownership is
 /// read from. `nerdctl volume ls` prints no labels, so the names are inspected
 /// once per chunk.
-pub(in crate::runner::container_command) fn list_volumes(
+pub(in crate::runner) fn list_volumes(
     cwd: &Path,
     profile: &str,
 ) -> Result<Vec<VolumeRow>, RunnerError> {

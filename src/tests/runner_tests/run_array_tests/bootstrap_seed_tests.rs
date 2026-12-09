@@ -219,6 +219,7 @@ fn bootstrap_args() -> BootstrapArgs {
         no_start: true,
         seed: true,
         no_seed: false,
+        ephemeral: false,
         plan: false,
         output_json: false,
     }

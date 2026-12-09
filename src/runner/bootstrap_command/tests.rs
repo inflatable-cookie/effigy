@@ -25,6 +25,7 @@ fn bootstrap_args(
         no_start,
         seed: false,
         no_seed: false,
+        ephemeral: false,
         plan,
         output_json,
     }
@@ -475,4 +476,161 @@ fn bootstrap_phase_selection_matrix() {
         phase_selection(true, true, false, true, true),
         (false, false, Some("--no-start"))
     );
+}
+
+#[test]
+fn ephemeral_scope_is_set_before_setup_and_plan_is_read_only() {
+    let _environment = crate::contract_test_support::clean_fixture_environment();
+    let (_fixture, root) = owned_root("bootstrap-ephemeral-");
+    let project = root.join("app");
+    write_project(
+        &project,
+        r#"
+[bootstrap]
+setup = ["check-scope"]
+[tasks.check-scope]
+run = "git config --local --get effigy.runtimeScope > scope.txt"
+"#,
+    );
+    let mut args = bootstrap_args(None, Some(&project), None, true, true, false);
+    args.ephemeral = true;
+    let plan = run_bootstrap_with_cwd(args.clone(), root.clone()).expect("plan");
+    assert!(plan.contains("runtime scope: ephemeral"));
+    assert!(effigy_core::worktree_scope::resolve(&project)
+        .unwrap()
+        .is_none());
+    args.plan = false;
+    run_bootstrap_with_cwd(args, root).expect("bootstrap");
+    assert_eq!(
+        std::fs::read_to_string(project.join("scope.txt"))
+            .unwrap()
+            .trim(),
+        "ephemeral"
+    );
+}
+
+#[test]
+fn collision_decisions_isolate_or_refuse_before_dispatch() {
+    let (_fixture, root) = owned_root("bootstrap-collision-");
+    let project = root.join("app");
+    write_project(&project, "");
+    for detail in [
+        "gateway route `app.test` belongs to /other",
+        "container `db` belongs to /other",
+        "volume `app_db` in project `app`",
+    ] {
+        let error = super::collision::decide(
+            &project,
+            false,
+            false,
+            || Ok(vec![detail.to_owned()]),
+            |_| panic!("non-interactive prompt"),
+        );
+        let message = error.unwrap_err().to_string();
+        assert!(
+            message.contains(detail) && message.contains("--ephemeral"),
+            "{message}"
+        );
+        let error = super::collision::decide(
+            &project,
+            false,
+            true,
+            || Ok(vec![detail.to_owned()]),
+            |_| Ok(false),
+        );
+        assert!(error.is_err());
+        assert!(effigy_core::worktree_scope::resolve(&project)
+            .unwrap()
+            .is_none());
+    }
+    super::collision::decide(
+        &project,
+        false,
+        true,
+        || Ok(vec!["collision".into()]),
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert!(effigy_core::worktree_scope::is_runtime_scoped(&project).unwrap());
+    super::collision::decide(
+        &project,
+        true,
+        true,
+        || panic!("already scoped"),
+        |_| panic!("already scoped"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn linked_worktree_is_already_isolated() {
+    let (_fixture, root) = owned_root("bootstrap-worktree-");
+    let project = root.join("app");
+    write_project(&project, "");
+    let linked = root.join("linked");
+    git(
+        &project,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    super::collision::decide(
+        &linked,
+        true,
+        true,
+        || panic!("already scoped"),
+        |_| panic!("already scoped"),
+    )
+    .unwrap();
+    assert_eq!(
+        effigy_core::worktree_scope::scope_kind(&linked).unwrap(),
+        Some(effigy_core::worktree_scope::ScopeKind::LinkedWorktree)
+    );
+}
+
+#[test]
+fn collision_owner_checks_respect_prior_records_and_checkout_labels() {
+    let (_fixture, root) = owned_root("bootstrap-owner-");
+    let root = root.canonicalize().unwrap();
+    assert!(!super::collision::owner_is_foreign(
+        &root,
+        Some(root.to_str().unwrap()),
+        true
+    ));
+    assert!(!super::collision::owner_is_foreign(&root, None, true));
+    assert!(super::collision::owner_is_foreign(&root, None, false));
+    assert!(super::collision::owner_is_foreign(
+        &root,
+        Some("/another-checkout"),
+        true
+    ));
+}
+
+#[test]
+fn collision_evidence_distinguishes_foreign_routes_and_fresh_volumes() {
+    let (_fixture, root) = owned_root("bootstrap-evidence-");
+    let root = root.canonicalize().unwrap();
+    let own = root.to_str().unwrap();
+    assert!(!super::collision::route_collides(
+        &root, "app.test", "app.test", own
+    ));
+    assert!(super::collision::route_collides(
+        &root, "app.test", "app.test", "/other"
+    ));
+    assert!(!super::collision::route_collides(
+        &root,
+        "app.test",
+        "other.test",
+        "/other"
+    ));
+    assert!(super::collision::volume_collides(
+        "app_db", "app", false, false
+    ));
+    assert!(super::collision::volume_collides(
+        "custom", "app", true, false
+    ));
+    assert!(!super::collision::volume_collides(
+        "app_db", "app", false, true
+    ));
+    assert!(!super::collision::volume_collides(
+        "other_db", "app", false, false
+    ));
 }

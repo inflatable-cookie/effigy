@@ -125,6 +125,35 @@ pub fn resolve(repo_root: &Path) -> io::Result<Option<RuntimeScope>> {
     }
 }
 
+/// Mark a full clone for isolated runtime resources. Existing scopes are unchanged.
+///
+/// # Errors
+/// Returns an error if Git metadata cannot be read or the local config cannot be written.
+pub fn mark_ephemeral_clone(repo_root: &Path) -> io::Result<()> {
+    if resolve(repo_root)?.is_some() {
+        return Ok(());
+    }
+    let root = checkout_root(repo_root);
+    if !root.join(".git").is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "ephemeral mode requires a full Git clone",
+        ));
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["config", "--local", "effigy.runtimeScope", "ephemeral"])
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "git config failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Git metadata belonging to this checkout, never a linked worktree's common
 /// Git directory. Non-Git roots have no Git generation to bind.
 pub fn git_directory(repo_root: &Path) -> io::Result<Option<std::path::PathBuf>> {
