@@ -176,7 +176,7 @@ else: raise AssertionError(args)
 "#;
 
 const BUILDER_PTY_PROOF: &str = r#"
-import errno, hashlib, json, os, pathlib, pty, queue, select, subprocess, sys, threading, time
+import errno, hashlib, json, os, pathlib, pty, queue, re, select, subprocess, sys, threading, time
 binary, root = sys.argv[1:]
 root = pathlib.Path(root).resolve()
 state = root / 'adapter'
@@ -252,7 +252,8 @@ def run(mode):
         if mode == 'success':
             assert code == 0, text
             assert text.count('ARTIFACT-BUILD-STDOUT-LIVE') == 1 and text.count('ARTIFACT-BUILD-STDERR-LIVE') == 1, text
-            assert 'Building Linux effigy fixture' in text and 'finished (' in text, text
+            # The duration is styled on a colour terminal, so allow its SGR codes.
+            assert 'Building Linux effigy fixture' in text and re.search(r'finished (\x1b\[[0-9;]*m)?\(', text), text
             assert (state / 'transfers').read_text().splitlines() == ['effigy', 'effigy.receipt', 'effigy.active-version'], text
             receipt = dict(line.split('=',1) for line in (artifacts / (name+'.receipt')).read_text().splitlines())
             assert receipt['source_closure_sha256'] and len(receipt['source_closure_sha256']) == 64
