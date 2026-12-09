@@ -1189,10 +1189,12 @@ fn detection_text(command: &str) -> String {
     let tokens = shell_tokens(command);
     if tokens.first().map(String::as_str) == Some("env") {
         if let Some(index) = tokens.iter().position(|token| token == "sh") {
-            if tokens.get(index + 1).map(String::as_str) == Some("-c") {
-                if let Some(body) = tokens.get(index + 2) {
-                    return body.clone();
-                }
+            // Only a command that is nothing but the wrapper unwraps. A wrapper
+            // that opens a chain (`env … sh -c 'x' && cd …`) keeps the whole
+            // command, so the chained segments stay visible to detection.
+            if tokens.get(index + 1).map(String::as_str) == Some("-c") && tokens.len() == index + 3
+            {
+                return tokens[index + 2].clone();
             }
         }
     }
@@ -1713,6 +1715,29 @@ mod tests {
             detection_text("cd /repo/sub && bun test"),
             "cd /repo/sub && bun test"
         );
+    }
+
+    #[test]
+    fn remote_task_prepare_keeps_commands_chained_after_an_env_wrapper() {
+        let dir = tempfile::tempdir().expect("checkout");
+        let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+        let root = root_dir.as_path();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("nested target");
+        std::fs::write(sub.join("bun.lock"), "").expect("bun.lock");
+
+        // The leading `env … sh -c` is one segment of a longer chain, not the
+        // whole command, so the `cd` after it must still be detected.
+        let command = format!(
+            "env FOO=1 sh -c 'printf ok' && cd {} && bun test",
+            sub.display()
+        );
+        assert_eq!(detection_text(&command), command);
+        let prepare = prepare_command(root, root, &command)
+            .expect("prepare")
+            .expect("nested lockfile is prepared");
+        let script = prepare.last().expect("prepare script");
+        assert!(script.contains("bun install --frozen-lockfile"), "{script}");
     }
 
     #[test]
