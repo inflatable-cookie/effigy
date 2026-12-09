@@ -37,31 +37,72 @@ pub fn render_step_command(command: &str, context: RunSpecContext<'_>) -> String
     )
 }
 
+/// The shell variable a placed command's `{repo}` and `{project}` name: the
+/// directory the remote task starts in. Captured once at the top of the script,
+/// because a `cd` inside the task moves `$PWD` but not the task's root.
+const TASK_ROOT_VAR: &str = "EFFIGY_TASK_ROOT";
+/// The braced expansion of `TASK_ROOT_VAR`. Braces keep a following letter from
+/// extending the name, as in `{repo}_dir`.
+const TASK_ROOT_EXPR: &str = "${EFFIGY_TASK_ROOT}";
+
+/// The suite-planning form: `{project}` and `{repo}` become the machine's
+/// `"${PWD}"`. Suites keep this form, so their rendered text does not change.
 pub fn render_remote_step_command(command: &str, context: RunSpecContext<'_>) -> String {
     let args_rendered = render_template_args(context.args_raw);
-    render_remote_template(command, context.bundle_root, &args_rendered)
+    render_remote_body(command, context.bundle_root, &args_rendered, "${PWD}")
 }
 
 /// Renders a command template for a remote placement. `{project}` and `{repo}`
-/// become `"${PWD}"`, quoted for the shell context they appear in, so no host
-/// path reaches the machine.
+/// become the task's starting directory, quoted for the shell context they
+/// appear in, so no host path reaches the machine.
 pub fn render_remote_template(
     command: &str,
     bundle_root: Option<&Path>,
     args_rendered: &str,
 ) -> String {
-    let rendered = replace_remote_project_tokens(command).replace("{args}", args_rendered);
-    render_bundle_template_tokens(&rendered, bundle_root)
+    with_task_root(render_remote_body(
+        command,
+        bundle_root,
+        args_rendered,
+        TASK_ROOT_EXPR,
+    ))
 }
 
 /// Renders one task command for a remote placement: the body as
-/// `render_remote_step_command` does, and the task's own environment wrapped
-/// with the same remote expansion, so neither carries a host path.
+/// `render_remote_template` does, and the task's own environment wrapped with the
+/// same expansion, so neither carries a host path.
 pub fn render_remote_task_command(command: &str, context: RunSpecContext<'_>) -> String {
-    let rendered = render_remote_step_command(command, context);
+    let args_rendered = render_template_args(context.args_raw);
+    let body = render_remote_body(command, context.bundle_root, &args_rendered, TASK_ROOT_EXPR);
     let mut env = context.task_env.clone();
     effigy_core::host_alias::resolve_env(&mut env, context.host_env_aliases);
-    wrap_remote_command_with_task_env(rendered, &env, &BTreeMap::new())
+    with_task_root(wrap_remote_env(
+        body,
+        &env,
+        &BTreeMap::new(),
+        TASK_ROOT_EXPR,
+    ))
+}
+
+fn render_remote_body(
+    command: &str,
+    bundle_root: Option<&Path>,
+    args_rendered: &str,
+    root_expr: &str,
+) -> String {
+    let rendered =
+        replace_remote_project_tokens(command, root_expr).replace("{args}", args_rendered);
+    render_bundle_template_tokens(&rendered, bundle_root)
+}
+
+/// Captures the task's starting directory before the script runs. Exported, so
+/// a nested `sh -c` (the env wrapper's) inherits it. A body without a placeholder
+/// gets no preamble, and its text stays exactly as it was.
+fn with_task_root(rendered: String) -> String {
+    if !rendered.contains(TASK_ROOT_EXPR) {
+        return rendered;
+    }
+    format!("{TASK_ROOT_VAR}=\"$PWD\"\nexport {TASK_ROOT_VAR}\n{rendered}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,7 +112,10 @@ enum ShellQuoteContext {
     DoubleQuoted,
 }
 
-fn replace_remote_project_tokens(command: &str) -> String {
+/// Replaces `{project}` and `{repo}` with `root_expr`, quoted for each shell
+/// context: `"…"` unquoted, bare inside double quotes, and closed and reopened
+/// around it inside single quotes.
+fn replace_remote_project_tokens(command: &str, root_expr: &str) -> String {
     let mut out = String::with_capacity(command.len());
     let mut quote = ShellQuoteContext::Unquoted;
     let mut escaped = false;
@@ -86,9 +130,11 @@ fn replace_remote_project_tokens(command: &str) -> String {
                 .or_else(|| rest.strip_prefix("{repo}").map(|_| "{repo}"))
             {
                 match quote {
-                    ShellQuoteContext::Unquoted => out.push_str("\"${PWD}\""),
-                    ShellQuoteContext::DoubleQuoted => out.push_str("${PWD}"),
-                    ShellQuoteContext::SingleQuoted => out.push_str("'\"${PWD}\"'"),
+                    ShellQuoteContext::Unquoted => out.push_str(&format!("\"{root_expr}\"")),
+                    ShellQuoteContext::DoubleQuoted => out.push_str(root_expr),
+                    ShellQuoteContext::SingleQuoted => {
+                        out.push_str(&format!("'\"{root_expr}\"'"));
+                    }
                 }
                 index += token.len();
                 continue;
@@ -235,12 +281,21 @@ pub fn wrap_remote_command_with_task_env(
     step_env: &BTreeMap<String, String>,
     suite_env: &BTreeMap<String, String>,
 ) -> String {
+    wrap_remote_env(command, step_env, suite_env, "$PWD")
+}
+
+fn wrap_remote_env(
+    command: String,
+    step_env: &BTreeMap<String, String>,
+    suite_env: &BTreeMap<String, String>,
+    root_expr: &str,
+) -> String {
     let env_args = step_env
         .iter()
         .filter(|(key, value)| suite_env.get(*key) != Some(*value))
         .map(|(key, value)| {
             let prefix = shell_quote(&format!("{key}="));
-            let expr = shell_expr_with_remote_env_tokens(value);
+            let expr = shell_expr_with_remote_env_tokens(value, root_expr);
             format!("{prefix}{expr}")
         })
         .collect::<Vec<String>>();
@@ -257,7 +312,7 @@ const REMOTE_PLACE_VARS: [&str; 4] = [
     "BARGE_SHARED_CACHE_DIR",
 ];
 
-fn shell_expr_with_remote_env_tokens(raw: &str) -> String {
+fn shell_expr_with_remote_env_tokens(raw: &str, root_expr: &str) -> String {
     if raw.is_empty() {
         return "''".to_owned();
     }
@@ -274,7 +329,7 @@ fn shell_expr_with_remote_env_tokens(raw: &str) -> String {
             if index > literal_start {
                 parts.push(shell_quote(&raw[literal_start..index]));
             }
-            parts.push("\"$PWD\"".to_owned());
+            parts.push(format!("\"{root_expr}\""));
             index += token.len();
             literal_start = index;
             continue;
@@ -360,8 +415,8 @@ mod tests {
 
     use super::{
         render_builtin_task_reference_invocation, render_command_template,
-        render_remote_step_command, render_remote_task_command, render_rhai_step_invocation,
-        wrap_remote_command_with_task_env,
+        render_remote_step_command, render_remote_task_command, render_remote_template,
+        render_rhai_step_invocation, wrap_remote_command_with_task_env,
     };
     use crate::RunSpecContext;
 
@@ -391,7 +446,7 @@ mod tests {
         };
 
         let remote = render_remote_task_command(r#"cd {repo} && printf '%s\n' "$ROOT""#, ctx);
-        assert!(remote.contains(r#"cd "${PWD}""#), "{remote}");
+        assert!(remote.contains(r#"cd "${EFFIGY_TASK_ROOT}""#), "{remote}");
         assert!(!remote.contains("/host/checkout"), "{remote}");
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -520,6 +575,64 @@ mod tests {
 
         assert!(rendered.contains("/usr/local/bin/effigy"));
         assert!(rendered.contains("script run --file"));
+    }
+
+    #[test]
+    fn remote_root_names_the_task_start_after_a_preceding_cd_and_in_each_quote_context() {
+        let env = BTreeMap::from([("ROOT".to_owned(), "{repo}/data".to_owned())]);
+        let env_profiles = BTreeMap::<String, ManifestEnvEntry>::new();
+        let catalogs = Vec::new();
+        let args = Vec::new();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let work_dir = dir.path().canonicalize().expect("canonicalize work dir");
+        std::fs::create_dir_all(work_dir.join("sub")).expect("sub dir");
+        let host = Path::new("/host/checkout/apps/farmyard");
+        let ctx = RunSpecContext {
+            task_name: "farmyard/check",
+            task_env: &env,
+            task_env_file: None,
+            env_profiles: &env_profiles,
+            args_rendered: "",
+            args_raw: &args,
+            repo_root: host,
+            bundle_root: None,
+            catalogs: &catalogs,
+            task_scope_cwd: host,
+            invocation_cwd: host,
+            runtime_env_schema_override: None,
+            host_env_aliases: &[],
+            depth: 0,
+            resolver: &|_, _, _| unreachable!("resolver"),
+        };
+        let root = work_dir.display().to_string();
+        let run = |script: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", script])
+                .current_dir(&work_dir)
+                .output()
+                .expect("run remote script");
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // A sequence step: `cd sub` moves `$PWD`, but `{repo}` still names the
+        // task's start in every quoting context.
+        let step = render_remote_template(
+            "cd sub && cd {repo} && printf '%s|%s|%s|%s\\n' '{repo}' \"{repo}\" {repo}/x \"{repo}_y\"",
+            None,
+            "",
+        );
+        assert!(!step.contains("/host/checkout"), "{step}");
+        assert_eq!(run(&step), format!("{root}|{root}|{root}/x|{root}_y\n"));
+
+        // A task: the body after a preceding `cd`, and the env that the wrapper
+        // exports to it, both name the task's start.
+        let task = render_remote_task_command(
+            "cd sub && cd {repo} && printf '%s|%s\\n' \"$ROOT\" {repo}",
+            ctx,
+        );
+        assert!(!task.contains("/host/checkout"), "{task}");
+        assert_eq!(run(&task), format!("{root}/data|{root}\n"));
     }
 
     #[test]

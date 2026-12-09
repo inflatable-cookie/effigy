@@ -19,7 +19,7 @@ use std::path::PathBuf;
 pub(in crate::runner) struct TaskCommand {
     pub(in crate::runner) command: String,
     /// The same run rendered for a remote Barge placement: `{repo}` and
-    /// `{project}` expand to `"${PWD}"`, so no host path is sent. `None` for a
+    /// `{project}` expand to `"${EFFIGY_TASK_ROOT}"`, so no host path is sent. `None` for a
     /// `task:` reference or a sequence, which have no single shell command.
     pub(in crate::runner) remote_command: Option<String>,
     /// Every env key the rendered command delivers itself, so a secret of the
@@ -119,7 +119,7 @@ pub(in crate::runner) fn build_task_command(
         .as_ref()
         .map(|source| source.source_root.as_path());
     // Barge may place this command on another machine, where `{repo}` is not
-    // this checkout's path. The remote form renders `{repo}` as `"${PWD}"`; the
+    // this checkout's path. The remote form renders `{repo}` as `"${EFFIGY_TASK_ROOT}"`; the
     // local form stays for local runs and labels.
     let remote_command = match run_spec {
         ManifestManagedRun::Command(raw) if !raw.starts_with("task:") => Some(
@@ -432,7 +432,7 @@ env = { ROOT = "{repo}/data" }
         let remote = built
             .remote_command
             .expect("a shell task has a remote form");
-        assert!(remote.contains(r#"cd "${PWD}""#), "{remote}");
+        assert!(remote.contains(r#"cd "${EFFIGY_TASK_ROOT}""#), "{remote}");
         assert!(remote.contains("host-rust-runner.ts"), "{remote}");
         assert!(!remote.contains(&host), "no host path in {remote}");
         assert!(!remote.contains(&root.display().to_string()), "{remote}");

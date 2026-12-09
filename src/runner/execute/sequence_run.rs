@@ -1137,7 +1137,7 @@ fn nested_exit(output: String, capture: bool) -> Result<StepExit, RunnerError> {
 enum StepAction {
     Command {
         command: String,
-        /// The same step rendered for a remote placement: `{repo}` is `"${PWD}"`.
+        /// The same step rendered for a remote placement: `{repo}` is `"${EFFIGY_TASK_ROOT}"`.
         remote_command: String,
     },
     Task(Box<ResolvedTask>),
@@ -1165,7 +1165,7 @@ fn gates_startup(action: &StepAction, position: usize, total: usize) -> bool {
 }
 
 /// A shell step in its local form, with the remote-placement form of the same
-/// template beside it. `{repo}` in the remote form is the machine's `"${PWD}"`.
+/// template beside it. `{repo}` in the remote form is the machine's `"${EFFIGY_TASK_ROOT}"`.
 fn shell_step(
     template: &str,
     local: String,
@@ -1907,7 +1907,7 @@ run = ["cd {repo} && printf '%s\n' ready", { run = "cd {repo} && printf '%s\n' s
             };
             assert!(command.contains(&host), "{command}");
             assert!(
-                remote_command.contains(r#"cd "${PWD}""#),
+                remote_command.contains(r#"cd "${EFFIGY_TASK_ROOT}""#),
                 "{remote_command}"
             );
             assert!(!remote_command.contains(&host), "{remote_command}");

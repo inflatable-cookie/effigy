@@ -572,12 +572,11 @@ fn request_source(
         env_places_marker.as_deref(),
         false,
     );
-    request.prepare = prepare_command_with_preamble(
-        checkout,
-        command.cwd,
-        remote_script(command),
-        &prepare_preamble,
-    )?;
+    // Preparation reads targets from the local command: its literal paths map
+    // to the same checkout the machine holds. The remote form names its root by
+    // a variable, which target detection cannot resolve.
+    request.prepare =
+        prepare_command_with_preamble(checkout, command.cwd, command.command, &prepare_preamble)?;
     if !source.dirty {
         return Ok(None);
     }
@@ -834,7 +833,7 @@ fn env_assignment(
 }
 
 /// The shell text a remote machine runs: the placement form when the run has
-/// one, so `{repo}` is the machine's own `"${PWD}"` rather than this host's path.
+/// one, so `{repo}` is the machine's own `"${EFFIGY_TASK_ROOT}"` rather than this host's path.
 fn remote_script<'a>(command: &PlainCommand<'a>) -> &'a str {
     command.remote_command.unwrap_or(command.command)
 }
@@ -1607,7 +1606,10 @@ mod tests {
         std::fs::create_dir_all(&cwd).expect("nested catalog");
 
         let host_command = format!("cd {} && bun test", cwd.display());
-        let remote = r#"cd "${PWD}" && bun test"#;
+        let remote = concat!(
+            "EFFIGY_TASK_ROOT=\"$PWD\"\nexport EFFIGY_TASK_ROOT\n",
+            "cd \"${EFFIGY_TASK_ROOT}\" && bun test"
+        );
         let mut spec = command(&host_command, &cwd);
         spec.remote_command = Some(remote);
 
@@ -1634,24 +1636,52 @@ mod tests {
     }
 
     #[test]
-    fn remote_task_placement_form_falls_back_to_cwd_for_lockfile_detection() {
+    fn remote_task_prepare_detects_nested_js_and_rust_targets_from_the_local_command() {
         let dir = tempfile::tempdir().expect("checkout");
         let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
         let root = root_dir.as_path();
-        let cwd = root.join("apps/farmyard");
-        std::fs::create_dir_all(&cwd).expect("nested catalog");
-        std::fs::write(cwd.join("bun.lock"), "").expect("bun.lock");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).expect("nested target");
+        std::fs::write(sub.join("bun.lock"), "").expect("bun.lock");
+        std::fs::write(sub.join("Cargo.toml"), "[package]\nname = \"sub\"\n").expect("manifest");
+        std::fs::write(sub.join("Cargo.lock"), "").expect("Cargo.lock");
 
-        // `"${PWD}"` names no literal directory, so no target is resolved from it
-        // and detection falls back to the task's own working directory.
-        let remote = r#"cd "${PWD}" && bun test"#;
-        assert!(command_target_dirs(root, &cwd, remote).is_empty());
-        let prepare = prepare_command(root, &cwd, remote)
-            .expect("prepare")
-            .expect("bun lockfile in cwd");
+        // Only `sub` holds the lockfile and manifest, and the task starts at the
+        // checkout root, so both targets must come from the command's own paths.
+        let local = format!(
+            "cd {dir} && bun test && cargo test --manifest-path {dir}/Cargo.toml",
+            dir = sub.display()
+        );
+        let remote = concat!(
+            "EFFIGY_TASK_ROOT=\"$PWD\"\nexport EFFIGY_TASK_ROOT\n",
+            "cd \"${EFFIGY_TASK_ROOT}\"/sub && bun test && ",
+            "cargo test --manifest-path \"${EFFIGY_TASK_ROOT}\"/sub/Cargo.toml"
+        );
+        let mut spec = command(&local, root);
+        spec.remote_command = Some(remote);
+        let mut request = placement_request(
+            "linux-x86_64",
+            &spec,
+            RunOwner::Checkout(root.to_path_buf()),
+        )
+        .expect("request");
+        let source = GitSource {
+            repo: "git@example.com:org/repo.git".to_owned(),
+            base: "a".repeat(40),
+            tree: "b".repeat(40),
+            dirty: false,
+        };
+        request_source(&mut request, &source, root, &spec).expect("request source");
+
+        let prepare = request.prepare.as_ref().expect("prepare present");
         let script = prepare.last().expect("prepare script");
-        assert!(script.contains("apps/farmyard"), "{script}");
         assert!(script.contains("bun install --frozen-lockfile"), "{script}");
+        assert!(
+            script.contains("cargo fetch --locked --manifest-path"),
+            "{script}"
+        );
+        assert!(script.contains("sub/Cargo.toml"), "{script}");
+        assert!(!script.contains(&root.display().to_string()), "{script}");
     }
 
     #[test]
