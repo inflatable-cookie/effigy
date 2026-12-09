@@ -80,6 +80,12 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
             let manifest = load_task_manifest(manifest_path)
                 .map_err(|error| BootstrapError::task_invocation(error.to_string()))?;
             let checkout = manifest_path.parent().unwrap_or(manifest_path);
+            let missing = prerequisites::collect_checkout(checkout, &manifest);
+            if !missing.is_empty() {
+                return Err(BootstrapError::task_invocation(prerequisites::render(
+                    &missing,
+                )));
+            }
             collision::decide(
                 checkout,
                 args.ephemeral,
@@ -87,12 +93,6 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
                 || collision::collisions(checkout, &manifest),
                 collision::prompt,
             )?;
-            let missing = prerequisites::collect_checkout(checkout, &manifest);
-            if !missing.is_empty() {
-                return Err(BootstrapError::task_invocation(prerequisites::render(
-                    &missing,
-                )));
-            }
             Ok::<_, BootstrapError>(manifest.bootstrap)
         },
         |repo_root, selector, phase| {
