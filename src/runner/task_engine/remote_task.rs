@@ -436,6 +436,14 @@ fn host_run(
 /// The refusal for a placement that does not run on this host, or `None` when
 /// this host natively satisfies it.
 fn host_refusal(placement: &Placement, command: &str, note: Option<&str>) -> Option<RunnerError> {
+    // The checkout could not be staged for a remote target, and this host cannot run
+    // it either. The staging refusal is the cause. Barge's own refusal is left out:
+    // for a host mismatch it reads as an unexplained denial.
+    if let (Placement::Refused { .. }, Some(note)) = (placement, note) {
+        return Some(RunnerError::task_invocation(format!(
+            "`{command}` could not stage source for the remote Barge target: {note} (this host does not match the requested platform)"
+        )));
+    }
     let detail = match placement {
         Placement::Host => return None,
         Placement::Container { .. } => {
@@ -2402,8 +2410,46 @@ mod tests {
         )
         .expect("a refused placement is refused");
         let text = refused.to_string();
-        assert!(text.contains("no target matches"), "{text}");
+        assert!(text.contains("could not stage source"), "{text}");
         assert!(text.contains("the checkout cannot be sent"), "{text}");
+        assert!(!text.contains("no target matches"), "{text}");
+
+        let unnoted = host_refusal(
+            &Placement::Refused {
+                why: "no target matches".to_owned(),
+            },
+            command,
+            None,
+        )
+        .expect("an unnoted refused placement is refused");
+        assert!(unnoted.to_string().contains("no target matches"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_task_staging_refusal_is_the_cause_when_this_host_cannot_run_the_target() {
+        let dir = tempfile::tempdir().expect("fixtures");
+        let app = plain_checkout(dir.path());
+        // A tracked link that escapes the checkout cannot be staged for a remote target.
+        std::os::unix::fs::symlink("../../outside", app.join("escape")).expect("link");
+        git_fixture(&app, &["add", "escape"]);
+        git_fixture(&app, &["commit", "-q", "-m", "escape"]);
+        let reason = preflight(&app, &app).expect_err("an escaping link cannot be staged");
+        let refused = host_refusal(
+            &Placement::Refused {
+                why: "denied: no matching platform".to_owned(),
+            },
+            "daemon:check",
+            Some(&reason),
+        )
+        .expect("this host cannot run the target");
+        let text = refused.to_string();
+        assert!(
+            text.contains("`daemon:check` could not stage source for the remote Barge target: "),
+            "{text}"
+        );
+        assert!(text.contains("points outside the checkout"), "{text}");
+        assert!(!text.contains("denied"), "{text}");
     }
 
     #[test]
@@ -2439,6 +2485,30 @@ mod tests {
         std::os::unix::fs::symlink(app.join("README"), app.join("link.txt")).expect("link");
         assert_eq!(
             preflight(&app, &app).expect("ships"),
+            Requirements {
+                cwd: None,
+                submodules: None
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_task_preflight_ships_a_tracked_in_repo_symlink_as_a_link() {
+        let dir = tempfile::tempdir().expect("fixtures");
+        let app = plain_checkout(dir.path());
+        std::fs::create_dir_all(app.join(".agents/skills/impeccable")).expect("target");
+        std::fs::write(app.join(".agents/skills/impeccable/SKILL.md"), "skill\n").expect("file");
+        std::fs::create_dir_all(app.join(".claude/skills")).expect("link dir");
+        std::os::unix::fs::symlink(
+            "../../.agents/skills/impeccable",
+            app.join(".claude/skills/impeccable"),
+        )
+        .expect("link");
+        git_fixture(&app, &["add", "."]);
+        git_fixture(&app, &["commit", "-q", "-m", "skills"]);
+        assert_eq!(
+            preflight(&app, &app).expect("an in-repo link ships"),
             Requirements {
                 cwd: None,
                 submodules: None

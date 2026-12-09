@@ -208,6 +208,26 @@ fn closure_tree_of(
             entries.push_str(&format!("{mode} {object}\t{path}\0"));
         }
     }
+    // A link is stored as Git stores one: a `120000` blob holding its target text.
+    // The target is hashed as bytes, never read from what it names.
+    for (path, target) in &source.symlinks {
+        if path.contains('\n') {
+            return Err(RunnerError::task_invocation(format!(
+                "source path `{path}` contains a newline and cannot enter the remote tree"
+            )));
+        }
+        let hashed = checked(
+            git_with_input(
+                checkout,
+                Some(&index),
+                &["hash-object", "-w", "--no-filters", "--stdin"],
+                target.as_bytes(),
+            )?,
+            "hash a source symlink",
+        )?;
+        let object = String::from_utf8_lossy(&hashed.stdout).trim().to_owned();
+        entries.push_str(&format!("120000 {object}\t{path}\0"));
+    }
     for (path, commit) in &source.submodules {
         entries.push_str(&format!("160000 {commit}\t{path}\0"));
     }
