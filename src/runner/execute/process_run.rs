@@ -28,11 +28,16 @@ pub(super) fn run_task_process(
         )
     }));
     let env = env.into_iter().collect::<Vec<_>>();
+    // A sequence step's raw `{repo}`/`{project}` values reach a nested task the
+    // same way its expanded environment does: through the spawn scope. A remote
+    // placement expands them on the machine instead of sending a host path.
+    let remote_env = crate::runner::task_engine::spawn_remote_env();
     let exit = run_plain(
         run,
         PlainCommand {
             command: context.command(),
             remote_command: context.remote_command(),
+            remote_env: &remote_env,
             cwd: context.repo_for_task(),
             env,
             capture: output_json,

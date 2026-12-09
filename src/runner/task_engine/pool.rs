@@ -287,12 +287,13 @@ fn start(group: &TaskRun, index: usize, member: PoolMember) -> Result<Launch, Ru
         .collect::<Vec<_>>();
     let started = Instant::now();
     let process = {
-        let _scope = SpawnScope::enter(&member.env, Some(&secrets), true, member.timeout_ms);
+        let _scope = SpawnScope::enter(&member.env, Some(&secrets), &[], true, member.timeout_ms);
         let effigy_child = member.effigy_argv.is_some();
         Running::start(
             &mut run,
             PlainCommand {
                 remote_command: None,
+                remote_env: &[],
                 command: &member.command,
                 cwd: &member.cwd,
                 env: member.overrides,

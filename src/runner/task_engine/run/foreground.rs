@@ -485,6 +485,7 @@ mod tests {
             &mut run,
             PlainCommand {
                 remote_command: None,
+                remote_env: &[],
                 command: "sleep 60",
                 cwd: root.path(),
                 env: Vec::new(),
@@ -557,6 +558,7 @@ mod tests {
             &mut run,
             PlainCommand {
                 remote_command: None,
+                remote_env: &[],
                 command: "touch must-not-exist",
                 cwd: root.path(),
                 env: Vec::new(),
@@ -813,6 +815,7 @@ mod tests {
                 &mut run,
                 PlainCommand {
                     remote_command: None,
+                    remote_env: &[],
                     command: "printf same",
                     cwd: root.path(),
                     env: Vec::new(),

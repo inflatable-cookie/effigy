@@ -658,7 +658,7 @@ fn a_deadline_that_expires_before_registration_still_stops_the_session() {
     let fixture = fixture();
     let mut task_run = begin(&fixture.root, "remote:pre-registration");
     let dir = fixture.model.dir.clone();
-    let _scope = super::super::SpawnScope::enter(&BTreeMap::new(), None, true, Some(2000));
+    let _scope = super::super::SpawnScope::enter(&BTreeMap::new(), None, &[], true, Some(2000));
     TEST_LAUNCH_GRACE.with(|grace| grace.set(Some(Duration::from_secs(30))));
     let published = Arc::new(Mutex::new(None));
     TEST_RUN_DEADLINE.with(|slot| *slot.borrow_mut() = Some(published.clone()));
@@ -1663,12 +1663,14 @@ fn nested_remote_deadlines_take_the_minimum_and_settle_the_registered_session() 
         let _parent = super::super::SpawnScope::enter(
             &BTreeMap::from([("SCOPED".into(), "inherited".into())]),
             None,
+            &[],
             true,
             Some(parent),
         );
         let inherited = super::super::SpawnScope::capture();
         let _boundary = super::super::SpawnScope::inherit(&inherited);
-        let _child = super::super::SpawnScope::enter(&BTreeMap::new(), None, true, Some(child));
+        let _child =
+            super::super::SpawnScope::enter(&BTreeMap::new(), None, &[], true, Some(child));
         let command = task(
             &fixture.root,
             "printf %s \"$SCOPED\"; while [ ! -f \"$MODEL_STOP\" ]; do sleep 0.02; done; exit 143",
