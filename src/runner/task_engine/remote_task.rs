@@ -437,11 +437,11 @@ fn host_run(
 /// this host natively satisfies it.
 fn host_refusal(placement: &Placement, command: &str, note: Option<&str>) -> Option<RunnerError> {
     // The checkout could not be staged for a remote target, and this host cannot run
-    // it either. The staging refusal is the cause. Barge's own refusal is left out:
-    // for a host mismatch it reads as an unexplained denial.
+    // it either. The staging refusal is the cause, after the contract phrase. Barge's
+    // own refusal is left out: for a host mismatch it reads as an unexplained denial.
     if let (Placement::Refused { .. }, Some(note)) = (placement, note) {
         return Some(RunnerError::task_invocation(format!(
-            "`{command}` could not stage source for the remote Barge target: {note} (this host does not match the requested platform)"
+            "`{command}` cannot run on this host or a Barge target: could not stage source for the remote Barge target: {note} (this host does not match the requested platform)"
         )));
     }
     let detail = match placement {
@@ -2445,7 +2445,7 @@ mod tests {
         .expect("this host cannot run the target");
         let text = refused.to_string();
         assert!(
-            text.contains("`daemon:check` could not stage source for the remote Barge target: "),
+            text.contains("`daemon:check` cannot run on this host or a Barge target: could not stage source for the remote Barge target: "),
             "{text}"
         );
         assert!(text.contains("points outside the checkout"), "{text}");

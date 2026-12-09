@@ -794,8 +794,7 @@ fn workspace_command_remote_source_refuses_an_out_of_repo_symlink_and_names_it()
     git(repo.path(), &["commit", "--quiet", "-m", "escape"]);
 
     let error = git_source_for_remote_task(repo.path())
-        .err()
-        .expect("an out-of-repo link is refused")
+        .expect_err("an out-of-repo link is refused")
         .to_string();
     assert!(error.contains("points outside the checkout"), "{error}");
 }

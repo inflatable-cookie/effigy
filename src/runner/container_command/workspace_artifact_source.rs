@@ -21,7 +21,7 @@
 //! checkout ships as a Git link (effigy#1261). The release Linux artifact closure
 //! stays tracked-only and refuses every link.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use effigy_containers::artifact_source::{
@@ -705,6 +705,15 @@ fn workspace_closure(caller: &Path, closure: ClosureMode) -> Result<WorkspaceClo
     let mut submodules = BTreeMap::new();
     let mut symlinks = BTreeMap::new();
     let mut bytes_total = 0u64;
+    // Every tracked link, known before any is validated, so a target can be checked
+    // against links that come later in Git's path order (effigy#1261).
+    let tracked_links: BTreeSet<String> = raw
+        .split('\0')
+        .filter_map(|record| {
+            let (meta, relative) = record.split_once('\t')?;
+            (meta.split(' ').next() == Some("120000")).then(|| relative.to_owned())
+        })
+        .collect();
     for record in raw.split('\0').filter(|record| !record.is_empty()) {
         let (meta, relative) = record.split_once('\t').ok_or_else(|| {
             refusal(format!(
@@ -748,7 +757,7 @@ fn workspace_closure(caller: &Path, closure: ClosureMode) -> Result<WorkspaceClo
                     path.display()
                 )));
             }
-            let target = in_repo_link_target(&relative, &path)?;
+            let target = in_repo_link_target(&relative, &path, &tracked_links)?;
             bytes_total += target.len() as u64;
             working_tree_cap(bytes_total)?;
             symlinks.insert(relative, target);
@@ -875,7 +884,11 @@ fn working_tree_cap(bytes: u64) -> Result<(), RunnerError> {
 /// newline, and must lexically resolve from the link's own directory to a path
 /// that stays inside the checkout and is not a private, Git or secret path. A
 /// link that fails any rule is refused with its cause.
-fn in_repo_link_target(relative: &str, path: &Path) -> Result<String, RunnerError> {
+fn in_repo_link_target(
+    relative: &str,
+    path: &Path,
+    tracked_links: &BTreeSet<String>,
+) -> Result<String, RunnerError> {
     let refuse = |why: &str| {
         refusal(format!(
             "tracked symlink `{}` {why}; it is not staged",
@@ -898,17 +911,28 @@ fn in_repo_link_target(relative: &str, path: &Path) -> Result<String, RunnerErro
         return Err(refuse("points at an absolute path"));
     }
     // Resolve from the link's own directory. `..` may never climb above the root.
+    // Once the walk has passed a tracked link, the remote kernel climbs through that
+    // link's target rather than the lexical path, so no later `..` is trusted.
     let mut resolved: Vec<&str> = relative.split('/').collect();
     resolved.pop();
+    let mut through_link = false;
     for component in target.split('/') {
         match component {
             "" | "." => {}
+            ".." if through_link => {
+                return Err(refuse("climbs back up through another tracked symlink"));
+            }
             ".." => {
                 if resolved.pop().is_none() {
                     return Err(refuse("points outside the checkout"));
                 }
             }
-            name => resolved.push(name),
+            name => {
+                resolved.push(name);
+                if tracked_links.contains(&resolved.join("/")) {
+                    through_link = true;
+                }
+            }
         }
     }
     if untracked_path_excluded(&resolved.join("/")) {
@@ -1679,6 +1703,31 @@ mod working_tree_tests {
                 "`{link}` -> `{target}`: {error}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_source_refuses_a_link_that_climbs_back_up_through_another_tracked_link() {
+        // `d` is a tracked, in-repo link to the root, so `d/../outside` names a path
+        // outside the checkout to the remote kernel, though it looks in-repo lexically.
+        let repo = checkout();
+        tracked_link(repo.path(), "d", ".");
+        tracked_link(repo.path(), "escape", "d/../outside");
+        let error = working_tree_source(repo.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("symlink")
+                && error.contains("climbs back up through another tracked symlink"),
+            "{error}"
+        );
+
+        // A forward walk through a tracked link is still in-repo and ships.
+        let repo = checkout();
+        std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+        std::fs::write(repo.path().join("sub/inner.txt"), "in\n").unwrap();
+        tracked_link(repo.path(), "d", "sub");
+        tracked_link(repo.path(), "reach", "d/inner.txt");
+        let source = working_tree_source(repo.path()).unwrap();
+        assert!(source.symlinks.iter().any(|(path, _)| path == "reach"));
     }
 
     #[cfg(unix)]
