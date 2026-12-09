@@ -3145,9 +3145,14 @@ records; the guest reads them and never regenerates them.
   sits inside the publication's reservation. `EFFIGY_WORKSPACE_EFFIGY_ARTIFACT_SOURCE`
   defaults to `auto`, and the host's provenance decides what `auto` may use:
   - A development host is an `install:local` activation (`<checkout>/.local-install/bin/effigy`)
-    or a checkout's own `target/{debug,release}` build. `auto` builds that
-    checkout's artifact with the producer once, when the artifact is missing or
-    stale. Current means the file, its active version, its target receipt and
+    or a checkout's own `target/{debug,release}` build. Prepare first checks
+    `guest/<triple>/effigy` beside the host binary. A matching active version,
+    target receipt and SHA-256 allow immediate reuse without a lock or checkout
+    discovery; publication verifies those facts again. `install:local` builds
+    and activates these guests alongside the host, and `install:local:linux`
+    adds selected guests independently. Missing or invalid guests fall back to
+    the checkout producer. `auto` builds that checkout's artifact once when the
+    artifact is missing or stale. Current means the file, its active version, its target receipt and
     the host's install identity all match, so a same-version incremental rebuild
     makes the artifact stale. Concurrent preparations share one producer run
     through a per-target lock; a waiter reuses the output the first run produced,
@@ -3162,10 +3167,11 @@ records; the guest reads them and never regenerates them.
   - `local` names a checkout explicitly and builds there, reusing a current
     artifact. `download` takes the release asset on a release host and refuses on
     a development host, whose release would not be its artifact. A `+local.`
-    host with no provable checkout refuses under `auto` and `download`.
+    host with no provable checkout can reuse a verified co-located guest under
+    `auto`; otherwise it refuses under `auto` and `download`.
 - Publication consumes only current bytes. It re-checks the target and the
-  install identity of the artifact the host acquired, authenticates the bytes
-  against their receipt, and refuses when either changed. It never builds or
+  install identity of a checkout-produced artifact, or re-verifies a co-located
+  guest, authenticates the bytes against their receipt, and refuses changes. It never builds or
   downloads, and an unauthenticated artifact publishes nothing.
 - No run-time build or download: task, exec and terminal entry never fetch
   or compile Effigy or look for a sibling checkout. The host Prepare produces

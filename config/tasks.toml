@@ -85,9 +85,17 @@
 # Renamed 2026-10-22 so it does not read as the `effigy bootstrap` feature.
 "bootstrap:local" = { visibility = "internal", group = "Maintenance", run = "echo 'bootstrap:local was renamed: run `effigy install:local`' >&2; exit 1" }
 "install:local" = { visibility = "internal", group = "Maintenance", run = [
-  { id = "build", rhai = "scripts/build-local-bin.rhai" },
+  { id = "build", concurrency = 2, parallel = [
+    { id = "host", rhai = "scripts/build-local-bin.rhai" },
+    { id = "linux-guest", rhai = "scripts/build-local-linux-guest.rhai" },
+  ] },
   { id = "launcher", rhai = "scripts/install-local-bin-links.rhai" },
   { id = "activate", rhai = "scripts/activate-local-bin.rhai" },
+] }
+
+"install:local:linux" = { visibility = "internal", group = "Maintenance", run = [
+  { id = "build", rhai = "scripts/build-local-linux-guest.rhai" },
+  { id = "activate", rhai = "scripts/activate-local-linux-guest.rhai" },
 ] }
 
 # Pure discovery and pinned executable-source acquisition (contract 052 R2).
