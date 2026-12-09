@@ -400,11 +400,9 @@ impl Step {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if streaming.is_some() {
-            let mark = if ok { SUCCESS } else { FAILURE };
-            self.inner.sink.write_line(&format!(
-                "{mark} {summary} ({})\n",
-                crate::human::human_duration(self.inner.started.elapsed())
-            ));
+            self.inner
+                .sink
+                .write_streaming_finish(ok, &summary, self.inner.started.elapsed());
             drop(streaming);
             return;
         }
@@ -451,6 +449,9 @@ pub(in crate::steps) struct Sink {
     pub(in crate::steps) lines: Mutex<Box<dyn Write + Send>>,
     pub(in crate::steps) suspended: AtomicUsize,
     pub(in crate::steps) streaming: AtomicUsize,
+    /// Set when a streaming step ends, so the next streaming step starts after
+    /// one blank line. Consumed by that next step's header.
+    pub(in crate::steps) stream_gap: AtomicBool,
     pub(in crate::steps) active: Mutex<Vec<Weak<StepInner>>>,
     #[cfg(test)]
     pub(in crate::steps) draw_target:
@@ -462,6 +463,7 @@ pub(in crate::steps) struct Styles {
     success: Style,
     error: Style,
     muted: Style,
+    label: Style,
 }
 
 impl std::fmt::Debug for Sink {
@@ -484,11 +486,13 @@ impl Sink {
                 success: theme.success,
                 error: theme.error,
                 muted: theme.muted,
+                label: theme.label,
             },
             multi: OnceLock::new(),
             lines: Mutex::new(Box::new(lines)),
             suspended: AtomicUsize::new(0),
             streaming: AtomicUsize::new(0),
+            stream_gap: AtomicBool::new(false),
             active: Mutex::new(Vec::new()),
             #[cfg(test)]
             draw_target: Mutex::new(None),
@@ -544,6 +548,35 @@ impl Sink {
         bar.set_message(self.style_label(label));
         bar.enable_steady_tick(TICK);
         bar
+    }
+
+    /// The header of a streaming step: its own label, styled so the boundary
+    /// stands out from the producer's output under it. One blank line separates
+    /// it from a streaming step that finished before it.
+    fn write_streaming_header(&self, label: &str) {
+        if self.stream_gap.swap(false, Ordering::SeqCst) {
+            self.write_line("\n");
+        }
+        let header = crate::style_text(self.color, self.styles.label, &format!("{label}…"));
+        self.write_line(&format!("{header}\n"));
+    }
+
+    /// The ending of a streaming step: the same ✓/✗ mark as a finished step,
+    /// with the elapsed time muted.
+    fn write_streaming_finish(&self, ok: bool, summary: &str, elapsed: Duration) {
+        let (mark, style) = if ok {
+            (SUCCESS, self.styles.success)
+        } else {
+            (FAILURE, self.styles.error)
+        };
+        let mark = crate::style_text(self.color, style, mark);
+        let duration = crate::style_text(
+            self.color,
+            self.styles.muted,
+            &format!("({})", crate::human::human_duration(elapsed)),
+        );
+        self.write_line(&format!("{mark} {summary} {duration}\n"));
+        self.stream_gap.store(true, Ordering::SeqCst);
     }
 
     fn write_finish(&self, mode: StepMode, ok: bool, summary: &str) {

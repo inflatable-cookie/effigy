@@ -324,6 +324,65 @@ fn producers_show_headers_and_timed_endings_without_spinners() {
     assert_eq!(text.lines().count(), 3);
 }
 
+fn streaming_source(label: &str) -> ProgressSource {
+    ProgressSource::new(
+        ProgressFrame::default()
+            .label(label)
+            .waiting_for("the producer to exit"),
+    )
+}
+
+#[test]
+fn streaming_steps_style_header_mark_and_duration_only_when_color_is_on() {
+    let buffer = Buffer::default();
+    let sink = Sink::new(StepMode::Spinner, true, buffer.clone());
+    let _ = sink
+        .multi
+        .set(MultiProgress::with_draw_target(ProgressDrawTarget::hidden()));
+    let step = Step::new_streaming(sink.clone(), streaming_source("Building web"));
+    step.succeed("Built web");
+    let text = buffer.text();
+    let header = crate::style_text(true, sink.styles.label, "Building web…");
+    let mark = crate::style_text(true, sink.styles.success, SUCCESS);
+    let muted_open = sink.styles.muted.render().to_string();
+    assert!(text.starts_with(&format!("{header}\n")), "{text:?}");
+    assert!(
+        text.contains(&format!("{mark} Built web {muted_open}(")),
+        "{text:?}"
+    );
+
+    let plain_buffer = Buffer::default();
+    let plain = Sink::new(StepMode::Spinner, false, plain_buffer.clone());
+    let _ = plain
+        .multi
+        .set(MultiProgress::with_draw_target(ProgressDrawTarget::hidden()));
+    let step = Step::new_streaming(plain.clone(), streaming_source("Building web"));
+    step.fail("Build failed");
+    let text = plain_buffer.text();
+    assert!(
+        !text.contains('\u{1b}'),
+        "no escapes without color: {text:?}"
+    );
+    assert!(text.starts_with("Building web…\n"), "{text:?}");
+    assert!(text.contains("✗ Build failed ("), "{text:?}");
+}
+
+#[test]
+fn consecutive_streaming_steps_are_separated_by_one_blank_line() {
+    let (sink, buffer) = silent_spinner_sink();
+    Step::new_streaming(sink.clone(), streaming_source("Building web")).succeed("Built web");
+    Step::new_streaming(sink.clone(), streaming_source("Installing web")).succeed("Installed web");
+    let text = buffer.text();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 5, "no leading or doubled blank: {text:?}");
+    assert_eq!(lines[0], "Building web…", "{text:?}");
+    assert!(lines[1].starts_with("✓ Built web ("), "{text:?}");
+    assert_eq!(lines[2], "", "one blank between steps: {text:?}");
+    assert_eq!(lines[3], "Installing web…", "{text:?}");
+    assert!(lines[4].starts_with("✓ Installed web ("), "{text:?}");
+    assert!(!text.ends_with("\n\n"), "no trailing blank: {text:?}");
+}
+
 #[test]
 fn nested_producers_restore_spinners_only_after_the_last_ends() {
     let (sink, _) = silent_spinner_sink();

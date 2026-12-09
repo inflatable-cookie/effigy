@@ -46,5 +46,5 @@ run_check("activate local effigy binary", "mv", [staged_target, target]);
 fs::move_path(active_version_file + ".new", active_version_file);
 fs::move_path(receipt_file + ".new", receipt_file);
 
-log("[ok] installed " + target);
-log("[ok] wrote local active version " + active_version_file);
+let version = str::trim(fs::read_file(active_version_file));
+log("[ok] installed " + version + " -> " + target);

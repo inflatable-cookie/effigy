@@ -19,6 +19,9 @@ let stable_target = path::join(repo_root, ".local-install/bin/effigy");
 let staged_target = path::join(repo_root, ".local-install/bin/effigy.new");
 let stable_link = path::join(link_dir, "effigy");
 let staged_link = path::join(link_dir, ".effigy-wrapper.new");
+// Set only when this run writes or refreshes the wrapper: the alias reminder
+// is for a shell that may still resolve `effigy` to an old alias.
+let wrapper_changed = false;
 
 fn require_regular_file(path, label) {
     if !fs::exists(path) || !fs::is_file(path) {
@@ -107,6 +110,7 @@ if fs::is_symlink(stable_link) {
     explain_preserved("symlink launcher", stable_link);
 } else if !fs::exists(stable_link) {
     write_wrapper(stable_target, stable_link, staged_link);
+    wrapper_changed = true;
     log(`[ok] wrote stable channel wrapper: ${stable_link} -> ${stable_target}`);
 } else if !fs::is_file(stable_link) {
     throw `[error] refusing to replace unsupported path: ${stable_link}`;
@@ -116,9 +120,10 @@ if fs::is_symlink(stable_link) {
     if recognised == () {
         explain_preserved("custom launcher", stable_link);
     } else if recognised == stable_target {
-        log(`[ok] stable channel wrapper already current: ${stable_link} -> ${stable_target}`);
+        log(`[ok] stable channel wrapper already current: ${stable_link}`);
     } else {
         write_wrapper(stable_target, stable_link, staged_link);
+        wrapper_changed = true;
         log(`[ok] refreshed generated stable channel wrapper: ${stable_link} -> ${stable_target}`);
         log(`[ok] replaced previous generated target: ${recognised}`);
     }
@@ -131,4 +136,6 @@ if !path_value.contains(rendered_link_dir) {
     log_warn(`       add: export PATH="${link_dir}:$PATH"`);
 }
 
-log("[note] if your shell still resolves `effigy` as an alias, remove that alias from your shell rc and restart the shell");
+if wrapper_changed {
+    log("[note] if your shell still resolves `effigy` as an alias, remove that alias from your shell rc and restart the shell");
+}

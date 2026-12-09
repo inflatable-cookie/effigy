@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io::IsTerminal;
 
 use effigy_kernel::custody::EnvValue;
+use effigy_ui::theme::{resolve_color_enabled, OutputMode};
 
 const FORCED_COLOR: [(&str, &str); 3] = [
     ("CARGO_TERM_COLOR", "always"),
@@ -35,6 +37,36 @@ pub(super) fn apply(env: &mut BTreeMap<OsString, EnvValue>, ansi: bool) {
     }
     for (key, value) in FORCED_COLOR {
         env.insert(key.into(), EnvValue::Plain(value.into()));
+    }
+}
+
+/// What a relayed helper step (a Rhai script or an Effigy builtin whose output
+/// Effigy echoes live) asks its child for. Its stdio is a pipe, so the child
+/// cannot see the terminal for itself: `EFFIGY_COLOR` restores Effigy's own
+/// `[ok]`/`[note]` styling and the other three colour the tools it runs.
+const RELAYED_COLOR: [(&str, &str); 4] = [
+    ("EFFIGY_COLOR", "always"),
+    ("CARGO_TERM_COLOR", "always"),
+    ("CLICOLOR_FORCE", "1"),
+    ("FORCE_COLOR", "1"),
+];
+
+/// The colour overrides for a helper step whose output is relayed to this
+/// process's own colour-capable terminal. Empty when the terminal has no
+/// colour, or when the operator set any colour preference.
+pub(super) fn relayed_helper_color() -> Vec<(&'static str, &'static str)> {
+    let ansi = resolve_color_enabled(OutputMode::from_env(), std::io::stderr().is_terminal());
+    relayed_color(&ambient_preferences(), ansi)
+}
+
+fn relayed_color(
+    env: &BTreeMap<OsString, EnvValue>,
+    ansi: bool,
+) -> Vec<(&'static str, &'static str)> {
+    if should_apply(env, ansi) {
+        RELAYED_COLOR.to_vec()
+    } else {
+        Vec::new()
     }
 }
 
@@ -79,6 +111,7 @@ pub(super) fn initiating_ansi() -> bool {
 mod tests {
     use super::*;
     use effigy_kernel::custody::{Lifetime, ProcessSpec, Terminal};
+    use effigy_ui::theme::resolve_color_enabled_with;
     use std::time::Duration;
 
     fn fake_spec(ansi: bool, preference: Option<(&str, &str)>) -> ProcessSpec {
@@ -174,5 +207,35 @@ mod tests {
         }
         let term = BTreeMap::from([("TERM".into(), EnvValue::Plain("dumb".into()))]);
         assert!(container_env(&term, true).is_empty());
+    }
+
+    #[test]
+    fn relayed_helpers_ask_for_colour_only_on_a_colour_terminal_without_preferences() {
+        let forced: Vec<(&str, &str)> = RELAYED_COLOR.to_vec();
+        assert_eq!(relayed_color(&BTreeMap::new(), true), forced);
+        assert!(forced.contains(&("EFFIGY_COLOR", "always")));
+        // A piped or non-terminal output never asks for colour.
+        assert!(relayed_color(&BTreeMap::new(), false).is_empty());
+        // NO_COLOR and EFFIGY_COLOR=never both resolve to no colour upstream.
+        let no_color = resolve_color_enabled_with(OutputMode::Auto, true, true);
+        assert!(relayed_color(&BTreeMap::new(), no_color).is_empty());
+        let never = resolve_color_enabled_with(OutputMode::Never, true, false);
+        assert!(relayed_color(&BTreeMap::new(), never).is_empty());
+        for key in [
+            "NO_COLOR",
+            "EFFIGY_COLOR",
+            "CARGO_TERM_COLOR",
+            "CLICOLOR",
+            "CLICOLOR_FORCE",
+            "FORCE_COLOR",
+            "ANSI_COLORS_DISABLED",
+            "NODE_DISABLE_COLORS",
+            "CI",
+        ] {
+            let env = BTreeMap::from([(key.into(), EnvValue::Plain("1".into()))]);
+            assert!(relayed_color(&env, true).is_empty(), "{key}");
+        }
+        let term = BTreeMap::from([("TERM".into(), EnvValue::Plain("dumb".into()))]);
+        assert!(relayed_color(&term, true).is_empty());
     }
 }

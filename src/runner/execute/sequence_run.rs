@@ -1013,9 +1013,24 @@ fn execute_step(
                 command,
                 remote_command,
                 cwd,
-                overrides,
+                mut overrides,
                 effigy_argv,
             } = prepare_command(action, preflight, selection, root, owner)?;
+            // A builtin or script step is Effigy's own child process: it
+            // receives the session grant. A user command is a workload and
+            // never does.
+            let relay_helper =
+                !preflight.output_json && (streams_output() || effigy_ui::steps::in_managed_pane());
+            // A relayed helper's stdio is a pipe, so it would otherwise see no
+            // terminal and drop its colour. Ask for colour only when this
+            // terminal has it and the operator has set no preference.
+            if helper && relay_helper && streams_output() {
+                overrides.extend(
+                    crate::runner::managed_color::relayed_helper_color()
+                        .into_iter()
+                        .map(|(key, value)| (key.to_owned(), EnvOverride::Plain(value.to_owned()))),
+                );
+            }
             // The scope's raw placeholders are what a remote placement expands
             // on the machine; a nested task step inherits them through it.
             let remote_env = crate::runner::task_engine::spawn_remote_env();
@@ -1029,11 +1044,6 @@ fn execute_step(
                 // The scope already carries the absolute local/parent minimum.
                 timeout_ms: None,
             };
-            // A builtin or script step is Effigy's own child process: it
-            // receives the session grant. A user command is a workload and
-            // never does.
-            let relay_helper =
-                !preflight.output_json && (streams_output() || effigy_ui::steps::in_managed_pane());
             let exit = match effigy_argv {
                 Some(argv) => run_effigy_child(run, plain, argv, launch, relay_helper)?,
                 None => run_plain(run, plain)?,

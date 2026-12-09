@@ -26,7 +26,7 @@ impl Step {
         let guard = StreamingGuard::new(Arc::clone(&sink));
         let label = source.frame_at(Duration::ZERO);
         let step = Self::new(Arc::clone(&sink), None, &label);
-        sink.write_line(&format!("{label}…\n"));
+        sink.write_streaming_header(&label);
         *step
             .inner
             .streaming
