@@ -851,7 +851,10 @@ directory. The closure is the tracked working tree, with uncommitted edits and
 without Effigy state, secret files, ignored or untracked paths or submodule
 contents; `effigy workspace:linux:artifact` refreshes it before each build,
 proves through the container that the bound bytes are that closure, and copies
-only the receipt-verified artifact back. Inside a shared mount the checkout's
+only the receipt-verified artifact back. Those steps belong to the container
+builder: a gnu Linux artifact that Oxide can cross-build is built by Oxide
+instead, under the same receipt and source-closure checks, and the container
+is the fallback. Inside a shared mount the checkout's
 own path stays bound and nothing is staged. Build contexts that name the
 checkout also use that staged tree, so the guest can read the Dockerfile;
 relative Dockerfile names and unrelated build fields stay unchanged. Runtime

@@ -58,6 +58,7 @@ mod hosts;
 mod lifecycle;
 mod liveness;
 mod migrate;
+pub(in crate::runner) mod oxide_cross_build;
 pub(in crate::runner) mod policy;
 mod profile;
 mod profile_inventory;

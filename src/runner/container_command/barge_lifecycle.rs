@@ -141,12 +141,13 @@ pub(in crate::runner) enum BuilderPlacement {
 /// local placement is the fallback; otherwise only local placement is resolved.
 /// The returned reservation joins the normal stack lifecycle so the retained
 /// builder and its label keep the same lease.
+#[cfg(test)]
 pub(in crate::runner) fn resolve_builder(
     policy: &EffectiveContainerPolicy,
     triple: &str,
     command: &[String],
 ) -> Result<Option<BuilderPlacement>, RunnerError> {
-    resolve_builder_with_runtime(policy, triple, command, &lease_runtime(), true)
+    resolve_builder_placement(policy, triple, command, true, false)
 }
 
 /// Resolve local placement only. A remote build that fell back to local uses
@@ -156,15 +157,112 @@ pub(in crate::runner) fn resolve_builder_local(
     triple: &str,
     command: &[String],
 ) -> Result<Option<BuilderPlacement>, RunnerError> {
-    resolve_builder_with_runtime(policy, triple, command, &lease_runtime(), false)
+    resolve_builder_placement(policy, triple, command, false, false)
 }
 
+/// Resolve placement, optionally deferring the container. With
+/// `defer_container`, a placement that would reserve the Colima builder returns
+/// `None` and reserves nothing, so the caller can try an Oxide cross-build
+/// first and then ask `resolve_builder_local` for the container.
+pub(in crate::runner) fn resolve_builder_placement(
+    policy: &EffectiveContainerPolicy,
+    triple: &str,
+    command: &[String],
+    allow_remote: bool,
+    defer_container: bool,
+) -> Result<Option<BuilderPlacement>, RunnerError> {
+    resolve_builder_inner(
+        policy,
+        triple,
+        command,
+        &lease_runtime(),
+        allow_remote,
+        defer_container,
+    )
+}
+
+/// The Barge machine a Linux `label` build would be placed on, if one is
+/// declared and matches. This is a read-only preview: it places nothing and
+/// takes no lease, so `None` leaves the caller's Oxide tier unplaced.
+pub(in crate::runner) fn has_remote_cross_target(
+    policy: &EffectiveContainerPolicy,
+    label: &str,
+) -> Result<Option<String>, RunnerError> {
+    use barge::run::{
+        Capabilities, Fallback, PlatformConstraint, RunPreview, RunRequest, RunSource,
+    };
+
+    let Some(barge) = open_wired_barge()? else {
+        return Ok(None);
+    };
+    let checkout = effigy_core::worktree_scope::checkout_root(&policy.repo_root);
+    let Some(source) = remote_build::git_source(&checkout)? else {
+        return Ok(None);
+    };
+    let invocation_cwd = crate::runner::command_context::active_invocation_cwd()?;
+    let owner = barge_leases::resolve_container_owner(&barge, &checkout, &invocation_cwd)?;
+    let mut needs = Capabilities::default();
+    needs.labels = vec![label.to_owned()];
+    let request = RunRequest {
+        platform: PlatformConstraint::Os("linux".into()),
+        needs,
+        image: None,
+        source: RunSource {
+            repo: source.repo.clone(),
+            base: source.base.clone(),
+            tree: source.tree.clone(),
+            bundle: None,
+            archive: None,
+            patch: None,
+        },
+        version: Default::default(),
+        prepare: None,
+        command: vec![
+            "oxide".into(),
+            "build".into(),
+            "--platform".into(),
+            format!("linux+label={label}"),
+        ],
+        cwd: None,
+        command_offline: false,
+        env: Default::default(),
+        env_place_defaults: Default::default(),
+        budget: Duration::from_secs(3600),
+        fallback: Fallback::RemoteOnly,
+        container_project: Some(policy.project_name.clone()),
+        owner,
+        outputs: Vec::new(),
+        outputs_max_bytes: None,
+        secrets: Vec::new(),
+        submodules: None,
+    };
+    let preview = barge.run_preview(&request).map_err(|error| {
+        RunnerError::task_invocation(format!("Barge cross-build preview failed: {error}"))
+    })?;
+    Ok(match preview {
+        RunPreview::Remote { machine, .. } => Some(machine),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
 fn resolve_builder_with_runtime(
     policy: &EffectiveContainerPolicy,
     triple: &str,
     command: &[String],
     runtime: &dyn barge_leases::LeaseRuntime,
     allow_remote: bool,
+) -> Result<Option<BuilderPlacement>, RunnerError> {
+    resolve_builder_inner(policy, triple, command, runtime, allow_remote, false)
+}
+
+fn resolve_builder_inner(
+    policy: &EffectiveContainerPolicy,
+    triple: &str,
+    command: &[String],
+    runtime: &dyn barge_leases::LeaseRuntime,
+    allow_remote: bool,
+    defer_container: bool,
 ) -> Result<Option<BuilderPlacement>, RunnerError> {
     use barge::run::{DenyReason, Fallback, Resolution, RunPreview, RunRequest, RunSource};
 
@@ -257,6 +355,11 @@ fn resolve_builder_with_runtime(
             && lease.ended.is_some()
     });
     if no_local_match {
+        return Ok(None);
+    }
+    // Oxide's cross tiers come before the container. Returning here reserves
+    // nothing; the caller then owns the container reservation if it declines.
+    if defer_container && matches!(&preview, RunPreview::LocalContainer { .. }) {
         return Ok(None);
     }
     let mut created = None;
