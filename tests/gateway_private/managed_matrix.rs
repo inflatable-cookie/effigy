@@ -498,19 +498,20 @@ impl<'a> Case<'a> {
         );
         let started = Instant::now();
         let deadline = started + Duration::from_secs(15);
-        while pids.iter().any(|pid| owned_process_is_live(*pid)) && Instant::now() < deadline {
+        let mut remaining = pids.to_vec();
+        loop {
+            remaining.retain(|pid| owned_process_is_live(*pid));
+            if remaining.is_empty() || Instant::now() >= deadline {
+                break;
+            }
             thread::sleep(Duration::from_millis(50));
         }
-        let live: Vec<u32> = pids
-            .iter()
-            .copied()
-            .filter(|pid| owned_process_is_live(*pid))
-            .collect();
         assert!(
-            live.is_empty(),
-            "owned processes {live:?} survived after {:?}: {:?}",
+            remaining.is_empty(),
+            "owned processes {remaining:?} survived after {:?}: {:?}",
             started.elapsed(),
-            live.iter()
+            remaining
+                .iter()
                 .map(|pid| Command::new("ps")
                     .args(["-p", &pid.to_string(), "-o", "pid=,ppid=,stat=,command="])
                     .output())
@@ -546,17 +547,27 @@ fn owned_process_is_live(pid: u32) -> bool {
     if !effigy_process::process_is_running(pid) {
         return false;
     }
-    let state = Command::new("ps")
+    match Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "stat="])
-        .output();
-    !state
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some_and(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .trim_start()
-                .starts_with('Z')
-        })
+        .output()
+    {
+        Ok(output) => is_live_ps_output(output.status.success(), &output.stdout),
+        Err(_) => effigy_process::process_is_running(pid),
+    }
+}
+
+fn is_live_ps_output(status_success: bool, stdout: &[u8]) -> bool {
+    let state = String::from_utf8_lossy(stdout);
+    status_success && !state.trim().is_empty() && !state.trim_start().starts_with('Z')
+}
+
+#[test]
+fn ps_liveness_requires_successful_non_zombie_state() {
+    assert!(is_live_ps_output(true, b"S\n"));
+    assert!(!is_live_ps_output(true, b"Z\n"));
+    assert!(!is_live_ps_output(true, b"Z+\n"));
+    assert!(!is_live_ps_output(true, b""));
+    assert!(!is_live_ps_output(false, b"S\n"));
 }
 
 struct Owner {
