@@ -314,7 +314,7 @@ run_in = "host"
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         json(&output)["result"]["task_output"]["stdout"],
-        "bundle-rhai-ok\n\n"
+        "bundle-rhai-ok\n"
     );
 
     std::fs::remove_dir_all(&root).expect("remove bundle Rhai fixture");

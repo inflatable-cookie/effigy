@@ -128,9 +128,9 @@ alias = "effigy"
 
 [tasks]
 "install:local" = { visibility = "internal", group = "Maintenance", run = [
-  { rhai = "scripts/build-local-bin.rhai" },
-  { rhai = "scripts/install-local-bin-links.rhai" },
-  { rhai = "scripts/activate-local-bin.rhai" },
+  { id = "build", rhai = "scripts/build-local-bin.rhai" },
+  { id = "launcher", rhai = "scripts/install-local-bin-links.rhai" },
+  { id = "activate", rhai = "scripts/activate-local-bin.rhai" },
 ] }
 TOML
   : >"$log"
@@ -342,6 +342,8 @@ check_file_eq "fresh install writes the active version receipt" "$active_version
 check_file_eq "fresh install writes the maintained wrapper" "$launcher" "$(wrapper_for "$active")"
 check_mode "fresh wrapper is executable" "$launcher" 755
 check_mode "fresh active binary is executable" "$active" 755
+check_contains "fresh install names the activated version" "$out" "[ok] installed v1.2.3+local.unknown -> "
+check_contains "fresh wrapper install reminds about a shell alias" "$out" "if your shell still resolves"
 [ -e "$repo/.local-install/bin/effigy.new" ] && fail "fresh install left a staged binary" || ok "fresh install consumes the staged binary"
 [ -e "$active_version.new" ] && fail "fresh install left a staged version receipt" || ok "fresh install consumes the staged version receipt"
 
@@ -361,6 +363,8 @@ check_mode "previous binary stays owner-only" "$previous" 700
 check_mode "previous version receipt stays owner-only" "$previous_version" 600
 check_file_eq "upgrade leaves the current wrapper in place" "$launcher" "$(wrapper_for "$active")"
 check_absent "current wrapper is not rewritten for a known current target" "$log" "activate stable channel wrapper"
+check_contains "current wrapper is reported as already current" "$out" "stable channel wrapper already current: $launcher"
+check_absent "current wrapper does not repeat the shell alias reminder" "$out" "if your shell still resolves"
 
 # ---- 3. customized regular launcher is preserved byte-for-byte --------------
 new_fixture
@@ -377,6 +381,7 @@ check_eq "custom launcher hash is preserved" "$(file_hash "$launcher")" "$custom
 check_file_eq "custom launcher bytes are preserved" "$launcher" "$custom_content"
 check_mode "custom launcher mode is preserved" "$launcher" 750
 check_contains "custom launcher disposition is explained" "$out" "preserved existing custom launcher"
+check_absent "preserved custom launcher does not get the alias reminder" "$out" "if your shell still resolves"
 check_file_eq "custom launcher does not block the binary upgrade" "$active" "release-2"
 
 # ---- 4. non-text launcher content is preserved and explained ----------------
@@ -414,6 +419,7 @@ rc=$?
 check_eq "stale wrapper install exits 0" "$rc" 0
 check_file_eq "generated wrapper is refreshed to this checkout" "$launcher" "$(wrapper_for "$active")"
 check_contains "generated wrapper refresh is reported" "$out" "refreshed generated stable channel wrapper"
+check_contains "refreshed wrapper reminds about a shell alias" "$out" "if your shell still resolves"
 
 # ---- 7. unsupported launcher path is refused without clobber -----------------
 new_fixture

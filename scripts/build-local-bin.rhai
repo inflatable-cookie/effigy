@@ -350,7 +350,7 @@ fs::create_dir(install_dir);
 require_replaceable_active_binary(target);
 stage_local_binary(source, staged_target, codesign_identity);
 preserve_previous_local_install(target, staged_target, previous_target, active_version_file, previous_version_file);
-stage_local_receipts(target, staged_target, active_version_file, local_active_version());
+let version = local_active_version();
+stage_local_receipts(target, staged_target, active_version_file, version);
 
-log("[ok] built local effigy release binary");
-log("[ok] staged " + staged_target + "; activate-local-bin.rhai installs it as the last step");
+log("[ok] built and staged " + version);

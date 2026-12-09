@@ -309,6 +309,7 @@ fn run_and_render_command_in(
         || (!stdout_is_terminal && command_emits_release_notes(&command))
         || command_streams_run_logs(&command);
     let suppress_header = context.suppress_header || clean_machine_output;
+    let script_streams_own_output = matches!(&command, Command::InternalScriptRun(_));
     let mut renderer = PlainRenderer::stdout(context.output_mode);
     if !suppress_header {
         if task_stdout_owned {
@@ -334,7 +335,13 @@ fn run_and_render_command_in(
                 let _ = renderer.text(&output);
             }
             let output_is_empty = output.trim().is_empty();
-            if (!task_stdout_owned || !output_is_empty) && !clean_machine_output {
+            // A script already streamed its own lines; a blank here would sit
+            // between that output and its ✓ finish line.
+            let script_already_streamed = script_streams_own_output && output_is_empty;
+            if (!task_stdout_owned || !output_is_empty)
+                && !clean_machine_output
+                && !script_already_streamed
+            {
                 let _ = renderer.text("");
             }
         }
