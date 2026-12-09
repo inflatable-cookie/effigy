@@ -735,6 +735,70 @@ fn workspace_command_remote_source_without_origin_is_not_remotely_placeable() {
     assert!(git_source(repo.path()).unwrap().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn workspace_command_remote_source_ships_a_tracked_in_repo_symlink_as_a_git_link() {
+    let repo = git_repo_with_origin();
+    std::fs::create_dir_all(repo.path().join(".agents/skills/impeccable")).unwrap();
+    std::fs::write(
+        repo.path().join(".agents/skills/impeccable/SKILL.md"),
+        "skill\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.path().join(".claude/skills")).unwrap();
+    std::os::unix::fs::symlink(
+        "../../.agents/skills/impeccable",
+        repo.path().join(".claude/skills/impeccable"),
+    )
+    .unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "--quiet", "-m", "skills"]);
+
+    let clean = git_source_for_remote_task(repo.path())
+        .unwrap()
+        .expect("a checkout with origin and HEAD");
+    assert!(
+        !clean.dirty,
+        "a clean checkout with a tracked in-repo link is its HEAD's tree"
+    );
+
+    // The machine's tree holds the link as Git stores one: a 120000 blob whose
+    // content is the target text, not the bytes the target names.
+    let entry = Command::new("git")
+        .current_dir(repo.path())
+        .args(["ls-tree", &clean.tree, "--", ".claude/skills/impeccable"])
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(&entry.stdout);
+    assert!(listing.starts_with("120000 blob "), "{listing}");
+    let target = Command::new("git")
+        .current_dir(repo.path())
+        .args(["show", &format!("{}:.claude/skills/impeccable", clean.tree)])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&target.stdout),
+        "../../.agents/skills/impeccable"
+    );
+
+    // The release artifact contract still refuses the same link.
+    assert!(git_source(repo.path()).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_command_remote_source_refuses_an_out_of_repo_symlink_and_names_it() {
+    let repo = git_repo_with_origin();
+    std::os::unix::fs::symlink("../../../etc/passwd", repo.path().join("escape")).unwrap();
+    git(repo.path(), &["add", "escape"]);
+    git(repo.path(), &["commit", "--quiet", "-m", "escape"]);
+
+    let error = git_source_for_remote_task(repo.path())
+        .expect_err("an out-of-repo link is refused")
+        .to_string();
+    assert!(error.contains("points outside the checkout"), "{error}");
+}
+
 /// The paths a tree holds, sorted, as `git ls-tree` names them.
 fn tree_paths(dir: &Path, tree: &str) -> Vec<String> {
     let listing = Command::new("git")

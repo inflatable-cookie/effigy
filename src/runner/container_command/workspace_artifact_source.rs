@@ -17,9 +17,11 @@
 //! [`working_tree_source`] is the companion closure a general remote task ships:
 //! the same tracked closure extended with the checkout's untracked, non-ignored
 //! files, so a newly written source file reaches the machine as it reaches local
-//! execution (effigy#1244). The release Linux artifact closure stays tracked-only.
+//! execution (effigy#1244). A tracked relative symlink that stays inside the
+//! checkout ships as a Git link (effigy#1261). The release Linux artifact closure
+//! stays tracked-only and refuses every link.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use effigy_containers::artifact_source::{
@@ -601,6 +603,8 @@ fn remove_unaccounted_tree(
 struct WorkspaceClosure {
     files: BTreeMap<String, StagedFile>,
     submodules: BTreeMap<String, String>,
+    /// Tracked in-repo symlinks, each with the raw target text it carries.
+    symlinks: BTreeMap<String, String>,
     head: Option<String>,
     digest: String,
     /// Exact bytes the closure carries, read from this checkout while it is
@@ -632,6 +636,9 @@ pub(in crate::runner) fn workspace_source_digest(caller: &Path) -> Result<String
 pub(in crate::runner) struct AuthorizedSource {
     pub(in crate::runner) files: Vec<(String, bool)>,
     pub(in crate::runner) submodules: Vec<(String, String)>,
+    /// Tracked in-repo symlinks as `(path, raw target)`. Only the working-tree
+    /// closure carries any; the link is recorded as a Git link, never followed.
+    pub(in crate::runner) symlinks: Vec<(String, String)>,
 }
 
 /// The authorized source closure: the checkout's tracked working tree alone.
@@ -647,8 +654,9 @@ pub(in crate::runner) fn authorized_source(caller: &Path) -> Result<AuthorizedSo
 /// The working-tree source closure a general remote task ships: the tracked
 /// working tree plus the checkout's untracked, non-ignored files, so a file that
 /// was just written reaches the remote machine as it reaches local execution
-/// (effigy#1244). Effigy's private state, local secret files, ignored paths,
-/// symlinks and other non-regular entries never appear.
+/// (effigy#1244). A tracked relative symlink that stays inside the checkout
+/// appears as a link (effigy#1261). Effigy's private state, local secret files,
+/// ignored paths, untracked links and other non-regular entries never appear.
 pub(in crate::runner) fn working_tree_source(
     caller: &Path,
 ) -> Result<AuthorizedSource, RunnerError> {
@@ -666,6 +674,7 @@ fn authorized_from(closure: WorkspaceClosure) -> AuthorizedSource {
             .map(|(path, file)| (path.clone(), file.executable))
             .collect(),
         submodules: closure.submodules.into_iter().collect(),
+        symlinks: closure.symlinks.into_iter().collect(),
     }
 }
 
@@ -694,7 +703,17 @@ fn workspace_closure(caller: &Path, closure: ClosureMode) -> Result<WorkspaceClo
     })?;
     let mut files = BTreeMap::new();
     let mut submodules = BTreeMap::new();
+    let mut symlinks = BTreeMap::new();
     let mut bytes_total = 0u64;
+    // Every tracked link, known before any is validated, so a target can be checked
+    // against links that come later in Git's path order (effigy#1261).
+    let tracked_links: BTreeSet<String> = raw
+        .split('\0')
+        .filter_map(|record| {
+            let (meta, relative) = record.split_once('\t')?;
+            (meta.split(' ').next() == Some("120000")).then(|| relative.to_owned())
+        })
+        .collect();
     for record in raw.split('\0').filter(|record| !record.is_empty()) {
         let (meta, relative) = record.split_once('\t').ok_or_else(|| {
             refusal(format!(
@@ -723,9 +742,30 @@ fn workspace_closure(caller: &Path, closure: ClosureMode) -> Result<WorkspaceClo
                 path.display()
             ))
         })?;
+        if mode == "120000" {
+            // A Git link's content is its target text. It ships as a link only in
+            // the working-tree closure, and only when the target stays in-repo.
+            if closure == ClosureMode::TrackedOnly {
+                return Err(refusal(format!(
+                    "tracked source `{}` is a symlink; it is not staged, because a link could carry an unaccounted path into the builder",
+                    path.display()
+                )));
+            }
+            if !metadata.is_symlink() {
+                return Err(refusal(format!(
+                    "tracked symlink `{}` is no longer a symlink in the working tree; it is not staged",
+                    path.display()
+                )));
+            }
+            let target = in_repo_link_target(&relative, &path, &tracked_links)?;
+            bytes_total += target.len() as u64;
+            working_tree_cap(bytes_total)?;
+            symlinks.insert(relative, target);
+            continue;
+        }
         if metadata.is_symlink() {
             return Err(refusal(format!(
-                "tracked source `{}` is a symlink; it is not staged, because a link could carry an unaccounted path into the builder",
+                "tracked source `{}` is a symlink in the working tree but Git records a regular file; it is not staged",
                 path.display()
             )));
         }
@@ -781,10 +821,11 @@ fn workspace_closure(caller: &Path, closure: ClosureMode) -> Result<WorkspaceClo
     .and_then(|output| String::from_utf8(output.stdout).ok())
     .map(|raw| raw.trim().to_owned())
     .filter(|head| !head.is_empty());
-    let digest = closure_digest(&files, &submodules);
+    let digest = closure_digest(&files, &submodules, &symlinks);
     Ok(WorkspaceClosure {
         files,
         submodules,
+        symlinks,
         head,
         digest,
         bytes: bytes_total,
@@ -832,6 +873,74 @@ fn working_tree_cap(bytes: u64) -> Result<(), RunnerError> {
         )));
     }
     Ok(())
+}
+
+/// The target text of a tracked symlink a general remote task ships as a Git link
+/// (effigy#1261).
+///
+/// The link is read, never followed: its target text is the whole of what the
+/// remote tree carries, and the host never reads what it names. So only the
+/// spelling is checked. The target must be UTF-8, relative, free of NUL and
+/// newline, and must lexically resolve from the link's own directory to a path
+/// that stays inside the checkout and is not a private, Git or secret path. A
+/// link that fails any rule is refused with its cause.
+fn in_repo_link_target(
+    relative: &str,
+    path: &Path,
+    tracked_links: &BTreeSet<String>,
+) -> Result<String, RunnerError> {
+    let refuse = |why: &str| {
+        refusal(format!(
+            "tracked symlink `{}` {why}; it is not staged",
+            path.display()
+        ))
+    };
+    let link =
+        std::fs::read_link(path).map_err(|error| refuse(&format!("is unreadable: {error}")))?;
+    let target = link
+        .into_os_string()
+        .into_string()
+        .map_err(|_| refuse("has a target that is not UTF-8"))?;
+    if target.is_empty() {
+        return Err(refuse("has an empty target"));
+    }
+    if target.contains(['\0', '\n']) {
+        return Err(refuse("has a target with a NUL or newline"));
+    }
+    if Path::new(&target).is_absolute() {
+        return Err(refuse("points at an absolute path"));
+    }
+    // Resolve from the link's own directory. `..` may never climb above the root.
+    // Once the walk has passed a tracked link, the remote kernel climbs through that
+    // link's target rather than the lexical path, so no later `..` is trusted.
+    let mut resolved: Vec<&str> = relative.split('/').collect();
+    resolved.pop();
+    let mut through_link = false;
+    for component in target.split('/') {
+        match component {
+            "" | "." => {}
+            ".." if through_link => {
+                return Err(refuse("climbs back up through another tracked symlink"));
+            }
+            ".." => {
+                if resolved.pop().is_none() {
+                    return Err(refuse("points outside the checkout"));
+                }
+            }
+            name => {
+                resolved.push(name);
+                if tracked_links.contains(&resolved.join("/")) {
+                    through_link = true;
+                }
+            }
+        }
+    }
+    if untracked_path_excluded(&resolved.join("/")) {
+        return Err(refuse(
+            "points into a path Effigy keeps home (private state, Git or a local secret file)",
+        ));
+    }
+    Ok(target)
 }
 
 /// Extend the closure with this checkout's untracked, non-ignored files, so a
@@ -920,6 +1029,7 @@ fn add_untracked_files(
 fn closure_digest(
     files: &BTreeMap<String, StagedFile>,
     submodules: &BTreeMap<String, String>,
+    symlinks: &BTreeMap<String, String>,
 ) -> String {
     let mut inventory = String::new();
     for (relative, file) in files {
@@ -933,6 +1043,14 @@ fn closure_digest(
         inventory.push_str(relative);
         inventory.push('\0');
         inventory.push_str(commit);
+        inventory.push('\n');
+    }
+    // A closure without links adds nothing here, so its digest is unchanged.
+    for (relative, target) in symlinks {
+        inventory.push_str("symlink\0");
+        inventory.push_str(relative);
+        inventory.push('\0');
+        inventory.push_str(target);
         inventory.push('\n');
     }
     sha256_hex(inventory.as_bytes())
@@ -1489,6 +1607,146 @@ mod working_tree_tests {
                 "src/lib.rs".to_owned(),
             ]
         );
+    }
+
+    /// Commit everything the test wrote, so each link is tracked.
+    #[cfg(unix)]
+    fn commit_all(repo: &Path) {
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "--quiet", "-m", "fixture"]);
+    }
+
+    /// Track one symlink at `relative` that points at `target`.
+    #[cfg(unix)]
+    fn tracked_link(repo: &Path, relative: &str, target: &str) {
+        let link = repo.join(relative);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        commit_all(repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_source_ships_a_tracked_in_repo_symlink_as_a_link_and_release_still_refuses_it()
+    {
+        let repo = checkout();
+        std::fs::create_dir_all(repo.path().join(".agents/skills/impeccable")).unwrap();
+        std::fs::write(
+            repo.path().join(".agents/skills/impeccable/SKILL.md"),
+            "skill\n",
+        )
+        .unwrap();
+        tracked_link(
+            repo.path(),
+            ".claude/skills/impeccable",
+            "../../.agents/skills/impeccable",
+        );
+
+        let source = working_tree_source(repo.path()).unwrap();
+
+        assert_eq!(
+            source.symlinks,
+            vec![(
+                ".claude/skills/impeccable".to_owned(),
+                "../../.agents/skills/impeccable".to_owned()
+            )],
+            "the link carries its raw target text"
+        );
+        assert!(
+            !names(&source).contains(&".claude/skills/impeccable".to_owned()),
+            "a link is never staged as a file"
+        );
+        assert!(names(&source).contains(&".agents/skills/impeccable/SKILL.md".to_owned()));
+
+        let release = authorized_source(repo.path()).unwrap_err().to_string();
+        assert!(release.contains("is a symlink"), "{release}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_source_refuses_a_tracked_link_that_escapes_or_reaches_a_secret_path() {
+        let cases = [
+            ("link", "/etc/passwd", "points at an absolute path"),
+            ("link", "../outside", "points outside the checkout"),
+            (
+                "sub/link",
+                "../../../etc/passwd",
+                "points outside the checkout",
+            ),
+            (
+                "sub/link",
+                "../.env",
+                "private state, Git or a local secret file",
+            ),
+            (
+                "sub/link",
+                "../.effigy/state.json",
+                "private state, Git or a local secret file",
+            ),
+            (
+                "sub/link",
+                "../.git/config",
+                "private state, Git or a local secret file",
+            ),
+            (
+                "sub/link",
+                "../sub/secret.env",
+                "private state, Git or a local secret file",
+            ),
+        ];
+        for (link, target, cause) in cases {
+            let repo = checkout();
+            tracked_link(repo.path(), link, target);
+            let error = working_tree_source(repo.path()).unwrap_err().to_string();
+            assert!(
+                error.contains("symlink") && error.contains(cause),
+                "`{link}` -> `{target}`: {error}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_source_refuses_a_link_that_climbs_back_up_through_another_tracked_link() {
+        // `d` is a tracked, in-repo link to the root, so `d/../outside` names a path
+        // outside the checkout to the remote kernel, though it looks in-repo lexically.
+        let repo = checkout();
+        tracked_link(repo.path(), "d", ".");
+        tracked_link(repo.path(), "escape", "d/../outside");
+        let error = working_tree_source(repo.path()).unwrap_err().to_string();
+        assert!(
+            error.contains("symlink")
+                && error.contains("climbs back up through another tracked symlink"),
+            "{error}"
+        );
+
+        // A forward walk through a tracked link is still in-repo and ships.
+        let repo = checkout();
+        std::fs::create_dir_all(repo.path().join("sub")).unwrap();
+        std::fs::write(repo.path().join("sub/inner.txt"), "in\n").unwrap();
+        tracked_link(repo.path(), "d", "sub");
+        tracked_link(repo.path(), "reach", "d/inner.txt");
+        let source = working_tree_source(repo.path()).unwrap();
+        assert!(source.symlinks.iter().any(|(path, _)| path == "reach"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn working_tree_source_refuses_a_link_that_git_and_the_working_tree_disagree_on() {
+        // Git records a link, but the working tree now holds a regular file.
+        let repo = checkout();
+        tracked_link(repo.path(), "ln", "src/lib.rs");
+        std::fs::remove_file(repo.path().join("ln")).unwrap();
+        std::fs::write(repo.path().join("ln"), "plain\n").unwrap();
+        let error = working_tree_source(repo.path()).unwrap_err().to_string();
+        assert!(error.contains("no longer a symlink"), "{error}");
+
+        // Git records a regular file, but the working tree now holds a link.
+        let repo = checkout();
+        std::fs::remove_file(repo.path().join("kept.txt")).unwrap();
+        std::os::unix::fs::symlink("src/lib.rs", repo.path().join("kept.txt")).unwrap();
+        let error = working_tree_source(repo.path()).unwrap_err().to_string();
+        assert!(error.contains("Git records a regular file"), "{error}");
     }
 
     #[test]
