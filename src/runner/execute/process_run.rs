@@ -27,6 +27,13 @@ pub(super) fn run_task_process(
             EnvOverride::Secret(secret.expose().to_owned()),
         )
     }));
+    // Task-level and env-schema plain entries outrank secrets and inherited values.
+    env.extend(
+        context
+            .env()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
     let env = env.into_iter().collect::<Vec<_>>();
     // A sequence step's raw `{repo}`/`{project}` values reach a nested task the
     // same way its expanded environment does: through the spawn scope. A remote

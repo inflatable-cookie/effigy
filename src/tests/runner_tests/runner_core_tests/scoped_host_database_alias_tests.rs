@@ -1768,9 +1768,12 @@ fn a_container_task_keeps_the_canonical_alias_the_scope_network_answers() {
 
         let host = rendered_command(&checkout, "check");
         assert!(
-            host.command.contains(&format!("@{alias}:5432/app")),
-            "the host run receives this scope's alias: {}",
-            host.command
+            matches!(
+                host.env.get("DATABASE_URL"),
+                Some(crate::runner::task_engine::EnvOverride::Plain(value))
+                    if value.contains(&format!("@{alias}:5432/app"))
+            ),
+            "the host run receives this scope's alias in structured env"
         );
         assert!(
             host.host_aliases.is_some(),
@@ -1782,9 +1785,12 @@ fn a_container_task_keeps_the_canonical_alias_the_scope_network_answers() {
         // (`linked_worktree_container_target_resolves_its_own_declared_database_alias`).
         let remote = rendered_command(&checkout, "remote");
         assert!(
-            remote.command.contains("@postgres.acme.test:5432/app"),
-            "a container task keeps the declared alias: {}",
-            remote.command
+            matches!(
+                remote.env.get("DATABASE_URL"),
+                Some(crate::runner::task_engine::EnvOverride::Plain(value))
+                    if value.contains("@postgres.acme.test:5432/app")
+            ),
+            "a container task keeps the declared alias in structured env"
         );
         assert!(
             remote.host_aliases.is_none(),
@@ -1874,9 +1880,12 @@ fn host_alias_allows_host_only_task_with_unrelated_staged_container_missing_coli
         );
         let rendered = rendered_command(&checkout, "check");
         assert!(
-            rendered.command.contains(&format!("@{alias}:5432/app")),
-            "backing-service alias on unrelated environment still resolves in the linked worktree: {}",
-            rendered.command
+            matches!(
+                rendered.env.get("DATABASE_URL"),
+                Some(crate::runner::task_engine::EnvOverride::Plain(value))
+                    if value.contains(&format!("@{alias}:5432/app"))
+            ),
+            "backing-service alias on unrelated environment still resolves in the linked worktree"
         );
     });
 }

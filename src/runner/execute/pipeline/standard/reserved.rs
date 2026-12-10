@@ -82,22 +82,25 @@ pub(in crate::runner) fn run_reserved_shell(
             secrets = combined.into_iter().collect();
         }
         let mut built = command::build_task_command(preflight, selection, &schema)?;
+        let plain_env_keys = built.env.keys().cloned().collect::<BTreeSet<_>>();
         let mut inherited = Vec::new();
         if let Some(aliases) = built.host_aliases.as_mut() {
             aliases.require_published_in(&preflight.selector.task_name, &built.command)?;
             let pairs = secret_env_slice(&secrets);
-            (secrets, inherited) = aliases.resolve_delivered_env(
-                &built.plain_env_keys,
-                &pairs,
-                std::iter::empty(),
-                true,
-            )?;
+            (secrets, inherited) =
+                aliases.resolve_delivered_env(&plain_env_keys, &pairs, std::iter::empty(), true)?;
         }
-        let secret_env = secrets
-            .iter()
-            .filter(|(key, _)| !built.plain_env_keys.contains(key))
-            .map(|(key, value)| (key.clone(), value.expose().to_owned()))
-            .collect();
+        let mut workload_env = inherited
+            .into_iter()
+            .map(|(key, value)| (key, crate::runner::task_engine::EnvOverride::Plain(value)))
+            .collect::<BTreeMap<_, _>>();
+        for (key, value) in &secrets {
+            workload_env.insert(
+                key.clone(),
+                crate::runner::task_engine::EnvOverride::Secret(value.expose().to_owned()),
+            );
+        }
+        workload_env.extend(built.env);
         let name = preflight.selector.task_name.clone();
         let owned = OwnedRun {
             standard_shell: true,
@@ -116,6 +119,7 @@ pub(in crate::runner) fn run_reserved_shell(
             scratch: selection.task.uses_scratch(),
             secrets: secrets
                 .iter()
+                .filter(|(key, _)| !plain_env_keys.contains(*key))
                 .map(|(_, value)| value.expose().to_owned())
                 .chain(
                     crate::runner::secret_session::session_passphrase()
@@ -134,7 +138,7 @@ pub(in crate::runner) fn run_reserved_shell(
             cwd: preflight
                 .task_execution_root(&selection.catalog.catalog_root)
                 .to_path_buf(),
-            env: managed_run::workload_env(&inherited.into_iter().collect(), &secret_env),
+            env: workload_env.into_iter().collect(),
             pty: false,
             start_after_ms: 0,
             shutdown_on_exit: false,

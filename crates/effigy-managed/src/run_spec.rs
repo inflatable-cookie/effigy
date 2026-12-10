@@ -25,7 +25,7 @@ use command::{
     render_builtin_task_reference_invocation, render_command_template, render_remote_step_command,
     render_task_command, wrap_command_with_cwd, wrap_command_with_task_env,
 };
-pub use command::{render_remote_task_command, render_remote_template};
+pub use command::{render_remote_template, render_unwrapped_task_command};
 
 #[derive(Clone, Copy)]
 pub struct RunSpecContext<'a> {

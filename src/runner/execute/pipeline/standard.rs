@@ -128,9 +128,13 @@ pub(in crate::runner) fn run_standard_task(
             )?
         };
         let built = command::build_task_command(preflight, selection, &env_schema_resolved)?;
-        let plain_env_keys = built.plain_env_keys.clone();
-        let context =
-            ExecutionTaskContext::new(preflight, selection, built.command, built.remote_command);
+        let context = ExecutionTaskContext::new(
+            preflight,
+            selection,
+            built.command,
+            built.remote_command,
+            built.env,
+        );
         run_standard_task_inner(
             preflight,
             selection,
@@ -138,7 +142,6 @@ pub(in crate::runner) fn run_standard_task(
             &env_schema_resolved,
             Some(&task_secret_pairs),
             built.host_aliases,
-            &plain_env_keys,
             &mut run,
             &mut workload,
             tree,
@@ -310,7 +313,6 @@ fn run_standard_task_inner(
     env_schema_resolved: &Option<ResolvedEnv>,
     resolved_task_secrets: Option<&[(String, SecretString)]>,
     mut host_aliases: Option<HostAliasResolver>,
-    plain_env_keys: &BTreeSet<String>,
     run: &mut TaskRun,
     workload: &mut Option<WorkloadOutcome>,
     tree: super::super::sequence_run::ResolvedSteps,
@@ -439,6 +441,7 @@ fn run_standard_task_inner(
                 RunnerError::task_invocation("container route missing its activation snapshot")
             })?
             .policy;
+        let task_env = context.raw_env();
         let request = RoutedTaskExecRequest {
             repo_root: scope_root,
             invocation_cwd: preflight.task_execution_root(&selection.catalog.catalog_root),
@@ -446,7 +449,7 @@ fn run_standard_task_inner(
             task_args: &preflight.runtime_args_exec.passthrough,
             service,
             command: context.command(),
-            task_env: Some(&context.selection.task.env),
+            task_env: Some(&task_env),
             secret_env: secret_ref,
         };
         let exit = run_routed_task_remote(
@@ -477,8 +480,9 @@ fn run_standard_task_inner(
     // owner (contract 005, effigy#431 review).
     let (resolved_secret_env, inherited_env) = match host_aliases.as_mut() {
         Some(resolver) => {
+            let plain_env_keys = context.env().keys().cloned().collect::<BTreeSet<_>>();
             let (secret_env, inherited) = resolver.resolve_delivered_env(
-                plain_env_keys,
+                &plain_env_keys,
                 secret_ref.unwrap_or_default(),
                 std::iter::empty(),
                 true,
@@ -584,6 +588,7 @@ fn run_inline_workspace_standard_task(
         .ok_or_else(|| RunnerError::task_invocation("missing inline workspace exec working dir"))?;
     let activation = activate_inline_workspace_container_runtime(repo_root, &policy)?;
     let policy = activation.policy;
+    let task_env = context.raw_env();
     let request = RoutedTaskExecRequest {
         repo_root,
         invocation_cwd: &preflight.invocation_cwd,
@@ -591,7 +596,7 @@ fn run_inline_workspace_standard_task(
         task_args: &preflight.runtime_args_exec.passthrough,
         service: policy.primary_service.as_str(),
         command: context.command(),
-        task_env: Some(&context.selection.task.env),
+        task_env: Some(&task_env),
         secret_env: secret_ref,
     };
     let exit = run_routed_task_remote(
@@ -776,9 +781,13 @@ pub(in crate::runner) fn run_sequence_container_command(
         surface: selection.surface,
     };
     let built = command::build_task_command(preflight, &selected, &None)?;
-    let plain_env_keys = built.plain_env_keys.clone();
-    let context =
-        ExecutionTaskContext::new(preflight, &selected, built.command, built.remote_command);
+    let context = ExecutionTaskContext::new(
+        preflight,
+        &selected,
+        built.command,
+        built.remote_command,
+        built.env,
+    );
     let tree = super::super::sequence_run::resolve_tree(preflight, &selected)?;
     run_standard_task_inner(
         preflight,
@@ -787,7 +796,6 @@ pub(in crate::runner) fn run_sequence_container_command(
         &None,
         None,
         built.host_aliases,
-        &plain_env_keys,
         run,
         &mut None,
         tree,
