@@ -113,9 +113,8 @@ fn contains_project_placeholder(value: &str) -> bool {
 /// any explicit `PATH` override is captured for the shell preamble, while
 /// default runs prepend remote `node_modules/.bin` after `prepare`.
 ///
-/// `PlainCommand::remote_env` ranks last, above the spawn scope and the explicit
-/// overrides: it carries the raw `{repo}`/`{project}` values a sequence step
-/// resolved, so this host's checkout path never reaches the machine.
+/// A `Template` override travels as its raw `{repo}`/`{project}` value, so this
+/// host's checkout path never reaches the machine; a local spawn uses `local`.
 pub(super) fn remote_env_for_request(
     checkout: &Path,
     command: &PlainCommand<'_>,
@@ -130,13 +129,7 @@ pub(super) fn remote_env_for_request(
 
     let scoped = spawn_env::entries()
         .into_iter()
-        .chain(command.env.iter().cloned())
-        .chain(
-            command
-                .remote_env
-                .iter()
-                .map(|(key, value)| (key.clone(), EnvOverride::Plain(value.clone()))),
-        );
+        .chain(command.env.iter().cloned());
     for (key, value) in scoped {
         if key == OXIDE_PLATFORM
             || crate::runner::secret_session::is_session_access_key(OsStr::new(&key))
@@ -145,7 +138,9 @@ pub(super) fn remote_env_for_request(
         }
         if key == "PATH" {
             match value {
-                EnvOverride::Plain(path) => explicit_path = ExplicitPath::Set(path),
+                EnvOverride::Plain(path) | EnvOverride::Template { raw: path, .. } => {
+                    explicit_path = ExplicitPath::Set(path);
+                }
                 EnvOverride::Remove => explicit_path = ExplicitPath::Remove,
                 EnvOverride::Secret(_) => {
                     return Err(RunnerError::task_invocation(
@@ -156,7 +151,7 @@ pub(super) fn remote_env_for_request(
             continue;
         }
         match value {
-            EnvOverride::Plain(value) => {
+            EnvOverride::Plain(value) | EnvOverride::Template { raw: value, .. } => {
                 removed.remove(&key);
                 deferred_shell_env.retain(|(existing, _)| existing != &key);
                 if contains_project_placeholder(&value) {

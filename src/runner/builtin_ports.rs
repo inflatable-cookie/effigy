@@ -119,7 +119,6 @@ impl effigy_builtin::HostSuiteCustody for SuiteCustody {
                 .collect();
             let remote_command = crate::runner::task_engine::PlainCommand {
                 remote_command: None,
-                remote_env: &[],
                 command: request.command,
                 cwd: request.cwd,
                 env: suite_env,
@@ -194,7 +193,6 @@ impl SuiteCustody {
             run,
             crate::runner::task_engine::PlainCommand {
                 remote_command: None,
-                remote_env: &[],
                 command,
                 cwd,
                 env: plain_env,

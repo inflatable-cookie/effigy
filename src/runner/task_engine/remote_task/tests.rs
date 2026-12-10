@@ -17,7 +17,6 @@ use super::*;
 fn command<'a>(command: &'a str, cwd: &'a Path) -> PlainCommand<'a> {
     PlainCommand {
         remote_command: None,
-        remote_env: &[],
         command,
         cwd,
         env: Vec::new(),

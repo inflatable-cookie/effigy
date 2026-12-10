@@ -95,7 +95,6 @@ fn start(root: &Path, task: &str, key: &RunKey, command: &str) -> std::thread::J
             &mut run,
             PlainCommand {
                 remote_command: None,
-                remote_env: &[],
                 command: &command,
                 cwd: &root,
                 env: Vec::new(),

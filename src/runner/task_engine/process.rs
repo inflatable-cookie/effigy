@@ -51,11 +51,6 @@ pub(in crate::runner) struct PlainCommand<'a> {
     /// place of `{repo}`). Placement sends this form when set; the local
     /// `command` still runs on this host and labels every error.
     pub(in crate::runner) remote_command: Option<&'a str>,
-    /// Overrides that still carry `{repo}` or `{project}` raw, so a remote
-    /// placement expands them to its own checkout. They rank above the spawn
-    /// scope's already-expanded values for the remote request only; a local
-    /// spawn keeps the scope as it is.
-    pub(in crate::runner) remote_env: &'a [(String, String)],
     pub(in crate::runner) cwd: &'a Path,
     /// Overrides on top of this process's environment. Secrets stay out of
     /// argv and are redacted from any capture (K12).
@@ -64,11 +59,18 @@ pub(in crate::runner) struct PlainCommand<'a> {
     pub(in crate::runner) timeout_ms: Option<u64>,
 }
 
-/// A spawn-environment override carried as a secret: redacted from every
-/// capture and never placed in argv.
+/// One environment override. `Template` is a plain value that still names
+/// `{repo}` or `{project}`: a local spawn uses `local`, the expansion on this
+/// host, while a remote placement sends `raw` and expands it on its own machine.
 #[derive(Clone)]
 pub(in crate::runner) enum EnvOverride {
     Plain(String),
+    Template {
+        local: String,
+        raw: String,
+    },
+    /// A spawn-environment override carried as a secret: redacted from every
+    /// capture and never placed in argv.
     Secret(String),
     Remove,
 }
@@ -655,7 +657,9 @@ pub(in crate::runner) fn environment(
         }
         let value = match value {
             EnvOverride::Remove => unreachable!(),
-            EnvOverride::Plain(value) => EnvValue::Plain(OsString::from(value)),
+            EnvOverride::Plain(value) | EnvOverride::Template { local: value, .. } => {
+                EnvValue::Plain(OsString::from(value))
+            }
             EnvOverride::Secret(value) if value.is_empty() => EnvValue::Plain(OsString::new()),
             EnvOverride::Secret(value) => {
                 EnvValue::Secret(SecretValue::new(value.into_bytes()).map_err(|error| {
