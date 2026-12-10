@@ -12,7 +12,8 @@ use tokio::time::{sleep, timeout};
 use super::error::RunnerError;
 use super::feedback::live_progress;
 use super::gateway_client::paths::{
-    active_home, active_paths, selected_private_root, IDENTITY, PRIVATE_STATE_ROOT_ENV,
+    active_home, active_paths, read_effigy_setup, selected_private_root, IDENTITY,
+    INSTALLATION_RECEIPT, PRIVATE_STATE_ROOT_ENV,
 };
 use super::gateway_client::{
     connect_optional, desired::load_desired_routes, ensure_connected_and_reconcile, read_status,
@@ -130,20 +131,220 @@ pub(super) fn run_gateway(args: GatewayArgs) -> Result<String, RunnerError> {
 pub(in crate::runner) fn gateway_up_for_managed_task() -> Result<(), RunnerError> {
     let location = GatewayLocation::resolve(None)?;
     refuse_fixture_mutation(location.is_private())?;
-    let report = start_detached(&location, None, false)?;
-    report.warn_on_skipped_routes();
-    Ok(())
+    let needs_setup = setup_needed(&location);
+    let interactive = interactive_gateway_setup_allowed(location.is_private());
+    gateway_up_with_setup_offer(
+        needs_setup,
+        interactive,
+        false,
+        |kind| prompt_gateway_setup_offer(kind),
+        || setup::run(&[], false, false).map(|_| ()),
+        || {
+            let report = start_detached(&location, None, false)?;
+            report.warn_on_skipped_routes();
+            Ok(())
+        },
+        |error| classify_gateway_start_error(&location, error),
+    )
 }
 
-fn refuse_fixture_mutation(private: bool) -> Result<(), RunnerError> {
-    let is_fixture = cfg!(test)
+/// Why the machine gateway cannot simply be started for a managed task: it
+/// was never set up, or a legacy Effigy gateway installation still occupies
+/// the machine and must be migrated in place first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupNeeded {
+    Missing,
+    Legacy,
+}
+
+impl SetupNeeded {
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::Missing => {
+                "The machine gateway is not set up yet, so container startup cannot continue."
+            }
+            Self::Legacy => {
+                "A legacy Effigy gateway installation is still in place and must be migrated \
+                 in place before container startup can continue."
+            }
+        }
+    }
+
+    fn refusal(self) -> RunnerError {
+        let remedy = match self {
+            Self::Missing => {
+                "the machine gateway is not set up\n\n  Next: Run `effigy gateway setup`, then retry this command"
+            }
+            Self::Legacy => {
+                "a legacy Effigy gateway installation is still in place\n\n  Next: Run `effigy gateway setup` to migrate it in place, then retry this command"
+            }
+        };
+        RunnerError::task_invocation(remedy)
+    }
+}
+
+/// Whether the machine gateway still needs `effigy gateway setup` (or its
+/// in-place legacy migration) before a managed task may start it. A private
+/// gateway root never needs host setup, and a complete Effigy setup receipt
+/// or a Barge installation receipt both count as set up.
+fn setup_needed(location: &GatewayLocation) -> Option<SetupNeeded> {
+    if location.is_private() {
+        return None;
+    }
+    if location.observe_legacy().is_some() {
+        return Some(SetupNeeded::Legacy);
+    }
+    match read_effigy_setup(&location.paths.state) {
+        Ok(Some(setup)) if !setup.pending => return None,
+        Ok(_) => {}
+        // A receipt that cannot be read surfaces through the start attempt.
+        Err(_) => return None,
+    }
+    if location
+        .paths
+        .state
+        .join(INSTALLATION_RECEIPT)
+        .symlink_metadata()
+        .is_ok()
+    {
+        return None;
+    }
+    Some(SetupNeeded::Missing)
+}
+
+/// A start failure that names a missing bind broker or a legacy gateway is
+/// the same setup offer, for a machine whose setup state changed (or was
+/// incomplete) after the pre-check above.
+fn classify_gateway_start_error(
+    location: &GatewayLocation,
+    error: &RunnerError,
+) -> Option<SetupNeeded> {
+    if location.is_private() {
+        return None;
+    }
+    if location.observe_legacy().is_some() {
+        return Some(SetupNeeded::Legacy);
+    }
+    let text = error.to_string();
+    if text.contains(legacy::MIGRATION_HINT) {
+        return Some(SetupNeeded::Legacy);
+    }
+    if text.contains("the macOS gateway bind broker is not installed") {
+        return Some(SetupNeeded::Missing);
+    }
+    None
+}
+
+/// Whether this invocation may ask, on the terminal, to run gateway setup
+/// now. JSON output, a managed pane, fixture mode and any prompt opt-out all
+/// refuse the prompt; the caller then fails with the setup remedy instead.
+fn interactive_gateway_setup_allowed(is_private: bool) -> bool {
+    !is_private
+        && !in_fixture_process()
+        && !effigy_ui::steps::in_managed_pane()
+        && super::interactive_prompt_allowed(false)
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
+/// Start the gateway for a managed task, offering `effigy gateway setup`
+/// first when the machine gateway is missing or legacy. The prompt, setup
+/// and start steps are injected so tests never invoke sudo or mutate host
+/// gateway state.
+fn gateway_up_with_setup_offer(
+    needs_setup: Option<SetupNeeded>,
+    interactive: bool,
+    output_json: bool,
+    mut prompt: impl FnMut(SetupNeeded) -> Result<bool, RunnerError>,
+    mut run_setup: impl FnMut() -> Result<(), RunnerError>,
+    mut start: impl FnMut() -> Result<(), RunnerError>,
+    classify_error: impl Fn(&RunnerError) -> Option<SetupNeeded>,
+) -> Result<(), RunnerError> {
+    if let Some(kind) = needs_setup {
+        offer_gateway_setup(kind, interactive, output_json, &mut prompt, &mut run_setup)?;
+        return start();
+    }
+    match start() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let Some(kind) = classify_error(&error) else {
+                return Err(error);
+            };
+            offer_gateway_setup(kind, interactive, output_json, &mut prompt, &mut run_setup)?;
+            start()
+        }
+    }
+}
+
+fn offer_gateway_setup(
+    kind: SetupNeeded,
+    interactive: bool,
+    output_json: bool,
+    prompt: &mut dyn FnMut(SetupNeeded) -> Result<bool, RunnerError>,
+    run_setup: &mut dyn FnMut() -> Result<(), RunnerError>,
+) -> Result<(), RunnerError> {
+    if !interactive || output_json {
+        return Err(kind.refusal());
+    }
+    if !prompt(kind)? {
+        return Err(kind.refusal());
+    }
+    run_setup()
+}
+
+fn prompt_gateway_setup_offer(kind: SetupNeeded) -> Result<bool, RunnerError> {
+    effigy_ui::steps::prompt_terminal_stderr(|stdin, stderr| {
+        prompt_gateway_setup(kind, stdin, stderr)
+    })
+}
+
+/// Ask on `output` and read the answer from `input`. Empty Enter accepts;
+/// EOF (no answer at all) declines, because nothing confirmed the sudo run.
+fn prompt_gateway_setup(
+    kind: SetupNeeded,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> Result<bool, RunnerError> {
+    let mut ask = || -> std::io::Result<bool> {
+        writeln!(output, "{}", kind.explanation())?;
+        write!(
+            output,
+            "Run `effigy gateway setup` now (requires sudo)? [Y/n]: "
+        )?;
+        output.flush()?;
+        let mut answer = String::new();
+        if input.read_line(&mut answer)? == 0 {
+            return Ok(false);
+        }
+        Ok(parse_setup_confirmation(&answer))
+    };
+    ask().map_err(|error| {
+        RunnerError::task_invocation(format!(
+            "could not ask whether to run `effigy gateway setup`: {error}\n\n  Next: Run `effigy gateway setup`, then retry this command"
+        ))
+    })
+}
+
+fn parse_setup_confirmation(answer: &str) -> bool {
+    matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "" | "y" | "yes"
+    )
+}
+
+fn in_fixture_process() -> bool {
+    cfg!(test)
         || (cfg!(debug_assertions)
             && std::env::vars_os().any(|(key, _)| {
                 key.to_string_lossy().starts_with("EFFIGY_TEST_") || key == "NEXTEST"
             }))
         || std::env::current_exe()
             .ok()
-            .is_some_and(|exe| exe.parent().is_some_and(|parent| parent.ends_with("deps")));
+            .is_some_and(|exe| exe.parent().is_some_and(|parent| parent.ends_with("deps")))
+}
+
+fn refuse_fixture_mutation(private: bool) -> Result<(), RunnerError> {
+    let is_fixture = in_fixture_process();
     if !private && is_fixture {
         return Err(RunnerError::task_invocation(format!(
             "fixture process has no private gateway root; set `{PRIVATE_STATE_ROOT_ENV}` to an owner-only directory"

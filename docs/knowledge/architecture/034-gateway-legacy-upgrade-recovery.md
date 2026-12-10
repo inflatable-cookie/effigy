@@ -33,3 +33,14 @@ succeeds. A live legacy daemon needs one of the two recovery commands.
 
 See [architecture 035](035-gateway-endpoint-store.md) for route storage and
 reconciliation.
+
+## Missing setup during container startup
+
+When container or managed-task startup finds no completed Effigy setup
+receipt and no Barge installation receipt, or finds a legacy installation
+still in place, an interactive terminal invocation offers to run
+`effigy gateway setup` on the spot (default yes; sudo is never invoked
+without that confirmation) and then continues startup. Non-interactive,
+`--json`, managed-pane and fixture invocations never prompt: they fail with
+a `Next:` remedy naming `effigy gateway setup`. Private gateway roots
+never trigger the offer.

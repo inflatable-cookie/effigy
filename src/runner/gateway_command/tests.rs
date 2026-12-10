@@ -719,3 +719,257 @@ fn legacy_gateway_commands_offer_migration_without_spawning() {
     let private_status = runtime.block_on(status(&private_location, false)).unwrap();
     assert!(private_status.starts_with("Gateway is stopped"));
 }
+
+/// One run of the setup-offer seam with stubbed prompt, setup and start.
+struct OfferRun {
+    events: Vec<String>,
+    prompted: String,
+    result: Result<(), RunnerError>,
+}
+
+fn offer_run(
+    needs_setup: Option<SetupNeeded>,
+    interactive: bool,
+    output_json: bool,
+    answer: &str,
+    start_results: Vec<Result<(), RunnerError>>,
+) -> OfferRun {
+    use std::cell::RefCell;
+    use std::io::Cursor;
+
+    let events = RefCell::new(Vec::<String>::new());
+    let prompted = RefCell::new(String::new());
+    let starts = RefCell::new(start_results.into_iter());
+    let result = gateway_up_with_setup_offer(
+        needs_setup,
+        interactive,
+        output_json,
+        |kind| {
+            events.borrow_mut().push("prompt".to_owned());
+            let mut output = Vec::new();
+            let accepted = prompt_gateway_setup(
+                kind,
+                &mut Cursor::new(answer.as_bytes().to_vec()),
+                &mut output,
+            )?;
+            *prompted.borrow_mut() = String::from_utf8(output).unwrap();
+            Ok(accepted)
+        },
+        || {
+            events.borrow_mut().push("setup".to_owned());
+            Ok(())
+        },
+        || {
+            events.borrow_mut().push("start".to_owned());
+            starts.borrow_mut().next().expect("start stub result")
+        },
+        |error| {
+            let text = error.to_string();
+            if text.contains("bind broker is not installed") {
+                Some(SetupNeeded::Missing)
+            } else if text.contains(legacy::MIGRATION_HINT) {
+                Some(SetupNeeded::Legacy)
+            } else {
+                None
+            }
+        },
+    );
+    OfferRun {
+        events: events.into_inner(),
+        prompted: prompted.into_inner(),
+        result,
+    }
+}
+
+#[test]
+fn missing_gateway_interactive_yes_runs_setup_then_starts() {
+    for answer in ["y\n", "\n"] {
+        let run = offer_run(
+            Some(SetupNeeded::Missing),
+            true,
+            false,
+            answer,
+            vec![Ok(())],
+        );
+        run.result.unwrap();
+        assert_eq!(
+            run.events,
+            ["prompt", "setup", "start"],
+            "answer={answer:?}"
+        );
+        assert!(
+            run.prompted.contains("not set up yet")
+                && run
+                    .prompted
+                    .contains("Run `effigy gateway setup` now (requires sudo)? [Y/n]: "),
+            "{}",
+            run.prompted
+        );
+    }
+}
+
+#[test]
+fn legacy_gateway_interactive_yes_runs_setup_then_starts() {
+    let run = offer_run(
+        Some(SetupNeeded::Legacy),
+        true,
+        false,
+        "yes\n",
+        vec![Ok(())],
+    );
+    run.result.unwrap();
+    assert_eq!(run.events, ["prompt", "setup", "start"]);
+    assert!(
+        run.prompted.contains("legacy Effigy gateway")
+            && run
+                .prompted
+                .contains("Run `effigy gateway setup` now (requires sudo)? [Y/n]: "),
+        "{}",
+        run.prompted
+    );
+}
+
+#[test]
+fn interactive_decline_skips_setup_and_names_the_command() {
+    let run = offer_run(Some(SetupNeeded::Missing), true, false, "n\n", vec![Ok(())]);
+    let error = run.result.unwrap_err();
+    assert_eq!(run.events, ["prompt"]);
+    let text = error.to_string();
+    assert!(
+        text.contains("`effigy gateway setup`") && text.contains("Next:"),
+        "{text}"
+    );
+}
+
+#[test]
+fn non_interactive_or_json_never_prompts_or_runs_setup() {
+    for (interactive, output_json) in [(false, false), (true, true), (false, true)] {
+        let run = offer_run(
+            Some(SetupNeeded::Missing),
+            interactive,
+            output_json,
+            "y\n",
+            vec![Ok(())],
+        );
+        let error = run.result.unwrap_err();
+        assert!(
+            run.events.is_empty(),
+            "interactive={interactive} json={output_json} events={:?}",
+            run.events
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("`effigy gateway setup`") && text.contains("Next:"),
+            "{text}"
+        );
+    }
+    // The legacy refusal names the in-place migration instead.
+    let run = offer_run(Some(SetupNeeded::Legacy), false, false, "y\n", vec![Ok(())]);
+    let text = run.result.unwrap_err().to_string();
+    assert!(
+        text.contains("migrate it in place") && text.contains("`effigy gateway setup`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn start_failure_classified_as_missing_offers_setup_and_retries() {
+    let refused =
+        RunnerError::task_invocation("the macOS gateway bind broker is not installed here");
+    let run = offer_run(None, true, false, "\n", vec![Err(refused), Ok(())]);
+    run.result.unwrap();
+    assert_eq!(run.events, ["start", "prompt", "setup", "start"]);
+
+    // An unclassified start failure is returned untouched, with no offer.
+    let other = RunnerError::task_invocation("some unrelated start failure");
+    let run = offer_run(None, true, false, "y\n", vec![Err(other)]);
+    assert_eq!(run.events, ["start"]);
+    assert!(run
+        .result
+        .unwrap_err()
+        .to_string()
+        .contains("some unrelated start failure"));
+}
+
+#[test]
+fn setup_prompt_parsing_defaults_to_yes_only_on_an_answer() {
+    for (answer, accepted) in [
+        ("", true),
+        ("y", true),
+        ("Y", true),
+        ("yes", true),
+        (" Yes ", true),
+        ("n", false),
+        ("no", false),
+        ("anything else", false),
+    ] {
+        assert_eq!(parse_setup_confirmation(answer), accepted, "{answer:?}");
+    }
+    // EOF is not an answer: nothing confirmed a sudo run.
+    let mut output = Vec::new();
+    let accepted = prompt_gateway_setup(
+        SetupNeeded::Missing,
+        &mut std::io::Cursor::new(Vec::<u8>::new()),
+        &mut output,
+    )
+    .unwrap();
+    assert!(!accepted);
+}
+
+#[test]
+fn setup_needed_classifies_receipts_and_never_private_roots() {
+    use crate::runner::gateway_client::paths::{EffigySetup, EFFIGY_SETUP_RECEIPT};
+
+    let root = gateway_state("gc-setup-needed");
+    let home = root.path().to_owned();
+    let mut location = GatewayLocation {
+        paths: private_paths(&home),
+        home: home.clone(),
+        private_root: None,
+        legacy_paths: None,
+    };
+    let state = location.paths.state.clone();
+    std::fs::create_dir_all(&state).unwrap();
+
+    // A private root never needs host setup.
+    location.private_root = Some(state.clone());
+    assert_eq!(setup_needed(&location), None);
+    location.private_root = None;
+    // No receipt at all: the machine gateway was never set up.
+    assert_eq!(setup_needed(&location), Some(SetupNeeded::Missing));
+
+    // A pending setup is still missing; completing it counts as set up.
+    let pending = EffigySetup {
+        pending: true,
+        suffixes: vec!["test".to_owned()],
+        #[cfg(target_os = "macos")]
+        broker_digest: "fixture".to_owned(),
+        ca_root: None,
+        ca_external: false,
+    };
+    std::fs::write(
+        state.join(EFFIGY_SETUP_RECEIPT),
+        serde_json::to_string(&pending).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(setup_needed(&location), Some(SetupNeeded::Missing));
+    let complete = EffigySetup {
+        pending: false,
+        ..pending
+    };
+    std::fs::write(
+        state.join(EFFIGY_SETUP_RECEIPT),
+        serde_json::to_string(&complete).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(setup_needed(&location), None);
+
+    // A Barge installation receipt also counts as set up.
+    std::fs::remove_file(state.join(EFFIGY_SETUP_RECEIPT)).unwrap();
+    std::fs::write(
+        state.join(crate::runner::gateway_client::paths::INSTALLATION_RECEIPT),
+        "{}",
+    )
+    .unwrap();
+    assert_eq!(setup_needed(&location), None);
+}
