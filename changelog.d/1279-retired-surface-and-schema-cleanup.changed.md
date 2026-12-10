@@ -1,0 +1,1 @@
+Retired the `distribution` built-in command (repository tasks named `distribution` keep working), refreshed the `state` listing to describe the `artifact inspect|stage|capture` surface, and removed the unsupported task `cache` key from the manifest JSON Schema while keeping a clear refusal for manifests that still declare it.

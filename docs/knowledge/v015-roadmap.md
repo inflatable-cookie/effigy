@@ -1,9 +1,15 @@
 # Effigy v0.15 roadmap
 
+> Historical record: this page froze with the v0.15 release and is kept for
+> its release gates and qualification evidence. It no longer directs work.
+> Nucleus owns live task status, lane order and proof receipts (`plan.get`
+> in the Nucleus skill); open design questions live in
+> [questions.md](questions.md).
+
 Current direction: Q-011–Q-017 in [questions.md](questions.md), the runtime
 contracts, and the dated release direction in
 [release.md](contracts/release.md#release-proof-obligations).
-Queue owns live task status, lane order and proof receipts. This page states
+Nucleus owns live task status, lane order and proof receipts. This page states
 durable release gates; it does not qualify a source head or authorize native
 windows, installation, production enablement or publication.
 

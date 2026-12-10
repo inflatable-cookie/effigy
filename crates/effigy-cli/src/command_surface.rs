@@ -229,7 +229,7 @@ pub const GENERAL_HELP_ENTRIES: &[GeneralHelpEntry] = &[
     GeneralHelpEntry {
         group: HelpGroup::Deliver,
         command: "effigy state",
-        description: "Plan layered state stacks, and inspect, stage, or capture data artifacts",
+        description: "Inspect, stage, or capture data artifacts",
         deferred_builtin: None,
         help_argument: Some("state"),
     },

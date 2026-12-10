@@ -230,7 +230,6 @@ env = { A = "b" }
 env_file = ".env"
 secrets = "required"
 admission = "heavy"
-cache = { enabled = true, inputs = ["src"] }
 concurrent = [{ name = "api", run = "a", run_in = "host", setup = ["true"], after = ["environment"] }]
 profiles = { admin = { concurrent = [{ task = "string" }] } }
 

@@ -106,9 +106,9 @@ pub use task_runtime::{
     ManifestEnvEntry, ManifestEnvFileDirective, ManifestInlineTaskDefinition,
     ManifestManagedConcurrentEntry, ManifestManagedProfile, ManifestManagedRun,
     ManifestManagedRunStep, ManifestManagedRunStepTable, ManifestParallelStep, ManifestRunStepEnv,
-    ManifestRunStepLeaf, ManifestTask, ManifestTaskAdmission, ManifestTaskCache,
-    ManifestTaskLikeDefinition, ManifestTaskOrReferenceDefinition, ManifestTaskRunIn,
-    ManifestTaskSecretsMode, ManifestTaskVisibility,
+    ManifestRunStepLeaf, ManifestTask, ManifestTaskAdmission, ManifestTaskLikeDefinition,
+    ManifestTaskOrReferenceDefinition, ManifestTaskRunIn, ManifestTaskSecretsMode,
+    ManifestTaskVisibility,
 };
 use test_config::ManifestTestConfig;
 pub use test_config::{

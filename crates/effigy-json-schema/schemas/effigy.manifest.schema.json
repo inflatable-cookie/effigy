@@ -2139,9 +2139,6 @@
         "admission": {
           "$ref": "#/$defs/ManifestTaskAdmission"
         },
-        "cache": {
-          "$ref": "#/$defs/ManifestTaskCache"
-        },
         "concurrent": {
           "items": {
             "$ref": "#/$defs/ManifestManagedConcurrentEntry"
@@ -2240,37 +2237,6 @@
         "heavy"
       ],
       "type": "string"
-    },
-    "ManifestTaskCache": {
-      "additionalProperties": false,
-      "properties": {
-        "enabled": {
-          "default": false,
-          "type": "boolean"
-        },
-        "env": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "inputs": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "outputs": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
     },
     "ManifestTaskDefaultsConfig": {
       "additionalProperties": false,

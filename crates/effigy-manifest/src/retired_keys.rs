@@ -146,6 +146,9 @@ fn reject_retired_keys(value: &Value) -> Result<(), String> {
     if let Some(tasks) = root.get("tasks").and_then(Value::as_table) {
         for (name, task) in tasks {
             if let Some(table) = task.as_table() {
+                if table.contains_key("cache") {
+                    return Err(format!("`tasks.{name}.cache` is not supported: Effigy has no task result cache. Delete `cache` from the task"));
+                }
                 for key in ["depends_on", "retry", "retry_delay_ms", "fail_fast"] {
                     if table.contains_key(key) {
                         return Err(format!("`tasks.{name}.{key}` was removed in v0.15: sequences run in declaration order and stop on the first failed step. Delete `{key}`; use separate tasks or the tool's own retry policy when needed"));
@@ -293,6 +296,23 @@ mod tests {
             error.contains("docs/knowledge/deployment-data-workflows.md"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn task_cache_is_refused_with_the_no_cache_replacement() {
+        for manifest in [
+            "[tasks.build]\nrun = 'echo build'\n[tasks.build.cache]\nenabled = true\n",
+            "[tasks.build]\nrun = 'echo build'\ncache = { enabled = true }\n",
+        ] {
+            let error = toml::from_str::<TaskManifest>(manifest)
+                .expect_err("retired task cache field")
+                .to_string();
+            assert!(error.contains("`tasks.build.cache`"), "{manifest}: {error}");
+            assert!(
+                error.contains("no task result cache"),
+                "{manifest}: {error}"
+            );
+        }
     }
 
     #[test]

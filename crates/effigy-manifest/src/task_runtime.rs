@@ -59,8 +59,6 @@ pub struct ManifestTask {
     /// enabled for `[release.gates]`).
     #[serde(default)]
     pub profiles: BTreeMap<String, ManifestManagedProfile>,
-    #[serde(default)]
-    pub cache: Option<ManifestTaskCache>,
     /// `false` keeps this task out of the configured per-run scratch
     /// directory (user config `[scratch]`). Unset or `true` uses it.
     #[serde(default)]
@@ -467,19 +465,6 @@ pub enum ManifestEnvEntry {
 pub struct ManifestManagedProfile {
     #[serde(default)]
     pub concurrent: Vec<ManifestManagedConcurrentEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, serde::Deserialize, Default, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ManifestTaskCache {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub inputs: Vec<String>,
-    #[serde(default)]
-    pub outputs: Vec<String>,
-    #[serde(default)]
-    pub env: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
