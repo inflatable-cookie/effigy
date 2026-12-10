@@ -811,8 +811,10 @@ fn exit141_inventory_and_ownership_controls() {
 }
 
 /// The child half of [`exit141_inventory_and_ownership_controls`].
+/// Ignored in a normal run: it requires the parent's private fixture
+/// environment and runs only via `--ignored` from that parent.
 #[test]
-#[ignore]
+#[ignore = "child half of exit141_inventory_and_ownership_controls; run only via --ignored from that parent"]
 fn inventory_and_ownership_child() {
     let root = std::env::var("EFFIGY_EXIT141_FIXTURE")
         .map(PathBuf::from)
