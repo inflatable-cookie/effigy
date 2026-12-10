@@ -19,11 +19,24 @@ pub(crate) fn drain_process_fixtures() {
     }
 }
 
-/// A Unix socket path must fit `sun_path` (104 bytes on macOS and Linux). A
-/// managed run's control socket is `<home>/.effigy/state/sock/` plus a
+/// The longest absolute pathname a Unix socket address accepts: `sun_path` is
+/// 104 bytes on macOS and Linux including its terminating NUL. Every socket
+/// path a fixture home answers must be at most this long.
+pub const SUN_PATH_MAX: usize = 103;
+
+/// A managed run's control socket is `<home>/.effigy/state/sock/` plus a
 /// 26-character run id and `.sock` (55 bytes). Keep room for that suffix when
 /// the platform needs a short absolute path.
 pub const SHORT_PATH_MAX: usize = 47;
+
+/// The socket a private gateway binds directly inside a fixture home
+/// (`barge_gateway::Paths::new(root).control`).
+const CONTROL_SOCKET_SUFFIX: &str = "/control.sock";
+
+/// The longest fixture home that still leaves room for an absolutely bound
+/// [`CONTROL_SOCKET_SUFFIX`], inclusive. [`Fixture::short_home`] never hands out
+/// a longer home, and a root too deep for that is refused by name.
+pub const SHORT_HOME_MAX: usize = SUN_PATH_MAX - CONTROL_SOCKET_SUFFIX.len();
 
 /// The shortest name a fixture falls back to when the caller's prefix does not
 /// fit the socket budget.
@@ -43,20 +56,77 @@ fn configured_root() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// Whether `tempfile` can create a fixture named `name` with `rand_bytes`
-/// random characters under `parent` and stay inside the socket budget.
-fn fits(parent: &Path, name: &str, rand_bytes: usize) -> bool {
+/// The length of the fixture path `tempfile` would create for `name` with
+/// `rand_bytes` random characters under `parent`.
+fn fixture_len(parent: &Path, name: &str, rand_bytes: usize) -> usize {
     parent
         .join(format!("{name}{}", "X".repeat(rand_bytes)))
         .as_os_str()
         .len()
-        < SHORT_PATH_MAX
+}
+
+/// Whether `tempfile` can create a fixture named `name` with `rand_bytes`
+/// random characters under `parent` and stay inside the socket budget.
+fn fits(parent: &Path, name: &str, rand_bytes: usize) -> bool {
+    fixture_len(parent, name, rand_bytes) < SHORT_PATH_MAX
+}
+
+/// The longest head of `name` that still leaves room for the fixture's own
+/// [`CONTROL_SOCKET_SUFFIX`] under `parent`, or `None` when not even one
+/// character fits. A deep root shortens the caller's prefix instead of letting a
+/// fixture fail at bind time; the leading characters stay recognizable.
+fn bounded_home_name(parent: &Path, name: &str, rand_bytes: usize) -> Option<String> {
+    let room = SHORT_HOME_MAX.saturating_sub(parent.as_os_str().len() + 1 + rand_bytes);
+    let mut end = room.min(name.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    (end > 0).then(|| name[..end].to_owned())
+}
+
+/// The refusal for a root that cannot hold even the shortest fixture name inside
+/// the managed-run socket budget.
+fn tight_root_error(canonical: &Path, prefix: &str) -> io::Error {
+    io::Error::other(format!(
+        "temp root `{}` is {} bytes; an absolute socket-safe `{prefix}` fixture needs a root \
+         of at most {SHORT_TEMP_ROOT_MAX} bytes (fixture path strictly <{SHORT_PATH_MAX} bytes). \
+         Choose a shorter run root before starting the selector; a child cannot shorten this \
+         root and a fixture is never placed outside it",
+        canonical.display(),
+        canonical.as_os_str().len(),
+    ))
+}
+
+/// The refusal for a root that cannot hold even the shortest fixture home whose
+/// own `control.sock` fits a Unix socket address.
+fn home_root_error(canonical: &Path, prefix: &str) -> io::Error {
+    io::Error::other(format!(
+        "temp root `{}` is {} bytes; a `{prefix}` fixture home needs a root of at most \
+         {} bytes so that its `{}` socket fits {SUN_PATH_MAX} bytes. Choose a shorter run root \
+         before starting the selector; a child cannot shorten this root and a fixture is never \
+         placed outside it",
+        canonical.display(),
+        canonical.as_os_str().len(),
+        SHORT_HOME_MAX - 2 - MINIMAL_RAND_BYTES,
+        CONTROL_SOCKET_SUFFIX.trim_start_matches('/'),
+    ))
+}
+
+/// The name and random characters that keep a fixture inside the managed-run
+/// socket budget, when the root is shallow enough for one.
+fn tight_name(canonical: &Path, prefix: &str) -> Option<(String, usize)> {
+    if fits(canonical, prefix, DEFAULT_RAND_BYTES) {
+        return Some((prefix.to_owned(), DEFAULT_RAND_BYTES));
+    }
+    fits(canonical, MINIMAL_PREFIX, MINIMAL_RAND_BYTES)
+        .then(|| (MINIMAL_PREFIX.to_owned(), MINIMAL_RAND_BYTES))
 }
 
 /// Prefer a short path when one fits inside the assigned root. On macOS and
 /// Linux the kernel binds and probes sockets relative to a verified directory
-/// (`effigy_kernel::socket_at`), so a deeper root needs no pathname workaround.
-/// Other platforms still require a short absolute socket path.
+/// (`effigy_kernel::socket_at`), so a deeper root needs no pathname workaround
+/// for a managed run's own control socket. Other platforms still require a short
+/// absolute socket path.
 ///
 /// Every fixture stays inside the assigned root, including confined nested
 /// roots. A child cannot shorten an overlong parent, and no ancestor or
@@ -67,23 +137,45 @@ fn short_location(
     directory_relative_sockets: bool,
 ) -> io::Result<(PathBuf, String, usize)> {
     let canonical = fs::canonicalize(&configured).unwrap_or_else(|_| configured.clone());
-    if fits(&canonical, prefix, DEFAULT_RAND_BYTES) {
-        return Ok((configured, prefix.to_owned(), DEFAULT_RAND_BYTES));
-    }
-    if fits(&canonical, MINIMAL_PREFIX, MINIMAL_RAND_BYTES) {
-        return Ok((configured, MINIMAL_PREFIX.to_owned(), MINIMAL_RAND_BYTES));
+    if let Some((name, rand_bytes)) = tight_name(&canonical, prefix) {
+        return Ok((configured, name, rand_bytes));
     }
     if directory_relative_sockets {
         return Ok((configured, prefix.to_owned(), DEFAULT_RAND_BYTES));
     }
-    Err(io::Error::other(format!(
-        "temp root `{}` is {} bytes; an absolute socket-safe `{prefix}` fixture needs a root \
-         of at most {SHORT_TEMP_ROOT_MAX} bytes (fixture path strictly <{SHORT_PATH_MAX} bytes). \
-         Choose a shorter run root before starting the selector; a child cannot shorten this \
-         root and a fixture is never placed outside it",
-        canonical.display(),
-        canonical.as_os_str().len(),
-    )))
+    Err(tight_root_error(&canonical, prefix))
+}
+
+/// [`short_location`] for a fixture HOME, which also owes room for the socket a
+/// fixture binds inside it by absolute pathname.
+///
+/// A home short enough for a managed run's control socket layout is still
+/// preferred. A deeper root cannot hold that, but it can still hold
+/// `control.sock`: the home budget is [`SUN_PATH_MAX`] less
+/// [`CONTROL_SOCKET_SUFFIX`], and the caller's prefix is shortened only as far
+/// as that budget requires. A root too deep for even the minimal name is refused
+/// rather than handing back a home whose sockets would fail at bind time.
+fn short_home_location(
+    configured: PathBuf,
+    prefix: &str,
+    directory_relative_sockets: bool,
+) -> io::Result<(PathBuf, String, usize)> {
+    let canonical = fs::canonicalize(&configured).unwrap_or_else(|_| configured.clone());
+    if let Some((name, rand_bytes)) = tight_name(&canonical, prefix) {
+        return Ok((configured, name, rand_bytes));
+    }
+    if directory_relative_sockets {
+        for (rand_bytes, candidate) in [
+            (DEFAULT_RAND_BYTES, prefix),
+            (MINIMAL_RAND_BYTES, MINIMAL_PREFIX),
+        ] {
+            if let Some(name) = bounded_home_name(&canonical, candidate, rand_bytes) {
+                return Ok((configured, name, rand_bytes));
+            }
+        }
+        return Err(home_root_error(&canonical, prefix));
+    }
+    Err(tight_root_error(&canonical, prefix))
 }
 
 // Keep this in step with the directory-relative socket implementations in the
@@ -188,11 +280,16 @@ impl Fixture {
     }
 
     /// A fixture HOME for kernel control sockets, inside the run's own root.
-    /// Short paths are preferred; deeper roots use the kernel's directory-relative
-    /// sockets on macOS and Linux. Other platforms return a typed limit error.
+    ///
+    /// The home is always short enough to bind a socket inside it by absolute
+    /// pathname (a private gateway's `control.sock`), whatever the caller's
+    /// prefix: a root too deep for the preferred managed-run layout shortens the
+    /// prefix instead of leaving `SUN_LEN` to the caller. Managed run sockets in
+    /// a deep home are bound relative to a verified directory on macOS and Linux;
+    /// other platforms return a typed limit error.
     pub fn short_home(prefix: &str) -> io::Result<Self> {
         let (parent, name, rand_bytes) =
-            short_location(configured_root(), prefix, DIRECTORY_RELATIVE_SOCKETS)?;
+            short_home_location(configured_root(), prefix, DIRECTORY_RELATIVE_SOCKETS)?;
         Self::adopt_in(&name, rand_bytes, &parent)
     }
 
@@ -513,11 +610,86 @@ mod tests {
             home.path().as_os_str().len()
         );
         assert!(home.path().is_dir());
+        // The home's own absolutely bound control socket fits the kernel limit
+        // on every platform and every root, whatever the caller's prefix.
+        assert!(
+            home.path().join("control.sock").as_os_str().len() <= SUN_PATH_MAX,
+            "{} does not fit a socket path of {SUN_PATH_MAX} bytes",
+            home.path().join("control.sock").display()
+        );
         assert!(DIRECTORY_RELATIVE_SOCKETS || home.path().as_os_str().len() < SHORT_PATH_MAX);
         let path = home.path().canonicalize().unwrap();
         assert!(path.starts_with(&temp));
         drop(home);
         assert!(!path.exists());
+    }
+
+    /// effigy#1274: a `/var/folders/.../T/` root could not hold a managed-run
+    /// short home, so `short_home` returned the caller's prefix unchanged and the
+    /// private gateway's `<home>/control.sock` went over `SUN_LEN` at bind time.
+    /// The guard owns the whole home plus that suffix, so a long prefix is
+    /// shortened inside the root instead of failing in the fixture that binds it.
+    #[test]
+    fn short_home_keeps_an_absolute_control_socket_inside_sun_len_on_a_deep_root() {
+        let deep = PathBuf::from(format!("/var/tmp/{}", "d".repeat(52)));
+        assert!(deep.as_os_str().len() > SHORT_TEMP_ROOT_MAX);
+        assert!(!fits(&deep, "e", MINIMAL_RAND_BYTES));
+
+        for prefix in ["scoped-managed-database-reach", "smdb-reach", "e"] {
+            let (parent, name, rand_bytes) =
+                short_home_location(deep.clone(), prefix, true).unwrap();
+            assert_eq!(parent, deep);
+            assert!(
+                fixture_len(&parent, &name, rand_bytes) + CONTROL_SOCKET_SUFFIX.len()
+                    <= SUN_PATH_MAX,
+                "{name}{} under {} does not fit /control.sock in {SUN_PATH_MAX} bytes",
+                "X".repeat(rand_bytes),
+                parent.display()
+            );
+            assert!(
+                prefix.starts_with(&name),
+                "{name} is not a head of {prefix}"
+            );
+            assert!(!name.is_empty());
+        }
+
+        // The head is kept as long as the budget allows, so the fixture name
+        // still identifies the proof it belongs to.
+        let (_, name, rand_bytes) =
+            short_home_location(deep.clone(), "scoped-managed-database-reach", true).unwrap();
+        assert_eq!(rand_bytes, DEFAULT_RAND_BYTES);
+        let room = SHORT_HOME_MAX - 1 - deep.as_os_str().len() - DEFAULT_RAND_BYTES;
+        assert_eq!(name.len(), room);
+        assert!(name.starts_with("scoped-managed-"), "{name}");
+    }
+
+    /// A home and its `control.sock` need room even for the shortest name, so a
+    /// root that cannot hold one is refused by name rather than handing back a
+    /// home whose socket fails at bind time.
+    #[test]
+    fn short_home_refuses_a_root_that_cannot_hold_its_control_socket() {
+        const ROOT: &str = "/var/tmp/";
+        let allowed = SHORT_HOME_MAX - 2 - MINIMAL_RAND_BYTES;
+        let roomy = PathBuf::from(format!("{ROOT}{}", "d".repeat(allowed - ROOT.len())));
+        assert_eq!(roomy.as_os_str().len(), allowed);
+        // The deepest root that still holds the shortest home, and one byte more.
+        assert_eq!(
+            bounded_home_name(&roomy, MINIMAL_PREFIX, MINIMAL_RAND_BYTES).as_deref(),
+            Some(MINIMAL_PREFIX)
+        );
+        let too_deep = roomy.join("d");
+        assert!(bounded_home_name(&too_deep, MINIMAL_PREFIX, MINIMAL_RAND_BYTES).is_none());
+        let error = short_home_location(too_deep, "ef-te-", true).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("at most {allowed} bytes")),
+            "{message}"
+        );
+        assert!(message.contains("control.sock"), "{message}");
+        assert!(
+            message.contains("a child cannot shorten this root"),
+            "{message}"
+        );
     }
 
     #[test]

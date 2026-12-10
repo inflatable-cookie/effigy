@@ -1118,9 +1118,10 @@ fn each_scoped_managed_session_connects_to_only_its_own_test_database() {
     )) else {
         return;
     };
-    // The private gateway binds `control.sock` directly in this home, so the
-    // name has to stay short enough for macOS's 104-byte `SUN_LEN` even under a
-    // `/var/folders/.../T/` temp root.
+    // `with_private_gateway` owns the home's socket budget: `short_home` keeps
+    // `<home>/control.sock` inside macOS's 104-byte `SUN_LEN` even under a
+    // `/var/folders/.../T/` temp root, shortening the name if it has to
+    // (effigy#1275). The name only has to identify the proof.
     with_private_gateway("smdb-reach", || {
         let primary = primary_checkout("smdb-reach");
         let one = linked_worktree(&primary, "worktree-one");
