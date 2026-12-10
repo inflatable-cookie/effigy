@@ -43,38 +43,199 @@ pub fn port_is_free(port: u16) -> bool {
     std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
 }
 
+/// A process listening on a loopback port: its short name, and its full command
+/// line when the process can still be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortHolder {
+    pub name: String,
+    pub pid: Option<u32>,
+    pub command_line: Option<String>,
+}
+
+impl PortHolder {
+    /// The holder in a collision message: its name and pid.
+    pub fn describe(&self) -> String {
+        match self.pid {
+            Some(pid) => format!("{} (pid {pid})", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    /// Whether the container runtime owns this listener. Compose reports its own
+    /// bind failure for such a port, so the pre-up check does not refuse it.
+    pub fn is_runtime_managed(&self) -> bool {
+        listener_command_looks_runtime_managed(self.command_line.as_deref().unwrap_or(&self.name))
+    }
+}
+
 /// The process holding a listening `127.0.0.1:port`, for a collision message.
 /// Best effort: an unreadable or absent inventory yields `None` and the
 /// caller still reports the port.
-pub fn port_holder(port: u16) -> Option<String> {
+pub fn port_holder(port: u16) -> Option<PortHolder> {
     let output = std::process::Command::new("lsof")
-        .args(["-nP", "-iTCP", &format!(":{port}"), "-sTCP:LISTEN", "-Fcp"])
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fcp"])
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
+    // `-Fcp` writes one `p<pid>` line then its `c<command>` line per process.
+    // The first listener is the holder a collision names.
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut command = None;
+    let mut name = None;
     let mut pid = None;
     for line in text.lines() {
-        if let Some(value) = line.strip_prefix('c') {
-            command = Some(value.to_owned());
-        } else if let Some(value) = line.strip_prefix('p') {
-            pid = Some(value.to_owned());
+        if let Some(value) = line.strip_prefix('p') {
+            if name.is_some() {
+                break;
+            }
+            pid = value.parse::<u32>().ok();
+        } else if let Some(value) = line.strip_prefix('c') {
+            name = Some(value.to_owned());
         }
     }
-    match (command, pid) {
-        (Some(command), Some(pid)) => Some(format!("{command} (pid {pid})")),
-        (Some(command), None) => Some(command),
-        _ => None,
+    let name = name?;
+    let command_line = pid.and_then(process_command_line);
+    Some(PortHolder {
+        name,
+        pid,
+        command_line,
+    })
+}
+
+/// The full command line of `pid`, when `ps` can still read it.
+fn process_command_line(pid: u32) -> Option<String> {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
     }
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!line.is_empty()).then_some(line)
+}
+
+/// Executables that are the container runtime's own listeners: a port
+/// publisher, a runtime daemon, or a virtual machine's network stack. Matched
+/// by the executable's exact name, never by a path or argument that happens to
+/// contain one of these words.
+const RUNTIME_EXECUTABLES: &[&str] = &[
+    "colima",
+    "limactl",
+    "docker",
+    "docker-proxy",
+    "com.docker.backend",
+    "vpnkit",
+    "containerd",
+    "rootlesskit",
+    "slirp4netns",
+    "gvproxy",
+    "qemu-system-aarch64",
+    "qemu-system-x86_64",
+    "podman",
+    "orb",
+];
+
+/// The state directories a Lima VM keeps its port forwarder's control socket
+/// under. A plain `ssh` listener is the runtime's only when it names one.
+const LIMA_STATE_DIRECTORIES: &[&str] = &["/.colima/_lima/", "/.lima/"];
+
+/// Whether a listener's full command line belongs to the container runtime or
+/// its virtual machine, rather than to an ordinary host process.
+///
+/// The executable decides: the first word of the command line, reduced to its
+/// file name. OpenSSH rewrites its own title to `ssh: <control path> [mux]`, so
+/// a trailing colon is part of the name, not of the executable. A Lima VM's
+/// port forwarder is an `ssh` whose control socket lives in that VM's state
+/// directory; any other `ssh` is an ordinary forward.
+pub fn listener_command_looks_runtime_managed(command: &str) -> bool {
+    let first = command.split_whitespace().next().unwrap_or_default();
+    let executable = first
+        .rsplit('/')
+        .next()
+        .unwrap_or(first)
+        .trim_end_matches(':')
+        .to_ascii_lowercase();
+    if RUNTIME_EXECUTABLES.contains(&executable.as_str()) {
+        return true;
+    }
+    executable == "ssh"
+        && LIMA_STATE_DIRECTORIES
+            .iter()
+            .any(|directory| command.contains(directory))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A held loopback port names the process holding it. The inventory query
+    /// once passed the port as a separate argument, so no holder was ever
+    /// named and every collision read as "another process".
+    #[test]
+    fn a_held_loopback_port_names_its_holder() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let holder = port_holder(port).expect("the inventory names the listener");
+        assert_eq!(holder.pid, Some(std::process::id()), "{holder:?}");
+        assert!(
+            holder
+                .describe()
+                .ends_with(&format!("(pid {})", std::process::id())),
+            "{}",
+            holder.describe()
+        );
+        assert!(!holder.is_runtime_managed(), "{holder:?}");
+    }
+
+    /// A runtime listener is recognised by its executable: the publisher, the
+    /// daemon or the VM's network stack, under its own name.
+    #[test]
+    fn runtime_executables_are_recognised_by_their_name() {
+        assert!(listener_command_looks_runtime_managed(
+            "/usr/local/bin/docker-proxy -host-ip 127.0.0.1 -host-port 8080"
+        ));
+        assert!(listener_command_looks_runtime_managed(
+            "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
+        ));
+        assert!(listener_command_looks_runtime_managed("limactl"));
+        assert!(!listener_command_looks_runtime_managed(
+            "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        ));
+    }
+
+    /// A marker word in a path or an argument does not make a process the
+    /// runtime's. Only the executable decides.
+    #[test]
+    fn a_runtime_word_in_an_argument_does_not_make_a_host_listener_runtime_owned() {
+        assert!(!listener_command_looks_runtime_managed(
+            "python3 /work/docker-project/server.py"
+        ));
+        assert!(!listener_command_looks_runtime_managed(
+            "node /work/orbit/server.js"
+        ));
+        assert!(!listener_command_looks_runtime_managed(
+            "python3 /tmp/work/matrix-docker-proxy.py /tmp/work/address"
+        ));
+        assert!(!listener_command_looks_runtime_managed(
+            "/usr/bin/ssh -N -L 49178:127.0.0.1:80 user@lima.example"
+        ));
+    }
+
+    /// A Lima VM's forwarder is an `ssh` whose control socket sits in that VM's
+    /// state directory, and OpenSSH's mux title keeps that path.
+    #[test]
+    fn a_lima_vm_forwarder_is_runtime_owned_and_a_plain_ssh_forward_is_not() {
+        assert!(listener_command_looks_runtime_managed(
+            "ssh: /Users/tom/.colima/_lima/colima-effigy/ssh.sock [mux]"
+        ));
+        assert!(!listener_command_looks_runtime_managed(
+            "ssh: /tmp/mux [mux]"
+        ));
+    }
 
     /// One plan hands out distinct ports, and a later plan asks for the same
     /// ones again: the derivation reads nothing about what is already running,

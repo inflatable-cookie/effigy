@@ -45,12 +45,17 @@ struct MatrixProxy {
 
 impl MatrixProxy {
     fn bind(root: &Path) -> Self {
-        let script = root.join("matrix-docker-proxy.py");
+        let script = root.join("matrix-docker-proxy.pl");
         let report = root.join("matrix-proxy.address");
         let output = root.join("matrix-proxy.log");
         fs::write(&script, PROXY).expect("private Docker proxy script");
         let log = fs::File::create(&output).expect("proxy log");
-        let mut command = Command::new("python3");
+        // perl is native on macOS and Linux, so the name set here is what `ps`
+        // reports; a Python shim on macOS would re-exec and drop it.
+        let mut command = Command::new("perl");
+        // A container runtime's publisher presents itself as docker-proxy, and
+        // the host listener inventory classifies it by that name.
+        std::os::unix::process::CommandExt::arg0(&mut command, "docker-proxy");
         command
             .arg(&script)
             .arg(&report)
@@ -81,23 +86,23 @@ impl MatrixProxy {
     }
 }
 
-const PROXY: &str = r#"import pathlib,socket,sys
-server=socket.socket()
-server.bind(('127.0.0.1',0))
-server.listen()
-report=pathlib.Path(sys.argv[1])
-pending=report.with_suffix('.next')
-pending.write_text('127.0.0.1:'+str(server.getsockname()[1]))
-pending.replace(report)
-while True:
- connection,_=server.accept()
- with connection:
-  connection.settimeout(1)
-  try:
-   connection.recv(4096)
-   connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nmatrix proxy')
-  except OSError:
-   pass
+const PROXY: &str = r#"use IO::Socket::INET;
+my $report = $ARGV[0];
+(my $base = $report) =~ s/\.[^.\/]*$//;
+my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1:0', Listen => 16, ReuseAddr => 1) or die "listen: $!";
+open(my $pid_file, '>', "$base.pid") or die "pid: $!";
+print $pid_file $$;
+close $pid_file;
+open(my $next, '>', "$base.next") or die "next: $!";
+print $next '127.0.0.1:' . $server->sockport;
+close $next;
+rename("$base.next", $report) or die "publish: $!";
+while (my $connection = $server->accept) {
+  my $request = '';
+  eval { local $SIG{ALRM} = sub { die "timeout\n" }; alarm 1; $connection->recv($request, 4096); alarm 0; 1 };
+  print $connection "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nmatrix proxy";
+  close $connection;
+}
 "#;
 
 struct Case<'a> {
@@ -111,6 +116,8 @@ struct Case<'a> {
     effects: &'a HostEffectSentinels,
     foreign_ca: &'a Path,
     log: PathBuf,
+    /// The case's PATH: its inventory directory, then the shared sentinels.
+    path: std::ffi::OsString,
     _proxy: MatrixProxy,
 }
 impl<'a> Case<'a> {
@@ -133,17 +140,39 @@ impl<'a> Case<'a> {
         );
         let proxy = MatrixProxy::bind(&root);
         let port = proxy.address.port();
+        // The proxy is the container runtime's publisher for this port, so the
+        // host listener inventory must name it as one. This case's `lsof` reports
+        // the proxy's own pid on its port and no listener anywhere else; the
+        // proxy's command line then reads as `docker-proxy`. Without this the
+        // pre-up port check would see an unnamed foreign listener.
+        let lsof_bin = root.join("lsof-bin");
+        fs::create_dir(&lsof_bin).expect("case inventory directory");
+        let lsof = lsof_bin.join("lsof");
+        fs::write(
+            &lsof,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n  *-iTCP:{port}*)\n    case \"$*\" in\n      *-F*) printf 'p%s\\ncdocker-proxy\\nf3\\n' \"$(cat '{pid}')\" ;;\n      *) printf 'COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\\ndocker-proxy %s user 3u IPv4 0 0t0 TCP 127.0.0.1:{port} (LISTEN)\\n' \"$(cat '{pid}')\" ;;\n    esac\n    exit 0 ;;\nesac\nexit 1\n",
+                pid = root.join("matrix-proxy.pid").display(),
+            ),
+        )
+        .expect("case inventory");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&lsof, fs::Permissions::from_mode(0o700))
+                .expect("executable inventory");
+        }
+        let path = std::env::join_paths(
+            std::iter::once(lsof_bin.clone()).chain(std::env::split_paths(&effects.env_path)),
+        )
+        .expect("case PATH");
         let state = root.join("engine");
         let short_home =
             effigy_test_support::Fixture::short_home("e235-").expect("short private home");
         let home = short_home.path().canonicalize().expect("canonical home");
         fs::create_dir(&state).expect("private engine state");
-        let bin = std::env::split_paths(&effects.env_path)
-            .next()
-            .expect("fake binary directory");
         fs::write(
             home.join(".profile"),
-            format!("PATH='{}':$PATH\nexport PATH\n", bin.display()),
+            format!("PATH='{}':$PATH\nexport PATH\n", path.to_string_lossy()),
         )
         .expect("login path");
         let wrapper = root.join("effigy-wrapper");
@@ -151,7 +180,7 @@ impl<'a> Case<'a> {
             &wrapper,
             format!(
                 "#!/bin/sh\nexport PATH='{}':$PATH\nexec '{}' \"$@\"\n",
-                bin.display(),
+                path.to_string_lossy(),
                 EFFIGY
             ),
         )
@@ -233,6 +262,7 @@ impl<'a> Case<'a> {
             gateway,
             effects,
             foreign_ca,
+            path,
             _proxy: proxy,
         }
     }
@@ -247,7 +277,7 @@ impl<'a> Case<'a> {
             .current_dir(&self.root)
             .env("HOME", &self.home)
             .env("EFFIGY_TEST_CONTAINERS_HOME", self.home.join(".effigy"))
-            .env("PATH", &self.effects.env_path)
+            .env("PATH", &self.path)
             .env("EFFIGY_EXECUTABLE", self.root.join("effigy-wrapper"))
             .env("COLIMA_HOME", self.home.join("colima"))
             .env("EFFIGY_COMPOSE_BACKEND", "docker")

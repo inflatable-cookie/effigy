@@ -309,6 +309,16 @@ pub enum HealthProbeStage<'a> {
     InspectingContainers { containers: &'a [String] },
 }
 
+/// One observation of a project: each service's own health, and the loopback
+/// host port each service publishes (effigy#1277).
+#[derive(Debug, Clone)]
+pub struct ProjectHealthObservation {
+    pub services: Vec<ServiceHealth>,
+    /// The lowest loopback host port each service publishes. A service that
+    /// publishes none, or only on a `127.1.*` alias, has no entry.
+    pub host_ports: BTreeMap<String, u16>,
+}
+
 /// The same probe, reporting each runtime read as it starts.
 pub fn inspect_project_health_observed(
     repo_root: &Path,
@@ -316,6 +326,19 @@ pub fn inspect_project_health_observed(
     deadline: Option<Instant>,
     stage: &mut dyn FnMut(HealthProbeStage<'_>),
 ) -> Result<Vec<ServiceHealth>, ContainerExecError> {
+    inspect_project_health_with_ports_observed(repo_root, policy, deadline, stage)
+        .map(|observation| observation.services)
+}
+
+/// The same probe, also reporting the loopback host port each service publishes
+/// from the container list it already read. The ports come from that list, so
+/// the wait reads them without a second runtime call.
+pub fn inspect_project_health_with_ports_observed(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    deadline: Option<Instant>,
+    stage: &mut dyn FnMut(HealthProbeStage<'_>),
+) -> Result<ProjectHealthObservation, ContainerExecError> {
     stage(HealthProbeStage::ListingContainers);
     let rows = list_compose_containers_for_policy_including_stopped_with_deadline(
         repo_root, policy, deadline,
@@ -326,7 +349,17 @@ pub fn inspect_project_health_observed(
         .map(|row| row.container_name.clone())
         .collect::<Vec<_>>();
     if names.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ProjectHealthObservation {
+            services: Vec::new(),
+            host_ports: BTreeMap::new(),
+        });
+    }
+    let mut host_ports = BTreeMap::new();
+    for row in rows.iter().filter(|row| !row.oneoff) {
+        let (Some(service), Some(port)) = (&row.service, lowest_loopback_port(&row.ports)) else {
+            continue;
+        };
+        host_ports.entry(service.clone()).or_insert(port);
     }
     stage(HealthProbeStage::InspectingContainers { containers: &names });
     let output = inspect_containers_for_policy(repo_root, policy, &names, deadline)?;
@@ -351,7 +384,22 @@ pub fn inspect_project_health_observed(
         }
     }
     health.sort_by(|left, right| left.service.cmp(&right.service));
-    Ok(health)
+    Ok(ProjectHealthObservation {
+        services: health,
+        host_ports,
+    })
+}
+
+/// The lowest host port a container publishes on the host's own loopback or
+/// all addresses. A `127.1.*` alias is skipped: the wait probes `127.0.0.1`,
+/// which would not reach it.
+fn lowest_loopback_port(ports: &[barge_containers::parse::PublishedPort]) -> Option<u16> {
+    ports
+        .iter()
+        .filter_map(|port| port.binding().ok())
+        .filter(|binding| !binding.loopback_alias && binding.host.0 != 0)
+        .map(|binding| binding.host.0)
+        .min()
 }
 
 /// Every service that is not ready, in a stable order.

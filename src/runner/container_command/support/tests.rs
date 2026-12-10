@@ -395,6 +395,62 @@ fn a_definite_health_refusal_names_the_status_the_container_and_its_tail() {
 }
 
 #[test]
+fn a_readiness_timeout_names_its_last_probe_and_a_401_listener() {
+    let policy = test_policy();
+    let timed_out = declared_health_refusal_with_evidence(
+        &policy,
+        effigy_containers::health::HealthWaitError::NotReady {
+            subject: "container `web`".to_owned(),
+            check: "http://127.0.0.1:9/health".to_owned(),
+            timeout_secs: 60,
+            last_probe: Some("no connection could be made".to_owned()),
+        },
+        Some("web".to_owned()),
+        None,
+    );
+    let message = timed_out.to_string();
+    assert!(
+        message
+            .contains("did not become ready within 60s; last probe: no connection could be made"),
+        "{message}"
+    );
+    let details: serde_json::Value = serde_json::from_str(
+        timed_out
+            .json_error_details()
+            .expect("a declared check refusal carries its wait"),
+    )
+    .expect("the wait details are JSON");
+    assert_eq!(
+        details["waiting_on"][0]["last_probe"],
+        "no connection could be made"
+    );
+
+    // A foreign listener answering 401 is a definite refusal and names the status.
+    let foreign = declared_health_refusal_with_evidence(
+        &policy,
+        effigy_containers::health::HealthWaitError::StatusMismatch {
+            subject: "container `silo`".to_owned(),
+            check: "http://127.0.0.1:9000/minio/health/live".to_owned(),
+            status: 401,
+            timeout_secs: 120,
+        },
+        Some("silo".to_owned()),
+        None,
+    );
+    let message = foreign.to_string();
+    assert!(message.contains("answered HTTP 401"), "{message}");
+    let details: serde_json::Value = serde_json::from_str(
+        foreign
+            .json_error_details()
+            .expect("a declared check refusal carries its wait"),
+    )
+    .expect("the wait details are JSON");
+    assert_eq!(details["waiting_on"][0]["status"], 401);
+    assert_eq!(details["waiting_on"][0]["answer"], "status_mismatch");
+    assert!(details["waiting_on"][0].get("last_probe").is_none());
+}
+
+#[test]
 fn a_spent_health_budget_names_the_environment_honestly_without_a_container() {
     let policy = test_policy();
     let error = declared_health_refusal_with_evidence(
@@ -406,6 +462,7 @@ fn a_spent_health_budget_names_the_environment_honestly_without_a_container() {
             ),
             check: "tcp://127.0.0.1:9".to_owned(),
             timeout_secs: 60,
+            last_probe: None,
         },
         None,
         None,

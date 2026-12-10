@@ -67,6 +67,25 @@ fn probe_health_detail_with(
     }
 }
 
+/// One host-side read of a declared check's address, as the words a readiness
+/// refusal names: what answered (`answered HTTP 401`), or why nothing did
+/// (`no connection could be made`). A readiness wait that gives up reads this
+/// once, so the operator sees when a foreign listener, not the service, owns
+/// the published port (effigy#1277).
+pub fn probe_health_evidence(check: &str) -> String {
+    let probe = match resolve_probe_with(check, system_lookup) {
+        Ok(probe) => probe,
+        Err(failure) => return failure.to_string(),
+    };
+    match run_probe(&probe, &LocalTransport::new()) {
+        Ok(ProbeOutcome::Ready) => "answered ready".to_owned(),
+        Ok(ProbeOutcome::StatusMismatch(status)) => format!("answered HTTP {status}"),
+        Ok(ProbeOutcome::NotReady(failure)) => failure.to_string(),
+        Ok(_) => "gave no usable answer".to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
 /// Quick health status check — returns a label for display.
 pub fn probe_health_status(check: Option<&str>) -> Option<&'static str> {
     match check {
@@ -84,6 +103,9 @@ pub enum HealthWaitError {
         subject: String,
         check: String,
         timeout_secs: u64,
+        /// What the last attempt found, when one ran: a refused connection, a
+        /// timeout, or an answer with no complete status line.
+        last_probe: Option<String>,
     },
     /// The check answered a definite status line outside its ready class, so
     /// the declared budget is not spent (effigy#455).
@@ -128,6 +150,14 @@ impl HealthWaitError {
         }
     }
 
+    /// What the last attempt found before the budget ran out, when one ran.
+    pub fn last_probe(&self) -> Option<&str> {
+        match self {
+            Self::NotReady { last_probe, .. } => last_probe.as_deref(),
+            Self::StatusMismatch { .. } => None,
+        }
+    }
+
     /// The declared budget this wait had.
     pub fn timeout_secs(&self) -> u64 {
         match self {
@@ -145,10 +175,17 @@ impl std::fmt::Display for HealthWaitError {
                 subject,
                 check,
                 timeout_secs,
-            } => write!(
-                formatter,
-                "the health check of {subject} (`{check}`) did not become ready within {timeout_secs}s"
-            ),
+                last_probe,
+            } => {
+                write!(
+                    formatter,
+                    "the health check of {subject} (`{check}`) did not become ready within {timeout_secs}s"
+                )?;
+                match last_probe {
+                    Some(probe) => write!(formatter, "; last probe: {probe}"),
+                    None => Ok(()),
+                }
+            }
             Self::StatusMismatch {
                 subject,
                 check,
@@ -215,6 +252,7 @@ fn wait_for_ready_with_lookup(
         });
     };
     let mut resolve = || resolve_probe_with(check, &mut lookup);
+    let mut last_probe = None;
     match wait_until_ready_with(
         budget,
         &LocalTransport::new(),
@@ -229,6 +267,9 @@ fn wait_for_ready_with_lookup(
         Ok(ReadinessOutcome::Cancelled { .. }) => {
             step.finish_clear();
             return Ok(Some("interrupted"));
+        }
+        Ok(ReadinessOutcome::TimedOut { last_failure, .. }) => {
+            last_probe = last_failure.map(|failure| failure.to_string());
         }
         Ok(ReadinessOutcome::StatusMismatch { status, .. }) => {
             let error = HealthWaitError::StatusMismatch {
@@ -254,6 +295,7 @@ fn wait_for_ready_with_lookup(
         subject: subject.to_owned(),
         check: check.to_owned(),
         timeout_secs,
+        last_probe,
     })
 }
 

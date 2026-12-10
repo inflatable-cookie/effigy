@@ -374,3 +374,38 @@ fn readiness_re_resolves_hostname_on_each_attempt() {
     assert!(calls.load(Ordering::Relaxed) >= 3);
     let _ = handle.join();
 }
+
+/// A check that never answers keeps what its last attempt found, so the
+/// timeout says nothing listened rather than only that time ran out (effigy#1277).
+#[test]
+fn readiness_timeout_names_its_last_probe() {
+    let error = wait_for_ready("container `web`", Some("tcp://127.0.0.1:9"), 1, None)
+        .expect_err("an unreachable health check must fail the wait");
+    assert_eq!(error.outcome(), "not_ready");
+    assert_eq!(error.last_probe(), Some("no connection could be made"));
+    assert!(
+        error
+            .to_string()
+            .ends_with("; last probe: no connection could be made"),
+        "{error}"
+    );
+}
+
+/// A foreign listener that answers 401 (Tailscale on a published loopback port,
+/// effigy#1277) is a definite answer: the wait ends at once with that status.
+#[test]
+fn readiness_foreign_listener_401_ends_the_wait_with_its_status() {
+    let port = answer_once("HTTP/1.1 401 Unauthorized");
+    let check = format!("http://127.0.0.1:{port}/minio/health/live");
+    let started = std::time::Instant::now();
+    let error = wait_for_ready("container `silo`", Some(&check), 300, None)
+        .expect_err("a definite 401 is a terminal refusal");
+    assert_eq!(error.outcome(), "status_mismatch");
+    assert_eq!(error.observed_status(), Some(401));
+    assert_eq!(error.last_probe(), None);
+    assert!(error.to_string().contains("answered HTTP 401"), "{error}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "a definite answer does not spend the 300s budget"
+    );
+}
