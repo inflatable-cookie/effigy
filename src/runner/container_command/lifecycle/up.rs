@@ -146,6 +146,17 @@ fn run_container_up_inner(
         }
         plan.handover_notes.extend(handed_over);
 
+        // A pinned or derived host port that another process holds refuses the
+        // bring-up here, before a lease is taken or Compose applies anything. A
+        // port this project's own containers publish is not a conflict
+        // (effigy#1277).
+        operation.stage = Some("host_ports");
+        crate::runner::container_command::support::ensure_pinned_host_ports_available(
+            repo_root,
+            &plan.policy,
+            None,
+        )?;
+
         // The slot is reserved after a handover freed its peers' slots and
         // before Compose applies anything.
         operation.stage = Some("compose_activation");

@@ -6,6 +6,10 @@ use std::collections::BTreeSet;
 
 use super::host_ports::{port_holder, port_is_free};
 
+/// The host port a `stable_ports` environment derives for a container port.
+/// Re-exported so a caller can hold that port and test the pre-up gate.
+pub use super::host_ports::stable_host_port;
+
 /// The concrete host port a declared binding pins, if it pins one.
 ///
 /// A binding is `[<publish-address>:]<host>:<container>`. Compose's

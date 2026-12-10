@@ -576,3 +576,94 @@ fn undeclared_profile_passes_through_without_a_lease_or_label() {
     assert_eq!(fixture.leases(), Vec::new());
     fixture.down();
 }
+
+/// A pinned host port that another process holds refuses the bring-up before a
+/// lease is taken and before Compose applies anything (effigy#1277).
+#[test]
+fn a_held_pinned_host_port_refuses_before_compose_applies_anything() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .expect("hold a loopback port");
+    let port = listener.local_addr().expect("bound address").port();
+    let fixture = LeaseFixture::managed(&format!("ports = [\"{port}:80\"]"));
+
+    let error = fixture
+        .up(false, Retention::Persistent)
+        .expect_err("a held pinned port refuses the bring-up");
+
+    let message = error.to_string();
+    assert!(
+        message.contains(&format!("pins host port {port}"))
+            && message.contains("is already held by"),
+        "{message}"
+    );
+    assert!(
+        !fixture.state.join("up-compose").exists(),
+        "Compose applied nothing"
+    );
+    assert_eq!(fixture.leases(), Vec::new(), "no lease was taken");
+    drop(listener);
+}
+
+/// A derived host port (`stable_ports`) that another process holds refuses the
+/// same way, before Compose or a lease (effigy#1277).
+#[test]
+fn a_held_derived_host_port_refuses_before_compose_applies_anything() {
+    let fixture = LeaseFixture::managed("stable_ports = true");
+    assert!(
+        publish_app_port(&fixture.repo) > 0,
+        "the migrated compose declares the app service"
+    );
+    let owner = fixture.repo.display().to_string();
+    let port = effigy_containers::policy::ports::stable_host_port(&owner, 80, &mut Vec::new());
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .expect("hold the derived loopback port");
+
+    let error = fixture
+        .up(false, Retention::Persistent)
+        .expect_err("a held derived port refuses the bring-up");
+
+    let message = error.to_string();
+    assert!(
+        message.contains(&format!("pins host port {port}"))
+            && message.contains("is already held by"),
+        "{message}"
+    );
+    assert!(
+        !fixture.state.join("up-compose").exists(),
+        "Compose applied nothing"
+    );
+    assert_eq!(fixture.leases(), Vec::new(), "no lease was taken");
+    drop(listener);
+}
+
+/// Publish container port 80 of the fixture's `app` service, wherever the
+/// migrated compose keeps its image line. Returns how many files were edited.
+fn publish_app_port(dir: &Path) -> usize {
+    let mut edited = 0;
+    for entry in fs::read_dir(dir).expect("fixture directory") {
+        let path = entry.expect("fixture entry").path();
+        if path.is_dir() {
+            edited += publish_app_port(&path);
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if !text.lines().any(|line| line.trim() == "image: example:one") {
+            continue;
+        }
+        let mut out = String::new();
+        for line in text.lines() {
+            out.push_str(line);
+            out.push('\n');
+            if line.trim() == "image: example:one" {
+                let indent: String = line.chars().take_while(|c| *c == ' ').collect();
+                // `stable_ports` replaces the host port, so the source names only the container port's pair.
+                out.push_str(&format!("{indent}ports:\n{indent}  - \"80:80\"\n"));
+            }
+        }
+        fs::write(&path, out).expect("publish the app port");
+        edited += 1;
+    }
+    edited
+}

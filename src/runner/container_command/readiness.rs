@@ -356,10 +356,16 @@ fn await_services_ready_inner(
                 // A stack whose unready services all fail the same way will
                 // not fix itself: stop the wait with that diagnosis.
                 if let Some(failure) = tracker.observe(&services, started.elapsed()) {
-                    let (diagnosis, waiting_on) = with_host_probe(
+                    let probes = host_probes(
+                        &policy.primary_service,
+                        policy.health_check.as_deref(),
+                        &unready(&services),
+                        published_loopback_ports(policy).as_ref(),
+                    );
+                    let (diagnosis, waiting_on) = with_host_probes(
                         repeated_failure_diagnostic(&failure),
                         waiting_on_entries(&services, None, None, &policy.project_name),
-                        host_probe(policy).as_ref(),
+                        &probes,
                     );
                     for service in unready(&services) {
                         if let Some(waiting) = steps.get(&service.service) {
@@ -560,50 +566,116 @@ fn waiting_on_entries(
     waits
 }
 
-/// The declared check's host-side answer, read once when a readiness wait gives
-/// up. A Compose service has no HTTP check of its own, so the declared check on
-/// the primary service is the only HTTP evidence a wait can read. When another
-/// process holds the published port it answers here, and this names it
-/// (effigy#1277).
+/// One unready service's own host probe, read once when a readiness wait gives
+/// up: the address the wait asked, and what answered there. A foreign listener
+/// on a published loopback port answers here, and this names it (effigy#1277).
 struct HostProbe {
-    check: String,
     service: String,
+    address: String,
     answer: String,
 }
 
-fn host_probe(policy: &EffectiveContainerPolicy) -> Option<HostProbe> {
-    let check = policy.health_check.as_deref()?;
-    Some(HostProbe {
-        check: check.to_owned(),
-        service: policy.primary_service.clone(),
-        answer: effigy_containers::health::probe_health_evidence(check),
-    })
+/// The published loopback host port the runtime reports for each service, the
+/// first one per service. `None` when the runtime could not be read, so no
+/// service is probed on a guess. A runtime-assigned binding (`127.0.0.1::80`)
+/// shows here once `up` has read it back.
+fn published_loopback_ports(policy: &EffectiveContainerPolicy) -> Option<BTreeMap<String, u16>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let rows = effigy_containers::exec::list_running_compose_containers_for_policy_with_deadline(
+        &policy.repo_root,
+        policy,
+        Some(deadline),
+    )
+    .ok()?;
+    let mut ports = BTreeMap::new();
+    for row in rows {
+        let Some(service) = row.service else {
+            continue;
+        };
+        let host = row
+            .ports
+            .iter()
+            .filter_map(|port| port.binding().ok())
+            .map(|binding| binding.host.0)
+            .find(|port| *port > 0);
+        if let (Some(host), false) = (host, ports.contains_key(&service)) {
+            ports.insert(service, host);
+        }
+    }
+    Some(ports)
 }
 
-/// Add the host probe to a failure's diagnostic and machine-readable waits. The
-/// evidence line goes before the closing `next:` line so the next action stays
+/// The address a service's host probe asks: the declared check for the primary
+/// service, else the service's own published loopback port at `/`. The declared
+/// check belongs to the primary service only, so no other service reports its
+/// answer. `None` when neither applies, such as a service with no published port.
+fn host_probe_address(
+    primary: &str,
+    declared: Option<&str>,
+    service: &str,
+    ports: Option<&BTreeMap<String, u16>>,
+) -> Option<String> {
+    if service == primary {
+        if let Some(check) = declared {
+            return Some(check.to_owned());
+        }
+    }
+    let port = ports?.get(service)?;
+    Some(format!("http://127.0.0.1:{port}/"))
+}
+
+/// Probe each unready service's address once and keep what answered.
+fn host_probes(
+    primary: &str,
+    declared: Option<&str>,
+    unready: &[&ServiceHealth],
+    ports: Option<&BTreeMap<String, u16>>,
+) -> Vec<HostProbe> {
+    unready
+        .iter()
+        .filter_map(|service| {
+            let address = host_probe_address(primary, declared, &service.service, ports)?;
+            Some(HostProbe {
+                service: service.service.clone(),
+                answer: effigy_containers::health::probe_health_evidence(&address),
+                address,
+            })
+        })
+        .collect()
+}
+
+/// Add each probe to a failure's diagnostic and machine-readable waits. The
+/// evidence lines go before the closing `next:` line so the next action stays
 /// the last line.
-fn with_host_probe(
+fn with_host_probes(
     diagnostic: String,
     mut waiting_on: Vec<serde_json::Value>,
-    host: Option<&HostProbe>,
+    probes: &[HostProbe],
 ) -> (String, Vec<serde_json::Value>) {
-    let Some(host) = host else {
+    if probes.is_empty() {
         return (diagnostic, waiting_on);
-    };
-    let line = format!(
-        "host probe of `{}` for primary service `{}`: {}",
-        host.check, host.service, host.answer
-    );
-    waiting_on.push(serde_json::json!({
-        "kind": "host_probe",
-        "service": host.service,
-        "check": host.check,
-        "last_probe": host.answer,
-    }));
+    }
+    let mut lines = Vec::new();
+    for probe in probes {
+        lines.push(format!(
+            "host probe of `{}` for service `{}`: {}",
+            probe.address, probe.service, probe.answer
+        ));
+        waiting_on.push(serde_json::json!({
+            "kind": "host_probe",
+            "service": probe.service,
+            "address": probe.address,
+            "last_probe": probe.answer,
+        }));
+    }
+    let evidence = lines.join("\n");
     let diagnostic = match diagnostic.rfind("\nnext: ") {
-        Some(index) => format!("{}\n{line}{}", &diagnostic[..index], &diagnostic[index..]),
-        None => format!("{diagnostic}\n{line}"),
+        Some(index) => format!(
+            "{}\n{evidence}{}",
+            &diagnostic[..index],
+            &diagnostic[index..]
+        ),
+        None => format!("{diagnostic}\n{evidence}"),
     };
     (diagnostic, waiting_on)
 }
@@ -722,7 +794,13 @@ fn readiness_failure(
             waiting.step.fail(service.problem());
         }
     }
-    let (diagnostic, waiting_on) = with_host_probe(
+    let probes = host_probes(
+        &policy.primary_service,
+        policy.health_check.as_deref(),
+        &unready(services),
+        published_loopback_ports(policy).as_ref(),
+    );
+    let (diagnostic, waiting_on) = with_host_probes(
         diagnostic,
         waiting_on_entries(
             services,
@@ -730,7 +808,7 @@ fn readiness_failure(
             probe_error.as_deref(),
             &policy.project_name,
         ),
-        host_probe(policy).as_ref(),
+        &probes,
     );
     // The readiness wait's own step ends on the diagnosis's first line; the
     // error carries the evidence and its `next:` line. A step an earlier
@@ -1449,33 +1527,38 @@ mod tests {
         port
     }
 
-    /// An unready service's timeout names the foreign 401 that answered the
-    /// declared check's published port, in the diagnostic and in its waits.
+    /// A non-primary unready service is probed at its own published port, and
+    /// the primary's unrelated declared check is never reported as its answer
+    /// (effigy#1277).
     #[test]
-    fn an_unready_readiness_timeout_names_the_foreign_401_answer() {
+    fn an_unready_non_primary_service_names_its_own_foreign_401() {
         let services = parse_inspect_health(
-            br#"[{"Name":"/demo-silo-1","State":{"Status":"running","Health":{"Status":"starting","FailingStreak":0,"Log":[]}},"Config":{"Labels":{"com.docker.compose.service":"silo"}}}]"#,
+            br#"[{"Name":"/demo-web-1","State":{"Status":"running","Health":{"Status":"healthy","FailingStreak":0,"Log":[]}},"Config":{"Labels":{"com.docker.compose.service":"web"}}},{"Name":"/demo-silo-1","State":{"Status":"running","Health":{"Status":"starting","FailingStreak":0,"Log":[]}},"Config":{"Labels":{"com.docker.compose.service":"silo"}}}]"#,
         )
         .expect("inspect parses");
-        let port = answer_once_on_loopback("HTTP/1.1 401 Unauthorized");
-        let host = HostProbe {
-            check: format!("http://127.0.0.1:{port}/minio/health/live"),
-            service: "silo".to_owned(),
-            answer: effigy_containers::health::probe_health_evidence(&format!(
-                "http://127.0.0.1:{port}/minio/health/live"
-            )),
-        };
+        let silo_port = answer_once_on_loopback("HTTP/1.1 401 Unauthorized");
+        let web_check = "http://127.0.0.1:9/health";
+        let ports = BTreeMap::from([("silo".to_owned(), silo_port)]);
+        let probes = host_probes("web", Some(web_check), &unready(&services), Some(&ports));
+        assert_eq!(probes.len(), 1, "only the unready service is probed");
+        assert_eq!(probes[0].service, "silo");
+        assert_eq!(probes[0].answer, "answered HTTP 401");
+
         let diagnostic = readiness_diagnostic("demo", &services, 120, &BTreeMap::new(), None);
-        let (diagnostic, waiting_on) = with_host_probe(
+        let (diagnostic, waiting_on) = with_host_probes(
             diagnostic,
             waiting_on_entries(&services, None, None, "demo"),
-            Some(&host),
+            &probes,
         );
-
         assert!(
-            diagnostic.contains("host probe of `http://127.0.0.1:")
-                && diagnostic.contains("for primary service `silo`: answered HTTP 401"),
+            diagnostic.contains(&format!(
+                "host probe of `http://127.0.0.1:{silo_port}/` for service `silo`: answered HTTP 401"
+            )),
             "{diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains(web_check),
+            "the primary's unrelated check is not its answer: {diagnostic}"
         );
         assert!(
             diagnostic
@@ -1490,8 +1573,41 @@ mod tests {
             .expect("the host probe is a machine-readable wait");
         assert_eq!(host_wait["service"], "silo");
         assert_eq!(host_wait["last_probe"], "answered HTTP 401");
-        // The unready service keeps its own wait beside the host probe.
-        assert!(waiting_on.iter().any(|wait| wait["kind"] == "service"));
+    }
+
+    /// With no declared check at all, an unready service's own published port is
+    /// still probed. A service with no published port, or a runtime that could
+    /// not be read, is not probed on a guess (effigy#1277).
+    #[test]
+    fn an_unready_service_with_no_declared_check_still_names_its_published_401() {
+        let services = parse_inspect_health(
+            br#"[{"Name":"/demo-silo-1","State":{"Status":"running","Health":{"Status":"starting","FailingStreak":0,"Log":[]}},"Config":{"Labels":{"com.docker.compose.service":"silo"}}}]"#,
+        )
+        .expect("inspect parses");
+        let port = answer_once_on_loopback("HTTP/1.1 401 Unauthorized");
+        let ports = BTreeMap::from([("silo".to_owned(), port)]);
+        let probes = host_probes("silo", None, &unready(&services), Some(&ports));
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].answer, "answered HTTP 401");
+
+        let diagnostic = readiness_diagnostic("demo", &services, 120, &BTreeMap::new(), None);
+        let (diagnostic, _) = with_host_probes(
+            diagnostic,
+            waiting_on_entries(&services, None, None, "demo"),
+            &probes,
+        );
+        assert!(
+            diagnostic.contains("for service `silo`: answered HTTP 401"),
+            "{diagnostic}"
+        );
+
+        assert!(host_probes("silo", None, &unready(&services), Some(&BTreeMap::new())).is_empty());
+        assert!(host_probes("silo", None, &unready(&services), None).is_empty());
+        // The primary's declared check is its own address, even without a port.
+        assert_eq!(
+            host_probe_address("silo", Some("http://127.0.0.1:9/health"), "silo", None).as_deref(),
+            Some("http://127.0.0.1:9/health")
+        );
     }
 
     /// A readiness report with the given end and no observed services.
