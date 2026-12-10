@@ -632,12 +632,27 @@ impl super::collision::CollisionProbe for FakeCollisionProbe {
 }
 
 fn probe_fixture(root: &Path, has_record: bool, probe: &mut FakeCollisionProbe) -> Vec<String> {
+    probe_fixture_with_scope(
+        root,
+        super::collision::ProbeScope {
+            has_record,
+            ..Default::default()
+        },
+        probe,
+    )
+}
+
+fn probe_fixture_with_scope(
+    root: &Path,
+    scope: super::collision::ProbeScope,
+    probe: &mut FakeCollisionProbe,
+) -> Vec<String> {
     super::collision::probe_environment(
         root,
         "app",
         &["app.test".into()],
         &["custom".into()],
-        has_record,
+        scope,
         probe,
     )
 }
@@ -683,9 +698,10 @@ fn collision_probe_covers_foreign_and_owning_resources() {
     };
     assert!(probe_fixture(&root, true, &mut probe).is_empty());
     assert_eq!((probe.container_reads, probe.volume_reads), (1, 0));
-    let found = probe_fixture(&root, false, &mut probe);
-    assert_eq!(found.len(), 1);
-    assert!(found[0].contains("volume `app_db`"));
+    // Same checkout after an interrupted bootstrap: its own containers prove the
+    // project belongs here, so its volumes are not foreign collisions.
+    assert!(probe_fixture(&root, false, &mut probe).is_empty());
+    assert_eq!((probe.container_reads, probe.volume_reads), (2, 0));
     probe.containers[0].owner = Some("/other".into());
     probe.volumes[0].project = Some("app_admin".into());
     let found = probe_fixture(&root, false, &mut probe);
@@ -769,6 +785,137 @@ fn probed_collision_is_refused_without_confirmation() {
             .unwrap()
             .is_none());
     }
+}
+
+#[test]
+fn interrupted_bootstrap_rerun_with_own_containers_ignores_project_volumes() {
+    use super::collision::{ContainerEvidence, VolumeEvidence};
+    let (_fixture, root) = owned_root("bootstrap-rerun-own-containers-");
+    let root = root.canonicalize().unwrap();
+    let own = root.to_string_lossy().into_owned();
+    let mut probe = FakeCollisionProbe {
+        running: true,
+        containers: vec![ContainerEvidence {
+            name: "app-db".into(),
+            owner: Some(own),
+        }],
+        volumes: vec![VolumeEvidence {
+            name: "app_db".into(),
+            project: Some("app".into()),
+        }],
+        ..Default::default()
+    };
+    let found = probe_fixture(&root, false, &mut probe);
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(probe.volume_reads, 0);
+}
+
+#[test]
+fn interrupted_bootstrap_rerun_with_checkout_token_ignores_project_volumes() {
+    use super::collision::{ProbeScope, VolumeEvidence};
+    let (_fixture, root) = owned_root("bootstrap-rerun-token-");
+    let root = root.canonicalize().unwrap();
+    let scope = ProbeScope {
+        has_record: false,
+        has_checkout_token: true,
+    };
+    let mut probe = FakeCollisionProbe {
+        running: true,
+        volumes: vec![VolumeEvidence {
+            name: "app_db".into(),
+            project: Some("app".into()),
+        }],
+        ..Default::default()
+    };
+    let found = probe_fixture_with_scope(&root, scope, &mut probe);
+    assert!(found.is_empty(), "{found:?}");
+    probe.running = false;
+    let found = probe_fixture_with_scope(&root, scope, &mut probe);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn second_checkout_with_existing_volumes_still_collides_and_offers_ephemeral() {
+    use super::collision::VolumeEvidence;
+    let (_fixture, root) = owned_root("bootstrap-second-checkout-");
+    let project = root.join("app");
+    write_project(&project, "");
+    let canonical = project.canonicalize().unwrap();
+    let volumes = vec![VolumeEvidence {
+        name: "app_db".into(),
+        project: Some("app".into()),
+    }];
+    let mut probe = FakeCollisionProbe {
+        running: true,
+        volumes: volumes.clone(),
+        ..Default::default()
+    };
+    let error = super::collision::decide(
+        &project,
+        false,
+        false,
+        || Ok(probe_fixture(&canonical, false, &mut probe)),
+        |_| panic!("non-interactive prompt"),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("volume `app_db`") && error.contains("--ephemeral"),
+        "{error}"
+    );
+    let mut probe = FakeCollisionProbe {
+        running: true,
+        volumes,
+        ..Default::default()
+    };
+    super::collision::decide(
+        &project,
+        false,
+        true,
+        || Ok(probe_fixture(&canonical, false, &mut probe)),
+        |found| {
+            assert!(found[0].contains("volume `app_db`"));
+            Ok(true)
+        },
+    )
+    .expect("ephemeral mode is offered");
+    assert!(effigy_core::worktree_scope::is_runtime_scoped(&project).unwrap());
+}
+
+#[test]
+fn checkout_token_does_not_mask_foreign_containers_or_routes() {
+    use super::collision::{ContainerEvidence, ProbeScope, RouteEvidence, VolumeEvidence};
+    let (_fixture, root) = owned_root("bootstrap-token-foreign-");
+    let root = root.canonicalize().unwrap();
+    let scope = ProbeScope {
+        has_record: false,
+        has_checkout_token: true,
+    };
+    let mut probe = FakeCollisionProbe {
+        running: true,
+        containers: vec![ContainerEvidence {
+            name: "app-db".into(),
+            owner: Some("/another-checkout".into()),
+        }],
+        volumes: vec![VolumeEvidence {
+            name: "app_db".into(),
+            project: Some("app".into()),
+        }],
+        ..Default::default()
+    };
+    let found = probe_fixture_with_scope(&root, scope, &mut probe);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().any(|item| item.contains("container `app-db`")));
+    assert!(found.iter().any(|item| item.contains("volume `app_db`")));
+    probe.containers.clear();
+    probe.volumes.clear();
+    probe.routes = vec![RouteEvidence {
+        domain: "app.test".into(),
+        owner: "/another-checkout".into(),
+    }];
+    let found = probe_fixture_with_scope(&root, scope, &mut probe);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("gateway route `app.test`"));
 }
 
 #[test]
