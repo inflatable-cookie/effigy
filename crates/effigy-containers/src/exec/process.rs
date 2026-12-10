@@ -1897,6 +1897,9 @@ mod detached_capture_tests {
         }
     }
 
+    // Deferred until the reviewed same-Env custody capability lands (see the
+    // retained #527 path beside `run_private_detached_command`): this case
+    // pins the confinement contract the refusal stub must satisfy on arrival.
     #[test]
     #[ignore = "private execution is refused until reviewed same-Env custody exists"]
     fn workspace_private_execution_keeps_output_confined_and_stops_descendants() {
@@ -1973,6 +1976,9 @@ mod detached_capture_tests {
         }
     }
 
+    // Deferred until the reviewed same-Env custody capability lands (see the
+    // retained #527 path beside `run_private_detached_command`): this case
+    // pins the deadline-cleanup contract the refusal stub must satisfy on arrival.
     #[test]
     #[ignore = "private execution is refused until reviewed same-Env custody exists"]
     fn workspace_private_deadline_reaps_owned_group_without_output() {
