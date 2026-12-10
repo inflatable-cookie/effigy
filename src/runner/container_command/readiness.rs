@@ -105,6 +105,46 @@ struct ProbeRead {
     stage: ProbeReadStage,
 }
 
+/// A machine-readable readiness wait. Keeping these payloads typed makes the
+/// fields shared by the CLI error contract explicit without hand-building
+/// JSON objects at each call site.
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ReadinessWait<'a> {
+    Service {
+        service: &'a str,
+        container: &'a str,
+        state: &'a str,
+        problem: String,
+    },
+    Probe {
+        project: &'a str,
+        probe: &'static str,
+        probe_number: u64,
+        error: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        containers: Option<&'a [String]>,
+    },
+    HostProbe {
+        scope: &'static str,
+        service: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        check: Option<&'a str>,
+        last_probe: &'a str,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct ReadinessFailureDetails {
+    failure_kind: &'static str,
+    readiness: &'static str,
+    waiting_on: Vec<serde_json::Value>,
+}
+
+fn readiness_json<T: serde::Serialize>(payload: T) -> serde_json::Value {
+    serde_json::to_value(payload).expect("readiness payload serializes")
+}
+
 /// The two reads one project health probe makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProbeReadStage {
@@ -550,27 +590,22 @@ fn waiting_on_entries(
     let mut waits: Vec<serde_json::Value> = unready(services)
         .into_iter()
         .map(|service| {
-            serde_json::json!({
-                "kind": "service",
-                "service": service.service,
-                "container": service.container,
-                "state": service.state,
-                "problem": service.problem(),
+            readiness_json(ReadinessWait::Service {
+                service: &service.service,
+                container: &service.container,
+                state: &service.state,
+                problem: service.problem(),
             })
         })
         .collect();
     if let (Some(read), Some(error)) = (failed_read, error) {
-        let mut entry = serde_json::json!({
-            "kind": "probe",
-            "project": project,
-            "probe": read.token(),
-            "probe_number": read.probe,
-            "error": first_line(error),
-        });
-        if let Some(containers) = read.inspected() {
-            entry["containers"] = serde_json::json!(containers);
-        }
-        waits.push(entry);
+        waits.push(readiness_json(ReadinessWait::Probe {
+            project,
+            probe: read.token(),
+            probe_number: read.probe,
+            error: first_line(error),
+            containers: read.inspected(),
+        }));
     }
     waits
 }
@@ -668,25 +703,23 @@ fn host_probe_line(probe: &HostProbe) -> String {
 /// The machine-readable form of one host-side answer.
 fn host_probe_wait(probe: &HostProbe) -> serde_json::Value {
     match &probe.target {
-        HostProbeTarget::Declared { check, answer } => serde_json::json!({
-            "kind": "host_probe",
-            "scope": "declared",
-            "service": probe.service,
-            "check": check,
-            "last_probe": answer,
+        HostProbeTarget::Declared { check, answer } => readiness_json(ReadinessWait::HostProbe {
+            scope: "declared",
+            service: &probe.service,
+            check: Some(check),
+            last_probe: answer,
         }),
-        HostProbeTarget::Root { address, answer } => serde_json::json!({
-            "kind": "host_probe",
-            "scope": "published_port",
-            "service": probe.service,
-            "check": address,
-            "last_probe": answer,
+        HostProbeTarget::Root { address, answer } => readiness_json(ReadinessWait::HostProbe {
+            scope: "published_port",
+            service: &probe.service,
+            check: Some(address),
+            last_probe: answer,
         }),
-        HostProbeTarget::Unpublished => serde_json::json!({
-            "kind": "host_probe",
-            "scope": "unpublished",
-            "service": probe.service,
-            "last_probe": "no published loopback port to probe",
+        HostProbeTarget::Unpublished => readiness_json(ReadinessWait::HostProbe {
+            scope: "unpublished",
+            service: &probe.service,
+            check: None,
+            last_probe: "no published loopback port to probe",
         }),
     }
 }
@@ -725,10 +758,10 @@ fn readiness_wait_error(
     RunnerError::container_wait_refused(
         &policy.name,
         diagnostic,
-        serde_json::json!({
-            "failure_kind": "container_readiness",
-            "readiness": "unverified",
-            "waiting_on": waiting_on,
+        readiness_json(ReadinessFailureDetails {
+            failure_kind: "container_readiness",
+            readiness: "unverified",
+            waiting_on,
         }),
     )
 }

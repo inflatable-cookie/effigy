@@ -11,9 +11,33 @@ use effigy_containers::exec::{
 use effigy_containers::health::{wait_for_ready, HealthWaitError};
 use effigy_containers::EffectiveContainerPolicy;
 use effigy_ui::steps::{ProgressFrame, ProgressSource};
-use serde_json::json;
 
 use crate::runner::container_command::RunnerError;
+
+#[derive(serde::Serialize)]
+struct DeclaredHealthWait<'a> {
+    kind: &'static str,
+    environment: &'a str,
+    service: &'a str,
+    container: Option<&'a str>,
+    check: &'a str,
+    timeout_secs: u64,
+    probe: &'static str,
+    answer: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_probe: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_output: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct DeclaredHealthRefusal<'a> {
+    failure_kind: &'static str,
+    readiness: &'static str,
+    waiting_on: [DeclaredHealthWait<'a>; 1],
+}
 
 /// Wait until the environment is ready, naming each service as it waits.
 ///
@@ -233,32 +257,26 @@ pub(super) fn declared_health_refusal_with_evidence(
     if let Some(tail) = &tail {
         message.push_str(&format!("; last container output: {tail}"));
     }
-    let mut wait = json!({
-        "kind": "health_check",
-        "environment": policy.name,
-        "service": policy.primary_service,
-        "container": container,
-        "check": error.check(),
-        "timeout_secs": error.timeout_secs(),
-        "probe": "declared health check",
-        "answer": error.outcome(),
-    });
-    if let Some(status) = error.observed_status() {
-        wait["status"] = json!(status);
-    }
-    if let Some(probe) = error.last_probe() {
-        wait["last_probe"] = json!(probe);
-    }
-    if let Some(tail) = &tail {
-        wait["last_output"] = json!(tail);
-    }
+    let details = DeclaredHealthRefusal {
+        failure_kind: "container_readiness",
+        readiness: "unverified",
+        waiting_on: [DeclaredHealthWait {
+            kind: "health_check",
+            environment: &policy.name,
+            service: &policy.primary_service,
+            container: container.as_deref(),
+            check: error.check(),
+            timeout_secs: error.timeout_secs(),
+            probe: "declared health check",
+            answer: error.outcome(),
+            status: error.observed_status(),
+            last_probe: error.last_probe(),
+            last_output: tail.as_deref(),
+        }],
+    };
     RunnerError::container_wait_refused(
         &policy.name,
         message,
-        json!({
-            "failure_kind": "container_readiness",
-            "readiness": "unverified",
-            "waiting_on": [wait],
-        }),
+        serde_json::to_value(details).expect("declared health refusal serializes"),
     )
 }
