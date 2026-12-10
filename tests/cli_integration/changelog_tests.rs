@@ -4,7 +4,7 @@ use effigy_changelog as changelog;
 /// unit tests carry section parsing, extraction and analysis.
 #[test]
 fn format_then_validate_roundtrip() {
-    let content = include_str!("../CHANGELOG.md");
+    let content = include_str!("../../CHANGELOG.md");
     let parsed = changelog::parse(content).expect("should parse");
     let formatted = changelog::format(&parsed);
     let reparsed = changelog::parse(&formatted).expect("should parse formatted");

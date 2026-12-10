@@ -36,7 +36,7 @@ const SEATBELT_PROFILE: &str = r#"(version 1)
 
 const PROBE_ENV: &str = "EFFIGY_SEATBELT_BOOT_PROBE";
 const PROBE_MARKER: &str = "SEATBELT_BOOT=";
-const PROBE_TEST: &str = "seatbelt_boot_identity_probe";
+const PROBE_TEST: &str = "macos_seatbelt_boot_identity::seatbelt_boot_identity_probe";
 
 fn write_profile(root: &Path) -> PathBuf {
     let path = root.join("seatbelt.sb");
