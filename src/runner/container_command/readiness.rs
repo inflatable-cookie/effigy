@@ -245,6 +245,8 @@ fn await_services_ready_inner(
     let mut tracker = SharedFailureTracker::default();
     let mut last_services: Vec<ServiceHealth> = Vec::new();
     let mut last_probe_error: Option<String> = None;
+    // The declared check's answer the last observation read (effigy#1277).
+    let mut declared_probe: Option<String> = None;
     let mut last_failed_read: Option<ProbeRead> = None;
     let mut observed = false;
     let mut probes = 0_u64;
@@ -319,6 +321,7 @@ fn await_services_ready_inner(
                         &steps,
                         &parent,
                         &progress,
+                        declared_probe.as_deref(),
                     )?
                 } else {
                     ReadinessReport {
@@ -356,16 +359,15 @@ fn await_services_ready_inner(
                 // A stack whose unready services all fail the same way will
                 // not fix itself: stop the wait with that diagnosis.
                 if let Some(failure) = tracker.observe(&services, started.elapsed()) {
-                    let probes = host_probes(
-                        &policy.primary_service,
-                        policy.health_check.as_deref(),
-                        &unready(&services),
-                        published_loopback_ports(policy).as_ref(),
-                    );
-                    let (diagnosis, waiting_on) = with_host_probes(
+                    let (diagnosis, waiting_on) = with_host_probe(
                         repeated_failure_diagnostic(&failure),
                         waiting_on_entries(&services, None, None, &policy.project_name),
-                        &probes,
+                        declared_host_probe(
+                            policy.health_check.as_deref(),
+                            &policy.primary_service,
+                            declared_probe.as_deref(),
+                        )
+                        .as_ref(),
                     );
                     for service in unready(&services) {
                         if let Some(waiting) = steps.get(&service.service) {
@@ -389,6 +391,12 @@ fn await_services_ready_inner(
                 last_probe_error = Some(error.to_string());
                 last_failed_read = Some(read);
             }
+        }
+        // The declared check is the one HTTP readiness check a bring-up has. It is
+        // read on each observation, so a timeout reports the answer the wait last
+        // saw rather than a fresh request made after the wait (effigy#1277).
+        if let Some(check) = policy.health_check.as_deref() {
+            declared_probe = Some(effigy_containers::health::probe_health_evidence(check));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             break;
@@ -425,6 +433,7 @@ fn await_services_ready_inner(
         &steps,
         &parent,
         &progress,
+        declared_probe.as_deref(),
     )
 }
 
@@ -566,116 +575,54 @@ fn waiting_on_entries(
     waits
 }
 
-/// One unready service's own host probe, read once when a readiness wait gives
-/// up: the address the wait asked, and what answered there. A foreign listener
-/// on a published loopback port answers here, and this names it (effigy#1277).
+/// The environment's declared HTTP check, as the readiness failure reports it:
+/// its address, the primary service it belongs to, and the answer the wait last
+/// observed. The check is one endpoint, so it is reported once and never as an
+/// answer for another service. A wait that never read it says so instead of
+/// probing again after the fact (effigy#1277).
 struct HostProbe {
+    check: String,
     service: String,
-    address: String,
     answer: String,
 }
 
-/// The published loopback host port the runtime reports for each service, the
-/// first one per service. `None` when the runtime could not be read, so no
-/// service is probed on a guess. A runtime-assigned binding (`127.0.0.1::80`)
-/// shows here once `up` has read it back.
-fn published_loopback_ports(policy: &EffectiveContainerPolicy) -> Option<BTreeMap<String, u16>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let rows = effigy_containers::exec::list_running_compose_containers_for_policy_with_deadline(
-        &policy.repo_root,
-        policy,
-        Some(deadline),
-    )
-    .ok()?;
-    let mut ports = BTreeMap::new();
-    for row in rows {
-        let Some(service) = row.service else {
-            continue;
-        };
-        let host = row
-            .ports
-            .iter()
-            .filter_map(|port| port.binding().ok())
-            .map(|binding| binding.host.0)
-            .find(|port| *port > 0);
-        if let (Some(host), false) = (host, ports.contains_key(&service)) {
-            ports.insert(service, host);
-        }
-    }
-    Some(ports)
-}
-
-/// The address a service's host probe asks: the declared check for the primary
-/// service, else the service's own published loopback port at `/`. The declared
-/// check belongs to the primary service only, so no other service reports its
-/// answer. `None` when neither applies, such as a service with no published port.
-fn host_probe_address(
+fn declared_host_probe(
+    check: Option<&str>,
     primary: &str,
-    declared: Option<&str>,
-    service: &str,
-    ports: Option<&BTreeMap<String, u16>>,
-) -> Option<String> {
-    if service == primary {
-        if let Some(check) = declared {
-            return Some(check.to_owned());
-        }
-    }
-    let port = ports?.get(service)?;
-    Some(format!("http://127.0.0.1:{port}/"))
+    recorded: Option<&str>,
+) -> Option<HostProbe> {
+    let check = check?;
+    Some(HostProbe {
+        check: check.to_owned(),
+        service: primary.to_owned(),
+        answer: recorded.unwrap_or("not read during the wait").to_owned(),
+    })
 }
 
-/// Probe each unready service's address once and keep what answered.
-fn host_probes(
-    primary: &str,
-    declared: Option<&str>,
-    unready: &[&ServiceHealth],
-    ports: Option<&BTreeMap<String, u16>>,
-) -> Vec<HostProbe> {
-    unready
-        .iter()
-        .filter_map(|service| {
-            let address = host_probe_address(primary, declared, &service.service, ports)?;
-            Some(HostProbe {
-                service: service.service.clone(),
-                answer: effigy_containers::health::probe_health_evidence(&address),
-                address,
-            })
-        })
-        .collect()
-}
-
-/// Add each probe to a failure's diagnostic and machine-readable waits. The
-/// evidence lines go before the closing `next:` line so the next action stays
-/// the last line.
-fn with_host_probes(
+/// Add the declared check's answer to a failure's diagnostic and machine-readable
+/// waits. The evidence line goes before the closing `next:` line so the next
+/// action stays the last line.
+fn with_host_probe(
     diagnostic: String,
     mut waiting_on: Vec<serde_json::Value>,
-    probes: &[HostProbe],
+    probe: Option<&HostProbe>,
 ) -> (String, Vec<serde_json::Value>) {
-    if probes.is_empty() {
+    let Some(probe) = probe else {
         return (diagnostic, waiting_on);
-    }
-    let mut lines = Vec::new();
-    for probe in probes {
-        lines.push(format!(
-            "host probe of `{}` for service `{}`: {}",
-            probe.address, probe.service, probe.answer
-        ));
-        waiting_on.push(serde_json::json!({
-            "kind": "host_probe",
-            "service": probe.service,
-            "address": probe.address,
-            "last_probe": probe.answer,
-        }));
-    }
-    let evidence = lines.join("\n");
+    };
+    let line = format!(
+        "declared check `{}` of primary service `{}`: {}",
+        probe.check, probe.service, probe.answer
+    );
+    waiting_on.push(serde_json::json!({
+        "kind": "host_probe",
+        "service": probe.service,
+        "check": probe.check,
+        "last_probe": probe.answer,
+    }));
     let diagnostic = match diagnostic.rfind("\nnext: ") {
-        Some(index) => format!(
-            "{}\n{evidence}{}",
-            &diagnostic[..index],
-            &diagnostic[index..]
-        ),
-        None => format!("{diagnostic}\n{evidence}"),
+        Some(index) => format!("{}\n{line}{}", &diagnostic[..index], &diagnostic[index..]),
+        None => format!("{diagnostic}\n{line}"),
     };
     (diagnostic, waiting_on)
 }
@@ -775,6 +722,7 @@ fn readiness_failure(
     steps: &BTreeMap<String, ServiceStep>,
     parent: &TimedStep,
     parent_progress: &ProgressSource,
+    declared_probe: Option<&str>,
 ) -> Result<ReadinessReport, RunnerError> {
     let logs = exited_logs(&policy.repo_root, policy, services, parent_progress);
     // The diagnostic says which read failed and what it covered; the JSON keeps
@@ -794,13 +742,7 @@ fn readiness_failure(
             waiting.step.fail(service.problem());
         }
     }
-    let probes = host_probes(
-        &policy.primary_service,
-        policy.health_check.as_deref(),
-        &unready(services),
-        published_loopback_ports(policy).as_ref(),
-    );
-    let (diagnostic, waiting_on) = with_host_probes(
+    let (diagnostic, waiting_on) = with_host_probe(
         diagnostic,
         waiting_on_entries(
             services,
@@ -808,7 +750,12 @@ fn readiness_failure(
             probe_error.as_deref(),
             &policy.project_name,
         ),
-        &probes,
+        declared_host_probe(
+            policy.health_check.as_deref(),
+            &policy.primary_service,
+            declared_probe,
+        )
+        .as_ref(),
     );
     // The readiness wait's own step ends on the diagnosis's first line; the
     // error carries the evidence and its `next:` line. A step an earlier
@@ -1465,6 +1412,7 @@ mod tests {
             &BTreeMap::new(),
             &parent_step,
             &parent,
+            None,
         ) else {
             panic!("a readiness failure is an error");
         };
@@ -1527,38 +1475,72 @@ mod tests {
         port
     }
 
-    /// A non-primary unready service is probed at its own published port, and
-    /// the primary's unrelated declared check is never reported as its answer
-    /// (effigy#1277).
+    /// A loopback listener that answers each request by its path, so the root
+    /// and the declared health path can differ (effigy#1277). It serves
+    /// `connections` requests and then stops.
+    fn serve_by_path(routes: &'static [(&'static str, &'static str)], connections: usize) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        std::thread::spawn(move || {
+            for _ in 0..connections {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = [0_u8; 1024];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let head = String::from_utf8_lossy(&request[..read]).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let status = routes
+                    .iter()
+                    .find(|(route, _)| *route == path.as_str())
+                    .map(|(_, status)| *status)
+                    .unwrap_or("HTTP/1.1 404 Not Found");
+                let _ =
+                    stream.write_all(format!("{status}\r\nContent-Length: 0\r\n\r\n").as_bytes());
+            }
+        });
+        port
+    }
+
+    /// The timeout reports the declared check's answer from the wait, and a root
+    /// answer on the same port is never reported in its place (effigy#1277).
     #[test]
-    fn an_unready_non_primary_service_names_its_own_foreign_401() {
+    fn a_readiness_timeout_names_the_declared_check_the_wait_read() {
         let services = parse_inspect_health(
-            br#"[{"Name":"/demo-web-1","State":{"Status":"running","Health":{"Status":"healthy","FailingStreak":0,"Log":[]}},"Config":{"Labels":{"com.docker.compose.service":"web"}}},{"Name":"/demo-silo-1","State":{"Status":"running","Health":{"Status":"starting","FailingStreak":0,"Log":[]}},"Config":{"Labels":{"com.docker.compose.service":"silo"}}}]"#,
+            br#"[{"Name":"/demo-silo-1","State":{"Status":"running","Health":{"Status":"starting","FailingStreak":0,"Log":[]}},"Config":{"Labels":{"com.docker.compose.service":"silo"}}}]"#,
         )
         .expect("inspect parses");
-        let silo_port = answer_once_on_loopback("HTTP/1.1 401 Unauthorized");
-        let web_check = "http://127.0.0.1:9/health";
-        let ports = BTreeMap::from([("silo".to_owned(), silo_port)]);
-        let probes = host_probes("web", Some(web_check), &unready(&services), Some(&ports));
-        assert_eq!(probes.len(), 1, "only the unready service is probed");
-        assert_eq!(probes[0].service, "silo");
-        assert_eq!(probes[0].answer, "answered HTTP 401");
+        let port = serve_by_path(
+            &[
+                ("/minio/health/live", "HTTP/1.1 401 Unauthorized"),
+                ("/", "HTTP/1.1 200 OK"),
+            ],
+            1,
+        );
+        let check = format!("http://127.0.0.1:{port}/minio/health/live");
+        // The answer the wait recorded while it ran, not a read made afterwards.
+        let recorded = effigy_containers::health::probe_health_evidence(&check);
+        assert_eq!(recorded, "answered HTTP 401");
 
+        let probe = declared_host_probe(Some(&check), "silo", Some(&recorded))
+            .expect("the environment declares a check");
         let diagnostic = readiness_diagnostic("demo", &services, 120, &BTreeMap::new(), None);
-        let (diagnostic, waiting_on) = with_host_probes(
+        let (diagnostic, waiting_on) = with_host_probe(
             diagnostic,
             waiting_on_entries(&services, None, None, "demo"),
-            &probes,
+            Some(&probe),
         );
+
         assert!(
             diagnostic.contains(&format!(
-                "host probe of `http://127.0.0.1:{silo_port}/` for service `silo`: answered HTTP 401"
+                "declared check `{check}` of primary service `silo`: answered HTTP 401"
             )),
             "{diagnostic}"
         );
         assert!(
-            !diagnostic.contains(web_check),
-            "the primary's unrelated check is not its answer: {diagnostic}"
+            !diagnostic.contains("answered ready"),
+            "the root's 200 is not the check's answer: {diagnostic}"
         );
         assert!(
             diagnostic
@@ -1571,43 +1553,32 @@ mod tests {
             .iter()
             .find(|wait| wait["kind"] == "host_probe")
             .expect("the host probe is a machine-readable wait");
-        assert_eq!(host_wait["service"], "silo");
+        assert_eq!(host_wait["check"], check.as_str());
         assert_eq!(host_wait["last_probe"], "answered HTTP 401");
     }
 
-    /// With no declared check at all, an unready service's own published port is
-    /// still probed. A service with no published port, or a runtime that could
-    /// not be read, is not probed on a guess (effigy#1277).
+    /// A wait that never read the declared check says so rather than probing
+    /// after the fact, and an environment with no declared check reports no
+    /// host probe at all (effigy#1277).
     #[test]
-    fn an_unready_service_with_no_declared_check_still_names_its_published_401() {
+    fn an_unread_declared_check_is_named_not_probed_again() {
+        let probe = declared_host_probe(Some("http://127.0.0.1:9/health"), "web", None)
+            .expect("the environment declares a check");
+        assert_eq!(probe.answer, "not read during the wait");
+        assert!(declared_host_probe(None, "web", Some("answered ready")).is_none());
+
         let services = parse_inspect_health(
             br#"[{"Name":"/demo-silo-1","State":{"Status":"running","Health":{"Status":"starting","FailingStreak":0,"Log":[]}},"Config":{"Labels":{"com.docker.compose.service":"silo"}}}]"#,
         )
         .expect("inspect parses");
-        let port = answer_once_on_loopback("HTTP/1.1 401 Unauthorized");
-        let ports = BTreeMap::from([("silo".to_owned(), port)]);
-        let probes = host_probes("silo", None, &unready(&services), Some(&ports));
-        assert_eq!(probes.len(), 1);
-        assert_eq!(probes[0].answer, "answered HTTP 401");
-
         let diagnostic = readiness_diagnostic("demo", &services, 120, &BTreeMap::new(), None);
-        let (diagnostic, _) = with_host_probes(
+        let (diagnostic, waiting_on) = with_host_probe(
             diagnostic,
             waiting_on_entries(&services, None, None, "demo"),
-            &probes,
+            None,
         );
-        assert!(
-            diagnostic.contains("for service `silo`: answered HTTP 401"),
-            "{diagnostic}"
-        );
-
-        assert!(host_probes("silo", None, &unready(&services), Some(&BTreeMap::new())).is_empty());
-        assert!(host_probes("silo", None, &unready(&services), None).is_empty());
-        // The primary's declared check is its own address, even without a port.
-        assert_eq!(
-            host_probe_address("silo", Some("http://127.0.0.1:9/health"), "silo", None).as_deref(),
-            Some("http://127.0.0.1:9/health")
-        );
+        assert!(!diagnostic.contains("declared check"), "{diagnostic}");
+        assert!(waiting_on.iter().all(|wait| wait["kind"] != "host_probe"));
     }
 
     /// A readiness report with the given end and no observed services.
