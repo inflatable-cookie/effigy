@@ -252,7 +252,7 @@ impl<'a> Case<'a> {
         fs::write(root.join("effigy.toml"), manifest).expect("manifest");
         crate::compose_migration::migrate_declared(&root);
         fs::write(root.join("volume-data"), "retained matrix data").expect("volume sentinel");
-        fs::write(root.join("matrix-adapter.py"), ADAPTER).expect("private adapter");
+        fs::write(root.join("matrix-adapter.pl"), ADAPTER).expect("private adapter");
         Self {
             log: root.join("docker.log"),
             root,
@@ -295,7 +295,7 @@ impl<'a> Case<'a> {
                 std::env::current_exe().expect("matrix helper image"),
             )
             .env("MATRIX_EXEC", "1")
-            .env("MATRIX_ADAPTER", self.root.join("matrix-adapter.py"))
+            .env("MATRIX_ADAPTER", self.root.join("matrix-adapter.pl"))
             .env("MATRIX_ROOT", &self.root)
             .env("NO_COLOR", "1")
             .env_remove("EFFIGY_MANAGED_HEADLESS")
@@ -426,6 +426,39 @@ impl<'a> Case<'a> {
             .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
             .unwrap_or(Value::Null)
     }
+    /// Newest mtime of the checkout journal files, when present. The run
+    /// phase and environment transitions these waits poll on are journaled
+    /// writes, so an unchanged stamp usually means another `serve status`
+    /// subprocess would re-report the last projection. `poll_due`'s
+    /// one-second hedge bounds any status fact that is not journaled
+    /// (effigy#1290).
+    fn journal_stamp(&self) -> Option<std::time::SystemTime> {
+        let state = self.root.join(".effigy/state");
+        ["kernel.db", "kernel.db-wal", "kernel.db-shm"]
+            .iter()
+            .filter_map(|name| fs::metadata(state.join(name)).ok())
+            .filter_map(|metadata| metadata.modified().ok())
+            .max()
+    }
+    /// Whether the next status poll may run: the journal changed since the
+    /// last poll, or a second passed since it (the hedge for any status
+    /// fact not journaled). A `serve status` subprocess costs hundreds of
+    /// milliseconds; the projection it decides on is unchanged.
+    fn poll_due(
+        &self,
+        seen: &mut Option<Option<std::time::SystemTime>>,
+        last_poll: &mut Option<Instant>,
+    ) -> bool {
+        let stamp = self.journal_stamp();
+        let due = seen.is_none()
+            || *seen != Some(stamp)
+            || last_poll.is_none_or(|polled| polled.elapsed() >= Duration::from_secs(1));
+        if due {
+            *seen = Some(stamp);
+            *last_poll = Some(Instant::now());
+        }
+        due
+    }
     fn lifecycle_log(&self) -> String {
         String::from_utf8_lossy(&self.run(&["serve", "logs", "lifecycle"]).stdout).into_owned()
     }
@@ -434,6 +467,8 @@ impl<'a> Case<'a> {
     /// Returns every owned PID to prove gone after the stop.
     fn ready(&self, owner: &mut Owner, failures: usize) -> Vec<u32> {
         let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen_stamp = None;
+        let mut last_poll = None;
         loop {
             if owner.front != Front::Detached {
                 assert!(
@@ -444,70 +479,91 @@ impl<'a> Case<'a> {
                     fs::read_to_string(&self.log).unwrap_or_default()
                 );
             }
-            let status = self.status();
-            let new_run = status["run"]["run_id"].as_str().map(str::to_owned);
-            let processes = status["processes"].as_array().cloned().unwrap_or_default();
-            let failed = processes
-                .iter()
-                .filter(|row| matches!(row["name"].as_str(), Some("api" | "jobs")))
-                .filter(|row| row["exit"].as_i64().is_some_and(|code| code != 0))
-                .count();
-            if status["state"] == "running"
-                && new_run.is_some()
-                && new_run != owner.previous
-                && status["environment"]["state"] == "up"
-                && self.root.join("work-api.pid").exists()
+            // Cheap local facts first: only once both children started and
+            // the environment-up marker stands is a `serve status`
+            // subprocess worth its startup cost, and then only when the
+            // journal moved (or the one-second hedge elapsed). The status
+            // projection still decides readiness below, unchanged.
+            if self.root.join("work-api.pid").exists()
                 && self.root.join("work-jobs.pid").exists()
-                && failed == failures
+                && self.state.join("active-matrix-stack").exists()
+                && self.poll_due(&mut seen_stamp, &mut last_poll)
             {
-                let mut pids = processes
+                let status = self.status();
+                let new_run = status["run"]["run_id"].as_str().map(str::to_owned);
+                let processes = status["processes"].as_array().cloned().unwrap_or_default();
+                let failed = processes
                     .iter()
-                    .filter_map(|row| row["pid"].as_u64().map(|pid| pid as u32))
-                    .collect::<Vec<_>>();
-                if let Some(supervisor) = status["run"]["pid"].as_u64() {
-                    pids.push(supervisor as u32);
-                }
-                for entry in fs::read_dir(&self.root).expect("case files").flatten() {
-                    if entry
-                        .path()
-                        .extension()
-                        .is_some_and(|extension| extension == "pid")
-                    {
-                        if let Ok(pid) = fs::read_to_string(entry.path())
-                            .unwrap_or_default()
-                            .trim()
-                            .parse()
+                    .filter(|row| matches!(row["name"].as_str(), Some("api" | "jobs")))
+                    .filter(|row| row["exit"].as_i64().is_some_and(|code| code != 0))
+                    .count();
+                if status["state"] == "running"
+                    && new_run.is_some()
+                    && new_run != owner.previous
+                    && status["environment"]["state"] == "up"
+                    && failed == failures
+                {
+                    let mut pids = processes
+                        .iter()
+                        .filter_map(|row| row["pid"].as_u64().map(|pid| pid as u32))
+                        .collect::<Vec<_>>();
+                    if let Some(supervisor) = status["run"]["pid"].as_u64() {
+                        pids.push(supervisor as u32);
+                    }
+                    for entry in fs::read_dir(&self.root).expect("case files").flatten() {
+                        if entry
+                            .path()
+                            .extension()
+                            .is_some_and(|extension| extension == "pid")
                         {
-                            pids.push(pid);
+                            if let Ok(pid) = fs::read_to_string(entry.path())
+                                .unwrap_or_default()
+                                .trim()
+                                .parse()
+                            {
+                                pids.push(pid);
+                            }
                         }
                     }
+                    return pids;
                 }
-                return pids;
             }
-            assert!(
-                Instant::now() < deadline,
-                "readiness timed out: status={status} client={} lifecycle={} engine={}",
-                fs::read_to_string(&owner.output).unwrap_or_default(),
-                self.lifecycle_log(),
-                fs::read_to_string(&self.log).unwrap_or_default()
-            );
-            thread::sleep(Duration::from_millis(50));
+            if Instant::now() >= deadline {
+                // One fresh status for the evidence, in case the cheap
+                // gates never opened and no poll has run yet.
+                let status = self.status();
+                panic!(
+                    "readiness timed out: status={status} client={} lifecycle={} engine={}",
+                    fs::read_to_string(&owner.output).unwrap_or_default(),
+                    self.lifecycle_log(),
+                    fs::read_to_string(&self.log).unwrap_or_default()
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
         }
     }
     /// Waits for the run to close, and returns its status.
     fn closed(&self) -> Value {
         let deadline = Instant::now() + Duration::from_secs(150);
+        let mut seen_stamp = None;
+        let mut last_poll = None;
         loop {
-            let status = self.status();
-            if status["run"]["phase"] == "closed" {
-                return status;
+            // The closed phase is journaled, so poll only on journal
+            // movement (or the one-second hedge in `poll_due`).
+            if self.poll_due(&mut seen_stamp, &mut last_poll) {
+                let status = self.status();
+                if status["run"]["phase"] == "closed" {
+                    return status;
+                }
             }
-            assert!(
-                Instant::now() < deadline,
-                "run did not close: {status} lifecycle={}",
-                self.lifecycle_log()
-            );
-            thread::sleep(Duration::from_millis(50));
+            if Instant::now() >= deadline {
+                let status = self.status();
+                panic!(
+                    "run did not close: {status} lifecycle={}",
+                    self.lifecycle_log()
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
         }
     }
     fn down_count(&self) -> usize {
@@ -874,16 +930,25 @@ fn client_death(front: Front, death: Death) {
         fs::write(case.state.join("hold-exec"), "hold readiness").expect("hold readiness");
         let owner = case.spawn(front, "owner");
         let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen_stamp = None;
+        let mut last_poll = None;
         loop {
-            let status = case.status();
-            let phase = status["run"]["phase"].as_str().unwrap_or_default();
-            if matches!(phase, "admitted" | "starting")
-                && case.state.join("active-matrix-stack").exists()
+            // The up marker is a cheap local fact; the journaled phase
+            // still decides, polled only on journal movement (or hedge).
+            if case.state.join("active-matrix-stack").exists()
+                && case.poll_due(&mut seen_stamp, &mut last_poll)
             {
-                break;
+                let status = case.status();
+                let phase = status["run"]["phase"].as_str().unwrap_or_default();
+                if matches!(phase, "admitted" | "starting") {
+                    break;
+                }
             }
-            assert!(Instant::now() < deadline, "no run started: {status}");
-            thread::sleep(Duration::from_millis(50));
+            if Instant::now() >= deadline {
+                let status = case.status();
+                panic!("no run started: {status}");
+            }
+            thread::sleep(Duration::from_millis(25));
         }
         owner.signal(nix::sys::signal::Signal::SIGKILL);
         owner.finish(None);
@@ -1048,11 +1113,16 @@ fn managed_matrix_slow_down_is_awaited_by_the_stop() {
     );
     let mut owner = case.spawn(Front::Text, "slow-owner");
     let pids = case.ready(&mut owner, 0);
-    fs::write(case.state.join("slow-down"), "8").expect("slow cascade");
+    // Two seconds proves the same invariant as eight did - the stop
+    // cannot report settled before the slow down completes - at a
+    // quarter of the wall time (effigy#1290). The fake down sleeps the
+    // full amount before completing, and the stop waits for completion,
+    // so the bound stays deterministic under parallel load.
+    fs::write(case.state.join("slow-down"), "2").expect("slow cascade");
     let started = Instant::now();
     case.success(&["serve", "stop"]);
     assert!(
-        started.elapsed() >= Duration::from_secs(8),
+        started.elapsed() >= Duration::from_secs(2),
         "the stop returned before the slow down finished"
     );
     owner.finish(Some(true));
@@ -1108,82 +1178,185 @@ fn managed_matrix_explicit_down_refuses_under_live_holder() {
     authority_matrix();
 }
 
-const ADAPTER: &str = r#"import sys,os,json,pathlib,subprocess,time,signal,shlex
-root=pathlib.Path(os.environ['MATRIX_ROOT']);state=root/'engine';args=sys.argv[2:];op=sys.argv[1]
-def record_pid(path,pid):
- pending=path.with_suffix('.pid.tmp')
- pending.write_text(str(pid))
- os.replace(pending,path)
-if op=='prior-parent':
- nonce=os.urandom(16).hex()
+const ADAPTER: &str = r#"use JSON::PP ();
+use POSIX qw(setsid);
+use Text::ParseWords qw(shellwords);
+# Perl, not Python: Effigy calls this adapter for nearly every fake Compose
+# operation, and a Python interpreter import per call cost more wall time
+# than the operations under test (effigy#1290).
+my $root = $ENV{MATRIX_ROOT};
+my $state = "$root/engine";
+my $op = shift @ARGV;
+my @args = @ARGV;
+sub record_pid {
+ my ($path, $pid) = @_;
+ open my $fh, '>', "$path.tmp" or die "record pid: $!";
+ print $fh $pid or die "record pid: $!";
+ close $fh or die "record pid: $!";
+ rename("$path.tmp", $path) or die "record pid: $!";
+}
+sub custody_nonce {
+ open my $fh, '<', '/dev/urandom' or die "urandom: $!";
+ my $bytes = '';
+ read($fh, $bytes, 16) == 16 or die "urandom: $!";
+ return unpack('H*', $bytes);
+}
+sub exit_like {
+ my ($status) = @_;
+ my $signal = $status & 127;
+ # Match the Python adapter's sys.exit(child.wait()): a signal death
+ # exits with status 256 - signal, rather than dying by that signal.
+ exit($signal ? 256 - $signal : $status >> 8);
+}
+sub wait_child {
+ my ($pid) = @_;
+ waitpid($pid, 0);
+ exit_like($?);
+}
+sub kill_group_and_wait {
+ my ($pid) = @_;
+ kill -9, $pid;
+ waitpid($pid, 0);
+}
+if ($op eq 'prior-parent') {
+ my $nonce = custody_nonce();
  # Execute the rendered sh -lc command directly: dash otherwise keeps an
  # extra sh -c parent alive after the controller dies, unlike macOS sh.
- child=subprocess.Popen(shlex.split(args[0]),start_new_session=True,env=dict(os.environ,EFFIGY_CUSTODY_NONCE=nonce))
- try: record_pid(root/('work-'+str(child.pid)+'.pid'),child.pid)
- except BaseException:
-  os.killpg(child.pid,signal.SIGKILL)
-  child.wait()
-  raise
- sys.exit(child.wait())
-def kill_recorded():
+ my @cmd = shellwords($args[0]);
+ my $pid = fork();
+ die "fork: $!" unless defined $pid;
+ if ($pid == 0) {
+  setsid();
+  $ENV{EFFIGY_CUSTODY_NONCE} = $nonce;
+  exec { $cmd[0] } @cmd;
+  POSIX::_exit(127);
+ }
+ eval { record_pid("$root/work-$pid.pid", $pid); 1 } or do {
+  my $error = $@;
+  kill_group_and_wait($pid);
+  die $error;
+ };
+ wait_child($pid);
+}
+sub kill_recorded {
  # Container death ends every workload the fixture recorded, whether or not
  # that PID leads its own group.
- for p in root.glob('*.pid'):
-  try: os.kill(int(p.read_text().strip()),signal.SIGKILL)
-  except (OSError,ValueError): pass
-  p.unlink(missing_ok=True)
-if op=='down':
- with (state/'down-events').open('a') as events: events.write(args[0]+'\n')
- if (state/'deny-down').exists(): sys.exit(71)
- if (state/'slow-down').exists(): time.sleep(float((state/'slow-down').read_text()))
- kill_recorded()
- (state/('active-'+args[0])).unlink(missing_ok=True)
- sys.exit(0)
-if op=='payload' or (op=='exec' and '.pgid' in args[-1]):
- payload=args[-1].replace('/usr/local/bin/effigy',str(root/'effigy-wrapper'))
+ opendir my $dir, $root or return;
+ my @names = grep { /\.pid\z/ } readdir $dir;
+ closedir $dir;
+ for my $name (@names) {
+  my $path = "$root/$name";
+  if (open my $fh, '<', $path) {
+   my $recorded = <$fh>;
+   close $fh;
+   if (defined $recorded && $recorded =~ /^\s*(\d+)/) {
+    kill 9, $1;
+   }
+  }
+  unlink $path;
+ }
+}
+if ($op eq 'down') {
+ open my $events, '>>', "$state/down-events" or die "down-events: $!";
+ print $events "$args[0]\n";
+ close $events;
+ exit 71 if -e "$state/deny-down";
+ if (-e "$state/slow-down") {
+  open my $fh, '<', "$state/slow-down" or die "slow-down: $!";
+  my $seconds = <$fh>;
+  sleep $seconds + 0;
+ }
+ kill_recorded();
+ unlink "$state/active-$args[0]";
+ exit 0;
+}
+if ($op eq 'payload' || ($op eq 'exec' && $args[-1] =~ /\.pgid/)) {
+ my $payload = $args[-1];
+ $payload =~ s{/usr/local/bin/effigy}{$root/effigy-wrapper}g;
  # A container command receives the explicitly forwarded `-e` variables, never
  # the client's environment.
- payload_env=dict(os.environ)
- with open(root/('remote-'+str(os.getpid())+'.out'),'wb') as log:
-  nonce=os.urandom(16).hex()
-  payload_env['EFFIGY_CUSTODY_NONCE']=nonce
-  child=subprocess.Popen(['sh','-c',payload],start_new_session=True,stdout=log,stderr=log,env=payload_env)
-  try: record_pid(root/('remote-'+str(os.getpid())+'.pid'),child.pid)
-  except BaseException:
-   # This exact unreaped child created the dedicated group; rollback before reaping.
-   os.killpg(child.pid,signal.SIGKILL)
-   child.wait()
-   raise
-  sys.exit(child.wait())
-if op=='exec':
- held=time.time()+60
- while (state/'hold-exec').exists() and time.time()<held: time.sleep(.05)
- if (state/'deny-exec').exists(): sys.exit(72)
- if args[-1].startswith('alive()'): sys.exit(subprocess.call(['sh','-c',args[-1]]))
- sys.exit(0)
-if op=='inspect':
- inspect_file=state/('inspect-'+args[-1]+'.json')
- if not inspect_file.exists(): sys.exit(1)
- proof=json.loads(inspect_file.read_text());project=proof[0]['Config']['Labels']['com.docker.compose.project']
- if not (state/('active-'+project)).exists(): sys.exit(1)
- if (state/('stopped-'+project)).exists(): proof[0]['State']={'Status':'exited','Running':False}
- print(json.dumps(proof));sys.exit(0)
-if op=='ps':
- project=next((a.rsplit('=',1)[1] for a in args if a.startswith('label=com.docker.compose.project=')),None)
- service=next((a.rsplit('=',1)[1] for a in args if a.startswith('label=com.docker.compose.service=')),None)
- if not project: sys.exit(0)
- stopped=(state/('stopped-'+project)).exists()
- if not (state/('active-'+project)).exists() or (stopped and '--all' not in args): sys.exit(0)
- fmt=args[args.index('--format')+1] if '--format' in args else ''
- for line in (state/('ps-'+project+'.txt')).read_text().splitlines():
-  name,status,ports,proj,wd,svc,oneoff=line.split('\t')
-  if (service and service!=svc) or ((state/('missing-'+project)).exists() and svc=='app'): continue
-  if stopped: status='Exited (1)'
-  proof=json.loads((state/('inspect-'+name+'.json')).read_text())[0];labels=proof['Config']['Labels']
-  if fmt=='{{.ID}}':
-   values=[proof['Id']]
-  elif '{{.ID}}' in fmt:
-   values=[proof['Id'],status,oneoff,'',labels['com.effigy.checkout'],''] if '{{.Status}}' in fmt else [proof['Id'],proj,'',labels['com.effigy.checkout'],'']
-  else: values=[name,status,ports,proj,wd,svc,oneoff]
-  print('\t'.join(values))
+ my $adapter_pid = $$;
+ my $nonce = custody_nonce();
+ my $pid = fork();
+ die "fork: $!" unless defined $pid;
+ if ($pid == 0) {
+  setsid();
+  $ENV{EFFIGY_CUSTODY_NONCE} = $nonce;
+  open STDOUT, '>', "$root/remote-$adapter_pid.out" or POSIX::_exit(127);
+  open STDERR, '>&', \*STDOUT or POSIX::_exit(127);
+  exec 'sh', '-c', $payload;
+  POSIX::_exit(127);
+ }
+ eval { record_pid("$root/remote-$adapter_pid.pid", $pid); 1 } or do {
+  my $error = $@;
+  # This exact unreaped child created the dedicated group; rollback before reaping.
+  kill_group_and_wait($pid);
+  die $error;
+ };
+ wait_child($pid);
+}
+if ($op eq 'exec') {
+ my $held_until = time() + 60;
+ sleep 0.05 while -e "$state/hold-exec" && time() < $held_until;
+ exit 72 if -e "$state/deny-exec";
+ if (substr($args[-1], 0, 7) eq 'alive()') {
+  system('sh', '-c', $args[-1]);
+  exit_like($?);
+ }
+ exit 0;
+}
+if ($op eq 'inspect') {
+ my $path = "$state/inspect-$args[-1].json";
+ exit 1 unless -e $path;
+ open my $fh, '<', $path or exit 1;
+ my $proof = do { local $/; JSON::PP->new->decode(<$fh>) };
+ my $project = $proof->[0]{Config}{Labels}{'com.docker.compose.project'};
+ exit 1 unless -e "$state/active-$project";
+ if (-e "$state/stopped-$project") {
+  $proof->[0]{State} = { Status => 'exited', Running => JSON::PP::false };
+ }
+ print JSON::PP->new->encode($proof), "\n";
+ exit 0;
+}
+if ($op eq 'ps') {
+ my ($project, $service);
+ for my $arg (@args) {
+  $project = $1 if $arg =~ /^label=com\.docker\.compose\.project=(.*)\z/;
+  $service = $1 if $arg =~ /^label=com\.docker\.compose\.service=(.*)\z/;
+ }
+ exit 0 unless $project;
+ my $stopped = -e "$state/stopped-$project";
+ my $all = grep { $_ eq '--all' } @args;
+ exit 0 if !-e "$state/active-$project" || ($stopped && !$all);
+ my $fmt = '';
+ for my $i (0 .. $#args) {
+  if ($args[$i] eq '--format') { $fmt = $args[$i + 1] // ''; last; }
+ }
+ open my $fh, '<', "$state/ps-$project.txt" or exit 1;
+ my @lines = <$fh>;
+ close $fh;
+ for my $line (@lines) {
+  chomp $line;
+  my ($name, $status, $ports, $proj, $wd, $svc, $oneoff) = split(/\t/, $line, -1);
+  next if $service && $service ne $svc;
+  next if -e "$state/missing-$project" && $svc eq 'app';
+  $status = 'Exited (1)' if $stopped;
+  open my $pf, '<', "$state/inspect-$name.json" or exit 1;
+  my $proof = do { local $/; JSON::PP->new->decode(<$pf>) }->[0];
+  close $pf;
+  my $labels = $proof->{Config}{Labels};
+  my @values;
+  if ($fmt eq '{{.ID}}') {
+   @values = ($proof->{Id});
+  } elsif (index($fmt, '{{.ID}}') >= 0) {
+   @values = index($fmt, '{{.Status}}') >= 0
+    ? ($proof->{Id}, $status, $oneoff, '', $labels->{'com.effigy.checkout'} // '', $labels->{'com.effigy.scope'} // '')
+    : ($proof->{Id}, $proj, '', $labels->{'com.effigy.checkout'} // '', $labels->{'com.effigy.scope'} // '');
+  } else {
+   @values = ($name, $status, $ports, $proj, $wd, $svc, $oneoff);
+  }
+  print join("\t", @values), "\n";
+ }
+ exit 0;
+}
 "#;
