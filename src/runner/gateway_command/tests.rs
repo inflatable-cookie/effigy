@@ -740,6 +740,14 @@ fn offer_run(
     let events = RefCell::new(Vec::<String>::new());
     let prompted = RefCell::new(String::new());
     let starts = RefCell::new(start_results.into_iter());
+    let root = gateway_state("gc-offer");
+    let home = root.path().to_owned();
+    let location = GatewayLocation {
+        paths: private_paths(&home),
+        home,
+        private_root: None,
+        legacy_paths: None,
+    };
     let result = gateway_up_with_setup_offer(
         needs_setup,
         interactive,
@@ -763,16 +771,7 @@ fn offer_run(
             events.borrow_mut().push("start".to_owned());
             starts.borrow_mut().next().expect("start stub result")
         },
-        |error| {
-            let text = error.to_string();
-            if text.contains("bind broker is not installed") {
-                Some(SetupNeeded::Missing)
-            } else if text.contains(legacy::MIGRATION_HINT) {
-                Some(SetupNeeded::Legacy)
-            } else {
-                None
-            }
-        },
+        |error| classify_gateway_start_error(&location, error),
     );
     OfferRun {
         events: events.into_inner(),
@@ -889,6 +888,66 @@ fn start_failure_classified_as_missing_offers_setup_and_retries() {
         .unwrap_err()
         .to_string()
         .contains("some unrelated start failure"));
+}
+
+#[test]
+fn json_output_alone_refuses_the_setup_prompt_on_a_terminal() {
+    // Every fact favourable except the one under test: `--json` refuses.
+    assert!(gateway_setup_prompt_allowed(
+        false, false, false, false, true, true, true
+    ));
+    assert!(!gateway_setup_prompt_allowed(
+        false, true, false, false, true, true, true
+    ));
+    assert!(!gateway_setup_prompt_allowed(
+        true, false, false, false, true, true, true
+    ));
+    assert!(!gateway_setup_prompt_allowed(
+        false, false, true, false, true, true, true
+    ));
+    assert!(!gateway_setup_prompt_allowed(
+        false, false, false, true, true, true, true
+    ));
+    assert!(!gateway_setup_prompt_allowed(
+        false, false, false, false, false, true, true
+    ));
+    assert!(!gateway_setup_prompt_allowed(
+        false, false, false, false, true, false, true
+    ));
+    assert!(!gateway_setup_prompt_allowed(
+        false, false, false, false, true, true, false
+    ));
+}
+
+#[test]
+fn classify_gateway_start_error_reads_broker_and_legacy_failures() {
+    let root = gateway_state("gc-classify");
+    let home = root.path().to_owned();
+    let mut location = GatewayLocation {
+        paths: private_paths(&home),
+        home,
+        private_root: None,
+        legacy_paths: None,
+    };
+    let broker = RunnerError::task_invocation(
+        "the macOS gateway bind broker is not installed (/run missing)",
+    );
+    assert_eq!(
+        classify_gateway_start_error(&location, &broker),
+        Some(SetupNeeded::Missing)
+    );
+    let legacy_error = RunnerError::task_invocation(legacy::MIGRATION_HINT);
+    assert_eq!(
+        classify_gateway_start_error(&location, &legacy_error),
+        Some(SetupNeeded::Legacy)
+    );
+    let unrelated = RunnerError::task_invocation("some unrelated start failure");
+    assert_eq!(classify_gateway_start_error(&location, &unrelated), None);
+
+    // A private root never classifies into a host-state setup offer.
+    location.private_root = Some(location.paths.state.clone());
+    assert_eq!(classify_gateway_start_error(&location, &broker), None);
+    assert_eq!(classify_gateway_start_error(&location, &legacy_error), None);
 }
 
 #[test]

@@ -136,7 +136,7 @@ pub(in crate::runner) fn gateway_up_for_managed_task() -> Result<(), RunnerError
     gateway_up_with_setup_offer(
         needs_setup,
         interactive,
-        false,
+        effigy_ui::steps::json_output(),
         |kind| prompt_gateway_setup_offer(kind),
         || setup::run(&[], false, false).map(|_| ()),
         || {
@@ -239,12 +239,37 @@ fn classify_gateway_start_error(
 /// now. JSON output, a managed pane, fixture mode and any prompt opt-out all
 /// refuse the prompt; the caller then fails with the setup remedy instead.
 fn interactive_gateway_setup_allowed(is_private: bool) -> bool {
+    gateway_setup_prompt_allowed(
+        is_private,
+        effigy_ui::steps::json_output(),
+        in_fixture_process(),
+        effigy_ui::steps::in_managed_pane(),
+        super::interactive_prompt_allowed(false),
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        std::io::IsTerminal::is_terminal(&std::io::stderr()),
+    )
+}
+
+/// The prompt decision behind [`interactive_gateway_setup_allowed`], with
+/// every process fact injected so a test can prove `--json` alone refuses
+/// the prompt even when both streams are terminals.
+#[allow(clippy::too_many_arguments)]
+fn gateway_setup_prompt_allowed(
+    is_private: bool,
+    output_json: bool,
+    in_fixture: bool,
+    in_managed_pane: bool,
+    prompt_allowed: bool,
+    stdin_terminal: bool,
+    stderr_terminal: bool,
+) -> bool {
     !is_private
-        && !in_fixture_process()
-        && !effigy_ui::steps::in_managed_pane()
-        && super::interactive_prompt_allowed(false)
-        && std::io::IsTerminal::is_terminal(&std::io::stdin())
-        && std::io::IsTerminal::is_terminal(&std::io::stderr())
+        && !output_json
+        && !in_fixture
+        && !in_managed_pane
+        && prompt_allowed
+        && stdin_terminal
+        && stderr_terminal
 }
 
 /// Start the gateway for a managed task, offering `effigy gateway setup`
