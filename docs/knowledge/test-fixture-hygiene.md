@@ -436,11 +436,23 @@ not running after a seemingly successful bring-up.
 Fixtures live in the run's temporary directory: with `[scratch]` configured
 that is the run's directory under `<root>/effigy/` on the Stash drive, so
 nothing lands in `/tmp`, `/private/tmp` or `/Users/Shared`. `short_tempdir` and
-`Fixture::short_home` keep a path below the Unix socket budget by using the
-temp root, then its nearest fitting `effigy/` ancestor when a nested selector
-adds path components. Outside that namespace only the immediate parent is
-considered; an unusable root is named instead of falling back to `/tmp` or the
-internal SSD.
+`Fixture::short_home` stay inside that root and use the caller's prefix when it
+fits the Unix socket budget, falling back to the minimal `e` prefix when it does
+not. Outside that namespace only the immediate parent is considered; an unusable
+root is named instead of falling back to `/tmp` or the internal SSD.
+
+`Fixture::short_home` owns the whole path a fixture binds by absolute pathname,
+not just the caller's prefix. A private gateway binds `control.sock` directly in
+the fixture home (`barge_gateway::Paths::new(root)`), so the home budget is the
+kernel's 103 usable `sun_path` bytes less that `/control.sock` suffix. A root too
+deep for the preferred managed-run layout (a `/var/folders/.../T/` selector root)
+still holds such a home: the guard shortens the caller's prefix to the longest
+head that fits, so no test has to know the limit (effigy#1275, after
+`scoped-managed-database-reach` overflowed it in effigy#1274). A root that cannot
+hold even the minimal name is refused by name at fixture creation rather than
+failing later at bind time. Managed run sockets in a deep home are bound relative
+to a verified directory on macOS and Linux; other platforms still require the
+short absolute layout.
 
 The recovery fixtures (`builder_fixture`) follow that same root, with
 `EFFIGY_RECOVERY_FIXTURE_PARENT` for a confined worker. They used to fall back
