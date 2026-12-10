@@ -426,10 +426,12 @@ impl<'a> Case<'a> {
             .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
             .unwrap_or(Value::Null)
     }
-    /// Newest mtime of the checkout journal files, when present. Every
-    /// status transition the matrix waits on is journaled there, so an
-    /// unchanged stamp means another `serve status` subprocess can only
-    /// re-report the last projection (effigy#1290).
+    /// Newest mtime of the checkout journal files, when present. The run
+    /// phase and environment transitions these waits poll on are journaled
+    /// writes, so an unchanged stamp usually means another `serve status`
+    /// subprocess would re-report the last projection. `poll_due`'s
+    /// one-second hedge bounds any status fact that is not journaled
+    /// (effigy#1290).
     fn journal_stamp(&self) -> Option<std::time::SystemTime> {
         let state = self.root.join(".effigy/state");
         ["kernel.db", "kernel.db-wal", "kernel.db-shm"]
@@ -450,7 +452,7 @@ impl<'a> Case<'a> {
         let stamp = self.journal_stamp();
         let due = seen.is_none()
             || *seen != Some(stamp)
-            || last_poll.map_or(true, |polled| polled.elapsed() >= Duration::from_secs(1));
+            || last_poll.is_none_or(|polled| polled.elapsed() >= Duration::from_secs(1));
         if due {
             *seen = Some(stamp);
             *last_poll = Some(Instant::now());
@@ -467,7 +469,6 @@ impl<'a> Case<'a> {
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut seen_stamp = None;
         let mut last_poll = None;
-        let mut last_status = Value::Null;
         loop {
             if owner.front != Front::Detached {
                 assert!(
@@ -496,7 +497,6 @@ impl<'a> Case<'a> {
                     .filter(|row| matches!(row["name"].as_str(), Some("api" | "jobs")))
                     .filter(|row| row["exit"].as_i64().is_some_and(|code| code != 0))
                     .count();
-                last_status = status.clone();
                 if status["state"] == "running"
                     && new_run.is_some()
                     && new_run != owner.previous
@@ -528,13 +528,17 @@ impl<'a> Case<'a> {
                     return pids;
                 }
             }
-            assert!(
-                Instant::now() < deadline,
-                "readiness timed out: status={last_status} client={} lifecycle={} engine={}",
-                fs::read_to_string(&owner.output).unwrap_or_default(),
-                self.lifecycle_log(),
-                fs::read_to_string(&self.log).unwrap_or_default()
-            );
+            if Instant::now() >= deadline {
+                // One fresh status for the evidence, in case the cheap
+                // gates never opened and no poll has run yet.
+                let status = self.status();
+                panic!(
+                    "readiness timed out: status={status} client={} lifecycle={} engine={}",
+                    fs::read_to_string(&owner.output).unwrap_or_default(),
+                    self.lifecycle_log(),
+                    fs::read_to_string(&self.log).unwrap_or_default()
+                );
+            }
             thread::sleep(Duration::from_millis(25));
         }
     }
@@ -543,7 +547,6 @@ impl<'a> Case<'a> {
         let deadline = Instant::now() + Duration::from_secs(150);
         let mut seen_stamp = None;
         let mut last_poll = None;
-        let mut last_status = Value::Null;
         loop {
             // The closed phase is journaled, so poll only on journal
             // movement (or the one-second hedge in `poll_due`).
@@ -552,13 +555,14 @@ impl<'a> Case<'a> {
                 if status["run"]["phase"] == "closed" {
                     return status;
                 }
-                last_status = status;
             }
-            assert!(
-                Instant::now() < deadline,
-                "run did not close: {last_status} lifecycle={}",
-                self.lifecycle_log()
-            );
+            if Instant::now() >= deadline {
+                let status = self.status();
+                panic!(
+                    "run did not close: {status} lifecycle={}",
+                    self.lifecycle_log()
+                );
+            }
             thread::sleep(Duration::from_millis(25));
         }
     }
@@ -928,7 +932,6 @@ fn client_death(front: Front, death: Death) {
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut seen_stamp = None;
         let mut last_poll = None;
-        let mut last_status = Value::Null;
         loop {
             // The up marker is a cheap local fact; the journaled phase
             // still decides, polled only on journal movement (or hedge).
@@ -936,16 +939,15 @@ fn client_death(front: Front, death: Death) {
                 && case.poll_due(&mut seen_stamp, &mut last_poll)
             {
                 let status = case.status();
-                let phase = status["run"]["phase"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                last_status = status;
-                if matches!(phase.as_str(), "admitted" | "starting") {
+                let phase = status["run"]["phase"].as_str().unwrap_or_default();
+                if matches!(phase, "admitted" | "starting") {
                     break;
                 }
             }
-            assert!(Instant::now() < deadline, "no run started: {last_status}");
+            if Instant::now() >= deadline {
+                let status = case.status();
+                panic!("no run started: {status}");
+            }
             thread::sleep(Duration::from_millis(25));
         }
         owner.signal(nix::sys::signal::Signal::SIGKILL);
@@ -1202,12 +1204,9 @@ sub custody_nonce {
 sub exit_like {
  my ($status) = @_;
  my $signal = $status & 127;
- if ($signal) {
-  $SIG{$signal} = 'DEFAULT';
-  kill $signal, $$;
-  exit 128 + $signal;
- }
- exit($status >> 8);
+ # Match the Python adapter's sys.exit(child.wait()): a signal death
+ # exits with status 256 - signal, rather than dying by that signal.
+ exit($signal ? 256 - $signal : $status >> 8);
 }
 sub wait_child {
  my ($pid) = @_;
