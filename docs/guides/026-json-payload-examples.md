@@ -1746,7 +1746,6 @@ is the holder's liveness, so there is nothing to unlock.
   "prompted_action": false,
   "script": "# bash completion for effigy\n...",
   "commands": [
-    "distribution",
     "bundle",
     "changelog",
     "fmt",
