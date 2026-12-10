@@ -42,6 +42,15 @@ pub(super) struct VolumeEvidence {
     pub project: Option<String>,
 }
 
+/// What this checkout already proves about the inspected project.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ProbeScope {
+    /// The profile's kernel environment record exists for this checkout.
+    pub has_record: bool,
+    /// This checkout already minted its primary checkout identity.
+    pub has_checkout_token: bool,
+}
+
 /// The runtime reads are deferred until the profile is known to be running.
 pub(super) trait CollisionProbe {
     fn routes(&mut self) -> Vec<RouteEvidence>;
@@ -55,12 +64,14 @@ pub(super) fn probe_environment(
     project: &str,
     domains: &[String],
     declared_volumes: &[String],
-    has_record: bool,
+    scope: ProbeScope,
     probe: &mut impl CollisionProbe,
 ) -> Vec<String> {
     let mut found = Vec::new();
+    let mut foreign = false;
     for route in probe.routes() {
         if domains.contains(&route.domain) && canonical(Path::new(&route.owner)) != root {
+            foreign = true;
             found.push(format!(
                 "gateway route `{}` belongs to {}",
                 route.domain, route.owner
@@ -70,16 +81,30 @@ pub(super) fn probe_environment(
     if !probe.running() {
         return found;
     }
+    let mut owns_containers = false;
     for row in probe.containers() {
-        if owner_is_foreign(root, row.owner.as_deref(), has_record) {
+        if owner_is_foreign(root, row.owner.as_deref(), scope.has_record) {
+            foreign = true;
             found.push(format!(
                 "container `{}` in project `{project}` belongs to {}",
                 row.name,
                 row.owner.as_deref().unwrap_or("an unknown checkout")
             ));
+        } else if row
+            .owner
+            .as_deref()
+            .is_some_and(|owner| canonical(Path::new(owner)) == root)
+        {
+            owns_containers = true;
         }
     }
-    if !has_record {
+    // A bootstrap that failed after creating this checkout's own resources left
+    // no environment record. Its own containers or its primary checkout identity
+    // still prove the project belongs to this checkout, so the volumes are not a
+    // foreign collision and bootstrap resumes in primary scope.
+    let owns_project =
+        scope.has_record || (!foreign && (owns_containers || scope.has_checkout_token));
+    if !owns_project {
         for volume in probe.volumes() {
             let belongs = declared_volumes.contains(&volume.name)
                 || match volume.project.as_deref().filter(|label| !label.is_empty()) {
@@ -200,16 +225,20 @@ pub(super) fn collisions(
             .iter()
             .map(|volume| volume.name.clone())
             .collect::<Vec<_>>();
-        let has_record = effigy_core::worktree_scope::load_checkout_token(checkout)
+        let has_checkout_token = effigy_core::worktree_scope::load_checkout_token(checkout)
             .map_err(|error| BootstrapError::task_invocation(error.to_string()))?
-            .is_some()
-            && crate::runner::environment::record(&policy).is_some();
+            .is_some();
+        let has_record =
+            has_checkout_token && crate::runner::environment::record(&policy).is_some();
         found.extend(probe_environment(
             &root,
             &policy.project_name,
             &domains,
             &declared_volumes,
-            has_record,
+            ProbeScope {
+                has_record,
+                has_checkout_token,
+            },
             &mut LiveProbe {
                 checkout,
                 policy: &policy,
