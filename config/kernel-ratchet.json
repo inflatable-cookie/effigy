@@ -999,7 +999,7 @@
       "std.process.Command.new": 2,
       "std.process.Command.spawn": 1
     },
-    "src/runner/task_engine/remote_task.rs": {
+    "src/runner/task_engine/remote_task/tests.rs": {
       "std.process.Command.new": 8,
       "std.process.Command.output": 7,
       "std.process.Command.status": 1,
