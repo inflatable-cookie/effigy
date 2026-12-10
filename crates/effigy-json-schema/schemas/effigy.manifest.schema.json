@@ -849,7 +849,8 @@
           "type": "object"
         },
         "sources": {
-          "$ref": "#/$defs/ManifestDocsPolicySourcesConfig"
+          "deprecated": true,
+          "description": "Removed in v0.16. Loads and is ignored."
         }
       },
       "type": "object"
@@ -898,34 +899,6 @@
         "heading",
         "allowlist_file"
       ],
-      "type": "object"
-    },
-    "ManifestDocsPolicySourcesConfig": {
-      "additionalProperties": false,
-      "description": "Repository-owned cross-repository sharing declaration (`[docs_policy.sources]`).\n\nThis is the repository's own half of two-sided membership: a portfolio file\nnames where to look, and this table says the repository wants to be found.\nAbsent table means the repository is never searched from another checkout.",
-      "properties": {
-        "front_doors": {
-          "default": [],
-          "description": "Repository-relative files an agent should read first.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "share": {
-          "default": false,
-          "description": "Opt in to cross-repository routing. Absent or `false` is `not-shared`.",
-          "type": "boolean"
-        },
-        "skill_roots": {
-          "default": [],
-          "description": "Repository-relative directories holding agent skills.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        }
-      },
       "type": "object"
     },
     "ManifestDuplicateBlocksConfig": {

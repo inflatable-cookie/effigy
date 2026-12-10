@@ -14,22 +14,11 @@ Effigy splits config across:
 **`qa:ci:fast`**. Built-in commands (`test`, `init`, `doctor`, …) come from Effigy
 itself; see `effigy --help` for the list.
 
-## `[docs_policy.sources]`
+## Retired `[docs_policy]` tables
 
-Cross-repository documentation membership: `share = true` opts this repository
-in, and `front_doors` / `skill_roots` name the files and directories another
-checkout should read first. It is read from the committed root `effigy.toml`
-alone, never an include or `effigy.local.toml` overlay.
-
-The `[docs_policy.graph]` profile that preceded it was retired in v0.16 and no
-command reads it; delete that table if a manifest still carries it.
-
-```toml
-[docs_policy.sources]
-share = true
-front_doors = ["docs/README.md", "AGENTS.md"]
-skill_roots = [".agents/skills"]
-```
+`[docs_policy.graph]` and `[docs_policy.sources]` were retired in v0.16. No
+command reads either one. A manifest that still carries one loads and names it
+once; delete the table.
 
 ## `[tasks]`
 

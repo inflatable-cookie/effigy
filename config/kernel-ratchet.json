@@ -47,8 +47,8 @@
       "nix::sys::signal::kill": 1
     },
     "crates/effigy-containers/src/policy/host_ports.rs": {
-      "std.process.Command.new": 1,
-      "std.process.Command.output": 1
+      "std.process.Command.new": 2,
+      "std.process.Command.output": 2
     },
     "crates/effigy-containers/src/policy/render/publication.rs": {
       "std::fs::rename": 1,
@@ -132,10 +132,6 @@
     },
     "crates/effigy-manifest/src/bundles/source/prepare.rs": {
       "std.fs.OpenOptions.write": 2
-    },
-    "crates/effigy-manifest/src/config_sections/docs_policy.rs": {
-      "std.process.Command.new": 2,
-      "std.process.Command.output": 2
     },
     "crates/effigy-manifest/src/retired_notice.rs": {
       "std::fs::write": 1
@@ -508,6 +504,10 @@
     "crates/effigy-containers/src/policy/mounts.rs": {
       "std::fs::write": 1
     },
+    "crates/effigy-containers/src/policy/ports.rs": {
+      "std.process.Command.new": 1,
+      "std.process.Command.spawn": 1
+    },
     "crates/effigy-containers/src/policy/project.rs": {
       "std::fs::write": 7
     },
@@ -668,10 +668,6 @@
       "std::env::set_var": 1,
       "std::fs::write": 4
     },
-    "crates/effigy-manifest/src/config_sections/docs_policy.rs": {
-      "std.process.Command.new": 4,
-      "std.process.Command.output": 4
-    },
     "crates/effigy-manifest/src/retired_notice.rs": {
       "std::fs::write": 1
     },
@@ -804,7 +800,7 @@
       "std.process.Command.new": 1,
       "std.process.Command.status": 1,
       "std::fs::remove_file": 1,
-      "std::fs::write": 6
+      "std::fs::write": 7
     },
     "src/runner/container_command/lifecycle/fs_relay_tests.rs": {
       "std.process.Command.new": 2,
@@ -933,15 +929,18 @@
       "std.process.Command.output": 3,
       "std.process.Command.spawn": 2,
       "std.process.Command.status": 1,
-      "std::fs::remove_file": 1,
+      "std::fs::remove_file": 2,
       "std::fs::rename": 1,
-      "std::fs::write": 13
+      "std::fs::write": 15
     },
     "src/runner/host_process/dependency_drift.rs": {
       "std::fs::write": 7
     },
     "src/runner/host_process/kernel_run.rs": {
       "std::fs::write": 3
+    },
+    "src/runner/host_process/temp.rs": {
+      "std::fs::write": 1
     },
     "src/runner/managed_run/tests/faults.rs": {
       "libc::kill": 1

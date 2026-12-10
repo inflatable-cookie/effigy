@@ -98,16 +98,6 @@ fn reject_retired_keys(value: &Value) -> Result<(), String> {
         if docs_policy.contains_key("next-actions") {
             return reject_legacy_key("docs_policy", "next-actions", "next_actions");
         }
-        if let Some(sources) = docs_policy.get("sources").and_then(Value::as_table) {
-            for (legacy, canonical) in [
-                ("front-doors", "front_doors"),
-                ("skill-roots", "skill_roots"),
-            ] {
-                if sources.contains_key(legacy) {
-                    return reject_legacy_key("docs_policy.sources", legacy, canonical);
-                }
-            }
-        }
         if let Some(next_actions) = docs_policy.get("next_actions").and_then(Value::as_table) {
             for entry in next_actions.values() {
                 if entry
@@ -366,16 +356,6 @@ mod tests {
                 "next_actions",
             ),
             (
-                "[docs_policy.sources]\nfront-doors = [\"README.md\"]\n",
-                "front-doors",
-                "front_doors",
-            ),
-            (
-                "[docs_policy.sources]\nskill-roots = [\".agents/skills\"]\n",
-                "skill-roots",
-                "skill_roots",
-            ),
-            (
                 "[docs_policy.next_actions.topic]\nindex = \"docs/README.md\"\nheading = \"Next\"\nallowlist-file = \"docs/allow.txt\"\n",
                 "allowlist-file",
                 "allowlist_file",
@@ -405,11 +385,6 @@ warn = 500
 [scan.duplicate_blocks]
 warn = 20
 
-[docs_policy.sources]
-share = true
-front_doors = ["README.md"]
-skill_roots = [".agents/skills"]
-
 [docs_policy.next_actions.topic]
 index = "docs/README.md"
 heading = "Next"
@@ -423,9 +398,6 @@ allowlist_file = "docs/allow.txt"
         assert_eq!(scan.god_files.and_then(|c| c.warn), Some(500));
         assert_eq!(scan.duplicate_blocks.and_then(|c| c.warn), Some(20));
         let docs = manifest.docs_policy.expect("docs_policy");
-        let sources = docs.sources.expect("sources");
-        assert_eq!(sources.front_doors, vec!["README.md"]);
-        assert_eq!(sources.skill_roots, vec![".agents/skills"]);
         assert_eq!(docs.next_actions["topic"].allowlist_file, "docs/allow.txt");
     }
 }

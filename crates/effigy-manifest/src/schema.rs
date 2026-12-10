@@ -17,7 +17,9 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde_json::{json, Map, Value};
 
 use crate::manifest_section::ManifestSectionConfig;
-use crate::retired_sections::{RETIRED_CATALOG_KEY, RETIRED_SCAN_SECTIONS};
+use crate::retired_sections::{
+    RETIRED_CATALOG_KEY, RETIRED_DOCS_POLICY_KEY, RETIRED_SCAN_SECTIONS,
+};
 use crate::{TaskManifest, RETIRED_MANIFEST_TOP_LEVEL_KEYS};
 
 mod artifacts;
@@ -121,6 +123,15 @@ fn add_retired_keys(schema: &mut Value) {
         properties.insert(
             RETIRED_CATALOG_KEY.to_owned(),
             ignored("Removed in v0.15. Loads and is ignored."),
+        );
+    }
+    if let Some(properties) = schema
+        .pointer_mut("/$defs/ManifestDocsPolicyConfig/properties")
+        .and_then(Value::as_object_mut)
+    {
+        properties.insert(
+            RETIRED_DOCS_POLICY_KEY.to_owned(),
+            ignored("Removed in v0.16. Loads and is ignored."),
         );
     }
     if let Some(properties) = schema
