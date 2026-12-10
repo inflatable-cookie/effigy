@@ -1,0 +1,1 @@
+Fixed legacy gateway migration on macOS by trusting the system `/private/var/run` directory (`root:daemon`, `0775`) in the gateway `trusted_target` check, so `effigy gateway setup` and `effigy gateway setup --remove` no longer fail with `/private/var/run must be a protected root-owned directory`.
