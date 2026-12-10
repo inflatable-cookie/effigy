@@ -113,7 +113,7 @@ run = ["printf 'child-before\\\\n'; sleep 2; printf 'child-after\\\\n'"]
         os.close(master)
 
     prove_animation(
-        lambda: start(["--ignored", "--exact", "non_streaming_live_step_fixture", "--nocapture", "--color", "never"], program=live_fixture),
+        lambda: start(["--ignored", "--exact", "managed_pane_feedback::non_streaming_live_step_fixture", "--nocapture", "--color", "never"], program=live_fixture),
         drain,
     )
     manifest = root / "effigy.toml"

@@ -407,7 +407,7 @@ def assert_bounded(label, summary, services, adjacent):
 def run_standalone(root, env):
     """Producer bytes arrive live; non-streaming steps still animate."""
     prove_animation(
-        lambda: start(["--ignored", "--exact", "non_streaming_live_step_fixture", "--nocapture", "--color", "never"], root, env, 120, 40, program=live_fixture),
+        lambda: start(["--ignored", "--exact", "managed_pane_feedback::non_streaming_live_step_fixture", "--nocapture", "--color", "never"], root, env, 120, 40, program=live_fixture),
         drain,
     )
     manifest = root / "effigy.toml"

@@ -4,8 +4,8 @@
 //! hook's task run inside the admitted tree instead of refusing a late durable
 //! effect. An undeclared late durable child still refuses before its effects.
 
+use crate::support;
 use effigy_test_support::process::FixtureCommandExt;
-mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};

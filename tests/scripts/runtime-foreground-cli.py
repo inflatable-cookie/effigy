@@ -204,7 +204,7 @@ exec sleep 300
     # Q-011: a nested invocation is ordinary, so a child run from a foreground
     # task retains its own terminal evidence. The durable
     # variant (a `--run-id` child that journals in its own checkout) is
-    # `secrets_hook_admission_cli_tests::an_undeclared_late_durable_child_runs_and_journals`.
+    # `cli_integration::secrets_hook_admission_cli_tests::an_undeclared_late_durable_child_runs_and_journals`.
     nested = run(project, "nested")
     assert "short-1" in nested.stdout, nested.stdout
     assert_foreground_journals()
