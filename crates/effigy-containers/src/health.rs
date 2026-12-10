@@ -67,6 +67,25 @@ fn probe_health_detail_with(
     }
 }
 
+/// One host-side read of a declared check's address, as the words a readiness
+/// refusal names: what answered (`answered HTTP 401`), or why nothing did
+/// (`no connection could be made`). A readiness wait that gives up reads this
+/// once, so the operator sees when a foreign listener, not the service, owns
+/// the published port (effigy#1277).
+pub fn probe_health_evidence(check: &str) -> String {
+    let probe = match resolve_probe_with(check, system_lookup) {
+        Ok(probe) => probe,
+        Err(failure) => return failure.to_string(),
+    };
+    match run_probe(&probe, &LocalTransport::new()) {
+        Ok(ProbeOutcome::Ready) => "answered ready".to_owned(),
+        Ok(ProbeOutcome::StatusMismatch(status)) => format!("answered HTTP {status}"),
+        Ok(ProbeOutcome::NotReady(failure)) => failure.to_string(),
+        Ok(_) => "gave no usable answer".to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
 /// Quick health status check — returns a label for display.
 pub fn probe_health_status(check: Option<&str>) -> Option<&'static str> {
     match check {

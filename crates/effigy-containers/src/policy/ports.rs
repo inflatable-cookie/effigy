@@ -113,4 +113,29 @@ mod tests {
         );
         drop(listener);
     }
+
+    /// A derived or explicit host port reaches this gate as `host:container`
+    /// (the same shape as a pin), so a foreign holder is caught before `up`
+    /// (effigy#1277).
+    #[test]
+    fn a_derived_host_port_held_by_another_process_is_a_conflict() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("reserve a port held by this test");
+        let port = listener.local_addr().expect("bound address").port();
+
+        let message =
+            pinned_host_port_conflict("silo", &[format!("{port}:9000")], &BTreeSet::new())
+                .expect("a derived port another process holds is a conflict");
+        assert!(
+            message.contains(&format!("pins host port {port} ({port}:9000)")),
+            "{message}"
+        );
+
+        // The same derived port is fine when this project's own container holds it.
+        assert_eq!(
+            pinned_host_port_conflict("silo", &[format!("{port}:9000")], &BTreeSet::from([port]),),
+            None
+        );
+        drop(listener);
+    }
 }

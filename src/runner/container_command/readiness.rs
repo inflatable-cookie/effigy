@@ -356,7 +356,11 @@ fn await_services_ready_inner(
                 // A stack whose unready services all fail the same way will
                 // not fix itself: stop the wait with that diagnosis.
                 if let Some(failure) = tracker.observe(&services, started.elapsed()) {
-                    let diagnosis = repeated_failure_diagnostic(&failure);
+                    let (diagnosis, waiting_on) = with_host_probe(
+                        repeated_failure_diagnostic(&failure),
+                        waiting_on_entries(&services, None, None, &policy.project_name),
+                        host_probe(policy).as_ref(),
+                    );
                     for service in unready(&services) {
                         if let Some(waiting) = steps.get(&service.service) {
                             waiting.step.fail(service.problem());
@@ -365,11 +369,7 @@ fn await_services_ready_inner(
                     // The step ends on the diagnosis's first line; the error
                     // carries the evidence and its `next:` line.
                     parent.fail(diagnosis.lines().next().unwrap_or_default());
-                    return Err(readiness_wait_error(
-                        policy,
-                        diagnosis,
-                        waiting_on_entries(&services, None, None, &policy.project_name),
-                    ));
+                    return Err(readiness_wait_error(policy, diagnosis, waiting_on));
                 }
             }
             Err(error) => {
@@ -560,6 +560,54 @@ fn waiting_on_entries(
     waits
 }
 
+/// The declared check's host-side answer, read once when a readiness wait gives
+/// up. A Compose service has no HTTP check of its own, so the declared check on
+/// the primary service is the only HTTP evidence a wait can read. When another
+/// process holds the published port it answers here, and this names it
+/// (effigy#1277).
+struct HostProbe {
+    check: String,
+    service: String,
+    answer: String,
+}
+
+fn host_probe(policy: &EffectiveContainerPolicy) -> Option<HostProbe> {
+    let check = policy.health_check.as_deref()?;
+    Some(HostProbe {
+        check: check.to_owned(),
+        service: policy.primary_service.clone(),
+        answer: effigy_containers::health::probe_health_evidence(check),
+    })
+}
+
+/// Add the host probe to a failure's diagnostic and machine-readable waits. The
+/// evidence line goes before the closing `next:` line so the next action stays
+/// the last line.
+fn with_host_probe(
+    diagnostic: String,
+    mut waiting_on: Vec<serde_json::Value>,
+    host: Option<&HostProbe>,
+) -> (String, Vec<serde_json::Value>) {
+    let Some(host) = host else {
+        return (diagnostic, waiting_on);
+    };
+    let line = format!(
+        "host probe of `{}` for primary service `{}`: {}",
+        host.check, host.service, host.answer
+    );
+    waiting_on.push(serde_json::json!({
+        "kind": "host_probe",
+        "service": host.service,
+        "check": host.check,
+        "last_probe": host.answer,
+    }));
+    let diagnostic = match diagnostic.rfind("\nnext: ") {
+        Some(index) => format!("{}\n{line}{}", &diagnostic[..index], &diagnostic[index..]),
+        None => format!("{diagnostic}\n{line}"),
+    };
+    (diagnostic, waiting_on)
+}
+
 /// The readiness failure: the human diagnostic, and the same waits as the
 /// machine-readable `waiting_on` list.
 fn readiness_wait_error(
@@ -674,11 +722,15 @@ fn readiness_failure(
             waiting.step.fail(service.problem());
         }
     }
-    let waiting_on = waiting_on_entries(
-        services,
-        failed_read,
-        probe_error.as_deref(),
-        &policy.project_name,
+    let (diagnostic, waiting_on) = with_host_probe(
+        diagnostic,
+        waiting_on_entries(
+            services,
+            failed_read,
+            probe_error.as_deref(),
+            &policy.project_name,
+        ),
+        host_probe(policy).as_ref(),
     );
     // The readiness wait's own step ends on the diagnosis's first line; the
     // error carries the evidence and its `next:` line. A step an earlier
@@ -1379,6 +1431,69 @@ mod tests {
             human.next_action_text().expect("next action")
         );
     }
+    /// A loopback listener that answers one request with `status_line`, as a
+    /// foreign process on a published port would (Tailscale's 401 in effigy#1277).
+    fn answer_once_on_loopback(status_line: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the probe");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(
+                format!("{status_line}\r\nTailscale-Version: 1.0\r\nContent-Length: 0\r\n\r\n")
+                    .as_bytes(),
+            );
+        });
+        port
+    }
+
+    /// An unready service's timeout names the foreign 401 that answered the
+    /// declared check's published port, in the diagnostic and in its waits.
+    #[test]
+    fn an_unready_readiness_timeout_names_the_foreign_401_answer() {
+        let services = parse_inspect_health(
+            br#"[{"Name":"/demo-silo-1","State":{"Status":"running","Health":{"Status":"starting","FailingStreak":0,"Log":[]}},"Config":{"Labels":{"com.docker.compose.service":"silo"}}}]"#,
+        )
+        .expect("inspect parses");
+        let port = answer_once_on_loopback("HTTP/1.1 401 Unauthorized");
+        let host = HostProbe {
+            check: format!("http://127.0.0.1:{port}/minio/health/live"),
+            service: "silo".to_owned(),
+            answer: effigy_containers::health::probe_health_evidence(&format!(
+                "http://127.0.0.1:{port}/minio/health/live"
+            )),
+        };
+        let diagnostic = readiness_diagnostic("demo", &services, 120, &BTreeMap::new(), None);
+        let (diagnostic, waiting_on) = with_host_probe(
+            diagnostic,
+            waiting_on_entries(&services, None, None, "demo"),
+            Some(&host),
+        );
+
+        assert!(
+            diagnostic.contains("host probe of `http://127.0.0.1:")
+                && diagnostic.contains("for primary service `silo`: answered HTTP 401"),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with("next: ")),
+            "the next action stays the last line: {diagnostic}"
+        );
+        let host_wait = waiting_on
+            .iter()
+            .find(|wait| wait["kind"] == "host_probe")
+            .expect("the host probe is a machine-readable wait");
+        assert_eq!(host_wait["service"], "silo");
+        assert_eq!(host_wait["last_probe"], "answered HTTP 401");
+        // The unready service keeps its own wait beside the host probe.
+        assert!(waiting_on.iter().any(|wait| wait["kind"] == "service"));
+    }
+
     /// A readiness report with the given end and no observed services.
     fn report(end: ReadinessEnd) -> Result<ReadinessReport, RunnerError> {
         Ok(ReadinessReport {
