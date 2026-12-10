@@ -137,7 +137,7 @@ pub(in crate::runner) fn gateway_up_for_managed_task() -> Result<(), RunnerError
         needs_setup,
         interactive,
         effigy_ui::steps::json_output(),
-        |kind| prompt_gateway_setup_offer(kind),
+        prompt_gateway_setup_offer,
         || setup::run(&[], false, false).map(|_| ()),
         || {
             let report = start_detached(&location, None, false)?;
