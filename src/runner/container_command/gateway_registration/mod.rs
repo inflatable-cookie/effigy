@@ -1575,26 +1575,7 @@ fn non_runtime_listener_for_port(port: u16) -> Result<Option<String>, RunnerErro
 }
 
 fn listener_command_looks_runtime_managed(command: &str) -> bool {
-    let lowered = command.to_ascii_lowercase();
-    [
-        "colima",
-        "limactl",
-        "docker",
-        "docker-proxy",
-        "containerd",
-        "rootlesskit",
-        "slirp4netns",
-        "gvproxy",
-        "vpnkit",
-        "qemu",
-        "lima",
-        "podman",
-        "orb",
-        ".colima/_lima/",
-        "ssh.sock",
-    ]
-    .iter()
-    .any(|marker| lowered.contains(marker))
+    effigy_containers::policy::ports::listener_command_looks_runtime_managed(command)
 }
 
 #[cfg(test)]

@@ -320,8 +320,7 @@ fn await_services_ready_inner(
                     readiness_failure(
                         policy,
                         &last_services,
-                        last_probe_error,
-                        last_failed_read.as_ref(),
+                        last_probe_error.as_deref().zip(last_failed_read.as_ref()),
                         &steps,
                         &parent,
                         &progress,
@@ -430,8 +429,7 @@ fn await_services_ready_inner(
     readiness_failure(
         policy,
         &last_services,
-        last_probe_error,
-        last_failed_read.as_ref(),
+        last_probe_error.as_deref().zip(last_failed_read.as_ref()),
         &steps,
         &parent,
         &progress,
@@ -807,8 +805,7 @@ pub(super) fn observation_deadline(policy: &EffectiveContainerPolicy) -> Instant
 fn readiness_failure(
     policy: &EffectiveContainerPolicy,
     services: &[ServiceHealth],
-    probe_error: Option<String>,
-    failed_read: Option<&ProbeRead>,
+    failed_probe: Option<(&str, &ProbeRead)>,
     steps: &BTreeMap<String, ServiceStep>,
     parent: &TimedStep,
     parent_progress: &ProgressSource,
@@ -817,9 +814,8 @@ fn readiness_failure(
     let logs = exited_logs(&policy.repo_root, policy, services, parent_progress);
     // The diagnostic says which read failed and what it covered; the JSON keeps
     // the same read as a token, its probe number and its container names.
-    let read_error = probe_error
-        .as_deref()
-        .map(|error| probe_read_error(&policy.project_name, failed_read, error));
+    let read_error =
+        failed_probe.map(|(error, read)| probe_read_error(&policy.project_name, Some(read), error));
     let diagnostic = readiness_diagnostic(
         &policy.name,
         services,
@@ -836,8 +832,8 @@ fn readiness_failure(
         diagnostic,
         waiting_on_entries(
             services,
-            failed_read,
-            probe_error.as_deref(),
+            failed_probe.map(|(_, read)| read),
+            failed_probe.map(|(error, _)| error),
             &policy.project_name,
         ),
         host_probes,
@@ -1493,7 +1489,6 @@ mod tests {
             &policy,
             &services,
             None,
-            None,
             &BTreeMap::new(),
             &parent_step,
             &parent,
@@ -1718,7 +1713,6 @@ mod tests {
         let Err(error) = readiness_failure(
             &policy,
             &services,
-            None,
             None,
             &BTreeMap::new(),
             &parent_step,

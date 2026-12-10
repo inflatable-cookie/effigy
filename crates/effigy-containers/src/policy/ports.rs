@@ -4,6 +4,7 @@
 //! there is nothing to allocate or release here.
 use std::collections::BTreeSet;
 
+pub use super::host_ports::{listener_command_looks_runtime_managed, PortHolder};
 use super::host_ports::{port_holder, port_is_free};
 
 /// The host port a `stable_ports` environment derives for a container port.
@@ -40,7 +41,16 @@ pub fn pinned_host_port_conflict(
         if owned_ports.contains(&port) || port_is_free(port) {
             continue;
         }
-        let holder = port_holder(port).unwrap_or_else(|| "another process".to_owned());
+        // A listener the container runtime owns is left to Compose's own bind
+        // failure. Any other holder is refused, and one the inventory cannot
+        // name is refused as "another process".
+        let holder = port_holder(port);
+        if holder.as_ref().is_some_and(PortHolder::is_runtime_managed) {
+            continue;
+        }
+        let holder = holder
+            .map(|holder| holder.describe())
+            .unwrap_or_else(|| "another process".to_owned());
         return Some(format!(
             "container `{container}` pins host port {port} ({declared}), but 127.0.0.1:{port} is already held by {holder}; stop that process or change `[containers.{container}.host].ports`"
         ));
@@ -104,16 +114,10 @@ mod tests {
             .expect(
                 "the refusal names the container, port, declaration and remediation: {message}",
             );
-        let own = std::env::current_exe()
-            .ok()
-            .and_then(|exe| {
-                exe.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .map(|command| format!("{command} (pid {})", std::process::id()));
+        // This process is the holder, so the refusal names it by pid.
         assert!(
-            Some(holder) == own.as_deref() || holder == "another process",
-            "the refusal names its holder: {holder:?}"
+            holder.ends_with(&format!("(pid {})", std::process::id())),
+            "the refusal names its holder by pid: {holder:?}"
         );
         drop(listener);
     }
