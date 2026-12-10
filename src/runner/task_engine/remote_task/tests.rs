@@ -1729,3 +1729,37 @@ fn remote_task_scope_template_outranks_an_inherited_alias_the_command_carries() 
     );
     assert!(!fallback.env.contains_key("DATA_DIR"), "{:?}", fallback.env);
 }
+
+#[test]
+fn remote_task_refuses_a_secret_override_of_a_scope_template() {
+    use crate::runner::task_engine::SpawnScope;
+    use std::collections::BTreeMap;
+
+    let root = Path::new("/repo");
+    // The step declared `DATA_DIR` and `PATH` as `{repo}` templates.
+    let _scope = SpawnScope::enter(
+        &BTreeMap::from([
+            ("DATA_DIR".to_owned(), "/repo/data".to_owned()),
+            ("PATH".to_owned(), "/repo/bin:/usr/bin".to_owned()),
+        ]),
+        None,
+        &[
+            ("DATA_DIR".to_owned(), "{repo}/data".to_owned()),
+            ("PATH".to_owned(), "{repo}/bin:/usr/bin".to_owned()),
+        ],
+        false,
+        None,
+    );
+    // A nested task's own secret for the same key must be refused, not replaced
+    // by the template, in both placement modes.
+    for key in ["DATA_DIR", "PATH"] {
+        let mut spec = command("printf built", root);
+        spec.env = vec![(key.to_owned(), EnvOverride::Secret("s3cret".to_owned()))];
+        for supports_env_places in [true, false] {
+            let err = remote_env_for_request(root, &spec, supports_env_places)
+                .err()
+                .unwrap_or_else(|| panic!("a secret `{key}` must be refused"));
+            assert!(err.to_string().contains(key), "{err}");
+        }
+    }
+}

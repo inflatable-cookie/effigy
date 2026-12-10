@@ -136,11 +136,14 @@ pub(super) fn remote_env_for_request(
         .filter(|(_, value)| matches!(value, EnvOverride::Template { .. }))
         .map(|(key, _)| key.clone())
         .collect();
+    // A secret override still reaches the refusal below, even under a template.
     let scoped = scope.into_iter().chain(
         command
             .env
             .iter()
-            .filter(|(key, _)| !templated.contains(key))
+            .filter(|(key, value)| {
+                !templated.contains(key) || matches!(value, EnvOverride::Secret(_))
+            })
             .cloned(),
     );
     for (key, value) in scoped {
