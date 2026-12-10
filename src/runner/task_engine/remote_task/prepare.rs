@@ -41,7 +41,6 @@ pub(super) fn prepare_command_with_preamble(
     preamble: &[String],
 ) -> Result<Option<Vec<String>>, RunnerError> {
     let mut steps = Vec::new();
-    let command = &detection_text(command);
     let target_dirs = command_target_dirs(checkout, cwd, command);
     let rust_manifests = detect_rust_manifests(checkout, cwd, command, &target_dirs)?;
     for rel_manifest in rust_manifests {
@@ -265,26 +264,6 @@ fn extract_manifest_paths(command: &str) -> Vec<String> {
         index += 1;
     }
     paths
-}
-
-/// The shell text a task runs, without the `env … sh -c '<body>'` wrapper that
-/// carries its environment. Target detection reads `cd` segments and manifest
-/// paths from that text, and a wrapped body is otherwise one quoted word, so an
-/// env-wrapped task would lose the targets its bare body has.
-pub(super) fn detection_text(command: &str) -> String {
-    let tokens = shell_tokens(command);
-    if tokens.first().map(String::as_str) == Some("env") {
-        if let Some(index) = tokens.iter().position(|token| token == "sh") {
-            // Only a command that is nothing but the wrapper unwraps. A wrapper
-            // that opens a chain (`env … sh -c 'x' && cd …`) keeps the whole
-            // command, so the chained segments stay visible to detection.
-            if tokens.get(index + 1).map(String::as_str) == Some("-c") && tokens.len() == index + 3
-            {
-                return tokens[index + 2].clone();
-            }
-        }
-    }
-    command.to_owned()
 }
 
 fn command_target_dirs(checkout: &Path, cwd: &Path, command: &str) -> Vec<PathBuf> {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use effigy_core::resolver::ResolvedTarget;
@@ -7,6 +8,7 @@ use effigy_tasks::TaskSelector;
 use effigy_ui::{text_renderer, Renderer};
 
 use super::preflight::ExecutionPreflight;
+use crate::runner::task_engine::EnvOverride;
 
 pub(super) struct ExecutionTaskContext<'a> {
     pub(super) resolved: &'a ResolvedTarget,
@@ -16,6 +18,8 @@ pub(super) struct ExecutionTaskContext<'a> {
     pub(super) command: String,
     /// The remote-placement form of `command`, when the run has one.
     pub(super) remote_command: Option<String>,
+    /// Structured plain environment entries for single-command execution.
+    pub(super) env: BTreeMap<String, EnvOverride>,
 }
 
 impl<'a> ExecutionTaskContext<'a> {
@@ -24,6 +28,7 @@ impl<'a> ExecutionTaskContext<'a> {
         selection: &'a TaskSelection<'a>,
         command: String,
         remote_command: Option<String>,
+        env: BTreeMap<String, EnvOverride>,
     ) -> Self {
         Self {
             resolved: &preflight.resolved,
@@ -34,6 +39,7 @@ impl<'a> ExecutionTaskContext<'a> {
                 .to_path_buf(),
             command,
             remote_command,
+            env,
         }
     }
 
@@ -43,6 +49,22 @@ impl<'a> ExecutionTaskContext<'a> {
 
     pub(super) fn remote_command(&self) -> Option<&str> {
         self.remote_command.as_deref()
+    }
+
+    pub(super) fn env(&self) -> &BTreeMap<String, EnvOverride> {
+        &self.env
+    }
+
+    pub(super) fn raw_env(&self) -> BTreeMap<String, String> {
+        self.env
+            .iter()
+            .filter_map(|(key, value)| match value {
+                EnvOverride::Plain(raw) | EnvOverride::Template { raw, .. } => {
+                    Some((key.clone(), raw.clone()))
+                }
+                EnvOverride::Secret(_) | EnvOverride::Remove => None,
+            })
+            .collect()
     }
 
     pub(super) fn repo_for_task(&self) -> &Path {

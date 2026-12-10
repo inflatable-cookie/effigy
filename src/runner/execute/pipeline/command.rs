@@ -8,23 +8,27 @@ use crate::runner::execute::host_alias::{
 use crate::runner::execute::planning::ExecutionPreflight;
 use crate::runner::execute::runtime_inputs::effective_runtime_inputs;
 use crate::runner::execute::workspace_seeded::inside_container_handoff;
+use crate::runner::task_engine::EnvOverride;
 use crate::runner::util::render_passthrough_args;
 use effigy_env::resolver::ResolvedEnv;
-use effigy_managed::run_spec::{render_remote_task_command, render_task_run_spec, RunSpecContext};
+use effigy_managed::run_spec::{
+    render_remote_template, render_task_run_spec, render_unwrapped_task_command, RunSpecContext,
+};
 use effigy_manifest::{ManifestManagedRun, TaskSelection};
 use std::path::PathBuf;
 
-/// The rendered command one task run dispatches, plus the scoped alias
-/// resolution a host run still owes the secret values it delivers beside it.
+/// The rendered command one task run dispatches, plus the structured plain
+/// environment and scoped alias resolution for the run.
 pub(in crate::runner) struct TaskCommand {
     pub(in crate::runner) command: String,
     /// The same run rendered for a remote Barge placement: `{repo}` and
-    /// `{project}` expand to `"${EFFIGY_TASK_ROOT}"`, so no host path is sent. `None` for a
-    /// `task:` reference or a sequence, which have no single shell command.
+    /// `{project}` expand to `"${EFFIGY_TASK_ROOT}"`, so no host path is sent.
+    /// `None` for a `task:` reference, a sequence, a `--plan`, or a command
+    /// whose body names neither `{repo}` nor `{project}`.
     pub(in crate::runner) remote_command: Option<String>,
-    /// Every env key the rendered command delivers itself, so a secret of the
-    /// same name is never delivered — or proved — beside it.
-    pub(in crate::runner) plain_env_keys: std::collections::BTreeSet<String>,
+    /// Resolved plain environment entries for single-command execution,
+    /// carrying raw `{repo}`/`{project}` templates via [`EnvOverride::Template`].
+    pub(in crate::runner) env: BTreeMap<String, EnvOverride>,
     pub(in crate::runner) host_aliases: Option<HostAliasResolver>,
 }
 
@@ -55,7 +59,7 @@ pub(in crate::runner) fn build_task_command(
             return Ok(TaskCommand {
                 command: reference.clone(),
                 remote_command: None,
-                plain_env_keys: Default::default(),
+                env: BTreeMap::new(),
                 host_aliases: None,
             });
         }
@@ -65,7 +69,7 @@ pub(in crate::runner) fn build_task_command(
     if let ManifestManagedRun::Sequence(steps) = run_spec {
         return Ok(TaskCommand {
             host_aliases: None,
-            plain_env_keys: std::collections::BTreeSet::new(),
+            env: BTreeMap::new(),
             remote_command: None,
             command: format!(
                 "sequence ({} ordered steps): {}",
@@ -113,26 +117,68 @@ pub(in crate::runner) fn build_task_command(
         depth: 0,
         resolver: &effigy_routing::resolve_task_selection,
     };
-    let command = render_task_run_spec(run_spec, spec_ctx).map_err(RunnerError::from)?;
     let source_root = preflight
         .task_source
         .as_ref()
         .map(|source| source.source_root.as_path());
-    // Barge may place this command on another machine, where `{repo}` is not
-    // this checkout's path. The remote form renders `{repo}` as `"${EFFIGY_TASK_ROOT}"`; the
-    // local form stays for local runs and labels.
-    let remote_command = match run_spec {
-        ManifestManagedRun::Command(raw) if !raw.starts_with("task:") => Some(
-            render_skill_placeholder(render_remote_task_command(raw, spec_ctx), source_root),
-        ),
-        _ => None,
+    if preflight.plan {
+        let command = render_task_run_spec(run_spec, spec_ctx).map_err(RunnerError::from)?;
+        return Ok(TaskCommand {
+            host_aliases,
+            env: BTreeMap::new(),
+            command: render_skill_placeholder(command, source_root),
+            remote_command: None,
+        });
+    }
+    let ManifestManagedRun::Command(raw) = run_spec else {
+        unreachable!("sequence handled above");
     };
+    let rendered = render_unwrapped_task_command(raw, spec_ctx);
+    // Barge may place this command on another machine, where `{repo}` is not
+    // this checkout's path. Only bodies that name `{repo}` or `{project}` need
+    // a separate remote form (`"${EFFIGY_TASK_ROOT}"`); task env travels in
+    // `TaskCommand.env` as structured `EnvOverride::Template` entries.
+    let remote_command = (raw.contains("{repo}") || raw.contains("{project}")).then(|| {
+        let args_rendered = effigy_tasks::render_template_args(spec_ctx.args_raw);
+        render_skill_placeholder(
+            render_remote_template(raw, spec_ctx.bundle_root, &args_rendered),
+            source_root,
+        )
+    });
+    let env = build_task_env_overrides(rendered.env, &task_execution_root, source_root);
     Ok(TaskCommand {
         host_aliases,
-        plain_env_keys: merged_env.keys().cloned().collect(),
-        command: render_skill_placeholder(command, source_root),
+        env,
+        command: render_skill_placeholder(rendered.command, source_root),
         remote_command,
     })
+}
+
+fn build_task_env_overrides(
+    resolved_env: BTreeMap<String, String>,
+    project_root: &std::path::Path,
+    source_root: Option<&std::path::Path>,
+) -> BTreeMap<String, EnvOverride> {
+    let skill_root = source_root.map(|path| path.display().to_string());
+    let project_rendered = project_root.display().to_string();
+    resolved_env
+        .into_iter()
+        .map(|(key, value)| {
+            let raw = match &skill_root {
+                Some(skill_root) => value.replace("{skill}", skill_root),
+                None => value,
+            };
+            let override_value = if raw.contains("{project}") || raw.contains("{repo}") {
+                let local = raw
+                    .replace("{project}", &project_rendered)
+                    .replace("{repo}", &project_rendered);
+                EnvOverride::Template { local, raw }
+            } else {
+                EnvOverride::Plain(raw)
+            };
+            (key, override_value)
+        })
+        .collect()
 }
 
 fn task_command_root(
@@ -304,20 +350,39 @@ env = { ROOT = "{repo}/data", ALIAS = "{project}" }
     fn container_command_root_maps_both_aliases_and_env_before_quoting() {
         let fixture = fixture();
         let literal_arg = format!("{}/argument with 'quote", fixture.path().display());
-        let rendered = command(fixture.path(), "check", vec![literal_arg.clone()]);
-        assert!(rendered.contains("ROOT=/workspace with"), "{rendered}");
-        assert!(rendered.contains("ALIAS=/workspace with"), "{rendered}");
-        assert!(rendered.contains("/literal/host/path"), "{rendered}");
+        let built = built_command(fixture.path(), "check", vec![literal_arg.clone()]);
+        assert!(!built.command.starts_with("env "), "{}", built.command);
         assert!(
-            rendered.contains(&fixture.path().display().to_string()),
+            built.command.contains("/literal/host/path"),
+            "{}",
+            built.command
+        );
+        assert!(
+            built
+                .command
+                .contains(&fixture.path().display().to_string()),
             "literal argument retained"
         );
-        assert!(!rendered.contains("{repo}"));
-        assert!(!rendered.contains("{project}"));
+        assert!(!built.command.contains("{repo}"));
+        assert!(!built.command.contains("{project}"));
+        assert!(matches!(
+            built.env.get("ROOT"),
+            Some(EnvOverride::Template { local, raw })
+                if local == "/workspace with 'quote/data" && raw == "{repo}/data"
+        ));
+        assert!(matches!(
+            built.env.get("ALIAS"),
+            Some(EnvOverride::Template { local, raw })
+                if local == "/workspace with 'quote" && raw == "{project}"
+        ));
+        assert!(matches!(
+            built.env.get("LITERAL"),
+            Some(EnvOverride::Plain(value)) if value == "/literal/host/path"
+        ));
         // Run only the already rendered printf, without any container runtime.
         // This exercises shell quoting of the selected runtime path and args.
         let output = std::process::Command::new("sh")
-            .args(["-c", &rendered])
+            .args(["-c", &built.command])
             .output()
             .expect("private quoting control");
         assert!(output.status.success(), "{output:?}");
@@ -388,10 +453,66 @@ container = "owned"
             "services:\n  worker:\n    image: private\n",
         )
         .expect("owned compose");
-        let rendered = command(fixture.path(), "leaf/check", vec![]);
-        assert!(rendered.contains("ROOT=/owned-catalog/data"), "{rendered}");
-        assert!(!rendered.contains("/workspace with"));
-        assert!(!rendered.contains("/owned-catalog/packages"));
+        let built = built_command(fixture.path(), "leaf/check", vec![]);
+        assert!(matches!(
+            built.env.get("ROOT"),
+            Some(EnvOverride::Template { local, raw })
+                if local == "/owned-catalog/data" && raw == "{repo}/data"
+        ));
+        assert!(!built.command.contains("/workspace with"));
+        assert!(!built.command.contains("/owned-catalog/packages"));
+    }
+
+    #[test]
+    fn plan_command_keeps_env_wrapper_for_display_while_execution_delivers_structured_env() {
+        let fixture = remote_fixture();
+        let root = fs::canonicalize(fixture.path()).expect("canonical fixture");
+        let built_exec = built_command(&root, "farmyard/check", vec![]);
+        assert!(!built_exec.command.starts_with("env "));
+        assert!(matches!(
+            built_exec.env.get("ROOT"),
+            Some(EnvOverride::Template { local, raw })
+                if local == &format!("{}/data", root.join("apps/farmyard").display())
+                    && raw == "{repo}/data"
+        ));
+
+        let built_plan = built_command(&root, "farmyard/check", vec!["--plan".to_owned()]);
+        assert!(
+            built_plan.command.starts_with("env "),
+            "{}",
+            built_plan.command
+        );
+        assert!(
+            built_plan.command.contains("ROOT="),
+            "{}",
+            built_plan.command
+        );
+        assert!(built_plan.env.is_empty());
+        assert!(built_plan.remote_command.is_none());
+    }
+
+    #[test]
+    fn remote_command_is_absent_when_body_has_no_repo_or_project_placeholder() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let root = fs::canonicalize(dir.path()).expect("canonical fixture");
+        fs::write(
+            root.join("effigy.toml"),
+            r#"[tasks.check]
+platform = "any"
+run_in = "host"
+run = "cd sub && cargo test"
+env = { DATA_DIR = "{repo}/data" }
+"#,
+        )
+        .expect("manifest");
+        let built = built_command(&root, "check", vec![]);
+        assert_eq!(built.command, "cd sub && cargo test");
+        assert!(built.remote_command.is_none());
+        assert!(matches!(
+            built.env.get("DATA_DIR"),
+            Some(EnvOverride::Template { local, raw })
+                if local == &format!("{}/data", root.display()) && raw == "{repo}/data"
+        ));
     }
 
     /// A platform-any shell task in a nested catalog, the shape that sent a
@@ -428,10 +549,15 @@ env = { ROOT = "{repo}/data" }
         let host = root.join("apps/farmyard").display().to_string();
 
         assert!(built.command.contains(&host), "{}", built.command);
-        assert!(built.command.contains(&format!("{host}/data")));
+        assert!(!built.command.starts_with("env "), "{}", built.command);
+        assert!(matches!(
+            built.env.get("ROOT"),
+            Some(EnvOverride::Template { local, raw })
+                if local == &format!("{host}/data") && raw == "{repo}/data"
+        ));
         let remote = built
             .remote_command
-            .expect("a shell task has a remote form");
+            .expect("a shell task with `{repo}` has a remote form");
         assert!(remote.contains(r#"cd "${EFFIGY_TASK_ROOT}""#), "{remote}");
         assert!(remote.contains("host-rust-runner.ts"), "{remote}");
         assert!(!remote.contains(&host), "no host path in {remote}");

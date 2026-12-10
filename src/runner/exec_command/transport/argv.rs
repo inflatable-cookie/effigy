@@ -45,7 +45,7 @@ pub(in crate::runner) fn build_routed_task_exec_args(
         effigy_exec::ExecStrategy::Handoff { .. } => None,
     };
     append_task_exec_env(&mut args, task_env, runtime_root);
-    append_exec_env(&mut args, secret_env);
+    append_exec_env(&mut args, secret_env, task_env);
     append_color_exec_env(&mut args, false);
     if let Some((user, home)) = workspace_identity {
         args.push(OsString::from("-u"));
@@ -102,20 +102,21 @@ pub(in crate::runner) fn routed_task_exec(
         effigy_exec::ExecStrategy::RawExec { working_dir, .. } => Some(working_dir.as_str()),
         effigy_exec::ExecStrategy::Handoff { .. } => None,
     };
-    let mut env = Vec::new();
+    let mut env_map = BTreeMap::new();
+    for (key, value) in secret_env.unwrap_or(&[]) {
+        env_map.insert(
+            (*key).to_owned(),
+            EnvOverride::Secret(value.expose().to_owned()),
+        );
+    }
     for (key, value) in task_env.into_iter().flatten() {
         let value = runtime_root.map_or_else(
             || value.clone(),
             |root| value.replace("{repo}", root).replace("{project}", root),
         );
-        env.push((key.clone(), EnvOverride::Plain(value)));
+        env_map.insert(key.clone(), EnvOverride::Plain(value));
     }
-    for (key, value) in secret_env.unwrap_or(&[]) {
-        env.push((
-            (*key).to_owned(),
-            EnvOverride::Secret(value.expose().to_owned()),
-        ));
-    }
+    let mut env: Vec<(String, EnvOverride)> = env_map.into_iter().collect();
     let color = CONTAINER_COLOR_ENV.iter().chain(
         tty.then_some(&CONTAINER_TTY_COLOR_ENV)
             .into_iter()
@@ -376,10 +377,21 @@ pub(in crate::runner) struct ParsedComposeExec {
     pub(in crate::runner) command: Vec<OsString>,
 }
 
-fn append_exec_env(args: &mut Vec<OsString>, secret_env: Option<&[(&str, &SecretString)]>) {
+fn append_exec_env(
+    args: &mut Vec<OsString>,
+    secret_env: Option<&[(&str, &SecretString)]>,
+    task_env: Option<&BTreeMap<String, String>>,
+) {
+    let mut deduped = BTreeMap::new();
     for (key, value) in secret_env.unwrap_or(&[]) {
+        if task_env.is_some_and(|env| env.contains_key(*key)) {
+            continue;
+        }
+        deduped.insert(*key, value.expose());
+    }
+    for (key, value) in deduped {
         args.push(OsString::from("-e"));
-        args.push(OsString::from(format!("{key}={}", value.expose())));
+        args.push(OsString::from(format!("{key}={value}")));
     }
 }
 

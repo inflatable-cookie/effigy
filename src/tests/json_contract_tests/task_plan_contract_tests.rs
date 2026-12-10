@@ -38,3 +38,24 @@ fn catalog_task_plan_json_contract_covers_unavailable_command() {
         "/definitely-missing-effigy-plan-bin --flag"
     );
 }
+
+#[test]
+fn catalog_task_plan_json_contract_keeps_env_wrapped_display_for_task_env() {
+    let root = temp_workspace("task-plan-json-env-wrapper");
+    write_manifest(
+        &root.join("effigy.toml"),
+        "[tasks.build]\nrun = \"printf ok\"\nenv = { DATA_DIR = \"{repo}/data\" }\n",
+    );
+
+    let parsed = run_invocation_json(root.clone(), "build", &["--json", "--plan"]);
+    assert_schema_v1(&parsed, "effigy.task.plan.v1");
+    assert_eq!(parsed["executed"], false);
+    assert_eq!(parsed["task"], "build");
+    let command = parsed["command"].as_str().expect("plan command string");
+    assert!(command.starts_with("env "), "{command}");
+    assert!(
+        command.contains(&format!("DATA_DIR={}/data", root.display())),
+        "{command}"
+    );
+    assert!(command.contains("sh -c 'printf ok'"), "{command}");
+}

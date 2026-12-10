@@ -1182,6 +1182,44 @@ run = "sh scripts/preflight.sh {marker}"
     assert_preflight_matched(&workspace.desktop, &out);
 }
 
+#[test]
+fn single_command_task_delivers_plain_env_and_preserves_secret_precedence_locally() {
+    let root = temp_workspace("single-command-structured-env-local");
+    let canonical_root = fs::canonicalize(&root).expect("canonicalize root");
+    fs::create_dir_all(root.join("sub")).expect("mkdir sub");
+    let marker = root.join("sub/env.out");
+    fs::write(
+        root.join(".env.schema"),
+        concat!(
+            "SCHEMA_PLAIN=from-schema-plain\n",
+            "OVERRIDE_PLAIN=from-schema-plain\n",
+            "# @sensitive\n",
+            "OVERRIDE_SECRET=from-schema-secret\n",
+            "# @sensitive\n",
+            "KEEP_SECRET=kept-secret-value\n",
+        ),
+    )
+    .expect("write env schema");
+    write_root_manifest(
+        &root,
+        r#"[tasks.check]
+run = "cd sub && printf '%s|%s|%s|%s|%s' \"$DATA_DIR\" \"$SCHEMA_PLAIN\" \"$OVERRIDE_PLAIN\" \"$OVERRIDE_SECRET\" \"$KEEP_SECRET\" > env.out"
+env = { DATA_DIR = "{repo}/data", OVERRIDE_PLAIN = "from-task", OVERRIDE_SECRET = "{repo}/task-over-secret" }
+"#,
+    );
+
+    assert_run_task_ok_empty(&root, "check", &[]);
+
+    assert_file_text_equals(
+        &marker,
+        &format!(
+            "{}/data|from-schema-plain|from-task|{}/task-over-secret|kept-secret-value",
+            canonical_root.display(),
+            canonical_root.display(),
+        ),
+    );
+}
+
 fn write_test_vault(root: &std::path::Path, passphrase: &str, records: &[(&str, &str)]) {
     let mut payload = VaultPlaintextPayload::empty();
     for (name, value) in records {

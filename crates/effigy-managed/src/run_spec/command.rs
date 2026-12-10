@@ -11,6 +11,15 @@ use effigy_tasks::render_template_args;
 const CONTAINER_WORKSPACE_EFFIGY_INSTALL_PATH: &str = "/usr/local/bin/effigy";
 
 pub fn render_task_command(command: &str, context: RunSpecContext<'_>) -> RenderedRun {
+    let mut rendered = render_unwrapped_task_command(command, context);
+    rendered.command =
+        wrap_command_with_task_env(rendered.command, &rendered.env, context.repo_root);
+    rendered
+}
+
+/// Renders a single-command task body and resolves its environment without
+/// wrapping the environment into an `env KEY=VAL sh -c '...'` shell wrapper.
+pub fn render_unwrapped_task_command(command: &str, context: RunSpecContext<'_>) -> RenderedRun {
     let rendered = render_command_template(
         command,
         context.repo_root,
@@ -23,7 +32,7 @@ pub fn render_task_command(command: &str, context: RunSpecContext<'_>) -> Render
     let mut env = context.task_env.clone();
     effigy_core::host_alias::resolve_env(&mut env, context.host_env_aliases);
     RenderedRun {
-        command: wrap_command_with_task_env(rendered, &env, context.repo_root),
+        command: rendered,
         env,
     }
 }
@@ -64,22 +73,6 @@ pub fn render_remote_template(
         command,
         bundle_root,
         args_rendered,
-        TASK_ROOT_EXPR,
-    ))
-}
-
-/// Renders one task command for a remote placement: the body as
-/// `render_remote_template` does, and the task's own environment wrapped with the
-/// same expansion, so neither carries a host path.
-pub fn render_remote_task_command(command: &str, context: RunSpecContext<'_>) -> String {
-    let args_rendered = render_template_args(context.args_raw);
-    let body = render_remote_body(command, context.bundle_root, &args_rendered, TASK_ROOT_EXPR);
-    let mut env = context.task_env.clone();
-    effigy_core::host_alias::resolve_env(&mut env, context.host_env_aliases);
-    with_task_root(wrap_remote_env(
-        body,
-        &env,
-        &BTreeMap::new(),
         TASK_ROOT_EXPR,
     ))
 }
@@ -415,13 +408,13 @@ mod tests {
 
     use super::{
         render_builtin_task_reference_invocation, render_command_template,
-        render_remote_step_command, render_remote_task_command, render_remote_template,
-        render_rhai_step_invocation, wrap_remote_command_with_task_env,
+        render_remote_step_command, render_remote_template, render_rhai_step_invocation,
+        render_unwrapped_task_command, wrap_remote_command_with_task_env,
     };
     use crate::RunSpecContext;
 
     #[test]
-    fn remote_task_command_expands_repo_to_the_machine_pwd_in_body_and_env() {
+    fn unwrapped_task_command_keeps_body_and_resolved_env_separate() {
         let env = BTreeMap::from([("ROOT".to_owned(), "{repo}/data".to_owned())]);
         let env_profiles = BTreeMap::<String, ManifestEnvEntry>::new();
         let catalogs = Vec::new();
@@ -445,22 +438,12 @@ mod tests {
             resolver: &|_, _, _| unreachable!("resolver"),
         };
 
-        let remote = render_remote_task_command(r#"cd {repo} && printf '%s\n' "$ROOT""#, ctx);
-        assert!(remote.contains(r#"cd "${EFFIGY_TASK_ROOT}""#), "{remote}");
-        assert!(!remote.contains("/host/checkout"), "{remote}");
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let work_dir = dir.path().canonicalize().expect("canonicalize work dir");
-        let out = std::process::Command::new("sh")
-            .args(["-c", &remote])
-            .current_dir(&work_dir)
-            .output()
-            .expect("run remote command");
-        assert!(out.status.success(), "{out:?}");
+        let rendered = render_unwrapped_task_command(r#"cd {repo} && printf '%s\n' "$ROOT""#, ctx);
         assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            format!("{}/data\n", work_dir.display())
+            rendered.command,
+            r#"cd '/host/checkout/apps/farmyard' && printf '%s\n' "$ROOT""#
         );
+        assert_eq!(rendered.env, env);
     }
 
     #[test]
@@ -579,31 +562,9 @@ mod tests {
 
     #[test]
     fn remote_root_names_the_task_start_after_a_preceding_cd_and_in_each_quote_context() {
-        let env = BTreeMap::from([("ROOT".to_owned(), "{repo}/data".to_owned())]);
-        let env_profiles = BTreeMap::<String, ManifestEnvEntry>::new();
-        let catalogs = Vec::new();
-        let args = Vec::new();
         let dir = tempfile::tempdir().expect("tempdir");
         let work_dir = dir.path().canonicalize().expect("canonicalize work dir");
         std::fs::create_dir_all(work_dir.join("sub")).expect("sub dir");
-        let host = Path::new("/host/checkout/apps/farmyard");
-        let ctx = RunSpecContext {
-            task_name: "farmyard/check",
-            task_env: &env,
-            task_env_file: None,
-            env_profiles: &env_profiles,
-            args_rendered: "",
-            args_raw: &args,
-            repo_root: host,
-            bundle_root: None,
-            catalogs: &catalogs,
-            task_scope_cwd: host,
-            invocation_cwd: host,
-            runtime_env_schema_override: None,
-            host_env_aliases: &[],
-            depth: 0,
-            resolver: &|_, _, _| unreachable!("resolver"),
-        };
         let root = work_dir.display().to_string();
         let run = |script: &str| {
             let out = std::process::Command::new("sh")
@@ -615,8 +576,8 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).into_owned()
         };
 
-        // A sequence step: `cd sub` moves `$PWD`, but `{repo}` still names the
-        // task's start in every quoting context.
+        // `cd sub` moves `$PWD`, but `{repo}` still names the task's start in
+        // every quoting context.
         let step = render_remote_template(
             "cd sub && cd {repo} && printf '%s|%s|%s|%s\\n' '{repo}' \"{repo}\" {repo}/x \"{repo}_y\"",
             None,
@@ -624,15 +585,6 @@ mod tests {
         );
         assert!(!step.contains("/host/checkout"), "{step}");
         assert_eq!(run(&step), format!("{root}|{root}|{root}/x|{root}_y\n"));
-
-        // A task: the body after a preceding `cd`, and the env that the wrapper
-        // exports to it, both name the task's start.
-        let task = render_remote_task_command(
-            "cd sub && cd {repo} && printf '%s|%s\\n' \"$ROOT\" {repo}",
-            ctx,
-        );
-        assert!(!task.contains("/host/checkout"), "{task}");
-        assert_eq!(run(&task), format!("{root}/data|{root}\n"));
     }
 
     #[test]

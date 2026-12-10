@@ -226,18 +226,6 @@ fn remote_task_prepare_detects_nested_js_and_rust_targets_from_the_local_command
 }
 
 #[test]
-fn detection_text_reads_the_body_of_an_env_wrapped_task() {
-    assert_eq!(
-        detection_text("env 'ROOT=/repo/data' sh -c 'cd /repo/sub && bun test'"),
-        "cd /repo/sub && bun test"
-    );
-    assert_eq!(
-        detection_text("cd /repo/sub && bun test"),
-        "cd /repo/sub && bun test"
-    );
-}
-
-#[test]
 fn remote_task_prepare_keeps_commands_chained_after_an_env_wrapper() {
     let dir = tempfile::tempdir().expect("checkout");
     let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
@@ -246,13 +234,12 @@ fn remote_task_prepare_keeps_commands_chained_after_an_env_wrapper() {
     std::fs::create_dir_all(&sub).expect("nested target");
     std::fs::write(sub.join("bun.lock"), "").expect("bun.lock");
 
-    // The leading `env … sh -c` is one segment of a longer chain, not the
-    // whole command, so the `cd` after it must still be detected.
+    // The leading `env … sh -c` is one segment of a longer chain, so the
+    // `cd` segment after it is still detected directly on the command text.
     let command = format!(
         "env FOO=1 sh -c 'printf ok' && cd {} && bun test",
         sub.display()
     );
-    assert_eq!(detection_text(&command), command);
     let prepare = prepare_command(root, root, &command)
         .expect("prepare")
         .expect("nested lockfile is prepared");
@@ -261,7 +248,7 @@ fn remote_task_prepare_keeps_commands_chained_after_an_env_wrapper() {
 }
 
 #[test]
-fn remote_task_prepare_detects_targets_through_the_task_env_wrapper() {
+fn remote_task_prepare_detects_targets_from_unwrapped_single_command_task_with_env() {
     use crate::runner::execute::api::build_execution_preflight;
     use crate::runner::execute::{build_task_command, resolve_task_selection, SelectionResolution};
     use effigy_cli::TaskInvocation;
@@ -271,8 +258,8 @@ fn remote_task_prepare_detects_targets_through_the_task_env_wrapper() {
     let root = root_dir.as_path();
     std::fs::create_dir_all(root.join("sub")).expect("nested target");
     std::fs::write(root.join("sub/bun.lock"), "").expect("bun.lock");
-    // A task-level env makes the local command `env … sh -c '<body>'`. The
-    // lockfile sits only in `sub`, reached by the body's `cd`.
+    // A task-level env now travels as structured `PlainCommand.env`, leaving
+    // the local command body unwrapped so `prepare` reads `cd {repo}/sub` directly.
     std::fs::write(
         root.join("effigy.toml"),
         "[tasks.check]\nplatform = \"any\"\nrun_in = \"host\"\nrun = \"cd {repo}/sub && bun test\"\nenv = { ROOT = \"{repo}/data\" }\n",
@@ -291,11 +278,18 @@ fn remote_task_prepare_detects_targets_through_the_task_env_wrapper() {
         panic!("expected selected fixture task");
     };
     let built = build_task_command(&preflight, &selection, &None).expect("task command");
-    assert!(built.command.starts_with("env "), "{}", built.command);
+    assert!(!built.command.starts_with("env "), "{}", built.command);
+    assert!(built.command.contains("cd "), "{}", built.command);
+    assert!(matches!(
+        built.env.get("ROOT"),
+        Some(EnvOverride::Template { local, raw })
+            if local == &format!("{}/data", root.display()) && raw == "{repo}/data"
+    ));
     let remote = built.remote_command.as_deref().expect("remote form");
 
     let mut spec = command(&built.command, root);
     spec.remote_command = Some(remote);
+    spec.env = built.env.into_iter().collect();
     let mut request = placement_request(
         "linux-x86_64",
         &spec,
@@ -316,9 +310,173 @@ fn remote_task_prepare_detects_targets_through_the_task_env_wrapper() {
         .expect("nested lockfile is prepared");
     let script = prepare.last().expect("prepare script");
     assert!(script.contains("bun install --frozen-lockfile"), "{script}");
+    assert!(script.contains("ROOT="), "{script}");
     assert!(!script.contains(&root.display().to_string()), "{script}");
     let sent = request.command.last().expect("remote script");
     assert!(!sent.contains(&root.display().to_string()), "{sent}");
+    assert!(sent.contains("ROOT="), "{sent}");
+}
+
+#[test]
+fn single_command_task_with_nested_cargo_and_template_env_preserves_local_remote_and_secret_precedence(
+) {
+    use crate::runner::execute::api::build_execution_preflight;
+    use crate::runner::execute::{build_task_command, resolve_task_selection, SelectionResolution};
+    use effigy_cli::TaskInvocation;
+    use effigy_env::schema_support::{resolve_catalog_env_schema, SchemaSupportConfig};
+
+    let dir = tempfile::tempdir().expect("checkout");
+    let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+    let root = root_dir.as_path();
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).expect("nested cargo dir");
+    std::fs::write(sub.join("Cargo.toml"), "[package]\nname = \"sub\"\n").expect("Cargo.toml");
+    std::fs::write(sub.join("Cargo.lock"), "").expect("Cargo.lock");
+    std::fs::write(
+        root.join(".env.schema"),
+        concat!(
+            "SCHEMA_PLAIN=from_schema\n",
+            "OVERRIDE_PLAIN=from_schema\n",
+            "# @sensitive\n",
+            "OVERRIDE_SECRET=schema-secret\n",
+            "# @sensitive\n",
+            "KEEP_SECRET=kept-secret\n",
+        ),
+    )
+    .expect("env schema");
+    std::fs::write(
+        root.join("effigy.toml"),
+        r#"[tasks.check]
+platform = "any"
+run_in = "host"
+run = "cd sub && cargo test"
+env = { DATA_DIR = "{repo}/data", OVERRIDE_PLAIN = "from_task", OVERRIDE_SECRET = "{repo}/task-secret-override" }
+"#,
+    )
+    .expect("manifest");
+
+    let schema_opt = resolve_catalog_env_schema(root, SchemaSupportConfig::default(), None)
+        .expect("resolve schema");
+    let secret_pairs: Vec<(String, String)> = schema_opt
+        .as_ref()
+        .expect("schema resolved")
+        .secret_env()
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.expose().to_owned()))
+        .collect();
+
+    let invocation = TaskInvocation {
+        options: None,
+        name: "check".to_owned(),
+        args: Vec::new(),
+    };
+    let preflight =
+        build_execution_preflight(&invocation, root.to_path_buf()).expect("read-only preflight");
+    let SelectionResolution::Selected { selection, .. } =
+        resolve_task_selection(&invocation, &preflight).expect("select task")
+    else {
+        panic!("expected selected fixture task");
+    };
+    let built = build_task_command(&preflight, &selection, &schema_opt).expect("task command");
+    assert_eq!(built.command, "cd sub && cargo test");
+    assert!(built.remote_command.is_none());
+
+    // Local env expansion uses host path, task plain overrides schema plain,
+    // and explicit plain env overrides a secret of the same name.
+    let host = root.display().to_string();
+    let mut env_map = std::collections::BTreeMap::new();
+    for (key, value) in secret_pairs {
+        env_map.insert(key, EnvOverride::Secret(value));
+    }
+    env_map.extend(built.env.clone());
+
+    assert!(matches!(
+        env_map.get("DATA_DIR"),
+        Some(EnvOverride::Template { local, raw })
+            if local == &format!("{host}/data") && raw == "{repo}/data"
+    ));
+    assert!(matches!(
+        env_map.get("SCHEMA_PLAIN"),
+        Some(EnvOverride::Plain(val)) if val == "from_schema"
+    ));
+    assert!(matches!(
+        env_map.get("OVERRIDE_PLAIN"),
+        Some(EnvOverride::Plain(val)) if val == "from_task"
+    ));
+    assert!(matches!(
+        env_map.get("OVERRIDE_SECRET"),
+        Some(EnvOverride::Template { local, raw })
+            if local == &format!("{host}/task-secret-override")
+                && raw == "{repo}/task-secret-override"
+    ));
+    assert!(matches!(
+        env_map.get("KEEP_SECRET"),
+        Some(EnvOverride::Secret(val)) if val == "kept-secret"
+    ));
+
+    // Drop the non-overridden secret to test remote placement & lockfile prepare.
+    env_map.remove("KEEP_SECRET");
+    let mut spec = command(&built.command, root);
+    spec.env = env_map.into_iter().collect();
+
+    // `env_places` mode expands `{repo}` remotely with no host path.
+    let remote_places = remote_env_for_request(root, &spec, true).expect("remote places");
+    assert_eq!(
+        remote_places.env.get("DATA_DIR").map(String::as_str),
+        Some("${BARGE_WORK_DIR}/data")
+    );
+    assert_eq!(
+        remote_places.env.get("OVERRIDE_SECRET").map(String::as_str),
+        Some("${BARGE_WORK_DIR}/task-secret-override")
+    );
+    assert!(
+        remote_places.env.values().all(|v| !v.contains(&host)),
+        "{:?}",
+        remote_places.env
+    );
+
+    // Fallback mode detects `sub/Cargo.toml` directly without `detection_text()`
+    // and emits deferred shell preamble without leaking any host path.
+    let mut request = placement_request(
+        "linux-x86_64",
+        &spec,
+        RunOwner::Checkout(root.to_path_buf()),
+    )
+    .expect("request");
+    let source = GitSource {
+        repo: "git@example.com:org/repo.git".to_owned(),
+        base: "a".repeat(40),
+        tree: "b".repeat(40),
+        dirty: false,
+    };
+    request_source(&mut request, &source, root, &spec).expect("request source");
+
+    let prepare = request.prepare.as_ref().expect("cargo prepare");
+    let prepare_script = prepare.last().expect("prepare script");
+    assert!(
+        prepare_script.contains("cargo fetch --locked --manifest-path"),
+        "{prepare_script}"
+    );
+    assert!(
+        prepare_script.contains("sub/Cargo.toml"),
+        "{prepare_script}"
+    );
+    assert!(!prepare_script.contains(&host), "{prepare_script}");
+    let remote_script = request.command.last().expect("remote script");
+    assert!(remote_script.contains("DATA_DIR="), "{remote_script}");
+    assert!(
+        remote_script.contains("cd sub && cargo test"),
+        "{remote_script}"
+    );
+    assert!(!remote_script.contains(&host), "{remote_script}");
+
+    // A non-overridden secret still triggers the remote secret refusal.
+    spec.env.push((
+        "KEEP_SECRET".to_owned(),
+        EnvOverride::Secret("kept-secret".to_owned()),
+    ));
+    let err = remote_env_for_request(root, &spec, true).expect_err("unoverridden secret refused");
+    assert!(err.to_string().contains("KEEP_SECRET"), "{err}");
 }
 
 #[test]
