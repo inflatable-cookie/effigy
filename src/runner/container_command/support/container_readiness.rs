@@ -246,6 +246,9 @@ pub(super) fn declared_health_refusal_with_evidence(
     if let Some(status) = error.observed_status() {
         wait["status"] = json!(status);
     }
+    if let Some(probe) = error.last_probe() {
+        wait["last_probe"] = json!(probe);
+    }
     if let Some(tail) = &tail {
         wait["last_output"] = json!(tail);
     }
