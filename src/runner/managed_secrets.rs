@@ -120,7 +120,11 @@ fn prepare_in(
             .find(|(key, _)| key == name)
             .map(|(_, value)| value)
         {
-            Some(EnvOverride::Plain(value) | EnvOverride::Secret(value)) => value.clone(),
+            Some(
+                EnvOverride::Plain(value)
+                | EnvOverride::Template { local: value, .. }
+                | EnvOverride::Secret(value),
+            ) => value.clone(),
             None | Some(EnvOverride::Remove) => {
                 return Err("managed environment value is missing".into())
             }

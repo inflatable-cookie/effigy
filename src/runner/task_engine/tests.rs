@@ -182,7 +182,6 @@ fn sequence_durable_stop_request_cancels_active_custody_and_settles_child() {
             &mut child,
             PlainCommand {
                 remote_command: None,
-                remote_env: &[],
                 command: "sleep 30",
                 cwd: root.path(),
                 env: vec![],
@@ -233,7 +232,6 @@ fn sequence_pending_stop_starts_no_next_workload() {
             &mut child,
             PlainCommand {
                 remote_command: None,
-                remote_env: &[],
                 command: "touch should-not-exist",
                 cwd: root.path(),
                 env: vec![],
@@ -288,7 +286,6 @@ fn read_temp(run: &mut TaskRun, work: &Path) -> (String, bool) {
         run,
         PlainCommand {
             remote_command: None,
-            remote_env: &[],
             command: "printf '%s\\n' \"$TMPDIR\"; printf probe > \"${TMPDIR:-.}/effigy-probe\"",
             cwd: work,
             env: vec![],
@@ -455,7 +452,6 @@ fn a_relayed_command_leaves_its_failing_output_in_the_step_record() {
             &mut run,
             PlainCommand {
                 remote_command: None,
-                remote_env: &[],
                 command: script,
                 cwd: work.path(),
                 env: vec![],

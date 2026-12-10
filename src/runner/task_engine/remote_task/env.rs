@@ -113,9 +113,11 @@ fn contains_project_placeholder(value: &str) -> bool {
 /// any explicit `PATH` override is captured for the shell preamble, while
 /// default runs prepend remote `node_modules/.bin` after `prepare`.
 ///
-/// `PlainCommand::remote_env` ranks last, above the spawn scope and the explicit
-/// overrides: it carries the raw `{repo}`/`{project}` values a sequence step
-/// resolved, so this host's checkout path never reaches the machine.
+/// A `Template` override travels as its raw `{repo}`/`{project}` value, so this
+/// host's checkout path never reaches the machine; a local spawn uses `local`.
+/// A scope template outranks any command override of the same key on a remote
+/// request, so an inherited value the command carries (a resolved host alias,
+/// say) cannot replace the placeholder the step declared.
 pub(super) fn remote_env_for_request(
     checkout: &Path,
     command: &PlainCommand<'_>,
@@ -128,15 +130,22 @@ pub(super) fn remote_env_for_request(
     let rel_cwd = relative_cwd(checkout, command.cwd)?;
     let remote_project_place = remote_project_root_place(rel_cwd.as_deref());
 
-    let scoped = spawn_env::entries()
-        .into_iter()
-        .chain(command.env.iter().cloned())
-        .chain(
-            command
-                .remote_env
-                .iter()
-                .map(|(key, value)| (key.clone(), EnvOverride::Plain(value.clone()))),
-        );
+    let scope = spawn_env::entries();
+    let templated: HashSet<String> = scope
+        .iter()
+        .filter(|(_, value)| matches!(value, EnvOverride::Template { .. }))
+        .map(|(key, _)| key.clone())
+        .collect();
+    // A secret override still reaches the refusal below, even under a template.
+    let scoped = scope.into_iter().chain(
+        command
+            .env
+            .iter()
+            .filter(|(key, value)| {
+                !templated.contains(key) || matches!(value, EnvOverride::Secret(_))
+            })
+            .cloned(),
+    );
     for (key, value) in scoped {
         if key == OXIDE_PLATFORM
             || crate::runner::secret_session::is_session_access_key(OsStr::new(&key))
@@ -145,7 +154,9 @@ pub(super) fn remote_env_for_request(
         }
         if key == "PATH" {
             match value {
-                EnvOverride::Plain(path) => explicit_path = ExplicitPath::Set(path),
+                EnvOverride::Plain(path) | EnvOverride::Template { raw: path, .. } => {
+                    explicit_path = ExplicitPath::Set(path);
+                }
                 EnvOverride::Remove => explicit_path = ExplicitPath::Remove,
                 EnvOverride::Secret(_) => {
                     return Err(RunnerError::task_invocation(
@@ -156,7 +167,7 @@ pub(super) fn remote_env_for_request(
             continue;
         }
         match value {
-            EnvOverride::Plain(value) => {
+            EnvOverride::Plain(value) | EnvOverride::Template { raw: value, .. } => {
                 removed.remove(&key);
                 deferred_shell_env.retain(|(existing, _)| existing != &key);
                 if contains_project_placeholder(&value) {

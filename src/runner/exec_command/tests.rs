@@ -996,7 +996,9 @@ fn remote_workload_matches_the_v0_14_compose_exec_for_consumer_steps() {
             .env
             .iter()
             .map(|(key, value)| match value {
-                EnvOverride::Plain(value) | EnvOverride::Secret(value) => format!("{key}={value}"),
+                EnvOverride::Plain(value)
+                | EnvOverride::Template { local: value, .. }
+                | EnvOverride::Secret(value) => format!("{key}={value}"),
                 EnvOverride::Remove => format!("{key}=<removed>"),
             })
             .collect::<Vec<_>>();

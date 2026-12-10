@@ -8,9 +8,6 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub(in crate::runner) struct LaunchInputs {
     env: Vec<(String, EnvOverride)>,
-    /// The raw `{repo}`/`{project}` values behind `env`, for a remote
-    /// placement that expands them on the machine it runs on.
-    remote_env: Vec<(String, String)>,
     platform: Option<Option<String>>,
     capture: bool,
     deadline: Option<Instant>,
@@ -30,7 +27,6 @@ impl SpawnScope {
             .with(|scopes| scopes.borrow().last().cloned())
             .unwrap_or_else(|| LaunchInputs {
                 env: Vec::new(),
-                remote_env: Vec::new(),
                 platform: None,
                 capture: false,
                 deadline: effigy_core::run_deadline::workload_ceiling(),
@@ -51,34 +47,41 @@ impl SpawnScope {
     }
 
     /// Enter a step's scope: `env` is what the child spawns with here, and
-    /// `remote_env` is the raw `{repo}`/`{project}` values behind it, which a
-    /// remote placement expands on the machine a placement picks.
+    /// `templates` are the raw `{repo}`/`{project}` values behind some of its
+    /// keys. A template rides on the matching `env` entry, so a remote placement
+    /// expands it on the machine it picks while a local spawn keeps the value.
+    /// This scope's entries replace a parent's under the same key, so a parent's
+    /// template never outlives a value a child restates.
     pub(in crate::runner) fn enter(
         env: &BTreeMap<String, String>,
         secrets: Option<&[(&str, &SecretString)]>,
-        remote_env: &[(String, String)],
+        templates: &[(String, String)],
         capture: bool,
         timeout_ms: Option<u64>,
     ) -> Self {
-        let secrets = secrets.unwrap_or_default();
-        let entries = env
+        let mut entries = env
             .iter()
             .map(|(key, value)| (key.clone(), EnvOverride::Plain(value.clone())))
-            .chain(secrets.iter().map(|(key, value)| {
-                (
-                    (*key).to_owned(),
-                    EnvOverride::Secret(value.expose().to_owned()),
-                )
-            }))
-            .collect::<Vec<_>>();
+            .collect::<BTreeMap<_, _>>();
+        for (key, raw) in templates {
+            if let Some(local) = env.get(key) {
+                entries.insert(
+                    key.clone(),
+                    EnvOverride::Template {
+                        local: local.clone(),
+                        raw: raw.clone(),
+                    },
+                );
+            }
+        }
+        // A secret of the same name wins over the step's own value.
+        for (key, value) in secrets.unwrap_or_default() {
+            entries.insert(
+                (*key).to_owned(),
+                EnvOverride::Secret(value.expose().to_owned()),
+            );
+        }
         let mut inputs = Self::capture();
-        // This scope's values replace a parent's under the same key, so a
-        // parent's raw placeholder is dropped unless this scope restates it.
-        // An inherited placeholder must never outlive the value it explained.
-        inputs.remote_env.retain(|(key, _)| {
-            !env.contains_key(key) && !secrets.iter().any(|(secret, _)| *secret == key)
-        });
-        inputs.remote_env.extend(remote_env.iter().cloned());
         inputs.env = inputs
             .env
             .into_iter()
@@ -116,17 +119,6 @@ pub(super) fn entries() -> Vec<(String, EnvOverride)> {
     })
 }
 
-/// The raw `{repo}`/`{project}` values this scope inherits, beside the expanded
-/// ones in `entries`. A remote placement expands them to its own checkout.
-pub(in crate::runner) fn remote_entries() -> Vec<(String, String)> {
-    SCOPES.with(|scopes| {
-        scopes
-            .borrow()
-            .last()
-            .map(|inputs| inputs.remote_env.clone())
-            .unwrap_or_default()
-    })
-}
 pub(in crate::runner) fn nested_capture() -> bool {
     SCOPES.with(|scopes| scopes.borrow().last().is_some_and(|inputs| inputs.capture))
 }
@@ -135,7 +127,9 @@ pub(in crate::runner) fn spawn_plain_env() -> BTreeMap<String, String> {
     entries()
         .into_iter()
         .filter_map(|(key, value)| match value {
-            EnvOverride::Plain(value) => Some((key, value)),
+            EnvOverride::Plain(value) | EnvOverride::Template { local: value, .. } => {
+                Some((key, value))
+            }
             _ => None,
         })
         .collect()
@@ -242,7 +236,6 @@ mod tests {
         let parent_at = Instant::now() + Duration::from_secs(10);
         let parent = LaunchInputs {
             env: vec![("KEY".into(), EnvOverride::Secret("parent".into()))],
-            remote_env: vec![],
             platform: None,
             capture: true,
             deadline: Some(parent_at),
@@ -277,5 +270,43 @@ mod tests {
             matches!(&SpawnScope::capture().env[0].1, EnvOverride::Secret(value) if value == "parent")
         );
         assert_eq!(SpawnScope::capture().deadline, Some(parent_at));
+    }
+
+    #[test]
+    fn a_child_literal_shadows_a_parent_template_without_retention() {
+        let host = "/work/checkout";
+        let parent = SpawnScope::enter(
+            &BTreeMap::from([("DATA_DIR".into(), format!("{host}/data"))]),
+            None,
+            &[("DATA_DIR".into(), "{repo}/data".into())],
+            false,
+            None,
+        );
+        assert!(matches!(
+            &SpawnScope::capture().env[0].1,
+            EnvOverride::Template { local, raw }
+                if local == &format!("{host}/data") && raw == "{repo}/data"
+        ));
+        // A child that sets the key to a plain value replaces the parent's
+        // template in the same map, so the placeholder cannot outlive it.
+        let child = SpawnScope::enter(
+            &BTreeMap::from([("DATA_DIR".into(), format!("{host}/shadow"))]),
+            None,
+            &[],
+            false,
+            None,
+        );
+        let shadowed = SpawnScope::capture().env;
+        assert_eq!(shadowed.len(), 1);
+        assert!(
+            matches!(&shadowed[0].1, EnvOverride::Plain(value) if value == &format!("{host}/shadow")),
+            "a literal must replace the inherited template"
+        );
+        drop(child);
+        assert!(matches!(
+            &SpawnScope::capture().env[0].1,
+            EnvOverride::Template { .. }
+        ));
+        drop(parent);
     }
 }

@@ -522,7 +522,7 @@ fn run_steps(
             env: forms.local,
             // A parallel group runs as pool processes, which never place
             // remotely; its members keep their own environment.
-            remote_env: forms.remote,
+            templates: forms.remote,
             label,
             timeout_ms: step.timeout_ms(),
             subject,
@@ -548,7 +548,7 @@ fn run_steps(
         let PlannedStep {
             work,
             env,
-            remote_env,
+            templates,
             label,
             timeout_ms: timeout,
             subject,
@@ -630,7 +630,7 @@ fn run_steps(
             let _env = SpawnScope::enter(
                 &env,
                 step_secret_slice,
-                &remote_env,
+                &templates,
                 preflight.output_json,
                 timeout,
             );
@@ -786,7 +786,7 @@ struct PlannedStep {
     env: BTreeMap<String, String>,
     /// The values that still name `{repo}` or `{project}` raw, so a remote
     /// placement expands them there instead of receiving a host path.
-    remote_env: Vec<(String, String)>,
+    templates: Vec<(String, String)>,
     label: String,
     timeout_ms: Option<u64>,
     subject: Option<String>,
@@ -1031,13 +1031,9 @@ fn execute_step(
                         .map(|(key, value)| (key.to_owned(), EnvOverride::Plain(value.to_owned()))),
                 );
             }
-            // The scope's raw placeholders are what a remote placement expands
-            // on the machine; a nested task step inherits them through it.
-            let remote_env = crate::runner::task_engine::spawn_remote_env();
             let plain = PlainCommand {
                 command: &command,
                 remote_command: remote_command.as_deref(),
-                remote_env: &remote_env,
                 cwd: &cwd,
                 env: overrides,
                 capture: preflight.output_json || helper,
@@ -2010,7 +2006,7 @@ run = ["cd {repo} && printf '%s\n' ready", { run = "cd {repo} && printf '%s\n' s
     fn sequence_step_env_keeps_host_paths_local_and_sends_places_remotely() {
         use crate::runner::execute::api::build_execution_preflight;
         use crate::runner::execute::selection::{resolve_task_selection, SelectionResolution};
-        use crate::runner::task_engine::{remote_env_for_tests, PlainCommand};
+        use crate::runner::task_engine::{remote_env_for_tests, PlainCommand, SpawnScope};
         use effigy_cli::TaskInvocation;
         use effigy_managed::StepEnvAccumulator;
 
@@ -2074,10 +2070,11 @@ run = [{ run = "printf '%s\n' seeded", env = { DATA_DIR = "{repo}/data", ROOT = 
             forms.remote
         );
 
+        // The step's scope carries its raw placeholders beside its local values.
+        let _scope = SpawnScope::enter(&forms.local, None, &forms.remote, false, None);
         let spec = PlainCommand {
             command: "printf '%s\n' seeded",
             remote_command: None,
-            remote_env: &forms.remote,
             cwd: &root,
             env: Vec::new(),
             capture: true,
@@ -2120,7 +2117,7 @@ run = [{ run = "printf '%s\n' seeded", env = { DATA_DIR = "{repo}/data", ROOT = 
         use crate::runner::execute::api::build_execution_preflight;
         use crate::runner::execute::selection::{resolve_task_selection, SelectionResolution};
         use crate::runner::task_engine::{
-            remote_env_for_tests, spawn_plain_env, spawn_remote_env, PlainCommand, SpawnScope,
+            remote_env_for_tests, spawn_plain_env, PlainCommand, SpawnScope,
         };
         use effigy_cli::TaskInvocation;
         use effigy_managed::StepEnvAccumulator;
@@ -2189,20 +2186,10 @@ run = [{ task = "build", env = { DATA_DIR = "{repo}/data", ROOT = "{project}" } 
             Some(format!("{host}/data").as_str()),
             "the nested run still delivers this host's checkout path locally"
         );
-        let remote_env = spawn_remote_env();
-        assert_eq!(
-            remote_env
-                .iter()
-                .find(|(key, _)| key == "DATA_DIR")
-                .map(|(_, value)| value.as_str()),
-            Some("{repo}/data")
-        );
-
         // The nested task's own placement reads those raw values from the scope.
         let spec = PlainCommand {
             command: "printf '%s\n' built",
             remote_command: None,
-            remote_env: &remote_env,
             cwd: &root,
             env: Vec::new(),
             capture: true,
@@ -2222,15 +2209,16 @@ run = [{ task = "build", env = { DATA_DIR = "{repo}/data", ROOT = "{project}" } 
         assert!(!script.contains(&host), "{script}");
         drop(nested);
 
-        // A step of the nested run that sets the key to a plain value drops the
+        // A step of the nested run that sets the key to a plain value replaces the
         // inherited placeholder, so the machine never gets a stale expansion.
         let shadowed =
             std::collections::BTreeMap::from([("DATA_DIR".to_owned(), format!("{host}/shadow"))]);
         let _nested_step = SpawnScope::enter(&shadowed, None, &[], false, None);
-        assert!(
-            spawn_remote_env().iter().all(|(key, _)| key != "DATA_DIR"),
-            "{:?}",
-            spawn_remote_env()
+        let (shadow_env, _) = remote_env_for_tests(&root, &spec, true);
+        assert_eq!(
+            shadow_env.get("DATA_DIR").map(String::as_str),
+            Some(format!("{host}/shadow").as_str()),
+            "{shadow_env:?}"
         );
         drop(_nested_step);
         drop(scope);

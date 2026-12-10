@@ -1366,7 +1366,9 @@ fn workload_environment(spec: &WorkloadSpec) -> Result<BTreeMap<OsString, EnvVal
         }
         let value = match value {
             EnvOverride::Remove => unreachable!(),
-            EnvOverride::Plain(value) => EnvValue::Plain(OsString::from(value)),
+            EnvOverride::Plain(value) | EnvOverride::Template { local: value, .. } => {
+                EnvValue::Plain(OsString::from(value))
+            }
             EnvOverride::Secret(value) if value.is_empty() => EnvValue::Plain(OsString::new()),
             EnvOverride::Secret(value) => EnvValue::Secret(
                 SecretValue::new(value.clone().into_bytes())
