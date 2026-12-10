@@ -45,12 +45,17 @@ struct MatrixProxy {
 
 impl MatrixProxy {
     fn bind(root: &Path) -> Self {
-        let script = root.join("matrix-docker-proxy.py");
+        let script = root.join("matrix-docker-proxy.pl");
         let report = root.join("matrix-proxy.address");
         let output = root.join("matrix-proxy.log");
         fs::write(&script, PROXY).expect("private Docker proxy script");
         let log = fs::File::create(&output).expect("proxy log");
-        let mut command = Command::new("python3");
+        // perl is native on macOS and Linux, so the name set here is what `ps`
+        // reports; a Python shim on macOS would re-exec and drop it.
+        let mut command = Command::new("perl");
+        // A container runtime's publisher presents itself as docker-proxy, and
+        // the host listener inventory classifies it by that name.
+        std::os::unix::process::CommandExt::arg0(&mut command, "docker-proxy");
         command
             .arg(&script)
             .arg(&report)
@@ -81,24 +86,23 @@ impl MatrixProxy {
     }
 }
 
-const PROXY: &str = r#"import os,pathlib,socket,sys
-server=socket.socket()
-server.bind(('127.0.0.1',0))
-server.listen()
-report=pathlib.Path(sys.argv[1])
-report.with_suffix('.pid').write_text(str(os.getpid()))
-pending=report.with_suffix('.next')
-pending.write_text('127.0.0.1:'+str(server.getsockname()[1]))
-pending.replace(report)
-while True:
- connection,_=server.accept()
- with connection:
-  connection.settimeout(1)
-  try:
-   connection.recv(4096)
-   connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nmatrix proxy')
-  except OSError:
-   pass
+const PROXY: &str = r#"use IO::Socket::INET;
+my $report = $ARGV[0];
+(my $base = $report) =~ s/\.[^.\/]*$//;
+my $server = IO::Socket::INET->new(LocalAddr => '127.0.0.1:0', Listen => 16, ReuseAddr => 1) or die "listen: $!";
+open(my $pid_file, '>', "$base.pid") or die "pid: $!";
+print $pid_file $$;
+close $pid_file;
+open(my $next, '>', "$base.next") or die "next: $!";
+print $next '127.0.0.1:' . $server->sockport;
+close $next;
+rename("$base.next", $report) or die "publish: $!";
+while (my $connection = $server->accept) {
+  my $request = '';
+  eval { local $SIG{ALRM} = sub { die "timeout\n" }; alarm 1; $connection->recv($request, 4096); alarm 0; 1 };
+  print $connection "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nmatrix proxy";
+  close $connection;
+}
 "#;
 
 struct Case<'a> {

@@ -122,6 +122,75 @@ mod tests {
         drop(listener);
     }
 
+    /// A real loopback listener started under `argv0` with `marker` among its
+    /// arguments, the way a process presents its own name. It listens until the
+    /// test drops it.
+    struct NamedListener {
+        child: std::process::Child,
+        port: u16,
+    }
+
+    impl NamedListener {
+        fn start(argv0: &str, marker: &str) -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::os::unix::process::CommandExt;
+            // perl is a native binary on macOS and Linux. A Python shim on macOS
+            // re-executes the real interpreter, which drops the name set here.
+            let script = "use IO::Socket::INET;\n\
+                $| = 1;\n\
+                my $s = IO::Socket::INET->new(LocalAddr => '127.0.0.1:0', Listen => 5, ReuseAddr => 1) or die \"listen: $!\";\n\
+                print $s->sockport, \"\\n\";\n\
+                sleep 60;";
+            let mut child = std::process::Command::new("perl")
+                .arg0(argv0)
+                .arg("-e")
+                .arg(script)
+                .arg(marker)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("start a loopback listener");
+            let stdout = child.stdout.take().expect("listener stdout");
+            let mut line = String::new();
+            BufReader::new(stdout)
+                .read_line(&mut line)
+                .expect("the listener reports its port");
+            let port = line.trim().parse().expect("a port number");
+            Self { child, port }
+        }
+    }
+
+    impl Drop for NamedListener {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// A host process whose command line carries a runtime word is still a
+    /// foreign listener, so the pre-up gate refuses its port (effigy#1277).
+    #[test]
+    fn a_foreign_listener_with_a_runtime_word_in_its_arguments_still_conflicts() {
+        let listener = NamedListener::start("python3", "/work/docker-project/server.py");
+        let holder = port_holder(listener.port).expect("the inventory names the listener");
+        assert!(!holder.is_runtime_managed(), "{holder:?}");
+        let conflict =
+            pinned_host_port_conflict("web", &[format!("{}:80", listener.port)], &BTreeSet::new());
+        assert!(conflict.is_some(), "a foreign listener is refused");
+    }
+
+    /// A listener the runtime owns presents itself as `docker-proxy`, the name a
+    /// real publisher has, and is left to Compose's own bind failure.
+    #[test]
+    fn a_runtime_proxy_on_the_pinned_port_is_left_to_compose() {
+        let listener = NamedListener::start("docker-proxy", "matrix");
+        let holder = port_holder(listener.port).expect("the inventory names the listener");
+        assert!(holder.is_runtime_managed(), "{holder:?}");
+        assert_eq!(
+            pinned_host_port_conflict("web", &[format!("{}:80", listener.port)], &BTreeSet::new(),),
+            None
+        );
+    }
+
     /// A derived or explicit host port reaches this gate as `host:container`
     /// (the same shape as a pin), so a foreign holder is caught before `up`
     /// (effigy#1277).

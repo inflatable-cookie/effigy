@@ -118,30 +118,54 @@ fn process_command_line(pid: u32) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
-/// Whether a listener's command belongs to the container runtime or its
-/// virtual machine, not to an ordinary host process. Matched by the same
-/// markers the gateway uses for its host-listener validation.
+/// Executables that are the container runtime's own listeners: a port
+/// publisher, a runtime daemon, or a virtual machine's network stack. Matched
+/// by the executable's exact name, never by a path or argument that happens to
+/// contain one of these words.
+const RUNTIME_EXECUTABLES: &[&str] = &[
+    "colima",
+    "limactl",
+    "docker",
+    "docker-proxy",
+    "com.docker.backend",
+    "vpnkit",
+    "containerd",
+    "rootlesskit",
+    "slirp4netns",
+    "gvproxy",
+    "qemu-system-aarch64",
+    "qemu-system-x86_64",
+    "podman",
+    "orb",
+];
+
+/// The state directories a Lima VM keeps its port forwarder's control socket
+/// under. A plain `ssh` listener is the runtime's only when it names one.
+const LIMA_STATE_DIRECTORIES: &[&str] = &["/.colima/_lima/", "/.lima/"];
+
+/// Whether a listener's full command line belongs to the container runtime or
+/// its virtual machine, rather than to an ordinary host process.
+///
+/// The executable decides: the first word of the command line, reduced to its
+/// file name. OpenSSH rewrites its own title to `ssh: <control path> [mux]`, so
+/// a trailing colon is part of the name, not of the executable. A Lima VM's
+/// port forwarder is an `ssh` whose control socket lives in that VM's state
+/// directory; any other `ssh` is an ordinary forward.
 pub fn listener_command_looks_runtime_managed(command: &str) -> bool {
-    let lowered = command.to_ascii_lowercase();
-    [
-        "colima",
-        "limactl",
-        "docker",
-        "docker-proxy",
-        "containerd",
-        "rootlesskit",
-        "slirp4netns",
-        "gvproxy",
-        "vpnkit",
-        "qemu",
-        "lima",
-        "podman",
-        "orb",
-        ".colima/_lima/",
-        "ssh.sock",
-    ]
-    .iter()
-    .any(|marker| lowered.contains(marker))
+    let first = command.split_whitespace().next().unwrap_or_default();
+    let executable = first
+        .rsplit('/')
+        .next()
+        .unwrap_or(first)
+        .trim_end_matches(':')
+        .to_ascii_lowercase();
+    if RUNTIME_EXECUTABLES.contains(&executable.as_str()) {
+        return true;
+    }
+    executable == "ssh"
+        && LIMA_STATE_DIRECTORIES
+            .iter()
+            .any(|directory| command.contains(directory))
 }
 
 #[cfg(test)]
@@ -167,18 +191,49 @@ mod tests {
         assert!(!holder.is_runtime_managed(), "{holder:?}");
     }
 
-    /// A container runtime's listener is recognised by its command line; an
-    /// ordinary host app is not.
+    /// A runtime listener is recognised by its executable: the publisher, the
+    /// daemon or the VM's network stack, under its own name.
     #[test]
-    fn runtime_listeners_are_recognised_and_host_apps_are_not() {
+    fn runtime_executables_are_recognised_by_their_name() {
         assert!(listener_command_looks_runtime_managed(
-            "python3 /tmp/work/matrix-docker-proxy.py /tmp/work/address"
+            "/usr/local/bin/docker-proxy -host-ip 127.0.0.1 -host-port 8080"
         ));
         assert!(listener_command_looks_runtime_managed(
             "/Applications/Docker.app/Contents/MacOS/com.docker.backend"
         ));
+        assert!(listener_command_looks_runtime_managed("limactl"));
         assert!(!listener_command_looks_runtime_managed(
             "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        ));
+    }
+
+    /// A marker word in a path or an argument does not make a process the
+    /// runtime's. Only the executable decides.
+    #[test]
+    fn a_runtime_word_in_an_argument_does_not_make_a_host_listener_runtime_owned() {
+        assert!(!listener_command_looks_runtime_managed(
+            "python3 /work/docker-project/server.py"
+        ));
+        assert!(!listener_command_looks_runtime_managed(
+            "node /work/orbit/server.js"
+        ));
+        assert!(!listener_command_looks_runtime_managed(
+            "python3 /tmp/work/matrix-docker-proxy.py /tmp/work/address"
+        ));
+        assert!(!listener_command_looks_runtime_managed(
+            "/usr/bin/ssh -N -L 49178:127.0.0.1:80 user@lima.example"
+        ));
+    }
+
+    /// A Lima VM's forwarder is an `ssh` whose control socket sits in that VM's
+    /// state directory, and OpenSSH's mux title keeps that path.
+    #[test]
+    fn a_lima_vm_forwarder_is_runtime_owned_and_a_plain_ssh_forward_is_not() {
+        assert!(listener_command_looks_runtime_managed(
+            "ssh: /Users/tom/.colima/_lima/colima-effigy/ssh.sock [mux]"
+        ));
+        assert!(!listener_command_looks_runtime_managed(
+            "ssh: /tmp/mux [mux]"
         ));
     }
 
