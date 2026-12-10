@@ -205,6 +205,9 @@ pub(super) fn trusted_target(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn is_trusted_directory(directory: &Path, uid: u32, gid: u32, mode: u32) -> bool {
+    // `directory` only feeds the macOS-only exception below; keep it live on
+    // every target so the Linux lint gate sees no unused parameter.
+    let _ = directory;
     if uid != 0 || mode & 0o002 != 0 {
         return false;
     }
@@ -265,6 +268,15 @@ mod tests {
         assert!(!is_trusted_directory(strict, 0, 0, 0o777));
         assert!(!is_trusted_directory(strict, 501, 0, 0o755));
         assert!(!is_trusted_directory(strict, 0, 20, 0o775));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn trusted_directory_predicate_rejects_the_macos_exception_shape() {
+        // The `gid == 1` allowance is macOS-only: elsewhere the strict rule
+        // applies to `/private/var/run` like any other directory.
+        let system_run = Path::new("/private/var/run");
+        assert!(!is_trusted_directory(system_run, 0, 1, 0o775));
     }
 
     #[cfg(target_os = "macos")]
