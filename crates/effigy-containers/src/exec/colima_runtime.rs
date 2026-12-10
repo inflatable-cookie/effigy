@@ -661,7 +661,55 @@ pub fn release_colima_virtiofs_references_after_teardown(
         return;
     };
     for warning in colima.release_virtiofs_references_after_teardown(&policy.profile, repo_root) {
-        eprintln!("{warning}");
+        eprintln!(
+            "{}",
+            reword_colima_virtiofs_teardown_warning(&warning, &policy.profile)
+        );
+    }
+}
+
+fn reword_colima_virtiofs_teardown_warning(warning: &str, profile: &str) -> String {
+    const RESTART_HINT: &str = ". Run `colima restart ";
+    let Some((details, _)) = warning.rsplit_once(RESTART_HINT) else {
+        return warning.to_owned();
+    };
+
+    format!(
+        "{details}. The stack stopped cleanly; only residual VirtioFS handles remain in the shared Colima VM. Any restart of profile `{profile}` is for the operator to consider, and only after confirming no other stacks are active on the shared profile."
+    )
+}
+
+#[cfg(test)]
+mod virtiofs_warning_tests {
+    use super::reword_colima_virtiofs_teardown_warning;
+
+    #[test]
+    fn colima_virtiofs_warning_routes_restart_to_operator_after_clean_teardown() {
+        let warning = reword_colima_virtiofs_teardown_warning(
+            "[warn] Colima profile `dev` still has 5 open VirtioFS handles under `/work` after teardown (Virtualization PID 42). Paths include `/work`, `/work/runtime`. Run `colima restart dev` to release them.",
+            "dev",
+        );
+
+        assert!(warning.contains("5 open VirtioFS handles"), "{warning}");
+        assert!(warning.contains("Virtualization PID 42"), "{warning}");
+        assert!(
+            warning.contains("Paths include `/work`, `/work/runtime`"),
+            "{warning}"
+        );
+        assert!(warning.contains("stack stopped cleanly"), "{warning}");
+        assert!(
+            warning.contains("only residual VirtioFS handles remain in the shared Colima VM"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("for the operator to consider"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("no other stacks are active on the shared profile"),
+            "{warning}"
+        );
+        assert!(!warning.contains("colima restart"), "{warning}");
     }
 }
 
