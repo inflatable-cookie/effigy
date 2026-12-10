@@ -259,12 +259,11 @@ it cannot combine with `--json`. Contract:
 
 **Documentation navigation** — v0.15 removed `effigy docs context`; use
 `docs/README.md` as the docs index and `rg` for exact text. `effigy docs check`
-is unchanged. The `[docs_policy.graph]` profile was retired in v0.16: delete
-the table if a manifest still carries it.
+is unchanged. The `[docs_policy.graph]` and `[docs_policy.sources]` profiles were
+retired in v0.16: delete those tables if a manifest still carries them.
 
 **Config shapes** — `[tasks]`, `[systems]`, `[containers]`, `[bootstrap]`,
-`[release]`, `[bundle]`, `[secrets]`, `[deploy]`, and the optional
-`[docs_policy.sources]` cross-repository declaration.
+`[release]`, `[bundle]`, `[secrets]`, and `[deploy]`.
 Details: `references/config-shapes.md`.
 
 **Program fallbacks** — `[programs.<name>]` is user-config only

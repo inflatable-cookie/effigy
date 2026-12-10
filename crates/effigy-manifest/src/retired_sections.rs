@@ -56,6 +56,10 @@ pub(crate) const RETIRED_SCAN_SECTIONS: &[(&str, &str)] = &[
 /// The code-graph table v0.15 removed from `[catalog]`.
 pub(crate) const RETIRED_CATALOG_KEY: &str = "graph";
 
+/// The cross-repository sharing table under `[docs_policy]` that v0.16
+/// removed. Only the removed `docs context` retrieval read it.
+pub(crate) const RETIRED_DOCS_POLICY_KEY: &str = "sources";
+
 /// Drop the retired sections `root` still declares and record one statement
 /// per section. The value is the composed manifest, so a section coming from a
 /// bundle or an include is ignored the same way.
@@ -89,6 +93,14 @@ pub(crate) fn strip(root: &mut Value) -> RetiredConfigDeclaration {
             root.insert("scan".to_owned(), other);
         }
         None => {}
+    }
+
+    if let Some(Value::Table(docs_policy)) = root.get_mut("docs_policy") {
+        if docs_policy.remove(RETIRED_DOCS_POLICY_KEY).is_some() {
+            declaration.record(
+                "`[docs_policy.sources]` is ignored; the cross-repository docs profile was removed in v0.16 and nothing reads it: delete the table",
+            );
+        }
     }
 
     if root.remove("demos").is_some() {
@@ -182,6 +194,12 @@ mod tests {
                 "distribution",
                 "[distribution.package]\nname = \"my-tool\"\n\n[distribution.preflight]\ndocs-task = \"qa:docs\"",
                 &["`[distribution]` is ignored", "`[release]`", "contract 054"][..],
+                None,
+            ),
+            (
+                "docs_policy sources",
+                "[docs_policy.indexes.topic]\nfile = \"docs/README.md\"\ndir = \"docs\"\n\n[docs_policy.sources]\nshare = true\nfront_doors = [\"README.md\"]",
+                &["`[docs_policy.sources]` is ignored", "v0.16", "delete the table"][..],
                 None,
             ),
             (

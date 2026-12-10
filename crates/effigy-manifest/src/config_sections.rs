@@ -34,10 +34,8 @@ pub use container::{
     ManifestWorkspaceConfig, ManifestWorkspaceContainerRef,
 };
 pub use contracts::ManifestContractsConfig;
-pub use docs_policy::load_committed_docs_policy_sources;
 pub use docs_policy::{
     ManifestDocsPolicyConfig, ManifestDocsPolicyIndexConfig, ManifestDocsPolicyNextActionConfig,
-    ManifestDocsPolicySourcesConfig,
 };
 pub use release::{
     ManifestReleaseArtifactConfig, ManifestReleaseConfig, ManifestReleaseGateConfig,

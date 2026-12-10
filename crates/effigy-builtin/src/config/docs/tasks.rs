@@ -146,17 +146,6 @@ fn manifest_section(profile: ConfigDocProfile) -> Vec<&'static str> {
     lines
 }
 
-pub(super) fn docs_policy_sources_lines() -> Vec<&'static str> {
-    vec![
-        "[docs_policy.sources]",
-        "# Opt this repository in to cross-repository docs routing from a portfolio.",
-        "share = false",
-        "front_doors = [\"docs/README.md\", \"AGENTS.md\"]",
-        "skill_roots = [\".agents/skills\"]",
-        "",
-    ]
-}
-
 pub(super) fn package_manager_lines(profile: ConfigDocProfile) -> Vec<&'static str> {
     vec![
         "[package_manager]",

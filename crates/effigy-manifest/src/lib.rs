@@ -19,7 +19,6 @@ pub mod execution_binding;
 mod loaded_catalog;
 mod manifest_section;
 mod platform;
-pub mod portfolio;
 mod qa_groups;
 mod retired_bootstrap;
 mod retired_config;
@@ -41,7 +40,6 @@ pub use platform::ManifestTaskPlatform;
 /// one line of human context, not documentation: the guide and the task's own
 /// `--help` carry the detail.
 pub const TASK_DESCRIPTION_MAX_CHARS: usize = 200;
-pub use portfolio::{load_portfolio, Portfolio, PORTFOLIO_FILE};
 
 pub use bundles::{
     bundle_update_notes, catalog_source_roots, hold_selected_sources, inspect_bundle_source,
@@ -59,9 +57,9 @@ pub use composition::{
     ManifestCompositionOverride, ManifestCompositionValueSource,
 };
 pub use config_sections::{
-    load_committed_docs_policy_sources, secret_env_name, ManifestBootstrapConfig,
-    ManifestBundleBase, ManifestBundleConfig, ManifestCatalogSourceConfig, ManifestContainerConfig,
-    ManifestContainerDataConfig, ManifestContainerDnsConfig, ManifestContainerDnsDomainDefaults,
+    secret_env_name, ManifestBootstrapConfig, ManifestBundleBase, ManifestBundleConfig,
+    ManifestCatalogSourceConfig, ManifestContainerConfig, ManifestContainerDataConfig,
+    ManifestContainerDnsConfig, ManifestContainerDnsDomainDefaults,
     ManifestContainerDnsRouteConfig, ManifestContainerDriver, ManifestContainerExecAliasConfig,
     ManifestContainerExecAliasTableConfig, ManifestContainerFsEventsConfig,
     ManifestContainerFsEventsMode, ManifestContainerFsEventsTable, ManifestContainerHostConfig,
@@ -70,15 +68,14 @@ pub use config_sections::{
     ManifestContainerSecretDelivery, ManifestContainerSecretsConfig,
     ManifestContainerServiceConfig, ManifestContainerShutdownMode, ManifestContainerStartup,
     ManifestContainersConfig, ManifestContractsConfig, ManifestDataConfig,
-    ManifestDataTargetConfig, ManifestDocsPolicyConfig, ManifestDocsPolicySourcesConfig,
-    ManifestEnvSchemaConfig, ManifestInlineWorkspaceContainerConfig, ManifestIsolationAdoption,
-    ManifestIsolationConfig, ManifestJsPackageManager, ManifestPackageManagerConfig,
-    ManifestPinnedSourceConfig, ManifestReleaseConfig, ManifestScanConfig, ManifestSecretKeyConfig,
-    ManifestSecretTarget, ManifestSecretsBackend, ManifestSecretsConfig,
-    ManifestSecretsExternalConfig, ManifestSecretsVaultConfig, ManifestSourceUpdate,
-    ManifestSystemConfig, ManifestSystemMount, ManifestSystemMountSpec, ManifestSystemMountTable,
-    ManifestSystemsConfig, ManifestTaskDefaultsConfig, ManifestWorkspaceConfig,
-    ManifestWorkspaceContainerRef,
+    ManifestDataTargetConfig, ManifestDocsPolicyConfig, ManifestEnvSchemaConfig,
+    ManifestInlineWorkspaceContainerConfig, ManifestIsolationAdoption, ManifestIsolationConfig,
+    ManifestJsPackageManager, ManifestPackageManagerConfig, ManifestPinnedSourceConfig,
+    ManifestReleaseConfig, ManifestScanConfig, ManifestSecretKeyConfig, ManifestSecretTarget,
+    ManifestSecretsBackend, ManifestSecretsConfig, ManifestSecretsExternalConfig,
+    ManifestSecretsVaultConfig, ManifestSourceUpdate, ManifestSystemConfig, ManifestSystemMount,
+    ManifestSystemMountSpec, ManifestSystemMountTable, ManifestSystemsConfig,
+    ManifestTaskDefaultsConfig, ManifestWorkspaceConfig, ManifestWorkspaceContainerRef,
 };
 pub use execution_binding::{
     resolve_task_execution_binding, resolve_task_execution_binding_from_parts,

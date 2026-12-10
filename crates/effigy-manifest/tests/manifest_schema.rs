@@ -130,11 +130,6 @@ index = "docs/README.md"
 heading = "Next"
 allowlist_file = "docs/allow.txt"
 
-[docs_policy.sources]
-share = true
-front_doors = ["README.md"]
-skill_roots = [".agents/skills"]
-
 [task_defaults]
 run_in = "either"
 
@@ -292,8 +287,6 @@ fn the_schema_refuses_what_the_loader_refuses() {
         "[scan.god_files]\nthreshold = 500",
         "[scan.duplicate_blocks]\nthreshold = 20",
         "[docs_policy.next-actions.a]\nindex = \"docs/README.md\"\nheading = \"Next\"\nallowlist_file = \"docs/allow.txt\"",
-        "[docs_policy.sources]\nfront-doors = [\"README.md\"]",
-        "[docs_policy.sources]\nskill-roots = [\".agents/skills\"]",
         "[docs_policy.next_actions.a]\nindex = \"docs/README.md\"\nheading = \"Next\"\nallowlist-file = \"docs/allow.txt\"",
         "[containers.web]\nunknown = 1",
         "[systems.dev]\nmounts = [{ source = \"x\", unknown = 1 }]",

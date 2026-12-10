@@ -120,7 +120,7 @@ At `docs_policy`.
 | `graph` | any value | Retired. Retired in v0.16 (delivery D1): the repository-defined documentation graph. Accepted only so an older manifest still loads; nothing reads it and validation names it once so the owner can delete the table. Default `false`. |
 | `indexes` | table of table ([DocsPolicyIndexConfig](#docspolicyindexconfig)) |  |
 | `next_actions` | table of table ([DocsPolicyNextActionConfig](#docspolicynextactionconfig)) |  |
-| `sources` | table ([DocsPolicySourcesConfig](#docspolicysourcesconfig)) |  |
+| `sources` | any value | Retired. Removed in v0.16. Loads and is ignored. |
 
 ## EnvSchemaConfig
 
@@ -440,18 +440,6 @@ At `docs_policy.next_actions.<name>`.
 | `allowlist_file` (required) | string |  |
 | `heading` (required) | string |  |
 | `index` (required) | string |  |
-
-## DocsPolicySourcesConfig
-
-At `docs_policy.sources`.
-
-Repository-owned cross-repository sharing declaration (`[docs_policy.sources]`).
-
-| Key | Value | Notes |
-| --- | --- | --- |
-| `front_doors` | list of string | Repository-relative files an agent should read first. |
-| `share` | boolean | Opt in to cross-repository routing. Absent or `false` is `not-shared`. Default `false`. |
-| `skill_roots` | list of string | Repository-relative directories holding agent skills. |
 
 ## IncludeDirective
 

@@ -15,8 +15,6 @@ fn run_manifest_task_builtin_config_schema_prints_canonical_template() {
             "[manifest]",
             "minimum_effigy_version = \"0.6.2\"",
             "include = [",
-            "[docs_policy.sources]",
-            "front_doors = [\"docs/README.md\", \"AGENTS.md\"]",
             "[containers]",
             "[containers.web]",
             "compose_file = \"infra/dev/docker-compose.yml\"",

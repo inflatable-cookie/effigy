@@ -12,7 +12,9 @@ use super::{
 use crate::config_sections::*;
 use crate::manifest_section::{ManifestIncludeDirective, ManifestSectionConfig};
 use crate::qa_groups::{ManifestQaCoverageGapTable, ManifestQaMemberTable};
-use crate::retired_sections::{RETIRED_CATALOG_KEY, RETIRED_SCAN_SECTIONS};
+use crate::retired_sections::{
+    RETIRED_CATALOG_KEY, RETIRED_DOCS_POLICY_KEY, RETIRED_SCAN_SECTIONS,
+};
 use crate::test_config::{ManifestTestRunnerOverrideTable, ManifestTestSuiteTable};
 use crate::*;
 
@@ -150,7 +152,6 @@ fn closed_tables_accept_exactly_the_keys_the_parser_accepts() {
         "ManifestDocsPolicyConfig" => ManifestDocsPolicyConfig,
         "ManifestDocsPolicyIndexConfig" => ManifestDocsPolicyIndexConfig,
         "ManifestDocsPolicyNextActionConfig" => ManifestDocsPolicyNextActionConfig,
-        "ManifestDocsPolicySourcesConfig" => ManifestDocsPolicySourcesConfig,
         "ManifestDuplicateBlocksConfig" => ManifestDuplicateBlocksConfig,
         "ManifestEnvSchemaConfig" => ManifestEnvSchemaConfig,
         "ManifestGodFilesConfig" => ManifestGodFilesConfig,
@@ -211,6 +212,7 @@ fn closed_tables_accept_exactly_the_keys_the_parser_accepts() {
     let added = BTreeMap::from([
         ("<root>", root_extras),
         ("ManifestCatalog", keys(&[RETIRED_CATALOG_KEY])),
+        ("ManifestDocsPolicyConfig", keys(&[RETIRED_DOCS_POLICY_KEY])),
         (
             "ManifestScanConfig",
             RETIRED_SCAN_SECTIONS
