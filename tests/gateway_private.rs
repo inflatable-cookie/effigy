@@ -585,6 +585,7 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
             bind: "127.0.0.1:0",
             readiness_timeout_secs: 20,
             never_ready: false,
+            readiness_delay_ms: None,
         });
     }
 
@@ -1168,6 +1169,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         bind: &fixed_address.to_string(),
         readiness_timeout_secs: 5,
         never_ready: false,
+        readiness_delay_ms: None,
     });
     let collision = run_container_cli(
         primary_checkout,
@@ -1229,6 +1231,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         bind: "127.0.0.1:0",
         readiness_timeout_secs: 1,
         never_ready: true,
+        readiness_delay_ms: None,
     });
     let delayed = run_container_cli_with_env(
         primary_checkout,
@@ -1335,6 +1338,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         bind: "127.0.0.1:0",
         readiness_timeout_secs: 10,
         never_ready: false,
+        readiness_delay_ms: None,
     });
     let claimed = run_container_cli(
         primary_checkout,
@@ -1365,6 +1369,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         bind: "127.0.0.1:0",
         readiness_timeout_secs: 10,
         never_ready: false,
+        readiness_delay_ms: None,
     });
     let unknown_record = primary_checkout
         .join(".effigy/runtime/host-processes/web")
@@ -1863,6 +1868,11 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
             bind: "127.0.0.1:0",
             readiness_timeout_secs: 20,
             never_ready: false,
+            // This proof asserts the effective Host on the readiness
+            // request, which is logged for every request; it does not
+            // assert a refused first probe, so the child answers at once
+            // instead of spending its delay floor on every startup.
+            readiness_delay_ms: Some(0),
         });
     }
     let shared_checkout = &worktrees[2];
@@ -1878,6 +1888,7 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
         bind: "127.0.0.1:0",
         readiness_timeout_secs: 20,
         never_ready: false,
+        readiness_delay_ms: Some(0),
     });
     let shared_manifest = fs::read_to_string(shared_checkout.join("effigy.toml"))
         .expect("read shared-identity manifest");
@@ -1903,6 +1914,7 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
             bind: "127.0.0.1:0",
             readiness_timeout_secs: 20,
             never_ready: false,
+            readiness_delay_ms: Some(0),
         });
         if name == "stack" {
             let path = worktrees[index].join("effigy.toml");
@@ -2425,6 +2437,7 @@ fn fresh_linked_hybrid_dev_prepares_scope_before_policy() {
             bind: "127.0.0.1:0",
             readiness_timeout_secs: 20,
             never_ready: false,
+            readiness_delay_ms: None,
         });
     }
     let manifest = linked.join("effigy.toml");
@@ -2558,7 +2571,14 @@ fn managed_listener_fixture_child() {
     let readiness_delay = if never_ready {
         Duration::from_secs(60 * 60)
     } else {
-        effigy_test_support::load_scaled_guard(Duration::from_millis(1500))
+        // A fixture may opt out with FIXTURE_READINESS_DELAY_MS=0 when its
+        // proof does not assert the refused first probe; the 1500ms floor
+        // exists for proofs that do (effigy#1290).
+        let floor_ms = std::env::var("FIXTURE_READINESS_DELAY_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(1500);
+        effigy_test_support::load_scaled_guard(Duration::from_millis(floor_ms))
             .min(Duration::from_secs(5))
     };
     let ready_at = Instant::now() + readiness_delay;
@@ -2744,6 +2764,7 @@ fn managed_host_readiness_terminal_failure_names_the_reserved_port() {
         bind: &bind,
         readiness_timeout_secs: 1,
         never_ready: true,
+        readiness_delay_ms: None,
     });
     // This proof observes one terminal generation, without a restart racing teardown.
     let manifest = checkout.join("effigy.toml");
@@ -3154,19 +3175,26 @@ if [ "${1-}" = --context ]; then shift 2; fi
 if [ "${1-}" = container ] && [ "${2-}" = inspect ]; then shift 2; set -- inspect "$@"; fi
 if [ "${1-}" = ps ]; then
   [ -f "${FAKE_OWNED_ACTIVE-}" ] || exit 0
-  python3 - "$FAKE_OWNED_CONTAINER" <<'PYOWNED'
-import json,sys
-r=json.loads(sys.argv[1]); p=r['Config']['Labels']
-print(r['Name'].lstrip('/')+'\tUp 1 minute\t\t'+p['com.docker.compose.project']+'\t'+p['com.effigy.checkout']+'\t'+p['com.docker.compose.service']+'\tFalse')
-PYOWNED
+  # Shell field extraction, not a Python heredoc: these branches answer
+  # Effigy's polling reads, and an interpreter start per read dominated the
+  # scoped-listener proof's wall time (effigy#1290). The proof JSON is
+  # fixture-written on one line with each key present exactly once.
+  json_field() { printf '%s' "$FAKE_OWNED_CONTAINER" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
+  owned_name=$(json_field Name)
+  owned_project=$(json_field com.docker.compose.project)
+  owned_checkout=$(json_field com.effigy.checkout)
+  owned_service=$(json_field com.docker.compose.service)
+  [ -n "$owned_project" ] || exit 1
+  printf '%s\tUp 1 minute\t\t%s\t%s\t%s\tFalse\n' "${owned_name#/}" "$owned_project" "$owned_checkout" "$owned_service"
 elif [ "${1-}" = inspect ]; then
   [ -f "${FAKE_OWNED_ACTIVE-}" ] || exit 1
-  python3 - "$FAKE_OWNED_CONTAINER" "${2-}" <<'PYOWNED'
-import json,sys
-r=json.loads(sys.argv[1])
-if sys.argv[2] not in [r['Id'],r['Name'].lstrip('/')]: sys.exit(1)
-print(json.dumps([r]))
-PYOWNED
+  json_field() { printf '%s' "$FAKE_OWNED_CONTAINER" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
+  owned_id=$(json_field Id)
+  owned_name=$(json_field Name)
+  owned_name=${owned_name#/}
+  [ -n "$owned_id" ] || exit 1
+  [ "${2-}" = "$owned_id" ] || [ "${2-}" = "$owned_name" ] || exit 1
+  printf '[%s]\n' "$FAKE_OWNED_CONTAINER"
 elif [ "${1-}" = exec ]; then
   shift
   while [ "$#" -gt 0 ]; do
@@ -3269,6 +3297,9 @@ struct ListenerFixtureManifest<'a> {
     bind: &'a str,
     readiness_timeout_secs: u64,
     never_ready: bool,
+    /// Overrides the fixture child's refused-first-probe delay floor.
+    /// `Some(0)` when the proof asserts nothing about a refused probe.
+    readiness_delay_ms: Option<u64>,
 }
 
 fn write_listener_fixture_manifest(fixture: ListenerFixtureManifest<'_>) {
@@ -3282,6 +3313,7 @@ fn write_listener_fixture_manifest(fixture: ListenerFixtureManifest<'_>) {
         bind,
         readiness_timeout_secs,
         never_ready,
+        readiness_delay_ms,
     } = fixture;
     let consumer_run = "printf 'internal=%s public=%s generation=%s\\n' \"$EFFIGY_MANAGED_HOST_APP_INTERNAL_URL\" \"$EFFIGY_MANAGED_HOST_APP_PUBLIC_URL\" \"$EFFIGY_MANAGED_HOST_APP_GENERATION\"; exec sleep 60";
     let app_run =
@@ -3291,8 +3323,11 @@ fn write_listener_fixture_manifest(fixture: ListenerFixtureManifest<'_>) {
     } else {
         ""
     };
+    let readiness_delay_env = readiness_delay_ms
+        .map(|ms| format!("FIXTURE_READINESS_DELAY_MS = \"{ms}\"\n"))
+        .unwrap_or_default();
     let fixture_env = format!(
-        "FIXTURE_READINESS_REFUSED_FILE = {}\n{never_ready_env}",
+        "FIXTURE_READINESS_REFUSED_FILE = {}\n{never_ready_env}{readiness_delay_env}",
         toml_quote(&control_dir.join("readiness-refused").display().to_string()),
     );
     let manifest = format!(
@@ -7885,30 +7920,49 @@ project_from_filters() {
 if [ "${1-}" = ps ]; then
   requested=$(project_from_filters "$@")
   if [ -n "${MATRIX_EXEC:-}" ]; then
-    python3 "$MATRIX_ADAPTER" ps "$@"
+    perl "$MATRIX_ADAPTER" ps "$@"
     exit $?
   fi
   if [ -n "$requested" ] && [ -f "$state/active-$requested" ]; then
     case "$*" in
-        *"--format {{.ID}}"*) python3 - "$state" "$requested" <<'LABELS'
-import sys,json,pathlib
-state=pathlib.Path(sys.argv[1]);project=sys.argv[2]
-for row in (state/('ps-'+project+'.txt')).read_text().splitlines():
- name=row.split('\t')[0]
- proof=json.loads((state/('inspect-'+name+'.json')).read_text())[0]
- print(proof['Id'])
+        *"--format {{.ID}}"*) perl - "$state" "$requested" <<'LABELS'
+use JSON::PP;
+my ($state,$project)=@ARGV;
+open my $fh,'<',"$state/ps-$project.txt" or exit 1;
+my @lines=<$fh>;
+close $fh;
+for my $line (@lines){
+ my ($name)=split(/\t/,$line,-1);
+ open my $pf,'<',"$state/inspect-$name.json" or exit 1;
+ my $proof=do{local $/; JSON::PP->new->decode(<$pf>)}->[0];
+ print $proof->{Id},"\n";
+}
 LABELS
           ;;
-        *"{{.ID}}"*) python3 - "$state" "$requested" "$*" <<'LABELS'
-import sys,json,pathlib
-state=pathlib.Path(sys.argv[1]);project=sys.argv[2];args=sys.argv[3]
-service=next((a.rsplit('=',1)[1] for a in args.split() if a.startswith('label=com.docker.compose.service=')),None)
-for row in (state/('ps-'+project+'.txt')).read_text().splitlines():
- name,status,ports,project,wd,svc,oneoff=row.split('\t')
- if service and service!=svc: continue
- proof=json.loads((state/('inspect-'+name+'.json')).read_text())[0];labels=proof['Config']['Labels'];ident=proof['Id']
- values=[ident,status,labels.get('com.docker.compose.oneoff',''),labels.get('com.docker.compose.project.working_dir',''),labels.get('com.effigy.checkout',''),labels.get('com.effigy.scope','')] if '{{.Status}}' in args else [ident,project,labels.get('com.docker.compose.project.working_dir',''),labels.get('com.effigy.checkout',''),labels.get('com.effigy.scope','')]
- print('\t'.join(values))
+        *"{{.ID}}"*) perl - "$state" "$requested" "$*" <<'LABELS'
+use JSON::PP;
+my ($state,$project,$args)=@ARGV;
+my $service;
+for my $a (split(/ /,$args)){
+ $service=$1 if $a =~ /^label=com\.docker\.compose\.service=(.*)\z/;
+}
+open my $fh,'<',"$state/ps-$project.txt" or exit 1;
+my @lines=<$fh>;
+close $fh;
+for my $line (@lines){
+ chomp $line;
+ my ($name,$status,$ports,$rowproject,$wd,$svc,$oneoff)=split(/\t/,$line,-1);
+ next if $service && $service ne $svc;
+ open my $pf,'<',"$state/inspect-$name.json" or exit 1;
+ my $proof=do{local $/; JSON::PP->new->decode(<$pf>)}->[0];
+ close $pf;
+ my $labels=$proof->{Config}{Labels};
+ my $ident=$proof->{Id};
+ my @values=index($args,'{{.Status}}')>=0
+  ? ($ident,$status,$labels->{'com.docker.compose.oneoff'} // '',$labels->{'com.docker.compose.project.working_dir'} // '',$labels->{'com.effigy.checkout'} // '',$labels->{'com.effigy.scope'} // '')
+  : ($ident,$rowproject,$labels->{'com.docker.compose.project.working_dir'} // '',$labels->{'com.effigy.checkout'} // '',$labels->{'com.effigy.scope'} // '');
+ print join("\t",@values),"\n";
+}
 LABELS
           ;;
         *) cat "$state/ps-$requested.txt" ;;
@@ -7916,7 +7970,7 @@ LABELS
   fi
   exit 0
 elif [ "${1-}" = inspect ]; then
-  if [ -n "${MATRIX_EXEC:-}" ]; then python3 "$MATRIX_ADAPTER" inspect "$@"; exit $?; fi
+  if [ -n "${MATRIX_EXEC:-}" ]; then perl "$MATRIX_ADAPTER" inspect "$@"; exit $?; fi
   [ -f "$state/inspect-${2-}.json" ] && cat "$state/inspect-${2-}.json"
   exit 0
 elif [ "${1-}" = exec ]; then
@@ -7928,7 +7982,7 @@ elif [ "${1-}" = exec ]; then
       *) break ;;
     esac
   done
-  if [ -n "${MATRIX_EXEC:-}" ]; then python3 "$MATRIX_ADAPTER" exec "$@"; exit $?; fi
+  if [ -n "${MATRIX_EXEC:-}" ]; then perl "$MATRIX_ADAPTER" exec "$@"; exit $?; fi
   [ "${1-}" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ] || exit 96
   if [ -n "${FAKE_GUEST_ADAPTER:-}" ]; then exec python3 "$FAKE_GUEST_ADAPTER" "$@"; fi
   exit 0
@@ -7954,7 +8008,7 @@ elif [ "${1-}" = compose ]; then
       if [ -n "${MATRIX_EXEC:-}" ]; then rm -f "$state/missing-$project" "$state/stopped-$project"; fi
       ;;
     down)
-      if [ -n "${MATRIX_EXEC:-}" ]; then python3 "$MATRIX_ADAPTER" down "$project"; else rm -f "$state/active-$project"; fi
+      if [ -n "${MATRIX_EXEC:-}" ]; then perl "$MATRIX_ADAPTER" down "$project"; else rm -f "$state/active-$project"; fi
       ;;
     ps) printf '[]\n' ;;
     exec)
@@ -7968,7 +8022,7 @@ elif [ "${1-}" = compose ]; then
       args="$*"
       if [ -n "${MATRIX_EXEC:-}" ]; then
         case "$args" in
-          *".pgid"*) python3 "$MATRIX_ADAPTER" payload "$@"; exit $? ;;
+          *".pgid"*) perl "$MATRIX_ADAPTER" payload "$@"; exit $? ;;
         esac
       fi
       case "$args" in
