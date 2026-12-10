@@ -42,6 +42,7 @@ mod kernel_run;
 mod listener;
 mod listener_wait;
 mod supervision;
+mod temp;
 
 use configuration::*;
 pub(in crate::runner) use configuration::{validate_host_process_preflight, write_private_json};
@@ -149,6 +150,10 @@ struct HostProcessRuntimeSpec {
     /// The state home this run's checkout journal was opened under.
     #[serde(default)]
     state_home: PathBuf,
+    /// The temp directory this generation's child sees as `TMPDIR`, owned by
+    /// its supervisor (effigy#1276). Empty for a spec that predates it.
+    #[serde(default)]
+    temp_dir: PathBuf,
     #[serde(skip)]
     output: Option<effigy_kernel::custody::CanonicalOutput>,
     #[serde(skip)]
@@ -3210,6 +3215,82 @@ while True:
         assert!(message.contains("service.postgres.prot"), "{message}");
     }
 
+    /// A detached host process's child sees a temp directory its supervisor
+    /// owns, not the one of the command that started it (effigy#1276). That
+    /// directory outlives the start, serves a restart's new generation, and
+    /// goes when the process stops.
+    #[test]
+    fn detached_host_process_owns_a_temp_dir_until_it_stops() {
+        let fixture = fixture();
+        let out = fixture.checkout.join("temp-dir.txt");
+        let mut app = host_process(
+            "app",
+            "printf '%s\\n' \"$TMPDIR\" > \"$HOST_PROCESS_ENV_OUT\"; exec /bin/sleep 60",
+            HostProcessRestart::Never,
+        );
+        app.env = vec![("HOST_PROCESS_ENV_OUT".to_owned(), out.display().to_string())];
+        let policy = policy(&fixture.checkout, vec![app]);
+        let owned_root = super::temp::root(
+            &super::configuration::host_process_dir_for_policy(&fixture.checkout, &policy),
+            "app",
+        );
+        let recorded = || {
+            fs::read_to_string(&out)
+                .ok()
+                .filter(|text| text.ends_with('\n'))
+                .map(|text| PathBuf::from(text.trim()))
+        };
+
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            .expect("the host process starts");
+        // The start returns here, as `dev:hybrid` does once its listeners are
+        // ready. The directory stays for the process it started.
+        wait_until("the child to record its temp directory", || {
+            recorded().is_some()
+        });
+        let first = recorded().expect("the first generation's temp directory");
+        assert!(
+            first.starts_with(&owned_root),
+            "{first:?} under {owned_root:?}"
+        );
+        assert_ne!(
+            first,
+            std::env::temp_dir(),
+            "the spawner's directory is not inherited"
+        );
+        assert!(first.is_dir(), "the temp directory outlives the start");
+        fs::write(first.join("probe"), b"ok").expect("the temp directory is writable");
+
+        // A restart is a new generation with its own directory, and the
+        // replaced generation's directory goes with its supervisor.
+        fs::remove_file(&out).expect("clear the first record");
+        super::kernel_run::restart_host_processes_for_container(
+            &fixture.checkout,
+            &policy,
+            &["app".to_owned()],
+        )
+        .expect("the host process restarts");
+        wait_until("the restarted child to record its temp directory", || {
+            recorded().is_some()
+        });
+        let second = recorded().expect("the restarted temp directory");
+        assert!(
+            second.is_dir(),
+            "the restarted generation has a temp directory"
+        );
+        fs::write(second.join("probe"), b"ok").expect("the restarted directory is writable");
+        wait_until("the replaced generation's temp directory to go", || {
+            !first.exists()
+        });
+
+        let report =
+            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
+        assert!(report.complete(), "{report:?}");
+        wait_until("the stopped process's temp directory to go", || {
+            !second.exists()
+        });
+    }
+
     fn runtime_spec(env: &[(&str, &str)]) -> HostProcessRuntimeSpec {
         HostProcessRuntimeSpec {
             run_id: None,
@@ -3239,6 +3320,7 @@ while True:
             shutdown_grace_secs: 1,
             checkout: None,
             state_home: PathBuf::from("/home"),
+            temp_dir: PathBuf::new(),
             output: None,
         }
     }

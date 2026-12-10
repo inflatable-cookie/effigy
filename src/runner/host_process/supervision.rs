@@ -51,6 +51,24 @@ pub(in crate::runner) fn supervise(mut session: EngineSession) -> Result<(), Run
             "the host-process spec is unsupported or invalid",
         ));
     }
+    // This generation's temp directory exists before any child starts, and it
+    // goes when this supervisor ends (effigy#1276). A child with a missing
+    // `TMPDIR` fails in its toolchain, so an unusable directory refuses here.
+    let _temp = if spec.temp_dir.as_os_str().is_empty() {
+        None
+    } else {
+        temp::ensure(&spec.temp_dir).map_err(|error| {
+            refuse(
+                &session,
+                Category::Unavailable,
+                format!(
+                    "its temp directory `{}` cannot be created ({error})",
+                    spec.temp_dir.display()
+                ),
+            )
+        })?;
+        Some(temp::Owned::new(spec.temp_dir.clone()))
+    };
     let Some(checkout) = spec.checkout else {
         return Err(refuse(
             &session,
@@ -589,6 +607,7 @@ impl HostEnvironment {
         }
         // Workloads inherit no session vault access (effigy#338, K12).
         let values = crate::runner::secret_session::workload_ambient_environment()
+            .chain(temp::env(&spec.temp_dir))
             .chain(
                 spec.env
                     .iter()
