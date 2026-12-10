@@ -52,9 +52,6 @@ pub(in crate::runner) fn run_standard_task(
     run_key: Option<&RunKey>,
     tree: Option<super::super::sequence_run::ResolvedSteps>,
 ) -> Result<String, RunnerError> {
-    if selection.task.cache.is_some() {
-        return Err(retired_task_cache_error(&preflight.selector.task_name));
-    }
     let target = TaskTarget::for_selection(
         &preflight.resolved.resolved_root,
         &preflight.selector.task_name,
@@ -298,14 +295,6 @@ pub(in crate::runner::execute) fn checked_host_binding(
     Ok(matches!(
         binding.binding(),
         ContainerExecutionBinding::None | ContainerExecutionBinding::Host
-    ))
-}
-
-fn retired_task_cache_error(task_name: &str) -> RunnerError {
-    RunnerError::task_invocation(format!(
-        "task `{task_name}` declares `cache`, which was removed in v0.15: Effigy no longer skips \
-         tasks from a fingerprint. Delete the `cache` table and let the tool's own cache \
-         (cargo, turbo, vite) decide; the retired `.effigy/cache/task-cache-v1.json` can be deleted"
     ))
 }
 

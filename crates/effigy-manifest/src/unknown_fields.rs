@@ -28,7 +28,6 @@ const TASK_FIELDS: &[&str] = &[
     "ready_message",
     "concurrent",
     "profiles",
-    "cache",
     "scratch",
 ];
 // Task tables also support inline task and run-step shorthand.
@@ -164,6 +163,7 @@ mod tests {
             ("retry_delay_ms", "100"),
             ("fail_fast", "true"),
             ("draft", "'old'"),
+            ("cache", "{ enabled = true }"),
         ] {
             let input = format!("[tasks.build]\nrun = 'true'\n{field} = {value}\n");
             let error = toml::from_str::<crate::TaskManifest>(&input)

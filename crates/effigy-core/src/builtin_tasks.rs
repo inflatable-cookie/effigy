@@ -133,7 +133,7 @@ pub const BUILTIN_COMMAND_NAMES: &[BuiltinCommandName] = &[
     // these names, and a retirement must not start running the built-in over
     // the repository's own task.
     retired_shadowable("demo", true),
-    shadowable("distribution", Some("Validate distribution metadata, glibc floors, and release packaging surfaces"), 11, false, None, None),
+    retired_shadowable("distribution", false),
     shadowable("bundle", Some("Inspect and sync bundle sources"), 1, true, None, Some(HelpTopic::Bundle)),
     shadowable("changelog", Some("Inspect and extract changelog release notes"), 2, true, None, Some(HelpTopic::Changelog)),
     shadowable("fmt", None, usize::MAX, true, Some("fmt-rust"), Some(HelpTopic::Fmt)),
@@ -145,7 +145,7 @@ pub const BUILTIN_COMMAND_NAMES: &[BuiltinCommandName] = &[
     shadowable("secrets", Some("Inspect and manage local secret and encrypted vault surfaces"), 18, true, None, Some(HelpTopic::Secrets)),
     shadowable("defer", Some("Run the configured `[defer]` fallback explicitly instead of relying on selector miss routing"), 6, true, None, Some(HelpTopic::Defer)),
     shadowable("exec", Some("Run typed shell and container execution surfaces"), 13, true, None, Some(HelpTopic::Exec)),
-    shadowable("state", Some("Plan, apply, and capture state stacks, and inspect, stage, or capture data artifacts"), 20, true, None, Some(HelpTopic::State)),
+    shadowable("state", Some("Inspect, stage, or capture data artifacts"), 20, true, None, Some(HelpTopic::State)),
     shadowable("workspace", Some("Run workspace command surfaces"), 23, true, None, Some(HelpTopic::Workspace)),
     shadowable("gateway", Some("Run internal gateway service surfaces"), 14, true, None, Some(HelpTopic::Gateway)),
     shadowable("service", Some("Run typed service command surfaces"), 19, true, None, Some(HelpTopic::Service)),

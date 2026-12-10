@@ -20,7 +20,6 @@ Built-in Tasks
 - deps : Inspect dependency state, manage machine-local links, and author committed Bun pins
 - help : Show general help (same as --help)
 - doctor : Built-in remedial health checks for environment, manifests, and task references
-- distribution : Validate distribution metadata, glibc floors, and release packaging surfaces
 - docs : Run documentation checks and related QA surfaces
 - exec : Run typed shell and container execution surfaces
 - gateway : Run internal gateway service surfaces
@@ -29,7 +28,7 @@ Built-in Tasks
 - scan : Run the built-in repository scanners `god-files` and `duplicate-blocks`
 - secrets : Inspect and manage local secret and encrypted vault surfaces
 - service : Run typed service command surfaces
-- state : Plan, apply, and capture state stacks, and inspect, stage, or capture data artifacts
+- state : Inspect, stage, or capture data artifacts
 - tasks : List effective catalogs and available tasks
 - test : Built-in test runner detection, supports <catalog>/test fallback, optional --plan
 - workspace : Run workspace command surfaces

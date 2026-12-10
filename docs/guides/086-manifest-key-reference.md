@@ -286,7 +286,6 @@ At `tasks.<name>`.
 | Key | Value | Notes |
 | --- | --- | --- |
 | `admission` | `"heavy"` |  |
-| `cache` | table ([TaskCache](#taskcache)) |  |
 | `concurrent` | list of table ([ManagedConcurrentEntry](#managedconcurrententry)) |  |
 | `container_lifecycle` | boolean |  |
 | `description` | string | One line of human context for a public selector, shown by `effigy tasks` and `effigy <task> --help`. |
@@ -604,17 +603,6 @@ At `systems.<name>`.
 | `user` | string |  |
 | `working_dir` | string |  |
 | `workspaces` | table of table ([WorkspaceConfig](#workspaceconfig)) |  |
-
-## TaskCache
-
-At `tasks.<name>.cache`.
-
-| Key | Value | Notes |
-| --- | --- | --- |
-| `enabled` | boolean | Default `false`. |
-| `env` | list of string |  |
-| `inputs` | list of string |  |
-| `outputs` | list of string |  |
 
 ## ManagedConcurrentEntry
 

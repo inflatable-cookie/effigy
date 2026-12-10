@@ -20,6 +20,27 @@ fn paths(artifacts: &[super::ManifestArtifact]) -> Vec<&str> {
     artifacts.iter().map(|artifact| artifact.path).collect()
 }
 
+/// The retired task `cache` surface stays out of the published schema: no
+/// `ManifestTaskCache` definition and no `cache` property on `ManifestTask`.
+#[test]
+fn the_manifest_schema_does_not_advertise_a_task_cache_field() {
+    let schema = project_manifest_schema();
+    let defs = schema["$defs"]
+        .as_object()
+        .expect("the schema has definitions");
+    assert!(
+        defs.get("ManifestTaskCache").is_none(),
+        "the schema must not publish a retired `ManifestTaskCache` definition"
+    );
+    let properties = schema["$defs"]["ManifestTask"]["properties"]
+        .as_object()
+        .expect("ManifestTask has properties");
+    assert!(
+        !properties.contains_key("cache"),
+        "the schema must not advertise `cache` as a supported task field"
+    );
+}
+
 #[test]
 fn committed_artifacts_match_the_serde_model() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -184,7 +205,6 @@ fn closed_tables_accept_exactly_the_keys_the_parser_accepts() {
         "ManifestSystemConfig" => ManifestSystemConfig,
         "ManifestSystemMountTable" => ManifestSystemMountTable,
         "ManifestTask" => ManifestTask,
-        "ManifestTaskCache" => ManifestTaskCache,
         "ManifestTaskDefaultsConfig" => ManifestTaskDefaultsConfig,
         "ManifestTestConfig" => ManifestTestConfig,
         "ManifestTestRunnerOverrideTable" => ManifestTestRunnerOverrideTable,
