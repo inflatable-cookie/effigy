@@ -359,6 +359,11 @@ observation.
   forward `TMPDIR` into a container; a container workload keeps the
   container's own tmp. Hybrid host processes of a managed session use that
   session run's scratch.
+- A container's detached `host_processes` never use a run's scratch, since they
+  outlive the command that started them. Each gets its own directory under the
+  environment's runtime directory, which stays for the life of the process and
+  is removed when `effigy container <env> down` stops it or a restart replaces
+  it.
 - A task can opt out with `scratch = false` in its `effigy.toml` entry
   (managed sessions included), and `EFFIGY_SCRATCH=0` (or `false`) opts out
   for one invocation.

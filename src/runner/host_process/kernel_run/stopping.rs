@@ -85,10 +85,12 @@ pub(super) fn stop_host_processes(
             Ok(Some(stop)) => {
                 if stop.state == HostStopState::Failed {
                     unsettled.insert(hp.name.clone());
+                } else {
+                    remove_temp_dirs(repo_root, policy, &hp.name);
                 }
                 report.processes.push(stop)
             }
-            Ok(None) => {}
+            Ok(None) => remove_temp_dirs(repo_root, policy, &hp.name),
             Err(error) => {
                 unsettled.insert(hp.name.clone());
                 report.processes.push(HostProcessStop {
@@ -123,6 +125,16 @@ pub(super) fn stop_host_processes(
         .extend(withdrawn.iter().map(describe_withdrawn_route));
     report.residue.extend(residue);
     report
+}
+
+/// Removes every temp directory one host process's generations left. A stop
+/// calls it only once that process's run is closed, so no child still uses
+/// them. The supervisor removes its own directory too, but a supervisor can end
+/// without reaching that point, so the environment's stop does not rely on it
+/// (effigy#1276).
+fn remove_temp_dirs(repo_root: &Path, policy: &EffectiveContainerPolicy, name: &str) {
+    let host_dir = host::host_process_dir_for_policy(repo_root, policy);
+    host::temp::remove_all(&host::temp::root(&host_dir, name));
 }
 
 fn describe_withdrawn_route(route: &DesiredRoute) -> String {

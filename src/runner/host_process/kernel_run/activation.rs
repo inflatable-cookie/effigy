@@ -555,6 +555,10 @@ impl host::HostActivation for KernelActivation<'_> {
             .dir
             .join(format!("{}.log", host::sanitize(&process.name)));
         let state_path = host_process_state_path(self.dir, &process.name);
+        // This generation's own temp directory (effigy#1276): the child's
+        // `TMPDIR` is never the spawner's, which a run may remove when it returns.
+        let temp_root = host::temp::root(self.dir, &process.name);
+        let temp_dir = temp_root.join(host::random_token()?);
         let spec = HostProcessRuntimeSpec {
             run_id: None,
             ansi_front: crate::runner::managed_color::initiating_ansi(),
@@ -585,6 +589,7 @@ impl host::HostActivation for KernelActivation<'_> {
             shutdown_grace_secs: process.shutdown_grace_secs,
             checkout: self.checkout,
             state_home: self.state_home.to_path_buf(),
+            temp_dir: temp_dir.clone(),
         };
         let payload = serde_json::to_vec(&spec)
             .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
@@ -592,6 +597,7 @@ impl host::HostActivation for KernelActivation<'_> {
         // a route for session access: its environment carries no vault
         // passphrase, and the processes it starts are workloads (effigy#338,
         // K12).
+        let temp_env = host::temp::env(&temp_dir);
         let environment: Vec<(OsString, OsString)> =
             crate::runner::secret_session::workload_ambient_environment()
                 .filter(|(key, _)| {
@@ -603,6 +609,11 @@ impl host::HostActivation for KernelActivation<'_> {
                         // become the lifetime of its supervisor or child.
                         && key != effigy_core::run_deadline::RUN_DEADLINE_ENV
                 })
+                // The supervisor, and so its child, starts with this
+                // generation's temp directory in place of whatever the
+                // spawner had (effigy#1276).
+                .filter(|(key, _)| !temp_env.iter().any(|(name, _)| name == key))
+                .chain(temp_env.clone())
                 .collect();
         // The replace step: settle the previous generation of this exact
         // process (from an earlier `up`) and start its successor. A restart
@@ -617,6 +628,12 @@ impl host::HostActivation for KernelActivation<'_> {
         let policy = self.policy;
         let replace = move || -> Result<effigy_kernel::supervise::SupervisorClient, RunnerError> {
             stop_resource_run(repo_root, policy, &resource, &process_name, "replace")?;
+            // The predecessor has settled, so its directory may be cleared.
+            host::temp::prepare(&temp_root, &temp_dir).map_err(|error| {
+                RunnerError::task_invocation(format!(
+                    "host process `{process_name}` cannot create its temp directory ({error})"
+                ))
+            })?;
             effigy_kernel::supervise::start_engine_at(
                 cx,
                 state_root,
