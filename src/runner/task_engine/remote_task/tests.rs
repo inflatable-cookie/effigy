@@ -1678,3 +1678,54 @@ fn remote_error_refuses_only_when_barge_selects_remote_and_returns_lease() {
         "local fallback returns None so the host suite runs locally"
     );
 }
+
+#[test]
+fn remote_task_scope_template_outranks_an_inherited_alias_the_command_carries() {
+    use crate::runner::task_engine::SpawnScope;
+    use std::collections::BTreeMap;
+
+    let root = Path::new("/repo");
+    // The step declared `DATA_DIR = "{repo}/data"` and the host expanded it locally.
+    let _scope = SpawnScope::enter(
+        &BTreeMap::from([("DATA_DIR".to_owned(), "/repo/data".to_owned())]),
+        None,
+        &[("DATA_DIR".to_owned(), "{repo}/data".to_owned())],
+        false,
+        None,
+    );
+    // The nested task's command also carries a host alias resolved from the
+    // caller's environment for the same key, and an unrelated inherited key.
+    let mut spec = command("printf built", root);
+    spec.env = vec![
+        (
+            "DATA_DIR".to_owned(),
+            EnvOverride::Plain("/resolved/alias".to_owned()),
+        ),
+        (
+            "OTHER".to_owned(),
+            EnvOverride::Plain("/resolved/other".to_owned()),
+        ),
+    ];
+
+    let with_places = remote_env_for_request(root, &spec, true).expect("env plan");
+    assert_eq!(
+        with_places.env.get("DATA_DIR").map(String::as_str),
+        Some("${BARGE_WORK_DIR}/data"),
+        "the step's placeholder must reach the machine, not the inherited alias"
+    );
+    assert_eq!(
+        with_places.env.get("OTHER").map(String::as_str),
+        Some("/resolved/other"),
+        "a key without a scope template keeps the command's value"
+    );
+
+    let fallback = remote_env_for_request(root, &spec, false).expect("fallback env plan");
+    assert!(
+        fallback
+            .deferred_shell_env
+            .contains(&("DATA_DIR".to_owned(), "{repo}/data".to_owned())),
+        "{:?}",
+        fallback.deferred_shell_env
+    );
+    assert!(!fallback.env.contains_key("DATA_DIR"), "{:?}", fallback.env);
+}

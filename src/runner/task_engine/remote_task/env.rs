@@ -115,6 +115,9 @@ fn contains_project_placeholder(value: &str) -> bool {
 ///
 /// A `Template` override travels as its raw `{repo}`/`{project}` value, so this
 /// host's checkout path never reaches the machine; a local spawn uses `local`.
+/// A scope template outranks any command override of the same key on a remote
+/// request, so an inherited value the command carries (a resolved host alias,
+/// say) cannot replace the placeholder the step declared.
 pub(super) fn remote_env_for_request(
     checkout: &Path,
     command: &PlainCommand<'_>,
@@ -127,9 +130,19 @@ pub(super) fn remote_env_for_request(
     let rel_cwd = relative_cwd(checkout, command.cwd)?;
     let remote_project_place = remote_project_root_place(rel_cwd.as_deref());
 
-    let scoped = spawn_env::entries()
-        .into_iter()
-        .chain(command.env.iter().cloned());
+    let scope = spawn_env::entries();
+    let templated: HashSet<String> = scope
+        .iter()
+        .filter(|(_, value)| matches!(value, EnvOverride::Template { .. }))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let scoped = scope.into_iter().chain(
+        command
+            .env
+            .iter()
+            .filter(|(key, _)| !templated.contains(key))
+            .cloned(),
+    );
     for (key, value) in scoped {
         if key == OXIDE_PLATFORM
             || crate::runner::secret_session::is_session_access_key(OsStr::new(&key))
