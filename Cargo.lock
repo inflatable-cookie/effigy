@@ -1029,6 +1029,7 @@ dependencies = [
  "vt100",
  "walkdir",
  "yaml_serde",
+ "zeroize",
 ]
 
 [[package]]

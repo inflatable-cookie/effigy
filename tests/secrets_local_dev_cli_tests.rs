@@ -2,12 +2,22 @@ use effigy_test_support::process::FixtureCommandExt;
 mod support;
 
 use std::fs;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use effigy_secrets::{
     local_dev_unlock_key_path, local_unlock_credential_path, seal_local_unlock_passphrase,
     LocalDevUnlockKey, SecretValue, VaultPlaintextPayload, VaultSecretRecord,
 };
+
+fn effigy_with_passphrase(root: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(args)
+        .current_dir(root)
+        .env("EFFIGY_TEST_SECRETS_PASSPHRASE", "vault-passphrase")
+        .stdin(Stdio::null())
+        .output_owned()
+        .expect("run Effigy")
+}
 
 #[test]
 fn dev_and_get_use_the_local_dev_key_and_other_tasks_still_need_a_passphrase() {
@@ -79,6 +89,189 @@ fn dev_key_alone_lets_doctor_report_what_it_can_read() {
         serde_json::json!(["api_token"])
     );
     assert!(!String::from_utf8_lossy(&doctor.stdout).contains("tok_local_dev"));
+}
+
+#[test]
+fn secrets_export_escapes_dollar_and_carriage_return_for_import_round_trip() {
+    let root = support::temp_workspace("effigy-secrets-cli", "export-round-trip");
+    let vault_path = write_fixture(&root, true);
+    let value = "literal$HOME\rafter";
+    let mut payload = effigy_secrets::storage::read_envelope(&vault_path)
+        .expect("read fixture vault")
+        .decrypt_with_passphrase("vault-passphrase")
+        .expect("decrypt fixture vault");
+    payload.records.insert(
+        "api_token".to_owned(),
+        VaultSecretRecord::new(SecretValue::new(value)),
+    );
+    let envelope = payload
+        .encrypt_with_passphrase("vault-passphrase")
+        .expect("encrypt test value");
+    fs::write(
+        &vault_path,
+        envelope.to_json_pretty().expect("serialize vault"),
+    )
+    .expect("write vault");
+
+    let output_path = ".effigy/runtime/secrets/export.env";
+    let export = effigy_with_passphrase(
+        &root,
+        &[
+            "secrets",
+            "export",
+            "--format",
+            "env",
+            "--output",
+            output_path,
+            "--yes",
+        ],
+    );
+    assert!(
+        export.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(output_path)).expect("read export"),
+        "API_TOKEN=\"literal\\$HOME\\rafter\"\n"
+    );
+
+    let import = effigy_with_passphrase(&root, &["secrets", "import", output_path]);
+    assert!(
+        import.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&import.stderr)
+    );
+    let imported = effigy_secrets::storage::read_envelope(&vault_path)
+        .expect("read imported vault")
+        .decrypt_with_passphrase("vault-passphrase")
+        .expect("decrypt imported vault");
+    assert_eq!(imported.records["api_token"].value.expose(), value);
+}
+
+#[test]
+#[cfg(unix)]
+fn secrets_export_refuses_symlinks_to_repo_root_env_and_other_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let env_root = support::temp_workspace("effigy-secrets-cli", "export-symlink-env");
+    write_fixture(&env_root, true);
+    let env_target = env_root.join(".env");
+    fs::write(&env_target, "keep=repo-env\n").expect("seed repo .env");
+    fs::set_permissions(&env_target, fs::Permissions::from_mode(0o644))
+        .expect("seed repo .env mode");
+    let env_output = env_root.join(".effigy/runtime/secrets/export.env");
+    fs::create_dir_all(env_output.parent().expect("output parent")).expect("create parent");
+    symlink(&env_target, &env_output).expect("link export path to repo .env");
+
+    let env_export = effigy_with_passphrase(
+        &env_root,
+        &[
+            "secrets",
+            "export",
+            "--format",
+            "env",
+            "--output",
+            ".effigy/runtime/secrets/export.env",
+            "--yes",
+        ],
+    );
+    let env_diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&env_export.stdout),
+        String::from_utf8_lossy(&env_export.stderr)
+    );
+    assert!(
+        !env_export.status.success(),
+        "export unexpectedly succeeded"
+    );
+    assert!(env_diagnostic.contains("refuses to write repo-root `.env`"));
+    assert_eq!(
+        fs::read_to_string(&env_target).expect("read repo .env"),
+        "keep=repo-env\n"
+    );
+    assert_eq!(
+        fs::metadata(&env_target)
+            .expect("inspect repo .env")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert!(fs::symlink_metadata(&env_output)
+        .expect("inspect output symlink")
+        .file_type()
+        .is_symlink());
+
+    let other_root = support::temp_workspace("effigy-secrets-cli", "export-symlink-other");
+    write_fixture(&other_root, true);
+    let other_target = other_root.join("untouched.env");
+    fs::write(&other_target, "keep=other\n").expect("seed other target");
+    fs::set_permissions(&other_target, fs::Permissions::from_mode(0o644))
+        .expect("seed other target mode");
+    let other_output = other_root.join(".effigy/runtime/secrets/export.env");
+    fs::create_dir_all(other_output.parent().expect("output parent")).expect("create parent");
+    symlink(&other_target, &other_output).expect("link export path to other file");
+
+    let other_export = effigy_with_passphrase(
+        &other_root,
+        &[
+            "secrets",
+            "export",
+            "--format",
+            "env",
+            "--output",
+            ".effigy/runtime/secrets/export.env",
+            "--yes",
+        ],
+    );
+    assert!(
+        !other_export.status.success(),
+        "export unexpectedly succeeded"
+    );
+    assert_eq!(
+        fs::read_to_string(&other_target).expect("read other target"),
+        "keep=other\n"
+    );
+    assert_eq!(
+        fs::metadata(&other_target)
+            .expect("inspect other target")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert!(fs::symlink_metadata(&other_output)
+        .expect("inspect output symlink")
+        .file_type()
+        .is_symlink());
+}
+
+#[test]
+fn secrets_export_refuses_lexically_normalized_repo_root_env() {
+    let root = support::temp_workspace("effigy-secrets-cli", "export-normalized-env");
+    write_fixture(&root, true);
+
+    let output = effigy_with_passphrase(
+        &root,
+        &[
+            "secrets",
+            "export",
+            "--format",
+            "env",
+            "--output",
+            "sub/../.env",
+            "--yes",
+        ],
+    );
+    let diagnostic = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "export unexpectedly succeeded");
+    assert!(diagnostic.contains("refuses to write repo-root `.env`"));
+    assert!(!root.join(".env").exists());
 }
 
 #[test]

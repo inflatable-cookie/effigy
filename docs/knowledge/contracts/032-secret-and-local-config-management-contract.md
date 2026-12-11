@@ -355,6 +355,14 @@ Injection rules:
   already exists, and secures the held descriptor rather than a later pathname
   lookup. On Unix, a reader that already holds the destination keeps its
   access: the writer neither revokes open descriptors nor publishes atomically
+- export normalizes `.` and `..` before refusing the repo-root `.env`, including
+  aliases that resolve to that file. On Unix, it opens the destination with
+  `O_NOFOLLOW`, so a pre-existing final-component symlink is refused without
+  changing its target
+- double-quoted export values encode carriage returns as `\r` and dollars as
+  `\$`. `effigy secrets import` decodes those escapes for a lossless
+  export/import round trip. The shared `effigy-env` parser only strips matching
+  quote marks: it preserves escape text and does not expand dollar expressions
 - never print secret values in JSON or text output
 
 ## Command Surface
