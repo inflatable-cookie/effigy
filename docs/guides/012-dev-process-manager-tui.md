@@ -44,7 +44,8 @@ effigy dev stop
   commands.
 - Without an interactive terminal, a run refuses with a non-zero exit before it
   starts or stops anything, and names `--headless` and `--detach`.
-  `effigy --plan dev` shows the managed plan and exits `0`.
+  `effigy --plan dev` shows the task plan, then the managed plan table, and
+  exits `0`.
 
 The interactive view keeps an outline around the tabs, leaves one blank row
 below them, and renders process output without a surrounding frame. The

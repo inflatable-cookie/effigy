@@ -66,9 +66,20 @@ pub(super) fn render_resolved_selector_plan(
     preflight: &ExecutionPreflight,
     selection: &effigy_manifest::TaskSelection<'_>,
 ) -> Result<String, RunnerError> {
-    if let Some(output) = managed::render_plan_text(preflight, selection)? {
-        return Ok(output);
+    let generic = render_generic_selector_plan(preflight, selection)?;
+    // A managed task keeps its task plan, with the same `Selector:` and
+    // `Command:` lines, and adds the managed process table after it. JSON
+    // stays the task plan payload.
+    match managed::render_plan_text(preflight, selection)? {
+        Some(table) => Ok(format!("{}\n\n{table}", generic.trim_end())),
+        None => Ok(generic),
     }
+}
+
+fn render_generic_selector_plan(
+    preflight: &ExecutionPreflight,
+    selection: &effigy_manifest::TaskSelection<'_>,
+) -> Result<String, RunnerError> {
     let runtime = plan_runtime_target(preflight, selection)?;
     // Mirrors execution: a run-less task bound to a named container opens that
     // workspace's shell instead of running a command.

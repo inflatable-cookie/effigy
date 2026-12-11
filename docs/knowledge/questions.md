@@ -933,7 +933,8 @@ Tom ruled that a managed task run (such as `effigy dev`) without an interactive
 terminal, `--headless` or `--detach` exits non-zero before it starts or stops any
 environment, and its message names both flags. It used to print the plan and
 exit `0`, which scripts and agents read as a started session. Text `--plan`
-now shows the managed plan that the fallback printed, and still exits `0`; JSON
-`--plan` keeps `effigy.task.plan.v1`. `EFFIGY_MANAGED_TUI=0` without a flag
+keeps the task plan, with its `Selector:` and `Command:` lines, and appends the
+managed plan table that the fallback printed; it still exits `0`. JSON `--plan`
+keeps `effigy.task.plan.v1`. `EFFIGY_MANAGED_TUI=0` without a flag
 refuses too, since the mode is what decides. A forced `EFFIGY_MANAGED_TUI=1|true`
 refuses as well when there is no terminal: only a terminal can host the TUI.
