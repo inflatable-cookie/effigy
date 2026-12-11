@@ -16,6 +16,8 @@ use effigy_secrets::{
 use effigy_ui::steps::{self, ProgressSource, Step};
 use serde::Serialize;
 use serde_json::Value;
+use std::path::Component;
+use zeroize::Zeroizing;
 
 use crate::runner::command_context::resolve_active_repo_root;
 use crate::runner::manifest::{load_task_manifest, TASK_MANIFEST_FILE};
@@ -661,22 +663,29 @@ fn run_secrets_get(
     require_declared_key(secrets, name)?;
     let vault_path = resolve_shared_vault_path(repo_root, Some(secrets))?;
     let payload = read_vault_payload_for_disclosure(&vault_path)?;
-    let value = payload
-        .records
-        .get(name)
-        .ok_or_else(|| RunnerError::task_invocation(format!("secret `{name}` is not stored")))?
-        .value
-        .expose()
-        .to_owned();
+    let value = Zeroizing::new(
+        payload
+            .records
+            .get(name)
+            .ok_or_else(|| RunnerError::task_invocation(format!("secret `{name}` is not stored")))?
+            .value
+            .expose()
+            .to_owned(),
+    );
     let json = secrets_result(
         secrets_payload(repo_root, Some(secrets), Vec::new(), Vec::new()),
         GetFields {
             action: "get",
             name: name.to_owned(),
-            value: value.clone(),
+            value: value.as_str(),
         },
     );
-    render_command_result(output_json, true, json, value)
+    let text = if output_json {
+        String::new()
+    } else {
+        value.to_string()
+    };
+    render_command_result(output_json, true, json, text)
 }
 
 fn run_secrets_unset(
@@ -732,7 +741,7 @@ fn run_secrets_export(
         match payload.records.get(name) {
             Some(record) => exported.push((
                 effigy_manifest::secret_env_name(name),
-                record.value.expose().to_owned(),
+                Zeroizing::new(record.value.expose().to_owned()),
             )),
             None if key.required => missing_required.push(name.clone()),
             None => {}
@@ -764,7 +773,8 @@ fn validate_export_destination(repo_root: &Path, output: &Path) -> Result<(), Ru
         ));
     }
     let output_path = resolve_export_output_path(repo_root, output);
-    if output_path == repo_root.join(".env") {
+    let protected_env_path = canonicalize_export_path(&repo_root.join(".env"));
+    if canonicalize_export_path(&output_path) == protected_env_path {
         return Err(RunnerError::task_invocation(
             "`effigy secrets export` refuses to write repo-root `.env`; choose a runtime-only path such as `.effigy/runtime/secrets/local.env`",
         ));
@@ -773,14 +783,62 @@ fn validate_export_destination(repo_root: &Path, output: &Path) -> Result<(), Ru
 }
 
 fn resolve_export_output_path(repo_root: &Path, output: &Path) -> PathBuf {
-    if output.is_absolute() {
+    let path = if output.is_absolute() {
         output.to_path_buf()
     } else {
         repo_root.join(output)
-    }
+    };
+    normalize_export_path(&path)
 }
 
-fn write_env_export_file(path: &Path, entries: &[(String, String)]) -> Result<(), RunnerError> {
+fn normalize_export_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.file_name().is_some() {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn canonicalize_export_path(path: &Path) -> PathBuf {
+    let normalized = normalize_export_path(path);
+    let mut ancestor = normalized.as_path();
+    let mut missing_components = Vec::new();
+    let canonical_ancestor = loop {
+        match fs::canonicalize(ancestor) {
+            Ok(canonical) => break canonical,
+            Err(_) => {
+                let Some(file_name) = ancestor.file_name() else {
+                    return normalized;
+                };
+                missing_components.push(file_name.to_owned());
+                let Some(parent) = ancestor.parent() else {
+                    return normalized;
+                };
+                ancestor = parent;
+            }
+        }
+    };
+    let mut canonical = canonical_ancestor;
+    for component in missing_components.iter().rev() {
+        canonical.push(component);
+    }
+    normalize_export_path(&canonical)
+}
+
+fn write_env_export_file(
+    path: &Path,
+    entries: &[(String, Zeroizing<String>)],
+) -> Result<(), RunnerError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             RunnerError::task_invocation(format!(
@@ -789,7 +847,7 @@ fn write_env_export_file(path: &Path, entries: &[(String, String)]) -> Result<()
             ))
         })?;
     }
-    let mut rendered = String::new();
+    let mut rendered = Zeroizing::new(String::new());
     for (key, value) in entries {
         rendered.push_str(key);
         rendered.push('=');
@@ -938,6 +996,7 @@ fn write_env_export_file_inner(path: &Path, bytes: &[u8]) -> Result<(), RunnerEr
         .truncate(true)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|error| {
             RunnerError::task_invocation(format!(
@@ -995,18 +1054,68 @@ fn write_env_export_file_inner(path: &Path, bytes: &[u8]) -> Result<(), RunnerEr
     })
 }
 
-fn dotenv_quote(value: &str) -> String {
+fn dotenv_quote(value: &str) -> Zeroizing<String> {
     if value
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '@'))
     {
-        return value.to_owned();
+        return Zeroizing::new(value.to_owned());
     }
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('\n', "\\n")
-        .replace('"', "\\\"");
-    format!("\"{escaped}\"")
+    let mut escaped = Zeroizing::new(String::with_capacity(
+        value.len().saturating_mul(2).saturating_add(2),
+    ));
+    for character in value.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '"' => escaped.push_str("\\\""),
+            '$' => escaped.push_str("\\$"),
+            other => escaped.push(other),
+        }
+    }
+    let mut quoted = Zeroizing::new(String::with_capacity(escaped.len() + 2));
+    quoted.push('"');
+    quoted.push_str(&escaped);
+    quoted.push('"');
+    quoted
+}
+
+#[cfg(test)]
+mod export_destination_tests {
+    use super::*;
+
+    #[test]
+    fn export_destination_normalizes_dot_and_parent_components() {
+        let root = tempfile::tempdir().expect("repo root");
+        let output = Path::new("sub/../.env");
+
+        assert_eq!(
+            resolve_export_output_path(root.path(), output),
+            root.path().join(".env")
+        );
+        assert!(validate_export_destination(root.path(), output)
+            .expect_err("normalized repo-root .env must be refused")
+            .to_string()
+            .contains("refuses to write repo-root `.env`"));
+    }
+
+    #[test]
+    fn dotenv_quote_round_trips_shell_sensitive_dollar_and_carriage_return() {
+        let value = "before$HOME\rafter";
+        let quoted = dotenv_quote(value);
+
+        assert_eq!(quoted.as_str(), "\"before\\$HOME\\rafter\"");
+        assert_eq!(parse_dotenv_import_value(&quoted), value);
+
+        // effigy-env strips quotes but preserves the escape characters and
+        // never expands variables; secrets import owns escape decoding.
+        let parsed =
+            effigy_env::dotenv::parse_dotenv_entries(&format!("TOKEN={}\n", quoted.as_str()));
+        assert_eq!(parsed["TOKEN"], r"before\$HOME\rafter");
+        let unescaped = effigy_env::dotenv::parse_dotenv_entries("TOKEN=\"$HOME\"\n");
+        assert_eq!(unescaped["TOKEN"], "$HOME");
+    }
 }
 
 fn render_export_result(
@@ -1155,10 +1264,10 @@ struct ChangePassphraseFields {
 }
 
 #[derive(Serialize)]
-struct GetFields {
+struct GetFields<'a> {
     action: &'static str,
     name: String,
-    value: String,
+    value: &'a str,
 }
 
 #[derive(Serialize)]

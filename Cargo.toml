@@ -145,6 +145,7 @@ sha2 = "0.11"
 toml = "1"
 toml_edit = "0.25.21"
 time = { version = "0.3", default-features = false, features = ["formatting", "macros", "parsing", "std"] }
+zeroize = "1"
 ratatui = "0.30"
 crossterm = "0.29"
 nix = { version = "0.32", default-features = false, features = ["process", "signal"] }

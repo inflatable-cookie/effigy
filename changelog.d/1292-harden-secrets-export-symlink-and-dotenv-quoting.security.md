@@ -1,0 +1,1 @@
+`effigy secrets export` now rejects normalized and symlink aliases of repo-root `.env`, refuses destination symlinks, safely quotes carriage returns and dollar signs, and zeroizes temporary plaintext buffers; stale advisory ignores were removed.

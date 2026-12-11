@@ -27,19 +27,7 @@ feature-depth = 1
 [advisories]
 # Reviewed exceptions are unmaintained-only advisories that reach Effigy
 # transitively and have no safe upgrade today. Re-check on each dependency bump.
-ignore = [
-    # rustls-pemfile is archived; reached via the rustls / rustls-native-certs
-    # stack used by the gateway's TLS. PEM parsing now lives in rustls-pki-types,
-    # but our transitive graph still pulls the wrapper. No vuln. Reviewed 2026-06-10.
-    { id = "RUSTSEC-2025-0134", reason = "reviewed 2026-06-10: unmaintained-only; transitive via rustls stack; no safe upgrade yet" },
-    # proc-macro-error2 was unmaintained; the crate left the graph with the
-    # thiserror 2 stack, so its ignore is removed instead of kept as an unused
-    # exception. Reviewed 2026-11-19.
-    # smartstring is unmaintained; Rhai uses it internally and currently offers
-    # no feature or release that removes it. No vulnerability. Re-checked
-    # 2026-11-23: still in the graph via the rhai runtime, so the ignore stays.
-    { id = "RUSTSEC-2026-0249", reason = "reviewed 2026-11-23: unmaintained-only; transitive via Rhai runtime; no safe upgrade yet" },
-]
+ignore = []
 
 [licenses]
 # OSI-permissive licenses present in the current dependency tree, plus MPL-2.0
