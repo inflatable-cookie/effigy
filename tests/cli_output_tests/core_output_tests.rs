@@ -151,13 +151,18 @@ fn capped_plain_host_task_writes_footer_after_foreground_settlement() {
         .arg(&root)
         .arg("probe")
         .env("NO_COLOR", "1")
+        // The checkout path in the header can consume the cap by itself.
+        .env("EFFIGY_INTERNAL_SUPPRESS_HEADER", "1")
         .env("EFFIGY_OUTPUT_CAP_BYTES", "1024")
         .output_owned()
         .expect("run capped task");
 
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"workload\n");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("output complete"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("output complete"),
+        "{output:?}"
+    );
 }
 
 #[cfg(unix)]
@@ -188,6 +193,7 @@ fn capped_plain_host_task_omits_footer_when_a_descendant_escapes_custody() {
         .arg(&root)
         .arg("probe")
         .env("NO_COLOR", "1")
+        .env("EFFIGY_INTERNAL_SUPPRESS_HEADER", "1")
         .env("EFFIGY_OUTPUT_CAP_BYTES", "1024")
         .spawn_owned()
         .expect("spawn capped task");
@@ -226,5 +232,6 @@ fn capped_plain_host_task_omits_footer_when_a_descendant_escapes_custody() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(pid.is_some(), "fixture did not record its descendant pid");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("output_truncated"));
     assert!(!String::from_utf8_lossy(&output.stderr).contains("output complete"));
 }

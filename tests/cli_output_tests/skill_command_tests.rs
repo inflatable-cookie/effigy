@@ -1114,16 +1114,18 @@ fn run_skill_with_home(cwd: &Path, home: &Path, args: &[&str]) -> Output {
 
 fn run_skill_with_stdio(cwd: &Path, home: Option<&Path>, args: &[&str], stdin: &[u8]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(args).current_dir(cwd).env("NO_COLOR", "1");
     if let Some(home) = home {
         command.env("HOME", home);
     }
+    run_skill_stdio_command(&mut command, stdin)
+}
+
+fn run_skill_stdio_command(command: &mut Command, stdin: &[u8]) -> Output {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = command.spawn_owned().expect("spawn skill command");
     child
         .stdin
@@ -1417,10 +1419,16 @@ fn skill_stdio_passthrough_suppresses_scratch_retention_warning() {
     let source = source.to_str().expect("utf8 source");
 
     for selector in ["raw-exit", "raw-nested-exit"] {
-        let output = run_skill_with_stdio(
-            &consumer,
-            Some(&home),
-            &[
+        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        command
+            .current_dir(&consumer)
+            .env("HOME", &home)
+            .env("NO_COLOR", "1")
+            // Explicit TMPDIR tells Effigy to leave scratch management to its
+            // caller. This test exercises the configured-scratch path instead.
+            .env_remove("TMPDIR")
+            .env_remove("EFFIGY_SCRATCH")
+            .args([
                 "skill",
                 "run",
                 "--path",
@@ -1428,9 +1436,8 @@ fn skill_stdio_passthrough_suppresses_scratch_retention_warning() {
                 selector,
                 "--stdio",
                 "passthrough",
-            ],
-            b"",
-        );
+            ]);
+        let output = run_skill_stdio_command(&mut command, b"");
         assert_eq!(output.status.code(), Some(23), "{selector}: {output:?}");
         assert!(output.stdout.is_empty(), "{selector}: {output:?}");
         assert!(output.stderr.is_empty(), "{selector}: {output:?}");
