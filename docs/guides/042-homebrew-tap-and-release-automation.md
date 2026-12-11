@@ -38,7 +38,7 @@ Do not maintain parallel formula variants (`effigy-beta`, alternate channels, or
 
 Release flow:
 1. Tag is created in core repo (`vX.Y.Z`).
-2. `release-binaries.yml` runs: gates → build (3 targets) → GitHub Release → homebrew job.
+2. `release-binaries.yml` runs: gates → build (4 targets) → GitHub Release → homebrew job.
 3. Homebrew job downloads published macOS binaries and computes per-architecture SHA256 hashes.
 4. Homebrew job checks out tap repo, regenerates `Formula/effigy.rb` with new URLs/hashes, commits, and pushes.
 
@@ -46,6 +46,7 @@ Build matrix targets:
 - `aarch64-apple-darwin` (Apple Silicon)
 - `x86_64-apple-darwin` (Intel Mac)
 - `x86_64-unknown-linux-gnu` (Linux x86_64)
+- `aarch64-unknown-linux-gnu` (Linux ARM64)
 - `aarch64-unknown-linux-gnu` (Linux ARM64, cross-compiled)
 
 Linux GNU release artifacts are built on an Ubuntu 22.04 baseline and checked

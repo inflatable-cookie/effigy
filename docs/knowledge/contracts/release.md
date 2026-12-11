@@ -89,6 +89,17 @@ sidecar: one line of 64 lowercase hex characters, two spaces, the asset
 basename and a newline, computed from the exact uploaded bytes. The checksum
 proves byte identity, not GitHub artifact provenance.
 
+The workflow's `gates` job re-verifies hosted CI evidence fail-closed before
+any binary builds: it runs `scripts/check-release-ci.sh` with
+`EFFIGY_RELEASE_COMMIT` set to the annotated tag's commit, so a dispatch
+without exactly one green `workflow_dispatch` run of each of `ci.yml` and
+`ci-macos.yml` for that commit cannot publish. The workflow does not re-run
+the test suites `release:ci-evidence` already proved on that commit. The
+`x86_64-apple-darwin` binary cross-compiles on the ARM `macos-15` runner and
+smoke-tests under Rosetta 2; the `Create GitHub Release` job extracts release
+notes with the downloaded `effigy-x86_64-unknown-linux-gnu` artifact instead
+of rebuilding Effigy from source.
+
 ## Prepare
 
 Start from clean, pushed `main`. Preparation is human-authorized and works on
