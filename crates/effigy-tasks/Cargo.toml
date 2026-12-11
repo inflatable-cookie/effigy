@@ -7,7 +7,6 @@ publish = false
 description = "Task-domain contracts and parsing helpers for Effigy"
 
 [dependencies]
-anstyle = "1"
 effigy-core = { path = "../effigy-core" }
 effigy-manifest = { path = "../effigy-manifest" }
 effigy-routing = { path = "../effigy-routing" }

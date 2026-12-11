@@ -137,7 +137,6 @@ effigy-tasks = { path = "crates/effigy-tasks" }
 effigy-tui = { path = "crates/effigy-tui" }
 effigy-ui = { path = "crates/effigy-ui" }
 getrandom = "0.4"
-anstyle = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = { package = "yaml_serde", version = "0.10.7" }
@@ -149,11 +148,8 @@ zeroize = "1"
 ratatui = "0.30"
 crossterm = "0.29"
 nix = { version = "0.32", default-features = false, features = ["process", "signal"] }
-vt100 = "0.18.1"
-globset = "0.4"
 walkdir = "2"
 semver = "1"
-regex = "1"
 libc = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
@@ -181,3 +177,8 @@ nix = { version = "0.32", default-features = false, features = ["term"] }
 # A run-control proof writes the fixture journal in a loop to show a read
 # beside a continuous writer answers at once (effigy#339).
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+[package.metadata.cargo-machete]
+ignored = [
+    "rustls", # Enables the ring crypto provider in the shared TLS dependency graph.
+]

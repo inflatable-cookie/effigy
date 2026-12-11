@@ -7,7 +7,6 @@ publish = false
 description = "Shared TUI core and terminal-text primitives for Effigy"
 
 [dependencies]
-anstream = "1"
 anstyle = "1"
 crossterm = "0.29"
 effigy-core = { path = "../effigy-core" }
@@ -15,7 +14,6 @@ effigy-process = { path = "../effigy-process" }
 effigy-ui = { path = "../effigy-ui" }
 libc = "0.2"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
-serde = "1"
 serde_json = "1"
 vt100 = "0.18.1"
 
