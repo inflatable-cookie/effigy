@@ -6,6 +6,28 @@ During v0.x, MINOR bumps may include breaking changes.
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-11
+
+### Added
+- Container and managed-task startup now offer to run `effigy gateway setup` interactively when the machine gateway is missing or a legacy Effigy gateway installation needs in-place migration, instead of failing with a setup error the operator must act on separately. Accepting the prompt runs the same setup or migration and then continues startup; declining, or running non-interactively or with `--json`, fails with a `Next:` hint naming `effigy gateway setup` and never invokes `sudo` unconfirmed.
+
+### Changed
+- VirtioFS teardown warnings now state that the stack stopped cleanly and leave any shared Colima VM restart decision to the operator after confirming no other stacks are active.
+- Retired the `distribution` built-in command (repository tasks named `distribution` keep working), refreshed the `state` listing to describe the `artifact inspect|stage|capture` surface, and removed the unsupported task `cache` key from the manifest JSON Schema while keeping a clear refusal for manifests that still declare it.
+
+### Removed
+- The unwired `portfolio.toml` loader and the cross-repository `[docs_policy.sources]` declaration are gone from the manifest schema, the `effigy config` templates and the agent skill. A manifest that still carries `[docs_policy.sources]` keeps loading and names the table once in the deprecation notice, so delete it. Nothing read either surface after `effigy docs context` was removed in v0.15.
+
+### Fixed
+- Detached host processes now get their own temp directory, owned by their supervisor, instead of inheriting `TMPDIR`, `TMP` and `TEMP` from the command that started them. A host process that keeps compiling after `dev:hybrid` returns no longer loses its temp files when that run's scratch directory is removed, and a restart's new generation gets a fresh directory that goes when the process stops.
+- A readiness wait that gives up now names, for each service still unready, the answer its own host-side read last gave while the wait ran. The service the environment's declared health check belongs to, or the service whose published port that check names, reports the check's answer, such as `answered HTTP 401` from a foreign process on the port. Any other service with a published loopback port reports the answer at that port's root, because the environment declares no check for it. A service that publishes no loopback port says so. The same answers appear in the refusal's machine-readable waits as `host_probe` entries with `last_probe`. A pinned or derived host port that another process already holds is refused before `up` with the holder named; a listener the container runtime owns is left to Compose's own bind error, and a port the project's own containers publish is not a conflict. Runtime-assigned ports keep Compose's allocation and are diagnosed, not prevented.
+- Fixed legacy gateway migration on macOS by trusting the system `/private/var/run` directory (`root:daemon`, `0775`) in the gateway `trusted_target` check, so `effigy gateway setup` and `effigy gateway setup --remove` no longer fail with `/private/var/run must be a protected root-owned directory`.
+- Re-running `effigy bootstrap` from the same checkout after an interrupted run no longer treats that checkout's own containers and named volumes as a foreign collision. When the existing project resources are positively owned by this checkout, or this checkout already minted its primary checkout identity, bootstrap resumes in primary scope instead of prompting for ephemeral mode. Volumes, containers and gateway routes held by a different checkout still collide and still offer `--ephemeral`.
+- `effigy release gates` now runs every configured gate on releases that declare named identities, artifacts, targets or approval checkpoints, instead of refusing with the single-identity shorthand error. Gate loading no longer resolves a version or requires a changelog; only the retired shorthand commands keep that refusal. A refused gate configuration or a failed gate exits non-zero in both text and `--json` modes.
+
+### Security
+- `effigy secrets export` now rejects normalized and symlink aliases of repo-root `.env`, refuses destination symlinks, safely quotes carriage returns and dollar signs, and zeroizes temporary plaintext buffers; stale advisory ignores were removed.
+
 ## [0.18.0] - 2026-12-09
 
 ### Added
