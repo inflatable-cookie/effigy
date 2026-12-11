@@ -97,17 +97,18 @@ pub(super) fn run_selected_task(
     if preflight.plan {
         return super::pipeline::render_resolved_selector_plan(preflight, selection);
     }
-    let platform = preflight
-        .invocation
-        .options
-        .as_ref()
-        .and_then(|options| options.task_platform.as_deref())
-        .map(|value| {
-            effigy_manifest::ManifestTaskPlatform::parse(value).expect("CLI platform was validated")
-        })
-        .unwrap_or_else(|| selection.catalog.manifest.task_platform(selection.task));
-    let _platform_scope = crate::runner::task_engine::SpawnScope::platform(
+    let (platform, platform_explicit) = task_platform_for_run(
+        preflight
+            .invocation
+            .options
+            .as_ref()
+            .and_then(|options| options.task_platform.as_deref()),
+        crate::runner::task_engine::explicit_platform(),
+        selection.catalog.manifest.task_platform(selection.task),
+    );
+    let _platform_scope = crate::runner::task_engine::SpawnScope::platform_with_explicit(
         (!platform.is_local()).then(|| platform.to_string()),
+        platform_explicit,
     );
 
     let result = super::pipeline::managed::run_managed_task(preflight, selection, run_key)
@@ -123,6 +124,34 @@ pub(super) fn run_selected_task(
         }
         other => other,
     }
+}
+
+/// The platform a task run uses, and whether an explicit CLI `--platform`
+/// chose it. Precedence: this invocation's `--platform`, then an explicit
+/// platform inherited from an enclosing run (a nested `run`-array subtask
+/// keeps the operator's override instead of its own manifest platform),
+/// then the task's manifest platform.
+fn task_platform_for_run(
+    cli_platform: Option<&str>,
+    inherited_explicit: Option<Option<String>>,
+    manifest_platform: effigy_manifest::ManifestTaskPlatform,
+) -> (effigy_manifest::ManifestTaskPlatform, bool) {
+    if let Some(value) = cli_platform {
+        return (
+            effigy_manifest::ManifestTaskPlatform::parse(value)
+                .expect("CLI platform was validated"),
+            true,
+        );
+    }
+    if let Some(inherited) = inherited_explicit {
+        let platform = match inherited {
+            Some(value) => effigy_manifest::ManifestTaskPlatform::parse(&value)
+                .expect("inherited explicit platform was validated when its scope was entered"),
+            None => effigy_manifest::ManifestTaskPlatform::default(),
+        };
+        return (platform, true);
+    }
+    (manifest_platform, false)
 }
 
 fn resolve_selection_with_key<'a>(
@@ -198,4 +227,50 @@ fn run_manifest_task_request_inner(request: TaskExecutionRequest) -> Result<Stri
         env_overrides.insert(key, value);
     }
     run_manifest_task_with_preflight_input_and_env(&invocation, preflight_input, &env_overrides)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::task_platform_for_run;
+    use effigy_manifest::ManifestTaskPlatform;
+
+    fn manifest(value: &str) -> ManifestTaskPlatform {
+        ManifestTaskPlatform::parse(value).expect("manifest platform")
+    }
+
+    #[test]
+    fn an_explicit_cli_platform_outranks_a_nested_tasks_manifest_platform() {
+        // `effigy --platform local validate` where a step runs a subtask
+        // declaring `platform = "any"`: the subtask stays local.
+        let (platform, explicit) = task_platform_for_run(Some("local"), None, manifest("any"));
+        assert!(platform.is_local(), "{platform}");
+        assert!(explicit);
+
+        // The same override arriving through the enclosing run's explicit
+        // scope (the in-process nested path carries no CLI options).
+        let (platform, explicit) = task_platform_for_run(None, Some(None), manifest("any"));
+        assert!(platform.is_local(), "{platform}");
+        assert!(explicit);
+
+        let (platform, explicit) =
+            task_platform_for_run(None, Some(Some("linux-any".to_owned())), manifest("any"));
+        assert_eq!(platform.to_string(), "linux-any");
+        assert!(explicit);
+    }
+
+    #[test]
+    fn without_an_explicit_platform_a_task_keeps_its_manifest_platform() {
+        let (platform, explicit) = task_platform_for_run(None, None, manifest("any"));
+        assert_eq!(platform.to_string(), "any");
+        assert!(!explicit);
+
+        // This invocation's own `--platform` still beats an inherited one.
+        let (platform, explicit) = task_platform_for_run(
+            Some("local"),
+            Some(Some("linux-any".to_owned())),
+            manifest("any"),
+        );
+        assert!(platform.is_local(), "{platform}");
+        assert!(explicit);
+    }
 }

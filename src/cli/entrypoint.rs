@@ -5,7 +5,8 @@ use crate::{
 };
 use effigy_cli::usage_hint::usage_hint_for;
 use effigy_cli::{
-    apply_global_cli_flags, command_requests_json, export_lock_wait_env, parse_command,
+    apply_global_cli_flags, apply_inherited_platform_env, command_requests_json,
+    export_lock_wait_env, export_platform_env, parse_command,
     runtime_flag_present_before_passthrough, strip_global_cli_flags, Command, GlobalCliOptions,
     TasksQaCommand,
 };
@@ -51,7 +52,7 @@ pub fn run_cli(raw_args: Vec<String>) {
     // the answer is the nearest command's own usage, never the whole help. It
     // holds the command argv, so a global flag can never be read as the command.
     let mut hint_argv = raw_args.clone();
-    let (args, global_options) = match strip_global_cli_flags(raw_args) {
+    let (args, mut global_options) = match strip_global_cli_flags(raw_args) {
         Ok(parsed) => parsed,
         Err(err) => {
             let output_mode = OutputMode::from_env();
@@ -125,6 +126,16 @@ pub fn run_cli(raw_args: Vec<String>) {
             exit_process(2);
         }
     };
+    // A nested Effigy invocation inherits an enclosing invocation's explicit
+    // `--platform` (exported below) when it named none itself, but only for
+    // command forms that accept one: a task, or a release invocation whose
+    // gate tasks carry it. Other forms never see the inherited value.
+    let platform_eligible = platform_inheritance_eligible(&parsed);
+    if let Err(error) = apply_inherited_platform_env(&mut global_options, platform_eligible) {
+        let message = format!("effigy: {error}\n");
+        let _ = std::io::stderr().write_all(message.as_bytes());
+        exit_process(2);
+    }
     if global_json_mode && matches!(&parsed, Command::Skill(args) if args.stdio_passthrough()) {
         let mut renderer = PlainRenderer::stderr(output_mode);
         let _ = render_error_with_spacing(&mut renderer, |renderer| {
@@ -165,6 +176,9 @@ pub fn run_cli(raw_args: Vec<String>) {
     };
     // Before any task spawns: every nested Effigy a step runs inherits the wait.
     export_lock_wait_env(&global_options);
+    // The same inheritance for an explicit `--platform`: nested Effigy
+    // invocations (child tasks, release gate tasks) resolve it too.
+    export_platform_env(&global_options);
     let internal_suppress_header = std::env::var("EFFIGY_INTERNAL_SUPPRESS_HEADER")
         .ok()
         .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
@@ -514,6 +528,26 @@ fn deferred_builtin_root(
         .or_else(|| Some(cwd.to_path_buf()))
 }
 
+/// Whether an inherited `EFFIGY_PLATFORM` may fill this command's absent
+/// `--platform`. A release invocation carries it into its gate tasks and a
+/// task invocation resolves it (the `test` built-in included); every other
+/// built-in task refuses `--platform` outright, so a nested `effigy config`
+/// step under a `--platform` parent must never see the inherited value. A
+/// catalog-prefixed selector is a manifest task, not the built-in of the
+/// same last segment.
+fn platform_inheritance_eligible(command: &Command) -> bool {
+    match command {
+        Command::Release(_) => true,
+        Command::Task(task) => {
+            let name = task.name.rsplit('/').next().unwrap_or(&task.name);
+            task.name.contains('/')
+                || name == "test"
+                || !effigy_core::builtin_tasks::is_builtin_task_name(name)
+        }
+        _ => false,
+    }
+}
+
 fn repo_override_from_args(args: &[String]) -> Option<PathBuf> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -681,6 +715,35 @@ mod tests {
             parsed,
             Command::Task(task) if task.name == "test" && task.args == vec!["--plan".to_owned()]
         ));
+    }
+
+    #[test]
+    fn inherited_platform_eligibility_keeps_platform_refusing_builtins_out() {
+        use super::platform_inheritance_eligible;
+        use effigy_cli::{ReleaseArgs, ReleaseSubcommand, TaskInvocation};
+        let task = |name: &str| {
+            Command::Task(TaskInvocation {
+                options: None,
+                name: name.to_owned(),
+                args: Vec::new(),
+            })
+        };
+        // Manifest tasks and the `test` built-in resolve a platform.
+        assert!(platform_inheritance_eligible(&task("validate")));
+        assert!(platform_inheritance_eligible(&task("test")));
+        assert!(platform_inheritance_eligible(&task("desktop/config")));
+        // Other built-ins refuse `--platform`; inheritance must not inject it.
+        assert!(!platform_inheritance_eligible(&task("config")));
+        assert!(!platform_inheritance_eligible(&task("tasks")));
+        assert!(!platform_inheritance_eligible(&Command::Version));
+        assert!(platform_inheritance_eligible(&Command::Release(
+            ReleaseArgs {
+                subcommand: ReleaseSubcommand::Gates,
+                repo_override: None,
+                output_json: false,
+                task_platform: None,
+            }
+        )));
     }
 
     #[test]

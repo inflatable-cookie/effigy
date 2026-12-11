@@ -72,6 +72,7 @@ where
         subcommand: ReleaseSubcommand::Status { check_gates },
         repo_override: common.repo_override,
         output_json: common.output_json,
+        task_platform: None,
     }))
 }
 
@@ -90,6 +91,7 @@ where
         subcommand: ReleaseSubcommand::Gates,
         repo_override: common.repo_override,
         output_json: common.output_json,
+        task_platform: None,
     }))
 }
 
@@ -131,6 +133,7 @@ where
         },
         repo_override: common.repo_override,
         output_json: common.output_json,
+        task_platform: None,
     }))
 }
 
@@ -172,6 +175,7 @@ where
         subcommand: ReleaseSubcommand::ResumeRun { run },
         repo_override: common.repo_override,
         output_json: common.output_json,
+        task_platform: None,
     }))
 }
 
@@ -204,6 +208,7 @@ where
         subcommand: ReleaseSubcommand::Settle { run },
         repo_override: common.repo_override,
         output_json: common.output_json,
+        task_platform: None,
     }))
 }
 
@@ -243,6 +248,7 @@ where
         subcommand: ReleaseSubcommand::Approve { run },
         repo_override: common.repo_override,
         output_json: common.output_json,
+        task_platform: None,
     }))
 }
 
@@ -308,6 +314,7 @@ where
         subcommand: ReleaseSubcommand::Decide { run, published },
         repo_override: common.repo_override,
         output_json: common.output_json,
+        task_platform: None,
     }))
 }
 
@@ -345,6 +352,7 @@ where
         subcommand: ReleaseSubcommand::Abort { run, yes },
         repo_override: common.repo_override,
         output_json: common.output_json,
+        task_platform: None,
     }))
 }
 
@@ -378,6 +386,7 @@ where
         subcommand: ReleaseSubcommand::Receipt { run },
         repo_override: common.repo_override,
         output_json: common.output_json,
+        task_platform: None,
     }))
 }
 
@@ -407,5 +416,6 @@ where
         subcommand: ReleaseSubcommand::Plan { version_override },
         repo_override: common.repo_override,
         output_json: common.output_json,
+        task_platform: None,
     }))
 }

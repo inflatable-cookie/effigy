@@ -1125,16 +1125,25 @@ fn prepare_command(
         }
         StepAction::Task(child) => {
             let child = child.preflight;
+            // A parallel member runs as its own process: it carries the
+            // explicit platform ahead of its selector, like a CLI invocation.
+            let platform = child
+                .invocation
+                .options
+                .as_ref()
+                .and_then(|options| options.task_platform.clone())
+                .or_else(crate::runner::task_engine::explicit_platform_arg);
             let StepAction::Helper {
                 argv: resolved,
                 cwd: selected,
                 ..
-            } = helper_step(
+            } = helper_step_with_platform(
                 Some(child.resolved.resolved_root),
                 &child.invocation.name,
                 &child.invocation.args,
                 child.invocation_cwd,
                 false,
+                platform,
             )?
             else {
                 unreachable!("helper_step always builds a helper");
@@ -1399,8 +1408,23 @@ fn resolve_task_step(
     let cwd = preflight
         .task_execution_root(&catalog.catalog_root)
         .to_path_buf();
+    // An explicit CLI `--platform` on the enclosing invocation (or inherited
+    // from an enclosing explicit scope) outranks this subtask's manifest
+    // platform: carry it into the child's own options so its run resolves
+    // the operator's platform, not the platform it declares.
+    let inherited_platform = preflight
+        .invocation
+        .options
+        .as_ref()
+        .and_then(|options| options.task_platform.clone())
+        .or_else(crate::runner::task_engine::explicit_platform_arg);
     let invocation = TaskInvocation {
-        options: None,
+        options: inherited_platform
+            .as_ref()
+            .map(|platform| effigy_cli::GlobalCliOptions {
+                task_platform: Some(platform.clone()),
+                ..effigy_cli::GlobalCliOptions::default()
+            }),
         name: render_task_selector(&selector),
         args,
     };
@@ -1410,6 +1434,7 @@ fn resolve_task_step(
         preflight.resolved.resolved_root.clone(),
         effigy_execution::ExecutionSurface::RunArray,
     )
+    .with_task_options(invocation.options.clone())
     .with_task_source(preflight.task_source.clone())
     .with_output_mode(preflight.output_mode);
     let mut child = super::preflight::build_execution_preflight_from_input(input)?;
@@ -1463,12 +1488,13 @@ fn resolve_task_step(
                 } else {
                     false
                 };
-                helper_step(
+                helper_step_with_platform(
                     Some(cwd.clone()),
                     &selector.task_name,
                     &invocation.args,
                     cwd,
                     foreground,
+                    inherited_platform.clone(),
                 )
             } else {
                 if let Command::Exec(args) = parsed {
@@ -1510,8 +1536,27 @@ fn helper_step(
     cwd: PathBuf,
     foreground: bool,
 ) -> Result<StepAction, RunnerError> {
+    helper_step_with_platform(repo, name, args, cwd, foreground, None)
+}
+
+/// A helper child that is a task invocation also carries an explicit CLI
+/// `--platform` from the enclosing run, ahead of the selector, so the child
+/// process resolves the operator's platform rather than the subtask's
+/// manifest platform. Non-task helpers must not receive it: their command
+/// forms refuse `--platform`.
+fn helper_step_with_platform(
+    repo: Option<PathBuf>,
+    name: &str,
+    args: &[String],
+    cwd: PathBuf,
+    foreground: bool,
+    platform: Option<String>,
+) -> Result<StepAction, RunnerError> {
     let mut argv = effigy_core::effigy_invocation::resolve_effigy_invocation_argv()
         .map_err(RunnerError::Cwd)?;
+    if let Some(platform) = platform {
+        argv.extend(["--platform".to_owned(), platform]);
+    }
     if let Some(repo) = repo {
         // Leading globals never enter a builtin's trailing payload or grammar.
         argv.extend(["--repo".to_owned(), repo.display().to_string()]);

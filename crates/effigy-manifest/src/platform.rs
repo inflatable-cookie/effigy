@@ -21,6 +21,16 @@ impl ManifestTaskPlatform {
     pub fn is_local(&self) -> bool {
         self.0.platform == PlatformConstraint::Local
     }
+
+    /// Whether the requirement is the portable `any` platform with no
+    /// capability needs, no remote pin and no image profile: any host that
+    /// can run Effigy at all can run it locally.
+    pub fn is_portable_any(&self) -> bool {
+        self.0.platform == PlatformConstraint::Any
+            && self.0.needs == barge::run::Capabilities::default()
+            && !self.0.remote
+            && self.0.image.is_none()
+    }
 }
 
 impl FromStr for ManifestTaskPlatform {
@@ -98,6 +108,27 @@ mod tests {
         ] {
             let platform = ManifestTaskPlatform::parse(input).expect("valid platform requirement");
             assert_eq!(platform.to_string(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn only_bare_any_is_portable_back_to_any_host() {
+        for value in ["any", "any-any"] {
+            let platform = ManifestTaskPlatform::parse(value).expect("valid platform");
+            assert!(platform.is_portable_any(), "{value}");
+        }
+        for value in [
+            "any+gpu",
+            "any+display",
+            "any+remote",
+            "any+cores=8",
+            "any+label=oxide",
+            "any-aarch64",
+            "linux-x86_64",
+            "local",
+        ] {
+            let platform = ManifestTaskPlatform::parse(value).expect("valid platform");
+            assert!(!platform.is_portable_any(), "{value}");
         }
     }
 

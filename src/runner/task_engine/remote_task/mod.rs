@@ -16,6 +16,12 @@
 //! A stop that arrives before the remote run starts sends nothing. A stop that
 //! arrives during the run cancels it through Barge's cancellation flag.
 //!
+//! A portable `platform = "any"` placement whose machine fails at a stage
+//! before the command starts (waking or connecting an unreachable machine,
+//! for example) falls back to this host with a warning, after its lease is
+//! returned: the command provably never ran there. A failure at or after
+//! the running stage, and any non-portable platform, stays fail-closed.
+//!
 //! The module is split by concern: this file holds the entrypoints, Barge
 //! placement and lease lifecycle, Git/submodule preflight, and dispatch, launch
 //! and finish; [`env`] owns the remote environment and the contained `barged`
@@ -30,7 +36,7 @@ use std::time::Duration;
 
 use barge::run::{
     Capabilities, Fallback, MachineLease, PlatformConstraint, PlatformRequirement, Resolution,
-    RunOutcome, RunRequest, RunResult, RunSource, RunVersion, SubmoduleMode,
+    RunOutcome, RunRequest, RunResult, RunSource, RunStage, RunVersion, SubmoduleMode,
 };
 use barge::Barge;
 use barge_machine::{RunEvent, RunOutputStream};
@@ -227,6 +233,7 @@ fn place_and_run(
         resolution,
         note,
         remote_error,
+        platform: platform.to_owned(),
     }
     .resolve()
 }
@@ -243,6 +250,7 @@ struct PlacementContext<'c, 'a> {
     resolution: Resolution,
     note: Option<String>,
     remote_error: Option<&'c str>,
+    platform: String,
 }
 
 impl PlacementContext<'_, '_> {
@@ -258,6 +266,7 @@ impl PlacementContext<'_, '_> {
             resolution,
             note,
             remote_error,
+            platform,
         } = self;
         match (resolution, note) {
             (Resolution::Remote { lease, .. }, None) => {
@@ -271,7 +280,7 @@ impl PlacementContext<'_, '_> {
                     })?;
                     return Err(RunnerError::task_invocation(reason));
                 }
-                dispatch_remote(barge, label, lease, request, wait, command)
+                dispatch_remote(barge, label, lease, request, wait, command, &platform)
             }
             // A local-only placement cannot be remote. A lease that arrives anyway is returned.
             (Resolution::Remote { lease, .. }, Some(reason)) => {
@@ -363,6 +372,7 @@ fn dispatch_remote(
     mut request: RunRequest,
     wait: Duration,
     command: &PlainCommand<'_>,
+    platform: &str,
 ) -> Result<Option<PlainExit>, RunnerError> {
     let transport = BargeTransport { barge };
     // The guard returns the lease on every path out, including the failures
@@ -394,7 +404,65 @@ fn dispatch_remote(
         command.capture,
     );
     release(&mut held, command.command)?;
+    // A portable `platform = "any"` placement whose machine never started
+    // the command (unreachable at waking/connecting, or another stage
+    // before the running stage) falls back to this host: the lease is
+    // already returned above, so the caller runs the command locally.
+    if let Some(warning) = local_fallback_warning(platform, &launch) {
+        eprintln!("warning: {warning}");
+        return Ok(None);
+    }
     finish(launch, command.command).map(Some)
+}
+
+/// The warning for a local fallback, when this launch qualifies for one: a
+/// portable `any` platform, a confirmed infrastructure failure at a stage
+/// before the command started running, and no stop observed. Everything
+/// else keeps the fail-closed remote outcome: a started command's exit,
+/// signal, budget expiry or cancellation, a failure while running, an
+/// unknown stage, a transport error with no confirmed outcome, and any
+/// platform this host does not natively satisfy (such as `linux-x86_64`
+/// on a macOS host) never fall back.
+fn local_fallback_warning(platform: &str, launch: &Launch) -> Option<String> {
+    let Launch::Ran(run) = launch else {
+        return None;
+    };
+    if run.stop.is_some() {
+        return None;
+    }
+    let result = run.result.as_ref().ok()?;
+    let RunOutcome::Infrastructure { stage, reason } = &result.outcome else {
+        return None;
+    };
+    if !is_pre_execution_stage(*stage) {
+        return None;
+    }
+    let parsed = ManifestTaskPlatform::parse(platform).ok()?;
+    if !parsed.is_portable_any() {
+        return None;
+    }
+    Some(format!(
+        "remote task on `{}` failed at {}: {reason}; falling back to local execution \
+         because platform `{platform}` is portable to this host",
+        result.machine,
+        remote_build::stage_label(*stage),
+    ))
+}
+
+/// Whether a remote stage runs before the command itself starts. A failure
+/// there proves the command never ran, so a portable placement may run it
+/// here instead. The running stage and stages this Effigy does not know
+/// prove no such thing and stay fail-closed.
+fn is_pre_execution_stage(stage: RunStage) -> bool {
+    matches!(
+        stage,
+        RunStage::Connecting
+            | RunStage::Waking
+            | RunStage::Syncing
+            | RunStage::Fetching
+            | RunStage::Preparing
+            | RunStage::Toolchain
+    )
 }
 
 /// Return the remote lease and apply the host rule to a local-only placement.

@@ -293,6 +293,140 @@ run_in = "host"
     assert!(String::from_utf8_lossy(&out.stderr).contains("--platform"));
 }
 
+/// A platform this host does not natively satisfy, so a task declaring it
+/// can only run through Barge placement (and fails it on an unshippable
+/// checkout) unless an explicit `--platform` override keeps it local.
+fn other_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "linux-x86_64"
+    } else {
+        "darwin-aarch64"
+    }
+}
+
+fn wired_barge_state(other: &str) -> tempfile::TempDir {
+    let wired_barge = tempfile::tempdir().expect("wired barge");
+    std::fs::write(
+        wired_barge.path().join("run-targets.json"),
+        serde_json::json!({
+            "remote": [{"machine": "remote-box", "platform": other, "max": 1}]
+        })
+        .to_string(),
+    )
+    .expect("targets");
+    wired_barge
+}
+
+#[test]
+fn platform_override_reaches_a_nested_run_array_task() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let other = other_platform();
+    std::fs::write(
+        dir.path().join("effigy.toml"),
+        format!(
+            "[tasks.outer]\nrun = [{{ task = \"inner\" }}]\n[tasks.inner]\nplatform = \"{other}\"\nrun = \"printf INNER_OK > inner-out.txt\"\n"
+        ),
+    )
+    .expect("manifest");
+    let wired_barge = wired_barge_state(other);
+
+    // Without the override the subtask's own non-local platform sends it to
+    // Barge placement, which this unshippable checkout cannot satisfy.
+    let placed = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .current_dir(dir.path())
+        .env("BARGE_STATE_DIR", wired_barge.path())
+        .args(["outer"])
+        .output()
+        .expect("run outer without override");
+    assert!(
+        !placed.status.success(),
+        "outer without --platform: {}",
+        String::from_utf8_lossy(&placed.stdout)
+    );
+
+    // `--platform local` on the outer invocation outranks the subtask's
+    // manifest platform: the subtask runs on this host.
+    let overridden = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .current_dir(dir.path())
+        .env("BARGE_STATE_DIR", wired_barge.path())
+        .env("OXIDE_PLATFORM", "ambient")
+        .args(["--platform", "local", "outer"])
+        .output()
+        .expect("run outer with --platform local");
+    assert!(
+        overridden.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overridden.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("inner-out.txt")).expect("inner ran locally"),
+        "INNER_OK"
+    );
+}
+
+#[test]
+fn platform_override_reaches_release_gate_tasks() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let other = other_platform();
+    std::fs::write(
+        dir.path().join("effigy.toml"),
+        format!(
+            "[tasks.gatecheck]\nplatform = \"{other}\"\nrun = \"printf GATE_OK > gate-out.txt\"\n[release.gates.check]\ntask = \"gatecheck\"\n"
+        ),
+    )
+    .expect("manifest");
+    let wired_barge = wired_barge_state(other);
+    // The gate task runs as a nested `effigy gatecheck` shell command, so
+    // put the test binary itself on PATH under that name; an installed
+    // Effigy further down PATH must not answer instead.
+    let bin_dir = tempfile::tempdir().expect("effigy bin directory");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_effigy"), bin_dir.path().join("effigy"))
+        .expect("link test effigy onto PATH");
+    let path = format!(
+        "{}:{}",
+        bin_dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    // The gate shell is a login shell: its profile may reset PATH, so the
+    // fake HOME's `.profile` puts the test binary first again.
+    let home = tempfile::tempdir().expect("gate shell home");
+    std::fs::write(
+        home.path().join(".profile"),
+        format!("export PATH='{}:$PATH'\n", bin_dir.path().display()),
+    )
+    .expect("gate shell profile");
+    let run_gates = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .current_dir(dir.path())
+            .env("BARGE_STATE_DIR", wired_barge.path())
+            .env("HOME", home.path())
+            .env("PATH", &path)
+            .env("SHELL", "sh")
+            .args(args)
+            .output()
+            .expect("run release gates")
+    };
+
+    let placed = run_gates(&["release", "gates"]);
+    assert!(
+        !placed.status.success(),
+        "gates without --platform: {}",
+        String::from_utf8_lossy(&placed.stdout)
+    );
+
+    let overridden = run_gates(&["--platform", "local", "release", "gates"]);
+    assert!(
+        overridden.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overridden.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("gate-out.txt")).expect("gate task ran locally"),
+        "GATE_OK"
+    );
+}
+
 #[test]
 fn platform_builtin_test_uses_repo_default_from_outside_checkout() {
     let repo = tempfile::tempdir().expect("repository");
