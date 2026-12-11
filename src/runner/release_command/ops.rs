@@ -228,18 +228,21 @@ pub(super) fn release_receipt(
 pub(super) fn run_standalone_release_gates(
     resolved: &ResolvedTarget,
 ) -> Result<ReleaseGateRun, RunnerError> {
-    let config = load_release_config(&resolved.resolved_root)?;
+    // A standalone gate run executes commands only: it resolves no version and
+    // runs no pipeline stage, so gates load without the single-identity
+    // shorthand refusal. A multi-identity release runs every configured gate.
+    let gates = load_release_gates(&resolved.resolved_root)?;
     // The inventory is printed before the first gate starts, so an operator can
     // tell a slow gate from a hung command. Each line names the gate's stage
     // and command, not only its name.
-    emit_release_gate_inventory(&config.gates);
-    if !config.gates.is_empty() {
+    emit_release_gate_inventory(&gates);
+    if !gates.is_empty() {
         emit_release_progress_line("running standalone release gates");
     }
-    let report = run_release_gates(&resolved.resolved_root, &config.gates, true);
+    let report = run_release_gates(&resolved.resolved_root, &gates, true);
     Ok(collect_release_gate_run(
         resolved.resolved_root.clone(),
-        config.gates,
+        gates,
         report,
     ))
 }

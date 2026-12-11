@@ -194,6 +194,26 @@ pub fn load_release_config(root: &Path) -> Result<ReleaseConfig, ReleaseError> {
     })
 }
 
+/// Load only `[release.gates]` for `effigy release gates`.
+///
+/// A standalone gate run executes commands; it resolves no version and runs
+/// no pipeline stage, so the single-identity shorthand refusal below does not
+/// apply: a release that declares named identities, artifacts, targets or
+/// approval checkpoints still runs its gates.
+pub fn load_release_gates(root: &Path) -> Result<Vec<ResolvedGate>, ReleaseError> {
+    let manifest_path = root.join(TASK_MANIFEST_FILE);
+    let manifest = if manifest_path.exists() {
+        Some(load_task_manifest(&manifest_path)?)
+    } else {
+        None
+    };
+    let manifest_release = manifest.as_ref().and_then(|parsed| parsed.release.as_ref());
+    manifest_release
+        .map(resolve_gates)
+        .transpose()
+        .map(|gates| gates.unwrap_or_default())
+}
+
 /// `release prepare` and `release execute` still run the single-identity
 /// shorthand. A release that declares named identities, artifacts, targets or
 /// approval checkpoints resolves in `release status` and `release --plan` today

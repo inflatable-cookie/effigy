@@ -2,7 +2,7 @@ use super::prepare_helpers::unexpected_lockfile_change;
 use super::{
     apply_release_mutations, collect_release_gate_run, collect_release_status, gate_outcome_word,
     git_create_tag, git_modified_files, is_optional_next_version_blocker, load_release_config,
-    load_release_context, plan_release_pipeline, render_release_gate_run_json,
+    load_release_context, load_release_gates, plan_release_pipeline, render_release_gate_run_json,
     render_release_gate_run_text, render_release_status_json, render_release_status_text,
     restore_mutation_snapshots, run::plan_prepare_mutations, run_release_gates,
     run_release_gates_with_observer, run_release_gates_with_progress, snapshot_mutation_paths,
@@ -186,6 +186,55 @@ description = "Run tests"
     assert!(error
         .to_string()
         .contains("`Cargo.lock` is only supported when the release version file is Cargo.toml"));
+}
+
+/// `effigy release gates` runs gates without resolving a version, so named
+/// identities, artifacts, targets and approval checkpoints must not refuse the
+/// gate load the way the single-identity shorthand commands do (effigy#1294).
+#[test]
+fn load_release_gates_ignores_pipeline_identity_shape() {
+    let root = temp_repo("multi-identity-gates");
+    fs::write(
+        root.join("effigy.toml"),
+        r#"
+[release]
+approve = ["publish"]
+
+[release.identities.contracts]
+kind = "source"
+
+[release.gates.alpha]
+command = "echo alpha"
+
+[release.gates.beta]
+command = "echo beta"
+
+[release.artifacts.bundle]
+task = "release:pack"
+path = "dist/bundle.tgz"
+
+[release.targets.registry]
+kind = "task"
+task = "release:publish"
+"#,
+    )
+    .expect("write manifest");
+
+    // The shorthand commands still refuse a multi-identity release.
+    let refused = load_release_config(&root)
+        .expect_err("single-identity commands refuse named identities")
+        .to_string();
+    assert!(
+        refused.contains("named identities (contracts)"),
+        "{refused}"
+    );
+
+    let gates = load_release_gates(&root).expect("gates load without refusal");
+    let names = gates
+        .iter()
+        .map(|gate| gate.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["alpha", "beta"]);
 }
 
 #[test]
