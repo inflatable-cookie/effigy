@@ -67,9 +67,10 @@ receipt. It fails closed when `brew` is missing rather than reporting a release
 verified without the tap; pass `--skip-homebrew` deliberately when that is the
 intent, and record why.
 
-The secret audit pins `v0.14.1` to
-`20465f1ff690340ee9ef461915ca769da1c76fca`, refuses shallow or unrelated
-history, and scans the committed candidate tree and every post-boundary change.
+The secret audit uses the nearest reachable `v*` release tag as its history
+boundary, refuses shallow or unrelated history, and scans the committed
+candidate tree and every post-boundary change. History rules run concurrently
+under the same time budget.
 Its [fixture receipt](../../../scripts/release/secret-audit-allowlist.tsv)
 records exact path and SHA-256 blob exemptions with their source evidence; a
 changed blob is scanned again. The cache key includes that receipt, the rules
@@ -157,10 +158,10 @@ accepts exactly one successful `workflow_dispatch` run of each workflow,
 `ci.yml` and `ci-macos.yml`, for that exact commit in this repository. The
 newest run on the ref never substitutes: a sibling dispatch, re-dispatch or
 re-run is a different run and refuses. Identical trees at another SHA are
-insufficient. Missing, pending, failed, ambiguous, wrong-repository or
-wrong-SHA evidence from either workflow exits non-zero and fails the gate
-stage, so nothing publishes behind it; `effigy release resume` re-runs that
-gate.
+insufficient. A single queued or in-progress run is watched until completion;
+`EFFIGY_RELEASE_NO_WAIT=1` instead fails immediately. Missing, failed,
+ambiguous, wrong-repository or wrong-SHA evidence exits non-zero and fails
+the gate stage; `effigy release resume` re-runs that gate.
 
 ## Changelog fragments
 

@@ -843,6 +843,11 @@ impl<'a, 's> Runner<'a, 's> {
                 return Ok(());
             }
 
+            // A successful retry resolves stage failures, but not independent
+            // errors such as a published target that failed verification.
+            self.record
+                .errors
+                .retain(|error| !error.starts_with("release stage outcome: failed:"));
             self.record.stage = stage.label().to_owned();
             self.record.status = ReleaseRunStatus::Paused;
             self.record.waiting_on = None;

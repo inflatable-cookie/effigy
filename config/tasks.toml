@@ -324,7 +324,7 @@
 "release:preflight" = { visibility = "public", group = "Release", description = "Run Effigy's release preflight: metadata, docs and a release smoke.", run = "sh scripts/release/checks.sh preflight {args}" }
 "release:check-binary" = { visibility = "internal", group = "Release", description = "Check one release binary against the Linux GLIBC floor.", run = "sh scripts/release/checks.sh check-binary {args}" }
 "release:proof" = { visibility = "public", group = "Release", description = "Prove a release artifact directory: assets, checksums and GLIBC floors.", run = "sh scripts/release/checks.sh proof {args}" }
-"release:artifact" = { visibility = "internal", group = "Release", description = "Build the release binary that certify records as the artifact.", run = [{ task = "build:release" }] }
+"release:artifact" = { visibility = "internal", group = "Release", description = "Verify the release binary built by the certify gate exists.", run = "test -x target/release/effigy" }
 "release:verify:install" = { visibility = "public", group = "Release", description = "Prove the tagged-source install of a released binary.", admission = "heavy", run = "sh scripts/release/checks.sh verify-install {args}" }
 "release:verify:binaries" = { visibility = "internal", group = "Release", description = "Verify the published GitHub Release, Homebrew tap and tagged-source install.", admission = "heavy", run = "sh scripts/release/checks.sh verify-binaries {args}" }
 "release:publish:binaries" = { visibility = "internal", group = "Release", description = "Dispatch release-binaries.yml for the release tag and wait for it to complete.", run = "sh scripts/release/checks.sh publish-binaries {args}" }
@@ -760,6 +760,15 @@
   { task = "qa:ci:json" },
   { task = "qa:released-surface" },
   { task = "qa:architecture" },
+] }
+"qa:release" = { visibility = "internal", group = "Maintenance", description = "Run certify checks not covered by preflight or workspace tests.", run = [
+  "effigy contracts check-json --print-selected=json",
+  { task = "qa:kernel-ratchet" },
+  { task = "qa:architecture:runtime-container-drift" },
+  { task = "qa:architecture:barge-container-boundary" },
+  { task = "qa:architecture:crate-dag" },
+  { task = "qa:architecture:runner-boundaries" },
+  { task = "qa:architecture:json-contracts" },
 ] }
 "prepush:ci" = { visibility = "public", group = "Validation", description = "Check library and CLI tests, docs, JSON contracts and architecture before pushing.", run = [
   { task = "qa:ci:json" },

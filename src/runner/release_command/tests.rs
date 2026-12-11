@@ -252,10 +252,7 @@ fn current_repo_release_config_matches_the_contract_054_shape() {
         .find(|gate| gate.name == "secret-audit")
         .expect("secret audit gate");
     assert_eq!(audit.stage, GateStage::Certify);
-    assert_eq!(
-        audit.command,
-        "sh scripts/release/secret-audit.sh --base v0.14.1 --base-sha 20465f1ff690340ee9ef461915ca769da1c76fca"
-    );
+    assert_eq!(audit.command, "sh scripts/release/secret-audit.sh");
     let metadata = pipeline
         .gates
         .iter()
@@ -388,6 +385,84 @@ fn release_ci_gate_requires_a_successful_manual_run_for_the_exact_head() {
     assert!(stderr.contains(&candidate_sha), "{stderr}");
 
     std::fs::remove_dir_all(fake_bin).expect("remove fake bin");
+}
+
+#[cfg(unix)]
+#[test]
+fn release_ci_gate_waits_for_in_progress_runs_with_empty_conclusions() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join(format!("effigy-ci-wait-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create fake bin");
+    let gh = dir.join("gh");
+    std::fs::write(&gh, r##"#!/bin/sh
+if [ "$2" = watch ]; then
+  echo watched >> "$EFFIGY_TEST_WATCH_LOG"
+  exit 0
+fi
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --jq ]; then
+    shift
+    printf '[{"databaseId":42,"headSha":"%s","status":"in_progress","conclusion":"","url":"https://example.invalid/42"}]' "$EFFIGY_TEST_CI_SHA" | jq -r "$1"
+    exit $?
+  fi
+  shift
+done
+exit 1
+"##).expect("write fake gh");
+    let mut permissions = std::fs::metadata(&gh).expect("metadata").permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&gh, permissions).expect("chmod");
+    let sha = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(root)
+        .output()
+        .expect("git");
+    let sha = String::from_utf8(sha.stdout).expect("sha");
+    let log = dir.join("watch.log");
+    let run = |no_wait: bool| {
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("scripts/check-release-ci.sh")
+            .current_dir(root)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    dir.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("EFFIGY_TEST_CI_SHA", sha.trim())
+            .env("EFFIGY_TEST_WATCH_LOG", &log)
+            .env_remove("EFFIGY_RELEASE_COMMIT")
+            .env("EFFIGY_RELEASE_NO_WAIT", if no_wait { "1" } else { "0" });
+        command.output().expect("run gate")
+    };
+    let waiting = run(false);
+    assert!(
+        waiting.status.success(),
+        "{}",
+        String::from_utf8_lossy(&waiting.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .expect("watch log")
+            .lines()
+            .count(),
+        2
+    );
+    let immediate = run(true);
+    assert!(!immediate.status.success());
+    assert!(String::from_utf8_lossy(&immediate.stderr).contains("in_progress, not completed"));
+    assert_eq!(
+        std::fs::read_to_string(&log)
+            .expect("watch log")
+            .lines()
+            .count(),
+        2
+    );
+    std::fs::remove_dir_all(dir).expect("remove fake bin");
 }
 
 #[test]

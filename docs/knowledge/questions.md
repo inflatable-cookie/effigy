@@ -818,10 +818,11 @@ root is `9dae95a45512bf6368009f7f898c04cb07caf6c3` (2026-02-28), before
 v0.14.1. The earlier empty result was a shallow-history artifact, so this
 is a continuous history rather than an unrelated rebuilt lineage. Tom
 confirmed `v0.14.1` at `20465f1ff690340ee9ef461915ca769da1c76fca`
-as the explicit audit boundary. The release gate must pin that tag and
-expected commit in its configuration, scan tag-to-candidate history and the
-candidate tracked tree, and refuse a shallow checkout, missing tag or
-unreachable boundary. Only exact known fixture path/content-hash matches may
+as the explicit audit boundary. The original release gate pinned that tag and expected commit, scanned
+tag-to-candidate history and the candidate tracked tree, and refused a shallow
+checkout, missing tag or unreachable boundary. The approved #1297 brief replaces
+that fixed boundary with the nearest reachable release tag; the same tree,
+history and refusal checks apply to that tag. Only exact known fixture path/content-hash matches may
 be allowed; other findings and their values remain protected. This ruling
 does not authorize a release run, tag or publication.
 

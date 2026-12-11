@@ -80,9 +80,12 @@ cleanup() {
 # A signal kills the running git process (our own child) and exits 130; the
 # EXIT trap removes the scratch directory. Nothing is cached.
 cancelled() {
-  if [ -n "${CHILD:-}" ]; then
-    kill "$CHILD" 2>/dev/null || true
-  fi
+  for pid in ${CHILD:-} ${CHILDREN:-}; do
+    kill "$pid" 2>/dev/null || true
+  done
+  for pid in ${CHILD:-} ${CHILDREN:-}; do
+    wait "$pid" 2>/dev/null || true
+  done
   printf '[cancelled] secret audit stopped by signal; no result recorded\n' >&2
   exit 130
 }
@@ -132,6 +135,7 @@ ROOT=""
 HEAD_SHA=""
 BASE_SHA=""
 CHILD=""
+CHILDREN=""
 TMP=""
 START=$(now)
 DEADLINE=0
@@ -236,16 +240,42 @@ done
 
 index=0
 : > "$TMP/history-findings"
+# Start one bounded git process per rule. Each shares the same deadline; the
+# parent waits for all of them before interpreting or caching any result.
 for rule in $(rule_ids); do
   index=$((index + 1))
   progress "history since $BASE: rule $index/$total $rule"
+  left=$((DEADLINE - $(now)))
+  if [ "$left" -le 0 ]; then
+    for pid in $CHILDREN; do kill "$pid" 2>/dev/null || true; done
+    for pid in $CHILDREN; do wait "$pid" 2>/dev/null || true; done
+    CHILDREN=""
+    check_bounded "history scan ($rule)" 124
+  fi
+  perl -e 'alarm shift; exec @ARGV or die "exec: $!\n"' "$left" \
+    "$GIT" -C "$ROOT" log -m --no-renames -E -i -G "$(rule_pattern "$rule")" \
+    --format='@@%H' --name-only "$BASE_SHA..$HEAD_SHA" -- >"$TMP/history.$rule" 2>>"$TMP/git.log" &
+  CHILDREN="$CHILDREN $!"
+done
+
+# Reap every child even when a scan fails, then fail closed in rule order.
+for rule in $(rule_ids); do
+  set -- $CHILDREN
+  pid=$1
   status=0
-  bounded "$TMP/history" "$GIT" -C "$ROOT" log -m --no-renames -E -i -G "$(rule_pattern "$rule")" --format='@@%H' --name-only "$BASE_SHA..$HEAD_SHA" -- || status=$?
+  wait "$pid" || status=$?
+  shift
+  CHILDREN="$*"
+  [ "$status" -ne 142 ] || status=124
+  printf '%s\n' "$status" > "$TMP/status.$rule"
+done
+for rule in $(rule_ids); do
+  status=$(cat "$TMP/status.$rule")
   check_bounded "history scan ($rule)" "$status"
   awk -v rule="$rule" '
     /^@@/ { commit = substr($0, 3); next }
     NF > 0 { printf "history\t%s\t%s\t%s\n", rule, commit, $0 }
-  ' "$TMP/history" >> "$TMP/history-findings"
+  ' "$TMP/history.$rule" >> "$TMP/history-findings"
 done
 
 # Check every matching side, including each merge parent. A deletion can be

@@ -93,7 +93,6 @@ diagnostics on an owned synthetic tree; it does not replace the live check.
 | `release.gates.format` | genuine exception | 8 | `config/release.toml` stays on Cargo until formal v0.15: release workflow callers, and hosted runners have no Oxide. |
 | `release.gates.test` | genuine exception | 8 | Release gate uses the hosted CI nextest configuration for process isolation, followed by Cargo doc tests. Hosted runners have no Oxide. |
 | `release.gates.qa` | genuine exception | 8 | Same: `config/release.toml` gate caller. |
-| `release.gates.build` | genuine exception | 8 | Same: `config/release.toml` gate caller. |
 | `release.gates.smoke` | genuine exception | 8 | Same: `config/release.toml` gate caller. |
 | `scripts/release/checks.sh` | genuine exception | 8 | Release check caller: it proves `cargo install --git … --tag` of the released binary, which is Cargo's own install surface. |
 | `scripts/worktree-lifecycle.sh` | genuine exception | 8 | Paseo worktree setup/teardown hook (a warm-merge-style hook) pins `CARGO_TARGET_DIR=target/worktree-hooks` so `CARGO_TARGET_DIR` and `.cargo/config.toml` cannot move the staged binary between the two shells. |

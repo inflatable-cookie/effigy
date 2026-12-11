@@ -2161,6 +2161,28 @@ fn a_certify_gate_failure_fails_closed_before_publish() {
 }
 
 #[test]
+fn successful_certify_retry_clears_the_failed_stage_from_the_receipt() {
+    let fixture = fixture("certify-retry-receipt");
+    single_identity_project(&fixture);
+    write(&fixture.root, "gates/certify.sh", "#!/bin/sh\nexit 3\n");
+    commit_and_push(&fixture);
+    let mut effects = TestEffects::new(&fixture.root);
+    effects.artifact_path = Some("dist/app-0.2.5.tgz".to_owned());
+    let failed = run(&fixture, &mut effects, ReleaseAction::Run, None);
+    assert_eq!(failed.record.status, ReleaseRunStatus::Failed);
+    assert!(!failed.receipt().errors.is_empty());
+
+    write(&fixture.root, "gates/certify.sh", "#!/bin/sh\nexit 0\n");
+    let recovered = resume(&fixture, &mut effects);
+    assert!(recovered.succeeded(), "{:?}", recovered.record.errors);
+    assert!(
+        recovered.receipt().errors.is_empty(),
+        "{:?}",
+        recovered.receipt().errors
+    );
+}
+
+#[test]
 fn a_failed_verify_leaves_the_release_published_but_unverified() {
     let fixture = fixture("verify");
     single_identity_project(&fixture);

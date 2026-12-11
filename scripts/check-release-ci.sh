@@ -36,7 +36,7 @@ verify_workflow() {
       --event workflow_dispatch \
       --limit 20 \
       --json databaseId,headSha,status,conclusion,url \
-      --jq '.[] | "\(.databaseId) \(.headSha) \(.status) \(.conclusion // "-") \(.url)"'
+      --jq '.[] | "\(.databaseId) \(.headSha) \(.status) \(if (.conclusion // "") == "" then "-" else .conclusion end) \(.url)"'
   )"
 
   if [ -z "$runs" ]; then
@@ -70,6 +70,15 @@ verify_workflow() {
     return 1
   fi
   if [ "$run_status" != "completed" ]; then
+    if { [ "$run_status" = queued ] || [ "$run_status" = in_progress ]; } && [ "${EFFIGY_RELEASE_NO_WAIT:-0}" != 1 ]; then
+      echo "waiting for $workflow run #$run_id ($run_url)" >&2
+      if gh run watch "$run_id" --exit-status; then
+        echo "$workflow is green for candidate commit $candidate_sha (run #$run_id $run_url)"
+        return 0
+      fi
+      echo "release blocked: hosted CI run #$run_id of $workflow did not complete successfully" >&2
+      return 1
+    fi
     echo "release blocked: hosted CI run #$run_id of $workflow for candidate commit $candidate_sha is $run_status, not completed" >&2
     echo "wait for $run_url, then retry" >&2
     return 1
