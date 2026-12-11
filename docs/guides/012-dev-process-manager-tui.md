@@ -42,8 +42,9 @@ effigy dev stop
 - `--detach` starts the run in the background and returns once every
   workload has started, with the run id and its `status`, `logs` and `stop`
   commands.
-- On non-interactive terminals, Effigy renders a managed plan summary or stream
-  output depending on task/runtime state.
+- Without an interactive terminal, a run refuses with a non-zero exit before it
+  starts or stops anything, and names `--headless` and `--detach`.
+  `effigy --plan dev` shows the managed plan and exits `0`.
 
 The interactive view keeps an outline around the tabs, leaves one blank row
 below them, and renders process output without a surrounding frame. The
@@ -500,7 +501,8 @@ a handover asks the run to stop and waits for its settle. Use the task's
 - `EFFIGY_MANAGED_HEADLESS=1`
   - follows the run as text (`--headless`)
 - `EFFIGY_MANAGED_TUI=0|false`
-  - disables TUI auto-launch and renders managed plan output
+  - disables TUI auto-launch; a run then needs `--headless` or `--detach`, or it
+    refuses before starting anything
 - `EFFIGY_MANAGED_TUI=1|true`
   - forces TUI launch
 - `EFFIGY_TUI_DIAGNOSTICS=1|true`

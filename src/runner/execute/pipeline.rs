@@ -66,6 +66,9 @@ pub(super) fn render_resolved_selector_plan(
     preflight: &ExecutionPreflight,
     selection: &effigy_manifest::TaskSelection<'_>,
 ) -> Result<String, RunnerError> {
+    if let Some(output) = managed::render_plan_text(preflight, selection)? {
+        return Ok(output);
+    }
     let runtime = plan_runtime_target(preflight, selection)?;
     // Mirrors execution: a run-less task bound to a named container opens that
     // workspace's shell instead of running a command.

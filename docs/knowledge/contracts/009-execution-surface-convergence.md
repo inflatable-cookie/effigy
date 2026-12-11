@@ -198,7 +198,9 @@ These may vary by surface:
 - standard tasks run task command strings
 - `exec` runs raw command argv
 - exec aliases render configured alias commands
-- managed flows may render or stream a managed plan
+- managed flows may render a managed plan (`--plan`), or follow or detach a
+  run (`--headless`, `--detach`); a run with no interactive terminal and
+  neither flag refuses before it starts anything (Tom, 2026-12-11, Q-023)
 
 These must not widen into lifecycle differences.
 

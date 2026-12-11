@@ -13,9 +13,13 @@ use crate::{render_utf8, text_renderer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedExecutionMode {
-    RenderPlan,
-    Headless,
+    /// An interactive terminal runs the session's TUI.
     Tui,
+    /// `--headless`, `--detach` or `EFFIGY_MANAGED_HEADLESS=1` follows the run as text.
+    Headless,
+    /// No interactive terminal and no `--headless`/`--detach`: a run refuses
+    /// before it starts anything. `--plan` never asks for a mode.
+    NonInteractive,
 }
 
 fn render_managed_task_plan(
@@ -79,6 +83,6 @@ pub fn managed_execution_mode() -> Result<ManagedExecutionMode, ManagedError> {
     if should_tui {
         Ok(ManagedExecutionMode::Tui)
     } else {
-        Ok(ManagedExecutionMode::RenderPlan)
+        Ok(ManagedExecutionMode::NonInteractive)
     }
 }

@@ -1,6 +1,6 @@
 use crate::runner::tests::prelude::{
     assert_managed_output_case_table, assert_managed_profile_not_found_case_table, lock_test,
-    managed_tui_env, write_managed_admin_profile_manifest, write_root_manifest, ManagedInvocation,
+    write_managed_admin_profile_manifest, write_root_manifest, ManagedInvocation,
     ManagedOutputCase, ManagedProfileNotFoundCase, Path,
 };
 
@@ -39,12 +39,11 @@ concurrent = [{ name = "api", run = "cargo run -p api" }]
 #[test]
 fn run_manifest_task_managed_tui_profile_selection_contract_table() {
     let _guard = lock_test();
-    let _env = managed_tui_env();
     let cases = [
         ManagedOutputCase {
             workspace: "managed-default-profile",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &[
                 "Managed Task Plan",
                 "profile: default",
@@ -59,7 +58,7 @@ fn run_manifest_task_managed_tui_profile_selection_contract_table() {
         ManagedOutputCase {
             workspace: "managed-named-profile",
             invocation: ManagedInvocation::Dev,
-            args: &["admin"],
+            args: &["admin", "--plan"],
             expected: &["profile: admin", "api", "admin"],
             expected_absent: &["front"],
             setup: setup_admin_profile_manifest,
@@ -67,7 +66,7 @@ fn run_manifest_task_managed_tui_profile_selection_contract_table() {
         ManagedOutputCase {
             workspace: "managed-concurrent-profile-specific",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &["profile: default", "default-api", "default-front"],
             expected_absent: &["admin-api"],
             setup: setup_profile_specific_concurrent_entries,
@@ -75,7 +74,7 @@ fn run_manifest_task_managed_tui_profile_selection_contract_table() {
         ManagedOutputCase {
             workspace: "managed-concurrent-profile-specific-admin",
             invocation: ManagedInvocation::Dev,
-            args: &["admin"],
+            args: &["admin", "--plan"],
             expected: &["profile: admin", "admin-api"],
             expected_absent: &["default-front"],
             setup: setup_profile_specific_concurrent_entries,
