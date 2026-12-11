@@ -1114,10 +1114,7 @@ fn run_skill_with_home(cwd: &Path, home: &Path, args: &[&str]) -> Output {
 
 fn run_skill_with_stdio(cwd: &Path, home: Option<&Path>, args: &[&str], stdin: &[u8]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("NO_COLOR", "1");
+    command.args(args).current_dir(cwd).env("NO_COLOR", "1");
     if let Some(home) = home {
         command.env("HOME", home);
     }
