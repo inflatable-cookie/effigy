@@ -818,6 +818,11 @@ fn private_three_scopes_concurrent_resume_replacement_and_cli_refusals() {
     for (domain, route) in siblings["routes"].as_object().unwrap() {
         assert_eq!(after_replacement["routes"][domain], *route);
     }
+    // The `stopped` refusal waits out the declared health budget before it
+    // refuses: at the 60s resume budget that was about 62s. The matrix checks
+    // the refusal and the untouched routes, not the wait, so it runs under the
+    // same short declared budget as the hung-inventory phase.
+    fixture.set_health_budget(0, 4);
     // Fresh inspect rejection matrix: no route or service mutation is credited.
     for mode in [
         "foreign", "oneoff", "stopped", "unknown", "drift", "shared", "orphan",

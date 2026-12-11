@@ -5,6 +5,7 @@
 use effigy_test_support::process::FixtureCommandExt;
 use serde_json::Value;
 use std::fs;
+use std::process::Output;
 use std::time::Duration;
 
 use super::support::{parse_stdout_json, run_cli_command, run_json_cli_command, temp_workspace};
@@ -267,21 +268,37 @@ fn every_shadowable_builtin_loses_to_a_same_named_manifest_task() {
     }
     fs::write(root.join("effigy.toml"), manifest).expect("write manifest");
 
-    for name in names {
-        let output = run_json_cli_command(&root, &["--plan", name]);
-        assert!(output.status.success(), "`{name}` plan: {output:?}");
-        let payload = parse_stdout_json(&output);
-        let result = &payload["result"];
-        assert_eq!(
-            result["schema"], "effigy.task.plan.v1",
-            "`effigy {name}` must resolve the repository task: {payload}"
-        );
-        assert_eq!(result["task"], name, "{payload}");
-        let command = result["command"].as_str().unwrap_or_default();
-        assert!(
-            command.contains(&format!("repo-task-{name}")),
-            "`effigy {name}` planned `{command}` instead of the repository task"
-        );
+    // Each `--plan` is an independent read-only process over the same
+    // manifest, so four run at a time. Every name keeps its own assertions.
+    for chunk in names.chunks(4) {
+        let plans: Vec<(&str, Output)> = std::thread::scope(|scope| {
+            let workers: Vec<_> = chunk
+                .iter()
+                .map(|&name| {
+                    let root = &root;
+                    scope.spawn(move || (name, run_json_cli_command(root, &["--plan", name])))
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("plan worker"))
+                .collect()
+        });
+        for (name, output) in plans {
+            assert!(output.status.success(), "`{name}` plan: {output:?}");
+            let payload = parse_stdout_json(&output);
+            let result = &payload["result"];
+            assert_eq!(
+                result["schema"], "effigy.task.plan.v1",
+                "`effigy {name}` must resolve the repository task: {payload}"
+            );
+            assert_eq!(result["task"], name, "{payload}");
+            let command = result["command"].as_str().unwrap_or_default();
+            assert!(
+                command.contains(&format!("repo-task-{name}")),
+                "`effigy {name}` planned `{command}` instead of the repository task"
+            );
+        }
     }
 }
 

@@ -5976,15 +5976,11 @@ detach_timeout_secs = 1
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    // The incoming environment: its `up` hands `stack` over. The fake
-    // `down` sleeps 25s, longer than the retired fixed 20s settle guess.
-    let mut incoming = spawn_headless(
-        "devh",
-        &[
-            ("EFFIGY_TEST_DOWN_DELAY_SECS", "25"),
-            ("EFFIGY_TEST_DOWN_REMOVES_SERVICE", "1"),
-        ],
-    );
+    // The incoming environment: its `up` hands `stack` over. The handover
+    // waits for the owner's 25s stop cascade, which is the timed down under
+    // test. The incoming run downs nothing on `stack`, so its own cleanup
+    // needs no delay.
+    let mut incoming = spawn_headless("devh", &[("EFFIGY_TEST_DOWN_REMOVES_SERVICE", "1")]);
     let incoming_client = incoming.id();
     let incoming_deadline = Instant::now() + Duration::from_secs(240);
     let incoming_exit = loop {
