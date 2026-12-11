@@ -47,7 +47,6 @@ Build matrix targets:
 - `x86_64-apple-darwin` (Intel Mac)
 - `x86_64-unknown-linux-gnu` (Linux x86_64)
 - `aarch64-unknown-linux-gnu` (Linux ARM64)
-- `aarch64-unknown-linux-gnu` (Linux ARM64, cross-compiled)
 
 Linux GNU release artifacts are built on an Ubuntu 22.04 baseline and checked
 with Effigy's `release:check-binary` repo task (`sh scripts/release/checks.sh

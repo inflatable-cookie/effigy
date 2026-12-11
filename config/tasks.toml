@@ -303,6 +303,7 @@
 "smoke:release" = { visibility = "internal", group = "Maintenance", run = { rhai = "scripts/check-release-smoke.rhai" } }
 "test:release:macos-checksums" = { durable = true, visibility = "internal", group = "Maintenance", run = "bash tests/scripts/release-macos-checksums.sh" }
 "test:release:secret-audit" = { durable = true, visibility = "internal", group = "Maintenance", run = "bash tests/scripts/release-secret-audit.sh" }
+"test:release:ci-evidence" = { durable = true, visibility = "internal", group = "Maintenance", run = "bash tests/scripts/release-ci-evidence.sh" }
 
 # Authorized in-place release Run. Heavy admission wraps the WHOLE operation
 # (current-source build, prepare, certify gates, artifact digests) before any
