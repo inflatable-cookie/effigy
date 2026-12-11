@@ -58,6 +58,9 @@ gates.
   task; `scripts/check-release-ci.sh` owns exact-SHA evidence lookup for both
   workflows and refuses zero or several `workflow_dispatch` runs per workflow
   rather than taking the newest
+- `.github/workflows/release-binaries.yml`'s `gates` job runs the same script
+  fail-closed (`actions: read`, `EFFIGY_RELEASE_COMMIT` set to the tag commit)
+  before building binaries, so its test suites are not re-run there
 - the release engine owns `EFFIGY_RELEASE_COMMIT`, the commit each gate stage
   must prove, and nothing provider-specific
 - `config/release.toml` makes the `ci` task a required release gate

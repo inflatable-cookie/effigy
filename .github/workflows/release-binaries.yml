@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: release-${{ inputs.tag }}
@@ -52,6 +53,7 @@ jobs:
           fi
 
       - name: Validate release tag
+        id: validate
         shell: bash
         run: |
           if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
@@ -74,123 +76,24 @@ jobs:
             echo "::error::$RELEASE_TAG expects version $expected_version, manifest declares $manifest_version"
             exit 1
           fi
+          echo "tag_commit=$tag_commit" >> "$GITHUB_OUTPUT"
 
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
+      # Fail closed on hosted CI evidence for the exact tag commit instead of
+      # re-running the ci.yml / ci-macos.yml suites here: `release:ci-evidence`
+      # already proved both green on this commit before the tag was pushed.
+      # The script refuses zero or several runs and any non-green conclusion.
+      - name: Verify hosted CI evidence for tag commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EFFIGY_RELEASE_COMMIT: ${{ steps.validate.outputs.tag_commit }}
+        run: sh scripts/check-release-ci.sh
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Build release binary
-        run: cargo build --release --bin effigy
-
-      - name: Smoke test
-        run: ./target/release/effigy smoke:release ./target/release/effigy
-
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag }}
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@cargo-nextest
-
-      - name: Install Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-
-      - name: Run tests
-        run: cargo nextest run --workspace --config-file .config/nextest.toml --user-config-file none --no-fail-fast --retries 0 --final-status-level pass
-
-      - name: Run doc tests
-        run: cargo test --workspace --doc
-
-  shared-process:
-    name: Shared-process tests (${{ matrix.os }}, ${{ matrix.suite }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    env:
-      RUSTFLAGS: --cfg effigy_shared_process
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-        suite: [library-ambient, gateway]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag }}
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-
-      # Match ci.yml's curated shared-process suites (`library-ambient` and
-      # `gateway`): full workspace isolation is covered by the nextest `test`
-      # job, while `scripts/ci-shared-process.py` proves the ambient and gateway
-      # process-global invariants under libtest's shared threads.
-      - name: Run workspace tests in shared processes
-        run: python3 scripts/ci-shared-process.py ${{ matrix.suite }}
-
-  managed-lifecycle:
-    name: Managed lifecycle matrix
-    runs-on: ubuntu-latest
-    timeout-minutes: 50
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag }}
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: lts/*
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@cargo-nextest
-
-      - name: Run managed lifecycle matrix
-        run: cargo run --bin effigy -- test:managed:matrix
-
   build:
     name: Build (${{ matrix.target }})
-    needs: [gates, test, shared-process, managed-lifecycle]
+    needs: [gates]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -204,7 +107,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-15
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -237,6 +140,12 @@ jobs:
       - name: Check glibc compatibility floor
         if: contains(matrix.target, 'unknown-linux-gnu')
         run: ./scripts/release/checks.sh check-binary ./effigy-${{ matrix.target }} --glibc-floor 2.35
+
+      # The x86_64 macOS binary is cross-compiled on the ARM macos-15 runner;
+      # Rosetta 2 runs its smoke test. Already-installed Rosetta is fine.
+      - name: Install Rosetta 2
+        if: matrix.target == 'x86_64-apple-darwin' && runner.arch == 'ARM64'
+        run: softwareupdate --install-rosetta --agree-to-license || true
 
       - name: Smoke test
         run: ./effigy-${{ matrix.target }} smoke:release ./effigy-${{ matrix.target }}
@@ -271,16 +180,8 @@ jobs:
           ./scripts/release-assets.sh generate artifacts
           ./scripts/release-assets.sh verify artifacts
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: release-notes-bootstrap
-
-      - name: Build effigy
-        run: cargo build --release --bin effigy
+      - name: Make downloaded effigy executable
+        run: chmod +x artifacts/effigy-x86_64-unknown-linux-gnu
 
       - name: Extract release notes from CHANGELOG.md
         id: notes
@@ -288,7 +189,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           VERSION="${RELEASE_TAG#v}"
-          if ./target/release/effigy changelog extract CHANGELOG.md --version "$VERSION" > release-notes.md; then
+          if ./artifacts/effigy-x86_64-unknown-linux-gnu changelog extract CHANGELOG.md --version "$VERSION" > release-notes.md; then
             if [ ! -s release-notes.md ]; then
               echo "::warning::Extractor returned an empty release note body for $VERSION, falling back to generated notes"
               rm -f release-notes.md

@@ -64,8 +64,9 @@ Prebuilt binaries must cover these targets at minimum:
 | `aarch64-unknown-linux-gnu`     | Linux | arm64  | Required |
 
 All four targets are built and smoke-tested in CI (`release-binaries.yml`).
-The ARM Linux target uses cross-compilation via `taiki-e/setup-cross-toolchain-action`
-with QEMU for the smoke test.
+The ARM Linux target builds natively on `ubuntu-22.04-arm`. The
+`x86_64-apple-darwin` target cross-compiles on the ARM `macos-15` runner and
+its smoke test runs under Rosetta 2.
 
 Linux GNU compatibility policy:
 - Linux release binaries are built on `ubuntu-22.04` to keep the glibc floor
