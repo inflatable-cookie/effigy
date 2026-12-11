@@ -171,6 +171,41 @@ fn secrets_init_creates_empty_encrypted_vault() {
 }
 
 #[test]
+fn secrets_init_non_tty_refusal_names_public_passphrase_environment_variable() {
+    let root = temp_workspace("secrets-init-non-tty-refusal");
+    write_root_manifest(&root, declared_secrets_manifest());
+    let _env = EnvGuard::set_many(&[
+        ("EFFIGY_MANAGED_PANE", None),
+        ("EFFIGY_TEST_SECRETS_PASSPHRASE", None),
+        ("EFFIGY_INTERNAL_SECRET_PASSPHRASE", None),
+        ("EFFIGY_SECRET_PASSPHRASE", None),
+    ]);
+    crate::runner::secret_session::forget_session_passphrase_for_tests();
+    assert!(
+        !std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        "this test exercises the non-TTY refusal"
+    );
+
+    let error = run_command(Command::Secrets(SecretsArgs {
+        subcommand: SecretsSubcommand::Init,
+        repo_override: Some(root.clone()),
+        output_json: false,
+    }))
+    .expect_err("secrets init needs a passphrase when no vault exists");
+    let message = error.to_string();
+    assert!(message.contains("EFFIGY_SECRET_PASSPHRASE"), "{message}");
+    assert!(
+        !message.contains("EFFIGY_TEST_SECRETS_PASSPHRASE"),
+        "{message}"
+    );
+    assert!(
+        !root.join(".effigy/secrets/local.vault").exists(),
+        "refusal must not create a vault"
+    );
+    crate::runner::secret_session::forget_session_passphrase_for_tests();
+}
+
+#[test]
 fn secrets_init_runs_configured_generate_task_when_present() {
     let root = temp_workspace("secrets-init-generate");
     fs::create_dir_all(root.join("scripts")).expect("mkdir scripts");
