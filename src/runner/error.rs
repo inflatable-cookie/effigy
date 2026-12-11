@@ -1574,6 +1574,9 @@ impl From<effigy_containers::exec::ContainerExecError> for RunnerError {
             effigy_containers::exec::ContainerExecError::Refusal { command, reason } => {
                 Self::TaskInvocation(format!("{command} refused: {reason}"))
             }
+            failure @ effigy_containers::exec::ContainerExecError::Terminated { .. } => {
+                Self::TaskInvocation(failure.to_string())
+            }
             effigy_containers::exec::ContainerExecError::Failure {
                 command,
                 code,

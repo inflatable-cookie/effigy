@@ -1047,6 +1047,8 @@ const MKCERT: &str = include_str!("../support/private-mkcert.sh");
 
 const BACKEND: &str = r#"import sys,os,json,pathlib,time,socket
 root=pathlib.Path(os.environ['PRIVATE_BACKEND_ROOT']); cwd=pathlib.Path.cwd(); args=sys.argv[1:]
+if '--project-directory' in args:
+ cwd=pathlib.Path(args[args.index('--project-directory')+1])
 if pathlib.Path(sys.argv[0]).name=='colima':
  if args and args[0]=='list': pass
  elif args and args[0]=='status': print('Running')

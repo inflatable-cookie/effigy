@@ -245,12 +245,14 @@ fn unknown(error: ContainerExecError) -> Observed<bool> {
 
 fn unknown_reason(error: ContainerExecError) -> UnknownReason {
     match &error {
-        ContainerExecError::Failure { .. } => match error.engine_absence() {
-            Some(absence) => UnknownReason::ToolUnavailable(format!(
-                "the container runtime is not running: {absence}"
-            )),
-            None => UnknownReason::Inconsistent(error.to_string()),
-        },
+        ContainerExecError::Failure { .. } | ContainerExecError::Terminated { .. } => {
+            match error.engine_absence() {
+                Some(absence) => UnknownReason::ToolUnavailable(format!(
+                    "the container runtime is not running: {absence}"
+                )),
+                None => UnknownReason::Inconsistent(error.to_string()),
+            }
+        }
         ContainerExecError::Launch { .. } => UnknownReason::ToolUnavailable(error.to_string()),
         ContainerExecError::Refusal { .. } => UnknownReason::Unparsable(error.to_string()),
     }
@@ -1449,7 +1451,7 @@ mod tests {
         for phase in ["arming", "stopping"] {
             let fixture = EnvironmentFixture::new(
                 phase,
-                "#!/bin/sh\ncase \"$*\" in *'down --remove-orphans'*) echo stop >> idle-reap.log;; esac\n",
+                "#!/bin/sh\nargs=\"$*\"\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --project-directory ]; then cd \"$2\" || exit 1; break; fi; shift; done\ncase \"$args\" in *'down --remove-orphans'*) echo stop >> idle-reap.log;; esac\n",
             );
             let _env = fixture.env();
             let policy = fixture.policy();

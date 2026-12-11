@@ -1683,3 +1683,18 @@ fn predecessor_unsettled_names_acknowledge_and_detached_failure_promotes_it() {
         "{rendered}"
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn signal_terminated_container_failure_reaches_runner_diagnostic() {
+    use std::os::unix::process::ExitStatusExt;
+    let error = RunnerError::from(ContainerExecError::Terminated {
+        command: "colima delete".to_owned(),
+        status: std::process::ExitStatus::from_raw(9),
+        stdout: String::new(),
+        stderr: "stopped".to_owned(),
+    });
+    let message = error.to_string();
+    assert!(message.contains("signal: 9"), "{message}");
+    assert!(message.contains("stopped"), "{message}");
+}

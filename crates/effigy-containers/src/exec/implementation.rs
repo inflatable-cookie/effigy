@@ -56,6 +56,12 @@ pub enum ContainerExecError {
     /// diagnostic must never borrow a process exit code or claim a signal: it
     /// names the observation and the concrete reason it refused.
     Refusal { command: String, reason: String },
+    Terminated {
+        command: String,
+        status: std::process::ExitStatus,
+        stdout: String,
+        stderr: String,
+    },
     Failure {
         command: String,
         code: Option<i32>,
@@ -80,7 +86,7 @@ impl ContainerExecError {
     /// instead of reading the engine's text (effigy#933).
     pub fn engine_absence(&self) -> Option<super::engine::EngineAbsence> {
         match self {
-            Self::Failure { stdout, stderr, .. } => {
+            Self::Failure { stdout, stderr, .. } | Self::Terminated { stdout, stderr, .. } => {
                 super::engine::EngineAbsence::observed_in(stdout, stderr)
             }
             Self::Launch { .. } | Self::Refusal { .. } => None,
@@ -105,6 +111,21 @@ impl std::fmt::Display for ContainerExecError {
             }
             Self::Refusal { command, reason } => {
                 write!(f, "{command} refused: {reason}")
+            }
+            Self::Terminated {
+                command,
+                status,
+                stdout,
+                stderr,
+            } => {
+                write!(f, "{command} failed ({status})")?;
+                if !stdout.trim().is_empty() {
+                    write!(f, "\nstdout:\n{stdout}")?;
+                }
+                if !stderr.trim().is_empty() {
+                    write!(f, "\nstderr:\n{stderr}")?;
+                }
+                Ok(())
             }
             Self::Failure {
                 command,
