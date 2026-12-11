@@ -501,3 +501,113 @@ fn a_paused_release_run_names_what_it_waits_on() {
         "release reached stage `certify` (complete)"
     );
 }
+
+/// A standalone gate run executes commands without resolving a version, so a
+/// multi-identity release runs every configured gate instead of refusing
+/// (effigy#1294).
+#[test]
+fn standalone_release_gates_run_every_gate_on_a_multi_identity_release() {
+    use super::ops::run_standalone_release_gates;
+
+    let root = std::env::temp_dir().join(format!(
+        "effigy-release-multi-identity-gates-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(
+        root.join("effigy.toml"),
+        "[release.identities.contracts]\nkind = \"source\"\n\n[release.gates.alpha]\ncommand = \"printf alpha-ok > alpha.txt\"\n\n[release.gates.beta]\ncommand = \"printf beta-ok > beta.txt\"\n",
+    )
+    .expect("write manifest");
+
+    let resolved = effigy_core::resolver::ResolvedTarget {
+        resolved_root: root.clone(),
+        resolution_mode: effigy_core::resolver::ResolutionMode::Explicit,
+        evidence: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let run = run_standalone_release_gates(&resolved).expect("gates run");
+
+    assert!(run.passed, "blockers: {:?}", run.blockers);
+    assert!(run.blockers.is_empty());
+    assert_eq!(run.configured_gate_count, 2);
+    assert_eq!(run.executed_gate_count, 2);
+    assert!(!run.stopped_early);
+    assert!(root.join("alpha.txt").is_file(), "first gate ran");
+    assert!(root.join("beta.txt").is_file(), "second gate ran");
+
+    std::fs::remove_dir_all(&root).expect("remove fixture");
+}
+
+/// A failed gate on a multi-identity release fails the run and names the gate
+/// in the blockers, so the CLI refusal path exits non-zero (effigy#1294).
+#[test]
+fn standalone_release_gates_report_a_failed_gate_on_a_multi_identity_release() {
+    use super::ops::run_standalone_release_gates;
+
+    let root = std::env::temp_dir().join(format!(
+        "effigy-release-multi-identity-gate-failure-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(
+        root.join("effigy.toml"),
+        "[release.identities.contracts]\nkind = \"source\"\n\n[release.gates.smoke]\ncommand = \"printf gate-fail >&2; exit 7\"\n",
+    )
+    .expect("write manifest");
+
+    let resolved = effigy_core::resolver::ResolvedTarget {
+        resolved_root: root.clone(),
+        resolution_mode: effigy_core::resolver::ResolutionMode::Explicit,
+        evidence: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let run = run_standalone_release_gates(&resolved).expect("gate run reports");
+
+    assert!(!run.passed);
+    assert!(
+        run.blockers
+            .iter()
+            .any(|blocker| blocker == "gate `smoke` failed"),
+        "blockers: {:?}",
+        run.blockers
+    );
+
+    std::fs::remove_dir_all(&root).expect("remove fixture");
+}
+
+/// A broken gate declaration is still refused (and the CLI maps the refusal to
+/// a non-zero exit in both text and `--json` modes).
+#[test]
+fn standalone_release_gates_refuse_a_broken_gate_declaration() {
+    use super::ops::run_standalone_release_gates;
+
+    let root =
+        std::env::temp_dir().join(format!("effigy-release-broken-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(
+        root.join("effigy.toml"),
+        "[release.gates.bad]\ncommand = \"printf no\"\ntask = \"qa\"\n",
+    )
+    .expect("write manifest");
+
+    let resolved = effigy_core::resolver::ResolvedTarget {
+        resolved_root: root.clone(),
+        resolution_mode: effigy_core::resolver::ResolutionMode::Explicit,
+        evidence: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let error =
+        run_standalone_release_gates(&resolved).expect_err("broken gate declaration is refused");
+    let message = error.to_string();
+    assert!(
+        message.contains("release.gates.bad sets both `command` and `task`"),
+        "{message}"
+    );
+    assert_eq!(error.process_exit_code(), 1);
+
+    std::fs::remove_dir_all(&root).expect("remove fixture");
+}

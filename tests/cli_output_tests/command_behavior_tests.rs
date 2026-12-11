@@ -1938,6 +1938,108 @@ fn cli_release_gates_json_mode_stops_after_first_failure() {
     );
 }
 
+/// `effigy release gates` runs every configured gate on a multi-identity
+/// release instead of refusing the pipeline shape (effigy#1294). Text and
+/// `--json` both exit 0 when the gates pass.
+#[test]
+fn cli_release_gates_runs_on_a_multi_identity_release() {
+    let root = temp_workspace("cli-release-gates-multi-identity");
+    fs::write(
+        root.join("effigy.toml"),
+        "[release.identities.contracts]\nkind = \"source\"\n\n[release.gates.alpha]\ncommand = \"printf alpha-ok > alpha.txt\"\n\n[release.gates.beta]\ncommand = \"printf beta-ok > beta.txt\"\n",
+    )
+    .expect("write manifest");
+
+    let text = run_cli_command(&root, &["release", "gates"]);
+    assert!(
+        text.status.success(),
+        "text gates failed: {}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert!(root.join("alpha.txt").is_file(), "first gate ran");
+    assert!(root.join("beta.txt").is_file(), "second gate ran");
+    let stdout = String::from_utf8(text.stdout.clone()).expect("utf8 stdout");
+    assert!(stdout.contains("Release Gates"), "{stdout}");
+    assert!(stdout.contains("Passed: yes"), "{stdout}");
+
+    let json = run_json_cli_command(&root, &["release", "gates"]);
+    let parsed = parse_stdout_json(&json);
+    assert!(json.status.success(), "json gates failed: {parsed:?}");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["result"]["schema"], "effigy.release.gates.v1");
+    assert_eq!(parsed["result"]["passed"], true);
+    assert_eq!(parsed["result"]["configured_gate_count"], 2);
+    assert_eq!(parsed["result"]["executed_gate_count"], 2);
+    assert_eq!(parsed["result"]["blockers"], serde_json::json!([]));
+}
+
+/// A failed gate on a multi-identity release exits non-zero in both text and
+/// `--json` modes (effigy#1294).
+#[test]
+fn cli_release_gates_multi_identity_failure_exits_nonzero_in_text_and_json() {
+    let root = temp_workspace("cli-release-gates-multi-identity-failure");
+    fs::write(
+        root.join("effigy.toml"),
+        "[release.identities.contracts]\nkind = \"source\"\n\n[release.gates.smoke]\ncommand = \"printf gate-fail >&2; exit 7\"\n",
+    )
+    .expect("write manifest");
+
+    let text = run_cli_command(&root, &["release", "gates"]);
+    assert!(
+        !text.status.success(),
+        "a failed gate must exit non-zero in text mode"
+    );
+
+    let json = run_json_cli_command(&root, &["release", "gates"]);
+    let parsed = parse_stdout_json(&json);
+    assert!(
+        !json.status.success(),
+        "a failed gate must exit non-zero in json mode: {parsed:?}"
+    );
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["details"]["passed"], false);
+    let blockers = parsed["error"]["details"]["blockers"]
+        .as_array()
+        .expect("blockers array");
+    assert!(
+        blockers
+            .iter()
+            .any(|item| item.as_str() == Some("gate `smoke` failed")),
+        "missing smoke gate blocker: {blockers:?}"
+    );
+}
+
+/// A broken gate declaration is refused with a non-zero exit in both text and
+/// `--json` modes, never a passing empty run (effigy#1294).
+#[test]
+fn cli_release_gates_refused_config_exits_nonzero_in_text_and_json() {
+    let root = temp_workspace("cli-release-gates-refused-config");
+    fs::write(
+        root.join("effigy.toml"),
+        "[release.gates.bad]\ncommand = \"printf no\"\ntask = \"qa\"\n",
+    )
+    .expect("write manifest");
+
+    let text = run_cli_command(&root, &["release", "gates"]);
+    assert!(
+        !text.status.success(),
+        "a refused gate config must exit non-zero in text mode"
+    );
+    let stderr = String::from_utf8(text.stderr.clone()).expect("utf8 stderr");
+    assert!(
+        stderr.contains("release.gates.bad sets both `command` and `task`"),
+        "{stderr}"
+    );
+
+    let json = run_json_cli_command(&root, &["release", "gates"]);
+    let parsed = parse_stdout_json(&json);
+    assert!(
+        !json.status.success(),
+        "a refused gate config must exit non-zero in json mode: {parsed:?}"
+    );
+    assert_eq!(parsed["ok"], false);
+}
+
 /// `effigy release verify-install` retired into the repo task
 /// `release:verify:install` (contract 054 §4.4). The task installs a tag into a
 /// private root and exercises the installed binary.

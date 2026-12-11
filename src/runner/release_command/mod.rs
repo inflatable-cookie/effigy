@@ -1,6 +1,6 @@
 use effigy_cli::{ReleaseArgs, ReleaseSubcommand};
 use effigy_release::{
-    load_release_config, release_gate_run_payload, release_plan_payload, release_run_payload,
+    load_release_gates, release_gate_run_payload, release_plan_payload, release_run_payload,
     release_status_payload, render_release_abort_json, render_release_abort_text,
     render_release_gate_run_text, render_release_pipeline_plan_text, render_release_receipt_json,
     render_release_receipt_text, render_release_status_text, ReleaseAction, ReleaseRunOutcome,
