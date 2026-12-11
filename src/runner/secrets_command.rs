@@ -1485,16 +1485,14 @@ fn remove_local_unlock_credential(vault_path: &Path) -> Result<(), RunnerError> 
 
 fn read_secret_input(prompt: &str, test_env: &str) -> Result<SecretValue, RunnerError> {
     if test_env == "EFFIGY_TEST_SECRETS_PASSPHRASE" {
+        let missing_tty_error =
+            "`EFFIGY_SECRET_PASSPHRASE` is not set and secret input requires an interactive TTY";
         return crate::runner::secret_session::read_secret_passphrase(
             false,
             prompt,
-            &format!("`{test_env}` is not set and secret input requires an interactive TTY"),
+            missing_tty_error,
         )?
-        .ok_or_else(|| {
-            RunnerError::task_invocation(format!(
-                "`{test_env}` is not set and secret input requires an interactive TTY"
-            ))
-        });
+        .ok_or_else(|| RunnerError::task_invocation(missing_tty_error));
     }
     if let Ok(value) = std::env::var(test_env) {
         return Ok(SecretValue::new(value));
@@ -2396,5 +2394,28 @@ mod pane_prompt_tests {
             "a pane has no way to ask for an optional passphrase"
         );
         crate::runner::secret_session::forget_session_passphrase_for_tests();
+    }
+
+    #[test]
+    fn a_non_tty_passphrase_refusal_names_the_public_environment_variable() {
+        let _env = crate::contract_test_support::EnvGuard::set_many(&[
+            ("EFFIGY_MANAGED_PANE", None),
+            ("EFFIGY_TEST_SECRETS_PASSPHRASE", None),
+            ("EFFIGY_SECRET_PASSPHRASE", None),
+        ]);
+        crate::runner::secret_session::forget_session_passphrase_for_tests();
+        assert!(
+            !std::io::IsTerminal::is_terminal(&std::io::stdin()),
+            "this test exercises the non-TTY refusal"
+        );
+
+        let error = read_secret_input("Vault passphrase: ", "EFFIGY_TEST_SECRETS_PASSPHRASE")
+            .expect_err("a passphrase cannot be read without a TTY or environment value");
+        let message = error.to_string();
+        assert!(message.contains("EFFIGY_SECRET_PASSPHRASE"), "{message}");
+        assert!(
+            !message.contains("EFFIGY_TEST_SECRETS_PASSPHRASE"),
+            "{message}"
+        );
     }
 }
