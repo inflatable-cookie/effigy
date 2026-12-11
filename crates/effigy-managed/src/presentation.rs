@@ -13,9 +13,13 @@ use crate::{render_utf8, text_renderer};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedExecutionMode {
-    RenderPlan,
-    Headless,
+    /// An interactive terminal runs the session's TUI.
     Tui,
+    /// `--headless`, `--detach` or `EFFIGY_MANAGED_HEADLESS=1` follows the run as text.
+    Headless,
+    /// No interactive terminal and no `--headless`/`--detach`: a run refuses
+    /// before it starts anything. `--plan` never asks for a mode.
+    NonInteractive,
 }
 
 fn render_managed_task_plan(
@@ -62,23 +66,91 @@ pub fn managed_execution_mode() -> Result<ManagedExecutionMode, ManagedError> {
         ));
     }
     let tui_override = std::env::var("EFFIGY_MANAGED_TUI").ok();
-    if std::env::var("EFFIGY_MANAGED_HEADLESS")
+    let headless_env = std::env::var("EFFIGY_MANAGED_HEADLESS")
         .ok()
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-    {
-        return Ok(ManagedExecutionMode::Headless);
-    }
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    Ok(resolve_managed_execution_mode(
+        headless_env,
+        tui_override.as_deref(),
+        terminal,
+    ))
+}
 
-    let should_tui = match tui_override.as_deref() {
+/// The run's front end. Only an interactive terminal can host the TUI, so a
+/// forced `EFFIGY_MANAGED_TUI=1` still refuses without one. A run with no
+/// terminal and no headless env is `NonInteractive` and refuses before it
+/// starts, unless `--headless` or `--detach` already chose `Headless`.
+fn resolve_managed_execution_mode(
+    headless_env: bool,
+    tui_override: Option<&str>,
+    terminal: bool,
+) -> ManagedExecutionMode {
+    if headless_env {
+        return ManagedExecutionMode::Headless;
+    }
+    let wants_tui = match tui_override {
         Some("1") => true,
         Some(value) if value.eq_ignore_ascii_case("true") => true,
         Some("0") => false,
         Some(value) if value.eq_ignore_ascii_case("false") => false,
-        _ => std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        _ => terminal,
     };
-    if should_tui {
-        Ok(ManagedExecutionMode::Tui)
+    if wants_tui && terminal {
+        ManagedExecutionMode::Tui
     } else {
-        Ok(ManagedExecutionMode::RenderPlan)
+        ManagedExecutionMode::NonInteractive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_managed_execution_mode, ManagedExecutionMode};
+
+    #[test]
+    fn forced_tui_without_a_terminal_refuses() {
+        for forced in ["1", "true", "TRUE"] {
+            assert_eq!(
+                resolve_managed_execution_mode(false, Some(forced), false),
+                ManagedExecutionMode::NonInteractive,
+                "EFFIGY_MANAGED_TUI={forced} with no terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn default_without_a_terminal_refuses() {
+        assert_eq!(
+            resolve_managed_execution_mode(false, None, false),
+            ManagedExecutionMode::NonInteractive
+        );
+    }
+
+    #[test]
+    fn terminal_runs_the_tui_by_default_and_when_forced() {
+        assert_eq!(
+            resolve_managed_execution_mode(false, None, true),
+            ManagedExecutionMode::Tui
+        );
+        assert_eq!(
+            resolve_managed_execution_mode(false, Some("1"), true),
+            ManagedExecutionMode::Tui
+        );
+    }
+
+    #[test]
+    fn tui_disabled_refuses_even_on_a_terminal() {
+        assert_eq!(
+            resolve_managed_execution_mode(false, Some("0"), true),
+            ManagedExecutionMode::NonInteractive
+        );
+    }
+
+    #[test]
+    fn headless_env_wins_without_a_terminal() {
+        assert_eq!(
+            resolve_managed_execution_mode(true, Some("1"), false),
+            ManagedExecutionMode::Headless
+        );
     }
 }

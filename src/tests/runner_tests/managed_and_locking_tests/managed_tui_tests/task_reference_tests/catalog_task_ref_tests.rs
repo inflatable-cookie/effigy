@@ -1,6 +1,6 @@
 use crate::runner::tests::prelude::{
     assert_managed_output_case_table, assert_managed_output_derived_case_table,
-    create_workspace_dir, lock_test, managed_tui_env, write_catalog_a_and_catalog_c_dev_catalogs,
+    create_workspace_dir, lock_test, write_catalog_a_and_catalog_c_dev_catalogs,
     write_catalog_tasks, write_managed_tui_dev_manifest, write_managed_tui_dev_manifest_with_extra,
     ManagedInvocation, ManagedOutputCase, ManagedOutputDerivedCase, Path,
 };
@@ -52,11 +52,10 @@ fn expected_catalog_paths(root: &Path) -> Vec<String> {
 #[test]
 fn run_manifest_task_managed_tui_processes_can_reference_other_tasks() {
     let _guard = lock_test();
-    let _env = managed_tui_env();
     let cases = [ManagedOutputDerivedCase {
         workspace: "managed-task-refs",
         invocation: ManagedInvocation::Dev,
-        args: &[],
+        args: &["--plan"],
         expected: &["catalog_a-api", "catalog_c-dev"],
         expected_absent: &[],
         expected_derived: expected_catalog_paths,
@@ -69,12 +68,11 @@ fn run_manifest_task_managed_tui_processes_can_reference_other_tasks() {
 #[test]
 fn run_manifest_task_managed_tui_catalog_task_ref_contract_table() {
     let _guard = lock_test();
-    let _env = managed_tui_env();
     let cases = [
         ManagedOutputCase {
             workspace: "managed-compact-profile-refs",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &[
                 "profile: default",
                 "catalog_a-api",
@@ -88,7 +86,7 @@ fn run_manifest_task_managed_tui_catalog_task_ref_contract_table() {
         ManagedOutputCase {
             workspace: "managed-process-run-array",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &["printf start", "catalog_a-api", "printf done", "cd"],
             expected_absent: &[],
             setup: setup_process_run_array_task_refs,

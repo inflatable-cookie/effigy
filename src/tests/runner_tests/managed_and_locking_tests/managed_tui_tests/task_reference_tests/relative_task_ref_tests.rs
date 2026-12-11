@@ -1,7 +1,7 @@
 use crate::runner::tests::prelude::{
-    assert_managed_output_derived_case_table, lock_test, managed_tui_env,
-    write_catalog_manifest_with_alias, write_froyo_validate_catalog, write_root_manifest,
-    ManagedInvocation, ManagedOutputDerivedCase, Path,
+    assert_managed_output_derived_case_table, lock_test, write_catalog_manifest_with_alias,
+    write_froyo_validate_catalog, write_root_manifest, ManagedInvocation, ManagedOutputDerivedCase,
+    Path,
 };
 
 fn setup_relative_task_refs(root: &Path) {
@@ -25,11 +25,10 @@ fn expected_froyo_catalog_path(root: &Path) -> Vec<String> {
 #[test]
 fn run_manifest_task_managed_tui_relative_task_ref_contract_table() {
     let _guard = lock_test();
-    let _env = managed_tui_env();
     let cases = [ManagedOutputDerivedCase {
         workspace: "managed-relative-task-ref",
         invocation: ManagedInvocation::TaskWithRepo("catalog_b/dev"),
-        args: &[],
+        args: &["--plan"],
         expected: &["validate-stack", "froyo-validate"],
         expected_absent: &[],
         expected_derived: expected_froyo_catalog_path,

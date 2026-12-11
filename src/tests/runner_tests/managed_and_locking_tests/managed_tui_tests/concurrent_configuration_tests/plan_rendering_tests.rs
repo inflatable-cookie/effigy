@@ -1,6 +1,6 @@
 use crate::runner::tests::prelude::{
     assert_managed_output_case_table, install_fake_container_runtime, lock_test,
-    managed_plan_process_row, managed_tui_env, run_dev_with_repo, temp_workspace,
+    managed_plan_process_row, run_dev_with_repo, temp_workspace,
     write_managed_tui_container_lifecycle_manifest, write_ranked_catalog_tasks,
     write_ranked_task_ref_manifest, write_root_manifest, ManagedInvocation, ManagedOutputCase,
     Path,
@@ -110,12 +110,11 @@ fn setup_lifecycle_gateway_and_readiness_entry(root: &Path) {
 #[test]
 fn run_manifest_task_managed_tui_concurrent_plan_rendering_contract_table() {
     let _guard = lock_test();
-    let _env = managed_tui_env();
     let cases = [
         ManagedOutputCase {
             workspace: "managed-concurrent-entries",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &[
                 "Managed Task Plan",
                 "profile: default",
@@ -133,7 +132,7 @@ fn run_manifest_task_managed_tui_concurrent_plan_rendering_contract_table() {
         ManagedOutputCase {
             workspace: "managed-single-definition-ordered-profile",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &[
                 "tab-order: catalog_b/dev, catalog_c/dev, catalog_a/api, catalog_a/jobs",
                 "start-after-ms",
@@ -145,7 +144,7 @@ fn run_manifest_task_managed_tui_concurrent_plan_rendering_contract_table() {
         ManagedOutputCase {
             workspace: "managed-lifecycle-entry",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &[
                 "Managed Task Plan",
                 "tab-order: lifecycle, api",
@@ -159,7 +158,7 @@ fn run_manifest_task_managed_tui_concurrent_plan_rendering_contract_table() {
         ManagedOutputCase {
             workspace: "managed-lifecycle-and-shell-entry",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &[
                 "Managed Task Plan",
                 "tab-order: lifecycle, terminal, api",
@@ -175,7 +174,7 @@ fn run_manifest_task_managed_tui_concurrent_plan_rendering_contract_table() {
         ManagedOutputCase {
             workspace: "managed-lifecycle-and-shell-service-entry",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &[
                 "Managed Task Plan",
                 "tab-order: lifecycle, terminal, api",
@@ -188,7 +187,7 @@ fn run_manifest_task_managed_tui_concurrent_plan_rendering_contract_table() {
         ManagedOutputCase {
             workspace: "managed-lifecycle-readiness-entry",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &[
                 "Managed Task Plan",
                 "readiness-wait: enabled",
@@ -202,7 +201,7 @@ fn run_manifest_task_managed_tui_concurrent_plan_rendering_contract_table() {
         ManagedOutputCase {
             workspace: "managed-lifecycle-gateway-and-readiness-entry",
             invocation: ManagedInvocation::DevWithRepo,
-            args: &[],
+            args: &["--plan"],
             expected: &[
                 "Managed Task Plan",
                 "gateway-auto-start: enabled",
@@ -220,11 +219,10 @@ fn run_manifest_task_managed_tui_concurrent_plan_rendering_contract_table() {
 #[test]
 fn run_manifest_task_managed_tui_plan_renders_explicit_concurrent_setup() {
     let _guard = lock_test();
-    let _env = managed_tui_env();
     let root = temp_workspace("managed-concurrent-setup-entry");
     setup_concurrent_entries_with_setup(&root);
     let _runtime = install_fake_container_runtime(&root);
-    let output = run_dev_with_repo(&root, &[]).expect("managed plan should render");
+    let output = run_dev_with_repo(&root, &["--plan"]).expect("managed plan should render");
     let root_path = root.display().to_string();
     let quoted_root = effigy_core::shell::shell_quote(&root_path);
     let expected_run = format!(

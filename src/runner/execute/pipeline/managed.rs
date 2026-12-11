@@ -102,12 +102,12 @@ pub(in crate::runner) fn run_managed_task(
         ContainerExecutionBinding::None | ContainerExecutionBinding::Host
     ) || container_handoff;
     let mut host_aliases = match execution_mode {
-        ManagedExecutionMode::RenderPlan => None,
+        ManagedExecutionMode::NonInteractive => None,
         _ => super::super::host_alias::session_host_alias_resolver(preflight, selection)?,
     };
     let host_env_aliases = match (&host_aliases, execution_mode) {
         (Some(resolver), _) => resolver.hosts(),
-        (None, ManagedExecutionMode::RenderPlan) => {
+        (None, ManagedExecutionMode::NonInteractive) => {
             super::super::host_alias::session_host_plan_env_aliases(preflight, selection)?
         }
         (None, _) => Vec::new(),
@@ -191,16 +191,10 @@ pub(in crate::runner) fn run_managed_task(
         container_handoff,
         host_aliases: &mut host_aliases,
     };
-    if owner.is_none() && execution_mode == ManagedExecutionMode::RenderPlan {
-        let plan = displayed_plan(&context, plan)?;
-        return render_managed_plan(
-            &preflight.selector.task_name,
-            &selection.catalog.catalog_root,
-            &selection.catalog.manifest_path,
-            plan,
-        )
-        .map(Some)
-        .map_err(Into::into);
+    // Checked after the plan resolves, so a manifest error keeps its own
+    // message, and before any alias, environment, gate or supervisor starts.
+    if execution_mode == ManagedExecutionMode::NonInteractive {
+        return Err(refuse_without_terminal(&preflight.selector.task_name));
     }
     if run_key.is_some() {
         return Err(RunnerError::task_invocation(format!(
@@ -220,6 +214,98 @@ pub(in crate::runner) fn run_managed_task(
             start_managed_run(&mut context, plan, front)
         }
     }
+}
+
+/// A managed run with no terminal and neither `--headless` nor `--detach`.
+/// Exit 0 must never mean a session that was never started, so this refuses
+/// before any environment, gate or supervisor is touched.
+fn refuse_without_terminal(task: &str) -> RunnerError {
+    RunnerError::task_invocation(format!(
+        "managed task `{task}` needs an interactive terminal; nothing was started. \
+         Use `effigy {task} --headless` to follow the run as text, or `effigy {task} --detach` \
+         to start it in the background. `effigy --plan {task}` shows the plan."
+    ))
+}
+
+/// The runtime args a managed plan resolves with. A run's own `--headless`
+/// and `--detach` are neither a profile name nor passthrough, so the plan
+/// drops them exactly as the run does. A control verb keeps its arguments.
+pub(in crate::runner) fn managed_plan_runtime_args(
+    preflight: &ExecutionPreflight,
+) -> Result<effigy_tasks::TaskRuntimeArgs, RunnerError> {
+    let invocation = parse_managed_invocation(&preflight.runtime_args_exec)?;
+    Ok(match invocation.action {
+        ManagedInvocation::Run { .. } => invocation.runtime_args,
+        _ => preflight.runtime_args_exec.clone(),
+    })
+}
+
+/// `effigy --plan <managed task>` in text: the managed plan the run would
+/// start, rendered with nothing started. JSON keeps the task plan payload,
+/// and a non-TUI task keeps its generic plan.
+pub(in crate::runner) fn render_plan_text(
+    preflight: &ExecutionPreflight,
+    selection: &TaskSelection<'_>,
+) -> Result<Option<String>, RunnerError> {
+    if preflight.output_json || selection.task.mode.as_deref() != Some("tui") {
+        return Ok(None);
+    }
+    let binding_resolution = resolve_execution_binding_resolution(
+        selection
+            .catalog
+            .manifest
+            .task_defaults
+            .as_ref()
+            .and_then(|defaults| defaults.run_in),
+        selection.catalog.manifest.systems.as_ref(),
+        selection.catalog.manifest.containers.as_ref(),
+        &preflight.selector.task_name,
+        selection.task,
+        "managed task plan",
+    )?;
+    let container_handoff = inside_container_handoff();
+    let host_placed = matches!(
+        binding_resolution.binding(),
+        ContainerExecutionBinding::None | ContainerExecutionBinding::Host
+    ) || container_handoff;
+    let host_env_aliases =
+        super::super::host_alias::session_host_plan_env_aliases(preflight, selection)?;
+    let invocation = parse_managed_invocation(&preflight.runtime_args_exec)?;
+    if !matches!(invocation.action, ManagedInvocation::Run { .. }) {
+        // A control verb is not a plan: the generic task plan stands.
+        return Ok(None);
+    }
+    let Some(plan) = resolve_managed_task_plan(
+        &preflight.selector,
+        selection.catalog,
+        selection.task,
+        &invocation.runtime_args,
+        &preflight.catalogs,
+        &selection.catalog.catalog_root,
+        &host_env_aliases,
+        host_placed,
+        &effigy_routing::resolve_task_selection,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut host_aliases = None;
+    let context = ManagedContext {
+        preflight,
+        selection,
+        binding_resolution: &binding_resolution,
+        container_handoff,
+        host_aliases: &mut host_aliases,
+    };
+    let plan = displayed_plan(&context, plan)?;
+    render_managed_plan(
+        &preflight.selector.task_name,
+        &selection.catalog.catalog_root,
+        &selection.catalog.manifest_path,
+        plan,
+    )
+    .map(Some)
+    .map_err(Into::into)
 }
 
 /// `status`, `logs` and `stop` of one managed task and profile.

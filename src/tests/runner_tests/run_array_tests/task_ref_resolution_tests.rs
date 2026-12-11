@@ -8,6 +8,7 @@ use crate::runner::tests::prelude::{
     write_validate_manifest_template, BuiltinTestTaskRefCase, Path, RunArrayTaskOutputCase,
     RunArrayTaskOutputDerivedCase, RunArrayTaskRefParseErrorCase, RunArrayValidateMarkerCase,
 };
+use crate::runner::RunnerError;
 
 fn setup_task_ref_inline_args(root: &Path, marker: &Path) {
     write_capture_task_ref_validate_manifest(
@@ -171,7 +172,20 @@ run = { task = "dev_stack" }
     let root = temp_workspace("run-array-task-ref-managed-concurrent");
     write_validate_manifest(&root, manifest);
 
-    run_validate_ok(&root, &[]);
+    // The reference resolves to the managed task. Without a terminal, the
+    // managed run refuses by name before it starts anything (2026-12-11 ruling).
+    let err = run_validate_err(&root, &[]);
+    let RunnerError::TaskCommandFailure { stderr, .. } = &err else {
+        panic!("expected the managed step to refuse, got {err:?}");
+    };
+    assert!(
+        stderr.contains("managed task `dev_stack` needs an interactive terminal"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("--headless") && stderr.contains("--detach"),
+        "{stderr}"
+    );
 }
 
 #[test]

@@ -66,6 +66,20 @@ pub(super) fn render_resolved_selector_plan(
     preflight: &ExecutionPreflight,
     selection: &effigy_manifest::TaskSelection<'_>,
 ) -> Result<String, RunnerError> {
+    let generic = render_generic_selector_plan(preflight, selection)?;
+    // A managed task keeps its task plan, with the same `Selector:` and
+    // `Command:` lines, and adds the managed process table after it. JSON
+    // stays the task plan payload.
+    match managed::render_plan_text(preflight, selection)? {
+        Some(table) => Ok(format!("{}\n\n{table}", generic.trim_end())),
+        None => Ok(generic),
+    }
+}
+
+fn render_generic_selector_plan(
+    preflight: &ExecutionPreflight,
+    selection: &effigy_manifest::TaskSelection<'_>,
+) -> Result<String, RunnerError> {
     let runtime = plan_runtime_target(preflight, selection)?;
     // Mirrors execution: a run-less task bound to a named container opens that
     // workspace's shell instead of running a command.
@@ -200,11 +214,12 @@ fn plan_command_shape(
         ) || super::workspace_seeded::inside_container_handoff();
         let host_env_aliases =
             super::host_alias::session_host_plan_env_aliases(preflight, selection)?;
+        let runtime_args = managed::managed_plan_runtime_args(preflight)?;
         let Some(plan) = resolve_managed_task_plan(
             &preflight.selector,
             selection.catalog,
             selection.task,
-            &preflight.runtime_args_exec,
+            &runtime_args,
             &preflight.catalogs,
             &selection.catalog.catalog_root,
             &host_env_aliases,

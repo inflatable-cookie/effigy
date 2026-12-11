@@ -615,7 +615,14 @@ fn session_plans_scope_aliases_to_host_entries() {
 /// One entry of a rendered session plan: the plan's `Command:` line lists each
 /// process as `<name>: <command>`, separated by `; `.
 fn plan_entry<'a>(plan: &'a str, name: &str) -> &'a str {
-    plan.split("; ")
+    // Only the `Command:` line lists the entries. A managed plan table may
+    // follow it, and its rows are not entries.
+    let command = plan
+        .lines()
+        .find_map(|line| line.strip_prefix("Command: "))
+        .unwrap_or_else(|| panic!("the plan has a `Command:` line: {plan}"));
+    command
+        .split("; ")
         .find(|entry| entry.contains(&format!("{name}: ")))
         .unwrap_or_else(|| panic!("the `{name}` entry renders: {plan}"))
 }
