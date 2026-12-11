@@ -7,7 +7,6 @@ publish = false
 description = "Runtime session and orchestration helpers for Effigy"
 
 [dependencies]
-anstyle = "1"
 effigy-catalog = { path = "../effigy-catalog" }
 effigy-containers = { path = "../effigy-containers" }
 effigy-core = { path = "../effigy-core" }

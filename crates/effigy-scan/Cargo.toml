@@ -10,7 +10,6 @@ description = "Workspace scan engine for Effigy (options, execution, render)"
 effigy-manifest = { path = "../effigy-manifest" }
 globset = "0.4"
 ignore = "0.4"
-nix = { version = "0.32", default-features = false, features = ["process", "signal"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
