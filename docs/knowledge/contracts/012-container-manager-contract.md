@@ -103,7 +103,9 @@ Remaining compatibility and Barge adapter boundaries:
   Compose argument builders; `effigy-containers::exec` keeps the Colima adapter
   (`exec/colima_runtime.rs`) and direct exec helpers. Colima lifecycle,
   recovery, PID-verified hostagent cleanup, SSH-agent repair and guest
-  maintenance live in `barge_containers::colima`, not here
+  maintenance live in `barge_containers::colima`, not here. Colima command
+  failures preserve a terminating signal in the runner diagnostic, and launch
+  failures distinguish a missing program from a missing working directory
 - those wrappers must not leak back into runner command code
 - runner command code takes backend correlation from compose invocation plans
   (`detect_backend` with policy/env detection). `operation_report` /

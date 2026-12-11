@@ -147,14 +147,22 @@ fn colima_error(error: ColimaError) -> ContainerExecError {
     match error {
         ColimaError::CommandFailed {
             operation,
-            code,
+            status,
             stdout,
             stderr,
-        } => ContainerExecError::Failure {
-            command: operation.to_owned(),
-            code,
-            stdout,
-            stderr,
+        } => match status.code() {
+            Some(code) => ContainerExecError::Failure {
+                command: operation.to_owned(),
+                code: Some(code),
+                stdout,
+                stderr,
+            },
+            None => ContainerExecError::Terminated {
+                command: operation.to_owned(),
+                status,
+                stdout,
+                stderr,
+            },
         },
         ColimaError::Timeout { operation, timeout } => ContainerExecError::Failure {
             command: operation.to_owned(),
@@ -933,11 +941,18 @@ mod error_mapping_tests {
     use crate::exec::{error_is_timeout, ContainerExecError};
     use barge_containers::colima::ColimaError;
 
+    #[cfg(unix)]
+    fn exit_status(raw: i32) -> std::process::ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(raw)
+    }
+
     #[test]
+    #[cfg(unix)]
     fn barge_command_failures_keep_effigys_failure_fields() {
         let error = colima_error(ColimaError::CommandFailed {
             operation: "colima status",
-            code: Some(2),
+            status: exit_status(2 << 8),
             stdout: "out".to_owned(),
             stderr: "err".to_owned(),
         });
@@ -954,6 +969,59 @@ mod error_mapping_tests {
             }
             other => panic!("expected a failure, got {other}"),
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn signal_terminated_colima_failure_keeps_signal_and_output() {
+        let error = colima_error(ColimaError::CommandFailed {
+            operation: "colima delete",
+            status: exit_status(9),
+            stdout: "out".to_owned(),
+            stderr: "err".to_owned(),
+        });
+        let message = error.to_string();
+        assert!(message.contains("signal: 9"), "{message}");
+        assert!(message.contains("stdout:\nout"), "{message}");
+        assert!(message.contains("stderr:\nerr"), "{message}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn missing_program_and_directory_diagnostics_survive_colima_mapping() {
+        use barge_containers::Invocation;
+        use std::process::Command;
+        use std::time::Duration;
+
+        let missing_program = Invocation::new(
+            Command::new("effigy-test-missing-program-1303"),
+            "colima",
+            Duration::from_secs(1),
+        )
+        .output()
+        .expect_err("missing program");
+        let message = colima_error(ColimaError::Engine(missing_program)).to_string();
+        assert!(
+            message.contains("program effigy-test-missing-program-1303 was not found"),
+            "{message}"
+        );
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let missing_dir = dir.path().join("missing");
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(&missing_dir);
+        let missing_cwd = Invocation::new(command, "colima", Duration::from_secs(1))
+            .output()
+            .expect_err("missing directory");
+        let message = colima_error(ColimaError::Engine(missing_cwd)).to_string();
+        assert!(
+            message.contains("working directory") && message.contains("is missing"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&missing_dir.display().to_string()),
+            "{message}"
+        );
     }
 
     #[test]

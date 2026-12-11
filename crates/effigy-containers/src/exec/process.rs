@@ -1496,7 +1496,9 @@ pub(crate) fn error_is_timeout(error: &ContainerExecError) -> bool {
     match error {
         ContainerExecError::Failure { stderr, .. } => stderr.contains("command timed out"),
         // An observation that refused its evidence never timed out a child.
-        ContainerExecError::Launch { .. } | ContainerExecError::Refusal { .. } => false,
+        ContainerExecError::Launch { .. }
+        | ContainerExecError::Refusal { .. }
+        | ContainerExecError::Terminated { .. } => false,
     }
 }
 

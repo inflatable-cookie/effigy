@@ -84,9 +84,8 @@ impl From<ContainerExecError> for EffigyRuntimeError {
             ContainerExecError::Refusal { command, reason } => {
                 Self::task_invocation(format!("{command} refused: {reason}"))
             }
-            failure @ ContainerExecError::Failure { .. } => {
-                Self::task_invocation(failure.to_string())
-            }
+            failure @ (ContainerExecError::Failure { .. }
+            | ContainerExecError::Terminated { .. }) => Self::task_invocation(failure.to_string()),
         }
     }
 }
