@@ -935,4 +935,5 @@ environment, and its message names both flags. It used to print the plan and
 exit `0`, which scripts and agents read as a started session. Text `--plan`
 now shows the managed plan that the fallback printed, and still exits `0`; JSON
 `--plan` keeps `effigy.task.plan.v1`. `EFFIGY_MANAGED_TUI=0` without a flag
-refuses too, since the mode is what decides.
+refuses too, since the mode is what decides. A forced `EFFIGY_MANAGED_TUI=1|true`
+refuses as well when there is no terminal: only a terminal can host the TUI.
