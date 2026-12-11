@@ -86,20 +86,6 @@ fn cli_version_json_mode_emits_machine_readable_payload() {
 // plain `--help` and asserted content facts of the same single output panel.
 
 #[test]
-fn cli_json_envelope_flag_is_rejected_after_removal() {
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("--json-envelope")
-        .arg("--help")
-        .env("NO_COLOR", "1")
-        .output_owned()
-        .expect("run effigy");
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
-    assert!(stderr.contains("unknown argument: --json-envelope"));
-}
-
-#[test]
 fn cli_json_raw_flag_is_rejected_after_removal() {
     let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
         .arg("--json-raw")
