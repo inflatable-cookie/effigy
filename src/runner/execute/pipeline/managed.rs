@@ -227,6 +227,19 @@ fn refuse_without_terminal(task: &str) -> RunnerError {
     ))
 }
 
+/// The runtime args a managed plan resolves with. A run's own `--headless`
+/// and `--detach` are neither a profile name nor passthrough, so the plan
+/// drops them exactly as the run does. A control verb keeps its arguments.
+pub(in crate::runner) fn managed_plan_runtime_args(
+    preflight: &ExecutionPreflight,
+) -> Result<effigy_tasks::TaskRuntimeArgs, RunnerError> {
+    let invocation = parse_managed_invocation(&preflight.runtime_args_exec)?;
+    Ok(match invocation.action {
+        ManagedInvocation::Run { .. } => invocation.runtime_args,
+        _ => preflight.runtime_args_exec.clone(),
+    })
+}
+
 /// `effigy --plan <managed task>` in text: the managed plan the run would
 /// start, rendered with nothing started. JSON keeps the task plan payload,
 /// and a non-TUI task keeps its generic plan.

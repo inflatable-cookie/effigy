@@ -214,11 +214,12 @@ fn plan_command_shape(
         ) || super::workspace_seeded::inside_container_handoff();
         let host_env_aliases =
             super::host_alias::session_host_plan_env_aliases(preflight, selection)?;
+        let runtime_args = managed::managed_plan_runtime_args(preflight)?;
         let Some(plan) = resolve_managed_task_plan(
             &preflight.selector,
             selection.catalog,
             selection.task,
-            &preflight.runtime_args_exec,
+            &runtime_args,
             &preflight.catalogs,
             &selection.catalog.catalog_root,
             &host_env_aliases,

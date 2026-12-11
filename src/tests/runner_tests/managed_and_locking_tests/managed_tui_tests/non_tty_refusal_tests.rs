@@ -1,7 +1,39 @@
 use crate::runner::tests::prelude::{
     fs, install_fake_container_runtime, lock_test, managed_tui_env, run_dev_with_repo,
-    temp_workspace, write_managed_tui_container_lifecycle_manifest, EnvGuard,
+    temp_workspace, write_managed_tui_container_lifecycle_manifest, write_root_manifest, EnvGuard,
 };
+
+/// Plan inspection takes the run's own `--headless` and `--detach` without
+/// reading them as a profile name or passthrough, so the refusal's suggested
+/// invocations still show their plan.
+#[test]
+fn run_manifest_task_managed_plan_accepts_the_run_flags() {
+    let _guard = lock_test();
+    let root = temp_workspace("managed-plan-run-flags");
+    write_root_manifest(
+        &root,
+        r#"[tasks.dev]
+mode = "tui"
+concurrent = [{ name = "api", run = "printf api", start = 1, tab = 1 }]
+"#,
+    );
+    for flag in ["--headless", "--detach"] {
+        let output = run_dev_with_repo(&root, &["--plan", flag])
+            .unwrap_or_else(|error| panic!("`--plan {flag}` should render: {error}"));
+        assert!(
+            output.lines().any(|line| line == "Managed Task Plan"),
+            "{output}"
+        );
+        assert!(
+            output.lines().any(|line| line == "profile: default"),
+            "{output}"
+        );
+        assert!(
+            output.lines().any(|line| line.starts_with("Command: ")),
+            "{output}"
+        );
+    }
+}
 
 /// Operator ruling (Tom Wright, 2026-12-11): a managed run without an
 /// interactive terminal, `--headless` or `--detach` exits non-zero before it
