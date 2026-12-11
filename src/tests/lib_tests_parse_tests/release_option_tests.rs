@@ -19,6 +19,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 subcommand: ReleaseSubcommand::Status { check_gates: true },
                 repo_override: Some(PathBuf::from("/tmp/repo")),
                 output_json: true,
+                task_platform: None,
             }),
         ),
         (
@@ -27,6 +28,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 subcommand: ReleaseSubcommand::Gates,
                 repo_override: Some(PathBuf::from("/tmp/repo")),
                 output_json: true,
+                task_platform: None,
             }),
         ),
         (
@@ -46,6 +48,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 },
                 repo_override: Some(PathBuf::from("/tmp/repo")),
                 output_json: true,
+                task_platform: None,
             }),
         ),
         (
@@ -57,6 +60,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 },
                 repo_override: None,
                 output_json: false,
+                task_platform: None,
             }),
         ),
         (
@@ -76,6 +80,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 },
                 repo_override: None,
                 output_json: true,
+                task_platform: None,
             }),
         ),
         (
@@ -87,6 +92,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 },
                 repo_override: None,
                 output_json: false,
+                task_platform: None,
             }),
         ),
         (
@@ -97,6 +103,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 },
                 repo_override: Some(PathBuf::from("/tmp/repo")),
                 output_json: true,
+                task_platform: None,
             }),
         ),
         (
@@ -107,6 +114,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 },
                 repo_override: None,
                 output_json: true,
+                task_platform: None,
             }),
         ),
         (
@@ -117,6 +125,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 },
                 repo_override: None,
                 output_json: true,
+                task_platform: None,
             }),
         ),
     ];
@@ -208,6 +217,7 @@ fn parse_release_run_id_verbs_and_refusals() {
                 subcommand: subcommand.clone(),
                 repo_override: None,
                 output_json: *output_json,
+                task_platform: None,
             }),
             "{args:?}"
         );

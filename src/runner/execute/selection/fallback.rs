@@ -43,10 +43,11 @@ pub(super) fn run_fallback_route<'a>(
                     &preflight.resolved.resolved_root,
                 )
             });
-        let platform = task
+        let cli_platform = task
             .options
             .as_ref()
-            .and_then(|options| options.task_platform.as_deref())
+            .and_then(|options| options.task_platform.as_deref());
+        let platform = cli_platform
             .or_else(|| {
                 catalog
                     .and_then(|catalog| catalog.manifest.task_defaults.as_ref())
@@ -56,9 +57,12 @@ pub(super) fn run_fallback_route<'a>(
                 effigy_manifest::ManifestTaskPlatform::parse(value).expect("platform was validated")
             })
             .unwrap_or_default();
-        Some(crate::runner::task_engine::SpawnScope::platform(
-            (!platform.is_local()).then(|| platform.to_string()),
-        ))
+        Some(
+            crate::runner::task_engine::SpawnScope::platform_with_explicit(
+                (!platform.is_local()).then(|| platform.to_string()),
+                cli_platform.is_some(),
+            ),
+        )
     };
     match route {
         Route::Task { selection } => Ok(SelectionResolution::Selected { selection }),

@@ -7,6 +7,12 @@ use crate::{unknown_argument, CliParseError, Command};
 /// inherits the same wait (effigy#1018).
 pub const LOCK_WAIT_ENV: &str = "EFFIGY_LOCK_WAIT_MS";
 
+/// The environment name an explicit `--platform` is exported under, so a
+/// nested Effigy invocation (a run-array child process, a release gate
+/// task) resolves the operator's platform instead of its own manifest
+/// platform. A nested invocation's own `--platform` flag wins over it.
+pub const PLATFORM_ENV: &str = "EFFIGY_PLATFORM";
+
 const LOCK_WAIT_SUPPORTED_FORMS: &str = "`--lock-wait-ms` applies to a task or a skill run: `effigy --lock-wait-ms <MS> <task>` or `effigy --lock-wait-ms <MS> skill run <skill>/<task>`";
 
 pub use effigy_core::task_args::GlobalCliOptions;
@@ -115,6 +121,40 @@ pub fn export_lock_wait_env(options: &GlobalCliOptions) {
     }
 }
 
+/// Exports an explicit `--platform` for nested Effigy invocations, like
+/// [`export_lock_wait_env`] exports the lock wait. Only an explicit flag
+/// (or an already-inherited value) writes the variable.
+pub fn export_platform_env(options: &GlobalCliOptions) {
+    if let Some(platform) = options.task_platform.as_ref() {
+        export_platform_value(platform);
+    }
+}
+
+/// Exports one platform value for nested Effigy invocations.
+pub fn export_platform_value(platform: &str) {
+    std::env::set_var(PLATFORM_ENV, platform);
+}
+
+/// Fills `options.task_platform` from [`PLATFORM_ENV`] when the invocation
+/// named no `--platform` itself and its command form accepts one (`eligible`:
+/// a task or a release command). An explicit flag always wins. The variable
+/// is only ever written from a validated `--platform`, so a value that does
+/// not parse is refused like a bad flag.
+pub fn apply_inherited_platform_env(
+    options: &mut GlobalCliOptions,
+    eligible: bool,
+) -> Result<(), CliParseError> {
+    if !eligible || options.task_platform.is_some() {
+        return Ok(());
+    }
+    let inherited = match std::env::var(PLATFORM_ENV) {
+        Ok(value) if !value.trim().is_empty() => value,
+        _ => return Ok(()),
+    };
+    options.task_platform = Some(parse_platform(inherited.trim())?);
+    Ok(())
+}
+
 pub(super) fn strip_global_json_flags(args: Vec<String>) -> (Vec<String>, bool) {
     let mut stripped = Vec::with_capacity(args.len());
     let mut json_mode = false;
@@ -161,8 +201,13 @@ pub fn apply_global_cli_options(
             LOCK_WAIT_SUPPORTED_FORMS.to_owned(),
         ));
     }
-    if options.task_platform.is_some() {
-        return Err(unknown_argument("--platform"));
+    if let Some(platform) = options.task_platform.clone() {
+        // A release invocation carries the explicit platform into its gate
+        // tasks; every other non-task form keeps refusing it.
+        match &mut cmd {
+            Command::Release(args) => args.task_platform = Some(platform),
+            _ => return Err(unknown_argument("--platform")),
+        }
     }
     if options.task_plan {
         return Err(unknown_argument("--plan"));
@@ -569,5 +614,53 @@ mod platform_tests {
             strip_global_cli_flags(vec!["--platform=linux".into(), "--version".into()])
                 .expect("flags");
         assert!(apply_global_cli_options(Command::Version, &options).is_err());
+    }
+
+    #[test]
+    fn platform_is_carried_into_a_release_invocation() {
+        let (_, mut options) =
+            strip_global_cli_flags(vec!["--platform=local".into(), "release".into()])
+                .expect("flags");
+        let applied = apply_global_cli_options(
+            Command::Release(crate::ReleaseArgs {
+                subcommand: crate::ReleaseSubcommand::Gates,
+                repo_override: None,
+                output_json: false,
+                task_platform: None,
+            }),
+            &options,
+        )
+        .expect("a release invocation accepts --platform");
+        match applied {
+            Command::Release(args) => {
+                assert_eq!(args.task_platform.as_deref(), Some("local"));
+            }
+            other => panic!("expected release command, got {other:?}"),
+        }
+        // Without the flag the release keeps no platform.
+        options.task_platform = None;
+        assert!(apply_global_cli_options(Command::Version, &options).is_ok());
+    }
+
+    #[test]
+    fn an_inherited_platform_env_fills_only_an_absent_flag_on_eligible_forms() {
+        std::env::set_var(PLATFORM_ENV, "local");
+        let mut inherited = GlobalCliOptions::default();
+        apply_inherited_platform_env(&mut inherited, true).expect("inherit");
+        assert_eq!(inherited.task_platform.as_deref(), Some("local"));
+
+        // An explicit flag on this invocation wins over the inherited value.
+        let mut flagged = GlobalCliOptions {
+            task_platform: Some("linux-any".to_owned()),
+            ..GlobalCliOptions::default()
+        };
+        apply_inherited_platform_env(&mut flagged, true).expect("flag wins");
+        assert_eq!(flagged.task_platform.as_deref(), Some("linux-any"));
+
+        // A form that refuses `--platform` never sees the inherited value.
+        let mut ineligible = GlobalCliOptions::default();
+        apply_inherited_platform_env(&mut ineligible, false).expect("ineligible");
+        assert_eq!(ineligible.task_platform, None);
+        std::env::remove_var(PLATFORM_ENV);
     }
 }

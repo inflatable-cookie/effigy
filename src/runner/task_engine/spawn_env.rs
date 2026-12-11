@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 pub(in crate::runner) struct LaunchInputs {
     env: Vec<(String, EnvOverride)>,
     platform: Option<Option<String>>,
+    /// The platform came from an explicit CLI `--platform` (or an inherited
+    /// explicit scope), so it outranks a nested task's own manifest
+    /// `platform` instead of being replaced by it.
+    platform_explicit: bool,
     capture: bool,
     deadline: Option<Instant>,
 }
@@ -28,15 +32,20 @@ impl SpawnScope {
             .unwrap_or_else(|| LaunchInputs {
                 env: Vec::new(),
                 platform: None,
+                platform_explicit: false,
                 capture: false,
                 deadline: effigy_core::run_deadline::workload_ceiling(),
             })
     }
 
-    pub(in crate::runner) fn platform(value: Option<String>) -> Self {
+    /// A platform scope with its provenance: `explicit` marks a CLI
+    /// `--platform` override, which a nested task must not replace with its
+    /// own manifest platform.
+    pub(in crate::runner) fn platform_with_explicit(value: Option<String>, explicit: bool) -> Self {
         let mut inputs = Self::capture();
         inputs.env.retain(|(key, _)| key != "OXIDE_PLATFORM");
         inputs.platform = Some(value);
+        inputs.platform_explicit = explicit;
         SCOPES.with(|scopes| scopes.borrow_mut().push(inputs));
         Self
     }
@@ -157,6 +166,30 @@ pub(in crate::runner) fn platform_override() -> Option<Option<String>> {
     })
 }
 
+/// The selected platform when it came from an explicit CLI `--platform`:
+/// the outer `Some` means an explicit scope is live, the inner value is
+/// `Some(platform)` for a non-local platform and `None` for `local`.
+/// A nested task keeps this platform instead of its manifest's.
+pub(in crate::runner) fn explicit_platform() -> Option<Option<String>> {
+    SCOPES.with(|scopes| {
+        scopes.borrow().last().and_then(|inputs| {
+            inputs
+                .platform_explicit
+                .then(|| inputs.platform.clone())
+                .flatten()
+        })
+    })
+}
+
+/// The `--platform` value an Effigy child process should receive for the
+/// live explicit scope, or `None` when no explicit scope is live.
+pub(in crate::runner) fn explicit_platform_arg() -> Option<String> {
+    match explicit_platform()? {
+        Some(platform) => Some(platform),
+        None => Some("local".to_owned()),
+    }
+}
+
 pub(in crate::runner) fn apply_platform(command: &mut std::process::Command) {
     if platform_override().is_some() {
         command.env_remove("OXIDE_PLATFORM");
@@ -169,7 +202,8 @@ mod tests {
 
     #[test]
     fn platform_scope_keeps_need_suffixes_and_clears_oxide_platform_for_local_exec() {
-        let remote = SpawnScope::platform(Some("linux-any+gpu+cores=8".to_owned()));
+        let remote =
+            SpawnScope::platform_with_explicit(Some("linux-any+gpu+cores=8".to_owned()), false);
         assert_eq!(
             platform_override(),
             Some(Some("linux-any+gpu+cores=8".to_owned()))
@@ -177,11 +211,39 @@ mod tests {
         assert!(spawn_plain_env().is_empty());
         drop(remote);
 
-        let local = SpawnScope::platform(None);
+        let local = SpawnScope::platform_with_explicit(None, false);
         assert_eq!(platform_override(), Some(None));
         assert!(spawn_plain_env().is_empty());
         drop(local);
         assert_eq!(platform_override(), None);
+    }
+
+    #[test]
+    fn an_explicit_cli_platform_scope_survives_a_nested_step_scope() {
+        // `effigy --platform local outer` where `outer` runs a nested task:
+        // the explicit local scope must still be the explicit platform after
+        // the nested step's own environment scope is entered.
+        let local = SpawnScope::platform_with_explicit(None, true);
+        assert_eq!(explicit_platform(), Some(None));
+        assert_eq!(explicit_platform_arg().as_deref(), Some("local"));
+        let step = SpawnScope::enter(&BTreeMap::new(), None, &[], false, None);
+        assert_eq!(
+            explicit_platform(),
+            Some(None),
+            "a nested step must not drop the CLI override"
+        );
+        drop(step);
+        drop(local);
+        assert_eq!(explicit_platform(), None);
+        assert_eq!(explicit_platform_arg(), None);
+
+        // A platform from a task's own manifest is not explicit: a nested
+        // task may replace it with its own declaration.
+        let manifest = SpawnScope::platform_with_explicit(Some("any".to_owned()), false);
+        assert_eq!(platform_override(), Some(Some("any".to_owned())));
+        assert_eq!(explicit_platform(), None);
+        assert_eq!(explicit_platform_arg(), None);
+        drop(manifest);
     }
 
     #[test]
@@ -237,6 +299,7 @@ mod tests {
         let parent = LaunchInputs {
             env: vec![("KEY".into(), EnvOverride::Secret("parent".into()))],
             platform: None,
+            platform_explicit: false,
             capture: true,
             deadline: Some(parent_at),
         };

@@ -17,6 +17,20 @@ use ops::{
 mod ops;
 
 pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
+    // A leading `effigy --platform <SPEC> release ...` is explicit for every
+    // gate this invocation runs: gate tasks are nested Effigy invocations,
+    // so the value is exported for them (and held in this process's spawn
+    // scope) for the whole release command. A gate task's own manifest
+    // platform must not replace it.
+    let _platform_scope = args.task_platform.as_deref().map(|platform| {
+        effigy_cli::export_platform_value(platform);
+        let parsed = effigy_manifest::ManifestTaskPlatform::parse(platform)
+            .expect("CLI platform was validated");
+        crate::runner::task_engine::SpawnScope::platform_with_explicit(
+            (!parsed.is_local()).then(|| parsed.to_string()),
+            true,
+        )
+    });
     let resolved = resolve_active_repo_root(args.repo_override)?;
 
     match args.subcommand {

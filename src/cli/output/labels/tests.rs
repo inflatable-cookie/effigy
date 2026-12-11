@@ -94,6 +94,7 @@ fn command_kind_and_name_maps_command_variants() {
         subcommand: ReleaseSubcommand::Status { check_gates: false },
         repo_override: None,
         output_json: false,
+        task_platform: None,
     });
     let tasks = Command::Tasks(TasksArgs {
         all: false,

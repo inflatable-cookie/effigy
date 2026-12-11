@@ -771,6 +771,9 @@ pub struct ReleaseArgs {
     pub subcommand: ReleaseSubcommand,
     pub repo_override: Option<PathBuf>,
     pub output_json: bool,
+    /// A leading `effigy --platform <SPEC> release ...`: the explicit
+    /// platform every gate task in this release invocation resolves.
+    pub task_platform: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1096,10 +1099,30 @@ pub fn apply_global_cli_flags(
 }
 
 pub use global_json::LOCK_WAIT_ENV;
+pub use global_json::PLATFORM_ENV;
 
 /// Exports `--lock-wait-ms` for this process and its children (effigy#1018).
 pub fn export_lock_wait_env(options: &GlobalCliOptions) {
     global_json::export_lock_wait_env(options)
+}
+
+/// Exports an explicit `--platform` for nested Effigy invocations.
+pub fn export_platform_env(options: &GlobalCliOptions) {
+    global_json::export_platform_env(options)
+}
+
+/// Exports one platform value for nested Effigy invocations.
+pub fn export_platform_value(platform: &str) {
+    global_json::export_platform_value(platform)
+}
+
+/// Fills an absent `--platform` from the environment an enclosing Effigy
+/// invocation exported; see `global_json::apply_inherited_platform_env`.
+pub fn apply_inherited_platform_env(
+    options: &mut GlobalCliOptions,
+    eligible: bool,
+) -> Result<(), CliParseError> {
+    global_json::apply_inherited_platform_env(options, eligible)
 }
 
 pub fn command_requests_json(cmd: &Command, global_json_mode: bool) -> bool {

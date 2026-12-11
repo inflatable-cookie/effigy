@@ -104,6 +104,7 @@ fn resolve(
         resolution,
         note: None,
         remote_error,
+        platform: "linux-x86_64".to_owned(),
     }
     .resolve()
 }
@@ -1734,6 +1735,126 @@ fn remote_task_exit_status_propagates_from_the_machine() {
         machine,
     )
     .is_err());
+}
+
+fn ran_launch(outcome: RunOutcome, stop: Option<StopState>) -> Launch {
+    Launch::Ran(Box::new(Ran {
+        result: Ok(run_result(outcome)),
+        collected: Collected::new(true),
+        stop,
+    }))
+}
+
+#[test]
+fn portable_any_falls_back_to_local_when_the_remote_never_started_the_command() {
+    // `bazzite` is unreachable at waking: the command provably never ran
+    // there, and `platform = "any"` is portable to this host, so the caller
+    // runs it locally instead of failing the task.
+    let warning = local_fallback_warning(
+        "any",
+        &ran_launch(
+            RunOutcome::Infrastructure {
+                stage: RunStage::Waking,
+                reason: "tailscale offline".to_owned(),
+            },
+            None,
+        ),
+    )
+    .expect("a waking failure on a portable platform falls back");
+    assert!(warning.contains("`bazzite`"), "{warning}");
+    assert!(warning.contains("waking"), "{warning}");
+    assert!(
+        warning.contains("falling back to local execution"),
+        "{warning}"
+    );
+    assert!(warning.contains("tailscale offline"), "{warning}");
+
+    for stage in [
+        RunStage::Connecting,
+        RunStage::Syncing,
+        RunStage::Fetching,
+        RunStage::Preparing,
+        RunStage::Toolchain,
+    ] {
+        assert!(
+            local_fallback_warning(
+                "any",
+                &ran_launch(
+                    RunOutcome::Infrastructure {
+                        stage,
+                        reason: "unreachable".to_owned(),
+                    },
+                    None,
+                ),
+            )
+            .is_some(),
+            "{stage:?} is before the command starts"
+        );
+    }
+}
+
+#[test]
+fn non_portable_and_started_remote_failures_never_fall_back_to_local() {
+    let waking = || {
+        ran_launch(
+            RunOutcome::Infrastructure {
+                stage: RunStage::Waking,
+                reason: "tailscale offline".to_owned(),
+            },
+            None,
+        )
+    };
+    // A platform this host does not natively satisfy stays fail-closed,
+    // as do portable platforms carrying needs this host may not meet.
+    for platform in ["linux-x86_64", "any+gpu", "any-aarch64", "any+remote"] {
+        assert_eq!(
+            local_fallback_warning(platform, &waking()),
+            None,
+            "{platform} must not fall back"
+        );
+    }
+    // A failure at or after the running stage, an unknown stage, a stop,
+    // and a started command's own outcome all stay fail-closed.
+    for outcome in [
+        RunOutcome::Infrastructure {
+            stage: RunStage::Running,
+            reason: "machine died mid-run".to_owned(),
+        },
+        RunOutcome::Infrastructure {
+            stage: RunStage::Unknown,
+            reason: "newer daemon stage".to_owned(),
+        },
+        RunOutcome::Exited { code: 3 },
+        RunOutcome::BudgetExpired,
+        RunOutcome::Cancelled,
+    ] {
+        assert_eq!(
+            local_fallback_warning("any", &ran_launch(outcome, None)),
+            None,
+            "a started remote outcome must not fall back"
+        );
+    }
+    assert_eq!(
+        local_fallback_warning(
+            "any",
+            &ran_launch(
+                RunOutcome::Infrastructure {
+                    stage: RunStage::Waking,
+                    reason: "tailscale offline".to_owned(),
+                },
+                Some(cancelled(1)),
+            ),
+        ),
+        None,
+        "a stop observed during the run must not fall back"
+    );
+    // A transport error has no confirmed outcome: the run may have started.
+    let unconfirmed = Launch::Ran(Box::new(Ran {
+        result: Err("connection reset".to_owned()),
+        collected: Collected::new(true),
+        stop: None,
+    }));
+    assert_eq!(local_fallback_warning("any", &unconfirmed), None);
 }
 
 #[test]

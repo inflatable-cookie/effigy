@@ -1192,7 +1192,14 @@ close any remaining rough edges in the operator path.
 
 Set `[task_defaults].platform` for tasks in that manifest, or `platform` on a
 `[tasks.<name>]` table to override it. `effigy --platform <SPEC> <task>` (or
-`--platform=<SPEC>`) overrides both for one invocation. Omission means `local`.
+`--platform=<SPEC>`) overrides both for one invocation, and the override
+reaches every nested `run`-array subtask and release gate task of that
+invocation instead of being replaced by a subtask's own manifest platform:
+`effigy --platform local validate` keeps every step local, and
+`effigy --platform local release gates` runs its gate tasks locally. A nested
+Effigy invocation the run itself starts (a `parallel` member process, a
+release gate's `effigy <task>`) inherits the override too. Omission means
+`local`.
 
 A constraint is `local`, `any`, `host`, a bare OS (`linux`, `darwin`, or
 `macos`), or `<os>-<arch>`. Either component can be `any` or `host`; supported
@@ -1228,7 +1235,12 @@ submodule) takes the same host rule. Clean submodules ship, and the machine
 checks them out at their recorded commits. The checkout and submodule needs are
 worked out before Barge picks a target, so only a target that can take them is
 chosen. A stop before the remote run starts sends nothing; a stop during it
-cancels the run.
+cancels the run. When the constraint is the portable `any` with no capability
+needs and the chosen machine fails before the command starts there (waking an
+offline machine, for example), the run warns naming that machine and runs the
+command on this host instead, after returning the machine lease. A failure at
+or after the remote command started, and any constraint this host does not
+natively satisfy, still fails.
 
 When the chosen remote target advertises Barge's `env_places` capability, Effigy
 injects persistent cache defaults without overriding explicit task or suite
