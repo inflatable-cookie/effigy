@@ -906,9 +906,9 @@ fn release_decide_records_an_unknown_publish_outcome_and_continues() {
 ///
 /// - `scripts/check-release-ci.sh` records the candidate the release runner
 ///   bound it to instead of asking `gh` for a hosted run on that commit;
-/// - `scripts/release/secret-audit.sh` records the pinned arguments instead of
+/// - `scripts/release/secret-audit.sh` records its arguments instead of
 ///   scanning the real release lineage, which a synthetic repository lacks;
-/// - the fixture's `build:release`, which the real `release:artifact` task
+/// - the fixture's `build:release`, which the release build gate
 ///   composes, builds the fixture's own tiny `effigy` binary, so certify really
 ///   produces the `target/release/effigy` artifact the config declares;
 /// - `release:publish:binaries` is the fake dispatch: it reads the candidate at
@@ -949,11 +949,11 @@ fn effigy_release_project(root: &Path, home: &Path) {
 include = ["config/release.toml"]
 
 [tasks]
-"qa:ci" = { run = "printf qa-ci" }
+"qa:release" = { run = "printf qa-release" }
 "qa:docs" = { run = "printf qa-docs" }
 "smoke:release" = { run = "printf smoke-release" }
 "build:release" = { run = "cargo build --release --bin effigy" }
-"release:artifact" = { task = "build:release" }
+"release:artifact" = { run = "test -x target/release/effigy" }
 "release:metadata" = { run = "sh scripts/release/checks.sh metadata {args}" }
 "release:ci-evidence" = { run = "sh scripts/check-release-ci.sh {args}" }
 "release:preflight" = { run = "sh scripts/release/checks.sh preflight {args}" }
@@ -1106,7 +1106,11 @@ fn effigy_release_plan_reports_the_contract_054_declaration() {
             ("format".to_owned(), "certify".to_owned(), String::new()),
             ("test".to_owned(), "certify".to_owned(), String::new()),
             ("qa".to_owned(), "certify".to_owned(), String::new()),
-            ("build".to_owned(), "certify".to_owned(), String::new()),
+            (
+                "build".to_owned(),
+                "certify".to_owned(),
+                "build:release".to_owned()
+            ),
             ("smoke".to_owned(), "certify".to_owned(), String::new()),
             (
                 "metadata".to_owned(),
@@ -1123,10 +1127,7 @@ fn effigy_release_plan_reports_the_contract_054_declaration() {
         preflight["command"],
         "sh scripts/release/checks.sh preflight --skip-smoke"
     );
-    assert_eq!(
-        gates[1]["command"],
-        "sh scripts/release/secret-audit.sh --base v0.14.1 --base-sha 20465f1ff690340ee9ef461915ca769da1c76fca"
-    );
+    assert_eq!(gates[1]["command"], "sh scripts/release/secret-audit.sh");
 
     let artifacts = plan["artifacts"].as_array().expect("artifacts");
     assert_eq!(artifacts.len(), 1, "{plan}");
@@ -1197,7 +1198,7 @@ fn effigy_release_run_certifies_and_then_publishes_through_the_fake_dispatch() {
     );
     assert_eq!(
         fs::read_to_string(home.join("secret-audit-invoked")).expect("secret audit ran"),
-        "--base\nv0.14.1\n--base-sha\n20465f1ff690340ee9ef461915ca769da1c76fca\n"
+        "\n"
     );
     let artifact = &receipt["candidate"]["artifacts"][0];
     assert_eq!(artifact["name"], "binary");

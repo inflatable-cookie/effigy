@@ -98,6 +98,31 @@ expect_contains "$tmp_root/clean.out" 'base=v0.1.0 '
 expect_contains "$tmp_root/clean.err" '[progress] tracked tree at HEAD: rule 1/4'
 expect_contains "$tmp_root/clean.out" '[ok] secret audit clean'
 
+# All four history rules must be in flight together. Each fake git process
+# waits for its peers before continuing to the real log scan.
+parallel_bin="$tmp_root/parallel-bin"
+mkdir -p "$parallel_bin"
+real_git=$(command -v git)
+cat > "$parallel_bin/git" <<PARALLEL
+#!/bin/sh
+case " \$* " in
+  *" log "*)
+    : > "$parallel_bin/started.\$\$"
+    n=0
+    while [ "\$(find "$parallel_bin" -name 'started.*' | wc -l | tr -d ' ')" -lt 4 ]; do
+      n=\$((n + 1))
+      [ "\$n" -lt 100 ] || exit 2
+      sleep 0.1
+    done
+    ;;
+esac
+exec "$real_git" "\$@"
+PARALLEL
+chmod +x "$parallel_bin/git"
+EFFIGY_SECRET_AUDIT_GIT="$parallel_bin/git" run_scan "$clean" parallel --budget 30 --cache-dir "$tmp_root/parallel-cache"
+expect_status parallel 0
+[ "$(find "$parallel_bin" -name 'started.*' | wc -l | tr -d ' ')" = 4 ] || fail "all four history scans must start"
+
 # Tracked finding at HEAD: the file still exists, so the tree scan reports it.
 tracked="$(new_repo tracked)"
 write_file "$tracked/README.md" 'release notes'

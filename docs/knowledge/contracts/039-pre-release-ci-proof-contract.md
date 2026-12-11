@@ -43,8 +43,9 @@ prepared candidate at `certify`. One gate task, one truth, wherever it runs:
 - require the commit the runner named; an identical tree at another SHA fails
 - refuse zero or several `workflow_dispatch` runs for that commit rather than
   taking the newest, because a sibling dispatch or re-run is a different run
-- missing, pending, failed, ambiguous, wrong-repository, or wrong-SHA evidence
-  exits non-zero, so the gate stage fails and nothing publishes behind it
+- wait for a single queued or in-progress run, unless `EFFIGY_RELEASE_NO_WAIT=1`;
+  missing, failed, ambiguous, wrong-repository, or wrong-SHA evidence exits
+  non-zero, so the gate stage fails and nothing publishes behind it
 
 The existing `ci` proof remains a prerequisite, not permission to skip other
 gates.
