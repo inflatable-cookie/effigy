@@ -6,6 +6,12 @@ During v0.x, MINOR bumps may include breaking changes.
 
 ## [Unreleased]
 
+## [0.18.3] - 2026-12-12
+
+### Fixed
+- Fixed Intel Mac release builds by installing the target for the repository's pinned Rust toolchain.
+- An authorized next patch can now start in the checkout that owns a failed tagged release after its publish effects are reconciled. Effigy preserves the failed receipt, certified artifacts, and recovery evidence, then validates the patch as a fresh release run.
+
 ## [0.18.2] - 2026-12-12
 
 ### Changed
