@@ -217,3 +217,52 @@ fn regex_package_filter_needs_workspace() {
     );
     recorder.assert_runs(&["--workspace", "-E", "package(/containers/)"]);
 }
+
+#[test]
+fn whitespace_between_package_and_its_parenthesis_is_refused() {
+    let recorder = Recorder::new();
+    recorder.assert_refused(
+        &["-E", "package (effigy-containers) | test(secrets_tests::)"],
+        &["effigy-containers"],
+        &[],
+    );
+    recorder.assert_refused(
+        &["-E", "package\t(effigy-containers) | test(secrets_tests::)"],
+        &["effigy-containers"],
+        &[],
+    );
+    recorder.assert_refused(
+        &[
+            "-p",
+            "effigy",
+            "-E",
+            "package (effigy) | package (effigy-containers)",
+        ],
+        &["effigy-containers"],
+        &["effigy"],
+    );
+}
+
+#[test]
+fn equals_attached_package_scope_runs_the_filter() {
+    Recorder::new().assert_runs(&[
+        "-p=effigy-containers",
+        "--lib",
+        "-E",
+        "package(effigy-containers)",
+    ]);
+}
+
+#[test]
+fn a_package_named_twice_is_listed_once_in_the_guidance() {
+    let output = Recorder::new().run(&[
+        "-E",
+        "package(effigy-containers) | package(effigy-containers)",
+    ]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let add = stderr
+        .lines()
+        .find(|line| line.starts_with("Add one -p"))
+        .expect("guidance names the -p to add");
+    assert_eq!(add.matches("-p effigy-containers").count(), 1, "{add}");
+}

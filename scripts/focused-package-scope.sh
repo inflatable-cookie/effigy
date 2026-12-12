@@ -43,7 +43,10 @@ $arg" ;;
     --workspace | --all) workspace=1 ;;
     -p | --package) want=package ;;
     --package=*) packages="$packages${arg#--package=} " ;;
-    -p?*) packages="$packages${arg#-p} " ;;
+    -p?*)
+      value=${arg#-p}
+      packages="$packages${value#=} "
+      ;;
     -E | --filterset) want=filter ;;
     --filterset=*) filters="$filters
 ${arg#--filterset=}" ;;
@@ -53,20 +56,28 @@ ${arg#-E}" ;;
 done
 
 if [ "$workspace" = 0 ] && [ -n "$filters" ]; then
-  names=$(printf '%s\n' "$filters" | grep -o 'package([^)]*)' || true)
+  # nextest accepts whitespace between `package` and `(`, so match it too, then
+  # reduce each predicate to its bare name (a regex keeps its slashes).
+  names=$(printf '%s\n' "$filters" |
+    grep -oE 'package[[:space:]]*\([^)]*\)' |
+    sed -e 's/^package[[:space:]]*(//' -e 's/)$//' \
+      -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+      -e 's/^"//' -e 's/"$//' |
+    tr '\n' ' ' || true)
   missing=""
   regex=0
-  for predicate in $names; do
-    name=${predicate#package(}
-    name=${name%)}
-    name=${name#\"}
-    name=${name%\"}
+  for name in $names; do
     case $name in
       /*) regex=1 ;;
       *)
         case $packages in
           *" $name "*) ;;
-          *) missing="$missing $name" ;;
+          *)
+            case " $missing " in
+              *" $name "*) ;;
+              *) missing="$missing $name" ;;
+            esac
+            ;;
         esac
         ;;
     esac
