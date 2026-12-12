@@ -107,17 +107,21 @@ Start from clean, pushed `main`. Preparation is human-authorized and works on
 the real checkout, so its mutations and prepared-source fingerprints stay in
 place.
 
-1. Record `candidate_sha=$(git rev-parse HEAD)` and dispatch both hosted CI
-   workflows: `gh workflow run ci.yml --ref main` and
-   `gh workflow run ci-macos.yml --ref main`. For each workflow, select its
-   `workflow_dispatch` run for that exact SHA with
-   `gh run list --workflow <WORKFLOW> --branch main --commit "$candidate_sha" --event workflow_dispatch --limit 20 --json databaseId,headSha,status,conclusion,url`,
-   and require exactly one match. `scripts/check-release-ci.sh` checks both
-   workflows independently, refusing zero or several runs and naming the
-   candidates, because a sibling dispatch of the same commit is a different
-   run. Verify each `headSha` and wait for both runs with
+1. Record `source_sha=$(git rev-parse HEAD)`. For each hosted CI workflow
+   (`ci.yml`, `ci-macos.yml`), query for that exact SHA **before**
+   dispatching, with
+   `gh run list --workflow <WORKFLOW> --branch main --commit "$source_sha" --event workflow_dispatch --limit 20 --json databaseId,headSha,status,conclusion,url`:
+   source evidence may already exist from an earlier attempt, and
+   dispatching again creates a second run the gate refuses. Dispatch
+   `gh workflow run <WORKFLOW> --ref main` once only where zero runs match;
+   watch an existing single run instead; stop and surface the candidates
+   where several match. Require exactly one match per workflow, verify each
+   `headSha`, and wait for both runs with
    `gh run watch <RUN_ID> --exit-status`. Missing, pending, red, cancelled or
-   different-commit evidence from either workflow blocks release.
+   different-commit evidence from either workflow blocks release. This is
+   **source** evidence only: the `ci` gate runs at `certify` against the
+   prepared candidate (below), so these runs never satisfy it, and neither
+   evidence set substitutes for the other.
 2. Run `effigy release status --check-gates` and `effigy release --plan`, then
    confirm the target version with the operator. During `v0.x`, PATCH is for
    compatible fixes; MINOR may break behavior with explicit migration notes. A
@@ -128,8 +132,25 @@ place.
    updates `Cargo.toml`, `Cargo.lock` and `CHANGELOG.md`, folds the planned
    `changelog.d` fragments and removes them, commits the prepared tree, runs the
    `preflight` pre gate and the `certify` gates, and records the artifact digest
-   of `target/release/effigy`. It publishes nothing. Review the versioned
-   install examples in `README.md`.
+   of `target/release/effigy`. It publishes nothing. The first invocation does
+   **not** complete certification: the `ci` gate is a certify gate, so
+   `$EFFIGY_RELEASE_COMMIT` is the just-committed prepared SHA, which has no
+   hosted runs yet, and it stops at that gate with the prepared commit and
+   checkpoint in place. Recover the prepared-CI checkpoint: confirm via
+   `effigy release status` and `effigy release receipt` that a clean `HEAD`
+   equals the recorded prepared candidate, push exactly that commit
+   fast-forward to `main` (`git push origin HEAD:main`; no tag, no publish),
+   query each workflow for the prepared SHA before dispatching, dispatch
+   `gh workflow run <WORKFLOW> --ref main` once only where zero runs match,
+   watch both prepared runs to success, then re-run this same heavy selector.
+   The re-run continues the active Run under a fresh heavy admission: it
+   re-runs the `ci` gate against the prepared SHA, skips gates already
+   recorded as passed, and finishes certification publishing nothing. Plain
+   `effigy release resume <run>` is not this recovery — it has no `--to`
+   bound, defaults to `closeout`, runs outside the selector's admission, and
+   proceeds past `certify` toward publish. Never abort the Run or reset the
+   prepared commit to dodge the checkpoint. Guide 051 §5 owns the full
+   sequence. Review the versioned install examples in `README.md`.
 4. Draft release notes from
    `effigy changelog extract CHANGELOG.md --version X.Y.Z` for review. The
    reviewed notes stay with the GitHub release; routine release logs are not
@@ -137,8 +158,11 @@ place.
 
 ## Execute
 
-1. Run `effigy release gates`; fix any failure and rerun. The `ci` gate checks
-   both hosted CI runs against the exact candidate source SHA.
+1. Run `effigy release gates`; fix any failure and rerun. Run standalone
+   before prepare, the `ci` gate checks both hosted runs against the source
+   `HEAD`; at `certify` the same gate checks them against the exact prepared
+   candidate SHA. The two evidence sets are distinct and neither substitutes
+   for the other.
 2. `effigy release run` continues the Run from its `certify` checkpoint and
    stops at the `publish` approval checkpoint. `effigy release approve <run>`
    records the approval and continues: `publish` pushes the annotated
@@ -172,7 +196,12 @@ re-run is a different run and refuses. Identical trees at another SHA are
 insufficient. A single queued or in-progress run is watched until completion;
 `EFFIGY_RELEASE_NO_WAIT=1` instead fails immediately. Missing, failed,
 ambiguous, wrong-repository or wrong-SHA evidence exits non-zero and fails
-the gate stage; `effigy release resume` re-runs that gate.
+the gate stage; a continuation re-runs that gate — stage-bounded via
+`effigy release run --to <stage>` (for Effigy, the heavy `release:run`
+selector), or unrestricted via `effigy release resume`, which defaults to
+`closeout` and is not a certify-only recovery. Effigy's own `ci` gate
+declares no `stage` and so proves the prepared candidate at `certify`;
+source runs from Prepare step 1 are separate evidence.
 
 ## Changelog fragments
 
@@ -246,7 +275,12 @@ boundary is fixed to `certify`, so the selector never tags, pushes or publishes,
 and it forwards no subcommand of its own. The Run's `validate` stage refuses a
 dirty tree, and `prepare` rolls the tree back when a write, a lockfile sync or
 the commit fails, so the selector leaves either a completed
-prepare-and-certify checkpoint or the pre-prepare tree.
+prepare-and-certify checkpoint, the prepared-CI checkpoint described under
+Prepare (prepared commit committed, `certify` stopped at the `ci` gate for
+want of that SHA's own hosted runs), or the pre-prepare tree. Re-running the
+selector after the prepared runs pass continues the same Run inside a fresh
+heavy admission; plain `effigy release resume <run>` does not, because it is
+unbounded (defaults to `closeout`) and carries no admission class.
 A Run that failed before any publish is discarded with
 `effigy release abort --yes`, which clears its checkpoint and release state. It
 refuses any Run with a published, failed or unknown destination, or a pushed
@@ -254,7 +288,10 @@ release commit (contract 054 §5).
 `effigy --plan release:run` is the runner's no-write task plan. The whole
 operation runs inside one admission; nested heavy gate work runs inside it
 instead of queueing again. Publishing is a separate, explicitly authorized
-`effigy release run` or `effigy release resume <run>` from the checkpoint.
+`effigy release run` from the checkpoint; `effigy release resume <run>` also
+reaches it, but only as the unrestricted continuation it is — no `--to`
+bound, default `closeout`, no heavy admission — so it is never the
+certify-checkpoint recovery.
 
 For isolated install verification after assets are available, run
 `effigy release:verify:install --tag vX.Y.Z` through the maintained

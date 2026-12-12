@@ -289,12 +289,14 @@ and resolve the failure before continuing.
 1. **Prove the source commit in hosted CI.**
    - Start from a clean `main` checkout whose `HEAD` is already pushed.
    - Record `source_sha=$(git rev-parse HEAD)`.
-   - Dispatch both workflows: `gh workflow run ci.yml --ref main` and
-     `gh workflow run ci-macos.yml --ref main`.
-   - For each workflow, select its `workflow_dispatch` run for the exact
-     commit with `gh run list --workflow <WORKFLOW> --branch main --commit
-     "$source_sha" --event workflow_dispatch --limit 20 --json
-     databaseId,headSha,status,conclusion,url`.
+   - For each workflow, query first with `gh run list --workflow <WORKFLOW>
+     --branch main --commit "$source_sha" --event workflow_dispatch --limit
+     20 --json databaseId,headSha,status,conclusion,url`: source evidence
+     may already exist from an earlier attempt, and dispatching again would
+     create a second run the gate refuses. Dispatch
+     `gh workflow run <WORKFLOW> --ref main` once only where zero runs
+     match; watch an existing single run instead; stop and surface the
+     candidates where several match.
    - Exactly one run per workflow must match. Never take the newest one: a
      sibling dispatch of the same commit is a different run, so zero or several
      matches refuse and name the candidates.
@@ -322,10 +324,14 @@ and resolve the failure before continuing.
      `ci.yml` nor `ci-macos.yml` is dispatched twice for it, dispatch each
      workflow with zero matches once on `--ref main`, watch both runs whose
      `headSha` equals `$prepared_sha` to success, then continue the same Run
-     (`effigy release run --to certify` again, the heavy `release:run`
-     selector again for Effigy, or `effigy release resume <run>`). The
-     continuation re-runs the `ci` gate against `$prepared_sha` and skips
-     gates already recorded as passed. Never abort the Run, reset the
+     to `certify` only (`effigy release run --to certify` again; for Effigy
+     the heavy `release:run` selector again, which is the admitted form).
+     The continuation re-runs the `ci` gate against `$prepared_sha` and skips
+     gates already recorded as passed, publishing nothing.
+     `effigy release resume <run>` is not this recovery: it has no `--to`
+     bound, defaults to `closeout`, and proceeds past `certify` toward
+     publish — outside heavy admission for Effigy, and outright publish in a
+     repo with no publish approval. Never abort the Run, reset the
      prepared commit, re-dispatch a workflow that already has its run, or
      take the newest run when several match; surface several matches instead.
      Guide 051 §5 owns the full sequence.

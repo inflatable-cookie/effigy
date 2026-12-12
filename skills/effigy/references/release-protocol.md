@@ -31,7 +31,7 @@ Never run these unprompted:
 |---------|-------------|
 | `effigy release run --to certify` | Prepare stage commits the version and changelog in place |
 | `effigy release run` | `publish` pushes one annotated tag per identity, `closeout` pushes the release commit |
-| `effigy release resume <run>` | Continues an interrupted Run, reconciling an unknown tag push |
+| `effigy release resume <run>` | Continues an interrupted Run unrestricted toward `closeout` (no `--to` bound), reconciling an unknown tag push |
 | `gh workflow run release-binaries.yml -f tag=vX.Y.Z` | Starts binary publication for the immutable tag |
 | `effigy release:verify:install --tag vX.Y.Z` | Effigy binary network-side verification; not for library or service repos |
 
@@ -41,11 +41,16 @@ When a human explicitly asks for a release:
 
 1. Confirm the clean source commit is pushed to `main`, then record
    `source_sha=$(git rev-parse HEAD)`.
-2. Dispatch both hosted CI workflows:
-   `gh workflow run ci.yml --ref main` and
-   `gh workflow run ci-macos.yml --ref main`.
+2. For each hosted CI workflow (`ci.yml`, `ci-macos.yml`), query for
+   `$source_sha` first (query below): source evidence may already exist from
+   an earlier attempt, and dispatching again creates a second run the gate
+   refuses. Dispatch `gh workflow run <WORKFLOW> --ref main` once only
+   where zero runs match.
 3. Find the `workflow_dispatch` run from each workflow whose `headSha` equals
-   `$source_sha`, then watch both with `gh run watch <RUN_ID> --exit-status`.
+   `$source_sha` — the existing single run, or the one just dispatched — and
+   watch both with `gh run watch <RUN_ID> --exit-status`. Where several runs
+   match, stop and surface the candidates instead of dispatching again or
+   taking the newest.
    This is source evidence only: Effigy's `ci` gate runs at `certify`
    against the prepared candidate, so these runs never satisfy it.
 4. `effigy release --plan`
@@ -111,17 +116,24 @@ resetting the prepared commit, or skipping any gate:
    surface the named candidates rather than taking the newest.
 4. Watch both prepared runs with `gh run watch <RUN_ID> --exit-status`.
    Keep their IDs and URLs distinct from the source evidence.
-5. Continue the same Run: re-run `effigy release run --to certify` (for
-   Effigy, the heavy `release:run` selector again) or
-   `effigy release resume <run>`. It re-runs the `ci` gate against
-   `$prepared_sha`, skips gates already recorded as passed, and finishes
-   certification publishing nothing. It never re-prepares or commits anew.
+5. Continue the same Run to `certify` only: re-run
+   `effigy release run --to certify` — for Effigy, the heavy `release:run`
+   selector again, which is the admitted form. It re-runs the `ci` gate
+   against `$prepared_sha`, skips gates already recorded as passed, and
+   finishes certification publishing nothing. It never re-prepares or
+   commits anew. `effigy release resume <run>` is **not** this recovery: it
+   has no `--to` bound, defaults to `closeout`, runs outside the heavy
+   selector's admission for Effigy, and proceeds past `certify` toward
+   publish (straight to publish where no approval checkpoint exists). Use
+   `resume` only when the operator intends that unrestricted continuation.
 
 A provider gate is a project task: declare it in `[tasks]` and wire it under
 `[release.gates]` with `task = "<name>"`. The runner exports
 `EFFIGY_RELEASE_COMMIT` for the exact commit the gate must prove, and a gate
 that cannot prove it exits non-zero so the stage fails and nothing publishes
-behind it. `release resume` re-runs that gate.
+behind it. A continuation re-runs that gate: `release run --to <stage>`
+stays at the stage boundary, while `release resume` re-runs it and continues
+unrestricted toward `closeout`.
 
 If any step fails, **stop**. Surface the failure to the human. Do not retry
 with bypass flags.
