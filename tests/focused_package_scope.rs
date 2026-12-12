@@ -232,6 +232,11 @@ fn whitespace_between_package_and_its_parenthesis_is_refused() {
         &[],
     );
     recorder.assert_refused(
+        &["-E", "package\n(effigy-containers) | test(secrets_tests::)"],
+        &["effigy-containers"],
+        &[],
+    );
+    recorder.assert_refused(
         &[
             "-p",
             "effigy",

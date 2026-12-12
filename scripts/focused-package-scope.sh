@@ -56,9 +56,10 @@ ${arg#-E}" ;;
 done
 
 if [ "$workspace" = 0 ] && [ -n "$filters" ]; then
-  # nextest accepts whitespace between `package` and `(`, so match it too, then
+  # nextest accepts any whitespace, newlines included, between `package` and
+  # `(`. Flatten the filters to one line so the match sees every spelling, then
   # reduce each predicate to its bare name (a regex keeps its slashes).
-  names=$(printf '%s\n' "$filters" |
+  names=$(printf '%s' "$filters" | tr '\n' ' ' |
     grep -oE 'package[[:space:]]*\([^)]*\)' |
     sed -e 's/^package[[:space:]]*(//' -e 's/)$//' \
       -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
