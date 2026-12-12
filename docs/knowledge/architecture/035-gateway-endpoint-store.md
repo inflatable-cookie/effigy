@@ -9,7 +9,7 @@ and managed listeners share a versioned payload in the `gateway-endpoints`
 machine-facts row of `~/.effigy/state/machine.db`:
 
 - `documents.routes.routes` maps each domain to its checkout, upstream and
-  optional TLS, TCP alias and managed-listener metadata.
+  optional TLS, TCP alias, container ownership and managed-listener metadata.
 - The machine-facts gate serializes alias allocation, ownership checks and
   writes. The kernel commits the payload and its endpoint claims together
   under one generation.
@@ -23,11 +23,21 @@ refuses a connection, can prove the old claim is gone. Inconclusive probes
 refuse takeover. The publisher compares the observed claim under the gate
 before replacing it.
 
-An alias uses its checkout's existing pool address or the lowest unused one.
-Removing the last route referencing an address frees it. Host ports come
-from the OS or the container runtime. Managed listeners record their publisher
-and child generation so delayed teardown cannot remove a successor route.
-Withdrawal has a bounded cleanup context independent of workload cancellation.
+Container route publication records the environment name within the checkout
+owner. Registration and teardown remove only that environment's membership,
+including from domains it no longer declares. A TCP alias backed by the same
+shared-service project can have several environment members. Its live route
+stays until the last member leaves. An older container row without environment
+metadata remains checkout-owned. Publishing that domain again records its
+environment, and explicit checkout retirement also removes legacy rows.
+
+TCP aliases reuse the checkout's pool addresses. When two aliases need the
+same port for different upstreams, each uses a distinct address. An existing
+alias keeps its address while its binding still fits. Removing the last route
+referencing an address frees it. Host ports come from the OS or the container
+runtime. Managed listeners record their publisher and child generation so
+delayed teardown cannot remove a successor route. Withdrawal has a bounded
+cleanup context independent of workload cancellation.
 
 ## Live host
 

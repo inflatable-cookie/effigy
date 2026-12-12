@@ -1,7 +1,7 @@
 mod planning;
 mod report;
 
-use std::path::Path;
+use std::{cell::Cell, path::Path};
 
 use effigy_catalog::volumes::classify_for_reset;
 use effigy_containers::{
@@ -60,10 +60,13 @@ where
     // A declared host process still needs the ordinary whole-environment stop.
     if policy.host_processes.is_empty() {
         if let Some(reason) = effigy_containers::environment::nothing_to_stop(repo_root, &policy) {
-            transition(repo_root, &policy, &|_| Ok(()))?;
-            let removed = deregister_gateway_routes(&policy)?;
+            let removed = Cell::new(Vec::new());
+            transition(repo_root, &policy, &|_| {
+                removed.set(deregister_gateway_routes(&policy)?);
+                Ok(())
+            })?;
             let mut report = down_noop_report(&policy, &reason);
-            annotate_removed_gateway_routes(&mut report, &removed);
+            annotate_removed_gateway_routes(&mut report, &removed.into_inner());
             return Ok(render_container_report(report, output_json));
         }
     }
@@ -76,7 +79,8 @@ where
     // up (effigy#313, effigy#974). A runtime that narrates nothing this parser
     // recognises leaves the transition's own `stopping the backend` sub-step,
     // which still names the teardown it awaits with its elapsed wait.
-    let stopped = transition(repo_root, &policy, &|progress| {
+    let removed_gateway_domains = Cell::new(Vec::new());
+    transition(repo_root, &policy, &|progress| {
         if prepared {
             let started = std::time::Instant::now();
             let project = policy.project_name.clone();
@@ -111,9 +115,9 @@ where
                 repo_root, &policy,
             );
         }
+        removed_gateway_domains.set(deregister_gateway_routes(&policy)?);
         Ok(())
-    });
-    stopped?;
+    })?;
     let _manager_report = lifecycle_operation_report(
         repo_root,
         &policy,
@@ -129,10 +133,9 @@ where
             ContainerCleanupResult::NotRequested
         }),
     )?;
-    let removed_gateway_domains = deregister_gateway_routes(&policy)?;
     let mut report = down_report(&policy, runtime_running);
     annotate_left_running_shared_services(&mut report, &policy);
-    annotate_removed_gateway_routes(&mut report, &removed_gateway_domains);
+    annotate_removed_gateway_routes(&mut report, &removed_gateway_domains.into_inner());
     Ok(render_container_report(report, output_json))
 }
 
@@ -212,6 +215,7 @@ where
         let runtime_running = runtime_backend_is_running(&policy, repo_root)
             .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
         let prepared = runtime_running && prepare_shutdown(repo_root, &policy)?;
+        let removed_gateway_domains = Cell::new(Vec::new());
         transition(repo_root, &policy, &|_| {
             if prepared {
                 run_shutdown_compose(repo_root, &policy)?;
@@ -219,6 +223,7 @@ where
                     repo_root, &policy,
                 );
             }
+            removed_gateway_domains.set(deregister_gateway_routes(&policy)?);
             Ok(())
         })?;
         let _manager_report = lifecycle_operation_report(
@@ -236,13 +241,12 @@ where
                 ContainerCleanupResult::NotRequested
             }),
         )?;
-        let removed_gateway_domains = deregister_gateway_routes(&policy)?;
         stopped.push(StoppedContainerEnvironment {
             repo_root: environment.repo_root,
             container: policy.name.clone(),
             project_name: policy.project_name.clone(),
             profile: policy.profile.clone(),
-            removed_gateway_domains,
+            removed_gateway_domains: removed_gateway_domains.into_inner(),
             left_running_shared_services: policy
                 .shared_services
                 .iter()
@@ -309,36 +313,33 @@ where
     };
     // Image references come from the render before the reset drops it.
     let image_policy = policy.clone();
+    let removed_gateway_domains = Cell::new(Vec::new());
     if can_reset {
         transition(repo_root, &policy, &|_| {
-            if !runtime_running {
-                return Ok(());
+            if runtime_running {
+                shutdown_container_with_progress(
+                    repo_root,
+                    &policy,
+                    !preserve_persistent_data,
+                    &mut |_| {},
+                )
+                .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
+                let volume_cleanup = match volume_actions.as_ref() {
+                    Some(classification) if preserve_persistent_data => {
+                        remove_reset_volumes(repo_root, &policy, classification)
+                    }
+                    _ => Ok(()),
+                };
+                effigy_containers::exec::release_colima_virtiofs_references_after_teardown(
+                    repo_root, &policy,
+                );
+                volume_cleanup?;
             }
-            shutdown_container_with_progress(
-                repo_root,
-                &policy,
-                !preserve_persistent_data,
-                &mut |_| {},
-            )
-            .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-            let volume_cleanup = match volume_actions.as_ref() {
-                Some(classification) if preserve_persistent_data => {
-                    remove_reset_volumes(repo_root, &policy, classification)
-                }
-                _ => Ok(()),
-            };
-            effigy_containers::exec::release_colima_virtiofs_references_after_teardown(
-                repo_root, &policy,
-            );
-            volume_cleanup
+            removed_gateway_domains.set(deregister_gateway_routes(&policy)?);
+            Ok(())
         })?;
-    }
-    let removed_gateway_domains = if can_reset {
         remove_generated_service_images(repo_root, &image_policy)?;
-        deregister_gateway_routes(&policy)?
-    } else {
-        Vec::new()
-    };
+    }
     let mut report = reset_report(
         &policy,
         runtime_running,
@@ -347,7 +348,7 @@ where
         volume_actions.as_ref(),
     );
     annotate_left_running_shared_services(&mut report, &policy);
-    annotate_removed_gateway_routes(&mut report, &removed_gateway_domains);
+    annotate_removed_gateway_routes(&mut report, &removed_gateway_domains.into_inner());
     Ok(render_container_report(report, output_json))
 }
 

@@ -20,6 +20,9 @@ mod adapterless_listener;
 #[path = "gateway_private/fixture_sweep.rs"]
 mod fixture_sweep;
 
+#[path = "gateway_private/sibling_environment.rs"]
+mod sibling_environment;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};

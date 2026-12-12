@@ -1,0 +1,1 @@
+Container up, down and reset preserve sibling environments’ HTTP, managed-listener and TCP routes. Shared service aliases stay available until their last environment releases them, and independent databases can use the same service port with separate loopback addresses.

@@ -502,7 +502,13 @@ pub(crate) fn register_routes_sync(
     if routes.is_empty() {
         return Ok(None);
     }
-    change_routes_sync(paths, home, |_| Ok((routes.to_vec(), Vec::new()))).map(|(_, live)| live)
+    change_routes_sync(paths, home, |_| {
+        Ok(RouteChanges {
+            publish: routes.to_vec(),
+            ..RouteChanges::default()
+        })
+    })
+    .map(|(_, live)| live)
 }
 
 fn paths_alias_bind(paths: &Paths, home: &Path) -> AliasBind {
@@ -511,12 +517,20 @@ fn paths_alias_bind(paths: &Paths, home: &Path) -> AliasBind {
     AliasBind::from_private(paths.control.parent() == Some(home))
 }
 
+#[derive(Default)]
+pub(crate) struct RouteChanges {
+    pub(crate) publish: Vec<DesiredRoute>,
+    pub(crate) withdraw: Vec<String>,
+    /// Membership changes to routes whose live endpoint stays in use.
+    pub(crate) retain: Vec<DesiredRoute>,
+}
+
 /// Plan a container registration against the locked route table so concurrent
 /// checkouts cannot allocate the same alias or replace each other's claims.
 pub(crate) fn change_routes_sync(
     paths: &Paths,
     home: &Path,
-    plan: impl FnOnce(&[DesiredRoute]) -> Result<(Vec<DesiredRoute>, Vec<String>), GatewayClientError>,
+    plan: impl FnOnce(&[DesiredRoute]) -> Result<RouteChanges, GatewayClientError>,
 ) -> Result<(Vec<DesiredRoute>, Option<Vec<RouteEntry>>), GatewayClientError> {
     let runtime = runtime()?;
     let alias_bind = paths_alias_bind(paths, home);
@@ -526,7 +540,11 @@ pub(crate) fn change_routes_sync(
             .iter()
             .cloned()
             .partition(|route| !checkout_is_gone(&route.project));
-        let (routes, mut stale) = plan(&active)?;
+        let RouteChanges {
+            publish: routes,
+            withdraw: mut stale,
+            retain,
+        } = plan(&active)?;
         stale.extend(
             gone.into_iter()
                 .filter(|route| lookup_route(&routes, &route.domain).is_none())
@@ -557,7 +575,6 @@ pub(crate) fn change_routes_sync(
             wanted.push(request);
         }
         let mut client = runtime.block_on(connect_optional(paths))?;
-        record.apply(&routes, &stale)?;
         if let Some(client) = client.as_mut() {
             // A renamed alias can reuse the old listener tuple with a new
             // upstream, so withdraw obsolete names before registering it.
@@ -567,6 +584,10 @@ pub(crate) fn change_routes_sync(
             {
                 runtime.block_on(unregister(client, route))?;
             }
+        }
+        let upserts = routes.iter().chain(&retain).cloned().collect::<Vec<_>>();
+        record.apply(&upserts, &stale)?;
+        if let Some(client) = client.as_mut() {
             let mut live = Vec::with_capacity(wanted.len());
             for (index, request) in wanted.into_iter().enumerate() {
                 match runtime.block_on(client.register(request)) {
@@ -627,6 +648,18 @@ pub(crate) fn withdraw_routes_sync(
     project: &str,
     matches: impl Fn(&DesiredRoute) -> bool,
 ) -> Result<Vec<DesiredRoute>, GatewayClientError> {
+    withdraw_routes_sync_retaining(paths, home, project, matches, |_| None)
+}
+
+/// Relinquish ownership under the withdrawal gate. Updating a route's
+/// membership alone leaves its live endpoint in place.
+pub(crate) fn withdraw_routes_sync_retaining(
+    paths: &Paths,
+    home: &Path,
+    project: &str,
+    matches: impl Fn(&DesiredRoute) -> bool,
+    retain: impl Fn(&DesiredRoute) -> Option<DesiredRoute>,
+) -> Result<Vec<DesiredRoute>, GatewayClientError> {
     if !load_desired_routes(home)?
         .iter()
         .any(|route| route.project == project && matches(route))
@@ -635,21 +668,31 @@ pub(crate) fn withdraw_routes_sync(
     }
     let runtime = runtime()?;
     withdraw_desired_routes(home, |record| {
-        let removed = record
+        let mut retained = Vec::new();
+        let mut removed = Vec::new();
+        for route in record
             .routes()?
             .into_iter()
             .filter(|route| route.project == project && matches(route))
-            .collect::<Vec<_>>();
-        if let Some(mut client) = runtime.block_on(connect_optional(paths))? {
-            for route in &removed {
-                runtime.block_on(unregister(&mut client, route))?;
+        {
+            if let Some(route) = retain(&route) {
+                retained.push(route);
+            } else {
+                removed.push(route);
+            }
+        }
+        if !removed.is_empty() {
+            if let Some(mut client) = runtime.block_on(connect_optional(paths))? {
+                for route in &removed {
+                    runtime.block_on(unregister(&mut client, route))?;
+                }
             }
         }
         let domains = removed
             .iter()
             .map(|route| route.domain.clone())
             .collect::<Vec<_>>();
-        record.apply(&[], &domains)?;
+        record.apply(&retained, &domains)?;
         Ok(removed)
     })
 }

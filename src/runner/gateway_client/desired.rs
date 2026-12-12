@@ -718,28 +718,33 @@ pub(crate) fn addresses_in_use(routes: &[DesiredRoute]) -> BTreeSet<Ipv4Addr> {
     in_use
 }
 
-pub(crate) fn checkout_address(routes: &[DesiredRoute], checkout: &str) -> Option<Ipv4Addr> {
+pub(crate) fn checkout_addresses(routes: &[DesiredRoute], checkout: &str) -> BTreeSet<Ipv4Addr> {
     routes
         .iter()
         .filter(|route| route.project == checkout)
         .filter_map(|route| route.dns_ip)
         .filter(|ip| pool().any(|candidate| candidate == *ip))
-        .min()
+        .collect()
+}
+
+pub(crate) fn checkout_address(routes: &[DesiredRoute], checkout: &str) -> Option<Ipv4Addr> {
+    checkout_addresses(routes, checkout).into_iter().next()
 }
 
 pub(crate) fn claim_address(
     routes: &[DesiredRoute],
     checkout: &str,
 ) -> Result<Ipv4Addr, GatewayClientError> {
-    let used = addresses_in_use(routes);
-    checkout_address(routes, checkout)
-        .or_else(|| pool().find(|ip| !used.contains(ip)))
-        .ok_or_else(|| {
-            GatewayClientError::new(
-                "allocate a gateway TCP alias address",
-                "no free loopback address in 127.1.0.1–127.1.0.250",
-            )
-        })
+    checkout_address(routes, checkout).map_or_else(|| unused_address(&addresses_in_use(routes)), Ok)
+}
+
+pub(crate) fn unused_address(used: &BTreeSet<Ipv4Addr>) -> Result<Ipv4Addr, GatewayClientError> {
+    pool().find(|ip| !used.contains(ip)).ok_or_else(|| {
+        GatewayClientError::new(
+            "allocate a gateway TCP alias address",
+            "no free loopback address in 127.1.0.1–127.1.0.250",
+        )
+    })
 }
 
 pub(crate) fn tcp_bind_conflicts(

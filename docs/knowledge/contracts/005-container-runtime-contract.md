@@ -1378,12 +1378,14 @@ Repo-owned Compose files keep their own resource rules: linked worktrees fail
 closed when they contain fixed published ports, container names, or named
 external resources that Effigy cannot scope.
 
-Gateway route ownership is the checkout path alone. One endpoint store
-transaction is the whole write path: a claim, a takeover and a withdrawal all
-commit from it, and no separate lock or generation token is recorded. A live
-foreign owner blocks a domain claim, including HTTP, TLS and TCP alias routes.
-Withdrawal removes every route the caller's checkout path owns, listener routes
-included, and leaves a route another checkout owns. Only a *missing* checkout
+The gateway uses the checkout path as the domain owner. The endpoint store
+records the environment memberships of container routes and the publisher and
+generation of managed listener routes. Normal registration and teardown change
+only the selected environment's membership. A shared-service alias stays live
+while any environment still holds it. Checkout retirement can withdraw every
+route the path owns. The endpoint store gate serializes ownership checks and
+withdrawal. A live foreign owner blocks a domain claim, including HTTP, TLS and
+TCP alias routes. Only a *missing* checkout
 path is gone: an unreadable path (permission refusal, a stale network handle)
 and a path whose own parent is missing (a volume that is not mounted yet) are
 unknown, and their routes stay. Nothing withdraws a route because its target is
@@ -2069,29 +2071,21 @@ environment, but they must not invent a separate activation model.
 
 ## Dead-owner collection (loopback pool and domains)
 
-A route is the whole claim on a domain: `domain -> (checkout path, target)`.
-The same checkout path always replaces its own route, so a new run, a new
-generation and a container-to-listener handover need no proof. A different
-checkout path takes the domain over when the recorded checkout path is
-missing, or the recorded target does not accept a TCP connection within 200 ms;
-the takeover is logged in one line. Otherwise the write is refused with one
-message naming the other checkout and the command that stops it there
-(`effigy container down`). `down`, `retire` and settle remove the checkout's
-routes by path, listener routes included, whether or not a supervisor is alive,
-so the domain is free immediately and a following `up` from another checkout
-takes it at once. Nothing else withdraws a route: there is no timer, and a
-route whose target is briefly down stays until its checkout withdraws it.
+The gateway holds one live route per domain. A different checkout takes
+over when the recorded owner path is missing or the numeric upstream
+definitively refuses a connection within the observation budget. An uncertain
+observation keeps the existing claim. Named lifecycle commands withdraw
+the environment's own routes, and retirement releases the whole checkout.
+A route whose target is briefly down stays until its owner withdraws it or
+the domain is claimed again.
 
-The route table is the whole record of loopback ownership: an address is in
-use exactly when some route references it, as its `dns_ip` or as its target. A
-checkout's aliased routes share the address they already answer with, or the
-lowest pool address no route references, and the route write decides it. `down`
-and retirement free it by removing those routes, so there is no separate
-assignment to allocate, reclaim or release, and removal and its claims commit
-together. Every route write also drops routes whose recorded checkout path is
-gone, for every domain, so a deleted worktree keeps neither a domain nor an
-address. There is no inventory probe, no release plan and no reuse quarantine: a
-released address is immediately allocatable, and the gateway answers DNS with a
+The route table is the whole record of loopback ownership. An address
+is in use while any route references it as its `dns_ip` or target. Aliases
+reuse a checkout's addresses where their TCP bindings are compatible. A
+different upstream on the same address and port needs another pool address.
+Removal and its endpoint claims commit together. Route registration also
+drops routes whose recorded checkout path is gone, freeing their domains
+and addresses. A released address is immediately allocatable, and the gateway answers DNS with a
 one-second TTL. The pool is the 250 addresses `127.1.0.1`-`127.1.0.250`, sized
 for worktree churn. On macOS the standard gateway asks the bind broker to
 install a pool address as a `lo0` /32 alias before binding its first TCP service

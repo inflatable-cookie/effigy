@@ -1916,10 +1916,16 @@ yet, is unknown rather than missing, so its routes stay. Nothing withdraws a
 route because its target is briefly down.
 The same checkout path always replaces its own route, so a new run, a new
 generation or a container-to-listener handover needs no repair command.
-`down`, `retire` and settle remove the checkout's routes by path, listener
-routes included, so `down` frees a domain immediately and `up` from another
-checkout takes it at once. There is no quarantine and no withdrawn claim: the
-previous `effigy gateway repair` and its `--owner-checkout` filter are retired.
+Named environments with independent routes can run side by side. `container
+up` reconciles its environment's routes, and `down` and `reset` withdraw them.
+A shared-service alias stays available while another environment still uses
+it. When two live environments claim the same domain for different workloads,
+`up` hands the domain over by stopping the conflicting environment first.
+
+Routes from older Effigy versions may have only checkout ownership. Bring up
+their environment again to record its ownership of the published domains.
+Explicit checkout retirement removes all routes owned by that checkout,
+including legacy routes.
 
 ### Private gateway for disposable consumers
 
@@ -2255,18 +2261,15 @@ unchanged stack renders the same port on every `up`.
 
 ## Loopback aliases
 
-Each checkout holds one address in the bounded `127.1.0.1`-`127.1.0.250`
-loopback pool, and its aliased routes answer with it. On macOS the standard
-gateway adds an address to `lo0` before binding a TCP service listener and
-removes it when the last listener using that address stops, including on
-gateway shutdown. The route table is the
-only record: an address is in use exactly when some route references it, as its
-`dns_ip` or as its target. `up` gives a checkout the address its routes already
-answer with, or the lowest address no route references, and `down` and
-retirement free it by removing the routes. A deleted worktree's routes are
-dropped by the next route write, so its address is reused without a repair
-command, and a live checkout keeps its address even while its environment is
-stopped.
+TCP aliases share addresses from the bounded `127.1.0.1`–`127.1.0.250`
+loopback pool within a checkout. Two aliases using the same port for different
+upstreams, such as two Postgres environments on port 5432, get distinct
+addresses. Existing aliases keep their addresses across sibling lifecycle
+operations. The route table keeps an address in use for as long as any route
+references it. On macOS the standard gateway adds an address to `lo0` before
+binding a TCP listener and removes it when the last listener using it stops.
+A deleted worktree's routes and addresses become available on the next route
+registration.
 
 ## Current Limits
 

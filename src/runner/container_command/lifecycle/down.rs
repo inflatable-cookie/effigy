@@ -206,7 +206,7 @@ pub(super) fn lifecycle_cleanup_failed_container_up(
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), RunnerError> {
     environment::stop(repo_root, policy, Operation::Down, |_| {
-        crate::runner::fs_relay::stop_stack_relay(repo_root, policy);
+        environment::stop_container_integrations(repo_root, policy);
         closeout::cleanup_failed_container_up(
             repo_root,
             policy,

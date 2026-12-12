@@ -75,6 +75,7 @@ pub(super) fn stop_host_processes(
     let mut unsettled = BTreeSet::new();
     for hp in ordered {
         let Ok(resource) = host_process_resource(policy, &hp.name) else {
+            unsettled.insert(hp.name.clone());
             report.residue.push(format!(
                 "host process `{}` has no resolvable kernel identity",
                 hp.name
@@ -354,17 +355,8 @@ pub(in crate::runner) fn stop_report_path(
         .join(format!("{}.stop.json", host::sanitize(name)))
 }
 
-/// Withdraw every listener route this environment's declared host processes
-/// published, whether or not the supervisor that published it is still alive.
-///
-/// Each declaration is matched by its stable listener owner, so another
-/// environment's listener, another checkout's route and a container route stay.
-/// A process named in `failed` keeps its route: its run may still be live, and
-/// withdrawing it would leave a running listener unroutable. A failure is
-/// named, never dropped.
-/// Withdraws the routes of the environment's declared listeners, except the
-/// processes named in `keep_routes`: a live or unsettled process keeps the
-/// route it published.
+/// Withdraw the stopped processes' routes by stable owner, including domains
+/// removed from their declarations. A live or unsettled process keeps its route.
 pub(in crate::runner) fn withdraw_host_listener_routes(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
@@ -410,16 +402,8 @@ pub(in crate::runner) fn withdraw_host_listener_routes(
         process.listener.is_some() && !keep_routes.contains(process.name.as_str())
     }) {
         let owner = managed_host_process_owner(&project_path, policy, process);
-        let listener = process.listener.as_ref().expect("filtered listener");
-        let domains = [
-            listener.route_domain.clone(),
-            listener.declared_route_domain.clone(),
-        ];
         match withdraw_routes_sync(&paths, &home, &project_path, |route| {
-            domains.iter().any(|domain| {
-                crate::runner::gateway_client::normalized_name(domain)
-                    == crate::runner::gateway_client::normalized_name(&route.domain)
-            }) && route
+            route
                 .listener_owner()
                 .is_some_and(|current| current.owner == owner)
         }) {
