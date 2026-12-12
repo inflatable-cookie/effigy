@@ -1280,7 +1280,11 @@ fn write_cargo_link_library(library: &std::path::Path) {
     assert!(tag.status.success(), "git tag failed: {tag:?}");
 }
 
-fn write_cargo_link_consumer(consumer: &std::path::Path, library: &std::path::Path) {
+fn write_cargo_link_consumer(
+    consumer: &std::path::Path,
+    library: &std::path::Path,
+    cargo_home: &std::path::Path,
+) {
     let canonical = fs::canonicalize(library).expect("canonicalize library");
     let git_url = format!("file://{}", canonical.display());
     fs::create_dir_all(consumer.join("src")).expect("mkdir consumer src");
@@ -1302,6 +1306,7 @@ fn write_cargo_link_consumer(consumer: &std::path::Path, library: &std::path::Pa
     )
     .expect("write manifest");
     let lockfile = Command::new("cargo")
+        .env("CARGO_HOME", cargo_home)
         .args([
             "generate-lockfile",
             "--manifest-path",
@@ -1317,12 +1322,17 @@ fn write_cargo_link_consumer(consumer: &std::path::Path, library: &std::path::Pa
     git_commit_all(consumer, "consumer fixture");
 }
 
-fn link_cargo_library(consumer: &std::path::Path, library: &std::path::Path) {
+fn link_cargo_library(
+    consumer: &std::path::Path,
+    library: &std::path::Path,
+    cargo_home: &std::path::Path,
+) {
     let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
         .arg("--repo")
         .arg(consumer)
         .args(["deps", "link", "cargo"])
         .arg(library)
+        .env("CARGO_HOME", cargo_home)
         .output_owned()
         .expect("run deps link");
     assert!(output.status.success(), "deps link failed: {output:?}");
@@ -1334,8 +1344,11 @@ fn cli_fast_doctor_timeout_terminates_cargo_metadata_tree() {
     let library = temp_workspace("cli-doctor-cargo-library");
     write_cargo_link_library(&library);
     let consumer = temp_workspace("cli-doctor-cargo-timeout");
-    write_cargo_link_consumer(&consumer, &library);
-    link_cargo_library(&consumer, &library);
+    // This fixture has only a local git dependency. Its own Cargo cache
+    // avoids waiting on unrelated builds holding the host package-cache lock.
+    let cargo_home = temp_workspace("cli-doctor-cargo-home");
+    write_cargo_link_consumer(&consumer, &library, &cargo_home);
+    link_cargo_library(&consumer, &library, &cargo_home);
 
     let real_cargo = real_path_binary("cargo");
     let marker = consumer.join("leaked-metadata-child");
@@ -1349,6 +1362,7 @@ fn cli_fast_doctor_timeout_terminates_cargo_metadata_tree() {
         .arg("--repo")
         .arg(&consumer)
         .env("EFFIGY_DOCTOR_TIMEOUT_MS", "1000")
+        .env("CARGO_HOME", &cargo_home)
         .env("PATH", &path_value)
         .output_owned()
         .expect("run bounded doctor");
@@ -1372,6 +1386,7 @@ fn cli_fast_doctor_timeout_terminates_cargo_metadata_tree() {
         .arg("--repo")
         .arg(&consumer)
         .env("EFFIGY_DOCTOR_TIMEOUT_MS", "1000")
+        .env("CARGO_HOME", &cargo_home)
         .env("PATH", &path_value)
         .output_owned()
         .expect("run bounded doctor json");

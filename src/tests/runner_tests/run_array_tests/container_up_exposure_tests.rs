@@ -30,7 +30,7 @@ use effigy_kernel::observe::Observed;
 use crate::contract_test_support::{clean_fixture_environment, EnvGuard};
 use crate::runner::container_command::run_container_command;
 use crate::runner::gateway_client::{
-    desired::{load_desired_routes, DesiredRoute},
+    desired::{load_desired_routes_with_budget, DesiredRoute},
     list_routes_sync,
     paths::{private_paths, PRIVATE_STATE_ROOT_ENV},
     tests::{gateway_state, RunningHost},
@@ -498,7 +498,9 @@ impl ExposureFixture {
     }
 
     fn routes(&self) -> BTreeMap<String, DesiredRoute> {
-        load_desired_routes(self.gateway_state.path())
+        // This is fixture observation after the command, not its production
+        // route-read budget; allow a loaded host to open the private store.
+        load_desired_routes_with_budget(self.gateway_state.path(), Duration::from_secs(30))
             .expect("read desired gateway routes")
             .into_iter()
             .map(|route| (route.domain.clone(), route))

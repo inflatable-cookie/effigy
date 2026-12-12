@@ -177,8 +177,15 @@ pub(crate) fn checkout_is_gone(project: &str) -> bool {
 /// not an error: it is the ordinary first run of a machine that never used a
 /// gateway.
 pub(crate) fn load_desired_routes(home: &Path) -> Result<Vec<DesiredRoute>, GatewayClientError> {
+    load_desired_routes_with_budget(home, OBSERVE_BUDGET)
+}
+
+pub(crate) fn load_desired_routes_with_budget(
+    home: &Path,
+    budget: Duration,
+) -> Result<Vec<DesiredRoute>, GatewayClientError> {
     // Route withdrawal reads the durable record even after a workload signal.
-    let cx = uncancelled_observe_context(OBSERVE_BUDGET);
+    let cx = uncancelled_observe_context(budget);
     // A home that does not exist cannot hold a record; do not create it to find
     // out.
     if matches!(
