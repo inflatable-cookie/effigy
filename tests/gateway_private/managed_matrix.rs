@@ -925,17 +925,16 @@ fn client_death(front: Front, death: Death) {
     let down_before = case.down_count();
     let mut killed = None;
     let pids = if death == Death::KillBeforeActive {
-        // A readiness probe that never answers keeps the run short of
-        // active while its client still owns it.
-        fs::write(case.state.join("hold-exec"), "hold readiness").expect("hold readiness");
+        // Hold an inspection after compose up, before startup can finish.
+        fs::write(case.state.join("hold-inspect"), "hold readiness").expect("hold readiness");
         let owner = case.spawn(front, "owner");
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut seen_stamp = None;
         let mut last_poll = None;
         loop {
-            // The up marker is a cheap local fact; the journaled phase
+            // The held inspection is a cheap local fact; the journaled phase
             // still decides, polled only on journal movement (or hedge).
-            if case.state.join("active-matrix-stack").exists()
+            if case.state.join("inspect-held").exists()
                 && case.poll_due(&mut seen_stamp, &mut last_poll)
             {
                 let status = case.status();
@@ -953,6 +952,7 @@ fn client_death(front: Front, death: Death) {
         owner.signal(nix::sys::signal::Signal::SIGKILL);
         owner.finish(None);
         killed = Some(Instant::now());
+        fs::remove_file(case.state.join("hold-inspect")).expect("release inspection");
         Vec::new()
     } else {
         let mut owner = case.spawn(front, "owner");
@@ -966,15 +966,14 @@ fn client_death(front: Front, death: Death) {
         owner.finish(None);
         pids
     };
-    // The held probe is cancelled by the stop, never waited out.
+    // Cleanup must settle promptly after the inspection barrier is released.
     let closed = case.closed();
     if let Some(killed) = killed {
         assert!(
             killed.elapsed() < Duration::from_secs(30),
-            "the stop waited out the held probe"
+            "the stop did not settle promptly"
         );
     }
-    let _ = fs::remove_file(case.state.join("hold-exec"));
     assert_eq!(
         closed["run"]["cleanup"],
         "complete",
@@ -1296,8 +1295,6 @@ if ($op eq 'payload' || ($op eq 'exec' && $args[-1] =~ /\.pgid/)) {
  wait_child($pid);
 }
 if ($op eq 'exec') {
- my $held_until = time() + 60;
- sleep 0.05 while -e "$state/hold-exec" && time() < $held_until;
  exit 72 if -e "$state/deny-exec";
  if (substr($args[-1], 0, 7) eq 'alive()') {
   system('sh', '-c', $args[-1]);
@@ -1306,6 +1303,12 @@ if ($op eq 'exec') {
  exit 0;
 }
 if ($op eq 'inspect') {
+ if (-e "$state/hold-inspect" && -e "$state/active-matrix-stack") {
+  open my $held, '>', "$state/inspect-held" or die "inspect marker: $!";
+  close $held;
+  my $until = time() + 60;
+  select undef, undef, undef, 0.05 while -e "$state/hold-inspect" && time() < $until;
+ }
  my $path = "$state/inspect-$args[-1].json";
  exit 1 unless -e $path;
  open my $fh, '<', $path or exit 1;
