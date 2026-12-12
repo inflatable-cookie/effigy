@@ -7356,6 +7356,164 @@ fn plain_host_workload_refused_before_exec_fails_up_then_a_clean_up_starts() {
     );
 }
 
+#[test]
+fn independent_listeners_start_before_api_readiness() {
+    independent_listener_barrier(false);
+}
+
+#[test]
+fn independent_listeners_are_rolled_back_when_api_is_stopped() {
+    independent_listener_barrier(true);
+}
+
+fn independent_listener_barrier(stop_api: bool) {
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let foreign_ca = fixture.path().join("foreign-ca");
+    private_directory(&foreign_ca);
+    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let release = fixture.path().join("release-api");
+    let names = ["api", "dependent", "front", "admin"];
+    let mut manifest = String::from(
+        "[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n",
+    );
+    for name in names {
+        let mut run = String::from("printf '%s\\n' \"$$\" > \"$FIXTURE_PID_FILE\"; ");
+        if name == "api" {
+            run.push_str("while [ ! -f \"$FIXTURE_API_RELEASE\" ]; do sleep 0.05; done; ");
+        }
+        run.push_str(
+            "exec \"$FIXTURE_BINARY\" --ignored --exact managed_listener_fixture_child --nocapture",
+        );
+        manifest.push_str(&format!(
+            "\n[[containers.web.host_processes]]\nname = \"{name}\"\nrun = {}\nrestart = \"never\"\n{}\
+             [containers.web.host_processes.env]\nFIXTURE_BINARY = {}\nFIXTURE_BODY = \"{name}\"\n\
+             FIXTURE_PID_FILE = {}\nFIXTURE_API_RELEASE = {}\nFIXTURE_READINESS_DELAY_MS = \"0\"\n\
+             FIXTURE_PREVIOUS_PORT_FILE = {}\nFIXTURE_RESTART_FILE = {}\nFIXTURE_PAUSED_FILE = {}\n\
+             FIXTURE_CONTINUE_FILE = {}\nFIXTURE_READINESS_REFUSED_FILE = {}\n\
+             [containers.web.host_processes.listener]\nbind = \"127.0.0.1:0\"\n\
+             [containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = 20\n\
+             [containers.web.host_processes.listener.route]\ndomain = \"{name}.barrier.host.test\"\ntls = false\n",
+            toml_quote(&run),
+            if name == "dependent" { "depends_on = [\"api\"]\n" } else { "" },
+            toml_quote(&std::env::current_exe().unwrap().display().to_string()),
+            toml_quote(&fixture.path().join(format!("{name}.pid")).display().to_string()),
+            toml_quote(&release.display().to_string()),
+            toml_quote(&fixture.path().join("unused-previous-port").display().to_string()),
+            toml_quote(&fixture.path().join("unused-restart").display().to_string()),
+            toml_quote(&fixture.path().join("unused-paused").display().to_string()),
+            toml_quote(&fixture.path().join("unused-continue").display().to_string()),
+            toml_quote(&fixture.path().join(format!("{name}-refused")).display().to_string()),
+        ));
+    }
+    let (mut cleanup, checkout, api_state) = hung_listener_scaffold(
+        &fixture,
+        &effects,
+        &foreign_ca,
+        &mut gateway_cleanup,
+        &manifest,
+    );
+    let mut up = spawn_container_cli(&checkout, &cleanup, &["up", "--detach", "--json"]);
+    let up_pid = up.id();
+    let route_published = |name: &str| {
+        RouteTable::load(&cleanup.private_gateway)
+            .unwrap()
+            .lookup(&format!("{name}.barrier.host.test"))
+            .is_some()
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let pid_file = |name: &str| fixture.path().join(format!("{name}.pid"));
+    loop {
+        if pid_file("api").exists() && route_published("front") && route_published("admin") {
+            break;
+        }
+        assert!(
+            up.try_wait().unwrap().is_none(),
+            "bring-up exited with the API barrier closed"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "front and admin must publish before API readiness; api={:?}, front={}, admin={}",
+            host_lifecycle::read(&api_state),
+            route_published("front"),
+            route_published("admin")
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let api = read_json_file(&api_state);
+    assert_eq!(api["status"], "starting");
+    assert!(!route_published("api"));
+    assert!(!pid_file("dependent").exists());
+    assert!(!route_published("dependent"));
+    assert!(
+        up.try_wait().unwrap().is_none(),
+        "whole stack still waits for API"
+    );
+
+    if stop_api {
+        // Stop just the API's recorded run. The failed activation itself must
+        // roll back the independent listeners before container down runs.
+        let api_run = api["run"].as_str().expect("API supervisor run");
+        assert_success(
+            fixture_environment_command(&checkout, &cleanup)
+                .args(["run", "stop", api_run])
+                .output_owned()
+                .unwrap(),
+        );
+        let failed = up.wait_with_output().unwrap();
+        assert!(!failed.status.success(), "a cancelled bring-up must fail");
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&failed.stdout),
+            String::from_utf8_lossy(&failed.stderr),
+        );
+        assert!(output.contains("was stopped before readiness"), "{output}");
+        assert!(!pid_file("dependent").exists());
+    } else {
+        fs::write(&release, b"ready\n").unwrap();
+        assert_success(up.wait_with_output().unwrap());
+        assert!(pid_file("dependent").exists());
+        for name in names {
+            assert!(
+                route_published(name),
+                "{name} must publish before whole-stack success"
+            );
+        }
+        assert_success(run_container_cli(&checkout, &cleanup, &["down", "--json"]));
+    }
+
+    let mut pids = Vec::new();
+    for name in names {
+        assert!(!route_published(name), "{name} left a route after teardown");
+        if stop_api && name == "dependent" {
+            continue;
+        }
+        let pid = fs::read_to_string(pid_file(name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !effigy_process::process_is_running(pid),
+            "{name} left child {pid} running"
+        );
+        pids.push((name, pid));
+    }
+    if stop_api {
+        assert_success(run_container_cli(&checkout, &cleanup, &["down", "--json"]));
+    }
+    cleanup.checkouts.clear();
+    stop_private_gateway(
+        &mut gateway_cleanup,
+        &effects,
+        &foreign_ca,
+        &cleanup.private_gateway,
+        "listener barrier",
+    );
+    assert!(!effects.log.exists() || fs::read(&effects.log).unwrap().is_empty());
+    println!("listener barrier cleanup: up={up_pid}, children={pids:?}");
+}
+
 /// A hung child - alive, port never opens - must not hold a bring-up: `down`
 /// from a second shell stops the run and ends the wait instead of blocking on
 /// the environment for its whole gate wait (effigy#370). This is the shape a

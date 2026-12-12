@@ -272,7 +272,8 @@ pub(in crate::runner::host_process) fn start_plain_host_process(
         deadline: None,
         by_name: &by_name,
         pending: Vec::new(),
-        pending_generation: None,
+        listener_waits: BTreeMap::new(),
+        dependency_waits: BTreeMap::new(),
         result: HostProcessStart::default(),
     };
     // A failed launch drops its owning client, which is the kernel's
@@ -405,14 +406,23 @@ struct KernelActivation<'a> {
     by_name: &'a std::collections::HashMap<&'a str, &'a effigy_containers::EffectiveHostProcess>,
     /// The dependency records the process about to launch observed.
     pending: Vec<host::HostProcessDependency>,
-    /// The runtime generation `launch` gave the supervisor it started, which
-    /// the listener's activation wait confirms.
-    pending_generation: Option<String>,
+    listener_waits: BTreeMap<String, ListenerActivation>,
+    dependency_waits: BTreeMap<String, host::ListenerReadiness>,
     result: HostProcessStart,
 }
 
-impl KernelActivation<'_> {
-    fn process(&self, name: &str) -> Result<&EffectiveHostProcess, RunnerError> {
+struct ListenerActivation {
+    generation: String,
+    launched_at: Instant,
+    readiness: Option<host::ListenerReadiness>,
+}
+
+impl<'a> KernelActivation<'a> {
+    fn listener(&self, process: &EffectiveHostProcess) -> Option<EffectiveManagedHostListener> {
+        resolved_host_process_listener(process, self.listener_binds)
+    }
+
+    fn process(&self, name: &str) -> Result<&'a EffectiveHostProcess, RunnerError> {
         self.by_name.get(name).copied().ok_or_else(|| {
             RunnerError::task_invocation(format!(
                 "host process `{name}` is not declared by environment `{}`",
@@ -421,7 +431,7 @@ impl KernelActivation<'_> {
         })
     }
 
-    fn route_home(&self) -> Result<&Path, RunnerError> {
+    fn route_home(&self) -> Result<&'a Path, RunnerError> {
         self.route_home.ok_or_else(|| {
             RunnerError::task_invocation("managed host listener has no gateway route table")
         })
@@ -484,42 +494,43 @@ pub(in crate::runner::host_process) fn plain_launch_observation(
 }
 
 impl host::HostActivation for KernelActivation<'_> {
-    fn listener(&self, process: &EffectiveHostProcess) -> Option<EffectiveManagedHostListener> {
-        resolved_host_process_listener(process, self.listener_binds)
-    }
-
-    fn dependency_ready(
+    fn poll_dependency(
         &mut self,
         dependency: &str,
-        on_wait: &mut dyn FnMut(Instant),
-    ) -> Result<host::ReadinessOutcome, RunnerError> {
+    ) -> Result<Option<host::ReadinessOutcome>, RunnerError> {
         let process = self.process(dependency)?;
         let state_path = host_process_state_path(self.dir, &process.name);
         let owner = managed_host_process_owner(self.project_path, self.policy, process);
         let source = HostLifecycleSource::for_policy(self.repo_root, self.policy, dependency)?;
-        let state = match host::wait_for_listener_state(
-            Some(&source),
+        let route_home = self.route_home()?;
+        let state = read_lifecycle(Some(&source), &state_path)?;
+        let observation = self
+            .dependency_waits
+            .entry(dependency.to_owned())
+            .or_insert_with(|| host::ListenerReadiness::new(Instant::now()));
+        let Some(outcome) = observation.poll(
+            state,
             &state_path,
             dependency,
             &owner,
-            self.route_home()?,
+            route_home,
             self.deadline,
-            &mut *on_wait,
-        )? {
+        )?
+        else {
+            return Ok(None);
+        };
+        self.dependency_waits.remove(dependency);
+        let state = match outcome {
             host::ListenerWait::Ready(state) => state,
-            // A dependency that failed its own readiness withholds this
-            // process's route too, and nothing else: the rest of the
-            // environment is still started (effigy#455).
             host::ListenerWait::Withheld {
                 diagnostic,
                 observed_status,
-                budget_expired,
+                ..
             } => {
-                return Ok(host::ReadinessOutcome::Withheld {
+                return Ok(Some(host::ReadinessOutcome::Withheld {
                     diagnostic,
                     observed_status,
-                    budget_expired,
-                })
+                }));
             }
         };
         if state.internal_url.is_none() || state.public_url.is_none() {
@@ -528,16 +539,12 @@ impl host::HostActivation for KernelActivation<'_> {
             )));
         }
         self.pending.push(host::HostProcessDependency {
-            source: Some(HostLifecycleSource::for_policy(
-                self.repo_root,
-                self.policy,
-                dependency,
-            )?),
+            source: Some(source),
             name: dependency.to_owned(),
             owner,
             state_file: state_path,
         });
-        Ok(host::ReadinessOutcome::Ready)
+        Ok(Some(host::ReadinessOutcome::Ready))
     }
 
     fn discard_dependencies(&mut self) {
@@ -559,17 +566,14 @@ impl host::HostActivation for KernelActivation<'_> {
         // `TMPDIR` is never the spawner's, which a run may remove when it returns.
         let temp_root = host::temp::root(self.dir, &process.name);
         let temp_dir = temp_root.join(host::random_token()?);
+        let generation = host::random_token()?;
         let spec = HostProcessRuntimeSpec {
             run_id: None,
             ansi_front: crate::runner::managed_color::initiating_ansi(),
             output: None,
             schema: host::HOST_PROCESS_SPEC_SCHEMA.to_owned(),
             project_path: self.project_path.to_owned(),
-            runtime_generation: {
-                let generation = host::random_token()?;
-                self.pending_generation = Some(generation.clone());
-                generation
-            },
+            runtime_generation: generation.clone(),
             cwd: host::resolve_host_process_cwd(self.checkout_root, process)?,
             env,
             listener,
@@ -666,76 +670,102 @@ impl host::HostActivation for KernelActivation<'_> {
         if plain {
             let source =
                 HostLifecycleSource::for_policy(self.repo_root, self.policy, &process.name)?;
-            let generation = self.pending_generation.as_deref().ok_or_else(|| {
-                RunnerError::task_invocation("plain workload has no activation generation")
-            })?;
             await_plain_launch(
                 &mut client,
                 &process.name,
                 self.launch_cx,
                 &source,
                 &state_path,
-                generation,
+                &generation,
             )?;
+        } else {
+            self.listener_waits.insert(
+                process.name.clone(),
+                ListenerActivation {
+                    generation,
+                    launched_at: Instant::now(),
+                    readiness: None,
+                },
+            );
         }
         self.result.started.push((process.name.clone(), client));
         Ok(())
     }
 
-    fn await_listener(
+    fn poll_listener(
         &mut self,
         process: &EffectiveHostProcess,
-        on_wait: &mut dyn FnMut(Instant),
-    ) -> Result<host::ReadinessOutcome, RunnerError> {
-        let Some(listener) = self.listener(process) else {
-            return Ok(host::ReadinessOutcome::Ready);
-        };
+    ) -> Result<Option<host::ReadinessOutcome>, RunnerError> {
+        let listener = self.listener(process).ok_or_else(|| {
+            RunnerError::task_invocation(format!(
+                "host process `{}` has no listener to observe",
+                process.name
+            ))
+        })?;
         let owner = managed_host_process_owner(self.project_path, self.policy, process);
         let state_path = host_process_state_path(self.dir, &process.name);
         let log_file = self
             .dir
             .join(format!("{}.log", host::sanitize(&process.name)));
-        let generation = self.pending_generation.take().ok_or_else(|| {
+        let source = HostLifecycleSource::for_policy(self.repo_root, self.policy, &process.name)?;
+        let route_home = self.route_home()?;
+        let activation = self.listener_waits.get_mut(&process.name).ok_or_else(|| {
             RunnerError::task_invocation(format!(
                 "host process `{}` has no runtime generation to confirm",
                 process.name
             ))
         })?;
-        let source = HostLifecycleSource::for_policy(self.repo_root, self.policy, &process.name)?;
-        let started = Instant::now();
-        let waited = (|| -> Result<host::ListenerWait, RunnerError> {
-            host::wait_for_listener_activation(
-                Some(&source),
-                &state_path,
-                &process.name,
-                &generation,
-                host::SUPERVISOR_ACTIVATION_PUBLICATION_BOUND,
-            )?;
-            host::wait_for_listener_state(
-                Some(&source),
-                &state_path,
-                &process.name,
-                &owner,
-                self.route_home()?,
-                self.deadline,
-                &mut *on_wait,
-            )
-        })();
+        let state = read_lifecycle(Some(&source), &state_path)?;
+        if activation.readiness.is_some()
+            && state
+                .as_ref()
+                .is_none_or(|state| state.runtime_generation != activation.generation)
+        {
+            return Err(RunnerError::task_invocation(format!(
+                "managed host listener `{}` lost its activation generation before readiness",
+                process.name
+            )));
+        }
+        if !host::listener_activation_published(
+            state.as_ref(),
+            &process.name,
+            &activation.generation,
+            activation.launched_at,
+            host::SUPERVISOR_ACTIVATION_PUBLICATION_BOUND,
+        )? {
+            return Ok(None);
+        }
+        let observation = activation
+            .readiness
+            .get_or_insert_with(|| host::ListenerReadiness::new(Instant::now()));
+        let Some(waited) = observation.poll(
+            state,
+            &state_path,
+            &process.name,
+            &owner,
+            route_home,
+            self.deadline,
+        )?
+        else {
+            return Ok(None);
+        };
+        let elapsed = activation.launched_at.elapsed();
+        self.listener_waits.remove(&process.name);
         match waited {
-            Ok(host::ListenerWait::Ready(state)) => {
-                report_listener_completion(&process.name, "ready", started.elapsed(), &log_file);
+            host::ListenerWait::Ready(state) => {
+                report_listener_completion(&process.name, "ready", elapsed, &log_file);
                 self.result
                     .listeners
                     .push(listener_result(&process.name, &listener, &state));
-                Ok(host::ReadinessOutcome::Ready)
+                Ok(Some(host::ReadinessOutcome::Ready))
             }
             // This listener never published its own route, so only its own
             // route is withheld.
-            Ok(host::ListenerWait::Withheld {
+            host::ListenerWait::Withheld {
                 diagnostic,
                 observed_status,
-                budget_expired,
-            }) => {
+                ..
+            } => {
                 // No withheld start may detach: a failure before the first
                 // child never emits Active, and a retrying supervisor could
                 // publish after this report. Settle it under the fenced stop
@@ -747,15 +777,10 @@ impl host::HostActivation for KernelActivation<'_> {
                     &process.name,
                     "withheld start",
                 )?;
-                if self
-                    .result
+                self.result
                     .started
-                    .last()
-                    .is_some_and(|(name, _)| name == &process.name)
-                {
-                    self.result.started.pop();
-                }
-                report_listener_completion(&process.name, "withheld", started.elapsed(), &log_file);
+                    .retain(|(name, _)| name != &process.name);
+                report_listener_completion(&process.name, "withheld", elapsed, &log_file);
                 let diagnostic = format!(
                     "{diagnostic}; its generation was settled before this activation returned, so it cannot publish that route later — `effigy container {} restart {}` starts it again",
                     self.policy.name, process.name
@@ -767,13 +792,11 @@ impl host::HostActivation for KernelActivation<'_> {
                     diagnostic.clone(),
                     observed_status,
                 ));
-                Ok(host::ReadinessOutcome::Withheld {
+                Ok(Some(host::ReadinessOutcome::Withheld {
                     diagnostic,
                     observed_status,
-                    budget_expired,
-                })
+                }))
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -848,7 +871,6 @@ impl host::HostActivation for KernelActivation<'_> {
                 Ok(host::ReadinessOutcome::Withheld {
                     diagnostic: detail,
                     observed_status,
-                    budget_expired,
                 })
             }
         }
@@ -973,13 +995,18 @@ fn start_host_processes_inner(
         deadline,
         by_name: &by_name,
         pending: Vec::new(),
-        pending_generation: None,
+        listener_waits: BTreeMap::new(),
+        dependency_waits: BTreeMap::new(),
         result: HostProcessStart::default(),
     };
-    let start_result =
-        host::run_host_activation(&ordered, selection, &mut graph, &mut kernel, &|| {
-            Instant::now()
-        });
+    let start_result = host::run_host_activation(
+        &ordered,
+        selection,
+        &mut graph,
+        &mut kernel,
+        deadline,
+        &Instant::now,
+    );
     if let Err(error) = start_result {
         graph.abandon_plan(
             &format!(
@@ -1010,6 +1037,25 @@ fn start_host_processes_inner(
             residue.join("\n")
         )));
     }
+    // Completion can race between independent listeners. Reports and detach
+    // still follow the resolved order, regardless of when those results arrive.
+    let positions = ordered
+        .iter()
+        .enumerate()
+        .map(|(index, process)| (process.name.as_str(), index))
+        .collect::<BTreeMap<_, _>>();
+    kernel
+        .result
+        .started
+        .sort_by_key(|(name, _)| positions[name.as_str()]);
+    kernel
+        .result
+        .listeners
+        .sort_by_key(|listener| positions[listener.name.as_str()]);
+    kernel
+        .result
+        .failures
+        .sort_by_key(|failure| positions[failure.name.as_str()]);
     // Every declared process started and every listener that was waited for
     // published its own verified route (or was reported withheld). The caller
     // releases the owning pipes after a successful detach; a dropped client is

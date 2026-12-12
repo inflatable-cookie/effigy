@@ -1,0 +1,1 @@
+Managed host listeners can now start while unrelated listeners await readiness. A plain host process still holds later entries until its launch completes, and declared dependencies still wait for verified readiness. Bring-up waits for all listener results before reporting the stack ready or partially exposed.

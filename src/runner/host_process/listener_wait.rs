@@ -2,34 +2,28 @@
 
 use super::*;
 
-/// Wait until the supervisor publishes the activation record for this spec.
-/// That record is the barrier between supervision admission and readiness, so
-/// the wait below starts from a record that belongs to this activation. A
-/// previous activation of the same process keeps its own
-/// `runtime_generation`, so a stale record never satisfies the wait.
-pub(super) fn wait_for_listener_activation(
-    source: Option<&kernel_run::HostLifecycleSource>,
-    path: &Path,
+/// The activation record is the barrier between admission and readiness.
+/// A previous activation's runtime generation cannot satisfy it.
+pub(super) fn listener_activation_published(
+    state: Option<&HostLifecycleObservation>,
     process_name: &str,
     runtime_generation: &str,
+    launched_at: Instant,
     timeout: Duration,
-) -> Result<(), RunnerError> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if kernel_run::read_lifecycle(source, path)?
-            .is_some_and(|state| state.runtime_generation == runtime_generation)
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(RunnerError::task_invocation(format!(
-                "timed out after {}s waiting for managed host listener `{process_name}` to publish its activation",
-                timeout.as_secs()
-            )));
-        }
-        thread::sleep(Duration::from_millis(10));
+) -> Result<bool, RunnerError> {
+    if state.is_some_and(|state| state.runtime_generation == runtime_generation) {
+        return Ok(true);
     }
+    if launched_at.elapsed() >= timeout {
+        return Err(RunnerError::task_invocation(format!(
+            "timed out after {}s waiting for managed host listener `{process_name}` to publish its activation",
+            timeout.as_secs()
+        )));
+    }
+    Ok(false)
 }
+
+pub(super) const LISTENER_OBSERVATION_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Bytes of a child's log this wait reads before bounding the tail it names.
 const LISTENER_OUTPUT_TAIL_READ_BYTES: u64 = 8 * 1024;
@@ -242,23 +236,58 @@ pub(super) fn wait_for_listener_state(
     deadline: Option<Instant>,
     mut on_wait: impl FnMut(Instant),
 ) -> Result<ListenerWait, RunnerError> {
-    let mut last_probe = None;
-    let started = Instant::now();
-    let mut next_progress = started + listener_progress_interval();
-    let mut next_wait_report = started;
+    let mut observer = ListenerReadiness::new(Instant::now());
+    let mut next_wait_report = Instant::now();
     loop {
         let now = Instant::now();
         if now >= next_wait_report {
             next_wait_report = now + Duration::from_secs(1);
             on_wait(now);
         }
-        if let Some(state) = kernel_run::read_lifecycle(source, path)? {
+        let state = kernel_run::read_lifecycle(source, path)?;
+        if let Some(outcome) =
+            observer.poll(state, path, process_name, owner, route_home, deadline)?
+        {
+            return Ok(outcome);
+        }
+        thread::sleep(LISTENER_OBSERVATION_INTERVAL);
+    }
+}
+
+/// Timing and progress for one listener observation, shared by individual
+/// waits and the activation's polling loop. The supervisor owns HTTP probes.
+pub(super) struct ListenerReadiness {
+    started: Instant,
+    next_progress: Instant,
+    last_probe: Option<ListenerProbeState>,
+}
+
+impl ListenerReadiness {
+    pub(super) fn new(started: Instant) -> Self {
+        Self {
+            started,
+            next_progress: started + listener_progress_interval(),
+            last_probe: None,
+        }
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        state: Option<HostLifecycleObservation>,
+        path: &Path,
+        process_name: &str,
+        owner: &str,
+        route_home: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<Option<ListenerWait>, RunnerError> {
+        let now = Instant::now();
+        if let Some(state) = state {
             if state.owner != owner {
                 return Err(RunnerError::task_invocation(format!(
                     "managed host listener state for `{process_name}` belongs to a different checkout/profile owner"
                 )));
             }
-            last_probe = state.probe;
+            self.last_probe = state.probe;
             match state.status {
                 HostLifecycleStatus::Ready => {
                     let route_owner = state.route_owner.as_ref().ok_or_else(|| {
@@ -287,7 +316,7 @@ pub(super) fn wait_for_listener_state(
                         )));
                     }
                     if managed_route_matches(route_home, &state, owner)? {
-                        return Ok(ListenerWait::Ready(Box::new(state)));
+                        return Ok(Some(ListenerWait::Ready(Box::new(state))));
                     }
                 }
                 HostLifecycleStatus::Stopped => {
@@ -298,43 +327,46 @@ pub(super) fn wait_for_listener_state(
                 HostLifecycleStatus::OwnerGone => {
                     return Err(RunnerError::task_invocation(format!(
                         "managed host listener `{process_name}` stopped starting: {}; its log names what it did",
-                        state.diagnostic.as_deref().unwrap_or("its supervisor exited before publishing readiness")
+                        state
+                            .diagnostic
+                            .as_deref()
+                            .unwrap_or("its supervisor exited before publishing readiness")
                     )));
                 }
                 HostLifecycleStatus::Failed => {
-                    return Ok(ListenerWait::Withheld {
+                    return Ok(Some(ListenerWait::Withheld {
                         diagnostic: state.diagnostic.clone().unwrap_or_default(),
                         observed_status: state.observed_status,
                         budget_expired: false,
-                    });
+                    }));
                 }
                 _ => {
                     // The supervisor's own progress line goes to the process
                     // log; this one goes to the console of whoever is waiting,
                     // so a slow start is never a silent prompt (effigy#370).
-                    if Instant::now() >= next_progress {
-                        next_progress = Instant::now() + listener_progress_interval();
+                    if now >= self.next_progress {
+                        self.next_progress = now + listener_progress_interval();
                         emit_listener_progress(&listener_start_progress(
                             process_name,
-                            started.elapsed(),
+                            self.started.elapsed(),
                             &path.with_file_name(format!("{}.log", sanitize(process_name))),
-                            last_probe,
+                            self.last_probe,
                         ));
                     }
                 }
             }
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Ok(ListenerWait::Withheld {
+        if deadline.is_some_and(|deadline| now >= deadline) {
+            return Ok(Some(ListenerWait::Withheld {
                 diagnostic: format!(
                     "managed host listener `{process_name}` had not published verified readiness after {}s, when the activation's observation budget expired; {}",
-                    started.elapsed().as_secs(),
-                    listener_probe_detail(last_probe)
+                    self.started.elapsed().as_secs(),
+                    listener_probe_detail(self.last_probe)
                 ),
                 observed_status: None,
                 budget_expired: true,
-            });
+            }));
         }
-        thread::sleep(Duration::from_millis(50));
+        Ok(None)
     }
 }
