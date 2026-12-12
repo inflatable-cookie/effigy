@@ -518,6 +518,17 @@ ran stays the `doctor --deep` missing-install finding rather than a start
 refusal, because a checkout may keep its JavaScript install beside the
 container that runs it.
 
+For Bun's text lock, the compared resolution is the one visible to the
+importing package. Bun records a non-hoisted resolution per importer under
+`<importer>/<dependency>` in `packages` (the importer is the workspace
+package's name for a direct dependency, and may itself be scoped), beside the
+plain hoisted entry other importers resolve. A package root with a scoped
+entry for a dependency is compared against that entry; a package root without
+one falls back to the plain root resolution. A scoped entry that resolves to
+something other than a plain registry version (a `workspace:`, `link:`,
+`file:` or git specifier) carries no comparable version and is left alone,
+exactly like an unrecorded dependency.
+
 A terminal `stopped` lifecycle observation ends an in-flight readiness wait immediately.
 The supervisor's process identity can remain observable as a Linux zombie after
 stop; that does not make the listener still starting or spend its readiness budget.

@@ -34,8 +34,53 @@ const DECLARED_SECTIONS: [&str; 3] = ["dependencies", "devDependencies", "peerDe
 /// Reported drift entries per refusal. The full count stays in the message.
 const DRIFT_REPORT_LIMIT: usize = 5;
 
-/// A reader that turns one manager's lock into resolved versions by name.
-type LockReader = fn(&Path) -> Option<BTreeMap<String, String>>;
+/// A reader that turns one manager's lock into the resolutions it records.
+type LockReader = fn(&Path) -> Option<LockResolutions>;
+
+/// Resolved versions from one lockfile, as visible to an importing package.
+///
+/// `plain` holds the hoisted resolution by dependency name. `scoped` holds a
+/// per-importer resolution by `<importer>/<dependency>` (Bun's workspace
+/// entries; npm records none here). A `None` version marks an entry that
+/// exists but resolves to something other than a plain registry version
+/// (`workspace:`, `link:`, `file:`, a git or registry URL): present, so it
+/// shadows the plain entry, but carrying no comparable version.
+/// `workspace_names` maps a workspace's lock-relative path to its package
+/// name (Bun only).
+#[derive(Default)]
+struct LockResolutions {
+    plain: BTreeMap<String, Option<String>>,
+    scoped: BTreeMap<String, Option<String>>,
+    workspace_names: BTreeMap<String, String>,
+}
+
+/// What a lock resolves one dependency to, for one importing package.
+enum Resolution<'a> {
+    /// A plain registry version to compare the install against.
+    Version(&'a str),
+    /// The lock resolves this dependency for this importer, but not to a
+    /// plain version; there is nothing comparable.
+    Uncomparable,
+    /// The lock records no resolution visible to this importer.
+    Absent,
+}
+
+impl LockResolutions {
+    /// The resolution visible to one of `importers` (the candidate names for
+    /// the importing package): an importer's scoped entry if the lock has
+    /// one, else the plain hoisted entry.
+    fn resolution(&self, importers: &[String], name: &str) -> Resolution<'_> {
+        let entry = importers
+            .iter()
+            .find_map(|importer| self.scoped.get(&format!("{importer}/{name}")))
+            .or_else(|| self.plain.get(name));
+        match entry {
+            None => Resolution::Absent,
+            Some(None) => Resolution::Uncomparable,
+            Some(Some(version)) => Resolution::Version(version),
+        }
+    }
+}
 
 /// One declared dependency whose installed copy disagrees with the lock.
 struct DriftedDependency {
@@ -138,15 +183,18 @@ fn drifted_install(
 ) -> Option<DependencyDrift> {
     let (lock_file, expected) = manager_lock(package_root, checkout_root, manager)?;
     let declared = declared_dependency_names(&package_root.join("package.json"));
+    let importers = importer_names(package_root, &lock_file, &expected);
     let mut entries = Vec::new();
     let mut total = 0;
     for name in declared {
         if linked.contains(&name) || !is_resolvable_package_name(&name) {
             continue;
         }
-        // A declared dependency the checkout's lock does not resolve (a
+        // Compare against the resolution visible to this package: its scoped
+        // lock entry when the lock records one for it, else the plain hoisted
+        // entry. A dependency the lock does not resolve for this package (a
         // workspace member, a file or git spec) carries no comparable version.
-        let Some(expected_version) = expected.get(&name) else {
+        let Resolution::Version(expected_version) = expected.resolution(&importers, &name) else {
             continue;
         };
         let observed = installed_version(package_root, checkout_root, &name);
@@ -157,14 +205,14 @@ fn drifted_install(
         let Some(observed) = observed else {
             continue;
         };
-        if observed == *expected_version {
+        if observed == expected_version {
             continue;
         }
         total += 1;
         if entries.len() < DRIFT_REPORT_LIMIT {
             entries.push(DriftedDependency {
                 name,
-                expected: expected_version.clone(),
+                expected: expected_version.to_owned(),
                 observed,
             });
         }
@@ -177,14 +225,14 @@ fn drifted_install(
     })
 }
 
-/// The manager's lock at or above `package_root`, with its resolved versions by
-/// package name. Managers and lock formats this build cannot read return
-/// `None`: an unread lock can never prove drift.
+/// The manager's lock at or above `package_root`, with the resolutions it
+/// records. Managers and lock formats this build cannot read return `None`:
+/// an unread lock can never prove drift.
 fn manager_lock(
     package_root: &Path,
     checkout_root: &Path,
     manager: ManifestJsPackageManager,
-) -> Option<(PathBuf, BTreeMap<String, String>)> {
+) -> Option<(PathBuf, LockResolutions)> {
     let (file_name, parse): (&str, LockReader) = match manager {
         ManifestJsPackageManager::Bun => ("bun.lock", bun_lock_resolutions),
         ManifestJsPackageManager::Npm => ("package-lock.json", npm_lock_resolutions),
@@ -214,6 +262,42 @@ fn nearest_ancestor_file(
         current = candidate.parent();
     }
     None
+}
+
+/// The names under which a lock may record this package's own resolutions:
+/// the lock's workspace name for its path relative to the lock, and the
+/// `name` in its `package.json`. Either may be the one the lock's scoped
+/// entries use (a manifest renamed since install, or one carrying no name),
+/// so both are candidates; empty when neither names it, and the plain
+/// hoisted resolution is then the only comparable one.
+fn importer_names(
+    package_root: &Path,
+    lock_file: &Path,
+    resolutions: &LockResolutions,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(lock_directory) = lock_file.parent() {
+        if let Ok(relative) = package_root.strip_prefix(lock_directory) {
+            let workspace_path = relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            if let Some(name) = resolutions.workspace_names.get(&workspace_path) {
+                names.push(name.clone());
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(package_root.join("package.json")) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
+                if is_resolvable_package_name(name) && !names.iter().any(|known| known == name) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+    }
+    names
 }
 
 /// Declared dependency names from one `package.json`.
@@ -268,18 +352,37 @@ fn installed_version(package_root: &Path, checkout_root: &Path, name: &str) -> O
     None
 }
 
-/// Bun's text lock, resolved versions by package name.
+/// Bun's text lock, resolved versions as visible to each importing package.
 ///
-/// `packages` maps a name to `[<name>@<version>, ...]`. Entries that resolve to
-/// something other than a plain version (`workspace:`, `link:`, `file:` or a
-/// registry URL) are skipped: they have no registry version to compare.
-fn bun_lock_resolutions(lock_file: &Path) -> Option<BTreeMap<String, String>> {
+/// `packages` maps a lock key to `[<name>@<version>, ...]`. The plain key is
+/// the dependency name and holds the hoisted resolution other importers see.
+/// A non-hoisted resolution is recorded per importer under
+/// `<importer>/<dependency>` — for a workspace's direct dependency the
+/// importer is the workspace package's name (which may itself be scoped, as
+/// may the dependency). The dependency name and version come from the
+/// specifier, not the key. An entry that resolves to something other than a
+/// plain version (`workspace:`, `link:`, `file:`, a git or registry URL) is
+/// recorded as present but uncomparable: it shadows the plain entry for its
+/// importer and has no registry version to compare.
+fn bun_lock_resolutions(lock_file: &Path) -> Option<LockResolutions> {
     let raw = fs::read_to_string(lock_file).ok()?;
     let value: serde_json::Value =
         serde_json::from_str(&jsonc_without_trailing_commas(&raw)).ok()?;
     let packages = value.get("packages")?.as_object()?;
-    let mut resolved = BTreeMap::new();
-    for (name, entry) in packages {
+    let mut resolutions = LockResolutions::default();
+    if let Some(workspaces) = value
+        .get("workspaces")
+        .and_then(serde_json::Value::as_object)
+    {
+        for (path, workspace) in workspaces {
+            if let Some(name) = workspace.get("name").and_then(serde_json::Value::as_str) {
+                resolutions
+                    .workspace_names
+                    .insert(path.clone(), name.to_owned());
+            }
+        }
+    }
+    for (key, entry) in packages {
         let Some(spec) = entry
             .as_array()
             .and_then(|fields| fields.first())
@@ -287,27 +390,52 @@ fn bun_lock_resolutions(lock_file: &Path) -> Option<BTreeMap<String, String>> {
         else {
             continue;
         };
-        let Some(version) = spec.strip_prefix(&format!("{name}@")) else {
+        let Some((name, version)) = split_package_spec(spec) else {
             continue;
         };
-        if version.is_empty()
-            || version.contains(':')
-            || !version.starts_with(|ch: char| ch.is_ascii_digit())
-        {
-            continue;
+        let comparable = !version.is_empty()
+            && !version.contains(':')
+            && version.starts_with(|ch: char| ch.is_ascii_digit());
+        let version = comparable.then(|| version.to_owned());
+        if key == name {
+            resolutions.plain.insert(name.to_owned(), version);
+        } else if let Some(importer) = key.strip_suffix(&format!("/{name}")) {
+            if !importer.is_empty() {
+                resolutions
+                    .scoped
+                    .insert(format!("{importer}/{name}"), version);
+            }
         }
-        resolved.insert(name.clone(), version.to_owned());
     }
-    Some(resolved)
+    Some(resolutions)
+}
+
+/// Split a lock specifier's first token into package name and version text:
+/// everything after the separator `@` that follows the name, where a scoped
+/// name's `@` is the one after its `/`.
+fn split_package_spec(spec: &str) -> Option<(&str, &str)> {
+    let entry = spec.split_whitespace().next()?;
+    let separator = if let Some(scope_end) = entry.find('/') {
+        if entry.starts_with('@') {
+            scope_end + 1 + entry[scope_end + 1..].find('@')?
+        } else {
+            entry.find('@')?
+        }
+    } else {
+        entry.find('@')?
+    };
+    let (name, rest) = entry.split_at(separator);
+    let version = rest.strip_prefix('@')?;
+    (!name.is_empty() && !version.is_empty()).then_some((name, version))
 }
 
 /// npm's `package-lock.json` (lockfile v2/v3), resolved versions by package
 /// name for root-level and hoisted entries.
-fn npm_lock_resolutions(lock_file: &Path) -> Option<BTreeMap<String, String>> {
+fn npm_lock_resolutions(lock_file: &Path) -> Option<LockResolutions> {
     let raw = fs::read_to_string(lock_file).ok()?;
     let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let packages = value.get("packages")?.as_object()?;
-    let mut resolved = BTreeMap::new();
+    let mut resolutions = LockResolutions::default();
     for (path, entry) in packages {
         let Some(name) = path.strip_prefix("node_modules/") else {
             continue;
@@ -318,9 +446,11 @@ fn npm_lock_resolutions(lock_file: &Path) -> Option<BTreeMap<String, String>> {
         let Some(version) = entry.get("version").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        resolved.insert(name.to_owned(), version.to_owned());
+        resolutions
+            .plain
+            .insert(name.to_owned(), Some(version.to_owned()));
     }
-    Some(resolved)
+    Some(resolutions)
 }
 
 /// JSON with the trailing commas Bun's text lock keeps.
@@ -467,11 +597,13 @@ run = "bun run dev"
             .map(|(name, spec)| format!("\"{name}\": \"{spec}\""))
             .collect::<Vec<_>>()
             .join(",");
-        fs::write(
-            directory.join("package.json"),
-            format!("{{\"name\":\"{name}\",\"dependencies\":{{{dependencies}}}}}"),
-        )
-        .expect("package.json");
+        // An empty name writes a nameless manifest.
+        let manifest = if name.is_empty() {
+            format!("{{\"dependencies\":{{{dependencies}}}}}")
+        } else {
+            format!("{{\"name\":\"{name}\",\"dependencies\":{{{dependencies}}}}}")
+        };
+        fs::write(directory.join("package.json"), manifest).expect("package.json");
     }
 
     fn write_installed(root: &Path, name: &str, version: &str) {
@@ -486,9 +618,9 @@ run = "bun run dev"
 
     /// Bun's text lock keeps trailing commas: the reader has to accept them.
     fn write_bun_lock(root: &Path, name: &str, version: &str) {
-        fs::write(
-            root.join("bun.lock"),
-            format!(
+        write_bun_lock_raw(
+            root,
+            &format!(
                 r#"{{
   "lockfileVersion": 1,
   "configVersion": 1,
@@ -500,8 +632,11 @@ run = "bun run dev"
   }},
 }}"#
             ),
-        )
-        .expect("bun lock");
+        );
+    }
+
+    fn write_bun_lock_raw(root: &Path, contents: &str) {
+        fs::write(root.join("bun.lock"), contents).expect("bun lock");
     }
 
     fn write_npm_lock(root: &Path, name: &str, version: &str) {
@@ -664,5 +799,109 @@ run = "bun run dev"
             .to_string();
         assert!(error.contains("web"), "{error}");
         assert!(error.contains("0.6.0"), "{error}");
+    }
+
+    /// A workspace whose lock resolution differs from the hoisted root copy:
+    /// Bun records the workspace-scoped resolution under
+    /// `<workspace-package>/<dependency>`, and that entry — not the root
+    /// hoist — is what the importing package's install must match.
+    fn write_multi_version_svelte_lock(root: &Path) {
+        write_package_json(
+            &root,
+            "@acowtancy/market",
+            &[("@sveltejs/adapter-static", "^3.0.10")],
+        );
+        write_package_json(
+            &root.join("apps/dairy"),
+            "acowtancy-dairy",
+            &[("@sveltejs/adapter-static", "^4.0.1")],
+        );
+        write_bun_lock_raw(
+            root,
+            r#"{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {
+    "": { "name": "@acowtancy/market", "dependencies": { "@sveltejs/adapter-static": "^3.0.10" } },
+    "apps/dairy": { "name": "acowtancy-dairy", "dependencies": { "@sveltejs/adapter-static": "^4.0.1" }, },
+  },
+  "packages": {
+    "@sveltejs/adapter-static": ["@sveltejs/adapter-static@3.0.11", "", {}, "sha512-aaaa"],
+    "acowtancy-dairy/@sveltejs/adapter-static": ["@sveltejs/adapter-static@4.0.1", "", {}, "sha512-bbbb"],
+  },
+}"#,
+        );
+    }
+
+    /// A workspace manifest with no `name` still resolves through the name
+    /// the lock records for its workspace path.
+    #[test]
+    fn a_nameless_workspace_manifest_uses_the_locks_workspace_name() {
+        let (_fixture, root) = fixture("drift-scoped-nameless", Some("bun"), Some("apps/dairy"));
+        write_multi_version_svelte_lock(&root);
+        write_package_json(
+            &root.join("apps/dairy"),
+            "",
+            &[("@sveltejs/adapter-static", "^4.0.1")],
+        );
+        write_installed(
+            &root.join("apps/dairy"),
+            "@sveltejs/adapter-static",
+            "4.0.1",
+        );
+        validate_host_process_preflight(&root, &policy(&root))
+            .expect("the scoped resolution matches the install");
+    }
+
+    #[test]
+    fn an_install_matching_the_workspace_scoped_resolution_passes() {
+        let (_fixture, root) = fixture("drift-scoped-clean", Some("bun"), Some("apps/dairy"));
+        write_multi_version_svelte_lock(&root);
+        write_installed(
+            &root.join("apps/dairy"),
+            "@sveltejs/adapter-static",
+            "4.0.1",
+        );
+        validate_host_process_preflight(&root, &policy(&root))
+            .expect("the scoped resolution matches the install");
+    }
+
+    /// The root hoist installed into a workspace that resolves its own version
+    /// is real drift, even though that version exists elsewhere in the lock.
+    #[test]
+    fn the_root_hoist_installed_in_a_scoped_workspace_refuses() {
+        let (_fixture, root) = fixture("drift-scoped-stale", Some("bun"), Some("apps/dairy"));
+        write_multi_version_svelte_lock(&root);
+        write_installed(
+            &root.join("apps/dairy"),
+            "@sveltejs/adapter-static",
+            "3.0.11",
+        );
+        let error = validate_host_process_preflight(&root, &policy(&root))
+            .expect_err("the hoisted root version is stale for this workspace");
+        let RunnerError::HostDependencyDrift { detail, .. } = error else {
+            panic!("expected a typed dependency drift refusal");
+        };
+        assert!(detail.contains("@sveltejs/adapter-static"), "{detail}");
+        assert!(
+            detail.contains("4.0.1") && detail.contains("3.0.11"),
+            "{detail}"
+        );
+    }
+
+    /// A workspace with no scoped entry for a dependency falls back to the
+    /// root resolution, including a copy hoisted at the checkout root.
+    #[test]
+    fn a_workspace_without_a_scoped_entry_falls_back_to_the_root_resolution() {
+        let (_fixture, root) = fixture("drift-root-fallback", Some("bun"), Some("apps/web"));
+        write_multi_version_svelte_lock(&root);
+        write_package_json(
+            &root.join("apps/web"),
+            "web-app",
+            &[("@sveltejs/adapter-static", "^3.0.10")],
+        );
+        write_installed(&root, "@sveltejs/adapter-static", "3.0.11");
+        validate_host_process_preflight(&root, &policy(&root))
+            .expect("the root resolution matches the hoisted install");
     }
 }

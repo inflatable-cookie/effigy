@@ -463,6 +463,19 @@ declared readiness and then detaches; that wait has no deadline of its own, so
 an app that compiles for minutes before it binds does not fail the `up`. If the
 bring-up is interrupted, the kernel stops what it started.
 
+Before any host process starts, Effigy also checks the JavaScript install
+behind the process's package root against the checkout's lock, when the
+manifest declares `[package_manager].js` and the lock is the text Bun lock or
+npm's `package-lock.json`. The comparison uses the resolution visible to that
+package: in a Bun workspace a member with its own scoped
+`<workspace>/<dependency>` lock entry is compared against that entry, and a
+member without one against the hoisted root resolution, so a multi-version
+workspace needs no special handling. An installed copy that disagrees refuses
+the start and names the frozen install that fixes it (`bun install
+--frozen-lockfile`, `npm ci`, or `effigy bootstrap` when declared). A missing
+install, an unreadable lock format, and a machine-local `effigy deps link`
+package are not drift and never refuse here.
+
 A managed session bound to this environment shows each host process as its own
 tab, in declaration order, with a status line and its live log, next to the
 session's workloads — in hybrid and container placement alike
