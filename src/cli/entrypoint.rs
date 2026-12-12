@@ -6,9 +6,8 @@ use crate::{
 use effigy_cli::usage_hint::usage_hint_for;
 use effigy_cli::{
     apply_global_cli_flags, apply_inherited_platform_env, command_requests_json,
-    export_lock_wait_env, export_platform_env, parse_command,
-    runtime_flag_present_before_passthrough, strip_global_cli_flags, Command, GlobalCliOptions,
-    TasksQaCommand,
+    export_lock_wait_env, parse_command, runtime_flag_present_before_passthrough,
+    strip_global_cli_flags, Command, GlobalCliOptions, TasksQaCommand,
 };
 use effigy_context::EffigyRuntimeContext;
 use effigy_core::widgets::MessageBlock;
@@ -176,9 +175,6 @@ pub fn run_cli(raw_args: Vec<String>) {
     };
     // Before any task spawns: every nested Effigy a step runs inherits the wait.
     export_lock_wait_env(&global_options);
-    // The same inheritance for an explicit `--platform`: nested Effigy
-    // invocations (child tasks, release gate tasks) resolve it too.
-    export_platform_env(&global_options);
     let internal_suppress_header = std::env::var("EFFIGY_INTERNAL_SUPPRESS_HEADER")
         .ok()
         .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
