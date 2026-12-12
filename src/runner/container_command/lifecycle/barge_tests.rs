@@ -37,8 +37,9 @@ case "$subcmd" in
       if [ "$previous" = -f ] || [ "$previous" = --file ]; then cat "$arg" >> "$state/up-compose"; fi
       previous="$arg"
     done
-    label=$(grep -o 'barge.lease: .*' "$state/up-compose" | head -n 1)
-    printf '%s\n' "${label:-unlabelled}" >> "$state/applies"
+    n=0
+    while [ -e "$state/apply-$n" ]; do n=$((n + 1)); done
+    grep -o 'barge.lease: .*' "$state/up-compose" > "$state/apply-$n" || true
     if [ -f "$state/fail-up" ]; then echo 'no such image' >&2; exit 1; fi
     : > "$state/running"
     ;;
@@ -185,22 +186,41 @@ impl LeaseFixture {
             .expect("hold flag")
     }
 
-    fn applied_compose(&self) -> String {
-        fs::read_to_string(self.state.join("up-compose")).expect("applied compose")
-    }
-
-    /// The lease label of each Compose apply, in order.
-    fn applies(&self) -> Vec<String> {
-        fs::read_to_string(self.state.join("applies"))
-            .expect("recorded applies")
-            .lines()
-            .map(str::to_owned)
-            .collect()
+    /// The lease labels of each Compose apply, in order.
+    fn applies(&self) -> Vec<Vec<String>> {
+        let mut applies = Vec::new();
+        loop {
+            let path = self.state.join(format!("apply-{}", applies.len()));
+            if !path.exists() {
+                break;
+            }
+            let capture = fs::read_to_string(path).expect("recorded apply");
+            applies.push(capture.lines().map(parse_lease_label).collect());
+        }
+        applies
     }
 
     fn fail_up(&self) {
         fs::write(self.state.join("fail-up"), "").expect("fail the next apply");
     }
+}
+
+fn parse_lease_label(line: &str) -> String {
+    let label: serde_yaml::Value = serde_yaml::from_str(line).expect("lease label YAML");
+    label["barge.lease"]
+        .as_str()
+        .expect("lease label must be a string")
+        .to_owned()
+}
+
+#[test]
+fn lease_label_capture_reads_yaml_string_values() {
+    assert_eq!(
+        parse_lease_label("barge.lease: '01063165523841e0'"),
+        "01063165523841e0"
+    );
+    assert_eq!(parse_lease_label("barge.lease: abc123"), "abc123");
+    assert!(std::panic::catch_unwind(|| parse_lease_label("barge.lease: 123")).is_err());
 }
 
 /// Idle stops are armed but no reaper process is spawned from the test binary.
@@ -228,12 +248,7 @@ fn detached_up_takes_an_unheld_worker_lease_labels_it_and_down_returns_it() {
     assert_eq!(lease.class, ContainerClass::Worker);
     assert_eq!(lease.ended, None);
     assert!(!fixture.recorded_hold(&lease.id));
-    let label = format!("barge.lease: {}", lease.id);
-    assert!(
-        fixture.applied_compose().contains(&label),
-        "{}",
-        fixture.applied_compose()
-    );
+    assert_eq!(fixture.applies(), [vec![lease.id.clone()]]);
 
     fixture.up(false, Retention::Persistent).expect("repeat up");
     assert_eq!(fixture.only_lease().id, lease.id, "a repeat keeps its ID");
@@ -252,7 +267,7 @@ fn failed_up_returns_its_new_lease_and_keeps_a_running_stacks_lease() {
     fixture
         .up(false, Retention::Persistent)
         .expect_err("compose up fails");
-    assert!(fixture.applied_compose().contains("barge.lease: "));
+    assert_eq!(fixture.applies()[0].len(), 1);
     assert_eq!(fixture.leases(), Vec::new());
 
     fs::remove_file(fixture.state.join("fail-up")).expect("restore");
@@ -338,7 +353,7 @@ fn attached_session_returns_its_lease_on_stop_and_keeps_it_for_a_stack_left_runn
         fixture
             .up(true, Retention::Persistent)
             .expect("attached up");
-        assert!(fixture.applied_compose().contains("barge.lease: "));
+        assert_eq!(fixture.applies()[0].len(), 1);
         assert_eq!(fixture.leases(), Vec::new());
     }
     let fixture =
@@ -378,10 +393,7 @@ fn leave_running_session_promotes_a_live_held_task_lease() {
     assert!(fixture.state.join("running").exists());
     assert_eq!(
         fixture.applies(),
-        [
-            format!("barge.lease: {}", lease.id),
-            format!("barge.lease: {}", lease.id)
-        ]
+        [vec![lease.id.clone()], vec![lease.id.clone()]]
     );
     barge_lifecycle::release_hold(&fixture.policy());
     assert_eq!(
@@ -416,9 +428,7 @@ fn a_returned_lease_is_not_reused_by_its_former_holder() {
 
     let second = fixture.only_lease();
     assert_ne!(second.id, first.id);
-    assert!(fixture
-        .applied_compose()
-        .contains(&format!("barge.lease: {}", second.id)));
+    assert_eq!(fixture.applies().last().unwrap(), &vec![second.id.clone()]);
     fixture.down();
 }
 
@@ -443,10 +453,10 @@ fn every_task_activation_apply_is_labelled_from_the_first() {
 
         let first = activate();
         let lease = fixture.only_lease();
-        let label = format!("barge.lease: {}", lease.id);
+        let labels = vec![lease.id.clone()];
         assert_eq!(
             fixture.applies(),
-            std::slice::from_ref(&label),
+            std::slice::from_ref(&labels),
             "{already_running}"
         );
         let rendered = first.policy.compose_files.clone();
@@ -455,7 +465,7 @@ fn every_task_activation_apply_is_labelled_from_the_first() {
         let second = activate();
         assert_eq!(fixture.only_lease().id, lease.id);
         assert_eq!(second.policy.compose_files, rendered, "one render digest");
-        assert!(fixture.applies().iter().all(|apply| apply == &label));
+        assert!(fixture.applies().iter().all(|apply| apply == &labels));
         drop(second);
         fixture.down();
         assert_eq!(fixture.leases(), Vec::new());
@@ -509,10 +519,7 @@ fn a_renewed_lease_renders_its_new_id_on_the_next_apply() {
     assert_ne!(second.id, first.id);
     assert_eq!(
         fixture.applies(),
-        [
-            format!("barge.lease: {}", first.id),
-            format!("barge.lease: {}", second.id),
-        ]
+        [vec![first.id.clone()], vec![second.id.clone()]]
     );
     fixture.down();
 }
@@ -572,7 +579,7 @@ fn undeclared_profile_passes_through_without_a_lease_or_label() {
 
     fixture.up(false, Retention::Persistent).expect("up");
 
-    assert!(!fixture.applied_compose().contains("barge.lease"));
+    assert_eq!(fixture.applies(), [Vec::<String>::new()]);
     assert_eq!(fixture.leases(), Vec::new());
     fixture.down();
 }
