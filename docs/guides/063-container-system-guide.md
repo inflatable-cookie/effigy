@@ -426,6 +426,7 @@ to a private gateway instead (see below).
 
 After the container services are ready, independent host listeners can start
 while other listeners are still building or answering their readiness probes.
+An earlier plain host process holds later entries until its launch settles.
 Use `depends_on` when a process needs another listener's verified route before
 it starts. Bring-up still waits for every listener's readiness result before
 reporting the stack ready or reporting partial exposure.

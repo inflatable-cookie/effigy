@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use effigy_containers::{EffectiveContainerPolicy, EffectiveHostProcess};
-use effigy_core::managed_waits::{EntryState, EntryWaits, HostOrder, SessionOrder, should_publish};
+use effigy_core::managed_waits::{should_publish, EntryState, EntryWaits, HostOrder, SessionOrder};
 
 use crate::runner::error::RunnerError;
 use crate::runner::managed_wait::{WaitLedger, WaitPublisher};
@@ -409,8 +409,9 @@ enum LaunchStage {
 
 /// Start eligible listeners in resolved order and poll each outstanding
 /// observation once per pass. A launch or stop still runs serially. A plain
-/// process keeps its place behind earlier entries, and every declared reader
-/// must verify readiness before its dependent may launch.
+/// process waits for the earlier entries and holds the later entries until
+/// its launch settles. Every declared reader must verify readiness before its
+/// dependent may launch.
 pub(in crate::runner) fn run_host_activation(
     ordered: &[&EffectiveHostProcess],
     selection: Option<&BTreeSet<String>>,
@@ -446,21 +447,23 @@ pub(in crate::runner) fn run_host_activation(
 
     while !unresolved.is_empty() {
         let mut earlier_unfinished = false;
+        let mut earlier_plain_unfinished = false;
         for (process, stage) in &mut entries {
+            let plain = process.listener.is_none();
             if matches!(
                 *stage,
                 LaunchStage::Queued | LaunchStage::CheckingDependencies
             ) {
                 let budget_spent = deadline.is_some_and(|deadline| now() >= deadline);
-                let earlier_holds_plain =
-                    !budget_spent && earlier_unfinished && process.listener.is_none();
+                let launch_held =
+                    !budget_spent && (earlier_plain_unfinished || (plain && earlier_unfinished));
                 // A selected reader must finish this activation. Its previous
                 // generation may still be published while its replacement is queued.
                 let reader_pending = process
                     .depends_on
                     .iter()
                     .any(|dependency| unresolved.contains(dependency.as_str()));
-                if !earlier_holds_plain && !reader_pending {
+                if !launch_held && !reader_pending {
                     if budget_spent && *stage == LaunchStage::Queued {
                         reconcile_queued_host(process, kernel, graph, &mut withheld, now)?;
                         *stage = LaunchStage::Complete;
@@ -492,6 +495,7 @@ pub(in crate::runner) fn run_host_activation(
                 unresolved.remove(process.name.as_str());
             } else {
                 earlier_unfinished = true;
+                earlier_plain_unfinished |= plain;
             }
         }
         let at = now();
@@ -848,6 +852,54 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_plain_process_holds_later_listeners() {
+        let (_dir, checkout, publisher) = fixture();
+        let mut policy = four_entry_policy(&checkout);
+        policy.host_processes = vec![
+            process("api", &[], true),
+            process("setup", &[], false),
+            process("front", &[], true),
+        ];
+        let ordered = crate::runner::host_process::order_host_processes(&policy.host_processes)
+            .expect("the plan order resolves");
+        let selected = ordered.iter().map(|process| process.name.clone()).collect();
+        let ledger = publisher.environment_source(&checkout, ENVIRONMENT);
+        let clock = Clock::new();
+        let mut graph = HostWaitGraph::for_policy(&policy, &selected, &publisher, clock.at());
+        let mut launcher = FakeLauncher {
+            ledger: &ledger,
+            clock: &clock,
+            withheld: None,
+            barrier: None,
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
+            spawns: Vec::new(),
+            withdrawn: Vec::new(),
+            pending: Vec::new(),
+            spec_dependencies: Vec::new(),
+            frames: Vec::new(),
+        };
+
+        run_plan(&ordered, None, &mut graph, &mut launcher, &clock).unwrap();
+
+        // The script's first API observation is pending. Setup must launch
+        // after that readiness observation settles, and front must follow it.
+        assert_eq!(launcher.spawns, ["api", "setup", "front"]);
+        let while_api_probes = &launcher.frames[0];
+        assert_eq!(
+            state_of(while_api_probes, "api").phase,
+            EntryPhase::Starting
+        );
+        assert_eq!(
+            state_of(while_api_probes, "front").waiting_on,
+            Some(WaitOn::Launch {
+                name: "setup".to_owned(),
+                phase: EntryPhase::Waiting
+            })
+        );
+    }
+
+    #[test]
     fn an_independent_listener_and_its_dependent_start_while_api_is_probing() {
         let (_dir, checkout, publisher) = fixture();
         let mut policy = four_entry_policy(&checkout);
@@ -898,11 +950,9 @@ mod tests {
                 phase: EntryPhase::Starting
             })
         );
-        assert!(
-            records(&checkout, &publisher)
-                .iter()
-                .all(|entry| entry.phase == EntryPhase::Ready)
-        );
+        assert!(records(&checkout, &publisher)
+            .iter()
+            .all(|entry| entry.phase == EntryPhase::Ready));
     }
 
     /// Frame by frame: the dependents name `api` while it starts, `api` names

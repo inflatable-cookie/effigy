@@ -529,7 +529,8 @@ impl EntryWaits {
     }
 
     /// The host activation considers these selected entries in dependency
-    /// order. Only plain workloads keep the serial launch barrier.
+    /// order. Plain workloads wait for their predecessors and hold their
+    /// successors until their launch settles.
     pub fn set_host_launch_order(&mut self, selected: Vec<String>, plain: BTreeSet<String>) {
         self.host_launch_order = Some(HostLaunchOrder { selected, plain });
     }
@@ -881,13 +882,12 @@ impl EntryWaits {
 
     fn launch_blocker(&self, entry: &str) -> Option<(&str, EntryPhase)> {
         if let Some(order) = &self.host_launch_order {
-            if !order.plain.contains(entry) {
-                return None;
-            }
+            let plain = order.plain.contains(entry);
             return order
                 .selected
                 .iter()
                 .take_while(|name| name.as_str() != entry)
+                .filter(|name| plain || order.plain.contains(*name))
                 .filter_map(|name| Some((name.as_str(), self.records.get(name)?.phase)))
                 .find(|(_, phase)| !plan_moved_past(*phase));
         }
@@ -925,10 +925,14 @@ impl EntryWaits {
                 });
             }
         }
-        // A serial entry names the launch holding it. A queued entry has no
-        // launch to report while its own prerequisites are still pending.
+        // A queued plain process is a launch barrier in its own right. A
+        // queued listener has no active launch to report.
         let (launching, phase) = self.launch_blocker(entry)?;
-        (phase != EntryPhase::Waiting).then(|| WaitOn::Launch {
+        let plain_barrier = self
+            .host_launch_order
+            .as_ref()
+            .is_some_and(|order| order.plain.contains(launching));
+        (phase != EntryPhase::Waiting || plain_barrier).then(|| WaitOn::Launch {
             name: launching.to_owned(),
             phase,
         })

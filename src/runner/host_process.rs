@@ -623,16 +623,14 @@ mod tests {
             &published_listener_state("current-activation", "starting"),
         )
         .unwrap();
-        assert!(
-            listener_activation_published(
-                kernel_run::read_lifecycle(None, &path).unwrap().as_ref(),
-                "app",
-                "current-activation",
-                Instant::now(),
-                Duration::ZERO,
-            )
-            .expect("a published activation record satisfies the barrier")
+        assert!(listener_activation_published(
+            kernel_run::read_lifecycle(None, &path).unwrap().as_ref(),
+            "app",
+            "current-activation",
+            Instant::now(),
+            Duration::ZERO,
         )
+        .expect("a published activation record satisfies the barrier"))
     }
 
     fn terminal_state_spec(path: PathBuf) -> HostProcessRuntimeSpec {
