@@ -723,6 +723,43 @@ An unknown tag push is reconciled before any retry: the Run looks the tag up
 locally and on the remote, records it if it is already there at the candidate
 commit, and only pushes when it is absent. A published tag is never moved.
 
+### Starting the next patch after a failed tagged publish
+
+Use the checkout that owns the failed Run. Commit the fix on the original
+release branch so the clean HEAD descends from the prior tagged candidate.
+Read the failed release ID with `effigy release receipt` and confirm
+`effigy release status` reports a settled failure. For Effigy's own release,
+use the checkout binary and the admitted selector:
+
+```sh
+oxide build --bin effigy
+effigy release:run -- --after-failed <failed-run> --version <next-patch>
+```
+
+The selector stops at certify. In other projects the built-in is
+`effigy release run --after-failed <failed-run> --version <next-patch> --to certify`.
+It applies to one stable semver identity, one published annotated tag and one
+failed or unknown task target. The local and remote tag must match the receipt's
+candidate, and the next patch's tag must be unused. A recovery-capable target
+check receives the old candidate and must prove its attempts are terminal and
+its destinations clear. Effigy's check reads Actions, GitHub Releases
+(including drafts) and the Homebrew formula. Keep other publishers idle during
+recovery, including manual dispatches and reruns of the failed workflow.
+
+The failed run's record, receipt and candidate tree are preserved under
+`.effigy/state/release-failed/<owner>/<failed-run>/`. The preserved receipt
+retains its original artifact paths. Use the corresponding files under the
+archive's `candidate/` directory to inspect their preserved bytes. The archive's
+`recovery.json` records the checkpoint and the evidence for starting the new
+patch. `release receipt <failed-run>` on the new binary still shows the failed
+outcome.
+If Effigy reports an interrupted handoff, inspect that archive and the owner
+journal before proceeding.
+
+Continue the new patch with the normal certify and approval sequence. For
+Effigy, follow the prepared-CI steps in §5 and re-run `effigy release:run`
+without `--after-failed` or `--version` once the patch Run has started.
+
 ### Effigy's own admitted release Run selector
 
 Effigy's own repository wraps authorized in-place release work in a maintained

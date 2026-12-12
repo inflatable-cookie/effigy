@@ -169,6 +169,9 @@ impl GateObserver for ReleaseRunSteps {
 fn release_run_label(action: &ReleaseAction, to: Option<ReleaseStage>) -> String {
     let mut label = match action {
         ReleaseAction::Run => "running the release".to_owned(),
+        ReleaseAction::AfterFailed { run } => {
+            format!("starting a patch after failed release run {run}")
+        }
         ReleaseAction::Resume { run } => format!("resuming release run {run}"),
         ReleaseAction::Approve { run } => format!("approving release run {run}"),
         ReleaseAction::Decide { run, .. } => {
@@ -183,7 +186,7 @@ fn release_run_label(action: &ReleaseAction, to: Option<ReleaseStage>) -> String
 
 fn action_name(action: &ReleaseAction) -> &'static str {
     match action {
-        ReleaseAction::Run => "run",
+        ReleaseAction::Run | ReleaseAction::AfterFailed { .. } => "run",
         ReleaseAction::Resume { .. } => "resume",
         ReleaseAction::Approve { .. } => "approve",
         ReleaseAction::Decide { .. } => "decide",

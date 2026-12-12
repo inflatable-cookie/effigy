@@ -17,6 +17,10 @@
       "type": "array",
       "items": { "type": "string", "minLength": 1 }
     },
-    "note": { "type": ["string", "null"] }
+    "note": { "type": ["string", "null"] },
+    "reconciled": {
+      "type": "boolean",
+      "description": "In failed-tagged check mode, true means all previous publish attempts have settled and all destinations were checked. An unpublished result also requires an evidence note and an empty destination list."
+    }
   }
 }

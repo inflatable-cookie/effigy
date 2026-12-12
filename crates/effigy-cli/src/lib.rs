@@ -793,6 +793,7 @@ pub enum ReleaseSubcommand {
     Run {
         to: Option<String>,
         version_override: Option<String>,
+        after_failed: Option<String>,
     },
     /// `effigy release resume <run>`: continue from the last checkpoint.
     ResumeRun {

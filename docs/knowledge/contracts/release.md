@@ -253,7 +253,14 @@ invalid changelog, a version mismatch or an existing tag still fails the check.
   the global binary or prove live gateway migration. Preserve the original
   fetch failure alongside the corrected verification receipt.
 - If publication fails after tagging, keep the tag. Fix the cause and release
-  the next PATCH; never re-tag a failed release.
+  the next PATCH. In the checkout that owns the failed Run, use
+  `release run --after-failed <run> --version <patch> --to certify` via the
+  admitted selector below. The owning checkpoint and failed settlement, the
+  original annotated tag and its exact candidate, and a clean descendant on
+  the original branch must all agree. The binaries check proves the single
+  workflow attempt ended in failure with both publishing jobs skipped, that
+  GitHub has no release for the tag, and that the Homebrew formula does not
+  reference it. Keep the old workflow idle throughout recovery.
 - For a broken published binary, pause new publishes, tell consumers the
   affected version, point install guidance at the last good version, and
   prepare a PATCH fix.
@@ -287,6 +294,19 @@ A Run that failed before any publish is discarded with
 `effigy release abort --yes`, which clears its checkpoint and release state. It
 refuses any Run with a published, failed or unknown destination, or a pushed
 release commit (contract 054 §5).
+For an authorized next patch after a failed tagged publish, build the checkout
+binary with `oxide build --bin effigy` on the clean, fixed source and run
+`effigy release:run -- --after-failed <failed-run> --version <patch>`.
+Use the release ID from `effigy release receipt`. The selector already supplies
+`--to certify`. For the v0.18.2 failure the patch is `0.18.3`. Effigy saves the
+failed record, receipt, candidate artifacts, checkpoint and reconciliation
+evidence under `.effigy/state/release-failed/` before starting the patch.
+`effigy release receipt <failed-run>` still shows the failed outcome. If the
+command reports an incomplete handoff, preserve the checkout and its archive
+for inspection. After the new patch Run exists, use the normal prepared-CI
+recovery and re-run `effigy release:run` without recovery flags. Publication
+still requires the normal gates and a new publish approval.
+
 `effigy --plan release:run` is the runner's no-write task plan. The whole
 operation runs inside one admission; nested heavy gate work runs inside it
 instead of queueing again. Publishing is a separate, explicitly authorized

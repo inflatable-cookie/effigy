@@ -411,7 +411,7 @@ impl TestEffects {
 
     fn bind_invocation(&mut self, action: &ReleaseAction, to: Option<ReleaseStage>) {
         self.inner.diagnostic_action = match action {
-            ReleaseAction::Run => "run",
+            ReleaseAction::Run | ReleaseAction::AfterFailed { .. } => "run",
             ReleaseAction::Resume { .. } => "resume",
             ReleaseAction::Approve { .. } | ReleaseAction::Decide { .. } => "other",
         };
@@ -434,6 +434,24 @@ impl ReleaseEffects for TestEffects {
 
     fn working_tree_clean(&mut self, run: &mut Run<'_>) -> Result<bool, ReleaseError> {
         self.inner.working_tree_clean(run)
+    }
+
+    fn is_ancestor(
+        &mut self,
+        run: &mut Run<'_>,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, ReleaseError> {
+        self.inner.is_ancestor(run, ancestor, descendant)
+    }
+
+    fn matching_annotated_tag(
+        &mut self,
+        run: &mut Run<'_>,
+        tag: &str,
+        candidate: &str,
+    ) -> Result<String, ReleaseError> {
+        self.inner.matching_annotated_tag(run, tag, candidate)
     }
 
     fn local_tag_commit(
@@ -3907,3 +3925,4 @@ mod settlement_tests {
 
 mod abort;
 mod changelog_fragments;
+mod fix_forward;
