@@ -196,6 +196,21 @@ GLIBC and Homebrew checks) become Effigy repo tasks, wired as gates or as
 | `effigy release gates [--stage pre\|certify]` | Runs gates standalone, with no Run. |
 | `effigy release receipt <run> [--json]` | Prints a receipt. Replaces `evidence summary`. |
 | `effigy release abort [<run>] [--yes] [--json]` | Discards an unpublished failed Run: removes its record, receipt and candidate, and clears its checkpoint, so the next `release run` starts a fresh Run. Refuses, changing nothing, when the release commit was pushed, the Run is complete, any publish target is `published`, `failed` or `unknown`, or the journal leaves a publish outcome unsettled. Without `--yes` it checks every gate and discards nothing. Never runs `git reset`. |
+| `effigy release run --after-failed <run> --version <patch> --to certify` | Preserves a settled failed tagged Run and starts a fresh Run for the next patch. The stopping stage may be earlier than certify. |
+
+The recovery route requires the owning checkout's settled failed publish, one
+stable semver identity, its matching local and remote annotated tag, and a
+clean descendant on the same branch. A following failed or unknown task target
+must have a read-only `check` task. The check receives the old candidate with
+`EFFIGY_RELEASE_CHECK_MODE=failed-tagged`. It must exit successfully and report
+`committed: false`, `reconciled: true`, no destinations and an evidence note.
+`reconciled: true` affirms all prior attempts are terminal and every
+destination was checked. The caller keeps other publishers idle during the
+check and handoff. Effigy preserves the prior record, receipt, checkpoint,
+candidate artifacts and reconciliation evidence before replacing the active
+checkpoint. Ambiguous handoffs refuse stage execution. The named historical
+receipt remains readable. A new Run starts from validation and requires its
+own publish approval.
 
 `release abort` removes what the Run wrote under its state directory before it
 clears the checkpoint in `kernel.db`, so a crash between the two leaves a

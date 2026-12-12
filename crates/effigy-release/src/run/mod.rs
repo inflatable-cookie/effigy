@@ -11,6 +11,7 @@
 mod abort;
 mod artifacts;
 mod effects;
+mod fix_forward;
 mod input;
 mod kernel;
 mod receipt;
@@ -230,6 +231,8 @@ const RELEASE_RECEIPT_FILE: &str = "receipt.json";
 pub enum ReleaseAction {
     /// Start a Run, or continue the active one.
     Run,
+    /// Start a new patch after preserving an explicitly named failed tagged Run.
+    AfterFailed { run: String },
     /// Continue an interrupted Run from its last checkpoint.
     Resume { run: String },
     /// Pass an approval checkpoint, then continue.
@@ -318,6 +321,11 @@ pub fn release_receipt_for_run(
     repo_root: &Path,
     run: Option<&str>,
 ) -> Result<ReleaseReceipt, ReleaseError> {
+    if let Some(id) = run.and_then(|run| run.trim().parse().ok()) {
+        if let Some(record) = kernel::read_failed_history(home, repo_root, id)? {
+            return Ok(ReleaseReceipt::from_record(&record));
+        }
+    }
     let record = read_release_record(home, repo_root)?.ok_or_else(|| {
         ReleaseError::TaskInvocation(format!(
             "there is no release Run for {}; `effigy release run` starts one",
@@ -360,7 +368,31 @@ fn run_release_with_budget(
     // checkpoint or clears its candidate before admission.
     let prepared = (|| {
         let checkpoint = session.read_checkpoint()?;
+        if let Some(checkpoint) = &checkpoint {
+            state.check_transition(checkpoint)?;
+        }
         let existing = state.read_record()?;
+        if let ReleaseAction::AfterFailed { run: previous } = &request.action {
+            let patch = fix_forward::preserve(
+                previous,
+                request,
+                existing.as_ref(),
+                checkpoint.as_ref(),
+                &session,
+                effects,
+                &mut run,
+            )?;
+            let mut record = fresh_record(request);
+            record.release_id = run_id.to_string();
+            record.run_id = record.release_id.clone();
+            record.source_commit = Some(patch.head);
+            record.branch = Some(patch.branch);
+            persist_record(&state, &record, &mut run)?;
+            return Ok((
+                patch.plan,
+                Continuation::RunFrom(record, ReleaseStage::Validate),
+            ));
+        }
         // A second `--version` would be dropped by the unfinished Run it
         // cannot change, so it is refused rather than ignored.
         if let (Some(version), Some(record)) = (&request.version_override, &existing) {
@@ -463,7 +495,7 @@ fn run_release_with_budget(
     };
     let run_id_text = run_id.to_string();
     record.run_id = run_id_text.clone();
-    record.release_id = if record.stage.is_empty() {
+    record.release_id = if record.release_id.is_empty() {
         run_id_text.clone()
     } else {
         record.release_id.clone()
@@ -478,8 +510,13 @@ fn run_release_with_budget(
         run: &mut run,
         state: &state,
         candidate_dir: &state.candidate_dir,
-        run_id: run_id_text,
-        messages: Vec::new(),
+        run_id: run_id_text.clone(),
+        messages: match &request.action {
+            ReleaseAction::AfterFailed { run } => vec![format!(
+                "preserved failed release Run {run}; starting patch Run {run_id_text}"
+            )],
+            _ => Vec::new(),
+        },
         prepared: Vec::new(),
         waiting: None,
         observer,
@@ -617,6 +654,7 @@ fn continue_record(
 ) -> Result<Continuation, ReleaseError> {
     let requested = match &request.action {
         ReleaseAction::Run => None,
+        ReleaseAction::AfterFailed { .. } => unreachable!("handled before continuation"),
         ReleaseAction::Resume { run }
         | ReleaseAction::Approve { run }
         | ReleaseAction::Decide { run, .. } => Some(run.trim().to_owned()),
@@ -669,6 +707,7 @@ fn continue_record(
     }
 
     match request.action {
+        ReleaseAction::AfterFailed { .. } => unreachable!("handled before continuation"),
         ReleaseAction::Run => {
             if record.status == ReleaseRunStatus::Complete {
                 return Ok(Continuation::RunFrom(
@@ -773,6 +812,23 @@ fn clear_directory(directory: &Path) -> Result<(), ReleaseError> {
         ReleaseError::TaskInvocation(format!(
             "failed to create the release candidate directory {}: {error}",
             directory.display()
+        ))
+    })
+}
+
+fn persist_record(
+    state: &ReleaseState,
+    record: &ReleaseRecord,
+    run: &mut Run<'_>,
+) -> Result<(), ReleaseError> {
+    state.write_record(record, run)?;
+    state.write_receipt(record, run)?;
+    let value = serde_json::to_value(record.checkpoint(&state.record_path)).map_err(|error| {
+        ReleaseError::TaskInvocation(format!("failed to encode the release checkpoint: {error}"))
+    })?;
+    run.set_engine_record(&value).map_err(|error| {
+        ReleaseError::TaskInvocation(format!(
+            "failed to record the release checkpoint in the kernel journal: {error}"
         ))
     })
 }
@@ -912,20 +968,7 @@ impl<'a, 's> Runner<'a, 's> {
     /// is never behind the record that `release receipt` reads.
     fn persist(&mut self) -> Result<(), ReleaseError> {
         self.record.updated_at = now();
-        self.state.write_record(self.record, self.run)?;
-        self.state.write_receipt(self.record, self.run)?;
-        let checkpoint = self.record.checkpoint(&self.state.record_path);
-        let value = serde_json::to_value(&checkpoint).map_err(|error| {
-            ReleaseError::TaskInvocation(format!(
-                "failed to encode the release checkpoint: {error}"
-            ))
-        })?;
-        self.run.set_engine_record(&value).map_err(|error| {
-            ReleaseError::TaskInvocation(format!(
-                "failed to record the release checkpoint in the kernel journal: {error}"
-            ))
-        })?;
-        Ok(())
+        persist_record(self.state, self.record, self.run)
     }
 
     fn run_stage(&mut self, stage: ReleaseStage) -> Result<(), ReleaseError> {
@@ -970,8 +1013,26 @@ impl<'a, 's> Runner<'a, 's> {
             )));
         }
 
-        self.record.branch = Some(self.effects.current_branch(self.run)?);
-        self.record.source_commit = Some(self.effects.head_commit(self.run)?);
+        let branch = self.effects.current_branch(self.run)?;
+        let head = self.effects.head_commit(self.run)?;
+        if self.record.stage.is_empty()
+            && (self
+                .record
+                .source_commit
+                .as_ref()
+                .is_some_and(|source| source != &head)
+                || self
+                    .record
+                    .branch
+                    .as_ref()
+                    .is_some_and(|source_branch| source_branch != &branch))
+        {
+            return Err(ReleaseError::TaskInvocation(
+                "release source changed before validation; restore the recorded source commit to continue".into(),
+            ));
+        }
+        self.record.branch = Some(branch);
+        self.record.source_commit = Some(head);
         self.record.identities = Vec::new();
         self.record.artifacts = Vec::new();
         self.record.verifications = Vec::new();
@@ -1866,66 +1927,97 @@ impl<'a, 's> Runner<'a, 's> {
         stage: ReleaseStage,
         subject: ReleaseTaskSubject<'_>,
     ) -> Result<TaskOutcome, ReleaseError> {
-        let name = subject.name().unwrap_or(task);
-        let stem = format!("{}-{}", sanitize(name), stage.label());
-        let input_path = self.candidate_dir.join(format!("{stem}.input.json"));
-        let output_path = self.candidate_dir.join(format!("{stem}.output.json"));
-        // A stale output from an earlier attempt must never be read as this
-        // attempt's answer.
-        match std::fs::remove_file(&output_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(ReleaseError::TaskInvocation(format!(
-                    "failed to clear the previous release task output {}: {error}",
-                    output_path.display()
-                )))
-            }
-        }
-        let input = input::release_input_value(self.record, stage, subject);
-        let bytes = serde_json::to_vec_pretty(&input).map_err(|error| {
-            ReleaseError::TaskInvocation(format!(
-                "failed to encode the release task input for `{name}`: {error}"
-            ))
-        })?;
-        std::fs::write(&input_path, bytes).map_err(|error| {
-            ReleaseError::TaskInvocation(format!(
-                "failed to write the release task input {}: {error}",
-                input_path.display()
-            ))
-        })?;
-        let mut env = BTreeMap::new();
-        env.insert(
-            input::RELEASE_INPUT_ENV.to_owned(),
-            input_path.display().to_string(),
-        );
-        env.insert(
-            input::RELEASE_OUTPUT_ENV.to_owned(),
-            output_path.display().to_string(),
-        );
-        env.insert(
-            "EFFIGY_RELEASE_CANDIDATE_DIR".to_owned(),
-            self.candidate_dir.display().to_string(),
-        );
-        env.insert(
-            "EFFIGY_RELEASE_RUN".to_owned(),
-            self.record.release_id.clone(),
-        );
-        env.insert("EFFIGY_RELEASE_STAGE".to_owned(), stage.label().to_owned());
-        let response = self.effects.run_task(
+        invoke_release_task(
+            self.effects,
             self.run,
-            &TaskRequest {
-                task: task.to_owned(),
-                label: format!("release {} task `{task}`", stage.label()),
-                cwd: self.plan.repo_root.clone(),
-                env,
-                input_path,
-                output_path: output_path.clone(),
-            },
-        )?;
-        let output = input::read_release_task_output(&output_path);
-        Ok(TaskOutcome { response, output })
+            self.record,
+            self.candidate_dir,
+            task,
+            stage,
+            subject,
+            None,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_release_task(
+    effects: &mut dyn ReleaseEffects,
+    run: &mut Run<'_>,
+    record: &ReleaseRecord,
+    candidate_dir: &Path,
+    task: &str,
+    stage: ReleaseStage,
+    subject: ReleaseTaskSubject<'_>,
+    recovery: Option<&Path>,
+) -> Result<TaskOutcome, ReleaseError> {
+    let root = Path::new(&record.root);
+    let exchange_dir = recovery.unwrap_or(candidate_dir);
+    let name = subject.name().unwrap_or(task);
+    let stem = format!("{}-{}", sanitize(name), stage.label());
+    let input_path = exchange_dir.join(format!("{stem}.input.json"));
+    let output_path = exchange_dir.join(format!("{stem}.output.json"));
+    // A stale output from an earlier attempt must never be read as this
+    // attempt's answer.
+    match std::fs::remove_file(&output_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ReleaseError::TaskInvocation(format!(
+                "failed to clear the previous release task output {}: {error}",
+                output_path.display()
+            )))
+        }
+    }
+    let input = input::release_input_value(record, stage, subject);
+    let bytes = serde_json::to_vec_pretty(&input).map_err(|error| {
+        ReleaseError::TaskInvocation(format!(
+            "failed to encode the release task input for `{name}`: {error}"
+        ))
+    })?;
+    std::fs::write(&input_path, bytes).map_err(|error| {
+        ReleaseError::TaskInvocation(format!(
+            "failed to write the release task input {}: {error}",
+            input_path.display()
+        ))
+    })?;
+    let mut env = BTreeMap::new();
+    env.insert(
+        input::RELEASE_INPUT_ENV.to_owned(),
+        input_path.display().to_string(),
+    );
+    env.insert(
+        input::RELEASE_OUTPUT_ENV.to_owned(),
+        output_path.display().to_string(),
+    );
+    env.insert(
+        "EFFIGY_RELEASE_CANDIDATE_DIR".to_owned(),
+        candidate_dir.display().to_string(),
+    );
+    env.insert("EFFIGY_RELEASE_RUN".to_owned(), record.release_id.clone());
+    env.insert("EFFIGY_RELEASE_STAGE".to_owned(), stage.label().to_owned());
+    env.insert(
+        "EFFIGY_RELEASE_CHECK_MODE".to_owned(),
+        if recovery.is_some() {
+            "failed-tagged"
+        } else {
+            ""
+        }
+        .to_owned(),
+    );
+    let response = effects.run_task(
+        run,
+        &TaskRequest {
+            task: task.to_owned(),
+            label: format!("release {} task `{task}`", stage.label()),
+            cwd: root.to_path_buf(),
+            env,
+            input_path,
+            output_path: output_path.clone(),
+        },
+    )?;
+    let output = input::read_release_task_output(&output_path);
+    Ok(TaskOutcome { response, output })
 }
 
 /// One task invocation and what it wrote to `$EFFIGY_RELEASE_OUTPUT`.

@@ -101,6 +101,62 @@ release_version() {
   release_input '.identities[0].identity'
 }
 
+# The normal idempotency probe answers whether publish can be retried. Recovery
+# needs stronger evidence, including that no dispatch can still publish.
+reconcile_failed_binaries() {
+  repo="repos/inflatable-cookie/effigy"
+  origin=$(git remote get-url origin)
+  case "$origin" in
+    git@github.com:inflatable-cookie/effigy.git|ssh://git@github.com/inflatable-cookie/effigy.git|https://github.com/inflatable-cookie/effigy|https://github.com/inflatable-cookie/effigy.git) ;;
+    *) fail "failed-tagged binary recovery requires the Effigy GitHub origin" ;;
+  esac
+  tag=$1
+  version=$(release_version)
+  [ "$tag" = "v$version" ] || fail "expected an Effigy release tag for $version"
+
+  runs=$(gh api --hostname github.com --paginate --slurp "$repo/actions/workflows/release-binaries.yml/runs?per_page=100") \
+    || fail "could not list binary workflow runs for $tag"
+  run_id=$(printf '%s\n' "$runs" | jq -er --arg title "release: $tag" '
+    if length > 0 and all(.[]; (.workflow_runs | type) == "array") then
+      [.[].workflow_runs[] | select(.display_title == $title)]
+      | select(length == 1) | .[0]
+      | select(.event == "workflow_dispatch" and .run_attempt == 1
+          and .status == "completed" and .conclusion == "failure")
+      | .id | select(type == "number")
+    else empty end
+  ') || fail "expected exactly one terminal failed binary workflow attempt for $tag"
+  jobs=$(gh api --hostname github.com --paginate --slurp "$repo/actions/runs/$run_id/attempts/1/jobs?per_page=100") \
+    || fail "could not read binary workflow jobs for run $run_id"
+  printf '%s\n' "$jobs" | jq -e '
+    [.[].jobs[]] as $jobs
+    | all(["Create GitHub Release", "Update Homebrew tap"][];
+        . as $name | [$jobs[] | select(.name == $name)]
+        | length == 1 and .[0].status == "completed" and .[0].conclusion == "skipped")
+  ' >/dev/null || fail "binary workflow run $run_id must show both publishing jobs skipped"
+
+  can_see_drafts=$(gh api --hostname github.com "$repo" --jq '.permissions.push') \
+    || fail "could not verify GitHub draft release visibility"
+  [ "$can_see_drafts" = "true" ] || fail "binary recovery requires GitHub access that can see draft releases"
+  releases=$(gh api --hostname github.com --paginate --slurp "$repo/releases?per_page=100") \
+    || fail "could not list GitHub Releases for $tag"
+  printf '%s\n' "$releases" | jq -e --arg tag "$tag" '
+    length > 0 and all(.[]; type == "array") and all(.[][]; .tag_name != $tag)
+  ' >/dev/null || fail "could not establish absence of a GitHub Release for $tag"
+
+  formula=$(gh api --hostname github.com -H 'Accept: application/vnd.github.raw+json' \
+    repos/inflatable-cookie/homebrew-tap/contents/Formula/effigy.rb) \
+    || fail "could not read the Homebrew formula for Effigy"
+  formula_version=$(printf '%s\n' "$formula" | sed -n 's/^[[:space:]]*version "\([^"]*\)"[[:space:]]*$/\1/p')
+  [ -n "$formula_version" ] || fail "could not read the version in the Effigy Homebrew formula"
+  if [ "$formula_version" = "$version" ] || printf '%s\n' "$formula" | grep -F "releases/download/$tag/" >/dev/null; then
+    fail "the Homebrew formula refers to $tag"
+  fi
+
+  jq -n --arg note "https://github.com/inflatable-cookie/effigy/actions/runs/$run_id finished with both publishing jobs skipped; GitHub Releases and the Homebrew formula are clear of $tag" '
+    {schema: "effigy.release.output.v1", schema_version: 1, committed: false, reconciled: true, destinations: [], note: $note}
+  ' > "${EFFIGY_RELEASE_OUTPUT:?release output required}"
+}
+
 sha256_of() {
   digest_file=$1
   if command -v sha256sum >/dev/null 2>&1; then
@@ -561,6 +617,10 @@ case "$verb" in
     require_release_input
     tag=$(release_tag)
     command -v gh >/dev/null 2>&1 || fail "gh is required to probe the GitHub Release"
+    if [ "${EFFIGY_RELEASE_CHECK_MODE:-}" = "failed-tagged" ]; then
+      reconcile_failed_binaries "$tag"
+      exit 0
+    fi
     if assets=$(gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null); then
       missing=0
       for asset in effigy-aarch64-apple-darwin effigy-aarch64-unknown-linux-gnu effigy-x86_64-apple-darwin effigy-x86_64-unknown-linux-gnu effigy-aarch64-apple-darwin.sha256 effigy-aarch64-unknown-linux-gnu.sha256 effigy-x86_64-apple-darwin.sha256 effigy-x86_64-unknown-linux-gnu.sha256; do

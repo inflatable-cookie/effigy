@@ -126,6 +126,9 @@ pub struct ReleaseTaskOutput {
     /// deploy ID.
     pub destinations: Vec<String>,
     pub note: Option<String>,
+    /// In failed-tagged check mode, all publish attempts are terminal and all
+    /// destinations have been checked. Ordinary check output leaves this false.
+    pub reconciled: bool,
 }
 
 impl ReleaseTaskOutput {
@@ -136,6 +139,7 @@ impl ReleaseTaskOutput {
             committed: Committed::Unknown,
             destinations: Vec::new(),
             note: None,
+            reconciled: false,
         }
     }
 }
@@ -149,12 +153,13 @@ pub fn parse_release_task_output(raw: &[u8]) -> Result<ReleaseTaskOutput, String
     let Some(object) = value.as_object() else {
         return Err("output is not a JSON object".to_owned());
     };
-    const FIELDS: [&str; 5] = [
+    const FIELDS: [&str; 6] = [
         "schema",
         "schema_version",
         "committed",
         "destinations",
         "note",
+        "reconciled",
     ];
     if let Some(unknown) = object.keys().find(|key| !FIELDS.contains(&key.as_str())) {
         return Err(format!(
@@ -206,10 +211,16 @@ pub fn parse_release_task_output(raw: &[u8]) -> Result<ReleaseTaskOutput, String
         .map(str::trim)
         .filter(|note| !note.is_empty())
         .map(str::to_owned);
+    let reconciled = match object.get("reconciled") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("output `reconciled` must be a boolean".to_owned()),
+    };
     Ok(ReleaseTaskOutput {
         committed,
         destinations,
         note,
+        reconciled,
     })
 }
 

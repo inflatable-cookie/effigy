@@ -687,3 +687,112 @@ fn standalone_release_gates_refuse_a_broken_gate_declaration() {
 
     std::fs::remove_dir_all(&root).expect("remove fixture");
 }
+
+#[cfg(unix)]
+#[test]
+fn failed_tagged_release_check_requires_terminal_workflow_and_clear_destinations() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = tempfile::tempdir().expect("recovery check fixture");
+    let fake_gh = fixture.path().join("gh");
+    let fake_git = fixture.path().join("git");
+    let input = fixture.path().join("input.json");
+    let output = fixture.path().join("output.json");
+    std::fs::write(
+        &input,
+        r#"{"identities":[{"tag":"v0.2.5","identity":"0.2.5"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &fake_git,
+        "#!/bin/sh\nprintf '%s\\n' git@github.com:inflatable-cookie/effigy.git\n",
+    )
+    .unwrap();
+    std::fs::write(&fake_gh, r#"#!/bin/sh
+case "$*" in
+  *"/release-binaries.yml/runs?"*)
+    status=completed
+    conclusion=failure
+    attempt=1
+    case "$FIXTURE_RESULT" in
+      in-progress) status=in_progress; conclusion= ;;
+      rerun) attempt=2 ;;
+    esac
+    run=$(jq -cn --arg status "$status" --arg conclusion "$conclusion" --argjson attempt "$attempt"       '{id: 42, display_title: "release: v0.2.5", event: "workflow_dispatch",
+        run_attempt: $attempt, status: $status, conclusion: $conclusion}')
+    if [ "$FIXTURE_RESULT" = duplicate ]; then
+      printf '[{"workflow_runs":[%s]},{"workflow_runs":[%s]}]\n' "$run" "$run"
+    else
+      printf '[{"workflow_runs":[%s]}]\n' "$run"
+    fi
+    ;;
+  *"/attempts/1/jobs?"*)
+    conclusion=skipped
+    if [ "$FIXTURE_RESULT" = publish-job-ran ]; then conclusion=failure; fi
+    printf '[{"jobs":[{"name":"Create GitHub Release","status":"completed","conclusion":"%s"},{"name":"Update Homebrew tap","status":"completed","conclusion":"skipped"}]}]\n' "$conclusion"
+    ;;
+  *"/releases?"*)
+    case "$FIXTURE_RESULT" in
+      release-exists) printf '%s\n' '[[{"tag_name":"v0.2.5","draft":true}]]' ;;
+      forge-unreadable) exit 1 ;;
+      *) printf '%s\n' '[[]]' ;;
+    esac
+    ;;
+  *"Formula/effigy.rb")
+    version=0.2.4
+    if [ "$FIXTURE_RESULT" = tap-published ]; then version=0.2.5; fi
+    printf '  version "%s"\n' "$version"
+    ;;
+  *".permissions.push")
+    if [ "$FIXTURE_RESULT" = drafts-hidden ]; then printf 'false\n'; else printf 'true\n'; fi
+    ;;
+  *) exit 1 ;;
+esac
+"#).unwrap();
+    for tool in [&fake_gh, &fake_git] {
+        std::fs::set_permissions(tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut paths = vec![fixture.path().to_path_buf()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release/checks.sh");
+    for scenario in [
+        "safe",
+        "in-progress",
+        "rerun",
+        "duplicate",
+        "publish-job-ran",
+        "release-exists",
+        "forge-unreadable",
+        "tap-published",
+        "drafts-hidden",
+    ] {
+        let result = std::process::Command::new("sh")
+            .arg(&script)
+            .arg("check-binaries")
+            .current_dir(fixture.path())
+            .env("PATH", &path)
+            .env("FIXTURE_RESULT", scenario)
+            .env("EFFIGY_RELEASE_INPUT", &input)
+            .env("EFFIGY_RELEASE_OUTPUT", &output)
+            .env("EFFIGY_RELEASE_CHECK_MODE", "failed-tagged")
+            .output()
+            .expect("run synthetic binary check");
+        if scenario == "safe" {
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let proof: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+            assert_eq!(proof["committed"], false);
+            assert_eq!(proof["reconciled"], true);
+            assert!(proof["note"].as_str().unwrap().contains("/runs/42"));
+            std::fs::remove_file(&output).unwrap();
+        } else {
+            assert!(!result.status.success(), "{scenario}");
+            assert!(!output.exists(), "{scenario} emitted a definite result");
+        }
+    }
+}

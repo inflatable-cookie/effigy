@@ -101,6 +101,7 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
         ReleaseSubcommand::Run {
             to,
             version_override,
+            after_failed,
         } => {
             let version_override =
                 parse_version_override(version_override.as_deref(), "`release run --version`")?;
@@ -116,7 +117,10 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
                 args.output_json,
                 release_run_action(
                     &resolved,
-                    ReleaseAction::Run,
+                    match after_failed {
+                        Some(run) => ReleaseAction::AfterFailed { run },
+                        None => ReleaseAction::Run,
+                    },
                     stage,
                     version_override,
                     platform,
