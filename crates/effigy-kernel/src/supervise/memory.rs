@@ -1810,10 +1810,14 @@ mod tests {
         let context = test_context();
         let cleanup = context.operation().cleanup(Duration::from_secs(5)).unwrap();
         guard.close(&cleanup).expect("clean retirement");
+        // Child exit and the stderr reader's EOF notification are independent.
+        guard
+            .stderr
+            .wait_for_eof(cleanup.operation().remaining().unwrap_or_default());
         let (done, _) = &*guard.stderr.done;
         assert!(
             *done.lock().unwrap_or_else(|e| e.into_inner()),
-            "stderr drainer closes its pipe on healthy retirement"
+            "stderr drainer did not reach EOF within the cleanup deadline"
         );
     }
 
