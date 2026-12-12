@@ -1,0 +1,1 @@
+Fix anchored recovery reporting residue during detached supervisor kill when a self-retiring anchor briefly exposes an unreadable or missing nonce mid-exit before reaching zombie or absent state, by re-observing within a bounded window instead of aborting on the transient read.

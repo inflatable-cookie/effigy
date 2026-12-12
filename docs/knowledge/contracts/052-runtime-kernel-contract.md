@@ -1250,7 +1250,13 @@ anchor keeps retrying as the group's evidence and the observing path reports the
 named state `unproven group closure`. Recovery treats a positively observed
 anchor exit (absent generation/state or zombie state, never a replacement or
 unreadable identity) as loss of signal authority and enters the existing bounded
-full-group stop observation. That observation must still positively resolve every
+full-group stop observation. When anchor verification encounters an unreadable or
+missing identity observation that can arise mid-exit before zombie/absent state
+is published (`generation:unreadable`, `state:unreadable`, `current-group:unreadable`,
+or `nonce:unreadable`/`nonce:missing`), recovery re-observes within a short
+bounded settle window capped by the caller's cleanup context; an anchor that
+remains unreadable still fails closed with `unproven group closure` and grants no
+signal or closure authority (effigy#1317). That observation must still positively resolve every
 row before settlement can close; it retries no signal, changes no deadline and
 never treats the anchor's exit alone as group closure (effigy#874).
 Anchored recovery refusals retain the
