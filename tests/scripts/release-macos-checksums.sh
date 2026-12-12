@@ -30,6 +30,15 @@ independent_sha256() {
   fi
 }
 
+build_job=$(sed -n '/^  build:$/,/^  release:$/p' "$workflow")
+target_install_line=$(grep -nFx '        run: rustup target add ${{ matrix.target }}' <<<"$build_job" | cut -d: -f1 || true)
+build_line=$(grep -nFx '        run: car'"go build --release --bin effigy --target \${{ matrix.target }}" <<<"$build_job" | cut -d: -f1 || true)
+checkout_line=$(grep -nFx '      - name: Checkout' <<<"$build_job" | cut -d: -f1 || true)
+[[ -n "$target_install_line" && -n "$build_line" && -n "$checkout_line" ]] ||
+  fail 'build job must install the matrix target for the active toolchain and build it'
+[[ "$checkout_line" -lt "$target_install_line" && "$target_install_line" -lt "$build_line" ]] ||
+  fail 'matrix target installation must follow checkout and precede the build'
+
 grep -Fq './scripts/release-assets.sh generate artifacts' "$workflow" ||
   fail 'workflow does not generate sidecars after artifact download'
 grep -Fq './scripts/release-assets.sh verify artifacts' "$workflow" ||
