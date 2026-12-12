@@ -516,7 +516,7 @@ fn register_and_deregister_gateway_route_roundtrip() {
         .expect("routes")
         .expect("published");
 
-    reconcile_gateway_routes(root.path(), &repo_root, &mut routes).expect("register");
+    reconcile_gateway_routes(root.path(), &repo_root, &policy, &mut routes).expect("register");
     assert_eq!(routes[0].tls_exposure, Some(TlsRouteExposure::Verified));
     let desired = load_desired_routes(root.path()).unwrap();
     let registered = lookup_route(&desired, "clientname.test").expect("registered route");
@@ -525,9 +525,10 @@ fn register_and_deregister_gateway_route_roundtrip() {
 
     let paths = active_paths(None).unwrap();
     let live = list_routes_sync(&paths).unwrap().unwrap();
-    assert!(registered_gateway_routes_match_project(
+    assert!(registered_gateway_routes_match_environment(
         &desired,
         &repo_root,
+        &policy.name,
         &routes,
         Some(&live)
     ));
@@ -535,7 +536,8 @@ fn register_and_deregister_gateway_route_roundtrip() {
     let project = repo_root.to_string_lossy();
     deregister_routes_sync(&paths, root.path(), &project, &domains).expect("withdraw live");
     assert!(list_routes_sync(&paths).unwrap().unwrap().is_empty());
-    reconcile_gateway_routes(root.path(), &repo_root, &mut routes).expect("register again");
+    reconcile_gateway_routes(root.path(), &repo_root, &policy, &mut routes)
+        .expect("register again");
     drop(host);
     let removed = deregister_routes_sync(
         &paths,
@@ -548,12 +550,10 @@ fn register_and_deregister_gateway_route_roundtrip() {
     assert!(load_desired_routes(root.path()).unwrap().is_empty());
 }
 
-/// `down` withdraws every route this checkout's path owns: a domain the
-/// manifest has since renamed does not stay routed, a route an earlier
-/// generation left behind goes with the environment, another checkout keeps
-/// its own, and a certificate stays because it is a cache keyed by domain.
+/// `down` withdraws owned domains even after a rename. A legacy row with no
+/// environment evidence survives until it is republished or explicitly retired.
 #[test]
-fn down_withdraws_every_route_the_checkout_path_owns() {
+fn down_withdraws_only_routes_owned_by_the_environment() {
     with_test_home("down-withdraws-path", || {
         let root = tempfile::tempdir().expect("fixture");
         let checkout = root.path().join("checkout");
@@ -561,20 +561,30 @@ fn down_withdraws_every_route_the_checkout_path_owns() {
         std::fs::create_dir_all(&checkout).expect("checkout directory");
         std::fs::create_dir_all(&other).expect("other checkout directory");
         let path = gateway_home();
-        for (domain, project) in [
-            ("renamed.test", checkout.display().to_string()),
-            ("current.test", checkout.display().to_string()),
-            ("other.test", other.display().to_string()),
+        let mut policy = test_policy();
+        policy.repo_root = checkout.clone();
+        policy.dns_routes = vec![dns_route("current.test")];
+        for (domain, project, owner) in [
+            ("renamed.test", &checkout, Some(policy.name.as_str())),
+            ("current.test", &checkout, Some(policy.name.as_str())),
+            ("sibling.test", &checkout, Some("sibling")),
+            ("legacy.test", &checkout, None),
+            ("other.test", &other, Some(policy.name.as_str())),
         ] {
-            upsert_desired_routes(
-                &path,
-                &[DesiredRoute {
-                    target: Some("127.0.0.1:18801".to_owned()),
-                    tls: true,
-                    ..DesiredRoute::new(domain, &project, "container")
-                }],
-            )
-            .expect("register route");
+            let route = DesiredRoute {
+                tls: true,
+                ..DesiredRoute::http(
+                    domain,
+                    "127.0.0.1:18801",
+                    &project.to_string_lossy(),
+                    "container",
+                )
+            };
+            let route = match owner {
+                Some(owner) => mark_owned(route, owner),
+                None => route,
+            };
+            upsert_desired_routes(&path, &[route]).expect("register route");
         }
         let certs = gateway_home().join("certs");
         std::fs::create_dir_all(&certs).expect("certs directory");
@@ -582,32 +592,15 @@ fn down_withdraws_every_route_the_checkout_path_owns() {
             std::fs::write(certs.join(format!("{domain}.pem")), "cert").expect("cert file");
             std::fs::write(certs.join(format!("{domain}-key.pem")), "key").expect("key file");
         }
-        let mut policy = test_policy();
-        policy.repo_root = checkout.clone();
-        policy.dns_routes = vec![dns_route("current.test")];
-
         let removed = deregister_gateway_routes_for_container(&policy).expect("withdraw");
-
-        assert_eq!(
-            removed,
-            ["current.test", "renamed.test"],
-            "withdrawal is by checkout path, not by the current manifest"
-        );
+        assert_eq!(removed, ["current.test", "renamed.test"]);
         let table = load_desired_routes(&path).expect("route table");
-        assert!(table
-            .iter()
-            .find(|route| route.domain == "renamed.test")
-            .is_none());
-        assert!(table
-            .iter()
-            .find(|route| route.domain == "current.test")
-            .is_none());
-        assert!(
+        assert_eq!(
             table
                 .iter()
-                .find(|route| route.domain == "other.test")
-                .is_some(),
-            "another checkout keeps its route"
+                .map(|route| route.domain.as_str())
+                .collect::<Vec<_>>(),
+            ["legacy.test", "other.test", "sibling.test"],
         );
         for domain in ["renamed.test", "current.test"] {
             assert!(
@@ -625,7 +618,7 @@ fn down_withdraws_every_route_the_checkout_path_owns() {
 }
 
 #[test]
-fn registered_gateway_routes_match_project_requires_exact_project_owned_routes() {
+fn registered_gateway_routes_match_environment_requires_exact_project_owned_routes() {
     let dir = std::env::temp_dir().join(format!(
         "gateway-registration-match-{}",
         std::time::SystemTime::now()
@@ -645,23 +638,28 @@ fn registered_gateway_routes_match_project_requires_exact_project_owned_routes()
         .expect("published");
     let desired = desired_routes.first().expect("some route").clone();
 
-    let original = DesiredRoute {
-        target: desired.target.clone(),
-        dns_ip: desired.dns_ip,
-        tcp_port: desired.tcp_port,
-        tcp_target: desired.tcp_target.clone(),
-        tls: desired.tls,
-        ..DesiredRoute::new(&desired.domain, &repo_root.to_string_lossy(), "container")
-    };
-    assert!(registered_gateway_routes_match_project(
+    let original = mark_owned(
+        DesiredRoute {
+            target: desired.target.clone(),
+            dns_ip: desired.dns_ip,
+            tcp_port: desired.tcp_port,
+            tcp_target: desired.tcp_target.clone(),
+            tls: desired.tls,
+            ..DesiredRoute::new(&desired.domain, &repo_root.to_string_lossy(), "container")
+        },
+        &policy.name,
+    );
+    assert!(registered_gateway_routes_match_environment(
         std::slice::from_ref(&original),
         &repo_root,
+        &policy.name,
         std::slice::from_ref(&desired),
         None,
     ));
     for field in [
         "project",
         "source",
+        "environment",
         "target",
         "dns_ip",
         "tcp_port",
@@ -672,6 +670,7 @@ fn registered_gateway_routes_match_project_requires_exact_project_owned_routes()
         match field {
             "project" => changed.project = other_repo_root.display().to_string(),
             "source" => changed.source = "manual".to_owned(),
+            "environment" => changed = mark_owned(changed, "sibling"),
             "target" => changed.target = Some("127.0.0.1:1".into()),
             "dns_ip" => changed.dns_ip = Some(std::net::Ipv4Addr::LOCALHOST),
             "tcp_port" => changed.tcp_port = Some(5432),
@@ -680,9 +679,10 @@ fn registered_gateway_routes_match_project_requires_exact_project_owned_routes()
             _ => unreachable!(),
         }
         assert!(
-            !registered_gateway_routes_match_project(
+            !registered_gateway_routes_match_environment(
                 &[changed],
                 &repo_root,
+                &policy.name,
                 std::slice::from_ref(&desired),
                 None,
             ),
@@ -707,17 +707,20 @@ fn prune_stale_container_routes_removes_old_domains_for_same_project() {
 
     upsert_desired_routes(
         &route_table_path,
-        &[DesiredRoute {
-            target: None,
-            dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 7)),
-            tcp_port: Some(3306),
-            tcp_target: Some("127.0.0.1:21306".to_owned()),
-            ..DesiredRoute::new(
-                "db.legacy.test",
-                &repo_root.display().to_string(),
-                "container",
-            )
-        }],
+        &[mark_owned(
+            DesiredRoute {
+                target: None,
+                dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 7)),
+                tcp_port: Some(3306),
+                tcp_target: Some("127.0.0.1:21306".to_owned()),
+                ..DesiredRoute::new(
+                    "db.legacy.test",
+                    &repo_root.display().to_string(),
+                    "container",
+                )
+            },
+            &test_policy().name,
+        )],
     )
     .expect("seed stale route");
 
@@ -733,7 +736,7 @@ fn prune_stale_container_routes_removes_old_domains_for_same_project() {
         external_target: false,
     }];
 
-    reconcile_gateway_routes(&route_table_path, &repo_root, &mut desired)
+    reconcile_gateway_routes(&route_table_path, &repo_root, &test_policy(), &mut desired)
         .expect("the write prunes the stale route");
 
     let table = load_desired_routes(&route_table_path).expect("load pruned route table");
@@ -948,9 +951,10 @@ fn route_registration_reports_its_post_poll_stages() {
             &mut |wait| observed.push(described(wait)),
         )
         .expect("published ports register their declared routes");
-        assert!(registered_gateway_routes_match_project(
+        assert!(registered_gateway_routes_match_environment(
             &load_desired_routes(&route_table_path).expect("persisted routes"),
             &policy.repo_root,
+            &policy.name,
             &routes,
             None,
         ));
@@ -1346,6 +1350,7 @@ fn a_new_checkout_takes_the_lowest_address_no_live_route_references() {
         reconcile_gateway_routes(
             &table_path,
             &newcomer,
+            &test_policy(),
             &mut [alias_route(
                 "postgres.newcomer.test",
                 address,
@@ -1393,6 +1398,7 @@ fn a_registered_alias_route_is_where_the_next_up_reads_it() {
         reconcile_gateway_routes(
             &table_path,
             &checkout,
+            &test_policy(),
             &mut [alias_route(
                 "postgres.app.test",
                 address,
@@ -1650,7 +1656,7 @@ fn explicit_dns_routes_win_over_derived_shared_service_alias_domains() {
 }
 
 #[test]
-fn deregister_gateway_routes_removes_service_alias_domains_by_path() {
+fn deregister_gateway_routes_removes_owned_service_aliases() {
     with_test_home("deregister-service-alias-domains", || {
         let mut policy = test_policy();
         policy.shared_services = vec![shared_service(
@@ -1668,11 +1674,14 @@ fn deregister_gateway_routes_removes_service_alias_domains_by_path() {
             .expect("mkdir route table parent");
         upsert_desired_routes(
             &route_table_path,
-            &[DesiredRoute {
-                target: Some("127.0.0.1:8080".to_owned()),
-                tls: true,
-                ..DesiredRoute::new("clientname.test", &project_path, "container")
-            }],
+            &[mark_owned(
+                DesiredRoute {
+                    target: Some("127.0.0.1:8080".to_owned()),
+                    tls: true,
+                    ..DesiredRoute::new("clientname.test", &project_path, "container")
+                },
+                &policy.name,
+            )],
         )
         .expect("seed http route");
         for (domain, tcp_port, target_port) in [
@@ -1681,13 +1690,16 @@ fn deregister_gateway_routes_removes_service_alias_domains_by_path() {
         ] {
             upsert_desired_routes(
                 &route_table_path,
-                &[DesiredRoute {
-                    target: None,
-                    dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 1)),
-                    tcp_port: Some(tcp_port),
-                    tcp_target: Some(target_port.to_owned()),
-                    ..DesiredRoute::new(domain, &project_path, "container")
-                }],
+                &[mark_owned(
+                    DesiredRoute {
+                        target: None,
+                        dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 1)),
+                        tcp_port: Some(tcp_port),
+                        tcp_target: Some(target_port.to_owned()),
+                        ..DesiredRoute::new(domain, &project_path, "container")
+                    },
+                    &policy.name,
+                )],
             )
             .expect("seed route");
         }
@@ -1733,14 +1745,18 @@ fn foreign_teardown_preserves_tls_material_and_tcp_alias() {
         ] {
             upsert_desired_routes(
                 &route_table_path,
-                &[DesiredRoute {
-                    target: (!domain.starts_with("postgres")).then(|| "127.0.0.1:8100".to_owned()),
-                    dns_ip: tcp_port.map(|_| std::net::Ipv4Addr::new(127, 1, 0, 1)),
-                    tcp_port,
-                    tcp_target: tcp_port.map(|_| "127.0.0.1:8132".to_owned()),
-                    tls,
-                    ..DesiredRoute::new(domain, &paths[0].to_string_lossy(), "container")
-                }],
+                &[mark_owned(
+                    DesiredRoute {
+                        target: (!domain.starts_with("postgres"))
+                            .then(|| "127.0.0.1:8100".to_owned()),
+                        dns_ip: tcp_port.map(|_| std::net::Ipv4Addr::new(127, 1, 0, 1)),
+                        tcp_port,
+                        tcp_target: tcp_port.map(|_| "127.0.0.1:8132".to_owned()),
+                        tls,
+                        ..DesiredRoute::new(domain, &paths[0].to_string_lossy(), "container")
+                    },
+                    &test_policy().name,
+                )],
             )
             .unwrap();
         }
@@ -1772,7 +1788,7 @@ fn foreign_teardown_preserves_tls_material_and_tcp_alias() {
 }
 
 #[test]
-fn container_down_removes_the_checkouts_listener_route_and_the_next_up_takes_the_domain() {
+fn container_down_preserves_the_listener_successor_and_the_next_up_can_take_the_domain() {
     with_test_home("container-down-after-handover", || {
         let root = tempfile::tempdir().unwrap();
         let checkout = root.path().join("primary");
@@ -1794,7 +1810,13 @@ fn container_down_removes_the_checkouts_listener_route_and_the_next_up_takes_the
 
         // The container publishes `clientname.test`, then hybrid mode hands the
         // route to a managed listener while the container keeps running.
-        reconcile_gateway_routes(&table_path, &checkout, &mut [route("clientname.test")]).unwrap();
+        reconcile_gateway_routes(
+            &table_path,
+            &checkout,
+            &policy,
+            &mut [route("clientname.test")],
+        )
+        .unwrap();
         let owner = ManagedListenerRouteOwner {
             owner: "main|web|test|app".to_owned(),
             runtime_generation: "runtime-1".to_owned(),
@@ -1815,16 +1837,27 @@ fn container_down_removes_the_checkouts_listener_route_and_the_next_up_takes_the
         upsert_desired_routes(&table_path, &[managed])
             .expect("previously committed successor fixture");
 
-        // `container down` removes the checkout's routes by path, listener
-        // routes included, so the domain is free immediately.
+        assert!(deregister_gateway_routes_for_container(&policy)
+            .unwrap()
+            .is_empty());
         assert_eq!(
-            deregister_gateway_routes_for_container(&policy).unwrap(),
-            ["clientname.test"]
+            lookup_route(
+                &load_desired_routes(&table_path).unwrap(),
+                "clientname.test"
+            )
+            .and_then(DesiredRoute::listener_owner),
+            Some(owner),
+            "stopping the previous environment preserves the listener successor",
         );
-        assert!(load_desired_routes(&table_path).unwrap().is_empty());
 
         // Starting the container again takes the domain at once.
-        reconcile_gateway_routes(&table_path, &checkout, &mut [route("clientname.test")]).unwrap();
+        reconcile_gateway_routes(
+            &table_path,
+            &checkout,
+            &policy,
+            &mut [route("clientname.test")],
+        )
+        .unwrap();
         let back = load_desired_routes(&table_path).unwrap();
         let restored = back
             .iter()
@@ -1868,9 +1901,20 @@ fn two_live_worktrees_cannot_register_one_fixed_domain() {
             service: Some("web".to_owned()),
             external_target: false,
         };
-        reconcile_gateway_routes(&table_path, &paths[0], &mut [route("app.test")]).unwrap();
-        let error = reconcile_gateway_routes(&table_path, &paths[1], &mut [route("app.test")])
-            .expect_err("live sibling domain must remain owned");
+        reconcile_gateway_routes(
+            &table_path,
+            &paths[0],
+            &test_policy(),
+            &mut [route("app.test")],
+        )
+        .unwrap();
+        let error = reconcile_gateway_routes(
+            &table_path,
+            &paths[1],
+            &test_policy(),
+            &mut [route("app.test")],
+        )
+        .expect_err("live sibling domain must remain owned");
         assert!(error.to_string().contains("app.test"));
         assert!(
             error
@@ -1881,8 +1925,13 @@ fn two_live_worktrees_cannot_register_one_fixed_domain() {
         let other_target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut different_target = route("app.test");
         different_target.target = Some(other_target.local_addr().unwrap().to_string());
-        let error = reconcile_gateway_routes(&table_path, &paths[1], &mut [different_target])
-            .expect_err("a different target cannot adopt a live sibling domain");
+        let error = reconcile_gateway_routes(
+            &table_path,
+            &paths[1],
+            &test_policy(),
+            &mut [different_target],
+        )
+        .expect_err("a different target cannot adopt a live sibling domain");
         assert!(error
             .to_string()
             .contains(paths[0].to_string_lossy().as_ref()));
@@ -1895,7 +1944,13 @@ fn two_live_worktrees_cannot_register_one_fixed_domain() {
                 .project,
             paths[0].display().to_string()
         );
-        reconcile_gateway_routes(&table_path, &paths[1], &mut [route("app-wsecond.test")]).unwrap();
+        reconcile_gateway_routes(
+            &table_path,
+            &paths[1],
+            &test_policy(),
+            &mut [route("app-wsecond.test")],
+        )
+        .unwrap();
         let both = load_desired_routes(&table_path).unwrap();
         assert_eq!(
             both.iter()
@@ -1957,6 +2012,7 @@ fn stale_tcp_alias_can_be_reclaimed_without_live_listener_takeover() {
         reconcile_gateway_routes(
             &path,
             &checkout,
+            &test_policy(),
             &mut [RegisteredGatewayRoute {
                 domain: "postgres.example.test".to_owned(),
                 target: None,
@@ -1985,58 +2041,39 @@ fn stale_tcp_alias_can_be_reclaimed_without_live_listener_takeover() {
 }
 
 #[test]
-fn rejects_tcp_alias_bind_tuple_collision_with_different_upstream() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let route_table_path = dir.path().to_owned();
-    let repo_root = dir.path().join("repo");
-    std::fs::create_dir_all(&repo_root).expect("mkdir repo");
-    let other_checkout = dir.path().join("other");
-    std::fs::create_dir_all(&other_checkout).expect("mkdir other checkout");
-
-    upsert_desired_routes(
-        &route_table_path,
-        &[DesiredRoute {
-            target: None,
-            dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 1)),
-            tcp_port: Some(5432),
-            tcp_target: Some("127.0.0.1:22132".to_owned()),
-            ..DesiredRoute::new(
-                "postgres.other.test",
-                &other_checkout.display().to_string(),
-                "container",
-            )
-        }],
-    )
-    .expect("seed conflicting route");
-
-    for (label, upstream, accepts) in [
-        ("same upstream", "127.0.0.1:22132", true),
-        ("different upstream", "127.0.0.1:22432", false),
-    ] {
-        let result = validate_gateway_tcp_alias_bindings_in_table(
-            &load_desired_routes(&route_table_path).unwrap(),
-            &repo_root,
-            &[RegisteredGatewayRoute {
-                domain: "postgres.clientname.test".into(),
-                target: None,
-                dns_ip: Some(std::net::Ipv4Addr::new(127, 1, 0, 1)),
-                tcp_port: Some(5432),
-                tcp_target: Some(upstream.into()),
-                tls: false,
-                tls_exposure: None,
-                service: Some("db".into()),
-                external_target: false,
-            }],
-        );
-        if accepts {
-            result.expect(label);
-        } else {
-            let error = result.expect_err(label);
-            assert!(error
-                .to_string()
-                .contains("raw TCP listeners cannot dispatch by hostname"));
-        }
-    }
+fn sibling_tcp_aliases_share_an_address_until_their_bindings_conflict() {
+    with_test_home("sibling-alias-bindings", || {
+        let checkout = tempfile::tempdir().expect("checkout");
+        let home = gateway_home();
+        let mut first = test_policy();
+        first.repo_root = checkout.path().to_owned();
+        let mut second = first.clone();
+        second.name = "sibling".to_owned();
+        let address = std::net::Ipv4Addr::new(127, 1, 0, 1);
+        let mut first_alias = alias_route("first.test", address, 5432, "127.0.0.1:15432");
+        let compatible = alias_route("compatible.test", address, 6379, "127.0.0.1:16379");
+        let conflicting = alias_route("conflicting.test", address, 5432, "127.0.0.1:25432");
+        reconcile_gateway_routes(
+            &home,
+            checkout.path(),
+            &first,
+            std::slice::from_mut(&mut first_alias),
+        )
+        .expect("first owner");
+        let mut aliases = [compatible, conflicting];
+        reconcile_gateway_routes(&home, checkout.path(), &second, &mut aliases)
+            .expect("both sibling bindings fit the checkout");
+        assert_eq!(aliases[0].dns_ip, first_alias.dns_ip);
+        assert_ne!(aliases[1].dns_ip, first_alias.dns_ip);
+        let sibling_address = aliases[1].dns_ip;
+        deregister_gateway_routes_for_container(&first).expect("remove first owner");
+        reconcile_gateway_routes(&home, checkout.path(), &second, &mut aliases)
+            .expect("keep the sibling's addresses on re-up");
+        assert_eq!(aliases[0].dns_ip, Some(address));
+        assert_eq!(aliases[1].dns_ip, sibling_address);
+        deregister_gateway_routes_for_container(&second).expect("remove last owner");
+        assert!(load_desired_routes(&home).unwrap().is_empty());
+    });
 }
 
 #[test]
@@ -2074,6 +2111,7 @@ fn two_checkouts_with_one_project_name_get_two_addresses() {
         reconcile_gateway_routes(
             &table_path,
             &first_repo,
+            &test_policy(),
             &mut [alias_route(
                 "postgres.new.test",
                 first,
@@ -2279,4 +2317,97 @@ fn tls_exposure_comes_from_the_live_route_matching_the_desired_owner_and_target(
         tls_route_exposure(&changed, Some(&live)),
         TlsRouteExposure::Pending
     );
+}
+
+#[test]
+fn sibling_environment_reconciliation_preserves_existing_routes() {
+    with_test_home("sibling-environment-reconcile", || {
+        let checkout = tempfile::tempdir().expect("checkout");
+        let path = gateway_home();
+        let mut first = test_policy();
+        first.repo_root = checkout.path().to_owned();
+        first.dns_routes = vec![dns_route("web.test")];
+        let mut second = first.clone();
+        second.name = "test-db".to_owned();
+        second.dns_routes = vec![dns_route("db.test")];
+
+        for policy in [&first, &second] {
+            let rows = published_rows(policy, &[(8080, 80)], None);
+            let mut routes = resolve_gateway_routes_against_rows(checkout.path(), policy, &rows)
+                .expect("resolve routes")
+                .expect("published routes");
+            reconcile_gateway_routes(&path, checkout.path(), policy, &mut routes)
+                .expect("register");
+        }
+        let table = load_desired_routes(&path).expect("route table");
+        assert!(
+            lookup_route(&table, "web.test").is_some(),
+            "sibling up removed web.test: {table:?}"
+        );
+        assert!(lookup_route(&table, "db.test").is_some());
+
+        reconcile_gateway_routes(&path, checkout.path(), &second, &mut []).expect("zero-route up");
+        let after_empty = load_desired_routes(&path).expect("route table");
+        assert!(lookup_route(&after_empty, "web.test").is_some());
+        assert!(lookup_route(&after_empty, "db.test").is_none());
+        let rows = published_rows(&second, &[(8080, 80)], None);
+        let mut routes = resolve_gateway_routes_against_rows(checkout.path(), &second, &rows)
+            .unwrap()
+            .unwrap();
+        reconcile_gateway_routes(&path, checkout.path(), &second, &mut routes)
+            .expect("sibling re-up");
+        deregister_gateway_routes_for_container(&second).expect("sibling down");
+        let table = load_desired_routes(&path).expect("route table");
+        assert!(
+            lookup_route(&table, "web.test").is_some(),
+            "sibling down removed web.test"
+        );
+        assert!(lookup_route(&table, "db.test").is_none());
+    });
+}
+
+#[test]
+fn shared_alias_stays_live_until_the_last_environment_releases_it() {
+    let root = gateway_state("gsh");
+    let _home = set_test_gateway_home(root.path());
+    let host = RunningHost::spawn(root.path());
+    host.wait_until_ready();
+    let checkout = root.path().join("repo");
+    std::fs::create_dir(&checkout).expect("checkout");
+    let mut first = test_policy();
+    first.repo_root = checkout.clone();
+    first.service_aliases.clear();
+    first.shared_services = vec![shared_service("db", "postgres", "shared-db", 15432, 5432)];
+    let mut second = first.clone();
+    second.name = "sibling".to_owned();
+    let alias = "postgres.clientname.test";
+    let paths = active_paths(None).unwrap();
+    let live_alias = || {
+        list_routes_sync(&paths)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.route.name == alias)
+    };
+
+    for policy in [&first, &second, &first] {
+        let mut routes = resolve_gateway_shared_service_alias_routes(&checkout, policy, true, &[])
+            .expect("resolve shared alias");
+        reconcile_gateway_routes(root.path(), &checkout, policy, &mut routes).expect("publish");
+    }
+    let published = live_alias().expect("alias is live");
+    reconcile_gateway_routes(root.path(), &checkout, &first, &mut [])
+        .expect("zero routes on re-up");
+    assert_eq!(
+        live_alias(),
+        Some(published),
+        "the remaining member keeps its live bind"
+    );
+    assert!(deregister_gateway_routes_for_container(&first)
+        .unwrap()
+        .is_empty());
+    let removed = deregister_gateway_routes_for_container(&second).expect("last member releases");
+    assert_eq!(removed, [alias]);
+    assert!(live_alias().is_none());
+    assert_eq!(checkout_loopback_ip(&checkout, false).unwrap(), None);
 }

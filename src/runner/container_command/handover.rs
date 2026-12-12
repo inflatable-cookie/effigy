@@ -699,7 +699,9 @@ domain = "switch.test"
     /// stopped environment authority over a live/foreign successor route.
     #[test]
     fn empty_backend_stop_withdraws_owned_routes_and_preserves_successors() {
-        use crate::runner::container_command::gateway_registration::deregister_gateway_routes_for_container;
+        use super::super::gateway_registration::{
+            deregister_gateway_routes_for_container, mark_owned,
+        };
         for case in ["owned", "live", "foreign"] {
             let fixture = RouteFixture::new();
             fs::write(
@@ -718,18 +720,21 @@ domain = "switch.test"
             if case != "live" {
                 upsert_desired_routes(
                     &fixture.route_home(),
-                    &[DesiredRoute {
-                        target: Some("127.0.0.1:8100".into()),
-                        ..DesiredRoute::new(
-                            "switch.test",
-                            if case == "foreign" {
-                                foreign.to_str().unwrap()
-                            } else {
-                                policy.repo_root.to_str().unwrap()
-                            },
-                            "container",
-                        )
-                    }],
+                    &[mark_owned(
+                        DesiredRoute {
+                            target: Some("127.0.0.1:8100".into()),
+                            ..DesiredRoute::new(
+                                "switch.test",
+                                if case == "foreign" {
+                                    foreign.to_str().unwrap()
+                                } else {
+                                    policy.repo_root.to_str().unwrap()
+                                },
+                                "container",
+                            )
+                        },
+                        &policy.name,
+                    )],
                 )
                 .unwrap();
             }
@@ -756,19 +761,12 @@ domain = "switch.test"
                     .find(|route| route.domain == "switch.test")
                     .is_none()),
                 "live" => {
-                    // Contract 033 (effigy#335): a stop withdraws every route
-                    // owned by the checkout path, listener routes included. A
-                    // same-checkout listener therefore loses its claim even
-                    // while its process is alive; a *different* checkout's
-                    // live claim is the successor the next case preserves.
-                    assert!(table
-                        .iter()
-                        .find(|route| route.domain == "switch.test")
-                        .is_none());
+                    let route = lookup_route(&table, "switch.test").expect("live sibling route");
+                    assert!(route.listener_owner().is_some());
                     assert!(
                         std::net::TcpStream::connect(listener.unwrap().local_addr().unwrap())
                             .is_ok(),
-                        "withdrawing the claim does not stop the listener process"
+                        "the sibling listener still answers"
                     );
                 }
                 "foreign" => assert_eq!(

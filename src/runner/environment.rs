@@ -749,10 +749,7 @@ pub(in crate::runner) fn stop_hook_exempting(
 ) -> Result<(), effigy_runtime::EffigyRuntimeError> {
     move |repo_root, policy, effect| {
         stop_exempting(repo_root, policy, op, exempt, |progress| {
-            crate::runner::fs_relay::stop_stack_relay(repo_root, policy);
-            report_host_process_stop(
-                crate::runner::host_process::stop_host_processes_for_container(repo_root, policy),
-            );
+            stop_container_integrations(repo_root, policy);
             effect(progress).map_err(RunnerError::from)
         })
         .map_err(runtime_error)
@@ -767,14 +764,22 @@ pub(in crate::runner) fn reset_hook() -> impl Fn(
 ) -> Result<(), effigy_runtime::EffigyRuntimeError> {
     move |repo_root, policy, effect| {
         reset(repo_root, policy, |progress| {
-            crate::runner::fs_relay::stop_stack_relay(repo_root, policy);
-            report_host_process_stop(
-                crate::runner::host_process::stop_host_processes_for_container(repo_root, policy),
-            );
+            stop_container_integrations(repo_root, policy);
             effect(progress).map_err(RunnerError::from)
         })
         .map_err(runtime_error)
     }
+}
+
+/// Stop the host integrations while the caller holds the environment gate.
+pub(in crate::runner) fn stop_container_integrations(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) {
+    crate::runner::fs_relay::stop_stack_relay(repo_root, policy);
+    report_host_process_stop(
+        crate::runner::host_process::stop_host_processes_for_container(repo_root, policy),
+    );
 }
 
 /// A stop report is never dropped: every stopped process and every residue

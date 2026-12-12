@@ -1,3 +1,7 @@
+mod ownership;
+#[cfg(test)]
+pub(super) use ownership::mark_owned;
+
 use super::support::exec_error_means_runtime_not_running;
 use effigy_containers::exec::ContainerLifecycle;
 #[cfg(test)]
@@ -16,9 +20,9 @@ use crate::runner::gateway_client::{
         checkout_address, claim_address, dead_claim, load_desired_routes, lookup_route,
         DesiredRoute, TARGET_PROBE_TIMEOUT,
     },
-    foreign_route, list_routes_sync,
+    foreign_route, list_routes_sync, normalized_name,
     paths::{active_home, active_paths},
-    GatewayClientError,
+    withdraw_routes_sync_retaining,
 };
 use crate::runner::gateway_command::gateway_up_for_managed_task;
 use effigy_containers::exec::{
@@ -332,7 +336,7 @@ fn finish_gateway_route_registration(
     validate_gateway_routes_against_rows(repo_root, policy, &routes, rows)?;
     validate_gateway_routes_against_host_listeners(policy, &routes)?;
     on_wait(GatewayPortWait::ReconcilingRoutes);
-    reconcile_gateway_routes(&active_home(None)?, repo_root, &mut routes)?;
+    reconcile_gateway_routes(&active_home(None)?, repo_root, policy, &mut routes)?;
     Ok(routes)
 }
 
@@ -628,15 +632,34 @@ fn gateway_routes_registered_against_rows(
     routes.extend(project_alias_routes);
     routes.extend(shared_alias_routes);
     let desired = load_desired_routes(&active_home(None)?)?;
+    let checkout = repo_root.to_string_lossy();
+    if desired.iter().any(|registered| {
+        ownership::owns(registered, &checkout, &policy.name)
+            && !routes.iter().any(|wanted| {
+                normalized_name(&wanted.domain) == normalized_name(&registered.domain)
+            })
+    }) {
+        return Ok(false);
+    }
     if routes.is_empty() {
         return Ok(true);
     }
     let Some(live) = list_routes_sync(&active_paths(None)?)? else {
         return Ok(false);
     };
-    Ok(registered_gateway_routes_match_project(
+    // Each observed alias can have a different address from the checkout's
+    // default. Compare its actual bind while verifying its declared upstream.
+    for route in routes.iter_mut().filter(|route| route.dns_ip.is_some()) {
+        if let Some(ip) =
+            lookup_route(&desired, &route.domain).and_then(|registered| registered.dns_ip)
+        {
+            route.dns_ip = Some(ip);
+        }
+    }
+    Ok(registered_gateway_routes_match_environment(
         &desired,
         repo_root,
+        &policy.name,
         &routes,
         Some(&live),
     ))
@@ -864,63 +887,43 @@ pub(in crate::runner) fn resolve_gateway_tcp_alias_routes_for_container(
     Ok(project_alias_routes)
 }
 
-/// Withdraw every gateway route owned by this checkout, including domains
-/// removed from the manifest and routes of previous listener generations.
+/// Withdraw the environment's container routes, including domains it no
+/// longer declares. Host listener supervisors settle their own generations.
 pub(in crate::runner) fn deregister_gateway_routes_for_container(
     policy: &EffectiveContainerPolicy,
 ) -> Result<Vec<String>, RunnerError> {
-    super::retire::release_gateway(&policy.repo_root.to_string_lossy())
-        .map(|release| release.routes)
+    withdraw_container_routes(&active_home(None)?, &policy.repo_root, &policy.name)
+}
+
+fn withdraw_container_routes(
+    home: &Path,
+    repo_root: &Path,
+    environment: &str,
+) -> Result<Vec<String>, RunnerError> {
+    let checkout = repo_root.to_string_lossy();
+    let removed = withdraw_routes_sync_retaining(
+        &active_paths(None)?,
+        home,
+        &checkout,
+        |route| ownership::owns(route, &checkout, environment),
+        |route| ownership::release(route, &checkout, environment),
+    )?;
+    Ok(removed.into_iter().map(|route| route.domain).collect())
 }
 
 fn reconcile_gateway_routes(
     home: &Path,
     repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
     routes: &mut [RegisteredGatewayRoute],
 ) -> Result<(), RunnerError> {
     if routes.is_empty() {
-        // Registration still withdraws old container routes for this checkout.
-        let project = repo_root.to_string_lossy();
-        crate::runner::gateway_client::withdraw_routes_sync(
-            &active_paths(None)?,
-            home,
-            &project,
-            |route| route.source == "container",
-        )?;
+        withdraw_container_routes(home, repo_root, &policy.name)?;
         return Ok(());
     }
-    let project_path = repo_root.display().to_string();
-    let paths = active_paths(None)?;
-    let (desired, live) = change_routes_sync(&paths, home, |table| {
-        if routes.iter().any(|route| route.dns_ip.is_some()) {
-            let address = claim_address(table, &project_path)?;
-            for route in routes.iter_mut().filter(|route| route.dns_ip.is_some()) {
-                route.dns_ip = Some(address);
-            }
-        }
-        validate_gateway_tcp_alias_bindings_in_table(table, repo_root, routes)?;
-        let stale = table
-            .iter()
-            .filter(|route| route.source == "container" && route.project == project_path)
-            .filter(|route| {
-                !routes
-                    .iter()
-                    .any(|wanted| wanted.domain.eq_ignore_ascii_case(&route.domain))
-            })
-            .map(|route| route.domain.clone())
-            .collect();
-        let desired = routes
-            .iter()
-            .map(|route| DesiredRoute {
-                target: route.target.clone(),
-                dns_ip: route.dns_ip,
-                tcp_port: route.tcp_port,
-                tcp_target: route.tcp_target.clone(),
-                tls: route.tls,
-                ..DesiredRoute::new(&route.domain, &project_path, "container")
-            })
-            .collect();
-        Ok((desired, stale))
+    let checkout = repo_root.to_string_lossy();
+    let (desired, live) = change_routes_sync(&active_paths(None)?, home, |table| {
+        ownership::plan(table, &checkout, policy, routes)
     })?;
     for (route, desired) in routes.iter_mut().zip(&desired) {
         route.tls_exposure = route
@@ -930,17 +933,17 @@ fn reconcile_gateway_routes(
     Ok(())
 }
 
-fn registered_gateway_routes_match_project(
+fn registered_gateway_routes_match_environment(
     desired: &[DesiredRoute],
     repo_root: &Path,
+    environment: &str,
     routes: &[RegisteredGatewayRoute],
     live: Option<&[crate::runner::gateway_client::RouteEntry]>,
 ) -> bool {
     let project_path = repo_root.display().to_string();
     routes.iter().all(|route| {
         lookup_route(desired, &route.domain).is_some_and(|registered| {
-            registered.project == project_path
-                && registered.source == "container"
+            ownership::owns(registered, &project_path, environment)
                 && registered.target == route.target
                 && registered.dns_ip == route.dns_ip
                 && registered.tcp_port == route.tcp_port
@@ -1111,11 +1114,7 @@ fn resolve_gateway_shared_service_alias_routes(
             target: None,
             dns_ip: Some(loopback_ip),
             tcp_port: Some(shared.container_port),
-            tcp_target: if allocate_if_missing {
-                Some(format!("127.0.0.1:{}", shared.host_port))
-            } else {
-                None
-            },
+            tcp_target: Some(format!("127.0.0.1:{}", shared.host_port)),
             tls: false,
             tls_exposure: None,
             service: Some(shared.service_name.clone()),
@@ -1322,81 +1321,6 @@ fn validate_gateway_routes_against_host_listeners(
             target_port,
             listener_command
         )));
-    }
-    Ok(())
-}
-
-fn validate_gateway_tcp_alias_bindings_in_table(
-    route_table: &[DesiredRoute],
-    repo_root: &Path,
-    routes: &[RegisteredGatewayRoute],
-) -> Result<(), GatewayClientError> {
-    let project_path = repo_root.display().to_string();
-    let mut desired = std::collections::BTreeMap::<(std::net::Ipv4Addr, u16), (&str, &str)>::new();
-    for route in routes {
-        let Some(bind_ip) = route.dns_ip else {
-            continue;
-        };
-        let Some(bind_port) = route.tcp_port else {
-            continue;
-        };
-        let Some(tcp_target) = route.tcp_target.as_deref() else {
-            continue;
-        };
-        match desired.entry((bind_ip, bind_port)) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert((route.domain.as_str(), tcp_target));
-            }
-            std::collections::btree_map::Entry::Occupied(existing) => {
-                let (existing_domain, existing_target) = *existing.get();
-                if existing_target != tcp_target {
-                    return Err(GatewayClientError::new("validate gateway TCP aliases", format!(
-                        "gateway TCP alias bind {bind_ip}:{bind_port} is ambiguous: `{}` targets `{existing_target}` but `{}` targets `{tcp_target}`; raw TCP listeners cannot dispatch by hostname",
-                        existing_domain, route.domain,
-                    )));
-                }
-            }
-        }
-    }
-
-    if desired.is_empty() {
-        return Ok(());
-    }
-
-    let probe_deadline = Instant::now() + TARGET_PROBE_TIMEOUT;
-    for registered in route_table {
-        if registered.project == project_path {
-            continue;
-        }
-        if routes.iter().any(|route| route.domain == registered.domain)
-            && dead_claim(registered, probe_deadline)?
-        {
-            // This domain is this checkout's own route, or a dead owner's, and
-            // is replaced in the same locked transaction, so its old listener
-            // cannot remain a conflict.
-            continue;
-        }
-        let Some(bind_ip) = registered.dns_ip else {
-            continue;
-        };
-        let Some(bind_port) = registered.tcp_port else {
-            continue;
-        };
-        let Some(tcp_target) = registered.tcp_target.as_deref() else {
-            continue;
-        };
-        if let Some((desired_domain, desired_target)) = desired.get(&(bind_ip, bind_port)) {
-            if *desired_target != tcp_target {
-                return Err(GatewayClientError::new("validate gateway TCP aliases", format!(
-                    "gateway TCP alias bind {bind_ip}:{bind_port} already belongs to project `{}` via `{}` -> `{}`; refusing to register `{}` -> `{}` because raw TCP listeners cannot dispatch by hostname",
-                    registered.project,
-                    registered.domain,
-                    tcp_target,
-                    desired_domain,
-                    desired_target,
-                )));
-            }
-        }
     }
     Ok(())
 }

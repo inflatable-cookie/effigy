@@ -196,14 +196,15 @@ where
     ) -> Result<(), EffigyRuntimeError>,
 {
     let mut shutdown_applied = false;
-    let mut gateway_domains_removed = Vec::new();
+    let gateway_domains_removed = std::cell::Cell::new(Vec::new());
     if policy.on_task_exit == ManifestContainerOnTaskExit::Stop {
         // The transition stops host-side supervisors before the backend
         // effect, so they never race a shutting-down Compose project.
         transition(repo_root, policy, &|_| {
-            shutdown_container_with_manager_plan(repo_root, policy)
+            shutdown_container_with_manager_plan(repo_root, policy)?;
+            gateway_domains_removed.set(deregister_gateway_routes(policy)?);
+            Ok(())
         })?;
-        gateway_domains_removed = deregister_gateway_routes(policy)?;
         shutdown_applied = true;
     }
     let mut rendered = render_attached_session_closeout_text(
@@ -212,7 +213,7 @@ where
         termination_reason,
         shutdown_applied,
     );
-    for domain in gateway_domains_removed {
+    for domain in gateway_domains_removed.into_inner() {
         rendered.push('\n');
         rendered.push_str(&format!("[gateway] removed {domain}"));
     }
