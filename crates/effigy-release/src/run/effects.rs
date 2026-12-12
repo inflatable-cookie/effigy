@@ -163,6 +163,19 @@ pub trait ReleaseEffects: std::fmt::Debug {
     fn current_branch(&mut self, run: &mut Run<'_>) -> Result<String, ReleaseError>;
     fn head_commit(&mut self, run: &mut Run<'_>) -> Result<String, ReleaseError>;
     fn working_tree_clean(&mut self, run: &mut Run<'_>) -> Result<bool, ReleaseError>;
+    fn is_ancestor(
+        &mut self,
+        run: &mut Run<'_>,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, ReleaseError>;
+    /// The exact annotated tag object shared by the local and publish refs.
+    fn matching_annotated_tag(
+        &mut self,
+        run: &mut Run<'_>,
+        tag: &str,
+        candidate: &str,
+    ) -> Result<String, ReleaseError>;
     /// The commit a tag points at locally, or `None` when there is no such tag.
     fn local_tag_commit(
         &mut self,
@@ -500,6 +513,72 @@ impl ReleaseEffects for GitEffects {
             return Err(command_error("`git status`", &status));
         }
         Ok(status.stdout.is_empty())
+    }
+
+    fn is_ancestor(
+        &mut self,
+        run: &mut Run<'_>,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, ReleaseError> {
+        let output = self.git(
+            run,
+            &[
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                ancestor,
+                descendant,
+            ],
+        )?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(command_error("`git merge-base --is-ancestor`", &output)),
+        }
+    }
+
+    fn matching_annotated_tag(
+        &mut self,
+        run: &mut Run<'_>,
+        tag: &str,
+        candidate: &str,
+    ) -> Result<String, ReleaseError> {
+        let reference = format!("refs/tags/{tag}");
+        let peeled = format!("{reference}^{{}}");
+        let refuse = || {
+            ReleaseError::TaskInvocation(format!(
+            "release recovery requires the same annotated tag `{tag}` at {candidate} locally and on the publish remote"
+        ))
+        };
+        if self.git_stdout(run, &["--no-replace-objects", "cat-file", "-t", &reference])? != "tag"
+            || self.git_stdout(run, &["--no-replace-objects", "rev-parse", &peeled])? != candidate
+        {
+            return Err(refuse());
+        }
+        let object = self.git_stdout(run, &["rev-parse", &reference])?;
+        let fetch_urls = self.git_stdout(run, &["remote", "get-url", "--all", &self.remote])?;
+        let push_urls =
+            self.git_stdout(run, &["remote", "get-url", "--push", "--all", &self.remote])?;
+        if fetch_urls.lines().count() != 1 || fetch_urls != push_urls {
+            return Err(ReleaseError::TaskInvocation(
+                "release recovery needs one origin URL shared by fetch and push".into(),
+            ));
+        }
+        let refs = self.git_stdout(
+            run,
+            &["ls-remote", "--tags", &self.remote, &reference, &peeled],
+        )?;
+        let mut entries: Vec<_> = refs.lines().collect();
+        entries.sort_unstable();
+        let direct = format!("{object}\t{reference}");
+        let dereferenced = format!("{candidate}\t{peeled}");
+        let mut expected = [direct.as_str(), dereferenced.as_str()];
+        expected.sort_unstable();
+        if entries != expected {
+            return Err(refuse());
+        }
+        Ok(object)
     }
 
     fn local_tag_commit(

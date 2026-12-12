@@ -45,6 +45,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 subcommand: ReleaseSubcommand::Run {
                     to: Some("certify".to_owned()),
                     version_override: None,
+                    after_failed: None,
                 },
                 repo_override: Some(PathBuf::from("/tmp/repo")),
                 output_json: true,
@@ -57,6 +58,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 subcommand: ReleaseSubcommand::Run {
                     to: None,
                     version_override: Some("0.12.0".to_owned()),
+                    after_failed: None,
                 },
                 repo_override: None,
                 output_json: false,
@@ -77,6 +79,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 subcommand: ReleaseSubcommand::Run {
                     to: Some("prepare".to_owned()),
                     version_override: Some("0.12.0".to_owned()),
+                    after_failed: None,
                 },
                 repo_override: None,
                 output_json: true,
@@ -89,6 +92,29 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 subcommand: ReleaseSubcommand::Run {
                     to: Some("certify".to_owned()),
                     version_override: Some("0.18.0".to_owned()),
+                    after_failed: None,
+                },
+                repo_override: None,
+                output_json: false,
+                task_platform: None,
+            }),
+        ),
+        (
+            &[
+                "release",
+                "run",
+                "--after-failed",
+                "failed-run",
+                "--version",
+                "0.18.3",
+                "--to",
+                "certify",
+            ],
+            Command::Release(ReleaseArgs {
+                subcommand: ReleaseSubcommand::Run {
+                    to: Some("certify".to_owned()),
+                    version_override: Some("0.18.3".to_owned()),
+                    after_failed: Some("failed-run".to_owned()),
                 },
                 repo_override: None,
                 output_json: false,
@@ -135,6 +161,40 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
             expected.clone(),
             "{args:?}"
         );
+    }
+}
+
+#[test]
+fn parse_release_recovery_requires_a_run_version_and_boundary() {
+    for args in [
+        vec!["release", "run", "--after-failed"],
+        vec![
+            "release",
+            "run",
+            "--after-failed",
+            "run-id",
+            "--to",
+            "certify",
+        ],
+        vec![
+            "release",
+            "run",
+            "--after-failed",
+            "run-id",
+            "--version",
+            "0.18.3",
+        ],
+        vec![
+            "release",
+            "run",
+            "--after-failed",
+            "run-id",
+            "--after-failed",
+            "other",
+        ],
+    ] {
+        let error = parse_command(args.into_iter().map(str::to_owned)).unwrap_err();
+        assert!(error.to_string().contains("--after-failed"), "{error}");
     }
 }
 

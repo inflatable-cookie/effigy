@@ -35,6 +35,7 @@ use crate::ReleaseError;
 
 /// The state-root directory a release's record and candidate live in.
 const RELEASE_STATE_DIR: &str = "release";
+const FAILED_HISTORY_DIR: &str = "release-failed";
 
 /// A release invocation can outlive many gates and builds; the budget bounds
 /// the kernel's own waits, not the release's work.
@@ -230,6 +231,35 @@ impl ReleaseState {
             candidate_dir: directory.join("candidate"),
         }
     }
+
+    pub(super) fn failed_history(&self, release_id: RunId) -> PathBuf {
+        let directory = self.directory();
+        directory
+            .parent()
+            .and_then(Path::parent)
+            .expect("owner directory under release state root")
+            .join(FAILED_HISTORY_DIR)
+            .join(directory.file_name().expect("release owner directory"))
+            .join(release_id.to_string())
+    }
+
+    pub(super) fn check_transition(
+        &self,
+        checkpoint: &ReleaseCheckpoint,
+    ) -> Result<(), ReleaseError> {
+        let Ok(id) = checkpoint.release_id.parse::<RunId>() else {
+            return Ok(());
+        };
+        let marker = self.failed_history(id).join("recovery.json");
+        if marker.try_exists().map_err(storage_error)? {
+            return Err(storage_error(format!(
+                "release recovery after {} stopped before the new checkpoint was published; inspect the archived evidence at {} before continuing",
+                checkpoint.release_id,
+                marker.display()
+            )));
+        }
+        Ok(())
+    }
     /// The run owns this Store resource; the intent precedes publication and
     /// the kernel commits the file and its directory before acknowledging it.
     pub fn write_record(
@@ -418,9 +448,42 @@ impl ReleaseSession {
         ReleaseState::for_owner(self.root.path(), &self.owner)
     }
 
+    pub(super) fn prepare_failed_history(
+        &self,
+        id: RunId,
+    ) -> Result<effigy_kernel::fs::DirFd, ReleaseError> {
+        let history = self.prepare_child(self.root.state_directory(), FAILED_HISTORY_DIR)?;
+        let owner = self.prepare_child(&history, &self.owner.name().to_string())?;
+        self.prepare_child(&owner, &id.to_string())
+    }
+
+    pub(super) fn prepare_child(
+        &self,
+        directory: &effigy_kernel::fs::DirFd,
+        name: &str,
+    ) -> Result<effigy_kernel::fs::DirFd, ReleaseError> {
+        let name = effigy_kernel::fs::FileName::new(name).map_err(storage_error)?;
+        directory
+            .prepare_private_child(&self.cx, &name)
+            .map_err(storage_error)
+    }
+
     /// The effects one invocation journalled, read under the owner gate. An
     /// abort checks them before it discards anything.
     pub fn journal_effects(&self, id: RunId) -> Result<Vec<Effect>, ReleaseError> {
+        self.read_journal_status(id, false)
+            .map(|status| settlement_and_effects(status).1)
+    }
+
+    pub(super) fn journal_status(&self, id: RunId) -> Result<RunStatus, ReleaseError> {
+        self.read_journal_status(id, true)
+    }
+
+    fn read_journal_status(
+        &self,
+        id: RunId,
+        verify_owner: bool,
+    ) -> Result<RunStatus, ReleaseError> {
         let observe = self
             .cx
             .child(Duration::from_secs(30))
@@ -441,8 +504,22 @@ impl ReleaseSession {
                 return Err(storage_error("the release journal is unreadable"))
             }
         };
+        if verify_owner {
+            match effigy_kernel::run::summary(&reader, id) {
+                Observed::Verified(summary, _)
+                    if summary
+                        .invocation
+                        .as_ref()
+                        .is_some_and(|invocation| invocation.spec().owner == self.owner) => {}
+                _ => {
+                    return Err(storage_error(
+                        "release Run journal does not identify this owner",
+                    ))
+                }
+            }
+        }
         match effigy_kernel::run::status(&observe, &root, &reader, id, next_invocation()) {
-            Observed::Verified(status, _) => Ok(settlement_and_effects(status).1),
+            Observed::Verified(status, _) => Ok(status),
             Observed::Unknown(reason) => {
                 Err(storage_error(format!("release Run status: {reason}")))
             }
@@ -727,6 +804,7 @@ pub fn read_release_observation(
             }
             let record = state.read_record()?.ok_or_else(|| storage_error(format!(
                 "release {} has a checkpoint but its record is missing; preserving the journal for recovery", checkpoint.release_id)))?;
+            state.check_transition(&checkpoint)?;
             let (settlement, run_effects) = settlement_of(&observe, &root, &reader, &record)?;
             Ok(Some(ReleaseObservation {
                 record,
@@ -736,6 +814,51 @@ pub fn read_release_observation(
         }
         None => Ok(None),
     }
+}
+
+/// Read a preserved failed run by its release id without opening an effect session.
+pub(super) fn read_failed_history(
+    home: &Path,
+    repo_root: &Path,
+    id: RunId,
+) -> Result<Option<ReleaseRecord>, ReleaseError> {
+    let observe = operation()
+        .observe()
+        .map_err(|_| storage_error("history observation context"))?;
+    let root = match StateRoot::checkout_observe_in(&observe, home, &location(repo_root)) {
+        Observed::Verified(root, _) => root,
+        Observed::Absent(_) => return Ok(None),
+        Observed::Unknown(reason) => return Err(storage_error(reason)),
+    };
+    let reader = match Store::read(&observe, &root) {
+        Observed::Verified(reader, _) => reader,
+        Observed::Absent(_) => return Ok(None),
+        Observed::Unknown(reason) => return Err(storage_error(reason)),
+    };
+    let checkout = checkout(repo_root, false)?
+        .ok_or_else(|| storage_error("journal exists without its checkout identity"))?;
+    let owner = local_owner(&reader, checkout)?;
+    let directory = ReleaseState::for_owner(root.path(), &owner).failed_history(id);
+    if !directory
+        .join("recovery.json")
+        .try_exists()
+        .map_err(storage_error)?
+    {
+        return Ok(None);
+    }
+    let archive = ReleaseState {
+        record_path: directory.join("record.json"),
+        candidate_dir: directory.join("candidate"),
+    };
+    let record = archive
+        .read_record()?
+        .ok_or_else(|| storage_error("archived release record missing"))?;
+    if record.release_id != id.to_string() || record.status != super::ReleaseRunStatus::Failed {
+        return Err(storage_error(
+            "archived release record does not match its failed run",
+        ));
+    }
+    Ok(Some(record))
 }
 
 /// Durable release state a missing journal would otherwise hide: any release

@@ -103,9 +103,23 @@ where
     let mut common = CommonArgs::default();
     let mut to: Option<String> = None;
     let mut version_override: Option<String> = None;
+    let mut after_failed = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--after-failed" => {
+                let run = next_required_value(
+                    &mut args,
+                    CliParseError::MissingFlagValue {
+                        flag: "--after-failed".to_owned(),
+                    },
+                )?;
+                if after_failed.replace(run).is_some() {
+                    return Err(CliParseError::InvalidArguments(
+                        "`release run` takes one `--after-failed <run>`".into(),
+                    ));
+                }
+            }
             "--to" => {
                 to = Some(next_required_value(
                     &mut args,
@@ -126,10 +140,16 @@ where
         }
     }
 
+    if after_failed.is_some() && (version_override.is_none() || to.is_none()) {
+        return Err(CliParseError::InvalidArguments(
+            "`release run --after-failed` requires `--version <patch>` and `--to <stage>` (at most certify)".into(),
+        ));
+    }
     Ok(Command::Release(ReleaseArgs {
         subcommand: ReleaseSubcommand::Run {
             to,
             version_override,
+            after_failed,
         },
         repo_override: common.repo_override,
         output_json: common.output_json,

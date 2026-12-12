@@ -1,0 +1,1 @@
+An authorized next patch can now start in the checkout that owns a failed tagged release after its publish effects are reconciled. Effigy preserves the failed receipt, certified artifacts, and recovery evidence, then validates the patch as a fresh release run.
