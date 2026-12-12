@@ -6,6 +6,21 @@ During v0.x, MINOR bumps may include breaking changes.
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-12
+
+### Changed
+- A managed task run such as `effigy dev` without an interactive terminal now exits non-zero before it starts or stops any environment, and its message names `--headless` (follow the run as text) and `--detach` (start it in the background). It used to print the plan and exit `0`, which scripts read as a started session. `effigy --plan <task>` still exits `0`; its text now appends the managed plan table after the task plan, and `--json --plan` output is unchanged.
+
+### Fixed
+- Release certification avoids duplicate work, waits for in-progress hosted CI, and clears recovered stage failures from receipts.
+- An explicit `effigy --platform <SPEC>` now reaches nested `run`-array subtasks, parallel member processes, and release gate tasks (`effigy --platform local release gates`) instead of being replaced by a subtask's own manifest platform, and a portable `platform = "any"` task falls back to local execution with a warning when its remote machine fails before the command starts (such as waking an offline machine) rather than failing hard.
+- Non-TTY vault passphrase refusals now name `EFFIGY_SECRET_PASSPHRASE` while retaining `EFFIGY_TEST_SECRETS_PASSPHRASE` as the test harness fallback.
+- Colima failures now report terminating signals and distinguish missing programs from missing working directories.
+- Scoped `test:focused` runs refuse an unscoped `package()` filter before building: a filter naming `effigy-containers` needs `-p effigy-containers` (or `--workspace`), so its tests are never silently skipped.
+- Container up, down and reset preserve sibling environments’ HTTP, managed-listener and TCP routes. Shared service aliases stay available until their last environment releases them, and independent databases can use the same service port with separate loopback addresses.
+- Managed host listeners can now start while unrelated listeners await readiness. A plain host process still holds later entries until its launch completes, and declared dependencies still wait for verified readiness. Bring-up waits for all listener results before reporting the stack ready or partially exposed.
+- Fixed the host-process dependency drift preflight refusing a clean Bun workspace install: a workspace member that resolves its own version of a dependency (recorded in `bun.lock` under a workspace-scoped `<workspace>/<dependency>` entry, beside the hoisted root copy) is now compared against that scoped resolution, falling back to the root resolution only when no scoped entry exists, so multi-version workspaces launch on a frozen install while a genuinely stale copy — including the root hoist installed where a workspace resolves differently — still refuses.
+
 ## [0.18.1] - 2026-12-11
 
 ### Added

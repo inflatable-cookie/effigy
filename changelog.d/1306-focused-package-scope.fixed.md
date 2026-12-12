@@ -1,1 +1,0 @@
-Scoped `test:focused` runs refuse an unscoped `package()` filter before building: a filter naming `effigy-containers` needs `-p effigy-containers` (or `--workspace`), so its tests are never silently skipped.
