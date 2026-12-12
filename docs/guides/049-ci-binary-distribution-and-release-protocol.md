@@ -286,29 +286,55 @@ When a human asks an agent to create a release, the agent must follow these
 steps in order. No step may be skipped. If any step fails, the agent must stop
 and resolve the failure before continuing.
 
-1. **Prove the candidate commit in hosted CI.**
+1. **Prove the source commit in hosted CI.**
    - Start from a clean `main` checkout whose `HEAD` is already pushed.
-   - Record `candidate_sha=$(git rev-parse HEAD)`.
-   - Dispatch both workflows: `gh workflow run ci.yml --ref main` and
-     `gh workflow run ci-macos.yml --ref main`.
-   - For each workflow, select its `workflow_dispatch` run for the exact
-     commit with `gh run list --workflow <WORKFLOW> --branch main --commit
-     "$candidate_sha" --event workflow_dispatch --limit 20 --json
-     databaseId,headSha,status,conclusion,url`.
+   - Record `source_sha=$(git rev-parse HEAD)`.
+   - For each workflow, query first with `gh run list --workflow <WORKFLOW>
+     --branch main --commit "$source_sha" --event workflow_dispatch --limit
+     20 --json databaseId,headSha,status,conclusion,url`: source evidence
+     may already exist from an earlier attempt, and dispatching again would
+     create a second run the gate refuses. Dispatch
+     `gh workflow run <WORKFLOW> --ref main` once only where zero runs
+     match; watch an existing single run instead; stop and surface the
+     candidates where several match.
    - Exactly one run per workflow must match. Never take the newest one: a
      sibling dispatch of the same commit is a different run, so zero or several
      matches refuse and name the candidates.
-   - Verify each `headSha` equals `$candidate_sha`, then watch both runs with
+   - Verify each `headSha` equals `$source_sha`, then watch both runs with
      `gh run watch <RUN_ID> --exit-status`.
    - Stop if either run is missing, pending, red, cancelled, or for a different
      commit. A recent green run for another SHA is not release evidence.
+   - This is **source** evidence only. Effigy's `ci` release gate runs in the
+     `certify` stage against the prepared candidate `prepare` commits later,
+     so these runs never satisfy that gate; the prepared commit needs its own
+     exactly-one dispatch per workflow before certification can complete
+     (step 2). Keep the two evidence sets, IDs, and URLs distinct.
 
 2. **Determine the release version.**
    - Run `effigy release status --check-gates` first.
    - Run `effigy release --plan` for the whole pipeline with no mutation.
    - Run `effigy release --plan` for the exact file mutation preview and gate staging.
    - Use `effigy release run --to certify` to prepare and certify in place,
-     publishing nothing.
+     publishing nothing. Its first invocation stops at the certify `ci` gate:
+     `prepare` has just committed a new prepared SHA that hosted CI has never
+     run. That checkpoint is recovered, not bypassed — record
+     `prepared_sha=$(git rev-parse HEAD)`, push exactly that commit to `main`
+     (`git push origin HEAD:main`, fast-forward only; no tag, no publish),
+     query each workflow for `$prepared_sha` before dispatching so neither
+     `ci.yml` nor `ci-macos.yml` is dispatched twice for it, dispatch each
+     workflow with zero matches once on `--ref main`, watch both runs whose
+     `headSha` equals `$prepared_sha` to success, then continue the same Run
+     to `certify` only (`effigy release run --to certify` again; for Effigy
+     the heavy `release:run` selector again, which is the admitted form).
+     The continuation re-runs the `ci` gate against `$prepared_sha` and skips
+     gates already recorded as passed, publishing nothing.
+     `effigy release resume <run>` is not this recovery: it has no `--to`
+     bound, defaults to `closeout`, and proceeds past `certify` toward
+     publish — outside heavy admission for Effigy, and outright publish in a
+     repo with no publish approval. Never abort the Run, reset the
+     prepared commit, re-dispatch a workflow that already has its run, or
+     take the newest run when several match; surface several matches instead.
+     Guide 051 §5 owns the full sequence.
    - Use `effigy release run` only for the irreversible publish and closeout.
    - The Run's `binaries` task target (`release:publish:binaries`) dispatches
      `release-binaries.yml` with the pushed tag, identifies the newly dispatched
@@ -359,9 +385,11 @@ and resolve the failure before continuing.
    - All gates must pass. If any fail, fix the issue and re-run.
    - Do not proceed until gates pass cleanly.
    - Effigy's `ci` gate rechecks that the successful manual `ci.yml` and
-     `ci-macos.yml` runs belong to the exact candidate source SHA. Hosted CI
-     proves the source; the remaining local gates prove deterministic
-     release-file mutations.
+     `ci-macos.yml` runs belong to the exact prepared candidate SHA it gates
+     at `certify`. Step 1's hosted runs prove the source commit before
+     `prepare` mutates the tree; the remaining local gates prove the
+     deterministic release-file mutations on the prepared tree. Neither
+     hosted evidence set substitutes for the other.
 
 6. **Commit the version bump and release notes.**
    - Single commit with message: `release: vX.Y.Z`
@@ -389,7 +417,9 @@ and resolve the failure before continuing.
 - Treat the release gate pipeline as the single source of truth for publish
   readiness
 - Require successful `workflow_dispatch` CI evidence for the exact clean,
-  pushed candidate SHA before any release preview, prepare, or execute step
+  pushed source SHA before any release preview or prepare step, and separate
+  exactly-one evidence for the exact prepared SHA before certification
+  completes or anything publishes
 - Use `effigy release gates` to validate before
   any release action
 - Reference exact version numbers, never floating references
