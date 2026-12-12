@@ -608,8 +608,14 @@ mod tests {
         )
         .unwrap();
         assert!(
-            wait_for_listener_activation(None, &path, "app", "current-activation", Duration::ZERO)
-                .is_err(),
+            listener_activation_published(
+                kernel_run::read_lifecycle(None, &path).unwrap().as_ref(),
+                "app",
+                "current-activation",
+                Instant::now(),
+                Duration::ZERO,
+            )
+            .is_err(),
             "a previous activation's state must not satisfy this activation's barrier"
         );
         write_private_json(
@@ -617,14 +623,16 @@ mod tests {
             &published_listener_state("current-activation", "starting"),
         )
         .unwrap();
-        wait_for_listener_activation(
-            None,
-            &path,
-            "app",
-            "current-activation",
-            Duration::from_secs(1),
+        assert!(
+            listener_activation_published(
+                kernel_run::read_lifecycle(None, &path).unwrap().as_ref(),
+                "app",
+                "current-activation",
+                Instant::now(),
+                Duration::ZERO,
+            )
+            .expect("a published activation record satisfies the barrier")
         )
-        .expect("a published activation record satisfies the barrier");
     }
 
     fn terminal_state_spec(path: PathBuf) -> HostProcessRuntimeSpec {

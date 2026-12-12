@@ -22,7 +22,7 @@
 //! - elapsed time belongs to the entry's own wait, so one entry's clock never
 //!   appears on another entry.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -490,6 +490,13 @@ pub struct EntryWaits {
     /// The entry whose launch the plan is performing now: the one real
     /// scheduler hold every queued entry names (effigy#458).
     launching: Option<String>,
+    host_launch_order: Option<HostLaunchOrder>,
+}
+
+#[derive(Debug, Clone)]
+struct HostLaunchOrder {
+    selected: Vec<String>,
+    plain: BTreeSet<String>,
 }
 
 impl EntryWaits {
@@ -513,11 +520,18 @@ impl EntryWaits {
             environment,
             records,
             launching: None,
+            host_launch_order: None,
         }
     }
 
     pub fn order(&self) -> &SessionOrder {
         &self.order
+    }
+
+    /// The host activation considers these selected entries in dependency
+    /// order. Only plain workloads keep the serial launch barrier.
+    pub fn set_host_launch_order(&mut self, selected: Vec<String>, plain: BTreeSet<String>) {
+        self.host_launch_order = Some(HostLaunchOrder { selected, plain });
     }
 
     /// The environment phase reports the containers that are healthy now.
@@ -564,7 +578,7 @@ impl EntryWaits {
         self.transition(entry, EntryPhase::Starting, now);
         // Only a graph one process launches in order has a scheduler hold; the
         // run's supervisor names a workload's own wait itself (effigy#458).
-        if self.order.scheduler {
+        if self.order.scheduler && self.host_launch_order.is_none() {
             self.launching = Some(entry.to_owned());
         }
     }
@@ -859,16 +873,27 @@ impl EntryWaits {
                 unmet.push(dependency.clone());
             }
         }
-        if let Some(launching) = self.launching.as_deref() {
-            if let Some(record) = self.records.get(launching) {
-                // The plan is performing this launch now: nothing else starts
-                // until it is over.
-                if !plan_moved_past(record.phase) {
-                    unmet.push(launching.to_owned());
-                }
-            }
+        if let Some((launching, _)) = self.launch_blocker(entry) {
+            unmet.push(launching.to_owned());
         }
         unmet
+    }
+
+    fn launch_blocker(&self, entry: &str) -> Option<(&str, EntryPhase)> {
+        if let Some(order) = &self.host_launch_order {
+            if !order.plain.contains(entry) {
+                return None;
+            }
+            return order
+                .selected
+                .iter()
+                .take_while(|name| name.as_str() != entry)
+                .filter_map(|name| Some((name.as_str(), self.records.get(name)?.phase)))
+                .find(|(_, phase)| !plan_moved_past(*phase));
+        }
+        let launching = self.launching.as_deref()?;
+        let phase = self.records.get(launching)?.phase;
+        (!plan_moved_past(phase)).then_some((launching, phase))
     }
 
     /// The wait an entry shows while it is `Waiting`, derived from the graph.
@@ -900,15 +925,12 @@ impl EntryWaits {
                 });
             }
         }
-        // The plan launches one entry at a time. Every entry still waiting is
-        // held by the one launch the plan is performing now — its actual
-        // position in the resolved order, with its actual phase — and that is
-        // its own wait, never a declared dependency.
-        let launching = self.launching.as_deref()?;
-        let record = self.records.get(launching)?;
-        (!plan_moved_past(record.phase)).then(|| WaitOn::Launch {
+        // A serial entry names the launch holding it. A queued entry has no
+        // launch to report while its own prerequisites are still pending.
+        let (launching, phase) = self.launch_blocker(entry)?;
+        (phase != EntryPhase::Waiting).then(|| WaitOn::Launch {
             name: launching.to_owned(),
-            phase: record.phase,
+            phase,
         })
     }
 

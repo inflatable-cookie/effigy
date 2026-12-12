@@ -10,15 +10,12 @@
 //! graph, the published records and the spawn decisions under test are the
 //! production ones.
 
-use std::collections::BTreeSet;
-use std::time::Instant;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use effigy_containers::{EffectiveContainerPolicy, EffectiveHostProcess};
-use effigy_core::managed_waits::{should_publish, EntryState, EntryWaits, HostOrder, SessionOrder};
+use effigy_core::managed_waits::{EntryState, EntryWaits, HostOrder, SessionOrder, should_publish};
 
-use std::collections::BTreeMap;
-
-use super::EffectiveManagedHostListener;
 use crate::runner::error::RunnerError;
 use crate::runner::managed_wait::{WaitLedger, WaitPublisher};
 
@@ -343,6 +340,12 @@ impl HostWaitGraph {
             effigy_core::managed_waits::Attribution::new("plan", detail),
             now,
         );
+        for state in self.owned_states(now) {
+            if state.phase == effigy_core::managed_waits::EntryPhase::Starting {
+                self.waits
+                    .failed(&state.entry, format!("activation {detail}"), now);
+            }
+        }
         self.publish_all(now);
     }
 }
@@ -355,56 +358,39 @@ pub(in crate::runner) enum ReadinessOutcome {
     Withheld {
         diagnostic: String,
         observed_status: Option<u16>,
-        /// The enclosing activation's observation budget ended the wait, so
-        /// nothing further is started.
-        budget_expired: bool,
     },
 }
 
-/// What the activation's ordering loop asks of whoever runs it. The kernel
-/// starts real supervisors and waits for real listeners; a strict fake records
-/// spawns and answers readiness from a script. The loop below is then the one
-/// production scheduler, so a fake proof exercises the real spawn and
-/// transition decisions (effigy#458).
+/// What the activation asks of its kernel. Observations return `None` while
+/// readiness is pending, leaving scheduling and wait publication on one thread.
 pub(in crate::runner) trait HostActivation {
-    /// The listener this process declares, resolved for this activation.
-    fn listener(&self, process: &EffectiveHostProcess) -> Option<EffectiveManagedHostListener>;
-
-    /// Waits for `dependency`'s verified readiness, reporting progress so the
-    /// wait it holds is published while it blocks.
-    fn dependency_ready(
+    /// Confirms the reader's published readiness and collects the record for
+    /// the process about to launch.
+    fn poll_dependency(
         &mut self,
         dependency: &str,
-        on_wait: &mut dyn FnMut(Instant),
-    ) -> Result<ReadinessOutcome, RunnerError>;
+    ) -> Result<Option<ReadinessOutcome>, RunnerError>;
 
-    /// Forgets the dependency records collected for an earlier entry: a
-    /// withheld entry's verified readers must never enter the next entry's
-    /// runtime specification.
+    /// Clears records collected for an earlier launch attempt.
     fn discard_dependencies(&mut self);
 
-    /// The replace step: settle the previous generation of this exact process
-    /// and start its successor. Its specification carries only the records
-    /// collected for this process.
+    /// Settles the previous generation of this process and starts its successor.
     fn launch(&mut self, process: &EffectiveHostProcess) -> Result<(), RunnerError>;
 
-    /// Waits for the launched listener's own declared readiness. A withheld
-    /// result has already settled the generation this activation started.
-    fn await_listener(
+    /// Observes the listener launched by this activation. A withheld result
+    /// has already settled its generation.
+    fn poll_listener(
         &mut self,
         process: &EffectiveHostProcess,
-        on_wait: &mut dyn FnMut(Instant),
-    ) -> Result<ReadinessOutcome, RunnerError>;
+    ) -> Result<Option<ReadinessOutcome>, RunnerError>;
 
-    /// Reconciles a listener a previous activation published, once this
-    /// activation's observation budget is spent.
+    /// Reconciles a previous generation after the activation budget expires.
     fn reconcile(
         &mut self,
         process: &EffectiveHostProcess,
     ) -> Result<ReadinessOutcome, RunnerError>;
 
-    /// Withdraws the listener of a process this activation will not start,
-    /// settling any generation it ran. Returns the detail it recorded.
+    /// Settles any generation of an entry this activation will not start.
     fn withdraw(
         &mut self,
         process: &EffectiveHostProcess,
@@ -413,141 +399,212 @@ pub(in crate::runner) trait HostActivation {
     ) -> Result<String, RunnerError>;
 }
 
-/// The activation's ordering loop: the one place that decides what starts, what
-/// is withheld and what every entry's wait says. In dependency order it waits
-/// for each declared reader, launches the process, observes its own declared
-/// readiness and publishes the transition; a withheld entry is terminal and
-/// attributed while everything that does not need it still starts. Once the
-/// activation's observation budget is spent nothing further starts: a dependent
-/// of a withheld entry is withheld, and a listener a previous activation
-/// published is reconciled rather than restarted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchStage {
+    Queued,
+    CheckingDependencies,
+    Probing,
+    Complete,
+}
+
+/// Start eligible listeners in resolved order and poll each outstanding
+/// observation once per pass. A launch or stop still runs serially. A plain
+/// process keeps its place behind earlier entries, and every declared reader
+/// must verify readiness before its dependent may launch.
 pub(in crate::runner) fn run_host_activation(
     ordered: &[&EffectiveHostProcess],
     selection: Option<&BTreeSet<String>>,
     graph: &mut HostWaitGraph,
     kernel: &mut dyn HostActivation,
+    deadline: Option<Instant>,
     now: &dyn Fn() -> Instant,
 ) -> Result<(), RunnerError> {
+    let mut entries = ordered
+        .iter()
+        .copied()
+        .filter(|process| selection.is_none_or(|selection| selection.contains(&process.name)))
+        .map(|process| (process, LaunchStage::Queued))
+        .collect::<Vec<_>>();
+    let mut unresolved = entries
+        .iter()
+        .map(|(process, _)| process.name.as_str())
+        .collect::<BTreeSet<_>>();
+    graph.waits.set_host_launch_order(
+        entries
+            .iter()
+            .map(|(process, _)| process.name.clone())
+            .collect(),
+        entries
+            .iter()
+            .filter(|(process, _)| process.listener.is_none())
+            .map(|(process, _)| process.name.clone())
+            .collect(),
+    );
     graph.publish_all(now());
-    // What this activation withheld, so a dependent is withheld without waiting
-    // on a record its prerequisite never published (effigy#455, #458).
-    let mut withheld: BTreeMap<String, (String, Option<u16>)> = BTreeMap::new();
-    let mut activation_budget_spent = false;
-    for process in ordered {
-        // `up` starts every declared process; a restart names the ones it
-        // replaces and leaves the rest running.
-        if selection.is_some_and(|selection| !selection.contains(&process.name)) {
-            continue;
-        }
-        // One entry's records never cross into the next: a dependency verified
-        // for a host this activation then withheld stays out of every later
-        // specification.
-        kernel.discard_dependencies();
-        let listener = kernel.listener(process);
-        // The activation's observation budget is spent: nothing further is
-        // started. A dependency this activation withheld withholds this
-        // process, and only then is a listener the previous activation
-        // published reconciled against its own generation and route.
-        if activation_budget_spent {
-            if let Some((dependency, detail, observed_status)) =
-                withheld_dependency(&process.depends_on, &withheld)
-            {
-                let detail = kernel.withdraw(
-                    process,
-                    format!(
-                        "its dependency `{dependency}` was withheld by this activation: {detail}"
-                    ),
-                    observed_status,
-                )?;
-                graph.withheld(
-                    &process.name,
-                    withheld_attribution(&dependency, &detail),
-                    now(),
-                );
-                withheld.insert(process.name.clone(), (detail, observed_status));
-                continue;
-            }
-            if listener.is_none() {
-                graph.withheld(
-                    &process.name,
-                    withheld_attribution(
-                        &process.name,
-                        "the activation's observation budget expired before this process was reached",
-                    ),
-                    now(),
-                );
-                continue;
-            }
-            match kernel.reconcile(process)? {
-                ReadinessOutcome::Ready => {
-                    graph.ready(&process.name, now());
-                }
-                ReadinessOutcome::Withheld {
-                    diagnostic,
-                    observed_status,
-                    ..
-                } => {
-                    graph.withheld(
-                        &process.name,
-                        withheld_attribution(&process.name, &diagnostic),
-                        now(),
-                    );
-                    withheld.insert(process.name.clone(), (diagnostic, observed_status));
+    let mut next_refresh = now();
+    let mut withheld = BTreeMap::new();
+
+    while !unresolved.is_empty() {
+        let mut earlier_unfinished = false;
+        for (process, stage) in &mut entries {
+            if matches!(
+                *stage,
+                LaunchStage::Queued | LaunchStage::CheckingDependencies
+            ) {
+                let budget_spent = deadline.is_some_and(|deadline| now() >= deadline);
+                let earlier_holds_plain =
+                    !budget_spent && earlier_unfinished && process.listener.is_none();
+                // A selected reader must finish this activation. Its previous
+                // generation may still be published while its replacement is queued.
+                let reader_pending = process
+                    .depends_on
+                    .iter()
+                    .any(|dependency| unresolved.contains(dependency.as_str()));
+                if !earlier_holds_plain && !reader_pending {
+                    if budget_spent && *stage == LaunchStage::Queued {
+                        reconcile_queued_host(process, kernel, graph, &mut withheld, now)?;
+                        *stage = LaunchStage::Complete;
+                    } else {
+                        *stage =
+                            try_launch_host(process, kernel, graph, &mut withheld, deadline, now)?;
+                    }
                 }
             }
-            continue;
-        }
-        let mut dependency_refusal = None;
-        for dependency in &process.depends_on {
-            if let Some((diagnostic, observed_status)) = withheld.get(dependency.as_str()) {
-                dependency_refusal = Some((
-                    dependency.clone(),
-                    format!("its dependency was withheld by this activation: {diagnostic}"),
-                    *observed_status,
-                ));
-                break;
+            if *stage == LaunchStage::Probing {
+                if let Some(outcome) = kernel.poll_listener(process)? {
+                    match outcome {
+                        ReadinessOutcome::Ready => graph.ready(&process.name, now()),
+                        ReadinessOutcome::Withheld {
+                            diagnostic,
+                            observed_status,
+                        } => {
+                            graph.listener_failed(&process.name, &diagnostic, now());
+                            withheld.insert(
+                                process.name.clone(),
+                                (format!("failed: {diagnostic}"), observed_status),
+                            );
+                        }
+                    }
+                    *stage = LaunchStage::Complete;
+                }
             }
-            // Publish the wait this entry holds before blocking on the reader's
-            // readiness, so a restart of a dependent names the reader it
-            // re-confirms even when another activation started it.
-            graph.publish_all(now());
-            match kernel.dependency_ready(dependency, &mut |at| graph.publish_all(at))? {
-                ReadinessOutcome::Ready => {
-                    graph.dependency_ready(dependency, now());
-                }
-                ReadinessOutcome::Withheld {
-                    diagnostic,
-                    observed_status,
-                    budget_expired,
-                } => {
-                    activation_budget_spent = budget_expired;
-                    dependency_refusal = Some((dependency.clone(), diagnostic, observed_status));
-                    break;
-                }
+            if *stage == LaunchStage::Complete {
+                unresolved.remove(process.name.as_str());
+            } else {
+                earlier_unfinished = true;
             }
         }
-        if let Some((dependency, diagnostic, observed_status)) = dependency_refusal {
-            let detail = kernel.withdraw(
-                process,
-                format!("its dependency `{dependency}` did not become ready: {diagnostic}"),
-                observed_status,
-            )?;
-            graph.withheld(
+        let at = now();
+        if at >= next_refresh {
+            graph.publish_all(at);
+            next_refresh = at + Duration::from_secs(1);
+        }
+        if !unresolved.is_empty() {
+            std::thread::sleep(super::LISTENER_OBSERVATION_INTERVAL);
+        }
+    }
+
+    graph.settle_all(now());
+    Ok(())
+}
+
+fn reconcile_queued_host(
+    process: &EffectiveHostProcess,
+    kernel: &mut dyn HostActivation,
+    graph: &mut HostWaitGraph,
+    withheld: &mut BTreeMap<String, (String, Option<u16>)>,
+    now: &dyn Fn() -> Instant,
+) -> Result<(), RunnerError> {
+    if let Some((dependency, detail, status)) = withheld_dependency(&process.depends_on, withheld) {
+        let detail = kernel.withdraw(
+            process,
+            format!("its dependency `{dependency}` was withheld by this activation: {detail}"),
+            status,
+        )?;
+        graph.withheld(
+            &process.name,
+            withheld_attribution(&dependency, &detail),
+            now(),
+        );
+        withheld.insert(process.name.clone(), (detail, status));
+    } else if process.listener.is_none() {
+        graph.withheld(
+            &process.name,
+            withheld_attribution(
                 &process.name,
-                withheld_attribution(&dependency, &detail),
-                now(),
-            );
-            withheld.insert(process.name.clone(), (detail, observed_status));
-            continue;
+                "the activation's observation budget expired before this process was reached",
+            ),
+            now(),
+        );
+    } else {
+        match kernel.reconcile(process)? {
+            ReadinessOutcome::Ready => graph.ready(&process.name, now()),
+            ReadinessOutcome::Withheld {
+                diagnostic,
+                observed_status,
+            } => {
+                graph.withheld(
+                    &process.name,
+                    withheld_attribution(&process.name, &diagnostic),
+                    now(),
+                );
+                withheld.insert(process.name.clone(), (diagnostic, observed_status));
+            }
         }
-        kernel.launch(process)?;
-        graph.started(&process.name, now());
-        let Some(listener) = listener else {
-            // A non-listener's launch is complete when it returns: the next
-            // entry's hold is the next launch, not this finished one.
-            graph.ready(&process.name, now());
-            continue;
-        };
+    }
+    Ok(())
+}
+
+fn try_launch_host(
+    process: &EffectiveHostProcess,
+    kernel: &mut dyn HostActivation,
+    graph: &mut HostWaitGraph,
+    withheld: &mut BTreeMap<String, (String, Option<u16>)>,
+    deadline: Option<Instant>,
+    now: &dyn Fn() -> Instant,
+) -> Result<LaunchStage, RunnerError> {
+    kernel.discard_dependencies();
+    for dependency in &process.depends_on {
+        let (diagnostic, observed_status) =
+            if let Some((diagnostic, status)) = withheld.get(dependency) {
+                (
+                    format!("its dependency was withheld by this activation: {diagnostic}"),
+                    *status,
+                )
+            } else {
+                match kernel.poll_dependency(dependency)? {
+                    Some(ReadinessOutcome::Ready) => {
+                        graph.dependency_ready(dependency, now());
+                        continue;
+                    }
+                    Some(ReadinessOutcome::Withheld {
+                        diagnostic,
+                        observed_status,
+                    }) => (diagnostic, observed_status),
+                    None => return Ok(LaunchStage::CheckingDependencies),
+                }
+            };
+        let detail = kernel.withdraw(
+            process,
+            format!("its dependency `{dependency}` did not become ready: {diagnostic}"),
+            observed_status,
+        )?;
+        graph.withheld(
+            &process.name,
+            withheld_attribution(dependency, &detail),
+            now(),
+        );
+        withheld.insert(process.name.clone(), (detail, observed_status));
+        return Ok(LaunchStage::Complete);
+    }
+
+    if deadline.is_some_and(|deadline| now() >= deadline) {
+        reconcile_queued_host(process, kernel, graph, withheld, now)?;
+        return Ok(LaunchStage::Complete);
+    }
+    kernel.launch(process)?;
+    graph.started(&process.name, now());
+    if let Some(listener) = &process.listener {
         graph.probing(
             &process.name,
             effigy_core::managed_waits::listener_probe_label(
@@ -556,26 +613,11 @@ pub(in crate::runner) fn run_host_activation(
             ),
             now(),
         );
-        match kernel.await_listener(process, &mut |at| graph.publish_all(at))? {
-            ReadinessOutcome::Ready => {
-                graph.ready(&process.name, now());
-            }
-            ReadinessOutcome::Withheld {
-                diagnostic,
-                observed_status,
-                budget_expired,
-            } => {
-                activation_budget_spent = budget_expired;
-                graph.listener_failed(&process.name, &diagnostic, now());
-                withheld.insert(
-                    process.name.clone(),
-                    (format!("failed: {diagnostic}"), observed_status),
-                );
-            }
-        }
+        Ok(LaunchStage::Probing)
+    } else {
+        graph.ready(&process.name, now());
+        Ok(LaunchStage::Complete)
     }
-    graph.settle_all(now());
-    Ok(())
 }
 
 #[cfg(test)]
@@ -697,12 +739,15 @@ mod tests {
     }
 
     /// A strict launcher: it records every spawn, answers readiness from the
-    /// script, and publishes through the production progress callback.
+    /// script, and records frames from the activation's own progress publisher.
     pub(super) struct FakeLauncher<'a> {
         pub(super) ledger: &'a WaitLedger,
         pub(super) clock: &'a Clock,
         /// The process whose own readiness the script withholds, and why.
         pub(super) withheld: Option<(String, String)>,
+        pub(super) barrier: Option<(&'a str, &'a str)>,
+        pub(super) observed_dependencies: BTreeSet<String>,
+        pub(super) observed_listeners: BTreeSet<String>,
         pub(super) spawns: Vec<String>,
         /// The entries whose listener this activation withdrew.
         pub(super) withdrawn: Vec<String>,
@@ -722,36 +767,17 @@ mod tests {
     }
 
     impl HostActivation for FakeLauncher<'_> {
-        fn listener(&self, process: &EffectiveHostProcess) -> Option<EffectiveManagedHostListener> {
-            process.listener.clone()
-        }
-
-        fn dependency_ready(
+        fn poll_dependency(
             &mut self,
             dependency: &str,
-            on_wait: &mut dyn FnMut(Instant),
-        ) -> Result<ReadinessOutcome, RunnerError> {
+        ) -> Result<Option<ReadinessOutcome>, RunnerError> {
             self.observe();
-            let withheld = self
-                .withheld
-                .as_ref()
-                .filter(|(name, _)| name == dependency)
-                .map(|(_, reason)| reason.clone());
-            if let Some(reason) = withheld {
-                // A prerequisite that failed its own readiness withholds every
-                // dependent exactly as the kernel reports it.
-                return Ok(ReadinessOutcome::Withheld {
-                    diagnostic: format!("failed: {reason}"),
-                    observed_status: Some(500),
-                    budget_expired: false,
-                });
+            if self.observed_dependencies.insert(dependency.to_owned()) {
+                self.clock.advance(1_000);
+                return Ok(None);
             }
-            // A reader's readiness is observed after a short wait.
-            self.clock.advance(1_000);
-            on_wait(self.clock.at());
-            self.observe();
             self.pending.push(dependency.to_owned());
-            Ok(ReadinessOutcome::Ready)
+            Ok(Some(ReadinessOutcome::Ready))
         }
 
         fn discard_dependencies(&mut self) {
@@ -765,32 +791,30 @@ mod tests {
             Ok(())
         }
 
-        fn await_listener(
+        fn poll_listener(
             &mut self,
             process: &EffectiveHostProcess,
-            on_wait: &mut dyn FnMut(Instant),
-        ) -> Result<ReadinessOutcome, RunnerError> {
-            let withheld = self
-                .withheld
-                .as_ref()
-                .filter(|(name, _)| name == &process.name)
-                .map(|(_, reason)| reason.clone());
-            if let Some(reason) = withheld {
-                // The launched listener answered its probe with a failure: it
-                // started, and its own readiness never verified.
-                self.observe();
-                return Ok(ReadinessOutcome::Withheld {
-                    diagnostic: reason,
-                    observed_status: Some(500),
-                    budget_expired: false,
-                });
+        ) -> Result<Option<ReadinessOutcome>, RunnerError> {
+            self.observe();
+            if let Some((name, release)) = self.barrier {
+                if name == process.name && !self.spawns.iter().any(|spawn| spawn == release) {
+                    assert!(self.frames.len() < 25, "{release} never started");
+                    return Ok(None);
+                }
             }
-            self.observe();
-            // The entry's own declared readiness request blocks for 12s.
-            self.clock.advance(12_000);
-            on_wait(self.clock.at());
-            self.observe();
-            Ok(ReadinessOutcome::Ready)
+            if let Some((name, reason)) = &self.withheld {
+                if name == &process.name {
+                    return Ok(Some(ReadinessOutcome::Withheld {
+                        diagnostic: reason.clone(),
+                        observed_status: Some(500),
+                    }));
+                }
+            }
+            if self.observed_listeners.insert(process.name.clone()) {
+                self.clock.advance(12_000);
+                return Ok(None);
+            }
+            Ok(Some(ReadinessOutcome::Ready))
         }
 
         fn reconcile(
@@ -820,7 +844,65 @@ mod tests {
         launcher: &mut FakeLauncher<'_>,
         clock: &Clock,
     ) -> Result<(), RunnerError> {
-        run_host_activation(ordered, selection, graph, launcher, &|| clock.at())
+        run_host_activation(ordered, selection, graph, launcher, None, &|| clock.at())
+    }
+
+    #[test]
+    fn an_independent_listener_and_its_dependent_start_while_api_is_probing() {
+        let (_dir, checkout, publisher) = fixture();
+        let mut policy = four_entry_policy(&checkout);
+        policy.host_processes = vec![
+            process("api", &[], true),
+            process("api-reader", &["api"], true),
+            process("front", &[], true),
+            process("admin", &["front"], true),
+        ];
+        let ordered = crate::runner::host_process::order_host_processes(&policy.host_processes)
+            .expect("the plan order resolves");
+        let selected = ordered.iter().map(|process| process.name.clone()).collect();
+        let ledger = publisher.environment_source(&checkout, ENVIRONMENT);
+        let clock = Clock::new();
+        let mut graph = HostWaitGraph::for_policy(&policy, &selected, &publisher, clock.at());
+        let mut launcher = FakeLauncher {
+            ledger: &ledger,
+            clock: &clock,
+            withheld: None,
+            barrier: Some(("api", "admin")),
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
+            spawns: Vec::new(),
+            withdrawn: Vec::new(),
+            pending: Vec::new(),
+            spec_dependencies: Vec::new(),
+            frames: Vec::new(),
+        };
+
+        run_plan(&ordered, None, &mut graph, &mut launcher, &clock).unwrap();
+
+        assert_eq!(launcher.spawns, ["api", "front", "admin", "api-reader"]);
+        assert_eq!(
+            launcher.spec_dependencies,
+            [
+                vec![],
+                vec![],
+                vec!["front".to_owned()],
+                vec!["api".to_owned()]
+            ]
+        );
+        let first = &launcher.frames[0];
+        assert_eq!(state_of(first, "front").waiting_on, None);
+        assert_eq!(
+            state_of(first, "api-reader").waiting_on,
+            Some(WaitOn::Entry {
+                name: "api".to_owned(),
+                phase: EntryPhase::Starting
+            })
+        );
+        assert!(
+            records(&checkout, &publisher)
+                .iter()
+                .all(|entry| entry.phase == EntryPhase::Ready)
+        );
     }
 
     /// Frame by frame: the dependents name `api` while it starts, `api` names
@@ -844,6 +926,9 @@ mod tests {
             ledger: &ledger,
             clock: &clock,
             withheld: None,
+            barrier: None,
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
             spawns: Vec::new(),
             withdrawn: Vec::new(),
             pending: Vec::new(),
@@ -928,6 +1013,9 @@ mod tests {
                 "api".to_owned(),
                 "readiness probe GET / returned 500; the listener never became ready".to_owned(),
             )),
+            barrier: None,
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
             spawns: Vec::new(),
             withdrawn: Vec::new(),
             pending: Vec::new(),
@@ -1154,6 +1242,9 @@ mod environment_tests {
             ledger: &ledger,
             clock: &clock,
             withheld: None,
+            barrier: None,
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
             spawns: Vec::new(),
             withdrawn: Vec::new(),
             pending: Vec::new(),
@@ -1353,6 +1444,9 @@ mod environment_tests {
             ledger: &ledger,
             clock: &clock,
             withheld: None,
+            barrier: None,
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
             spawns: Vec::new(),
             withdrawn: Vec::new(),
             pending: Vec::new(),
@@ -1436,6 +1530,9 @@ mod environment_tests {
                 "auth".to_owned(),
                 "readiness probe GET / returned 500; the listener never became ready".to_owned(),
             )),
+            barrier: None,
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
             spawns: Vec::new(),
             withdrawn: Vec::new(),
             pending: Vec::new(),
@@ -1493,6 +1590,9 @@ mod environment_tests {
             ledger: &ledger,
             clock: &clock,
             withheld: None,
+            barrier: None,
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
             spawns: Vec::new(),
             withdrawn: Vec::new(),
             pending: Vec::new(),
@@ -1568,6 +1668,9 @@ mod environment_tests {
             ledger: &ledger,
             clock: &clock,
             withheld: None,
+            barrier: None,
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
             spawns: Vec::new(),
             withdrawn: Vec::new(),
             pending: Vec::new(),
@@ -1652,6 +1755,9 @@ mod environment_tests {
             ledger: &ledger,
             clock: &clock,
             withheld: None,
+            barrier: None,
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
             spawns: Vec::new(),
             withdrawn: Vec::new(),
             pending: Vec::new(),
@@ -1732,6 +1838,9 @@ mod environment_tests {
                 "api".to_owned(),
                 "readiness probe GET / returned 500; the listener never became ready".to_owned(),
             )),
+            barrier: None,
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
             spawns: Vec::new(),
             withdrawn: Vec::new(),
             pending: Vec::new(),

@@ -424,6 +424,12 @@ Listener routes go to the shared gateway, so browsers reach them like any
 other container route. Set `EFFIGY_GATEWAY_PRIVATE_STATE_ROOT` to publish them
 to a private gateway instead (see below).
 
+After the container services are ready, independent host listeners can start
+while other listeners are still building or answering their readiness probes.
+Use `depends_on` when a process needs another listener's verified route before
+it starts. Bring-up still waits for every listener's readiness result before
+reporting the stack ready or reporting partial exposure.
+
 Switching between the container environment and managed host listeners needs no
 manual route cleanup. When a listener claims a gateway domain that the same
 checkout and scope already published as a container route, Effigy hands the

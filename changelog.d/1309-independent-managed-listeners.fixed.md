@@ -1,0 +1,1 @@
+Managed host listeners can now start while unrelated listeners await readiness. Declared dependencies still wait for verified readiness, and bring-up waits for all listener results before reporting the stack ready or partially exposed.

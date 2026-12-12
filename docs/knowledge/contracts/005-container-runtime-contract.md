@@ -488,7 +488,9 @@ answers; a child still building has not opened its port, and the supervisor's
 own readiness budget starts when it does. The container runtime-observation budget
 does not bound host listener startup. The activation keeps its
 owning supervisor clients and waits for each listener's verified readiness or
-actual failure before returning; it starts dependents only after readiness.
+actual failure before returning. An eligible listener can launch while another
+listener is still becoming ready. Each `depends_on` edge still requires the
+named listener's verified readiness and published route before launch.
 While the port is closed it prints progress at a fixed interval and carries
 the child's own output tail, bounded and with secret-shaped values redacted,
 so a long build is never a silent count. Progress uses the
@@ -674,12 +676,15 @@ not this seam. A withheld or failed listener keeps the partial-exposure
 semantics above; this sentence covers the start seam those reports already
 name for listener-bearing environments.
 
-On each `up`, declared host processes are started in dependency order. Each
-process's previous owned generation is settled before its successor launches.
+On each `up`, Effigy considers host processes in resolved dependency order.
+Listeners that can start proceed without waiting for unrelated readiness.
+Plain host processes keep their serial position in that order. Each process's
+previous owned generation is settled before its successor launches.
 A listener is included in `exposed_routes` only after that successor verifies
 the current readiness request and publishes its declared route. An independent
-listener still starts after another listener fails; a withheld dependent's
-previous generation is settled under the dependency rules above.
+listener can start before another listener's readiness succeeds or fails.
+A withheld dependent's previous generation is settled under the dependency
+rules above.
 
 The child receives `EFFIGY_MANAGED_HOST_LISTENER_BIND`, `HOST` and `PORT`, and
 the process's own `EFFIGY_HOST_PROCESS_PUBLIC_URL` and
