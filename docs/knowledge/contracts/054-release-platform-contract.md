@@ -208,9 +208,11 @@ must have a read-only `check` task. The check receives the old candidate with
 destination was checked. The caller keeps other publishers idle during the
 check and handoff. Effigy preserves the prior record, receipt, checkpoint,
 candidate artifacts and reconciliation evidence before replacing the active
-checkpoint. Ambiguous handoffs refuse stage execution. The named historical
-receipt remains readable. A new Run starts from validation and requires its
-own publish approval.
+checkpoint. If the archive is durable but the new checkpoint was never
+published, the handoff requires manual escalation. Preserve the checkout,
+archive and journal for inspection. The named historical receipt remains
+readable. The new Run validates its authorized source and branch and requires
+its own publish approval.
 
 `release abort` removes what the Run wrote under its state directory before it
 clears the checkpoint in `kernel.db`, so a crash between the two leaves a

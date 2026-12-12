@@ -299,9 +299,10 @@ Use the release ID from `effigy release receipt`. The selector already supplies
 `--to certify`. For the v0.18.2 failure the patch is `0.18.3`. Effigy saves the
 failed record, receipt, candidate artifacts, checkpoint and reconciliation
 evidence under `.effigy/state/release-failed/` before starting the patch.
-`effigy release receipt <failed-run>` still shows the failed outcome. If the
-command reports an incomplete handoff, preserve the checkout and its archive
-for inspection. After the new patch Run exists, use the normal prepared-CI
+`effigy release receipt <failed-run>` still shows the failed outcome. An
+incomplete handoff before publication of the new checkpoint requires manual
+escalation. Preserve the checkout, archive and journal for inspection. After
+the new patch Run exists, use the normal prepared-CI
 recovery and re-run `effigy release:run` without recovery flags. Publication
 still requires the normal gates and a new publish approval.
 

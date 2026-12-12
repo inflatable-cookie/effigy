@@ -279,6 +279,10 @@ pub struct ReleaseRecord {
     /// so a resumed Run re-derives the candidate versions it froze at validate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_override: Option<String>,
+    /// The archived release that authorized this source and branch. Cleared
+    /// when the patch completes validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_recovery_from: Option<String>,
     pub artifacts: Vec<RecordArtifact>,
     pub gates: Vec<RecordGate>,
     pub targets: Vec<RecordTarget>,
@@ -309,6 +313,7 @@ impl ReleaseRecord {
             candidate_commit: None,
             identities: Vec::new(),
             version_override: None,
+            pending_recovery_from: None,
             artifacts: Vec::new(),
             gates: Vec::new(),
             targets: Vec::new(),

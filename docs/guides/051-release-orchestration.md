@@ -752,9 +752,9 @@ retains its original artifact paths. Use the corresponding files under the
 archive's `candidate/` directory to inspect their preserved bytes. The archive's
 `recovery.json` records the checkpoint and the evidence for starting the new
 patch. `release receipt <failed-run>` on the new binary still shows the failed
-outcome.
-If Effigy reports an interrupted handoff, inspect that archive and the owner
-journal before proceeding.
+outcome. If Effigy reports that archiving finished before the new checkpoint
+was published, escalate the interrupted handoff and preserve the checkout,
+archive and journal for inspection.
 
 Continue the new patch with the normal certify and approval sequence. For
 Effigy, follow the prepared-CI steps in §5 and re-run `effigy release:run`

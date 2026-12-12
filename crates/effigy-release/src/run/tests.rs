@@ -2101,6 +2101,81 @@ fn validate_refuses_a_dirty_tree() {
 }
 
 #[test]
+fn ordinary_validate_retries_after_a_fix_commit_rebind_the_source_and_release_id() {
+    for (label, resume) in [
+        ("validate-retry-run", false),
+        ("validate-retry-resume", true),
+    ] {
+        let fixture = fixture(label);
+        single_identity_project(&fixture);
+        append_manifest(
+            &fixture,
+            r#"
+[release.identities.build]
+kind = "task"
+task = "release:identity"
+"#,
+        );
+        commit_all(&fixture.root, "configure the identity task");
+        let mut effects = TestEffects::new(&fixture.root);
+        effects.task_stdout.clear();
+        let failed = run(
+            &fixture,
+            &mut effects,
+            ReleaseAction::Run,
+            Some(ReleaseStage::Validate),
+        );
+        assert_eq!(failed.record.status, ReleaseRunStatus::Failed);
+        assert!(failed.record.stage.is_empty());
+        assert!(failed
+            .record
+            .errors
+            .iter()
+            .any(|error| error.contains("printed no identity")));
+        assert_eq!(
+            failed.record.source_commit.as_deref(),
+            Some(git(&fixture.root, &["rev-parse", "HEAD"]).as_str())
+        );
+
+        write(&fixture.root, "identity.txt", "fixed identity\n");
+        commit_all(&fixture.root, "fix the identity task");
+        let fixed_head = git(&fixture.root, &["rev-parse", "HEAD"]);
+        effects.task_stdout = "fixed identity".into();
+        let action = if resume {
+            ReleaseAction::Resume {
+                run: failed.record.release_id.clone(),
+            }
+        } else {
+            ReleaseAction::Run
+        };
+        let validated = run(&fixture, &mut effects, action, Some(ReleaseStage::Validate));
+        assert_eq!(
+            validated.record.status,
+            ReleaseRunStatus::Paused,
+            "{:?}",
+            validated.record.errors
+        );
+        assert_eq!(validated.record.stage(), Some(ReleaseStage::Validate));
+        assert_eq!(
+            validated.record.source_commit.as_deref(),
+            Some(fixed_head.as_str())
+        );
+        assert_eq!(
+            validated
+                .record
+                .identity("build")
+                .unwrap()
+                .identity
+                .as_deref(),
+            Some("fixed identity")
+        );
+        assert_eq!(validated.record.release_id, validated.record.run_id);
+        assert_ne!(validated.record.release_id, failed.record.release_id);
+        assert!(validated.record.errors.is_empty());
+    }
+}
+
+#[test]
 fn an_approval_checkpoint_stops_the_run_until_it_is_approved() {
     let fixture = fixture("approval");
     two_identity_project(&fixture);

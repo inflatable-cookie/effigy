@@ -203,6 +203,65 @@ fn recovery_refuses_the_wrong_run_and_unsafe_source_or_tag() {
 }
 
 #[test]
+fn an_authorized_patch_requires_the_same_source_until_validation_completes() {
+    struct CommitBeforeValidate<'a>(&'a Path);
+
+    impl GateObserver for CommitBeforeValidate<'_> {
+        fn stage(&mut self, stage: &str) {
+            assert_eq!(stage, "validate");
+            git(
+                self.0,
+                &["commit", "--allow-empty", "-m", "move HEAD during handoff"],
+            );
+        }
+    }
+
+    let (fixture, mut effects, failed) = failed_publish("patch-source-changed");
+    fix_commit(&fixture);
+    conclusive_check(&mut effects);
+    let source = git(&fixture.root, &["rev-parse", "HEAD"]);
+    let tags = remote_tags(&fixture);
+    let patch = run_release_with_observer(
+        &recovery_request(&fixture, &failed.record.release_id),
+        &mut effects,
+        &mut CommitBeforeValidate(&fixture.root),
+    )
+    .unwrap();
+    assert_eq!(patch.record.status, ReleaseRunStatus::Failed);
+    assert!(patch.record.stage.is_empty());
+    assert_eq!(patch.record.source_commit.as_deref(), Some(source.as_str()));
+    assert!(patch
+        .record
+        .errors
+        .iter()
+        .any(|error| error.contains("changed before validation")));
+
+    let resume = ReleaseAction::Resume {
+        run: patch.record.release_id.clone(),
+    };
+    let refused = run(
+        &fixture,
+        &mut effects,
+        resume.clone(),
+        Some(ReleaseStage::Validate),
+    );
+    assert_eq!(refused.record.status, ReleaseRunStatus::Failed);
+    assert_eq!(refused.record.release_id, patch.record.release_id);
+    assert_eq!(
+        effects.tasks,
+        ["release:pack", "release:publish:npm", "release:check:npm"]
+    );
+
+    git(&fixture.root, &["reset", "--keep", &source]);
+    let validated = run(&fixture, &mut effects, resume, Some(ReleaseStage::Validate));
+    assert_eq!(validated.record.status, ReleaseRunStatus::Paused);
+    assert_eq!(validated.record.stage(), Some(ReleaseStage::Validate));
+    assert_eq!(validated.record.release_id, patch.record.release_id);
+    assert!(validated.record.pending_recovery_from.is_none());
+    assert_eq!(remote_tags(&fixture), tags);
+}
+
+#[test]
 fn inconclusive_or_published_recovery_checks_leave_normal_abort_and_resume_in_place() {
     let (fixture, mut effects, failed) = failed_publish("unresolved-fix-forward");
     let previous = &failed.record.release_id;

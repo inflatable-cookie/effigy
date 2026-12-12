@@ -387,6 +387,7 @@ fn run_release_with_budget(
             record.run_id = record.release_id.clone();
             record.source_commit = Some(patch.head);
             record.branch = Some(patch.branch);
+            record.pending_recovery_from = Some(previous.trim().to_owned());
             persist_record(&state, &record, &mut run)?;
             return Ok((
                 patch.plan,
@@ -495,11 +496,9 @@ fn run_release_with_budget(
     };
     let run_id_text = run_id.to_string();
     record.run_id = run_id_text.clone();
-    record.release_id = if record.release_id.is_empty() {
-        run_id_text.clone()
-    } else {
-        record.release_id.clone()
-    };
+    if record.stage.is_empty() && record.pending_recovery_from.is_none() {
+        record.release_id = run_id_text.clone();
+    }
     record.updated_at = now();
 
     let to = request.to.unwrap_or(ReleaseStage::Closeout);
@@ -905,6 +904,9 @@ impl<'a, 's> Runner<'a, 's> {
                 .errors
                 .retain(|error| !error.starts_with("release stage outcome: failed:"));
             self.record.stage = stage.label().to_owned();
+            if stage == ReleaseStage::Validate {
+                self.record.pending_recovery_from = None;
+            }
             self.record.status = ReleaseRunStatus::Paused;
             self.record.waiting_on = None;
             self.record.checkpoints.push(RecordCheckpoint {
@@ -1015,21 +1017,17 @@ impl<'a, 's> Runner<'a, 's> {
 
         let branch = self.effects.current_branch(self.run)?;
         let head = self.effects.head_commit(self.run)?;
-        if self.record.stage.is_empty()
-            && (self
-                .record
-                .source_commit
-                .as_ref()
-                .is_some_and(|source| source != &head)
-                || self
-                    .record
-                    .branch
-                    .as_ref()
-                    .is_some_and(|source_branch| source_branch != &branch))
+        let source_changed = self.record.source_commit.as_ref() != Some(&head)
+            || self.record.branch.as_ref() != Some(&branch);
+        if let Some(previous) = self
+            .record
+            .pending_recovery_from
+            .as_deref()
+            .filter(|_| source_changed)
         {
-            return Err(ReleaseError::TaskInvocation(
-                "release source changed before validation; restore the recorded source commit to continue".into(),
-            ));
+            return Err(ReleaseError::TaskInvocation(format!(
+                "the patch source authorized after failed release Run {previous} changed before validation; check out its recorded branch and commit to continue"
+            )));
         }
         self.record.branch = Some(branch);
         self.record.source_commit = Some(head);
