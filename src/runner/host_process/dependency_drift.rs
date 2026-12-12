@@ -807,7 +807,7 @@ run = "bun run dev"
     /// hoist — is what the importing package's install must match.
     fn write_multi_version_svelte_lock(root: &Path) {
         write_package_json(
-            &root,
+            root,
             "@acowtancy/market",
             &[("@sveltejs/adapter-static", "^3.0.10")],
         );
