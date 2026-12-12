@@ -20,6 +20,17 @@ impl VerificationFailure {
             ("generation", "absent") | ("state", "absent" | "zombie")
         )
     }
+
+    /// Unreadable or empty anchor evidence that can appear transiently while a
+    /// retiring anchor tears down its address space before becoming zombie or
+    /// absent. Never counts as retirement; only justifies bounded re-observation.
+    fn unreadable_in_flight(self) -> bool {
+        matches!(
+            (self.stage, self.category),
+            ("generation" | "state" | "current-group", "unreadable")
+                | ("nonce", "unreadable" | "missing")
+        )
+    }
 }
 
 fn required<T>(stage: &'static str, observation: Observed<T>) -> Result<T, VerificationFailure> {
@@ -90,7 +101,14 @@ pub(super) fn verify_with(
     Ok(())
 }
 
-fn verification(r: &ProcessReceipt, anchor: &ProcessIdentity) -> Result<(), VerificationFailure> {
+pub(super) fn verification(
+    r: &ProcessReceipt,
+    anchor: &ProcessIdentity,
+) -> Result<(), VerificationFailure> {
+    #[cfg(all(test, feature = "fault-injection"))]
+    if let Some(result) = seam::verification_override(anchor.pid) {
+        return result;
+    }
     verify_with(
         || platform::generation(anchor),
         || ident::process_state(anchor.pid),
@@ -218,6 +236,7 @@ pub(crate) mod seam {
 
     thread_local! {
         static ARMED: Cell<Option<(u32, Authority)>> = const { Cell::new(None) };
+        static VERIFY: Cell<Option<(u32, VerificationFailure, usize)>> = const { Cell::new(None) };
     }
 
     /// Whether an observed state means the anchor has exited: gone, or a zombie
@@ -235,6 +254,28 @@ pub(crate) mod seam {
 
     pub(crate) fn disarm() {
         ARMED.with(|armed| armed.set(None));
+    }
+
+    pub(crate) fn arm_verification(pid: u32, failure: VerificationFailure, remaining: usize) {
+        VERIFY.with(|verify| verify.set(Some((pid, failure, remaining))));
+    }
+
+    pub(crate) fn disarm_verification() {
+        VERIFY.with(|verify| verify.set(None));
+    }
+
+    pub(super) fn verification_override(pid: u32) -> Option<Result<(), VerificationFailure>> {
+        let (armed, failure, remaining) = VERIFY.with(Cell::get)?;
+        if armed != pid || remaining == 0 {
+            return None;
+        }
+        let next = remaining - 1;
+        if next == 0 {
+            disarm_verification();
+        } else {
+            VERIFY.with(|verify| verify.set(Some((armed, failure, next))));
+        }
+        Some(Err(failure))
     }
 
     /// The decision forced for this crossing, or `None` for the real check.
@@ -397,6 +438,54 @@ pub(super) fn stop(
     }
 }
 
+const ANCHOR_EXIT_SETTLE_WINDOW: Duration = Duration::from_millis(500);
+
+enum ReobserveOutcome {
+    VerifiedAgain,
+    Closed,
+    Resolved,
+}
+
+fn reobserve_unreadable_anchor(
+    r: &ProcessReceipt,
+    anchor: &ProcessIdentity,
+    cx: &CleanupContext,
+    failure: &mut SignalFailure,
+    reason: &mut UnknownReason,
+    detail: &mut ClosureDetail,
+) -> ReobserveOutcome {
+    let settle_deadline = Instant::now() + ANCHOR_EXIT_SETTLE_WINDOW;
+    while Instant::now() < settle_deadline && cx.operation().check("anchored recovery").is_ok() {
+        std::thread::sleep(Duration::from_millis(2));
+        let (next_closure, next_detail) = closed_detail(r, Some(anchor), None);
+        *detail = next_detail;
+        if matches!(next_closure, Observed::Verified(..) | Observed::Absent(_)) {
+            return ReobserveOutcome::Closed;
+        }
+        match verification(r, anchor) {
+            Ok(()) => return ReobserveOutcome::VerifiedAgain,
+            Err(next) => {
+                failure.verification = Some(next);
+                *reason = unknown(format!(
+                    "{}; anchor={}:{}",
+                    crate::custody::UNPROVEN_GROUP_CLOSURE,
+                    next.stage,
+                    next.category
+                ));
+                if !next.unreadable_in_flight() {
+                    let (next_closure, next_detail) = closed_detail(r, Some(anchor), None);
+                    *detail = next_detail;
+                    if matches!(next_closure, Observed::Verified(..) | Observed::Absent(_)) {
+                        return ReobserveOutcome::Closed;
+                    }
+                    return ReobserveOutcome::Resolved;
+                }
+            }
+        }
+    }
+    ReobserveOutcome::Resolved
+}
+
 pub(super) fn recover(
     r: &ProcessReceipt,
     anchor: &ProcessIdentity,
@@ -407,7 +496,7 @@ pub(super) fn recover(
     let grace = Instant::now()
         .checked_add(Duration::from_millis(r.grace_millis))
         .unwrap_or_else(Instant::now);
-    loop {
+    'recover: loop {
         // An already empty group needs no authority. Never ignore a stale
         // anchor pid: exclusion itself requires its full generation evidence.
         if matches!(
@@ -426,18 +515,37 @@ pub(super) fn recover(
         };
         let selected = sig;
         for sig in [selected, libc::SIGCONT] {
-            let (sent, failure) = signal_detail(r, anchor, sig);
-            if let Observed::Unknown(reason) = sent {
-                let (closure, detail) = closed_detail(r, Some(anchor), None);
+            let (sent, mut failure) = signal_detail(r, anchor, sig);
+            if let Observed::Unknown(mut reason) = sent {
+                let (closure, mut detail) = closed_detail(r, Some(anchor), None);
+                let mut is_closed = matches!(closure, Observed::Verified(..) | Observed::Absent(_));
+                if !is_closed
+                    && failure
+                        .verification
+                        .is_some_and(VerificationFailure::unreadable_in_flight)
+                {
+                    match reobserve_unreadable_anchor(
+                        r,
+                        anchor,
+                        cx,
+                        &mut failure,
+                        &mut reason,
+                        &mut detail,
+                    ) {
+                        ReobserveOutcome::VerifiedAgain => continue 'recover,
+                        ReobserveOutcome::Closed => is_closed = true,
+                        ReobserveOutcome::Resolved => {}
+                    }
+                }
                 // An anchor exit loses signal authority, never the full-group closure requirement.
-                let closed = matches!(closure, Observed::Verified(..) | Observed::Absent(_));
-                if closed
+                if is_closed
                     || failure
                         .verification
                         .is_some_and(VerificationFailure::retired)
                 {
                     let closure = stop(r, Some(anchor), cx);
-                    if closed || matches!(closure, Observed::Verified(..) | Observed::Absent(_)) {
+                    if is_closed || matches!(closure, Observed::Verified(..) | Observed::Absent(_))
+                    {
                         return closure;
                     }
                 }

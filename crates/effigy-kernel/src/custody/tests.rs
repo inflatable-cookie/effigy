@@ -5201,3 +5201,176 @@ mod mixed_scheme_generation {
         ));
     }
 }
+
+/// Regression: an anchor self-retiring after its workload ends can transiently
+/// fail verification with an unreadable or missing observation while tearing down
+/// its address space before becoming zombie or absent. Recovery re-observes within
+/// a bounded window and still proves full-group closure before returning.
+#[test]
+fn anchored_recovery_reobserves_transient_mid_exit_unreadable_anchor() {
+    for (stage, category) in [
+        ("nonce", "unreadable"),
+        ("nonce", "missing"),
+        ("current-group", "unreadable"),
+        ("state", "unreadable"),
+        ("generation", "unreadable"),
+    ] {
+        let (_child, mut r, anchor, _fixture) = anchored_group_with_pinned_anchor(true);
+        r.grace_millis = 3000;
+        assert!(matches!(
+            platform::numeric(anchor.pid, false, libc::SIGCONT),
+            Observed::Verified(..)
+        ));
+        anchor::seam::arm_verification(
+            anchor.pid,
+            anchor::VerificationFailure { stage, category },
+            3,
+        );
+        let cleanup = cx().operation().cleanup(Duration::from_secs(5)).unwrap();
+        let mut refusal = None;
+        let result = anchor::recover(&r, &anchor, &cleanup, &mut || false, &mut refusal);
+        anchor::seam::disarm_verification();
+        assert!(
+            matches!(result, Observed::Verified(..) | Observed::Absent(_)),
+            "{stage}:{category} result={result:?} refusal={refusal:?}"
+        );
+        assert!(refusal.is_none(), "{stage}:{category} refusal={refusal:?}");
+    }
+}
+
+/// Negative control: a permanently unreadable live anchor is never treated as
+/// retired; after the bounded re-observation window, recovery still fails closed
+/// with the exact `unproven group closure` refusal and leaves the group intact.
+#[test]
+fn anchored_recovery_permanently_unreadable_live_anchor_still_refuses_closure() {
+    let (_child, mut r, anchor, _fixture) = anchored_group_with_pinned_anchor(true);
+    r.grace_millis = 3000;
+    anchor::seam::arm_verification(
+        anchor.pid,
+        anchor::VerificationFailure {
+            stage: "nonce",
+            category: "unreadable",
+        },
+        usize::MAX,
+    );
+    let cleanup = cx().operation().cleanup(Duration::from_secs(5)).unwrap();
+    let mut refusal = None;
+    let result = anchor::recover(&r, &anchor, &cleanup, &mut || false, &mut refusal);
+    anchor::seam::disarm_verification();
+    assert!(
+        matches!(result, Observed::Unknown(UnknownReason::Inconsistent(ref msg)) if msg == "unproven group closure; anchor=nonce:unreadable"),
+        "expected unproven group closure refusal: {result:?}"
+    );
+    assert_eq!(
+        refusal.as_deref(),
+        Some("unproven group closure; anchor=nonce:unreadable; refusal=anchor-verification:inconsistent; stop=TERM attempt=TERM closure=fallback:live row=anchor"),
+        "expected bounded refusal detail"
+    );
+    assert!(
+        matches!(
+            crate::ident::process_state(anchor.pid),
+            Observed::Verified(crate::ident::ProcessState::Stopped, _)
+        ),
+        "live unreadable anchor must not be signalled"
+    );
+}
+
+/// Negative control: when an anchor transitions from a transient unreadable
+/// observation to a real exit while another group member is still live, recovery
+/// enters `stop`, refuses closure while the member survives, and never signals it.
+#[test]
+fn anchored_recovery_transient_unreadable_into_retired_anchor_still_refuses_live_member() {
+    let (_child, mut r, anchor, _fixture) = anchored_group_with_pinned_anchor(false);
+    r.grace_millis = 3000;
+    // `_child` stays live in `r.pgid`. Retire the anchor so verification
+    // transitions from transient unreadable directly to absent/zombie while
+    // `_child` still pins `r.pgid`.
+    assert!(matches!(
+        platform::numeric(anchor.pid, false, libc::SIGKILL),
+        Observed::Verified(..)
+    ));
+    wait(|| anchor::seam::retired(&crate::ident::process_state(anchor.pid)));
+    anchor::seam::arm_verification(
+        anchor.pid,
+        anchor::VerificationFailure {
+            stage: "nonce",
+            category: "unreadable",
+        },
+        2,
+    );
+    let cleanup = cx().operation().cleanup(Duration::from_secs(1)).unwrap();
+    let mut refusal = None;
+    let result = anchor::recover(&r, &anchor, &cleanup, &mut || false, &mut refusal);
+    anchor::seam::disarm_verification();
+    assert!(
+        matches!(result, Observed::Unknown(UnknownReason::Inconsistent(ref msg)) if msg.contains(UNPROVEN_GROUP_CLOSURE)),
+        "surviving member must still refuse closure: result={result:?} refusal={refusal:?}"
+    );
+    assert!(
+        matches!(
+            crate::ident::process_state(r.identity.pid),
+            Observed::Verified(crate::ident::ProcessState::Active, _)
+        ),
+        "retired anchor must grant no signal authority to surviving leader"
+    );
+}
+
+/// Real unpinned self-retirement stress test: an orphaned leader exits on
+/// SIGTERM and is reaped immediately while `anchor::recover` runs against the
+/// unpinned anchor across multiple iterations.
+#[test]
+fn anchored_recovery_handles_unpinned_anchor_self_retirement() {
+    let home = home();
+    let cx = cx();
+    let image = crate::supervise::anchor::Image::prepare(&executable()).unwrap();
+    for round in 0..10 {
+        let spec = ProcessSpec {
+            argv: vec!["/bin/sleep".into(), "30".into()],
+            cwd: home.path().into(),
+            env: BTreeMap::new(),
+            grace: Duration::from_millis(3000),
+            lifetime: Lifetime::Finite(Duration::from_secs(60)),
+            terminal: Terminal::None,
+            label: format!("unpinned-self-retire-{round}"),
+        };
+        let mut child = spawn::Blocked::fork(
+            &spec,
+            &format!("unpinned-{round}"),
+            cx.operation(),
+            &image,
+            None,
+            None,
+        )
+        .unwrap();
+        let anchor = fixture_identity(child.anchor.unwrap());
+        let r = ProcessReceipt {
+            identity: fixture_identity(child.pid),
+            pgid: child.pid,
+            nonce: format!("unpinned-{round}"),
+            grace_millis: 3000,
+        };
+        let _fixture = AnchorFixture(vec![r.identity.clone(), anchor.clone()]);
+        child.go().unwrap();
+        child.executed(cx.operation()).unwrap();
+        let leader_pid = child.pid;
+        let stop_reaper = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reaper_done = stop_reaper.clone();
+        let reaper = std::thread::spawn(move || {
+            while !reaper_done.load(std::sync::atomic::Ordering::Acquire) {
+                if matches!(spawn::reap(leader_pid), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let cleanup = cx.operation().cleanup(Duration::from_secs(10)).unwrap();
+        let mut refusal = None;
+        let result = anchor::recover(&r, &anchor, &cleanup, &mut || false, &mut refusal);
+        stop_reaper.store(true, std::sync::atomic::Ordering::Release);
+        reaper.join().unwrap();
+        assert!(
+            matches!(result, Observed::Verified(..) | Observed::Absent(_)),
+            "round={round} result={result:?} refusal={refusal:?}"
+        );
+    }
+}
