@@ -60,7 +60,9 @@
 # Focused Rust test runs keep Cargo.lock read-only: evidence collection must
 # not rewrite a source-linked consumer lockfile. Pass the usual scope and
 # filter, for example `effigy test:focused -p effigy-deps --lib -E 'test(x)'`.
-"test:focused" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run --locked --config-file tests/config/gateway-nextest.toml --user-config-file none {args} --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1800000 }] }
+# A `package()` filter needs `-p` for each package it names (or `--workspace`):
+# focused-package-scope.sh refuses an unscoped one before anything builds (#1306).
+"test:focused" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/focused-package-scope.sh sh scripts/focused-executable.sh sh scripts/oxide-selector.sh nextest run --locked --config-file tests/config/gateway-nextest.toml --user-config-file none {args} --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1800000 }] }
 # Strict feature compile/lint for the real CLI bundle deadline discriminator.
 "lint:bundle:deadline-proof" = { visibility = "internal", group = "Maintenance", description = "Compile and strictly lint the test-only CLI sentinel boundary and its owned deadline proof.", run = [{ run = "sh scripts/oxide-selector.sh clippy -p effigy --all-targets --features fault-injection -- -D warnings", timeout_ms = 900000 }] }
 # Focused repros retain the owning durable-journal budget (600s per test).
