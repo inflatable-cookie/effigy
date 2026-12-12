@@ -1106,16 +1106,6 @@ pub fn export_lock_wait_env(options: &GlobalCliOptions) {
     global_json::export_lock_wait_env(options)
 }
 
-/// Exports an explicit `--platform` for nested Effigy invocations.
-pub fn export_platform_env(options: &GlobalCliOptions) {
-    global_json::export_platform_env(options)
-}
-
-/// Exports one platform value for nested Effigy invocations.
-pub fn export_platform_value(platform: &str) {
-    global_json::export_platform_value(platform)
-}
-
 /// Fills an absent `--platform` from the environment an enclosing Effigy
 /// invocation exported; see `global_json::apply_inherited_platform_env`.
 pub fn apply_inherited_platform_env(

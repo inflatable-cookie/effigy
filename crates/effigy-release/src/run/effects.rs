@@ -225,6 +225,7 @@ pub struct GitEffects {
     pub repo_root: PathBuf,
     pub remote: String,
     pub task_runner: TaskRunner,
+    platform: Option<String>,
     executable: Result<Executable, String>,
     #[cfg(test)]
     pub(super) trace_settlement: bool,
@@ -249,6 +250,7 @@ impl GitEffects {
             repo_root: repo_root.to_path_buf(),
             remote: "origin".to_owned(),
             task_runner: TaskRunner::CurrentBinary,
+            platform: None,
             executable: Executable::current().map_err(|error| error.to_string()),
             #[cfg(test)]
             trace_settlement: false,
@@ -259,6 +261,12 @@ impl GitEffects {
             #[cfg(test)]
             diagnostic_checkpoint: "unspecified",
         }
+    }
+
+    /// Carry an explicit platform to release stage subprocesses.
+    pub fn with_platform(mut self, platform: Option<&str>) -> Self {
+        self.platform = platform.map(str::to_owned);
+        self
     }
 
     /// Embedders supply an executable implementing the kernel helper entries.
@@ -363,6 +371,9 @@ impl GitEffects {
             })
             .map(|(key, value)| (key, EnvValue::Plain(value)))
             .collect::<BTreeMap<_, _>>();
+        if let Some(platform) = &self.platform {
+            env.insert("EFFIGY_PLATFORM".into(), EnvValue::Plain(platform.into()));
+        }
         env.extend(
             extra
                 .iter()

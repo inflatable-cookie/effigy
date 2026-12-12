@@ -121,20 +121,6 @@ pub fn export_lock_wait_env(options: &GlobalCliOptions) {
     }
 }
 
-/// Exports an explicit `--platform` for nested Effigy invocations, like
-/// [`export_lock_wait_env`] exports the lock wait. Only an explicit flag
-/// (or an already-inherited value) writes the variable.
-pub fn export_platform_env(options: &GlobalCliOptions) {
-    if let Some(platform) = options.task_platform.as_ref() {
-        export_platform_value(platform);
-    }
-}
-
-/// Exports one platform value for nested Effigy invocations.
-pub fn export_platform_value(platform: &str) {
-    std::env::set_var(PLATFORM_ENV, platform);
-}
-
 /// Fills `options.task_platform` from [`PLATFORM_ENV`] when the invocation
 /// named no `--platform` itself and its command form accepts one (`eligible`:
 /// a task or a release command). An explicit flag always wins. The variable
@@ -144,11 +130,23 @@ pub fn apply_inherited_platform_env(
     options: &mut GlobalCliOptions,
     eligible: bool,
 ) -> Result<(), CliParseError> {
+    apply_inherited_platform(
+        options,
+        eligible,
+        std::env::var(PLATFORM_ENV).ok().as_deref(),
+    )
+}
+
+fn apply_inherited_platform(
+    options: &mut GlobalCliOptions,
+    eligible: bool,
+    inherited: Option<&str>,
+) -> Result<(), CliParseError> {
     if !eligible || options.task_platform.is_some() {
         return Ok(());
     }
-    let inherited = match std::env::var(PLATFORM_ENV) {
-        Ok(value) if !value.trim().is_empty() => value,
+    let inherited = match inherited {
+        Some(value) if !value.trim().is_empty() => value,
         _ => return Ok(()),
     };
     options.task_platform = Some(parse_platform(inherited.trim())?);
@@ -644,9 +642,8 @@ mod platform_tests {
 
     #[test]
     fn an_inherited_platform_env_fills_only_an_absent_flag_on_eligible_forms() {
-        std::env::set_var(PLATFORM_ENV, "local");
         let mut inherited = GlobalCliOptions::default();
-        apply_inherited_platform_env(&mut inherited, true).expect("inherit");
+        apply_inherited_platform(&mut inherited, true, Some("local")).expect("inherit");
         assert_eq!(inherited.task_platform.as_deref(), Some("local"));
 
         // An explicit flag on this invocation wins over the inherited value.
@@ -654,13 +651,12 @@ mod platform_tests {
             task_platform: Some("linux-any".to_owned()),
             ..GlobalCliOptions::default()
         };
-        apply_inherited_platform_env(&mut flagged, true).expect("flag wins");
+        apply_inherited_platform(&mut flagged, true, Some("local")).expect("flag wins");
         assert_eq!(flagged.task_platform.as_deref(), Some("linux-any"));
 
         // A form that refuses `--platform` never sees the inherited value.
         let mut ineligible = GlobalCliOptions::default();
-        apply_inherited_platform_env(&mut ineligible, false).expect("ineligible");
+        apply_inherited_platform(&mut ineligible, false, Some("local")).expect("ineligible");
         assert_eq!(ineligible.task_platform, None);
-        std::env::remove_var(PLATFORM_ENV);
     }
 }

@@ -612,6 +612,10 @@ fn gate_head_commit(root: &Path) -> Option<String> {
 /// engine reports the facts; the plane decides how they look, which is why
 /// `--json` and piped output stay silent.
 pub trait GateObserver {
+    /// Platform inherited by gate subprocesses, if explicitly selected.
+    fn gate_platform(&self) -> Option<&str> {
+        None
+    }
     /// A gate is about to run.
     fn gate_started(&mut self, position: usize, total: usize, gate: &ResolvedGate) {
         let _ = (position, total, gate);
@@ -695,7 +699,7 @@ fn run_release_gates_observed(
     for (index, gate) in gates.iter().enumerate() {
         let position = index + 1;
         observer.gate_started(position, gates.len(), gate);
-        let result = run_release_gate(root, gate, commit);
+        let result = run_release_gate_with_platform(root, gate, commit, observer.gate_platform());
         observer.gate_finished(position, gates.len(), &result);
         let passed = result.passed;
         results.push(result);
@@ -734,11 +738,23 @@ pub fn collect_release_gate_run(
 }
 
 pub fn run_release_gate(root: &Path, gate: &ResolvedGate, commit: Option<&str>) -> GateResult {
+    run_release_gate_with_platform(root, gate, commit, None)
+}
+
+fn run_release_gate_with_platform(
+    root: &Path,
+    gate: &ResolvedGate,
+    commit: Option<&str>,
+    platform: Option<&str>,
+) -> GateResult {
     let shell = gate_reports::resolved_shell();
     let started_at = gate_reports::capture_started_at();
     let started = Instant::now();
     let mut command = ProcessCommand::new(&shell);
     command.arg("-lc").arg(&gate.command).current_dir(root);
+    if let Some(platform) = platform {
+        command.env("EFFIGY_PLATFORM", platform);
+    }
     if let Some(commit) = commit {
         command.env(RELEASE_GATE_COMMIT_ENV, commit);
     } else {

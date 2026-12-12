@@ -608,6 +608,12 @@ pub(in crate::runner) fn environment(
             .filter(|(key, _)| key != "EFFIGY_CUSTODY_NONCE" && key != "EFFIGY_PROBE_NONCE")
             .map(|(key, value)| (key, EnvValue::Plain(value)))
             .collect();
+    if let Some(platform) = super::spawn_env::explicit_platform_arg() {
+        env.insert(
+            OsString::from(effigy_cli::PLATFORM_ENV),
+            EnvValue::Plain(platform.into()),
+        );
+    }
     // A child of an admitted run never queues for admission again.
     if let Some(marker) = super::admission::child_marker() {
         env.insert(

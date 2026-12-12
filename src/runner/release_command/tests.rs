@@ -523,6 +523,7 @@ fn a_release_run_step_names_the_stage_the_gate_and_the_next_stage() {
         root: root.clone(),
         progress: progress.clone(),
         gate: None,
+        platform: None,
     };
 
     observer.stage("certify");
@@ -602,7 +603,7 @@ fn standalone_release_gates_run_every_gate_on_a_multi_identity_release() {
         evidence: Vec::new(),
         warnings: Vec::new(),
     };
-    let run = run_standalone_release_gates(&resolved).expect("gates run");
+    let run = run_standalone_release_gates(&resolved, None).expect("gates run");
 
     assert!(run.passed, "blockers: {:?}", run.blockers);
     assert!(run.blockers.is_empty());
@@ -639,7 +640,7 @@ fn standalone_release_gates_report_a_failed_gate_on_a_multi_identity_release() {
         evidence: Vec::new(),
         warnings: Vec::new(),
     };
-    let run = run_standalone_release_gates(&resolved).expect("gate run reports");
+    let run = run_standalone_release_gates(&resolved, None).expect("gate run reports");
 
     assert!(!run.passed);
     assert!(
@@ -675,8 +676,8 @@ fn standalone_release_gates_refuse_a_broken_gate_declaration() {
         evidence: Vec::new(),
         warnings: Vec::new(),
     };
-    let error =
-        run_standalone_release_gates(&resolved).expect_err("broken gate declaration is refused");
+    let error = run_standalone_release_gates(&resolved, None)
+        .expect_err("broken gate declaration is refused");
     let message = error.to_string();
     assert!(
         message.contains("release.gates.bad sets both `command` and `task`"),

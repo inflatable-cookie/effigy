@@ -133,15 +133,21 @@ pub(in crate::runner) fn nested_capture() -> bool {
 }
 
 pub(in crate::runner) fn spawn_plain_env() -> BTreeMap<String, String> {
-    entries()
-        .into_iter()
-        .filter_map(|(key, value)| match value {
-            EnvOverride::Plain(value) | EnvOverride::Template { local: value, .. } => {
-                Some((key, value))
-            }
-            _ => None,
-        })
-        .collect()
+    let mut env = BTreeMap::new();
+    if let Some(platform) = explicit_platform_arg() {
+        env.insert(effigy_cli::PLATFORM_ENV.to_owned(), platform);
+    }
+    env.extend(
+        entries()
+            .into_iter()
+            .filter_map(|(key, value)| match value {
+                EnvOverride::Plain(value) | EnvOverride::Template { local: value, .. } => {
+                    Some((key, value))
+                }
+                _ => None,
+            }),
+    );
+    env
 }
 
 pub(in crate::runner) fn remaining() -> Option<Duration> {
@@ -194,6 +200,9 @@ pub(in crate::runner) fn apply_platform(command: &mut std::process::Command) {
     if platform_override().is_some() {
         command.env_remove("OXIDE_PLATFORM");
     }
+    if let Some(platform) = explicit_platform_arg() {
+        command.env(effigy_cli::PLATFORM_ENV, platform);
+    }
 }
 
 #[cfg(test)]
@@ -226,6 +235,12 @@ mod tests {
         let local = SpawnScope::platform_with_explicit(None, true);
         assert_eq!(explicit_platform(), Some(None));
         assert_eq!(explicit_platform_arg().as_deref(), Some("local"));
+        assert_eq!(
+            spawn_plain_env()
+                .get(effigy_cli::PLATFORM_ENV)
+                .map(String::as_str),
+            Some("local")
+        );
         let step = SpawnScope::enter(&BTreeMap::new(), None, &[], false, None);
         assert_eq!(
             explicit_platform(),

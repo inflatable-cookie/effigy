@@ -3513,6 +3513,37 @@ fn a_complete_run_with_pending_settlement_keeps_its_complete_receipt() {
 }
 
 #[test]
+fn release_stage_child_receives_explicit_platform() {
+    let fixture = fixture("stage-platform");
+    single_identity_project(&fixture);
+    let session = ReleaseSession::open(&fixture.home, &fixture.root).unwrap();
+    let mut run = session
+        .begin(new_run_id().unwrap(), &mut ReportsOnly)
+        .unwrap();
+    let effects =
+        GitEffects::with_executable(&fixture.root, custody_fixture()).with_platform(Some("local"));
+    let output = effects
+        .execute_with_cleanup_budget(
+            &mut run,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf %s \"$EFFIGY_PLATFORM\"".into(),
+            ],
+            &fixture.root,
+            &BTreeMap::new(),
+            "platform fixture child",
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"local");
+    run.finish(WorkloadOutcome::Succeeded).unwrap();
+    run.settle(&session.cleanup().unwrap(), &mut ReportsOnly)
+        .unwrap();
+}
+
+#[test]
 fn process_cleanup_budget_starts_after_child_exit() {
     let fixture = fixture("process-cleanup-budget");
     single_identity_project(&fixture);

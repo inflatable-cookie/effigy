@@ -120,7 +120,12 @@ pub(super) fn run_command_with_cwd(cmd: Command, cwd: &Path) -> Result<String, R
             super::super::bootstrap_command::run_bootstrap_with_cwd(args, cwd.to_path_buf())
         }
         Command::Uninstall(args) => run_uninstall(args),
-        Command::Release(args) => run_release(args),
+        Command::Release(args) => {
+            let platform = args.task_platform.clone();
+            crate::runner::execute::api::with_explicit_platform(platform.as_deref(), || {
+                run_release(args)
+            })
+        }
         Command::Doctor(args) => {
             let ports = RunnerDoctorPorts::new();
             effigy_doctor::run_doctor(args, &ports).map_err(RunnerError::from)

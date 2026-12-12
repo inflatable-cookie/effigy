@@ -22,6 +22,7 @@ pub(super) const NEXT_GATE_OR_STAGE: &str = "the next gate or stage";
 pub(super) fn collect_release_status(
     resolved: &ResolvedTarget,
     check_gates: bool,
+    platform: Option<&str>,
 ) -> Result<ReleaseStatus, RunnerError> {
     // Status resolves the pipeline instead of the shorthand context, so a
     // release with no `semver` identity (contract 054 §4.3) still reports.
@@ -42,7 +43,7 @@ pub(super) fn collect_release_status(
         emit_release_progress_line("checking release gates for status");
     }
     let gate_report = if check_gates {
-        run_release_gates(&resolved.resolved_root, &plan.gates, true)
+        run_release_gates(&resolved.resolved_root, &plan.gates, true, platform)
     } else {
         GateExecutionReport::empty()
     };
@@ -69,6 +70,7 @@ pub(super) fn release_run_action(
     action: ReleaseAction,
     to: Option<ReleaseStage>,
     version_override: Option<semver::Version>,
+    platform: Option<&str>,
 ) -> Result<ReleaseRunOutcome, RunnerError> {
     let home = release_home_via_release()?;
     let progress = ProgressSource::new(
@@ -83,11 +85,12 @@ pub(super) fn release_run_action(
         to,
         version_override,
     };
-    let mut effects = GitEffects::new(&resolved.resolved_root);
+    let mut effects = GitEffects::new(&resolved.resolved_root).with_platform(platform);
     let mut observer = ReleaseRunSteps {
         root: step.clone(),
         progress,
         gate: None,
+        platform: platform.map(str::to_owned),
     };
     let result = run_release_with_observer(&request, &mut effects, &mut observer);
     let outcome = match result {
@@ -116,6 +119,7 @@ pub(super) struct ReleaseRunSteps {
     pub(super) root: Step,
     pub(super) progress: ProgressSource,
     pub(super) gate: Option<Step>,
+    pub(super) platform: Option<String>,
 }
 
 impl Drop for ReleaseRunSteps {
@@ -127,6 +131,9 @@ impl Drop for ReleaseRunSteps {
 }
 
 impl GateObserver for ReleaseRunSteps {
+    fn gate_platform(&self) -> Option<&str> {
+        self.platform.as_deref()
+    }
     fn gate_started(&mut self, position: usize, total: usize, gate: &ResolvedGate) {
         if let Some(previous) = self.gate.take() {
             previous.finish_clear();
@@ -227,6 +234,7 @@ pub(super) fn release_receipt(
 
 pub(super) fn run_standalone_release_gates(
     resolved: &ResolvedTarget,
+    platform: Option<&str>,
 ) -> Result<ReleaseGateRun, RunnerError> {
     // A standalone gate run executes commands only: it resolves no version and
     // runs no pipeline stage, so gates load without the single-identity
@@ -239,7 +247,7 @@ pub(super) fn run_standalone_release_gates(
     if !gates.is_empty() {
         emit_release_progress_line("running standalone release gates");
     }
-    let report = run_release_gates(&resolved.resolved_root, &gates, true);
+    let report = run_release_gates(&resolved.resolved_root, &gates, true, platform);
     Ok(collect_release_gate_run(
         resolved.resolved_root.clone(),
         gates,
@@ -266,8 +274,16 @@ fn emit_release_gate_inventory(gates: &[ResolvedGate]) {
     }
 }
 
-fn run_release_gates(root: &Path, gates: &[ResolvedGate], fail_fast: bool) -> GateExecutionReport {
-    let mut observer = ReleaseGateSteps::default();
+fn run_release_gates(
+    root: &Path,
+    gates: &[ResolvedGate],
+    fail_fast: bool,
+    platform: Option<&str>,
+) -> GateExecutionReport {
+    let mut observer = ReleaseGateSteps {
+        platform: platform.map(str::to_owned),
+        running: None,
+    };
     // A one-off gate run has no release Run record, so the gates it checks
     // gate the work tree's HEAD (contract 054 §3).
     let commit = git_head_sha(root).ok();
@@ -280,6 +296,7 @@ fn run_release_gates(root: &Path, gates: &[ResolvedGate], fail_fast: bool) -> Ga
 #[derive(Default)]
 struct ReleaseGateSteps {
     running: Option<Step>,
+    platform: Option<String>,
 }
 
 impl ReleaseGateSteps {
@@ -297,6 +314,9 @@ impl Drop for ReleaseGateSteps {
 }
 
 impl GateObserver for ReleaseGateSteps {
+    fn gate_platform(&self) -> Option<&str> {
+        self.platform.as_deref()
+    }
     fn gate_started(&mut self, position: usize, total: usize, gate: &ResolvedGate) {
         self.clear();
         self.running = Some(live_step(gate_progress(position, total, gate)));

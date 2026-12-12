@@ -15,6 +15,22 @@ use super::planning::{
 };
 use crate::runner::error::RunnerError;
 
+/// Carry a release invocation's explicit platform across its execution boundary.
+pub(in crate::runner) fn with_explicit_platform<T>(
+    platform: Option<&str>,
+    run: impl FnOnce() -> T,
+) -> T {
+    let _scope = platform.map(|platform| {
+        let parsed = effigy_manifest::ManifestTaskPlatform::parse(platform)
+            .expect("CLI platform was validated");
+        crate::runner::task_engine::SpawnScope::platform_with_explicit(
+            (!parsed.is_local()).then(|| parsed.to_string()),
+            true,
+        )
+    });
+    run()
+}
+
 pub(in crate::runner) fn run_manifest_task_request(
     request: TaskExecutionRequest,
 ) -> Result<String, RunnerError> {
