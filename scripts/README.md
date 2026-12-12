@@ -47,6 +47,9 @@ pool instead of `target/`, so the bulk of the writes stay off the internal SSD
 - `oxide-selector.sh` — Cargo-to-Oxide routing for Effigy selectors
 - `focused-executable.sh` — supplies `EFFIGY_EXECUTABLE` for `test:focused`, so
   a test that nests an Effigy invocation re-execs this checkout's CLI
+- `focused-package-scope.sh` — first in the `test:focused` chain: refuses an
+  unscoped `package()` filter (it needs `-p` per package, or `--workspace`)
+  before anything builds, since an unscoped run would skip those tests
 - `check-release-ci.sh` — hosted CI status helper for release proof lanes
 
 Bundle- and provider-owned scripts live under `external/` and crate fixtures;

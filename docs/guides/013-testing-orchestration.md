@@ -284,6 +284,26 @@ passes `--locked`:
 effigy test:focused -p effigy-deps --lib -E 'test(cargo_unlink::tests::)'
 ```
 
+## Package Scope In Focused Runs
+
+An unscoped `effigy test:focused` builds only this workspace's default members
+(the root package and `crates/effigy-kernel`). A filterset that names another
+package, such as `package(effigy-containers)`, would then select nothing from
+that package, and a union with a root test still passes. Scope every package
+the filter names with its own `-p`:
+
+```sh
+effigy test:focused -p effigy-containers --lib -E 'package(effigy-containers) & test(signal_terminated)'
+effigy test:focused -p effigy -p effigy-containers --lib -E 'package(effigy) | package(effigy-containers)'
+```
+
+An unscoped `package()` filter is refused before anything builds, and the
+refusal names the `-p` it needs. The root package needs `-p effigy` too. Use
+`--workspace` to build every member instead; a regex `package(/…/)` needs it,
+because the wrapper cannot tell which members it matches. Filters made only of
+`test()` terms or name words run unchanged. The wrapper is
+`scripts/focused-package-scope.sh`.
+
 ## Selector truth
 
 A selector that runs a test runner must fail when it runs nothing. Every
