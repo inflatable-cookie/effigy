@@ -117,8 +117,10 @@ jobs:
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+
+      # rustup selects the checkout's rust-toolchain.toml, as Cargo does.
+      - name: Install target for pinned toolchain
+        run: rustup target add ${{ matrix.target }}
 
       - name: Install cross-compilation toolchain
         if: matrix.cross

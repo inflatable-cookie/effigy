@@ -97,7 +97,9 @@ without exactly one green `workflow_dispatch` run of each of `ci.yml` and
 `ci-macos.yml` for that commit cannot publish. The workflow does not re-run
 the test suites `release:ci-evidence` already proved on that commit. The
 `x86_64-apple-darwin` binary cross-compiles on the ARM `macos-15` runner and
-smoke-tests under Rosetta 2; the `Create GitHub Release` job extracts release
+smoke-tests under Rosetta 2. Each build installs its matrix target using rustup
+after checkout, so it is added to the toolchain selected by `rust-toolchain.toml`.
+The `Create GitHub Release` job extracts release
 notes with the downloaded `effigy-x86_64-unknown-linux-gnu` artifact instead
 of rebuilding Effigy from source.
 
