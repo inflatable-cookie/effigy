@@ -385,6 +385,69 @@ fn secrets_init_if_missing_refuses_a_corrupt_existing_vault() {
     );
 }
 
+/// The process state a `[secrets.vault].generate` hook runs in: the reentrancy
+/// flag is set and no passphrase is available.
+fn generation_hook_env() -> EnvGuard {
+    let guard = EnvGuard::set_many(&[
+        (
+            "EFFIGY_INTERNAL_TASK_SECRET_GENERATION_ACTIVE",
+            Some("1".to_owned()),
+        ),
+        ("EFFIGY_TEST_SECRETS_PASSPHRASE", None),
+        ("EFFIGY_INTERNAL_SECRET_PASSPHRASE", None),
+        ("EFFIGY_SECRET_PASSPHRASE", None),
+    ]);
+    crate::runner::secret_session::forget_session_passphrase_for_tests();
+    guard
+}
+
+/// A generate hook that reruns `secrets init --if-missing` gets the same
+/// no-op contract as any other caller, not the bare-init shortcut.
+#[test]
+fn secrets_init_if_missing_in_a_generation_hook_is_a_no_op_for_a_valid_vault() {
+    let root = temp_workspace("secrets-init-if-missing-hook-noop");
+    write_root_manifest(&root, declared_secrets_manifest());
+    let vault_path = root.join(".effigy/secrets/local.vault");
+    {
+        let _env = secret_test_env("vault-passphrase", None);
+        run_secrets_init(&root, false, false).expect("the first init creates the vault");
+    }
+    let _env = generation_hook_env();
+    let before = fs::read(&vault_path).expect("read the vault before the rerun");
+
+    let json = run_secrets_init(&root, true, true).expect("the hook rerun should be a no-op");
+    let parsed = parse_json_output_with_schema_version(&json, "effigy.secrets.v1", 1);
+    assert_eq!(parsed["action"].as_str(), Some("init"));
+    assert_eq!(parsed["changed"].as_bool(), Some(false));
+    assert_eq!(
+        parsed["summary"].as_str(),
+        Some("vault already initialized")
+    );
+    assert_eq!(
+        fs::read(&vault_path).expect("read the vault after the rerun"),
+        before
+    );
+}
+
+/// The hook path keeps the fail-closed rule too: a broken vault is never
+/// reported as initialized just because the reentrancy flag is set.
+#[test]
+fn secrets_init_if_missing_in_a_generation_hook_still_refuses_a_corrupt_vault() {
+    let root = temp_workspace("secrets-init-if-missing-hook-corrupt");
+    write_root_manifest(&root, declared_secrets_manifest());
+    let vault_path = root.join(".effigy/secrets/local.vault");
+    fs::create_dir_all(vault_path.parent().expect("vault parent")).expect("mkdir vault dir");
+    fs::write(&vault_path, "{ not a vault").expect("write corrupt vault");
+    let _env = generation_hook_env();
+
+    let error = run_secrets_init(&root, true, false).expect_err("a corrupt vault must fail closed");
+    assert!(error.contains("is not valid"), "{error}");
+    assert_eq!(
+        fs::read_to_string(&vault_path).expect("read the corrupt vault"),
+        "{ not a vault"
+    );
+}
+
 #[test]
 fn secrets_import_creates_vault_from_dot_env_and_normalizes_keys() {
     let root = temp_workspace("secrets-import-create");

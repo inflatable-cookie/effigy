@@ -201,17 +201,11 @@ fn run_secrets_init(
 ) -> Result<String, RunnerError> {
     let vault_path = resolve_vault_path(repo_root, secrets)?;
     if vault_path.exists() {
-        if std::env::var_os(TASK_SECRET_GENERATION_ACTIVE_ENV).is_some() {
-            return render_mutation_result(
-                repo_root,
-                secrets,
-                "init",
-                None,
-                &vault_path,
-                output_json,
-                "vault already exists",
-            );
-        }
+        // `--if-missing` answers first, so a generate hook that reruns
+        // `secrets init --if-missing` gets the same no-op contract as any
+        // other caller and a broken vault still fails instead of reading as
+        // initialized. The generation shortcut below stays for bare init,
+        // where the hook is re-entering the init that just wrote the vault.
         if if_missing {
             // A rerunnable bootstrap step is a no-op only when what it found
             // is a vault Effigy can read. A corrupt, unreadable or invalid
@@ -225,6 +219,17 @@ fn run_secrets_init(
                 &vault_path,
                 output_json,
                 "vault already initialized",
+            );
+        }
+        if std::env::var_os(TASK_SECRET_GENERATION_ACTIVE_ENV).is_some() {
+            return render_mutation_result(
+                repo_root,
+                secrets,
+                "init",
+                None,
+                &vault_path,
+                output_json,
+                "vault already exists",
             );
         }
         return Err(RunnerError::task_invocation(format!(
