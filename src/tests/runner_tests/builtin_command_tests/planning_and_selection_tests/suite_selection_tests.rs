@@ -757,11 +757,11 @@ fn quoted_arg_after<'a>(command: &'a str, marker: &str) -> Option<&'a str> {
     Some(&command[start..start + end])
 }
 
-fn nested_selector_before_repo(command: &str) -> Option<&str> {
-    let before = command.rsplit_once(" --repo ")?.0;
-    let end = before.rfind('\'')?;
-    let start = before[..end].rfind('\'')?;
-    Some(&before[start + 1..end])
+fn nested_selector_after_repo(command: &str) -> Option<&str> {
+    let after_repo = command.split_once(" --repo '")?.1;
+    let selector_start = after_repo.find("' '")? + 3;
+    let selector_end = after_repo[selector_start..].find('\'')? + selector_start;
+    Some(&after_repo[selector_start..selector_end])
 }
 
 fn assert_nested_invocation_container_default(command: &str, expected_default: &str) {
@@ -771,13 +771,16 @@ fn assert_nested_invocation_container_default(command: &str, expected_default: &
     let repo = quoted_arg_after(command, "--repo '")
         .expect("nested command should pin the originating repository")
         .to_owned();
-    let selector = nested_selector_before_repo(command)
-        .expect("nested command should keep the child task selector")
+    let selector = nested_selector_after_repo(command)
+        .expect("nested command should keep the child task selector after --repo")
         .to_owned();
     let task = TaskInvocation {
-        options: None,
+        options: Some(effigy_cli::GlobalCliOptions {
+            repo_override: Some(PathBuf::from(repo.clone())),
+            ..Default::default()
+        }),
         name: selector,
-        args: vec!["--repo".to_owned(), repo.clone()],
+        args: Vec::new(),
     };
     let preflight = crate::runner::execute::api::build_execution_preflight(&task, cwd.clone())
         .expect("nested invocation should rediscover catalogs");
