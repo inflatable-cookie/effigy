@@ -114,6 +114,8 @@ pub fn reconcile_observing(
 /// that already holds `Gate(Env)`: the spawned group belongs to that owner, and
 /// a second admitted run would wait on the gate this one holds. Every other
 /// apply keeps [`reconcile`] and never sees the owner.
+/// When live holders prevent the apply, `reuse` checks the running generation
+/// under the same gate before the caller can attach to it.
 pub fn reconcile_owned(
     ctx: &EnvContext<'_>,
     env: &EnvRef,
@@ -123,8 +125,9 @@ pub fn reconcile_owned(
         &effigy_kernel::ctx::EffectContext,
         Instant,
     ) -> Result<(), BackendError>,
+    reuse: impl FnOnce() -> Result<(), BackendError>,
 ) -> Result<BringUp, EnvError> {
-    reconcile_observing_owned(ctx, env, request, apply, |run| run.holders())
+    reconcile_observing_owned(ctx, env, request, apply, reuse, |run| run.holders())
 }
 
 /// [`reconcile_owned`] with the holder observation supplied, exactly as
@@ -138,6 +141,7 @@ pub fn reconcile_observing_owned(
         &effigy_kernel::ctx::EffectContext,
         Instant,
     ) -> Result<(), BackendError>,
+    reuse: impl FnOnce() -> Result<(), BackendError>,
     observe_holders: impl FnOnce(&EnvRun<'_>) -> Observed<Vec<Holder>>,
 ) -> Result<BringUp, EnvError> {
     let mut run = EnvRun::begin(
@@ -146,7 +150,7 @@ pub fn reconcile_observing_owned(
         Operation::Up,
         Wait::Until(Instant::now() + GATE_WAIT),
     )?;
-    let result = reconcile_in_owned(&mut run, request, None, apply, observe_holders);
+    let result = reconcile_in_owned(&mut run, request, None, apply, reuse, observe_holders);
     let ok = result.is_ok();
     run.finish(ok)?;
     result
@@ -162,7 +166,14 @@ pub(super) fn reconcile_in(
     apply: impl FnOnce() -> Result<(), BackendError>,
     observe_holders: impl FnOnce(&EnvRun<'_>) -> Observed<Vec<Holder>>,
 ) -> Result<BringUp, EnvError> {
-    reconcile_in_owned(run, request, sealed, |_, _, _| apply(), observe_holders)
+    reconcile_in_owned(
+        run,
+        request,
+        sealed,
+        |_, _, _| apply(),
+        || Ok(()),
+        observe_holders,
+    )
 }
 
 pub(super) fn reconcile_in_owned(
@@ -177,6 +188,7 @@ pub(super) fn reconcile_in_owned(
         &effigy_kernel::ctx::EffectContext,
         Instant,
     ) -> Result<(), BackendError>,
+    reuse: impl FnOnce() -> Result<(), BackendError>,
     observe_holders: impl FnOnce(&EnvRun<'_>) -> Observed<Vec<Holder>>,
 ) -> Result<BringUp, EnvError> {
     if let Some(closure) = request.render {
@@ -213,6 +225,7 @@ pub(super) fn reconcile_in_owned(
     };
     let holders = live_holders(observed);
     if !holders.is_empty() {
+        reuse().map_err(EnvError::Backend)?;
         return Ok(BringUp {
             applied: Applied::HeldByRuns(holders),
             creation: None,

@@ -316,7 +316,25 @@ Injection rules:
   local bring-ups as described in Unlock Policy. Other task-secret access keeps
   its existing `dev` session rules; the key is never handed to another task's
   children
-- a declared container key that is not delivered is reported once, naming the
+- a key may declare `container_environments` alongside a `containers` target.
+  The allowlist is nonempty and contains distinct exact names of effective
+  `[containers.<name>]` declarations after includes, overlays and bundle inputs
+  are composed. A `required` override preserves the inherited allowlist.
+  Array extension cannot append to this field. Omission allows all environments,
+  including inline workspace containers, which have no named identity
+- container activation filters eligible keys before vault path discovery,
+  unlock, required handling and warnings. The selected environment owns the
+  decision even when it borrows `data_from` another environment. Compose project
+  and service names have no effect. The rule is per environment and leaves the
+  other secret targets independent
+- explicit and task-initiated applies use the same filter for Compose env
+  and runtime-file delivery. Changed Compose delivery is reconciled before
+  reuse. A live holder that prevents a needed recreation causes a refusal.
+  When either Effigy runtime file can still expose an excluded key, or its
+  contents cannot be verified, activation refuses with cleanup guidance and
+  preserves the files for the operator. Generated runtime files are checked
+  before Compose applies, even when switching away from runtime-file delivery
+- a declared eligible container key that is not delivered is reported once, naming the
   key, the reason and the fix, and recorded under `warnings` in the bring-up's
   JSON envelope; required keys still fail the bring-up, and no bring-up writes
   an empty runtime secret file

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,7 @@ use effigy_env::secret::SecretString;
 use effigy_kernel::root::StateRoot;
 use effigy_manifest::{
     ManifestContainerSecretDelivery, ManifestSecretKeyConfig, ManifestSecretTarget,
-    ManifestSecretsBackend,
+    ManifestSecretsBackend, ManifestSecretsConfig,
 };
 
 use crate::runner::error::RunnerError;
@@ -26,6 +27,8 @@ pub(in crate::runner) struct ResolvedContainerSecretRuntime {
     /// key, why it was not delivered, and what to do about it. A bring-up that
     /// delivers nothing this way never writes an empty runtime file silently.
     pub warnings: Vec<String>,
+    /// Runtime names this environment must no longer receive or reuse.
+    pub excluded_env: BTreeSet<String>,
 }
 
 impl ResolvedContainerSecretRuntime {
@@ -38,6 +41,7 @@ impl ResolvedContainerSecretRuntime {
             delivery,
             env,
             warnings,
+            excluded_env: BTreeSet::new(),
         }
     }
 
@@ -83,13 +87,14 @@ pub(in crate::runner) fn compose_env(
 }
 
 /// Prepare Compose's delivery marker while the environment gate is held.
-/// An absent record predates delivery tracking and must be reconciled if this
-/// run can deliver secrets. Persist only after Compose succeeds.
+/// An absent record predates tracking. Reconcile if this apply can deliver
+/// secrets or needs to establish exclusions. Persist after Compose succeeds.
 pub(in crate::runner) struct ComposeDelivery {
     root: &'static StateRoot,
     name: String,
     fingerprint: String,
     pub recreate: bool,
+    scope_verified: bool,
 }
 
 impl ComposeDelivery {
@@ -98,11 +103,16 @@ impl ComposeDelivery {
         policy: &EffectiveContainerPolicy,
         runtime: &ResolvedContainerSecretRuntime,
     ) -> Result<Option<Self>, RunnerError> {
-        if runtime.delivery != ManifestContainerSecretDelivery::ComposeEnv {
+        if runtime.delivery != ManifestContainerSecretDelivery::ComposeEnv
+            && runtime.excluded_env.is_empty()
+        {
             return Ok(None);
         }
         use sha2::{Digest, Sha256};
         let mut entries = runtime.env.iter().collect::<Vec<_>>();
+        if runtime.delivery != ManifestContainerSecretDelivery::ComposeEnv {
+            entries.clear();
+        }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let fingerprint = if entries.is_empty() {
             "none".to_owned()
@@ -119,6 +129,23 @@ impl ComposeDelivery {
                 .map(|byte| format!("{byte:02x}"))
                 .collect()
         };
+        // A pre-scope marker alone does not prove that the running generation
+        // was applied with these exclusions. Record the filtered scope only
+        // after Compose has reconciled it.
+        let scope_prefix = (!runtime.excluded_env.is_empty()).then(|| {
+            let names = runtime
+                .excluded_env
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            let scope = effigy_core::git_source::sha256_hex(names.as_bytes());
+            format!("scoped-v1 {scope} ")
+        });
+        let fingerprint = match &scope_prefix {
+            Some(prefix) => format!("{prefix}{fingerprint}"),
+            None => fingerprint,
+        };
         let id = Sha256::digest(format!("{}\0{}", policy.profile, policy.project_name).as_bytes());
         let root = crate::runner::task_engine::checkout_effects_root(repo_root)?;
         let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -134,11 +161,21 @@ impl ComposeDelivery {
             }
         };
         let recreate = previous.as_deref().unwrap_or("none") != fingerprint;
+        let scope_verified = scope_prefix.as_ref().is_none_or(|prefix| {
+            previous
+                .as_deref()
+                .and_then(|record| record.strip_prefix(prefix))
+                .is_some_and(|value| {
+                    value == "none"
+                        || (value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                })
+        });
         Ok(Some(Self {
             root,
             name,
             fingerprint,
             recreate,
+            scope_verified,
         }))
     }
 
@@ -156,8 +193,8 @@ impl ComposeDelivery {
     }
 }
 
-/// Resolve the secrets a task's environment apply delivers, reporting keys it
-/// could not deliver instead of failing the task. The resolved runtime is
+/// Resolve the secrets a task's environment apply delivers and report any
+/// undelivered optional keys. The resolved runtime is
 /// returned whole: the activation writes its runtime files once the primary
 /// service is verified, so a stack reused from a bring-up that delivered less
 /// still receives what this session can resolve (effigy#1036).
@@ -166,10 +203,37 @@ pub(in crate::runner) fn resolve_secret_runtime_for_apply(
     policy: &EffectiveContainerPolicy,
 ) -> Result<ResolvedContainerSecretRuntime, RunnerError> {
     let runtime = resolve_container_secret_runtime(repo_root, policy, secrets_required())?;
+    emit_resolution_warnings(&runtime);
+    Ok(runtime)
+}
+
+pub(in crate::runner) fn resolve_secret_runtime_for_reuse(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<Option<ResolvedContainerSecretRuntime>, RunnerError> {
+    let manifest = load_task_manifest(&repo_root.join(TASK_MANIFEST_FILE))?;
+    let secrets = manifest.secrets.as_ref();
+    let needs_scope_check = secrets.is_some_and(|secrets| {
+        secrets
+            .keys
+            .values()
+            .any(|key| key.container_environments.is_some())
+    });
+    let refresh_generated_files = policy.compose_source
+        == effigy_containers::EffectiveComposeSource::Generated
+        && policy.secret_delivery == ManifestContainerSecretDelivery::RuntimeFiles;
+    if !needs_scope_check && !refresh_generated_files {
+        return Ok(None);
+    }
+    let runtime = resolve_secret_runtime(repo_root, policy, secrets, secrets_required())?;
+    emit_resolution_warnings(&runtime);
+    Ok(Some(runtime))
+}
+
+fn emit_resolution_warnings(runtime: &ResolvedContainerSecretRuntime) {
     for warning in &runtime.warnings {
         eprintln!("[warn] {warning}");
     }
-    Ok(runtime)
 }
 
 pub(super) fn secrets_required() -> bool {
@@ -184,19 +248,55 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
     force_unlock: bool,
 ) -> Result<ResolvedContainerSecretRuntime, RunnerError> {
     let manifest = load_task_manifest(&repo_root.join(TASK_MANIFEST_FILE))?;
+    resolve_secret_runtime(repo_root, policy, manifest.secrets.as_ref(), force_unlock)
+}
+
+pub(in crate::runner) fn named_secret_environment(
+    policy: &EffectiveContainerPolicy,
+) -> Option<&str> {
+    // Named environments always use the generated policy, including translated
+    // compose_file declarations. Direct inline workspace policies have only a
+    // synthetic name and cannot match a named allowlist.
+    (policy.compose_source == effigy_containers::EffectiveComposeSource::Generated)
+        .then_some(policy.name.as_str())
+}
+
+fn resolve_secret_runtime(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    secrets: Option<&ManifestSecretsConfig>,
+    force_unlock: bool,
+) -> Result<ResolvedContainerSecretRuntime, RunnerError> {
     let delivery = policy.secret_delivery;
-    let Some(secrets) = manifest.secrets.as_ref() else {
+    let Some(secrets) = secrets else {
         return Ok(ResolvedContainerSecretRuntime::delivered(
             delivery,
             Vec::new(),
             Vec::new(),
         ));
     };
-    let container_keys = secrets
+    let environment = named_secret_environment(policy);
+    let (container_keys, excluded_keys): (Vec<_>, Vec<_>) = secrets
         .keys
         .iter()
         .filter(|(_, key)| key.targets.contains(&ManifestSecretTarget::Containers))
-        .collect::<Vec<_>>();
+        .partition(|(_, key)| key.targets_container(environment));
+    let mut runtime =
+        resolve_container_keys(repo_root, delivery, secrets, container_keys, force_unlock)?;
+    runtime.excluded_env = excluded_keys
+        .into_iter()
+        .map(|(name, _)| effigy_manifest::secret_env_name(name))
+        .collect();
+    Ok(runtime)
+}
+
+fn resolve_container_keys(
+    repo_root: &Path,
+    delivery: ManifestContainerSecretDelivery,
+    secrets: &ManifestSecretsConfig,
+    container_keys: Vec<(&String, &ManifestSecretKeyConfig)>,
+    force_unlock: bool,
+) -> Result<ResolvedContainerSecretRuntime, RunnerError> {
     if container_keys.is_empty() {
         return Ok(ResolvedContainerSecretRuntime::delivered(
             delivery,
@@ -373,12 +473,109 @@ pub(in crate::runner) fn stage_container_secret_runtime(
     policy: &EffectiveContainerPolicy,
     runtime: &ResolvedContainerSecretRuntime,
 ) -> Result<(), RunnerError> {
-    if policy.compose_source != effigy_containers::EffectiveComposeSource::Generated
-        || runtime.delivery != ManifestContainerSecretDelivery::RuntimeFiles
-    {
+    if policy.compose_source != effigy_containers::EffectiveComposeSource::Generated {
+        return Ok(());
+    }
+    if !runtime.excluded_env.is_empty() {
+        verify_generated_runtime_scope(repo_root, policy, runtime)?;
+    }
+    if runtime.delivery != ManifestContainerSecretDelivery::RuntimeFiles {
         return Ok(());
     }
     stage_generated_runtime_files(repo_root, policy, runtime)
+}
+
+/// A live holder prevents Compose recreation. Only reuse a scoped apply if
+/// the recorded Compose delivery proves the exclusions and the staged files
+/// pass the scope check. Changes to other values can wait for a later apply.
+pub(in crate::runner) fn reuse_container_secret_runtime(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    runtime: &ResolvedContainerSecretRuntime,
+) -> Result<(), RunnerError> {
+    if !runtime.excluded_env.is_empty()
+        && ComposeDelivery::prepare(repo_root, policy, runtime)?
+            .is_some_and(|delivery| !delivery.scope_verified)
+    {
+        return Err(RunnerError::task_invocation(format!(
+            "container `{}` is in use and its Compose secret delivery needs reconciliation for the current scope\nnext: finish the tasks using it and retry so Compose can recreate its services",
+            policy.name
+        )));
+    }
+    stage_container_secret_runtime(repo_root, policy, runtime)
+}
+
+fn verify_generated_runtime_scope(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    runtime: &ResolvedContainerSecretRuntime,
+) -> Result<(), RunnerError> {
+    let dir = repo_root.join(".effigy/runtime/secrets").join(&policy.name);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => return Err(stale_runtime_files(policy, &dir.display().to_string())),
+    }
+    let read = |name| match std::fs::symlink_metadata(dir.join(name)) {
+        Ok(meta) if meta.is_file() => std::fs::read_to_string(dir.join(name)).map(Some),
+        Ok(_) => Err(std::io::Error::other("expected a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    let env = read("runtime.env");
+    let json = read("runtime.json");
+    if let (Ok(env), Ok(json)) = (env, json) {
+        if runtime_files_match_scope(env.as_deref(), json.as_deref(), &runtime.excluded_env) {
+            return Ok(());
+        }
+    }
+    Err(stale_runtime_files(policy, &dir.display().to_string()))
+}
+
+fn stale_runtime_files(policy: &EffectiveContainerPolicy, dir: &str) -> RunnerError {
+    RunnerError::task_invocation(format!(
+        "container `{}` cannot safely reuse secret runtime files at `{dir}` under the current scope\nnext: finish tasks using this environment, then stop it and clear its old Effigy `runtime.env` and `runtime.json` files before retrying",
+        policy.name
+    ))
+}
+
+/// Verify both files, including a partially written pair. Match each env
+/// assignment against the JSON value rendered by Effigy, so a multiline
+/// value cannot be mistaken for another assignment. Unknown contents refuse
+/// reuse without touching the files or disclosing any values.
+fn runtime_files_match_scope(
+    env: Option<&str>,
+    json: Option<&str>,
+    excluded: &BTreeSet<String>,
+) -> bool {
+    let Some(json) = json else {
+        return env.is_none_or(str::is_empty);
+    };
+    let Ok(mut entries) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(json)
+    else {
+        return false;
+    };
+    if entries.keys().any(|key| {
+        excluded.contains(key) || key.is_empty() || effigy_manifest::secret_env_name(key) != *key
+    }) {
+        return false;
+    }
+    let Some(mut env) = env else {
+        return true;
+    };
+    while !env.is_empty() {
+        let Some((key, value_and_rest)) = env.split_once('=') else {
+            return false;
+        };
+        let Some(value) = entries.remove(key) else {
+            return false;
+        };
+        let Some(rest) = value_and_rest.strip_prefix(&format!("{}\n", shell_quote(&value))) else {
+            return false;
+        };
+        env = rest;
+    }
+    true
 }
 
 fn stage_generated_runtime_files(
@@ -607,7 +804,9 @@ pub(in crate::runner) fn materialize_container_secret_runtime(
     if policy.compose_source == effigy_containers::EffectiveComposeSource::Generated {
         return Ok(Vec::new());
     }
-    if !writes_runtime_secret_files(runtime) {
+    let writes_files = writes_runtime_secret_files(runtime);
+    let checks_scope = !runtime.excluded_env.is_empty() && policy.secret_runtime_dir.is_some();
+    if !writes_files && !checks_scope {
         return Ok(Vec::new());
     }
     let Some(runtime_dir) = policy.secret_runtime_dir.as_deref() else {
@@ -621,7 +820,17 @@ pub(in crate::runner) fn materialize_container_secret_runtime(
 
     // Read before rewriting: this is what the running service reads, and the
     // difference is what this delivery says out loud, once.
-    let previous = read_primary_service_file(repo_root, policy, &runtime_json_path, binding)?;
+    let previous =
+        read_primary_service_file(repo_root, policy, &runtime_json_path, binding, checks_scope)?;
+    if checks_scope {
+        let env = read_primary_service_file(repo_root, policy, &runtime_env_path, binding, true)?;
+        if !runtime_files_match_scope(env.as_deref(), previous.as_deref(), &runtime.excluded_env) {
+            return Err(stale_runtime_files(policy, runtime_dir));
+        }
+    }
+    if !writes_files {
+        return Ok(Vec::new());
+    }
     let changed = changed_runtime_secret_keys(previous.as_deref(), runtime);
 
     run_primary_service_shell_command(
@@ -683,16 +892,21 @@ pub(in crate::runner) fn materialize_container_secret_runtime(
     ))
 }
 
-/// The runtime file the primary service holds, read without failing when it is
-/// absent: an unreadable file is "nothing delivered yet", which is what a
-/// reused stack that never received this session's keys looks like.
+/// Read an existing file from the verified primary service. A legacy refresh
+/// treats an unreadable file as absent. A scope check requires a verified read.
 fn read_primary_service_file(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     container_path: &str,
     binding: &effigy_containers::exec::VerifiedComposeContainer,
+    strict: bool,
 ) -> Result<Option<String>, RunnerError> {
-    let command = format!("cat {} 2>/dev/null || true", shell_quote(container_path));
+    let path = shell_quote(container_path);
+    let command = if strict {
+        format!("if [ -L {path} ]; then exit 1; elif [ -f {path} ]; then cat {path}; elif [ -e {path} ]; then exit 1; fi")
+    } else {
+        format!("cat {path} 2>/dev/null || true")
+    };
     let plan = effigy_runtime::container_manager::compose_invocation_plan_from_tail_args(
         repo_root,
         policy,
@@ -710,10 +924,31 @@ fn read_primary_service_file(
     .map_err(RunnerError::from)?;
     let output = run_verified_compose_exec_plan(policy, &plan, binding, true, None, None)?;
     if !output.status.success() {
+        if strict {
+            return Err(stale_runtime_files(
+                policy,
+                policy
+                    .secret_runtime_dir
+                    .as_deref()
+                    .unwrap_or(container_path),
+            ));
+        }
         return Ok(None);
     }
-    let document = String::from_utf8_lossy(&output.stdout).into_owned();
-    Ok((!document.trim().is_empty()).then_some(document))
+    if strict {
+        let document = String::from_utf8(output.stdout).map_err(|_| {
+            stale_runtime_files(
+                policy,
+                policy
+                    .secret_runtime_dir
+                    .as_deref()
+                    .unwrap_or(container_path),
+            )
+        })?;
+        return Ok((!document.is_empty()).then_some(document));
+    }
+    let document = String::from_utf8_lossy(&output.stdout);
+    Ok((!document.trim().is_empty()).then(|| document.into_owned()))
 }
 
 /// The declared keys whose value differs from the runtime file this delivery
@@ -923,6 +1158,7 @@ mod tests {
                 .map(|v| vec![("TOKEN".to_owned(), SecretString::new(v.to_owned()))])
                 .unwrap_or_default(),
             warnings: Vec::new(),
+            excluded_env: Default::default(),
         };
         let empty = super::ComposeDelivery::prepare(&root, &policy, &runtime(None))
             .unwrap()
@@ -958,6 +1194,88 @@ mod tests {
     }
 
     #[test]
+    fn a_holder_cannot_reuse_a_previous_compose_delivery_after_exclusion() {
+        let fixture = effigy_test_support::Fixture::workspace("effigy-secret-holder-").unwrap();
+        let root = fixture.path();
+        let mut policy = test_runtime_files_policy();
+        policy.secret_delivery = ManifestContainerSecretDelivery::ComposeEnv;
+        let delivered = ResolvedContainerSecretRuntime::delivered(
+            policy.secret_delivery,
+            vec![("JWT".into(), SecretString::new("synthetic-value".into()))],
+            Vec::new(),
+        );
+        super::ComposeDelivery::prepare(root, &policy, &delivered)
+            .unwrap()
+            .unwrap()
+            .record()
+            .unwrap();
+        let mut excluded = ResolvedContainerSecretRuntime::delivered(
+            policy.secret_delivery,
+            Vec::new(),
+            Vec::new(),
+        );
+        excluded.excluded_env.insert("JWT".into());
+        let error = super::reuse_container_secret_runtime(root, &policy, &excluded)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("finish the tasks using it and retry"),
+            "{error}"
+        );
+
+        let delivery = super::ComposeDelivery::prepare(root, &policy, &excluded)
+            .unwrap()
+            .unwrap();
+        assert!(delivery.recreate);
+        delivery.record().unwrap();
+        super::reuse_container_secret_runtime(root, &policy, &excluded).unwrap();
+
+        excluded.env.push((
+            "LEGACY".into(),
+            SecretString::new("new-optional-value".into()),
+        ));
+        super::reuse_container_secret_runtime(root, &policy, &excluded)
+            .expect("an eligible optional value does not invalidate the scope proof");
+    }
+
+    #[test]
+    fn runtime_scope_verifies_both_files_and_handles_multiline_values() {
+        let excluded = ["JWT".to_owned()].into_iter().collect();
+        let other = [(
+            "OTHER".into(),
+            SecretString::new("one'\nJWT=still inside the value".into()),
+        )];
+        let env = render_runtime_env_file(&other);
+        let json = render_runtime_json_file(&other);
+        assert!(super::runtime_files_match_scope(
+            Some(&env),
+            Some(&json),
+            &excluded
+        ));
+        let stale_env = format!("{env}JWT='old'\n");
+        assert!(!super::runtime_files_match_scope(
+            Some(&stale_env),
+            Some(&json),
+            &excluded
+        ));
+        assert!(!super::runtime_files_match_scope(
+            Some(&stale_env),
+            None,
+            &excluded
+        ));
+        assert!(!super::runtime_files_match_scope(
+            None,
+            Some(r#"{"JWT":"old"}"#),
+            &excluded
+        ));
+        assert!(!super::runtime_files_match_scope(
+            Some("export JWT='old'\n"),
+            Some(r#"{"export JWT":"old"}"#),
+            &excluded
+        ));
+    }
+
+    #[test]
     fn generated_runtime_files_are_private_refreshed_and_removed() {
         use std::os::unix::fs::PermissionsExt;
         let root = temp_repo("staged-runtime");
@@ -966,6 +1284,7 @@ mod tests {
             delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: vec![("TOKEN".to_owned(), SecretString::new(value.to_owned()))],
             warnings: Vec::new(),
+            excluded_env: Default::default(),
         };
         super::stage_container_secret_runtime(&root, &policy, &runtime("first")).expect("stage");
         let dir = root.join(".effigy/runtime/secrets/web");
@@ -1032,6 +1351,7 @@ mod tests {
             delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: vec![("TOKEN".to_owned(), SecretString::new(value.to_owned()))],
             warnings: Vec::new(),
+            excluded_env: Default::default(),
         };
         let dir = root.join(".effigy/runtime/secrets/web");
         let read = |name: &str| fs::read_to_string(dir.join(name)).expect("runtime file");
@@ -1111,6 +1431,7 @@ mod tests {
             delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: vec![("TOKEN".to_owned(), SecretString::new(value.to_owned()))],
             warnings: Vec::new(),
+            excluded_env: Default::default(),
         };
         let dir = root.join(".effigy/runtime/secrets/web");
         let env = dir.join("runtime.env");
@@ -1578,6 +1899,7 @@ catalog = "php-fpm"
                 ),
             ],
             warnings: Vec::new(),
+            excluded_env: Default::default(),
         };
 
         // The service holds the same unchanged value and a stale openai key.
@@ -1647,6 +1969,7 @@ catalog = "php-fpm"
             delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: Vec::new(),
             warnings: Vec::new(),
+            excluded_env: Default::default(),
         };
         assert!(changed_runtime_secret_keys(None, &empty).is_empty());
         assert!(runtime_secret_refresh_warnings(&policy, "/run/effigy/secrets", &[]).is_empty());
@@ -1687,6 +2010,7 @@ catalog = "php-fpm"
                 SecretString::new("mc-session-value".to_owned()),
             )],
             warnings: Vec::new(),
+            excluded_env: Default::default(),
         };
 
         let binding = crate::runner::container_runtime_prep::ensure_primary_service_binding(
@@ -1758,6 +2082,56 @@ catalog = "php-fpm"
                 .exists(),
             "the delivery keeps no state across applies"
         );
+    }
+
+    #[test]
+    fn direct_runtime_file_reuse_checks_the_guest_files_even_with_no_delivery() {
+        let _test = crate::contract_test_support::lock_test();
+        let fixture = RunningServiceFixture::new("direct-narrowed-runtime-files");
+        let policy = fixture.policy();
+        let dir = PathBuf::from(fixture.runtime_dir());
+        fs::write(dir.join("runtime.env"), "JWT='synthetic-value'\n").unwrap();
+        fs::write(dir.join("runtime.json"), r#"{"JWT":"synthetic-value"}"#).unwrap();
+        fs::write(dir.join("unrelated"), "keep").unwrap();
+        let binding = crate::runner::container_runtime_prep::ensure_primary_service_binding(
+            &fixture.repo_root,
+            &policy,
+            None,
+        )
+        .unwrap();
+        let mut runtime = ResolvedContainerSecretRuntime::delivered(
+            policy.secret_delivery,
+            Vec::new(),
+            Vec::new(),
+        );
+        runtime.excluded_env.insert("JWT".into());
+        let error =
+            materialize_container_secret_runtime(&fixture.repo_root, &policy, &runtime, &binding)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains("cannot safely reuse secret runtime files"),
+            "{error}"
+        );
+        assert!(!error.contains("synthetic-value"), "{error}");
+        assert_eq!(
+            fs::read_to_string(dir.join("runtime.env")).unwrap(),
+            "JWT='synthetic-value'\n"
+        );
+        assert_eq!(fs::read_to_string(dir.join("unrelated")).unwrap(), "keep");
+        fs::remove_file(dir.join("runtime.env")).unwrap();
+        fs::remove_file(dir.join("runtime.json")).unwrap();
+        assert!(materialize_container_secret_runtime(
+            &fixture.repo_root,
+            &policy,
+            &runtime,
+            &binding
+        )
+        .unwrap()
+        .is_empty());
+        let root = fixture.repo_root.parent().unwrap().to_path_buf();
+        drop(fixture);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A running container this checkout owns, with a docker that proves the

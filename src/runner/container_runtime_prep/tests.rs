@@ -599,11 +599,11 @@ fn task_apply_starts_shared_services_and_delivers_secrets_before_the_one_apply()
     assert_eq!(
         *order.lock().expect("order lock"),
         vec![
-            "shared".to_owned(),
             "secrets".to_owned(),
+            "shared".to_owned(),
             "apply".to_owned()
         ],
-        "shared services and secrets come first, then the one apply"
+        "resolve secrets before starting any services"
     );
 }
 
@@ -1174,6 +1174,7 @@ fn resolved_runtime(
             })
             .collect(),
         warnings: Vec::new(),
+        excluded_env: Default::default(),
     }
 }
 

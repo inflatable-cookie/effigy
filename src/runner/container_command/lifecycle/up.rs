@@ -199,7 +199,7 @@ fn run_container_up_inner(
                 {
                     let message = error.to_string();
                     *detached_failure.borrow_mut() = Some(error);
-                    return Err(BackendError::Failed(message));
+                    return Err(BackendError::NotStarted(message));
                 }
                 let delivery =
                     crate::runner::container_command::secret_env::ComposeDelivery::prepare(
@@ -321,6 +321,14 @@ fn run_container_up_inner(
                 }
                 Ok(())
             },
+            || {
+                crate::runner::container_command::secret_env::reuse_container_secret_runtime(
+                    repo_root,
+                    &plan.policy,
+                    &plan.secret_runtime,
+                )
+                .map_err(|error| BackendError::NotStarted(error.to_string()))
+            },
         );
         let bring_up = match reconciled {
             Ok(bring_up) => bring_up,
@@ -347,13 +355,6 @@ fn run_container_up_inner(
                 };
             }
         };
-        if !bring_up.holders.is_empty() {
-            crate::runner::container_command::secret_env::stage_container_secret_runtime(
-                repo_root,
-                &plan.policy,
-                &plan.secret_runtime,
-            )?;
-        }
         environment::refuse_held_detached_mounts(
             &bring_up,
             &plan.policy,

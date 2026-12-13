@@ -336,6 +336,7 @@ pub(in crate::runner) fn reconcile_owned(
         &effigy_kernel::ctx::EffectContext,
         Instant,
     ) -> Result<(), BackendError>,
+    reuse: impl FnOnce() -> Result<(), BackendError>,
 ) -> Result<BringUp, RunnerError> {
     bringup_counts::bump(bringup_counts::Count::Reconcile);
     let env = env_ref(policy)?;
@@ -366,6 +367,7 @@ pub(in crate::runner) fn reconcile_owned(
                 .map_err(|error| BackendError::Failed(error.to_string()))?;
             apply(run, effect, deadline)
         },
+        reuse,
     )
     .map_err(error)?;
     finish_reconcile(policy, &env, outcome)
