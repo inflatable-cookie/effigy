@@ -4980,6 +4980,91 @@ concurrent = [
     assert!(text.contains("every workload has started"), "{text}");
 }
 
+#[test]
+fn cli_managed_retired_selector_collision_matches_plan_and_headless() {
+    let _guard = CLI_PROCESS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    for (selector, metadata) in [
+        ("demo", ""),
+        (
+            "demo",
+            "visibility = \"internal\"\ngroup = \"proof\"\ndescription = \"fixture\"\n",
+        ),
+        ("probe", ""),
+        ("demo:tui", ""),
+        ("deploy", ""),
+    ] {
+        let home = effigy_test_support::short_tempdir("e1327.").expect("private home");
+        let root = home.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("effigy.toml"),
+            format!(
+                r#"[tasks."{selector}"]
+mode = "tui"
+{metadata}concurrent = [{{ name = "finite", run = "printf collision-ok", shutdown_on_exit = true }}]
+"#
+            ),
+        )
+        .unwrap();
+        for flag in ["--plan", "--headless"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+                .current_dir(&root)
+                .env("HOME", home.path())
+                .env("NO_COLOR", "1")
+                .args([selector, flag])
+                .output()
+                .expect("run managed task");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{selector} {flag}: {text}");
+            if flag == "--headless" {
+                assert!(text.contains("collision-ok"), "{text}");
+            }
+        }
+        if selector == "demo" {
+            // The recorded command includes the original root, even when the
+            // operator runs it from a different checkout.
+            for flag in ["--plan", "--headless"] {
+                let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+                    .current_dir(home.path())
+                    .env("HOME", home.path())
+                    .args(["--repo", root.to_str().unwrap(), selector, flag])
+                    .output()
+                    .unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(output.status.success(), "recovery routing: {text}");
+                assert!(!text.contains("retired in v0.15"), "{text}");
+                if flag == "--headless" {
+                    assert!(text.contains("collision-ok"), "{text}");
+                }
+            }
+        }
+    }
+    let home = effigy_test_support::short_tempdir("e1327.").unwrap();
+    fs::write(
+        home.path().join("effigy.toml"),
+        "[tasks.probe]\nrun = \"true\"\n",
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .arg("demo")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("retired in v0.15"));
+}
+
 /// Headless `dev` with a container lifecycle on a healthy stack: concurrent
 /// children wait out a slow first start (colima start delay), reach running
 /// once the lifecycle's startup completes, and a second run after the

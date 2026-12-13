@@ -486,6 +486,36 @@ fn context_guest_checkout_token_minting_requires_host_authority() {
 }
 
 #[test]
+fn identity_wire_recovery_root_roundtrips_and_is_digest_bound() {
+    let old = ResolvedInvocation::new(invocation()).unwrap();
+    let old_bytes = serde_json::to_vec(&old).unwrap();
+    assert_eq!(
+        ResolvedInvocation::decode(&old_bytes)
+            .unwrap()
+            .recovery_root(),
+        None
+    );
+    let rooted = old
+        .with_recovery_root(std::path::Path::new("/repo/app"))
+        .unwrap();
+    let bytes = serde_json::to_vec(&rooted).unwrap();
+    let decoded = ResolvedInvocation::decode(&bytes).unwrap();
+    assert_eq!(
+        decoded.recovery_root(),
+        Some(std::path::Path::new("/repo/app"))
+    );
+    assert_eq!(decoded.digest(), rooted.digest());
+    let changed = String::from_utf8(bytes)
+        .unwrap()
+        .replace("/repo/app", "/repo/alt");
+    assert!(ResolvedInvocation::decode(changed.as_bytes()).is_err());
+    assert!(ResolvedInvocation::new(invocation())
+        .unwrap()
+        .with_recovery_root(std::path::Path::new("relative"))
+        .is_err());
+}
+
+#[test]
 fn identity_wire_roundtrip_preserves_non_utf8_and_rejects_invalid_frames() {
     let inv = ResolvedInvocation::new(invocation()).unwrap();
     let encoded = serde_json::to_vec(&inv).unwrap();

@@ -494,7 +494,7 @@ impl TaskRun {
         } else {
             Wait::Until(started + Duration::from_millis(request.lock_wait_ms))
         };
-        let next = kernel::next_invocation(&request.target.label)?;
+        let next = kernel::next_invocation(&request.target.label, &request.target.root)?;
         let cx = kernel::effects();
         let cleanup = kernel::cleanup()?;
         let mut provenance = BTreeMap::new();
@@ -518,8 +518,13 @@ impl TaskRun {
         let shared = match shared_lock.clone() {
             Some(lock_owner) if !shared_owners.contains(&lock_owner) => {
                 shared_owners.push(lock_owner.clone());
-                let invocation =
-                    invocation(&task_id, lock_owner.clone(), argv.clone(), &provenance)?;
+                let invocation = invocation(
+                    &task_id,
+                    lock_owner.clone(),
+                    argv.clone(),
+                    &provenance,
+                    &request.target.root,
+                )?;
                 let run = Run::begin(
                     &cx,
                     root,
@@ -568,7 +573,13 @@ impl TaskRun {
             }
             return Ok(run);
         }
-        let invocation = invocation(&task_id, owner.clone(), argv, &provenance)?;
+        let invocation = invocation(
+            &task_id,
+            owner.clone(),
+            argv,
+            &provenance,
+            &request.target.root,
+        )?;
         let opts = BeginOpts {
             id: run_id,
             wait,
@@ -773,6 +784,7 @@ impl TaskRun {
             owner,
             vec![OsString::from(label)],
             &BTreeMap::new(),
+            &self.target.root,
         )?;
         kernel::install_router()?;
         let custody_scope = kernel::CustodyWait::enter();
@@ -788,7 +800,7 @@ impl TaskRun {
                     id: new_run_id()?,
                     wait: Wait::FailFast,
                     acknowledge: Vec::new(),
-                    next: kernel::next_invocation(&self.target.label)?,
+                    next: kernel::next_invocation(&self.target.label, &self.target.root)?,
                     custody: Some(LifecyclePlan {
                         executable: kernel::executable()?,
                         placement: LifecyclePlacement::Inline,
@@ -1131,8 +1143,13 @@ pub(super) fn invocation(
     owner: ResourceId,
     argv: Vec<OsString>,
     provenance: &BTreeMap<String, Digest>,
+    root: &std::path::Path,
 ) -> Result<ResolvedInvocation, RunnerError> {
-    ResolvedInvocation::new(InvocationSpec {
+    let defer = argv
+        .first()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(effigy_cli::builtin_names::is_deferred_builtin_command);
+    let invocation = ResolvedInvocation::new(InvocationSpec {
         task: task.clone(),
         route: Route::Task,
         argv,
@@ -1146,7 +1163,16 @@ pub(super) fn invocation(
         placement: Placement::Host,
         provenance: provenance.clone(),
     })
-    .map_err(|error| RunnerError::task_invocation(format!("task invocation is invalid: {error}")))
+    .map_err(|error| {
+        RunnerError::task_invocation(format!("task invocation is invalid: {error}"))
+    })?;
+    if defer {
+        invocation.with_recovery_root(root).map_err(|error| {
+            RunnerError::task_invocation(format!("task recovery root is invalid: {error}"))
+        })
+    } else {
+        Ok(invocation)
+    }
 }
 
 /// A key already naming a run of another task is refused: a key names

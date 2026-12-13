@@ -71,14 +71,26 @@ impl TaskRun {
             .chain(request.args.iter().cloned())
             .map(OsString::from)
             .collect();
-        let mut invocation = invocation(&task, owner.clone(), argv, &BTreeMap::new())?;
+        let mut invocation = invocation(
+            &task,
+            owner.clone(),
+            argv,
+            &BTreeMap::new(),
+            &request.target.root,
+        )?;
         if let Some(shared) = request.target.shared_lock_owner(checkout)? {
             if !shared_owners.contains(&shared) {
                 shared_owners.push(shared.clone());
                 let mut spec = invocation.spec().clone();
                 spec.gates.push(shared);
+                let recovery_root = invocation.recovery_root().map(std::path::Path::to_path_buf);
                 invocation = ResolvedInvocation::new(spec)
                     .map_err(|error| start_error(&error.to_string()))?;
+                if let Some(root) = recovery_root {
+                    invocation = invocation
+                        .with_recovery_root(&root)
+                        .map_err(|error| start_error(&error.to_string()))?;
+                }
             }
         }
         kernel::install_router()?;
@@ -100,7 +112,7 @@ impl TaskRun {
                 Wait::Until(lock_wait_until)
             },
             acknowledge: Vec::new(),
-            next: kernel::next_invocation(&request.target.label)?,
+            next: kernel::next_invocation(&request.target.label, &request.target.root)?,
             custody: Some(LifecyclePlan {
                 executable: kernel::executable()?,
                 placement: LifecyclePlacement::Inline,
@@ -260,6 +272,7 @@ impl TaskRun {
             step_owner,
             vec![OsString::from(label)],
             &BTreeMap::new(),
+            &self.target.root,
         )?;
         let memory = parent
             .lock()
@@ -271,7 +284,7 @@ impl TaskRun {
                     id: new_run_id()?,
                     wait: Wait::FailFast,
                     acknowledge: Vec::new(),
-                    next: kernel::next_invocation(label)?,
+                    next: kernel::next_invocation(label, &self.target.root)?,
                     custody: Some(LifecyclePlan {
                         executable: kernel::executable()?,
                         placement: LifecyclePlacement::Inline,

@@ -615,12 +615,15 @@ impl SettlementAdapter for TaskSettlement {
 
 /// The recovery command a run records: rerunning the task settles an
 /// interrupted predecessor before it is admitted (K5).
-pub(super) fn next_invocation(selector: &str) -> Result<Invocation, RunnerError> {
-    Invocation::validated(
-        vec![OsString::from("effigy"), OsString::from(selector)],
-        valid_next,
-    )
-    .map_err(|_| RunnerError::task_invocation(format!("`{selector}` is not a runnable selector")))
+pub(super) fn next_invocation(selector: &str, root: &Path) -> Result<Invocation, RunnerError> {
+    let mut argv = vec![OsString::from("effigy")];
+    if effigy_cli::builtin_names::is_deferred_builtin_command(selector) {
+        argv.extend([OsString::from("--repo"), root.as_os_str().to_owned()]);
+    }
+    argv.push(OsString::from(selector));
+    Invocation::validated(argv, valid_next).map_err(|_| {
+        RunnerError::task_invocation(format!("`{selector}` is not a runnable selector"))
+    })
 }
 
 /// The engine's own parser accepts the exact recorded argument vector.
@@ -638,7 +641,21 @@ pub(in crate::runner) fn valid_next(argv: &[OsString]) -> bool {
     else {
         return false;
     };
-    effigy_cli::parse_command(args).is_ok()
+    // A repository may explicitly own a parser-claimed built-in, including a
+    // retired one. The context-free parser cannot see that deferral. Accept
+    // its bare spelling here as well for older records. Those resolve against
+    // the caller's current directory; rooted commands use the recorded root.
+    // Neither exception admits arbitrary malformed argv.
+    let deferred_selector = match args.as_slice() {
+        [selector] => Some(selector),
+        [flag, root, selector] if flag == "--repo" && Path::new(root).is_absolute() => {
+            Some(selector)
+        }
+        _ => None,
+    };
+    deferred_selector
+        .is_some_and(|selector| effigy_cli::builtin_names::is_deferred_builtin_command(selector))
+        || effigy_cli::parse_command(args).is_ok()
 }
 
 /// Hidden kernel entry points (`__kernel-sentinel`, `__kernel-supervise`).
@@ -715,3 +732,34 @@ static TEST_BINARY_KERNEL_ENTRY: extern "C" fn() = {
     }
     dispatch
 };
+
+#[cfg(test)]
+mod next_invocation_tests {
+    use super::{next_invocation, valid_next};
+    use std::ffi::OsString;
+
+    #[test]
+    fn next_invocation_accepts_shadowable_retired_and_live_names() {
+        for selector in ["demo", "deploy", "probe", "demo:tui"] {
+            let next = next_invocation(selector, std::path::Path::new("/repo")).expect(selector);
+            assert!(valid_next(next.argv()));
+            if selector == "demo" || selector == "deploy" {
+                assert_eq!(next.argv(), ["effigy", "--repo", "/repo", selector]);
+            }
+        }
+    }
+
+    #[test]
+    fn valid_next_keeps_rejecting_malformed_recovery_commands() {
+        for args in [
+            vec![],
+            vec!["other", "demo"],
+            vec!["effigy"],
+            vec!["effigy", "demo", "--bad"],
+            vec!["effigy", "--bad"],
+        ] {
+            let argv: Vec<OsString> = args.into_iter().map(Into::into).collect();
+            assert!(!valid_next(&argv), "{argv:?}");
+        }
+    }
+}
