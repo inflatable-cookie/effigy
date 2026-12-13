@@ -8134,6 +8134,49 @@ elif [ "${1-}" = inspect ]; then
   if [ -n "${MATRIX_EXEC:-}" ]; then perl "$MATRIX_ADAPTER" inspect "$@"; exit $?; fi
   [ -f "$state/inspect-${2-}.json" ] && cat "$state/inspect-${2-}.json"
   exit 0
+elif [ "${1-}" = volume ]; then
+  case "${2-}" in
+    ls)
+      if [ "${3-}" = --quiet ]; then
+        for metadata in "$state"/volume-*.json; do
+          [ -f "$metadata" ] || continue
+          name=${metadata##*/volume-}
+          printf '%s\n' "${name%.json}"
+        done
+      fi
+      ;;
+    create|inspect)
+      shift
+      perl - "$state" "$@" <<'VOLUMES'
+use JSON::PP;
+my ($state, $action, @args) = @ARGV;
+if ($action eq 'create') {
+  my $name = pop @args;
+  my %labels;
+  while (@args) {
+    die "expected volume label" unless shift(@args) eq '--label';
+    my ($key, $value) = split /=/, shift(@args), 2;
+    $labels{$key} = $value;
+  }
+  my $file = "$state/volume-$name.json";
+  unless (-e $file) {
+    open my $fh, '>', $file or die "cannot create volume $name: $!";
+    print {$fh} encode_json({ Name => $name, Labels => \%labels });
+    close $fh or die "cannot save volume $name: $!";
+  }
+  print "$name\n";
+} else {
+  my @rows;
+  for my $name (@args) {
+    open my $fh, '<', "$state/volume-$name.json" or die "no volume named $name: $!";
+    push @rows, decode_json(do { local $/; <$fh> });
+  }
+  print encode_json(\@rows), "\n";
+}
+VOLUMES
+      ;;
+  esac
+  exit 0
 elif [ "${1-}" = exec ]; then
   shift
   while [ "$#" -gt 0 ]; do

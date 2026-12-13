@@ -8,9 +8,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::process::Output;
 
-use effigy_catalog::volumes::{
-    remove_volume_command, DockerCommand, VolumeClassification, VolumeIdentity,
-};
+use effigy_catalog::volumes::{DockerCommand, VolumeClassification};
 use effigy_containers::backend::endpoint_backend;
 use effigy_containers::{
     BackendId, ContainerAction, ContainerBackendDetection, ContainerInterruptPolicy,
@@ -155,33 +153,8 @@ pub(in crate::runner::container_command) fn remove_reset_volumes(
     policy: &EffectiveContainerPolicy,
     classification: &VolumeClassification,
 ) -> Result<(), RunnerError> {
-    let endpoint = effigy_containers::backend::runtime_endpoint(repo_root, policy)?;
-    let identities = effigy_runtime::data::volume_identities(
-        repo_root,
-        &endpoint,
-        &policy.project_name,
-        &classification.remove,
-        &|cwd: &Path, endpoint: &str, command: &DockerCommand| {
-            run_runtime_volume_capture(cwd, endpoint, command)
-                .map_err(crate::runner::container_command::runtime_error_from_runner)
-        },
-    )
-    .map_err(RunnerError::from)?;
-    for name in &classification.remove {
-        match identities.get(name) {
-            Some(VolumeIdentity::Owned) => {
-                run_runtime_volume_capture(repo_root, &endpoint, &remove_volume_command(name))?;
-            }
-            Some(VolumeIdentity::Lookalike(reason)) => {
-                eprintln!(
-                    "[warn] reset left {reason}; it was not created for `{}`",
-                    policy.name
-                );
-            }
-            Some(VolumeIdentity::Absent) | None => {}
-        }
-    }
-    Ok(())
+    effigy_containers::exec::remove_managed_reset_volumes(repo_root, policy, &classification.remove)
+        .map_err(RunnerError::from)
 }
 
 pub(in crate::runner::container_command) fn run_runtime_volume_capture(

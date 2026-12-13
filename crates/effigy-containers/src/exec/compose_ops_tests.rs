@@ -804,3 +804,81 @@ fn compose_down_timeout_through_barge_for_inline_workspace_avoids_named_containe
         "inline workspace recovery must not recommend `effigy container <name> down`: {rendered}"
     );
 }
+
+#[test]
+fn compose_up_accepts_fresh_and_current_checkout_volumes() {
+    for existing in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let compose = root.join("compose.yml");
+        fs::write(
+            &compose,
+            "services:\n  app:\n    image: alpine\n    volumes: ['data:/data']\nvolumes:\n  data:\n    name: fixture-data\n",
+        )
+        .unwrap();
+        let calls = root.join("calls");
+        let inspect = root.join("inspect.json");
+        if existing {
+            fs::write(
+                &inspect,
+                serde_json::to_vec(&serde_json::json!([{
+                    "Name": "fixture-data",
+                    "Labels": {"com.effigy.repo-root": root}
+                }]))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{calls}'
+case " $* " in
+  *' volume ls --quiet '*) [ ! -f '{inspect}' ] || printf '%s\n' fixture-data ;;
+  *' volume inspect fixture-data '*) /bin/cat '{inspect}' ;;
+  *' up --detach '*) printf '%s' created > '{created}' ;;
+esac
+"#,
+            calls = calls.display(),
+            inspect = inspect.display(),
+            created = root.join("applied").display(),
+        );
+        let bin = write_fake_docker(&root, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+        let home = root.join("home");
+        fs::create_dir(&home).unwrap();
+        let previous_home = std::env::var_os("EFFIGY_TEST_CONTAINERS_HOME");
+        // The fixture PATH guard serializes access to environment variables.
+        unsafe { std::env::set_var("EFFIGY_TEST_CONTAINERS_HOME", home.join(".effigy")) };
+        let mut policy = crate::policy::model::test_policy(&root);
+        policy.compose_files = vec![compose];
+        let result = run_compose_up_with_env_owner(
+            &root,
+            &policy,
+            &ComposeUpRequest {
+                detached: true,
+                ..Default::default()
+            },
+            "docker compose up",
+            &[],
+            None,
+            &mut |_| {},
+            None,
+            None,
+        );
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("EFFIGY_TEST_CONTAINERS_HOME", value),
+                None => std::env::remove_var("EFFIGY_TEST_CONTAINERS_HOME"),
+            }
+        }
+        result.unwrap();
+        let calls = fs::read_to_string(calls).unwrap();
+        assert!(calls.contains("volume ls --quiet"), "{calls}");
+        assert_eq!(
+            calls.contains("volume inspect fixture-data"),
+            existing,
+            "{calls}"
+        );
+        assert!(root.join("applied").is_file(), "{calls}");
+    }
+}

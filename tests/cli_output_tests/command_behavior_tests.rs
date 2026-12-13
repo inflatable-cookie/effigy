@@ -3206,30 +3206,28 @@ case "$*" in
         ;;
       volume)
         case "$*" in
+          *" volume ls --quiet")
+            printf '%s\n' fixture-web-dev-app-node-modules fixture-web-dev-app-pnpm-store fixture-web-dev-db-data
+            ;;
           *" volume ls "*)
             printf "fixture-web-dev-app-node-modules\tlocal\t\n"
             printf "fixture-web-dev-app-pnpm-store\tlocal\t\n"
             printf "fixture-web-dev-db-data\tlocal\t\n"
             ;;
           *" volume inspect "*)
-            last_arg=""
+            printf '['
+            separator=''
             for arg in "$@"; do
-              last_arg="$arg"
+              case "$arg" in
+                fixture-web-dev-db-data) size=4096 ;;
+                fixture-web-dev-app-node-modules) size=1024 ;;
+                fixture-web-dev-app-pnpm-store) size=2048 ;;
+                *) continue ;;
+              esac
+              printf '%s{"Name":"%s","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"%s"},"Mountpoint":"/var/lib/docker/volumes/%s/_data","UsageData":{"Size":%s}}' "$separator" "$arg" "$arg" "$arg" "$size"
+              separator=','
             done
-            case "$last_arg" in
-              fixture-web-dev-db-data)
-                printf '[{"Name":"fixture-web-dev-db-data","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"fixture-web-dev-db-data"},"Mountpoint":"/var/lib/docker/volumes/fixture-web-dev-db-data/_data","UsageData":{"Size":4096}}]\n'
-                ;;
-              fixture-web-dev-app-node-modules)
-                printf '[{"Name":"fixture-web-dev-app-node-modules","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"fixture-web-dev-app-node-modules"},"Mountpoint":"/var/lib/docker/volumes/fixture-web-dev-app-node-modules/_data","UsageData":{"Size":1024}}]\n'
-                ;;
-              fixture-web-dev-app-pnpm-store)
-                printf '[{"Name":"fixture-web-dev-app-pnpm-store","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"fixture-web-dev-app-pnpm-store"},"Mountpoint":"/var/lib/docker/volumes/fixture-web-dev-app-pnpm-store/_data","UsageData":{"Size":2048}}]\n'
-                ;;
-              *)
-                printf "[]\n"
-                ;;
-            esac
+            printf ']\n'
             ;;
           *)
             printf "unexpected colima nerdctl volume invocation: %s\n" "$*" >&2
@@ -3942,8 +3940,8 @@ fn cli_container_data_list_json_reports_managed_volumes() {
                 "fixture-web-dev-app-node-modules",
                 "app",
                 "ephemeral",
-                true,
-                false
+                false,
+                true
             ),
             ("fixture-web-dev-db-data", "db", "persistent", false, true),
         ])
@@ -4038,14 +4036,14 @@ fn cli_container_cache_list_json_reports_purge_safe_isolated_volumes() {
             (
                 "fixture-web-dev-app-node-modules",
                 "node-modules",
+                false,
                 true,
-                true,
-                false
+                true
             ),
         ])
     );
-    assert_eq!(parsed["result"]["reclaimable_size_bytes"], 0);
-    assert_eq!(parsed["result"]["unknown_size_count"], 2);
+    assert_eq!(parsed["result"]["reclaimable_size_bytes"], 1024);
+    assert_eq!(parsed["result"]["unknown_size_count"], 1);
     assert_eq!(parsed["result"]["size_complete"], false);
 }
 

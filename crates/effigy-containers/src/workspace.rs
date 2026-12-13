@@ -11,6 +11,7 @@ use effigy_manifest::{
 use crate::{ContainerPolicyError, EffectiveContainerPolicy};
 
 mod compose_rewrite;
+pub(crate) use compose_rewrite::merge_volume_definition;
 mod host_integration;
 mod isolation;
 mod library_mounts;

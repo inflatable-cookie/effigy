@@ -29,6 +29,7 @@ pub struct Rendered {
     /// machine-wide, content-addressed directory each (effigy#377).
     pub shared: Vec<crate::SharedRender>,
     pub(crate) request: Request,
+    pub(crate) share_runtime_identity: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -490,6 +491,7 @@ impl Draft {
             path,
             shared,
             request: Request::Named(None),
+            share_runtime_identity: false,
         });
         Ok(())
     }

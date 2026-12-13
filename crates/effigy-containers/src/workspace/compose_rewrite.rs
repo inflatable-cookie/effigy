@@ -298,7 +298,7 @@ fn merge_document_volumes(
 
 // Compose merges mappings recursively: a later labels-only definition must
 // not hide an earlier external flag or bind driver options from validation.
-fn merge_volume_definition(base: &mut serde_yaml::Value, overlay: &serde_yaml::Value) {
+pub(crate) fn merge_volume_definition(base: &mut serde_yaml::Value, overlay: &serde_yaml::Value) {
     if let (Some(base), Some(overlay)) = (base.as_mapping_mut(), overlay.as_mapping()) {
         for (key, value) in overlay {
             merge_volume_definition(

@@ -22,12 +22,11 @@ use crate::runner::gateway_client::{
     paths::active_home,
 };
 use effigy_containers::exec::{
-    list_running_compose_containers_for_policy_with_deadline,
-    list_running_compose_containers_for_project_with_deadline,
+    ensure_borrowed_data_volumes, list_running_compose_containers_for_policy_with_deadline,
+    list_running_compose_containers_for_project_with_deadline, verify_compose_volume_reuse,
 };
 use effigy_containers::{
-    borrowed_volume_ensure_commands, load_container_policy, plan_volume_data_handover,
-    ContainerAction, EffectiveContainerPolicy,
+    load_container_policy, plan_volume_data_handover, ContainerAction, EffectiveContainerPolicy,
 };
 
 use super::gateway_registration::{
@@ -82,6 +81,7 @@ pub(super) fn hand_over_conflicting_environments(
         &EffectiveContainerPolicy,
     ) -> Result<Vec<String>, effigy_runtime::EffigyRuntimeError>,
 ) -> Result<Vec<String>, RunnerError> {
+    verify_compose_volume_reuse(repo_root, policy)?;
     // Foreign route claims and loopback exhaustion refuse here, before any
     // effect, exactly as the later registration would.
     let listener_conflicts = preflight_route_claims(repo_root, policy)?;
@@ -308,39 +308,6 @@ fn environment_is_live(
         return Ok(true);
     }
     routes.map_or(Ok(false), |routes| routes.holds_live_listener(policy))
-}
-
-/// Ensure every borrowed `data_from` volume exists before Compose resolves
-/// its `external` volume entries.
-fn ensure_borrowed_data_volumes(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-) -> Result<(), RunnerError> {
-    for command in borrowed_volume_ensure_commands(policy)
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))?
-    {
-        let args = command
-            .args
-            .iter()
-            .map(std::ffi::OsString::from)
-            .collect::<Vec<_>>();
-        let plan = effigy_runtime::container_manager::runtime_invocation_plan(
-            repo_root,
-            policy,
-            command.program.as_str(),
-            &args,
-            effigy_containers::ContainerAction::Shutdown,
-            &command.description,
-        )
-        .map_err(RunnerError::from)?;
-        effigy_runtime::signals::run_runtime_plan_capture(&plan).map_err(|error| {
-            RunnerError::task_invocation(format!(
-                "cannot prepare borrowed data volumes for `{}`: {error}",
-                policy.name
-            ))
-        })?;
-    }
-    Ok(())
 }
 
 /// Stop each peer environment's shared data services that are still running,
@@ -855,6 +822,8 @@ shared = true
         }
         let digest = fixture.parent.join("shared-render");
         fs::write(&digest, "previous-render").unwrap();
+        let borrowed = fixture.parent.join("borrowed-volume-metadata");
+        fs::create_dir(&borrowed).unwrap();
         // Model the volume-destroying operations, not just their logged shape.
         // Container replacement and ordinary environment down retain the bytes.
         let script = format!(
@@ -862,6 +831,21 @@ shared = true
 printf '%s\n' "$*" >> '{log}'
 case " $* " in
   *' volume rm '*|*' down -v '*|*' down --volumes '*|*' rm -f -v '*) rm -rf '{volume}' ;;
+  *' volume ls --quiet '*) for path in '{borrowed}'/*; do
+      [ ! -f "$path" ] || printf '%s\n' "${{path##*/}}"
+    done ;;
+  *' volume create '*) for name do :; done
+    printf '{{"Name":"%s","Labels":{{"com.effigy.repo-root":"{checkout}"}}}}' "$name" > '{borrowed}'/"$name" ;;
+  *' volume inspect '*) printf '['
+    separator=''
+    for name do
+      if [ -f '{borrowed}'/"$name" ]; then
+        printf '%s' "$separator"
+        /bin/cat '{borrowed}'/"$name"
+        separator=','
+      fi
+    done
+    printf ']\n' ;;
   *com.effigy.shared-render*) printf 'shared-db\tUp 1 minute\t%s\t{project}\tmysql\n' "$(cat '{digest}')" ;;
   *' up '*) case " $* " in *' -p {project} '*|*' --project-name {project} '*) printf '%s' '{render}' > '{digest}' ;; esac ;;
 esac
@@ -869,6 +853,8 @@ esac
             log = fixture.parent.join("docker.log").display(),
             volume = volume.display(),
             digest = digest.display(),
+            borrowed = borrowed.display(),
+            checkout = stack.repo_root.display(),
             project = shared.project_name,
             render = shared.render_digest
         );

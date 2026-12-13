@@ -24,6 +24,46 @@ pub const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
 
 pub use barge_containers::environment::named_volume_belongs_to;
 
+/// An explicit checkout label is positive ownership evidence even when its
+/// path no longer exists. Existing path aliases can still name one checkout.
+pub fn verify_volume_checkout_labels(
+    name: &str,
+    repo_root: &std::path::Path,
+    labels: &std::collections::BTreeMap<String, String>,
+    shared_mount: bool,
+) -> Result<bool, String> {
+    let mut labelled = false;
+    for key in [REPO_ROOT_LABEL, CHECKOUT_LABEL] {
+        let Some(owner) = labels.get(key) else {
+            continue;
+        };
+        let path = std::path::Path::new(owner);
+        if !path.is_absolute() {
+            return Err(format!(
+                "volume `{name}` has an invalid checkout label `{key}` for checkout `{}`. Inspect its labels on the selected runtime.",
+                repo_root.display()
+            ));
+        }
+        labelled = true;
+        let checkout = if key == CHECKOUT_LABEL {
+            effigy_core::worktree_scope::checkout_root(repo_root)
+        } else {
+            repo_root.to_owned()
+        };
+        let checkout = checkout.canonicalize().unwrap_or(checkout);
+        if !shared_mount
+            && path != checkout
+            && !path.canonicalize().is_ok_and(|path| path == checkout)
+        {
+            return Err(format!(
+                "volume `{name}` belongs to checkout `{owner}`; current checkout is `{}`. Use a separate runtime identity for this checkout, or work from the owning checkout if available.",
+                repo_root.display()
+            ));
+        }
+    }
+    Ok(labelled)
+}
+
 /// Construct labels using the namespace shared by existing Effigy resources.
 pub(crate) fn labels(
     project: &str,

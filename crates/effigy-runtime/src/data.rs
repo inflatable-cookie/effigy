@@ -763,7 +763,7 @@ where
     run_volume_transfer(
         repo_root,
         &policy,
-        &volume.name,
+        &volume,
         archive_path,
         action,
         &run_runtime_volume_capture,

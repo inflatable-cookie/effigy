@@ -7,7 +7,7 @@
 //! planning over an [`EffectiveContainerPolicy`]; the runner executes the
 //! returned command and compose plans through its manager adapters.
 
-use effigy_catalog::volumes::DockerCommand;
+use effigy_catalog::volumes::{DockerCommand, ManagedVolume};
 
 use crate::policy::hosts::scope_token;
 use crate::policy::model::{ContainerPolicyError, EffectiveContainerPolicy};
@@ -79,56 +79,75 @@ pub fn borrowed_volume_ensure_commands(
     if policy.borrowed_volumes.is_empty() {
         return Ok(Vec::new());
     }
-    let token = scope_token(&policy.repo_root, policy_share_runtime_identity())?;
+    // A borrower cannot opt into sharing its runtime identity across checkouts.
+    let token = scope_token(&policy.repo_root, false)?;
     Ok(policy
         .borrowed_volumes
         .iter()
         .map(|volume| {
-            let mut args = vec![
-                "volume".to_owned(),
-                "create".to_owned(),
-                "--label".to_owned(),
-                format!("{MANAGED_LABEL}=true"),
-                "--label".to_owned(),
-                format!("{PROJECT_LABEL}={}", peer_project_name(policy)),
-                "--label".to_owned(),
-                format!("{SERVICE_LABEL}={}", volume.service),
-                "--label".to_owned(),
-                format!("{VOLUME_NAME_LABEL}={}", volume.name),
-                "--label".to_owned(),
-                format!(
-                    "{PERSIST_LABEL}={}",
-                    if volume.persist { "true" } else { "false" }
-                ),
-            ];
-            if let Some(token) = token.as_deref() {
-                args.push("--label".to_owned());
-                args.push(format!("{SCOPE_LABEL}={token}"));
-            }
-            args.push("--label".to_owned());
-            args.push(format!("{REPO_ROOT_LABEL}={}", policy.repo_root.display()));
-            if let Some(target) = volume.mount_target.as_deref() {
-                args.push("--label".to_owned());
-                args.push(format!("{MOUNT_TARGET_LABEL}={target}"));
-            }
-            args.push(volume.name.clone());
-            DockerCommand {
-                program: "docker".to_owned(),
-                args,
-                description: format!("ensure borrowed volume `{}` exists", volume.name),
-            }
+            volume_create_command(
+                &policy.repo_root,
+                peer_project_name(policy),
+                volume,
+                token.as_deref(),
+            )
         })
         .collect())
 }
 
-fn policy_share_runtime_identity() -> bool {
-    // A borrowing environment never shares its own runtime identity; the
-    // manifest refuses that combination. Pass false so the scope token is
-    // always the checkout's generation token.
-    false
+/// Label a fresh volume before a raw runtime mount can create it implicitly.
+pub fn managed_volume_create_command(
+    policy: &EffectiveContainerPolicy,
+    volume: &ManagedVolume,
+) -> Result<DockerCommand, ContainerPolicyError> {
+    let shared = policy
+        .render
+        .as_ref()
+        .is_some_and(|render| render.share_runtime_identity);
+    let token = scope_token(&policy.repo_root, shared)?;
+    Ok(volume_create_command(
+        &policy.repo_root,
+        &policy.project_name,
+        volume,
+        token.as_deref(),
+    ))
 }
 
-fn peer_project_name(policy: &EffectiveContainerPolicy) -> String {
+fn volume_create_command(
+    repo_root: &std::path::Path,
+    project_name: &str,
+    volume: &ManagedVolume,
+    token: Option<&str>,
+) -> DockerCommand {
+    let mut labels = vec![
+        format!("{MANAGED_LABEL}=true"),
+        format!("{PROJECT_LABEL}={project_name}"),
+        format!("{SERVICE_LABEL}={}", volume.service),
+        format!("{VOLUME_NAME_LABEL}={}", volume.name),
+        format!("{PERSIST_LABEL}={}", volume.persist),
+        format!("{REPO_ROOT_LABEL}={}", repo_root.display()),
+    ];
+    if let Some(token) = token {
+        labels.push(format!("{SCOPE_LABEL}={token}"));
+    }
+    if let Some(target) = volume.mount_target.as_deref() {
+        labels.push(format!("{MOUNT_TARGET_LABEL}={target}"));
+    }
+    let mut args = vec!["volume".to_owned(), "create".to_owned()];
+    args.extend(
+        labels
+            .into_iter()
+            .flat_map(|label| ["--label".to_owned(), label]),
+    );
+    args.push(volume.name.clone());
+    DockerCommand {
+        program: "docker".to_owned(),
+        args,
+        description: format!("create managed volume `{}`", volume.name),
+    }
+}
+
+pub(crate) fn peer_project_name(policy: &EffectiveContainerPolicy) -> &str {
     policy
         .data_from
         .as_deref()
@@ -138,8 +157,8 @@ fn peer_project_name(policy: &EffectiveContainerPolicy) -> String {
                 .iter()
                 .find(|peer| peer.environment == owner)
         })
-        .map(|peer| peer.project_name.clone())
-        .unwrap_or_else(|| policy.project_name.clone())
+        .map(|peer| peer.project_name.as_str())
+        .unwrap_or(&policy.project_name)
 }
 
 #[cfg(test)]

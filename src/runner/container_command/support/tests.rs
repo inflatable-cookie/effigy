@@ -237,7 +237,7 @@ fn reset_removes_only_labelled_volumes_on_the_exact_backend() {
     // Same name pattern, created outside Effigy: a lookalike.
     let lookalike = r#"{"Name":"demo-web-renamed-cache","Labels":{"com.docker.compose.project":"demo-web-renamed"}}"#;
     let docker = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\ncase \"$1 $2\" in\n'volume ls') printf 'demo-web-renamed-data\\tlocal\\t\\ndemo-web-renamed-cache\\tlocal\\t\\n' ;;\n'volume inspect') printf '[{owned},{lookalike}]' ;;\n'volume rm') ;;\n*) exit 70 ;;\nesac\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\ncase \"$1 $2\" in\n'volume ls') printf 'demo-web-renamed-data\\ndemo-web-renamed-cache\\n' ;;\n'volume inspect') printf '[{owned},{lookalike}]' ;;\n'volume rm') ;;\n*) exit 70 ;;\nesac\n",
         log = log.display(),
     );
     for (name, script) in [
@@ -282,7 +282,7 @@ fn reset_removes_only_labelled_volumes_on_the_exact_backend() {
         "{calls}"
     );
     assert!(
-        calls.contains("volume inspect demo-web-renamed-data demo-web-renamed-cache"),
+        calls.contains("volume inspect demo-web-renamed-cache demo-web-renamed-data"),
         "{calls}"
     );
 }

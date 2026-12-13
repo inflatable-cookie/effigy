@@ -3,19 +3,23 @@ use std::path::Path;
 use std::process::Output;
 
 use effigy_catalog::volumes::{
-    export_volume_command, import_volume_command, inspect_volumes_command, list_volumes_command,
-    merge_runtime_volume_metadata, parse_inspect_volume_metadata_list,
-    parse_inspect_volume_metadata_list_strict, parse_listed_volume_names, verify_volume_identity,
-    DockerCommand, ManagedVolume, RuntimeVolumeMetadata, VolumeIdentity,
+    export_volume_command, import_volume_command, inspect_volumes_command,
+    list_all_volumes_command, list_volumes_command, merge_runtime_volume_metadata,
+    parse_inspect_volume_metadata_list, parse_inspect_volume_metadata_list_strict,
+    parse_listed_resource_names, parse_listed_volume_names, verify_volume_identity, DockerCommand,
+    ManagedVolume, RuntimeVolumeMetadata, VolumeIdentity,
 };
-use effigy_containers::{ContainerDataTransferAction, EffectiveContainerPolicy};
+use effigy_containers::{
+    managed_volume_create_command, verify_volume_checkout_labels, ContainerDataTransferAction,
+    EffectiveContainerPolicy,
+};
 
 use crate::EffigyRuntimeError;
 
 pub(super) fn run_volume_transfer<F>(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
-    volume_name: &str,
+    volume: &ManagedVolume,
     archive_path: &Path,
     action: ContainerDataTransferAction,
     run_runtime_volume_capture: &F,
@@ -24,16 +28,35 @@ where
     F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
 {
     let endpoint = policy_endpoint(repo_root, policy)?;
-    let identities = volume_identities(
-        repo_root,
-        &endpoint,
-        &policy.project_name,
-        &[volume_name.to_owned()],
-        run_runtime_volume_capture,
-    )?;
-    if let Some(VolumeIdentity::Lookalike(reason)) = identities.get(volume_name) {
+    let volume_name = &volume.name;
+    let identify = || {
+        volume_identities(
+            repo_root,
+            &endpoint,
+            &policy.project_name,
+            std::slice::from_ref(volume_name),
+            run_runtime_volume_capture,
+        )
+        .map(|mut identities| {
+            identities
+                .remove(volume_name)
+                .unwrap_or(VolumeIdentity::Absent)
+        })
+    };
+    let mut identity = identify()?;
+    if identity == VolumeIdentity::Absent {
+        let create = managed_volume_create_command(policy, volume)
+            .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
+        run_runtime_volume_capture(repo_root, &endpoint, &create)?;
+        identity = identify()?;
+    }
+    if identity != VolumeIdentity::Owned {
+        let reason = match identity {
+            VolumeIdentity::Lookalike(reason) => reason,
+            _ => format!("volume `{volume_name}` is absent after creation"),
+        };
         return Err(EffigyRuntimeError::task_invocation(format!(
-            "container `{}` refuses to transfer data: {reason}; it was not created for this environment",
+            "container `{}` refuses to transfer data: {reason}",
             policy.name
         )));
     }
@@ -69,8 +92,12 @@ where
     if names.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let listed = run_runtime_volume_capture(cwd, endpoint, &list_volumes_command(project_name))?;
-    let listed = parse_listed_volume_names(String::from_utf8_lossy(&listed.stdout).as_ref())
+    let listed = run_runtime_volume_capture(cwd, endpoint, &list_all_volumes_command())?;
+    let stdout = std::str::from_utf8(&listed.stdout).map_err(|error| {
+        EffigyRuntimeError::task_invocation(format!("cannot read volume names: {error}"))
+    })?;
+    let listed = parse_listed_resource_names(stdout)
+        .map_err(EffigyRuntimeError::task_invocation)?
         .into_iter()
         .collect::<BTreeSet<_>>();
     let present = names
@@ -78,24 +105,24 @@ where
         .filter(|name| listed.contains(*name))
         .cloned()
         .collect::<Vec<_>>();
-    let metadata = if present.is_empty() {
-        Vec::new()
-    } else {
-        let output = run_runtime_volume_capture(cwd, endpoint, &inspect_volumes_command(&present))?;
-        parse_inspect_volume_metadata_list_strict(
-            String::from_utf8_lossy(&output.stdout).as_ref(),
-            &present,
-        )
-        .map_err(EffigyRuntimeError::task_invocation)?
-    };
+    let metadata = inspect_runtime_volume_metadata_batch_strict(
+        cwd,
+        endpoint,
+        &present,
+        run_runtime_volume_capture,
+    )?;
+    let checkout = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
     Ok(names
         .iter()
         .map(|name| {
             let runtime = metadata.iter().find(|entry| &entry.name == name);
-            (
-                name.clone(),
-                verify_volume_identity(project_name, name, runtime),
-            )
+            let identity = match runtime
+                .map(|row| verify_volume_checkout_labels(name, &checkout, &row.labels, false))
+            {
+                Some(Err(reason)) => VolumeIdentity::Lookalike(reason),
+                _ => verify_volume_identity(project_name, name, runtime),
+            };
+            (name.clone(), identity)
         })
         .collect())
 }
