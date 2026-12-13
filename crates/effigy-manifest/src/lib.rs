@@ -424,9 +424,6 @@ impl TaskManifest {
         if let Some(docs_policy) = self.docs_policy.as_ref() {
             docs_policy.validate(manifest_path)?;
         }
-        if let Some(secrets) = self.secrets.as_ref() {
-            secrets.validate_container_environments(manifest_path, self.containers.as_ref())?;
-        }
         if let Some(containers) = self.containers.as_ref() {
             for (container_name, container) in &containers.environments {
                 if container.share_runtime_identity && container.checkout_scoped_identity {

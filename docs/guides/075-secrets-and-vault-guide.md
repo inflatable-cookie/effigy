@@ -82,7 +82,6 @@ default and now fail with the declaring file and line. Existing vaults and
 | `[secrets.keys.<name>]` | per-key | one block per secret |
 | `required` | no | whether the value must exist before operations that need it |
 | `targets` | yes | which consumers receive this secret at runtime |
-| `container_environments` | no | named environments that receive this key when `targets` includes `containers` |
 | `description` | no | human-readable purpose |
 
 ### Consumer targets
@@ -334,40 +333,38 @@ even when no generation was needed.
 
 ## Use In Containers
 
-Secrets with `targets = ["containers"]` are resolved before `effigy container
-up` and when a task ensures its container environment. A key with no
-`container_environments` allowlist is eligible in every environment. To limit
-JWT delivery to the workspace stack, declare the name from `[containers.stack]`.
+Required keys that target `containers` gate an environment apply, whether
+started by `effigy container up` or by a task that ensures its environment.
+An apply skips the vault when no keys target `containers`.
+
+If Compose starts an idle workspace and a database, and application processes
+read JWTs only when started by a managed task, target the JWTs to `tasks`.
 
 ```toml
 [secrets.keys.jwt_signing_key]
 required = true
-targets = ["tasks", "containers", "rhai"]
-container_environments = ["stack"]
+targets = ["tasks"]
 ```
 
-Effigy matches the selected environment's name in the composed manifest.
-Compose project names and service names do not participate. A `hybrid`
-environment with `data_from = "stack"` still uses `hybrid` for this check.
-With no eligible container keys, `hybrid` can start without looking up or
-unlocking the vault. Tasks and Rhai retain their own access rules. The
-allowlist applies to the environment as a whole. Use your Compose or runtime
-configuration to control which services consume the values within it. Inline
-workspace containers have no named environment and receive only unscoped keys.
-Values supplied through Compose or the caller's environment follow those mechanisms.
+Set `secrets = "required"` on the managed application task. Its execs receive
+the task value when the vault is available. Task delivery is session-wide,
+so workload panes share the session's task secret set.
 
-Use at least one distinct, exact name from `[containers]`. The `containers`
-target is required. Bundle defaults and includes can supply the declaration.
-Setting only `required` in a consumer keeps the allowlist.
+Use this sequence when removing `containers` from a key's targets on an
+existing stack.
 
-After narrowing a scope, Effigy reconciles a prior Compose environment
-delivery before reusing the stack. If active tasks prevent recreation, finish
-them and retry. If `runtime.env` or `runtime.json` still contains excluded
-keys or Effigy cannot verify the files, startup refuses. Finish tasks using
-the environment, run `effigy container <name> down`, and clear its old Effigy
-runtime files before bringing it back up. If a runtime directory persists
-on a bind mount or volume, remove only the two Effigy files there.
-A process that already read a value keeps its copy until it exits.
+1. Confirm that Compose services and their startup or runtime-file readers no
+   longer depend on the key. Finish managed sessions using the stack.
+2. Run `effigy container <name> down` for each affected environment while its
+   original declaration and identity still resolve. Confirm that the old
+   services are gone. On persistent mounts or volumes, remove any remaining
+   Effigy `runtime.env` and `runtime.json` at the old delivery path.
+3. Update the targets and bring the stack back up. Rotate the credential if
+   you need to invalidate copies already read or stored elsewhere.
+
+Editing targets alone can leave prior delivery in place. For example, an
+empty runtime-file delivery leaves existing files on disk, and live holders
+can prevent Compose from recreating services with a new environment.
 
 Read-only checks (`status`, `logs`, `stats`), exec/shell against an
 already running runtime, `down`, and `reset` do not unlock the vault. Reset

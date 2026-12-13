@@ -114,8 +114,8 @@ pub fn reconcile_observing(
 /// that already holds `Gate(Env)`: the spawned group belongs to that owner, and
 /// a second admitted run would wait on the gate this one holds. Every other
 /// apply keeps [`reconcile`] and never sees the owner.
-/// When live holders prevent the apply, `reuse` checks the running generation
-/// under the same gate before the caller can attach to it.
+/// When live holders prevent the apply, `reuse` prepares the running
+/// environment under the same gate before the caller can attach to it.
 pub fn reconcile_owned(
     ctx: &EnvContext<'_>,
     env: &EnvRef,

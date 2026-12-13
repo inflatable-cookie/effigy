@@ -1174,7 +1174,6 @@ fn resolved_runtime(
             })
             .collect(),
         warnings: Vec::new(),
-        excluded_env: Default::default(),
     }
 }
 

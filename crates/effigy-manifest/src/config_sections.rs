@@ -43,7 +43,7 @@ pub use release::{
     ManifestReleaseIdentityKind, ManifestReleaseTargetConfig, ManifestReleaseTargetKind,
 };
 pub(crate) use secrets::{
-    is_container_secret_scope_path, reject_retired_vault_keys, retired_vault_policy_key,
+    reject_retired_container_secret_scope, reject_retired_vault_keys, retired_vault_policy_key,
     retired_vault_policy_line,
 };
 pub use secrets::{

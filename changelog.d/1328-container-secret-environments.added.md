@@ -1,1 +1,0 @@
-Container secrets can declare a `container_environments` allowlist. Effigy resolves and delivers those keys only for the named environments, so backing-only environments can start unattended when they have no eligible keys. Task and Rhai delivery keep their own access rules.

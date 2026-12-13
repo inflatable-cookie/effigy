@@ -66,6 +66,9 @@ and consumer repo setup.
 
 ## Core Rules
 
+- Derive behavior from the requested operation and existing declarations
+  first. Add configuration only for a choice Effigy cannot safely infer, and
+  record why the existing model is insufficient (Tom, 2026-12-13).
 - Non-secret config belongs in typed config files or generated runtime config,
   not secret stores.
 - Secret declarations belong in the Effigy manifest so required names,
@@ -261,7 +264,8 @@ Injection rules:
   process environment injection
 - managed tasks that set `secrets = "required"` receive declared
   `targets = ["tasks"]` values across their child process launches, even when
-  the child shell commands do not spell out the env names directly
+  the child shell commands do not spell out the env names directly. This is
+  session-wide task delivery, with no per-pane isolation
 - schema-sensitive and Effigy-injected secrets remain protected at any length;
   unprovenanced ambient host-process values qualify at eight bytes or more,
   excluding signed ASCII decimal integers (052 K12 classification boundary)
@@ -316,25 +320,11 @@ Injection rules:
   local bring-ups as described in Unlock Policy. Other task-secret access keeps
   its existing `dev` session rules; the key is never handed to another task's
   children
-- a key may declare `container_environments` alongside a `containers` target.
-  The allowlist is nonempty and contains distinct exact names of effective
-  `[containers.<name>]` declarations after includes, overlays and bundle inputs
-  are composed. A `required` override preserves the inherited allowlist.
-  Array extension cannot append to this field. Omission allows all environments,
-  including inline workspace containers, which have no named identity
-- container activation filters eligible keys before vault path discovery,
-  unlock, required handling and warnings. The selected environment owns the
-  decision even when it borrows `data_from` another environment. Compose project
-  and service names have no effect. The rule is per environment and leaves the
-  other secret targets independent
-- explicit and task-initiated applies use the same filter for Compose env
-  and runtime-file delivery. Changed Compose delivery is reconciled before
-  reuse. A live holder that prevents a needed recreation causes a refusal.
-  When either Effigy runtime file can still expose an excluded key, or its
-  contents cannot be verified, activation refuses with cleanup guidance and
-  preserves the files for the operator. Generated runtime files are checked
-  before Compose applies, even when switching away from runtime-file delivery
-- a declared eligible container key that is not delivered is reported once, naming the
+- explicit container bring-up and implicit environment ensure select keys
+  targeting `containers` before consulting the vault. With no such keys the
+  container operation skips the vault. A JWT consumed only by later managed
+  exec belongs to `tasks`
+- a declared container key that is not delivered is reported once, naming the
   key, the reason and the fix, and recorded under `warnings` in the bring-up's
   JSON envelope; required keys still fail the bring-up, and no bring-up writes
   an empty runtime secret file
@@ -503,6 +493,17 @@ The engine proof
 `faults_engine_vault_rotation` lives with the shared writer, replacing the
 kernel's engine placeholder. `test:secrets:callers` and `test:secrets:cli` cover
 CLI/Rhai/task/container parity, including simultaneous CLI and Rhai updates.
+
+## Moving delivery from containers to tasks
+
+Target changes govern future resolution. A live holder can keep a Compose
+service and its old environment running, and an empty runtime-file delivery
+leaves the previous files in place. Finish the affected sessions and tear down
+the old environment before changing targets. Verify that the old services are
+gone and remove remaining Effigy `runtime.env` and `runtime.json` files from
+persistent delivery locations. Rotate the value when previously delivered
+copies need to lose access. See the
+[secrets guide](../../guides/075-secrets-and-vault-guide.md#use-in-containers).
 
 ## Acceptance Criteria
 

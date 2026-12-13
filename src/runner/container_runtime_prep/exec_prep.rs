@@ -137,18 +137,20 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
                 },
                 || {
                     use crate::runner::container_command::secret_env;
-                    let reuse = || {
-                        if let Some(secrets) =
-                            secret_env::resolve_secret_runtime_for_reuse(repo_root, policy)?
-                        {
-                            secret_env::reuse_container_secret_runtime(
-                                repo_root, policy, &secrets,
-                            )?;
-                            *applied_secrets.borrow_mut() = Some(secrets);
-                        }
+                    if policy.compose_source != effigy_containers::EffectiveComposeSource::Generated
+                        || policy.secret_delivery
+                            != effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles
+                    {
+                        return Ok(());
+                    }
+                    let refresh = || {
+                        let secrets =
+                            secret_env::resolve_secret_runtime_for_apply(repo_root, policy)?;
+                        secret_env::stage_container_secret_runtime(repo_root, policy, &secrets)?;
+                        *applied_secrets.borrow_mut() = Some(secrets);
                         Ok::<_, RunnerError>(())
                     };
-                    reuse().map_err(|error| {
+                    refresh().map_err(|error| {
                         let message = error.to_string();
                         *failure.borrow_mut() = Some(error);
                         effigy_containers::environment::BackendError::NotStarted(message)
@@ -274,15 +276,12 @@ pub(super) fn deliver_applied_runtime_secret_files(
     Ok(())
 }
 
-/// A runtime-file delivery with values writes them after readiness. An apply
-/// with exclusions still checks a direct Compose service's existing files.
+/// A runtime-file delivery with resolved values writes them after readiness.
 pub(super) fn deliver_applied_runtime_secret_files_with(
     secrets: &ResolvedContainerSecretRuntime,
     write: impl FnOnce(&ResolvedContainerSecretRuntime) -> Result<Vec<String>, RunnerError>,
 ) -> Result<Vec<String>, RunnerError> {
-    if !crate::runner::container_command::secret_env::writes_runtime_secret_files(secrets)
-        && secrets.excluded_env.is_empty()
-    {
+    if !crate::runner::container_command::secret_env::writes_runtime_secret_files(secrets) {
         return Ok(Vec::new());
     }
     write(secrets)

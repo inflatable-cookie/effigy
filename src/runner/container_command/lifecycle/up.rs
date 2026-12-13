@@ -322,7 +322,7 @@ fn run_container_up_inner(
                 Ok(())
             },
             || {
-                crate::runner::container_command::secret_env::reuse_container_secret_runtime(
+                crate::runner::container_command::secret_env::stage_container_secret_runtime(
                     repo_root,
                     &plan.policy,
                     &plan.secret_runtime,

@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use crate::{ManifestContainersConfig, ManifestError, ManifestInlineTaskDefinition};
+use crate::ManifestInlineTaskDefinition;
 
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -124,87 +123,37 @@ pub struct ManifestSecretKeyConfig {
     pub required: bool,
     #[serde(default)]
     pub targets: Vec<ManifestSecretTarget>,
-    /// Allowlist of named container environments that receive this key. Omit to allow all environments.
-    #[serde(default)]
-    #[schemars(length(min = 1))]
-    pub container_environments: Option<Vec<String>>,
     #[serde(default)]
     pub description: Option<String>,
 }
 
-impl ManifestSecretKeyConfig {
-    pub fn targets_container(&self, environment: Option<&str>) -> bool {
-        self.targets.contains(&ManifestSecretTarget::Containers)
-            && self.container_environments.as_ref().is_none_or(|names| {
-                environment.is_some_and(|name| names.iter().any(|allowed| allowed == name))
-            })
+/// Reject the unreleased allowlist at its source, before defaults or overlays
+/// can obscure which declaration must change.
+pub(crate) fn reject_retired_container_secret_scope(
+    path: &std::path::Path,
+    raw: &toml::Value,
+) -> Result<(), crate::ManifestError> {
+    let Some(keys) = raw
+        .get("secrets")
+        .and_then(|secrets| secrets.get("keys"))
+        .and_then(toml::Value::as_table)
+    else {
+        return Ok(());
+    };
+    if let Some((name, _)) = keys
+        .iter()
+        .find(|(_, key)| key.get("container_environments").is_some())
+    {
+        return Err(crate::ManifestError::Compose {
+            path: path.to_path_buf(),
+            detail: format!(
+                "`container_environments` in `[secrets.keys.{name}]` was removed. \
+                 Delete the field here and remove `containers` from `targets` if the key is only \
+                 used by tasks. Keeping `containers` makes the key eligible in every container environment."
+            ),
+        });
     }
-}
-
-impl ManifestSecretsConfig {
-    pub(crate) fn validate_container_environments(
-        &self,
-        manifest_path: &Path,
-        containers: Option<&ManifestContainersConfig>,
-    ) -> Result<(), ManifestError> {
-        for (name, key) in &self.keys {
-            let Some(environments) = &key.container_environments else {
-                continue;
-            };
-            let invalid = |detail: &str| ManifestError::Compose {
-                path: manifest_path.to_path_buf(),
-                detail: format!("`[secrets.keys.{name}].container_environments` {detail}"),
-            };
-            if !key.targets.contains(&ManifestSecretTarget::Containers) {
-                return Err(invalid(
-                    "requires `containers` in `targets`; add the target or remove the allowlist",
-                ));
-            }
-            if environments.is_empty() {
-                return Err(invalid(
-                    "must list at least one `[containers.<name>]` environment",
-                ));
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            for environment in environments {
-                if environment.is_empty()
-                    || matches!(environment.as_str(), "." | "..")
-                    || environment.contains(['/', '\\', ':', '*', '?', '[', ']'])
-                    || environment
-                        .chars()
-                        .any(|ch| ch.is_whitespace() || ch.is_control())
-                {
-                    return Err(invalid(&format!(
-                        "contains invalid environment name \"{}\"; use an exact `[containers.<name>]` name",
-                        environment.escape_debug()
-                    )));
-                }
-                if !seen.insert(environment) {
-                    return Err(invalid(&format!(
-                        "lists environment `{environment}` more than once; remove the duplicate"
-                    )));
-                }
-                if !containers.is_some_and(|config| config.environments.contains_key(environment)) {
-                    return Err(invalid(&format!("names unknown environment `{environment}`; use a `[containers.<name>]` name from the composed manifest")));
-                }
-            }
-            let env_name = secret_env_name(name);
-            if let Some((other, _)) = self.keys.iter().find(|(other, config)| {
-                *other != name
-                    && config.targets.contains(&ManifestSecretTarget::Containers)
-                    && secret_env_name(other) == env_name
-            }) {
-                return Err(invalid(&format!("cannot distinguish `{name}` from container secret `{other}` because both use `{env_name}`; rename one of the keys")));
-            }
-        }
-        Ok(())
-    }
-}
-
-pub(crate) fn is_container_secret_scope_path(path: &str) -> bool {
-    path.strip_prefix("secrets.keys.")
-        .and_then(|key| key.strip_suffix(".container_environments"))
-        .is_some_and(|key| !key.is_empty())
+    Ok(())
 }
 
 /// The environment name a declared secret or named host process is delivered
