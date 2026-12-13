@@ -118,6 +118,10 @@ pub(in crate::runner) fn reconcile(effect: &Effect, _cx: &CleanupContext) -> Obs
     ))
 }
 
+pub(in crate::runner) fn reverify_after_later_release(effect: &Effect) -> bool {
+    effect.spec.kind == EXEC_GROUP
+}
+
 fn verified_own(effect: &Effect) -> Observed<Fence> {
     Observed::Verified(effect.spec.target.clone(), evidence())
 }
@@ -477,6 +481,10 @@ mod tests {
 
         fn reconcile(&mut self, effect: &Effect, cx: &CleanupContext) -> Observed<Reconciled> {
             reconcile(effect, cx)
+        }
+
+        fn reverify_after_later_release(&self, effect: &Effect) -> bool {
+            reverify_after_later_release(effect)
         }
     }
 

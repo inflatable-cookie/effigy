@@ -18,6 +18,13 @@ pub trait SettlementAdapter {
     /// Policy can retain a borrowed resource. Returning Verified(Retained) does
     /// not grant authority to stop an environment; that requires its own run.
     fn reconcile(&mut self, effect: &Effect, cx: &CleanupContext) -> Observed<Reconciled>;
+    /// Whether an unresolved effect of this engine should be re-verified if a
+    /// later adapter effect in the same settle pass releases (for example, a
+    /// remote exec-group whose backing environment was stopped later in the
+    /// pass).
+    fn reverify_after_later_release(&self, _effect: &Effect) -> bool {
+        false
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reconciled {
@@ -203,15 +210,22 @@ impl Run<'_> {
         // effects before evaluating attachments so a stopped environment's
         // remote group is verified absent instead of leaving false residue.
         let mut unresolved: Vec<String> = Vec::new();
+        let mut reverify_pass = false;
         loop {
             unresolved.clear();
-            let mut saw_unresolved = false;
-            let mut released_after_unresolved = false;
+            let mut saw_reverify_candidate = false;
+            let mut released_after_candidate = false;
             for effect in effects
                 .iter()
                 .rev()
                 .filter(|effect| !effect.state.terminal() && effect.spec.kind != attachments::KIND)
             {
+                if reverify_pass
+                    && effect.spec.kind != crate::remote::KIND
+                    && !adapter.reverify_after_later_release(effect)
+                {
+                    continue;
+                }
                 // A settle that runs out of budget names the effect it could not
                 // finish, and any effect that already recorded why it is residue,
                 // so the operator acts on that effect instead of only the clock
@@ -267,9 +281,6 @@ impl Run<'_> {
                                 )
                             },
                         )?;
-                        if saw_unresolved {
-                            released_after_unresolved = true;
-                        }
                         continue;
                     }
                     // The same core must survive an Unknown or a lost settlement
@@ -400,19 +411,30 @@ impl Run<'_> {
                     )?;
                     state
                 };
-                if !settled_state.terminal() {
-                    saw_unresolved = true;
-                } else if saw_unresolved && settled_state == EffectState::Released {
-                    released_after_unresolved = true;
+                let is_adapter_effect = effect.spec.kind != children::KIND
+                    && effect.spec.kind != crate::objects::KIND
+                    && effect.spec.kind != socket::KIND
+                    && effect.spec.kind != crate::custody::KIND
+                    && effect.spec.kind != crate::remote::KIND;
+                let is_reverify_candidate = effect.spec.kind == crate::remote::KIND
+                    || adapter.reverify_after_later_release(effect);
+                if !settled_state.terminal() && is_reverify_candidate {
+                    saw_reverify_candidate = true;
+                } else if saw_reverify_candidate
+                    && is_adapter_effect
+                    && settled_state == EffectState::Released
+                {
+                    released_after_candidate = true;
                 }
                 crate::fault_point!(SettleEffectAfter)?;
             }
             // Machine/gateway runs (`batch`) defer effect writes to the close
             // transaction and do not host container exec-groups, so they
             // deliberately settle in a single pass.
-            if batch || !saw_unresolved || !released_after_unresolved {
+            if reverify_pass || batch || !saw_reverify_candidate || !released_after_candidate {
                 break;
             }
+            reverify_pass = true;
             effects = self.effects()?;
         }
         for effect in effects

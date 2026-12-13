@@ -76,3 +76,7 @@ pub(in crate::runner) fn reconcile_effect(
 ) -> Observed<Reconciled> {
     settlement::reconcile(effect, cx)
 }
+
+pub(in crate::runner) fn reverify_effect_after_later_release(effect: &Effect) -> bool {
+    settlement::reverify_after_later_release(effect)
+}

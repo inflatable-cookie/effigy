@@ -656,6 +656,10 @@ impl SettlementAdapter for ContainerRemoteAdapter {
     fn reconcile(&mut self, _: &Effect, _: &CleanupContext) -> Observed<Reconciled> {
         Observed::Unknown(UnknownReason::Inconsistent("no reconcile".into()))
     }
+
+    fn reverify_after_later_release(&self, effect: &Effect) -> bool {
+        effect.spec.kind == "managed:exec-group"
+    }
 }
 
 #[test]

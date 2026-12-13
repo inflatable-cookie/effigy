@@ -611,6 +611,9 @@ impl SettlementAdapter for TaskSettlement {
             "no engine adapter settles this effect".to_owned(),
         ))
     }
+    fn reverify_after_later_release(&self, effect: &Effect) -> bool {
+        crate::runner::managed_run::reverify_effect_after_later_release(effect)
+    }
 }
 
 /// The recovery command a run records: rerunning the task settles an
