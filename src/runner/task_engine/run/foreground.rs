@@ -100,7 +100,7 @@ impl TaskRun {
                 Wait::Until(lock_wait_until)
             },
             acknowledge: Vec::new(),
-            next: kernel::next_invocation(&request.target.label)?,
+            next: kernel::next_invocation(&request.target.label, &request.target.root)?,
             custody: Some(LifecyclePlan {
                 executable: kernel::executable()?,
                 placement: LifecyclePlacement::Inline,
@@ -271,7 +271,7 @@ impl TaskRun {
                     id: new_run_id()?,
                     wait: Wait::FailFast,
                     acknowledge: Vec::new(),
-                    next: kernel::next_invocation(label)?,
+                    next: kernel::next_invocation(label, &self.target.root)?,
                     custody: Some(LifecyclePlan {
                         executable: kernel::executable()?,
                         placement: LifecyclePlacement::Inline,

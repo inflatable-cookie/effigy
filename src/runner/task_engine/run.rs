@@ -494,7 +494,7 @@ impl TaskRun {
         } else {
             Wait::Until(started + Duration::from_millis(request.lock_wait_ms))
         };
-        let next = kernel::next_invocation(&request.target.label)?;
+        let next = kernel::next_invocation(&request.target.label, &request.target.root)?;
         let cx = kernel::effects();
         let cleanup = kernel::cleanup()?;
         let mut provenance = BTreeMap::new();
@@ -788,7 +788,7 @@ impl TaskRun {
                     id: new_run_id()?,
                     wait: Wait::FailFast,
                     acknowledge: Vec::new(),
-                    next: kernel::next_invocation(&self.target.label)?,
+                    next: kernel::next_invocation(&self.target.label, &self.target.root)?,
                     custody: Some(LifecyclePlan {
                         executable: kernel::executable()?,
                         placement: LifecyclePlacement::Inline,

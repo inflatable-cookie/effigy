@@ -627,7 +627,7 @@ pub(in crate::runner) fn request_stop(record: &RunRecord) -> Result<StopStarted,
     let cx = kernel::effects();
     if record.view.state == "interrupted" {
         let cleanup = kernel::cleanup()?;
-        let next = kernel::next_invocation(&record.task)?;
+        let next = kernel::next_invocation(&record.task, record.root.owning_directory().path())?;
         return effigy_kernel::run::settle_interrupted(
             &cx,
             &root,

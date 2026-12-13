@@ -139,3 +139,8 @@ runs strict Clippy for `aarch64-unknown-linux-gnu` across the workspace with
 zig as the cross C compiler, and needs zig on PATH for the full scope. It does
 not replace a native build or proof. The `fault-injection` feature's hooks exist
 only under test builds.
+
+Managed task recovery accepts repository-owned built-in names, including retired
+names. For these names the recorded recovery command includes the resolved
+checkout root, so dispatch applies the same explicit-task precedence even when
+invoked from another directory. Undeclared retired commands remain retired.
