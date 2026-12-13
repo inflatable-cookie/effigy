@@ -514,3 +514,11 @@ The task's plan carries `parallel` only when it has such a step: one entry per
 group with `index`, `step`, the same four bound fields and `members` (`index`,
 `member`, `kind`, `target`). `admission` is `heavy` when the task or a group
 member declares it.
+
+For `effigy.config.v1` inspection, `result.bundle_git` is null unless the
+loaded bundle is Git-backed. Otherwise it contains `requested_ref`,
+`selected_ref`, and `revision`. A null ref denotes the default floating ref;
+`revision` is the full loaded Git object ID or null when unavailable. The
+selected ref can differ from the request after a compatibility selection or
+when an existing lock still selects an earlier declaration. This metadata
+does not refresh the lock or query upstream.

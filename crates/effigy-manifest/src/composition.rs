@@ -32,6 +32,7 @@ pub struct LoadedTaskManifest {
     /// layer it came from (bundle default, machine-local user config, or this
     /// project's `[bundle]` keys).
     pub bundle_inputs: Vec<BundleInputResolution>,
+    pub bundle_git: Option<crate::bundles::BundleGitProvenance>,
 }
 
 impl LoadedTaskManifest {
@@ -145,6 +146,7 @@ pub fn load_task_manifest_with_inspection(
         bundle_root: bundle_defaults.root,
         bundle_name: bundle_defaults.name,
         bundle_inputs: bundle_defaults.inputs,
+        bundle_git: bundle_defaults.git_provenance,
     })
 }
 
