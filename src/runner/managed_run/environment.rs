@@ -1165,6 +1165,10 @@ fn probe_backend_socket(target: SocketAddr, host: &str, path: &str) -> BackendSo
 
 /// Queries `/proc/net/tcp` and `/proc/net/tcp6` inside `service` to determine
 /// whether `port` is currently in `TCP_LISTEN` (`0A`) state inside the guest.
+///
+/// Filtering happens inside the container via POSIX `sh` so the captured output
+/// is bounded to a single token (`LISTEN` or `CLOSED`) even when the container
+/// has thousands of connections.
 fn probe_guest_port_in_container(
     repo: &Path,
     binding: &Binding,
@@ -1174,16 +1178,10 @@ fn probe_guest_port_in_container(
     let Ok(policy) = settlement::policy(repo, binding) else {
         return GuestPortState::Unavailable;
     };
+    let script = guest_proc_net_tcp_filter_script(port, "/proc/net/tcp", "/proc/net/tcp6");
     let args = effigy_containers::compose::compose_args(
         &policy,
-        [
-            "exec",
-            "-T",
-            service,
-            "sh",
-            "-c",
-            "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null",
-        ],
+        ["exec", "-T", service, "sh", "-c", script.as_str()],
     );
     let (program, resolved_args) =
         effigy_containers::compose::compose_invocation_for_repo(repo, &policy, &args);
@@ -1211,16 +1209,50 @@ fn probe_guest_port_in_container(
     match output {
         Observed::Verified(output, _) if output.exit.code == 0 => {
             let text = String::from_utf8_lossy(&output.output);
-            if !text.contains("local_address") {
-                return GuestPortState::Unavailable;
-            }
-            if proc_net_tcp_port_is_listening(&text, port) {
-                GuestPortState::Listening
-            } else {
-                GuestPortState::NotListening
-            }
+            parse_guest_port_probe_output(&text, output.truncated, port)
         }
         _ => GuestPortState::Unavailable,
+    }
+}
+
+/// Builds a POSIX `sh` snippet that scans `tcp_path` and `tcp6_path` for `port`
+/// in state `0A` (`TCP_LISTEN`) and prints `LISTEN` or `CLOSED`.
+fn guest_proc_net_tcp_filter_script(port: u16, tcp_path: &str, tcp6_path: &str) -> String {
+    let hex_upper = format!("{port:04X}");
+    let hex_lower = format!("{port:04x}");
+    format!(
+        "h=0; f=0; \
+         for file in {tcp} {tcp6}; do \
+           [ -r \"$file\" ] || continue; \
+           h=1; \
+           while read -r sl local rem st rest; do \
+             case \"$st:$local\" in \
+               0A:*:{hex_upper}|0a:*:{hex_upper}|0A:*:{hex_lower}|0a:*:{hex_lower}) f=1; break ;; \
+             esac; \
+           done < \"$file\"; \
+           [ \"$f\" = 1 ] && break; \
+         done; \
+         if [ \"$f\" = 1 ]; then echo LISTEN; elif [ \"$h\" = 1 ]; then echo CLOSED; fi",
+        tcp = effigy_core::shell::shell_quote(tcp_path),
+        tcp6 = effigy_core::shell::shell_quote(tcp6_path),
+    )
+}
+
+/// Interprets the output of [`probe_guest_port_in_container`]. A truncated
+/// capture that did not already prove `Listening` is always `Unavailable` and
+/// is never interpreted as `NotListening`.
+fn parse_guest_port_probe_output(text: &str, truncated: bool, port: u16) -> GuestPortState {
+    let trimmed = text.trim();
+    if trimmed == "LISTEN" || proc_net_tcp_port_is_listening(text, port) {
+        return GuestPortState::Listening;
+    }
+    if truncated {
+        return GuestPortState::Unavailable;
+    }
+    if trimmed == "CLOSED" || text.contains("local_address") {
+        GuestPortState::NotListening
+    } else {
+        GuestPortState::Unavailable
     }
 }
 
@@ -2525,6 +2557,78 @@ mod tests {
         assert!(proc_net_tcp_port_is_listening(procfs, 8080));
         // Unbound port.
         assert!(!proc_net_tcp_port_is_listening(procfs, 9000));
+    }
+
+    /// A truncated procfs capture must never be treated as `NotListening`, and
+    /// the in-container POSIX filter finds an IPv6 listener even when `/proc/net/tcp`
+    /// alone exceeds the 64 KiB capture limit.
+    #[test]
+    fn guest_port_probe_handles_truncation_and_listeners_beyond_64kib() {
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+        let mut big_tcp = String::from(header);
+        for i in 0..800 {
+            big_tcp.push_str(&format!(
+                "  {i}: 0100007F:9000 0100007F:9001 01 00000000:00000000 00:00000000 00000000 0 0 {i} 1 0 100 0 0 10 0\n"
+            ));
+        }
+        assert!(
+            big_tcp.len() > 64 * 1024,
+            "fixture must exceed 64 KiB capture limit"
+        );
+
+        // 1. If a raw capture was truncated before seeing the listener, report Unavailable
+        //    rather than falsely claiming NotListening.
+        assert_eq!(
+            parse_guest_port_probe_output(&big_tcp[..64 * 1024], true, 8080),
+            GuestPortState::Unavailable
+        );
+        assert_eq!(
+            parse_guest_port_probe_output(&big_tcp, false, 8080),
+            GuestPortState::NotListening
+        );
+
+        // 2. The in-container POSIX filter scans both files completely and emits a single
+        //    bounded token, finding an IPv6 listener on port 8080 (`1F90`) beyond 64 KiB.
+        let dir = tempfile::tempdir().expect("procfs fixture");
+        let tcp_path = dir.path().join("tcp");
+        let tcp6_path = dir.path().join("tcp6");
+        std::fs::write(&tcp_path, &big_tcp).expect("write tcp");
+        let tcp6 = format!(
+            "{header}   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 999 1 0 100 0 0 10 0\n"
+        );
+        std::fs::write(&tcp6_path, &tcp6).expect("write tcp6");
+
+        let script = guest_proc_net_tcp_filter_script(
+            8080,
+            tcp_path.to_str().expect("tcp path"),
+            tcp6_path.to_str().expect("tcp6 path"),
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .expect("run guest filter script");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            parse_guest_port_probe_output(&stdout, false, 8080),
+            GuestPortState::Listening
+        );
+
+        let closed_script = guest_proc_net_tcp_filter_script(
+            9999,
+            tcp_path.to_str().expect("tcp path"),
+            tcp6_path.to_str().expect("tcp6 path"),
+        );
+        let closed_out = std::process::Command::new("/bin/sh")
+            .args(["-c", &closed_script])
+            .output()
+            .expect("run guest filter script for closed port");
+        assert!(closed_out.status.success());
+        let closed_stdout = String::from_utf8_lossy(&closed_out.stdout);
+        assert_eq!(
+            parse_guest_port_probe_output(&closed_stdout, false, 9999),
+            GuestPortState::NotListening
+        );
     }
 
     /// Behind a container runtime forwarder that accepts TCP and closes with
