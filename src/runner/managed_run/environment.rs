@@ -40,7 +40,8 @@ const COLD_BUILD_MAX_BUDGET: Duration = Duration::from_secs(1800);
 /// publishes, so every entry that waits for it names them (effigy#458).
 const ENVIRONMENT_PROGRESS_READ: Duration = Duration::from_millis(250);
 
-/// One `health_wait` route together with any manifest-proven owning workloads.
+/// One `health_wait` route together with any manifest-proven owning workloads
+/// and container target metadata for guest listener observation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::runner) struct RouteCheck {
     pub(in crate::runner) url: String,
@@ -48,6 +49,10 @@ pub(in crate::runner) struct RouteCheck {
     /// `PORT`, `[[deploy.model.services]]`, distinct container `service`, or a
     /// single container workload). Empty when ownership is not statically bound.
     pub(in crate::runner) owner_workloads: Vec<String>,
+    /// Container service serving this route inside the guest, when known.
+    pub(in crate::runner) container_service: Option<String>,
+    /// Container port serving this route inside the guest, when known.
+    pub(in crate::runner) container_port: Option<u16>,
 }
 
 /// The environment one managed run brings up, or borrows.
@@ -313,18 +318,35 @@ impl WorkloadLiveness {
             .max()
     }
 
-    /// Returns a diagnostic detail when all relevant (or all manifest-owned)
-    /// workloads for `route` have exited before it answered.
+    /// Returns a diagnostic detail when the workload(s) responsible for `route`
+    /// have exited before it answered:
+    /// - When `route.owner_workloads` is populated from manifest metadata, fails
+    ///   fast once all listed owning workloads have exited (preserving
+    ///   legitimate non-owner one-shot sibling exits).
+    /// - When `route.owner_workloads` is empty (ordinary multi-workload manifest
+    ///   without optional ownership metadata), fails fast if any relevant
+    ///   container workload exits before the route answers so a serving process
+    ///   exiting `0` never stalls until the cold-build ceiling.
     fn exited_owner_detail(&self, route: &RouteCheck) -> Option<String> {
         let relevant = self.relevant_workloads_for(route);
-        if !relevant.is_empty() && relevant.iter().all(|workload| !workload.alive) {
-            if !route.owner_workloads.is_empty() && relevant.len() == 1 {
-                return Some(format!(
-                    "owning workload `{}` exited before it answered",
-                    relevant[0].name
-                ));
+        if !route.owner_workloads.is_empty() {
+            if !relevant.is_empty() && relevant.iter().all(|workload| !workload.alive) {
+                if relevant.len() == 1 {
+                    return Some(format!(
+                        "owning workload `{}` exited before it answered",
+                        relevant[0].name
+                    ));
+                }
+                return Some("all owning workloads exited before it answered".to_owned());
             }
-            return Some("all managed workloads exited before it answered".to_owned());
+            return None;
+        }
+        if let Some(exited) = relevant.iter().find(|workload| !workload.alive) {
+            let code = exited.exit.unwrap_or(0);
+            return Some(format!(
+                "workload `{}` exited with code {code} before it answered",
+                exited.name
+            ));
         }
         if self.total() > 0 && self.alive() == 0 {
             return Some("all managed workloads exited before it answered".to_owned());
@@ -389,9 +411,10 @@ pub(in crate::runner) struct RouteHealth {
 /// tests supply the listener they serve.
 type PrivateListener = Box<dyn Fn(bool) -> Result<Option<SocketAddr>, String> + Send>;
 
-/// One route probe implementation. Production uses `curl`; tests can supply
-/// deterministic probes.
-type RouteProbe = Box<dyn Fn(&str, Option<SocketAddr>) -> Result<ProbeOutcome, String> + Send>;
+/// One route probe implementation. Production uses `curl` plus guest/backend
+/// listener classification; tests can supply deterministic probes.
+type RouteProbe =
+    Box<dyn Fn(&RouteCheck, Option<SocketAddr>) -> Result<ProbeOutcome, String> + Send>;
 
 /// One poll of [`RouteHealth`].
 pub(in crate::runner) enum Health {
@@ -402,6 +425,8 @@ pub(in crate::runner) enum Health {
 
 impl RouteHealth {
     pub(in crate::runner) fn new(plan: &EnvironmentPlan) -> Self {
+        let repo = plan.repo.clone();
+        let binding = plan.binding.clone();
         Self {
             routes: plan.routes.clone(),
             ready_lines: plan.ready_lines.clone(),
@@ -417,7 +442,9 @@ impl RouteHealth {
             backoff: Duration::from_millis(250),
             last: String::new(),
             private_listener: Box::new(crate::runner::gateway_client::private_route_probe_listener),
-            probe: Box::new(default_route_probe),
+            probe: Box::new(move |route, private| {
+                default_route_probe_with_context(route, private, Some((&repo, &binding)))
+            }),
         }
     }
 
@@ -507,7 +534,7 @@ impl RouteHealth {
                     ));
                 }
             };
-            let observed = match (self.probe)(&route.url, private) {
+            let observed = match (self.probe)(&route, private) {
                 Ok(outcome) => outcome,
                 Err(reason) => return Health::Failed(reason),
             };
@@ -747,9 +774,20 @@ fn format_workload_exit_failure(url: &str, detail: &str, last: &str) -> String {
     }
 }
 
-fn default_route_probe(url: &str, private: Option<SocketAddr>) -> Result<ProbeOutcome, String> {
+fn default_route_probe(
+    route: &RouteCheck,
+    private: Option<SocketAddr>,
+) -> Result<ProbeOutcome, String> {
+    default_route_probe_with_context(route, private, None)
+}
+
+fn default_route_probe_with_context(
+    route: &RouteCheck,
+    private: Option<SocketAddr>,
+    container: Option<(&Path, &Binding)>,
+) -> Result<ProbeOutcome, String> {
     match find_program("curl") {
-        Some(curl) => Ok(probe_route(&curl, url, private)),
+        Some(curl) => Ok(probe_route_with_context(&curl, route, private, container)),
         None => Err("`health_wait` needs `curl` on PATH to probe routes".to_owned()),
     }
 }
@@ -940,7 +978,24 @@ fn exec_ready(
 /// One `health_wait` route probe: any status other than a gateway or
 /// connection failure (000, 502, 503, 504), run under a probe guard. A
 /// `private` listener is connected to instead of the name's own resolution.
+#[cfg(test)]
 fn probe_route(curl: &Path, url: &str, private: Option<SocketAddr>) -> ProbeOutcome {
+    let route = RouteCheck {
+        url: url.to_owned(),
+        owner_workloads: Vec::new(),
+        container_service: None,
+        container_port: None,
+    };
+    probe_route_with_context(curl, &route, private, None)
+}
+
+fn probe_route_with_context(
+    curl: &Path,
+    route: &RouteCheck,
+    private: Option<SocketAddr>,
+    container: Option<(&Path, &Binding)>,
+) -> ProbeOutcome {
+    let url = route.url.as_str();
     let observe = task_engine::observe_context(ROUTE_PROBE + Duration::from_secs(1));
     let mut argv: Vec<OsString> = vec![
         curl.into(),
@@ -979,15 +1034,25 @@ fn probe_route(curl: &Path, url: &str, private: Option<SocketAddr>) -> ProbeOutc
                     "answered {}",
                     if code.is_empty() { "nothing" } else { &code }
                 )),
-                "502" => match backend_listener_state(url) {
-                    BackendProbeState::ConfirmedClosed
-                    | BackendProbeState::RuntimeForwarderUnopened => {
-                        ProbeOutcome::Unreachable("answered 502".to_owned())
-                    }
-                    BackendProbeState::ConfirmedOpen => {
-                        ProbeOutcome::Unhealthy("answered 502".to_owned())
-                    }
-                },
+                "502" => {
+                    let target = url_host(url)
+                        .and_then(crate::runner::gateway_client::route_upstream_target);
+                    let guest_probe = |check: &RouteCheck| match (
+                        container,
+                        check.container_service.as_deref(),
+                        check.container_port,
+                    ) {
+                        (Some((repo, binding)), Some(service), Some(port)) => {
+                            probe_guest_port_in_container(repo, binding, service, port)
+                        }
+                        _ => GuestPortState::Unavailable,
+                    };
+                    let host_holder = |port: u16| {
+                        effigy_containers::policy::ports::port_holder(port)
+                            .map(|holder| holder.is_runtime_managed())
+                    };
+                    classify_502_backend(route, target, &guest_probe, &host_holder)
+                }
                 "503" | "504" => ProbeOutcome::Unhealthy(format!("answered {code}")),
                 _ => ProbeOutcome::Ready,
             }
@@ -997,87 +1062,196 @@ fn probe_route(curl: &Path, url: &str, private: Option<SocketAddr>) -> ProbeOutc
     }
 }
 
-/// Independent reachability state of a gateway route's backend listener.
+/// Authoritative guest listener state read from `/proc/net/tcp{,6}` inside the
+/// target container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackendProbeState {
-    /// Direct TCP connect returned `ConnectionRefused`: nothing is bound.
-    ConfirmedClosed,
-    /// Host port is confirmed to be held by a container runtime port-forwarder
-    /// (`docker-proxy`, `colima`, `limactl`, `gvproxy`, etc.) and immediately
-    /// closed the connection with EOF/reset because the guest port is not open.
-    RuntimeForwarderUnopened,
-    /// Direct probe received HTTP bytes (including 502), or a non-runtime
-    /// application listener accepted TCP and closed/reset/held the connection,
-    /// or no gateway upstream target exists to prove the listener closed.
-    ConfirmedOpen,
+enum GuestPortState {
+    Listening,
+    NotListening,
+    Unavailable,
 }
 
-/// Resolves the registered gateway upstream for `url` and probes it directly
-/// with the route's own `GET <path>` and `Host` header.
-fn backend_listener_state(url: &str) -> BackendProbeState {
-    let Some(host) = url_host(url) else {
-        return BackendProbeState::ConfirmedOpen;
-    };
-    let Some(target) = crate::runner::gateway_client::route_upstream_target(host) else {
-        return BackendProbeState::ConfirmedOpen;
-    };
-    probe_backend_listener(target, host, url_path(url))
+/// Direct TCP/HTTP exchange result against a gateway route's upstream target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackendSocketExchange {
+    ConnectionRefused,
+    AnsweredOrHeld,
+    ClosedWithoutReply,
 }
 
-/// Probes `target` directly with `GET <path>` and `Host: <host>` to determine
-/// whether a backend HTTP listener is open and answering, independent of the
-/// HTTP status code it returns.
-fn probe_backend_listener(target: SocketAddr, host: &str, path: &str) -> BackendProbeState {
+/// Classifies an HTTP `502` response using independent backend/guest listener
+/// evidence:
+/// 1. Direct URL (no gateway target): the endpoint itself answered `502` -> `Unhealthy`.
+/// 2. Gateway target refuses TCP -> `Unreachable`.
+/// 3. Gateway target answers HTTP bytes or holds TCP open -> `Unhealthy`.
+/// 4. Gateway target accepts TCP then closes with EOF/reset:
+///    - Authoritative guest `/proc/net/tcp{,6}` check distinguishes an open
+///      guest server resetting GET (`Listening` -> `Unhealthy`) from an unopened
+///      guest (`NotListening` -> `Unreachable`) behind a runtime port-forwarder.
+///    - When guest procfs is unavailable, only an affirmatively identified
+///      non-runtime host process (`Some(false)`) proves the listener is open;
+///      unavailable inventory (`None`) or a runtime forwarder (`Some(true)`) is
+///      never turned into evidence that the listener opened.
+fn classify_502_backend(
+    route: &RouteCheck,
+    target: Option<SocketAddr>,
+    guest_probe: &dyn Fn(&RouteCheck) -> GuestPortState,
+    host_holder: &dyn Fn(u16) -> Option<bool>,
+) -> ProbeOutcome {
+    let Some(target) = target else {
+        return ProbeOutcome::Unhealthy("answered 502".to_owned());
+    };
+    let host = url_host(&route.url).unwrap_or("localhost");
+    let path = url_path(&route.url);
+    match probe_backend_socket(target, host, path) {
+        BackendSocketExchange::ConnectionRefused => {
+            ProbeOutcome::Unreachable("answered 502".to_owned())
+        }
+        BackendSocketExchange::AnsweredOrHeld => ProbeOutcome::Unhealthy("answered 502".to_owned()),
+        BackendSocketExchange::ClosedWithoutReply => {
+            match guest_probe(route) {
+                GuestPortState::Listening => {
+                    return ProbeOutcome::Unhealthy("answered 502".to_owned());
+                }
+                GuestPortState::NotListening => {
+                    return ProbeOutcome::Unreachable("answered 502".to_owned());
+                }
+                GuestPortState::Unavailable => {}
+            }
+            if target.ip().is_loopback() && host_holder(target.port()) == Some(false) {
+                ProbeOutcome::Unhealthy("answered 502".to_owned())
+            } else {
+                ProbeOutcome::Unreachable("answered 502".to_owned())
+            }
+        }
+    }
+}
+
+/// Probes `target` directly with `GET <path>` and `Host: <host>`.
+fn probe_backend_socket(target: SocketAddr, host: &str, path: &str) -> BackendSocketExchange {
     use std::io::{ErrorKind, Read, Write};
     let timeout = Duration::from_millis(500);
     let mut stream = match std::net::TcpStream::connect_timeout(&target, timeout) {
         Ok(stream) => stream,
         Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
-            return BackendProbeState::ConfirmedClosed;
+            return BackendSocketExchange::ConnectionRefused;
         }
-        Err(_) => return BackendProbeState::ConfirmedOpen,
+        Err(_) => return BackendSocketExchange::AnsweredOrHeld,
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    let closed_without_reply = if stream.write_all(request.as_bytes()).is_err() {
-        true
-    } else {
-        let mut buf = [0u8; 16];
-        match stream.read(&mut buf) {
-            Ok(0) => true,
-            Ok(_) => false,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::ConnectionRefused
-                        | ErrorKind::ConnectionReset
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::BrokenPipe
-                ) =>
-            {
-                true
-            }
-            // A read timeout after TCP connect means a peer accepted and held
-            // the connection open: fail closed as open.
-            Err(_) => false,
+    if stream.write_all(request.as_bytes()).is_err() {
+        return BackendSocketExchange::ClosedWithoutReply;
+    }
+    let mut buf = [0u8; 16];
+    match stream.read(&mut buf) {
+        Ok(0) => BackendSocketExchange::ClosedWithoutReply,
+        Ok(_) => BackendSocketExchange::AnsweredOrHeld,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            ) =>
+        {
+            BackendSocketExchange::ClosedWithoutReply
         }
+        Err(_) => BackendSocketExchange::AnsweredOrHeld,
+    }
+}
+
+/// Queries `/proc/net/tcp` and `/proc/net/tcp6` inside `service` to determine
+/// whether `port` is currently in `TCP_LISTEN` (`0A`) state inside the guest.
+fn probe_guest_port_in_container(
+    repo: &Path,
+    binding: &Binding,
+    service: &str,
+    port: u16,
+) -> GuestPortState {
+    let Ok(policy) = settlement::policy(repo, binding) else {
+        return GuestPortState::Unavailable;
     };
-    if !closed_without_reply {
-        return BackendProbeState::ConfirmedOpen;
-    }
-    // An immediate EOF/reset after TCP connect is only evidence of an unopened
-    // guest listener when the host port is confirmed to be held by a container
-    // runtime port-forwarder; an application listener closing GET connections
-    // is already open and broken, so it must fail closed at the 60s budget.
-    if target.ip().is_loopback()
-        && effigy_containers::policy::ports::port_holder(target.port())
-            .is_some_and(|holder| holder.is_runtime_managed())
-    {
-        BackendProbeState::RuntimeForwarderUnopened
+    let args = effigy_containers::compose::compose_args(
+        &policy,
+        [
+            "exec",
+            "-T",
+            service,
+            "sh",
+            "-c",
+            "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null",
+        ],
+    );
+    let (program, resolved_args) =
+        effigy_containers::compose::compose_invocation_for_repo(repo, &policy, &args);
+    let resolved_program = if program.contains('/') {
+        OsString::from(program)
     } else {
-        BackendProbeState::ConfirmedOpen
+        effigy_containers::compose::resolve_host_cli_program(program)
+    };
+    let mut argv = Vec::with_capacity(resolved_args.len() + 1);
+    argv.push(resolved_program);
+    argv.extend(resolved_args);
+    let observe = task_engine::observe_context(Duration::from_secs(3));
+    let output = observe.probe_process(ProbeCommand {
+        argv,
+        cwd: repo.to_path_buf(),
+        env: ["PATH", "HOME", "DOCKER_HOST", "COLIMA_HOME"]
+            .into_iter()
+            .filter_map(|key| {
+                std::env::var_os(key).map(|value| (OsString::from(key), EnvValue::Plain(value)))
+            })
+            .collect::<BTreeMap<_, _>>(),
+        deadline: Duration::from_secs(2),
+        max_output: 64 * 1024,
+    });
+    match output {
+        Observed::Verified(output, _) if output.exit.code == 0 => {
+            let text = String::from_utf8_lossy(&output.output);
+            if !text.contains("local_address") {
+                return GuestPortState::Unavailable;
+            }
+            if proc_net_tcp_port_is_listening(&text, port) {
+                GuestPortState::Listening
+            } else {
+                GuestPortState::NotListening
+            }
+        }
+        _ => GuestPortState::Unavailable,
     }
+}
+
+/// Parses Linux `/proc/net/tcp` and `/proc/net/tcp6` content for a socket on
+/// `port` in state `0A` (`TCP_LISTEN`).
+fn proc_net_tcp_port_is_listening(contents: &str, port: u16) -> bool {
+    for line in contents.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(_slot) = fields.next() else {
+            continue;
+        };
+        let Some(local_addr) = fields.next() else {
+            continue;
+        };
+        let Some(_rem_addr) = fields.next() else {
+            continue;
+        };
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        if !state.eq_ignore_ascii_case("0A") {
+            continue;
+        }
+        let Some((_, hex_port)) = local_addr.rsplit_once(':') else {
+            continue;
+        };
+        if u16::from_str_radix(hex_port, 16) == Ok(port) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The `--connect-to` pair for a private listener. curl keeps the URL's host
@@ -1260,6 +1434,8 @@ mod tests {
         RouteCheck {
             url,
             owner_workloads,
+            container_service: None,
+            container_port: None,
         }
     }
 
@@ -1288,7 +1464,7 @@ mod tests {
         budget: Duration,
         explicit_budget: bool,
         stall_budget: Duration,
-        probe: impl Fn(&str, Option<SocketAddr>) -> Result<ProbeOutcome, String> + Send + 'static,
+        probe: impl Fn(&RouteCheck, Option<SocketAddr>) -> Result<ProbeOutcome, String> + Send + 'static,
     ) -> RouteHealth {
         RouteHealth {
             explicit_budget,
@@ -1774,31 +1950,30 @@ mod tests {
             |_, _| Ok(ProbeOutcome::Unreachable("answered 502".to_owned())),
         );
         let start = Instant::now();
-        // One-shot workload exited 0 while another workload is still alive: keep waiting.
-        let one_still_alive = WorkloadLiveness {
+        // In an ordinary multi-workload manifest without optional ownership metadata,
+        // a serving workload exiting 0 before the route answers fails fast immediately
+        // even while a sibling workload stays alive and logging.
+        let initial = WorkloadLiveness {
             workloads: vec![
-                exited_workload("migrate", true, 0, start),
-                live_workload("server", true, start),
+                live_workload("api", true, start),
+                live_workload("web", true, start),
             ],
         };
-        assert!(matches!(
-            health.poll_at(start, &one_still_alive),
-            Health::Pending
-        ));
+        assert!(matches!(health.poll_at(start, &initial), Health::Pending));
 
-        // Once all workloads exit before the route answers, fail fast.
-        let all_exited = WorkloadLiveness {
+        let serving_exited_zero = WorkloadLiveness {
             workloads: vec![
-                exited_workload("migrate", true, 0, start),
-                exited_workload("server", true, 0, start),
+                exited_workload("api", true, 0, start),
+                live_workload("web", true, start + Duration::from_secs(2)),
             ],
         };
-        let Health::Failed(reason) = health.poll_at(start + Duration::from_millis(20), &all_exited)
+        let Health::Failed(reason) =
+            health.poll_at(start + Duration::from_secs(2), &serving_exited_zero)
         else {
-            panic!("all workloads exiting must fail fast");
+            panic!("serving workload exiting 0 in ordinary multi-workload manifest must fail fast");
         };
         assert!(
-            reason.contains("all managed workloads exited before it answered"),
+            reason.contains("workload `api` exited with code 0 before it answered"),
             "{reason}"
         );
         assert!(reason.contains("answered 502"), "{reason}");
@@ -1985,28 +2160,27 @@ mod tests {
         };
         use std::io::{Read, Write};
 
-        // 1. Distinguish ConfirmedClosed vs ConfirmedOpen for an application listener
-        //    that accepts TCP and closes GET with EOF (not a runtime port-forwarder).
+        // 1. Distinguish ConnectionRefused vs ClosedWithoutReply directly, and verify
+        //    classify_502_backend for an application listener closing GET with EOF.
         let eof_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind eof listener");
         let eof_addr = eof_listener.local_addr().expect("eof addr");
         std::thread::spawn(move || {
-            for stream in eof_listener.incoming().take(4) {
+            for stream in eof_listener.incoming().take(8) {
                 let Ok(stream) = stream else { return };
                 drop(stream);
             }
         });
         assert_eq!(
-            probe_backend_listener(eof_addr, "private-502.test", "/"),
-            BackendProbeState::ConfirmedOpen,
-            "an application listener closing GET with EOF is already open, not a runtime forwarder"
+            probe_backend_socket(eof_addr, "private-502.test", "/"),
+            BackendSocketExchange::ClosedWithoutReply
         );
         let closed_addr = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp");
             l.local_addr().expect("temp addr")
         };
         assert_eq!(
-            probe_backend_listener(closed_addr, "private-502.test", "/"),
-            BackendProbeState::ConfirmedClosed
+            probe_backend_socket(closed_addr, "private-502.test", "/"),
+            BackendSocketExchange::ConnectionRefused
         );
 
         // 2. Real private gateway + listening backend that closes synthetic HEAD /
@@ -2228,8 +2402,8 @@ mod tests {
         };
         let start = Instant::now();
 
-        // Case 1: Root domain `https://acme.test/` with actively compiling `front`,
-        // quiet `jobs` and `admin` past 300s, and a coincidental one-shot `acme` that exited 0.
+        // Case 1: Root domain `https://acme.test/` with actively compiling `front`
+        // and quiet siblings (`jobs`, `admin`, `api`) past 300s -> must succeed at 409s.
         let ready = Arc::new(AtomicBool::new(false));
         let probe_ready = ready.clone();
         let mut root_health = scripted_health(
@@ -2253,7 +2427,6 @@ mod tests {
                     live_workload("admin", true, start),
                     live_workload("api", true, start),
                     live_workload("jobs", true, start),
-                    exited_workload("acme", true, 0, start),
                 ],
             };
             assert!(
@@ -2269,7 +2442,6 @@ mod tests {
                 live_workload("admin", true, start),
                 live_workload("api", true, start),
                 live_workload("jobs", true, start),
-                exited_workload("acme", true, 0, start),
             ],
         };
         assert!(matches!(
@@ -2333,6 +2505,152 @@ mod tests {
             reason.contains("within 1800s while waiting for its listener to open"),
             "{reason}"
         );
+    }
+
+    /// Parses Linux `/proc/net/tcp` and `/proc/net/tcp6` to distinguish a
+    /// listening guest socket (`0A`) from non-listening states (`01`, `06`).
+    #[test]
+    fn proc_net_tcp_port_is_listening_distinguishes_listen_from_other_states() {
+        let procfs = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0BB8 00000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 100 1 0 100 0 0 10 0
+   1: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 101 1 0 100 0 0 10 0
+   2: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 102 1 0 100 0 0 10 0
+";
+        // 0x0BB8 = 3000 is ESTABLISHED (01), not LISTEN (0A).
+        assert!(!proc_net_tcp_port_is_listening(procfs, 3000));
+        // 0x1435 = 5173 is LISTEN (0A) on IPv4.
+        assert!(proc_net_tcp_port_is_listening(procfs, 5173));
+        // 0x1F90 = 8080 is LISTEN (0A) on IPv6.
+        assert!(proc_net_tcp_port_is_listening(procfs, 8080));
+        // Unbound port.
+        assert!(!proc_net_tcp_port_is_listening(procfs, 9000));
+    }
+
+    /// Behind a container runtime forwarder that accepts TCP and closes with
+    /// EOF, authoritative guest listener observation distinguishes:
+    /// 1. An unopened guest (`NotListening`) -> `Unreachable`, allowing cold builds past 60s.
+    /// 2. An open-and-resetting guest (`Listening`) -> `Unhealthy`, starting the 60s clock.
+    /// 3. Unavailable host inventory (`port_holder == None`) + unavailable guest probe ->
+    ///    never turns unavailable inventory into `ConfirmedOpen`, allowing cold builds past 60s.
+    #[test]
+    fn runtime_forwarder_eof_distinguishes_open_and_unopened_guest_and_unavailable_inventory() {
+        let forwarder = std::net::TcpListener::bind("127.0.0.1:0").expect("bind forwarder");
+        let forwarder_addr = forwarder.local_addr().expect("forwarder addr");
+        std::thread::spawn(move || {
+            for stream in forwarder.incoming().take(12) {
+                let Ok(stream) = stream else { return };
+                drop(stream);
+            }
+        });
+        let check = RouteCheck {
+            url: "https://api.acme.test/health".to_owned(),
+            owner_workloads: vec!["api".to_owned()],
+            container_service: Some("workspace".to_owned()),
+            container_port: Some(3000),
+        };
+        let start = Instant::now();
+        let active = |secs: u64| WorkloadLiveness {
+            workloads: vec![live_workload(
+                "api",
+                true,
+                start + Duration::from_secs(secs),
+            )],
+        };
+
+        // 1. Unopened guest behind a runtime forwarder: stays Unreachable past 60s.
+        let mut unopened = scripted_health(
+            check.url.clone(),
+            Duration::from_secs(60),
+            false,
+            Duration::from_secs(300),
+            move |route, _| {
+                Ok(classify_502_backend(
+                    route,
+                    Some(forwarder_addr),
+                    &|_| GuestPortState::NotListening,
+                    &|_| Some(true),
+                ))
+            },
+        );
+        unopened.routes[0] = check.clone();
+        assert!(matches!(
+            unopened.poll_at(start, &active(0)),
+            Health::Pending
+        ));
+        assert!(
+            unopened.listener_opened.is_none(),
+            "unopened guest behind runtime forwarder must not start the 60s clock"
+        );
+        assert!(matches!(
+            unopened.poll_at(start + Duration::from_secs(120), &active(120)),
+            Health::Pending
+        ));
+
+        // 2. Open-and-resetting guest behind the same runtime forwarder: starts 60s clock
+        //    and fails closed at 60s even while the workload keeps logging.
+        let mut open_resetting = scripted_health(
+            check.url.clone(),
+            Duration::from_secs(60),
+            false,
+            Duration::from_secs(300),
+            move |route, _| {
+                Ok(classify_502_backend(
+                    route,
+                    Some(forwarder_addr),
+                    &|_| GuestPortState::Listening,
+                    &|_| Some(true),
+                ))
+            },
+        );
+        open_resetting.routes[0] = check.clone();
+        assert!(matches!(
+            open_resetting.poll_at(start, &active(0)),
+            Health::Pending
+        ));
+        assert!(
+            open_resetting.listener_opened.is_some(),
+            "open guest resetting GET behind runtime forwarder must start the 60s clock"
+        );
+        let Health::Failed(reason) =
+            open_resetting.poll_at(start + Duration::from_secs(60), &active(60))
+        else {
+            panic!("open-and-resetting guest must fail at 60s budget even while logging");
+        };
+        assert!(
+            reason.contains("within 60s after its listener became reachable"),
+            "{reason}"
+        );
+
+        // 3. Unavailable host inventory (e.g. `lsof` missing -> `None`) + unavailable guest
+        //    probe + EOF: must NOT treat unavailable inventory as an open listener.
+        let mut unavailable_inventory = scripted_health(
+            check.url.clone(),
+            Duration::from_secs(60),
+            false,
+            Duration::from_secs(300),
+            move |route, _| {
+                Ok(classify_502_backend(
+                    route,
+                    Some(forwarder_addr),
+                    &|_| GuestPortState::Unavailable,
+                    &|_| None,
+                ))
+            },
+        );
+        unavailable_inventory.routes[0] = check;
+        assert!(matches!(
+            unavailable_inventory.poll_at(start, &active(0)),
+            Health::Pending
+        ));
+        assert!(
+            unavailable_inventory.listener_opened.is_none(),
+            "unavailable port inventory must not be treated as proof that the listener opened"
+        );
+        assert!(matches!(
+            unavailable_inventory.poll_at(start + Duration::from_secs(120), &active(120)),
+            Health::Pending
+        ));
     }
 
     /// A route that becomes ready only after the explicit or post-listener

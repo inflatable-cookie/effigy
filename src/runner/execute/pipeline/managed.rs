@@ -1383,9 +1383,18 @@ fn managed_readiness_route_checks(
                 &container_workloads,
                 &deploy_services,
             );
+            let container_service = route
+                .service
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(policy.primary_service.as_str())
+                .to_owned();
             Some(RouteCheck {
                 url,
                 owner_workloads,
+                container_service: Some(container_service),
+                container_port: route.port,
             })
         })
         .collect()
