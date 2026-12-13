@@ -3,8 +3,9 @@ use effigy_cli::{SecretsArgs, SecretsExportFormat, SecretsSubcommand};
 
 /// One row per distinct `secrets` subcommand mapping: the subcommand word,
 /// its positional/flag vocabulary and the local `--repo`/`--json` arms of
-/// `parse_secrets_read_command`, `parse_secrets_named_command`,
-/// `parse_secrets_import_command` and `parse_secrets_export_command`.
+/// `parse_secrets_init_command`, `parse_secrets_read_command`,
+/// `parse_secrets_named_command`, `parse_secrets_import_command` and
+/// `parse_secrets_export_command`.
 #[test]
 fn parse_secrets_subcommands_map_their_flags() {
     let cases: &[(&[&str], Command)] = &[
@@ -28,8 +29,16 @@ fn parse_secrets_subcommands_map_their_flags() {
         (
             &["secrets", "init", "--repo", "/tmp/repo", "--json"],
             Command::Secrets(SecretsArgs {
-                subcommand: SecretsSubcommand::Init,
+                subcommand: SecretsSubcommand::Init { if_missing: false },
                 repo_override: Some(PathBuf::from("/tmp/repo")),
+                output_json: true,
+            }),
+        ),
+        (
+            &["secrets", "init", "--if-missing", "--json"],
+            Command::Secrets(SecretsArgs {
+                subcommand: SecretsSubcommand::Init { if_missing: true },
+                repo_override: None,
                 output_json: true,
             }),
         ),

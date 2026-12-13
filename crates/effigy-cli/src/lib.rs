@@ -238,7 +238,11 @@ pub struct SecretsArgs {
 pub enum SecretsSubcommand {
     List,
     Doctor,
-    Init,
+    Init {
+        /// Treat an existing, valid vault as a successful no-op instead of
+        /// refusing, so a bootstrap step can rerun.
+        if_missing: bool,
+    },
     Unlock,
     Lock,
     Import {

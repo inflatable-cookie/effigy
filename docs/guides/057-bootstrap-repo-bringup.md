@@ -34,7 +34,7 @@ refuses with its replacement.
 
 ```toml
 [bootstrap]
-setup = ["workspace:js:prepare"]                   # deterministic preparation
+setup = ["secrets init --if-missing", "workspace:js:prepare"]  # deterministic preparation
 seed = ["container data seed", "seed:legacy-mariadb"] # ordered first-time seeds
 start = "dev"                                       # one selector; --no-start skips it
 submodules = true                                   # recursive init at recorded commits
@@ -47,9 +47,12 @@ path = "../book"
 
 - `setup` is an ordered list of entries, each exactly what you would type after
   `effigy`: a task selector, a task with arguments, or a built-in command such as
-  `secrets init`. Each one runs at the checkout through the same pipeline as
+  `secrets init --if-missing`. Each one runs at the checkout through the same pipeline as
   `effigy <entry>`, so environment, gateway, readiness, secrets and cleanup
-  behave identically. A task entry runs on the bootstrap surface.
+  behave identically. A task entry runs on the bootstrap surface. A step that
+  must survive a rerun uses the idempotent form: `secrets init --if-missing`
+  succeeds without changes once a valid vault exists and still fails on a
+  broken one, whereas bare `secrets init` refuses an existing vault.
 - `seed` is an ordered list dispatched like `setup`. Interactive URL onboarding runs it by default; existing checkouts and non-interactive sessions skip it unless `--seed` is passed. `--no-seed` always skips it.
 - `start` is one ordinary selector. URL onboarding starts it by default; non-interactive existing checkouts skip it. A repo with no long-running process simply
   omits it; bootstrap then stops after `setup`.

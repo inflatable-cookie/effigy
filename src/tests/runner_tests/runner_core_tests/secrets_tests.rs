@@ -133,7 +133,7 @@ fn secrets_init_creates_empty_encrypted_vault() {
     let _env = secret_test_env("vault-passphrase", None);
 
     let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: true,
     }))
@@ -187,7 +187,7 @@ fn secrets_init_non_tty_refusal_names_public_passphrase_environment_variable() {
     );
 
     let error = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -232,7 +232,7 @@ targets = ["rhai"]
     let _env = secret_test_env("vault-passphrase", None);
 
     let out = run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: true,
     }))
@@ -275,6 +275,113 @@ targets = ["rhai"]
             .value
             .expose(),
         "postgres://secret-value"
+    );
+}
+
+fn run_secrets_init(
+    root: &std::path::Path,
+    if_missing: bool,
+    output_json: bool,
+) -> Result<String, String> {
+    run_command(Command::Secrets(SecretsArgs {
+        subcommand: SecretsSubcommand::Init { if_missing },
+        repo_override: Some(root.to_path_buf()),
+        output_json,
+    }))
+    .map_err(|error| error.to_string())
+}
+
+/// Without `--if-missing`, a missing vault is created as before.
+#[test]
+fn secrets_init_if_missing_creates_a_missing_vault() {
+    let root = temp_workspace("secrets-init-if-missing-missing");
+    write_root_manifest(&root, declared_secrets_manifest());
+    let _env = secret_test_env("vault-passphrase", None);
+
+    let out = run_secrets_init(&root, true, true).expect("if-missing should create the vault");
+
+    let parsed = parse_json_output_with_schema_version(&out, "effigy.secrets.v1", 1);
+    assert_eq!(parsed["action"].as_str(), Some("init"));
+    assert_eq!(parsed["changed"].as_bool(), Some(true));
+    let envelope = read_test_vault(&root.join(".effigy/secrets/local.vault"));
+    assert!(envelope
+        .decrypt_with_passphrase("vault-passphrase")
+        .expect("decrypt")
+        .records
+        .is_empty());
+}
+
+/// A bootstrap rerun reports a valid existing vault as a no-op: it does not
+/// modify, re-key or unlock it, and says so in text and `--json`.
+#[test]
+fn secrets_init_if_missing_is_a_no_op_for_an_existing_valid_vault() {
+    let root = temp_workspace("secrets-init-if-missing-noop");
+    write_root_manifest(&root, declared_secrets_manifest());
+    let vault_path = root.join(".effigy/secrets/local.vault");
+    {
+        let _env = secret_test_env("vault-passphrase", None);
+        run_secrets_init(&root, false, false).expect("the first init creates the vault");
+    }
+    // No passphrase is available here on a non-TTY test: any attempt to open
+    // the vault would fail, so a success proves the no-op never unlocks it.
+    let _env = secret_test_env_clear();
+    let before = fs::read(&vault_path).expect("read the vault before the rerun");
+
+    let text = run_secrets_init(&root, true, false).expect("if-missing should be a no-op");
+    assert!(text.contains("status: vault already initialized"), "{text}");
+
+    let json = run_secrets_init(&root, true, true).expect("if-missing --json should be a no-op");
+    let parsed = parse_json_output_with_schema_version(&json, "effigy.secrets.v1", 1);
+    assert_eq!(parsed["action"].as_str(), Some("init"));
+    assert_eq!(parsed["changed"].as_bool(), Some(false));
+    assert_eq!(
+        parsed["summary"].as_str(),
+        Some("vault already initialized")
+    );
+
+    let after = fs::read(&vault_path).expect("read the vault after the rerun");
+    assert_eq!(before, after, "if-missing must not rewrite the vault");
+    assert!(read_test_vault(&vault_path)
+        .decrypt_with_passphrase("vault-passphrase")
+        .is_ok());
+}
+
+/// Bare `secrets init` keeps its fail-closed refusal.
+#[test]
+fn secrets_init_still_refuses_an_existing_vault_without_if_missing() {
+    let root = temp_workspace("secrets-init-existing-refusal");
+    write_root_manifest(&root, declared_secrets_manifest());
+    let vault_path = root.join(".effigy/secrets/local.vault");
+    {
+        let _env = secret_test_env("vault-passphrase", None);
+        run_secrets_init(&root, false, false).expect("the first init creates the vault");
+    }
+    let _env = secret_test_env_clear();
+    let before = fs::read(&vault_path).expect("read the vault before the rerun");
+
+    let error = run_secrets_init(&root, false, false).expect_err("bare init must refuse");
+    assert!(error.contains("secrets vault already exists at"), "{error}");
+    assert_eq!(
+        fs::read(&vault_path).expect("read the vault after the refusal"),
+        before
+    );
+}
+
+/// A broken vault is never mistaken for a cleanly initialized one.
+#[test]
+fn secrets_init_if_missing_refuses_a_corrupt_existing_vault() {
+    let root = temp_workspace("secrets-init-if-missing-corrupt");
+    write_root_manifest(&root, declared_secrets_manifest());
+    let vault_path = root.join(".effigy/secrets/local.vault");
+    fs::create_dir_all(vault_path.parent().expect("vault parent")).expect("mkdir vault dir");
+    fs::write(&vault_path, "{ not a vault").expect("write corrupt vault");
+    let _env = secret_test_env_clear();
+
+    let error = run_secrets_init(&root, true, false).expect_err("a corrupt vault must fail closed");
+    assert!(error.contains("is not valid"), "{error}");
+    assert_eq!(
+        fs::read_to_string(&vault_path).expect("read the corrupt vault"),
+        "{ not a vault"
     );
 }
 
@@ -378,7 +485,7 @@ fn secrets_set_stores_declared_secret_without_printing_value() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -418,7 +525,7 @@ fn secrets_get_prints_one_declared_secret_value() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -450,7 +557,7 @@ fn secrets_get_json_returns_one_declared_secret_value() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -485,7 +592,7 @@ fn secrets_get_rejects_missing_stored_value() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", None);
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -511,7 +618,7 @@ fn secrets_unset_removes_declared_secret() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -571,7 +678,7 @@ fn secrets_doctor_reports_locked_vault_without_passphrase() {
     {
         let _env = secret_test_env("vault-passphrase", None);
         run_command(Command::Secrets(SecretsArgs {
-            subcommand: SecretsSubcommand::Init,
+            subcommand: SecretsSubcommand::Init { if_missing: false },
             repo_override: Some(root.clone()),
             output_json: false,
         }))
@@ -605,7 +712,7 @@ fn secrets_doctor_reports_the_local_dev_key_and_the_keys_it_can_read() {
     {
         let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
         run_command(Command::Secrets(SecretsArgs {
-            subcommand: SecretsSubcommand::Init,
+            subcommand: SecretsSubcommand::Init { if_missing: false },
             repo_override: Some(root.clone()),
             output_json: false,
         }))
@@ -651,7 +758,7 @@ fn secrets_doctor_blocks_unsafe_local_dev_key_permissions() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", None);
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -678,7 +785,7 @@ fn secrets_doctor_blocks_missing_required_when_unlocked() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", None);
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -753,7 +860,7 @@ fn secrets_export_writes_env_file_without_printing_values() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -826,7 +933,7 @@ fn secrets_export_blocks_missing_required_before_writing() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", None);
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -856,7 +963,7 @@ fn secrets_export_fresh_file_mode_is_owner_only() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -896,7 +1003,7 @@ fn secrets_export_existing_destination_replaces_contents_and_secures_mode() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -941,7 +1048,7 @@ fn secrets_export_existing_destination_secures_mode_before_first_write() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -1005,7 +1112,7 @@ fn secrets_export_securing_failure_refuses_before_secret_bytes() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -1066,7 +1173,7 @@ fn secrets_export_permissions_apply_to_opened_object_not_substituted_path() {
     write_root_manifest(&root, declared_secrets_manifest());
     let _env = secret_test_env("vault-passphrase", Some("postgres://secret-value"));
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))
@@ -1141,7 +1248,7 @@ fn secrets_change_passphrase_reencrypts_existing_vault() {
         Some("new-vault-passphrase"),
     );
     run_command(Command::Secrets(SecretsArgs {
-        subcommand: SecretsSubcommand::Init,
+        subcommand: SecretsSubcommand::Init { if_missing: false },
         repo_override: Some(root.clone()),
         output_json: false,
     }))

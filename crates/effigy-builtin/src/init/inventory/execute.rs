@@ -198,7 +198,7 @@ fn command_for_job(id: &str, target_root: &Path) -> Option<Command> {
             output_json: false,
         })),
         "secrets_vault.init" => Some(Command::Secrets(SecretsArgs {
-            subcommand: SecretsSubcommand::Init,
+            subcommand: SecretsSubcommand::Init { if_missing: false },
             repo_override,
             output_json: false,
         })),

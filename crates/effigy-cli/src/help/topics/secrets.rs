@@ -13,7 +13,7 @@ pub(crate) fn render_secrets_help<R: HelpRenderer + ?Sized>(renderer: &mut R) ->
         &[
             "effigy secrets list [--repo <PATH>] [--json]",
             "effigy secrets doctor [--repo <PATH>] [--json]",
-            "effigy secrets init [--repo <PATH>] [--json]",
+            "effigy secrets init [--if-missing] [--repo <PATH>] [--json]",
             "effigy secrets unlock [--repo <PATH>] [--json]",
             "effigy secrets lock [--repo <PATH>] [--json]",
             "effigy secrets import [<PATH>] [--repo <PATH>] [--json]",
@@ -36,6 +36,10 @@ pub(crate) fn render_secrets_help<R: HelpRenderer + ?Sized>(renderer: &mut R) ->
                 "Check declaration/backend config without reading values",
             ),
             ("init", "Create an empty encrypted local vault"),
+            (
+                "--if-missing",
+                "Succeed without changes when a valid vault already exists",
+            ),
             (
                 "unlock",
                 "Authorize local secrets commands and tasks without prompts",
@@ -68,6 +72,7 @@ pub(crate) fn render_secrets_help<R: HelpRenderer + ?Sized>(renderer: &mut R) ->
             "effigy secrets list",
             "effigy secrets doctor",
             "effigy secrets init",
+            "effigy secrets init --if-missing",
             "effigy secrets unlock",
             "effigy secrets lock",
             "effigy secrets import",
