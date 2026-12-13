@@ -8161,7 +8161,13 @@ if ($action eq 'create') {
   my $file = "$state/volume-$name.json";
   unless (-e $file) {
     open my $fh, '>', $file or die "cannot create volume $name: $!";
-    print {$fh} encode_json({ Name => $name, Labels => \%labels });
+    print {$fh} encode_json({
+      Name => $name,
+      Labels => \%labels,
+      Driver => 'local',
+      Mountpoint => "/var/lib/docker/volumes/$name/_data",
+      Options => undef,
+    });
     close $fh or die "cannot save volume $name: $!";
   }
   print "$name\n";

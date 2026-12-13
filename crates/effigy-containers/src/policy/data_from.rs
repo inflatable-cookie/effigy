@@ -12,8 +12,8 @@ use effigy_catalog::volumes::{DockerCommand, ManagedVolume};
 use crate::policy::hosts::scope_token;
 use crate::policy::model::{ContainerPolicyError, EffectiveContainerPolicy};
 use crate::runtime::scope::{
-    MANAGED_LABEL, MOUNT_TARGET_LABEL, PERSIST_LABEL, PROJECT_LABEL, REPO_ROOT_LABEL, SCOPE_LABEL,
-    SERVICE_LABEL, VOLUME_NAME_LABEL,
+    COMPOSE_PROJECT_LABEL, MANAGED_LABEL, MOUNT_TARGET_LABEL, PERSIST_LABEL, PROJECT_LABEL,
+    REPO_ROOT_LABEL, SCOPE_LABEL, SERVICE_LABEL, VOLUME_NAME_LABEL,
 };
 
 /// One peer environment whose services must stop before this environment's
@@ -81,18 +81,50 @@ pub fn borrowed_volume_ensure_commands(
     }
     // A borrower cannot opt into sharing its runtime identity across checkouts.
     let token = scope_token(&policy.repo_root, false)?;
-    Ok(policy
+    policy
         .borrowed_volumes
         .iter()
         .map(|volume| {
-            volume_create_command(
+            if let Some(proof) = policy
+                .render
+                .as_ref()
+                .and_then(|render| render.workspace_data_volumes.get(&volume.name))
+                .filter(|proof| proof.mounted)
+            {
+                return workspace_data_volume_create_command(policy, proof);
+            }
+            Ok(volume_create_command(
                 &policy.repo_root,
                 peer_project_name(policy),
                 volume,
                 token.as_deref(),
-            )
+            ))
         })
-        .collect())
+        .collect()
+}
+
+/// Pre-create with checkout labels even on nerdctl Compose, which only
+/// applies its own project and volume labels to a newly created volume.
+pub(crate) fn workspace_data_volume_create_command(
+    policy: &EffectiveContainerPolicy,
+    proof: &crate::workspace::WorkspaceDataVolume,
+) -> Result<DockerCommand, ContainerPolicyError> {
+    let scope = scope_token(&policy.repo_root, false)?;
+    let mut command = volume_create_command(
+        &policy.repo_root,
+        &proof.owner_project,
+        &proof.volume,
+        scope.as_deref(),
+    );
+    let name = command.args.pop().expect("volume name");
+    command.args.extend([
+        "--label".to_owned(),
+        format!("{COMPOSE_PROJECT_LABEL}={}", proof.owner_project),
+        "--label".to_owned(),
+        format!("com.docker.compose.volume={name}"),
+        name,
+    ]);
+    Ok(command)
 }
 
 /// Label a fresh volume before a raw runtime mount can create it implicitly.

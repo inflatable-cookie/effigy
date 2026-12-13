@@ -229,6 +229,130 @@ catalog = "mailpit"
 catalog = "dbgate"
 "#;
 
+const DATA_FROM_WORKSPACES: &str = r#"
+[systems]
+default = "dev"
+
+[systems.dev]
+container = "stack"
+working_dir = "/workspace"
+default_workspace = "app"
+
+[systems.dev.workspaces.app]
+
+[systems.dev.workspaces.hybrid]
+container = "hybrid"
+working_dir = "/tmp"
+"#;
+
+#[test]
+fn workspace_data_from_keeps_catalog_volume_names_in_both_environments() {
+    with_temp_effigy_home("workspace-data-from", |_| {
+        let _lock = crate::test_env_lock();
+        for service in ["postgres", "dbgate", "silo"] {
+            let root = temp_repo(&format!("workspace-data-from-{service}"));
+            let manifest = ACOW_SHAPED_MANIFEST.replace(
+                "primary_service = \"postgres\"",
+                &format!("primary_service = \"{service}\""),
+            ) + DATA_FROM_WORKSPACES;
+            write_manifest(&root, &manifest);
+            let stack = crate::load_container_policy_for_inspection(&root, Some("stack")).unwrap();
+            let hybrid =
+                crate::load_container_policy_for_inspection(&root, Some("hybrid")).unwrap();
+            let stack_document = compose_document(&stack);
+            let hybrid_document = compose_document(&hybrid);
+            let volumes = &hybrid.render.as_ref().unwrap().workspace_data_volumes;
+            assert_eq!(volumes.len(), 3);
+            for (name, proof) in volumes {
+                let volume = &proof.volume;
+                let mount = format!("{name}:{}", volume.mount_target.as_deref().unwrap());
+                assert_eq!(
+                    stack_document["volumes"][name]["name"].as_str(),
+                    Some(name.as_str())
+                );
+                assert_eq!(
+                    hybrid_document["volumes"][name],
+                    serde_yaml::from_str::<serde_yaml::Value>("{external: true}").unwrap()
+                );
+                for document in [&stack_document, &hybrid_document] {
+                    let mounted = document["services"][&volume.service]["volumes"]
+                        .as_sequence()
+                        .is_some_and(|mounts| {
+                            mounts.iter().any(|entry| entry.as_str() == Some(&mount))
+                        });
+                    // DbGate declares the volume but its fragment has no mount.
+                    assert_eq!(mounted, volume.service != "dbgate", "{mount}");
+                    assert_eq!(proof.mounted, mounted);
+                }
+            }
+            with_colima_nerdctl_preflight(|| {
+                crate::validate_compose_backend_runtime(&root, &hybrid)
+            })
+            .expect("workspace volumes fit the budget with their physical source");
+        }
+    });
+}
+
+fn compose_document(policy: &EffectiveContainerPolicy) -> serde_yaml::Value {
+    serde_yaml::from_str(&policy.read_compose(&policy.compose_files[0]).unwrap()).unwrap()
+}
+
+#[test]
+fn workspace_data_from_refuses_overrides_and_shadowed_catalog_mounts() {
+    with_temp_effigy_home("workspace-data-from-refusal", |_| {
+        let _lock = crate::test_env_lock();
+        let root = temp_repo("workspace-data-from-refusal");
+        let manifest = ACOW_SHAPED_MANIFEST.replace(
+            "[containers.stack]\n",
+            "[containers.stack]\nproject_name = \"probe-dev\"\n",
+        ) + DATA_FROM_WORKSPACES;
+        write_manifest(&root, &manifest);
+        let override_dir = root.join(crate::GENERATED_RUNTIME_COMPOSE_DIR);
+        fs::create_dir_all(&override_dir).unwrap();
+        let override_file = override_dir.join("compose.override.yml");
+        for input in [
+            "volumes: {probe-dev-postgres-data: {external: true}}",
+            "volumes: {probe-dev-postgres-data: {name: probe-dev-postgres-data, external: true}}",
+            "volumes: {probe-dev-postgres-data: {driver_opts: {type: none, o: bind, device: /tmp}}}",
+            "volumes: {impostor: {name: probe-dev-postgres-data}}",
+            "volumes: {impostor: {name: '${BORROWED:-probe-dev-postgres-data}'}}",
+            "services: {postgres: {volumes: ['probe-dev-postgres-data:/var/lib/postgresql/data']}}",
+            "services: {postgres: {volumes: ['${BORROWED:-probe-dev-postgres-data}:/tmp/extra']}}",
+            "services: {postgres: {volumes: ['other:/var/lib/postgresql/./data']}}",
+            "services: {postgres: {tmpfs: ['/var/lib/postgresql/data']}}",
+            "services: {postgres: {configs: [{source: alternate, target: /var/lib/postgresql/data}]}}",
+            "services: {dbgate: {volumes: ['probe-dev-dbgate-data:/root/.dbgate']}}",
+        ] {
+            fs::write(&override_file, input).unwrap();
+            let error = crate::load_container_policy_for_inspection(&root, Some("hybrid")).unwrap_err();
+            assert!(error.to_string().contains("cannot prove generated data_from volume source"), "{input}: {error}");
+        }
+        fs::write(
+            &override_file,
+            "services: {postgres: {environment: {EXTRA: value}}}",
+        )
+        .unwrap();
+        crate::load_container_policy_for_inspection(&root, Some("hybrid"))
+            .expect("an unrelated override preserves the generated mounts");
+        fs::remove_file(override_file).unwrap();
+        fs::create_dir(root.join("scratch")).unwrap();
+        for workspace in ["app", "hybrid"] {
+            write_manifest(&root, &manifest.replace(
+                &format!("[systems.dev.workspaces.{workspace}]\n"),
+                    &format!("[systems.dev.workspaces.{workspace}]\nmounts = [\"./scratch:/var/lib/postgresql/data\"]\n"),
+            ));
+            let error =
+                crate::load_container_policy_for_inspection(&root, Some("hybrid")).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot prove generated data_from volume source"),
+                "{workspace}: {error}"
+            );
+        }
+    });
+}
+
 fn borrowed_volume_names(policy: &EffectiveContainerPolicy) -> Vec<String> {
     let mut names = policy
         .borrowed_volumes

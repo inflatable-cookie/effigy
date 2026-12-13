@@ -2172,6 +2172,8 @@ services:
             shared: Vec::new(),
             request: crate::policy::render::Request::Named(None),
             share_runtime_identity: false,
+            workspace_data_volumes: Default::default(),
+            workspace_data_owner_profile: None,
         });
 
         let staged = crate::artifact_source::stage_compose_render(&mut policy)

@@ -19,7 +19,7 @@ use crate::policy_support::resolve_compose_source;
 use crate::runtime::dns::{materialize_runtime_dns_override, runtime_route_domains};
 use crate::workspace::{
     materialize_runtime_workspace_mount_rewrite, resolve_operator_workspace_for_container,
-    WorkspaceComposeRewrite, WorkspaceExtraMountDecision,
+    WorkspaceComposeRewrite, WorkspaceDataVolume, WorkspaceExtraMountDecision,
 };
 use crate::{
     resolve_catalog_network_contract, DEFAULT_ATTACH_TIMEOUT_SECS, DEFAULT_COLIMA_PROFILE,
@@ -48,7 +48,16 @@ pub fn load_container_policy_for_inspection(
     repo_root: &Path,
     requested_name: Option<&str>,
 ) -> Result<EffectiveContainerPolicy, ContainerPolicyError> {
-    load_policy(repo_root, requested_name, None, false, false, false).map(|(policy, _)| policy)
+    load_workspace_policy_for_inspection(repo_root, requested_name, None)
+}
+
+/// Resolve the plan's exact workspace binding without live staging probes.
+pub fn load_workspace_policy_for_inspection(
+    repo_root: &Path,
+    requested_name: Option<&str>,
+    workspace: Option<&ManifestWorkspaceConfig>,
+) -> Result<EffectiveContainerPolicy, ContainerPolicyError> {
+    load_policy(repo_root, requested_name, workspace, false, false, false).map(|(policy, _)| policy)
 }
 
 /// Resolve the pre-migration declaration of one environment whose
@@ -306,6 +315,7 @@ fn load_policy(
         repo_root,
         bundle_root: loaded.bundle_root.as_deref(),
         containers,
+        manifest: &loaded.manifest,
         default_project_name_base: &default_project_name_base,
         name: &name,
         config,
@@ -313,6 +323,7 @@ fn load_policy(
         declarations: &loaded.evaluation_order,
         workspace: inferred_workspace.as_ref(),
         library_mounts: &library_mounts,
+        forced_workspace_data_peer: None,
         record_optional_extra_mount_decisions,
         translate_retired_compose_file,
         resolve_staged_workspace_source,
@@ -371,6 +382,7 @@ pub fn load_all_container_policies(
                 repo_root,
                 bundle_root: loaded.bundle_root.as_deref(),
                 containers,
+                manifest: &loaded.manifest,
                 default_project_name_base: &default_project_name_base,
                 name,
                 config,
@@ -378,6 +390,7 @@ pub fn load_all_container_policies(
                 declarations: &loaded.evaluation_order,
                 workspace: workspace.as_ref(),
                 library_mounts: &library_mounts,
+                forced_workspace_data_peer: None,
                 record_optional_extra_mount_decisions: false,
                 translate_retired_compose_file: false,
                 resolve_staged_workspace_source: false,
@@ -498,10 +511,12 @@ pub fn effective_attach_mode(
     }
 }
 
+#[derive(Clone, Copy)]
 struct PolicyBuildContext<'a> {
     repo_root: &'a Path,
     bundle_root: Option<&'a Path>,
     containers: &'a ManifestContainersConfig,
+    manifest: &'a effigy_manifest::TaskManifest,
     default_project_name_base: &'a str,
     name: &'a str,
     config: &'a ManifestContainerConfig,
@@ -509,6 +524,9 @@ struct PolicyBuildContext<'a> {
     declarations: &'a [PathBuf],
     workspace: Option<&'a ManifestWorkspaceConfig>,
     library_mounts: &'a [effigy_manifest::LibraryMount],
+    /// A borrower may have an explicit workspace selection. Carry that link
+    /// when resolving its owner's render without the borrower's selection.
+    forced_workspace_data_peer: Option<&'a str>,
     record_optional_extra_mount_decisions: bool,
     /// Only `effigy container migrate` renders the retired `compose_file`
     /// declaration; every ordinary caller refuses it.
@@ -526,6 +544,7 @@ fn build_effective_policy(
         repo_root,
         bundle_root,
         containers,
+        manifest,
         default_project_name_base,
         name,
         config,
@@ -533,6 +552,7 @@ fn build_effective_policy(
         declarations,
         workspace,
         library_mounts,
+        forced_workspace_data_peer,
         record_optional_extra_mount_decisions,
         translate_retired_compose_file,
         resolve_staged_workspace_source,
@@ -585,6 +605,74 @@ fn build_effective_policy(
             "container `{name}` must declare `primary_service`"
         ))
     })?;
+    let mut workspace_data_volumes = if driver == ManifestContainerDriver::Colima {
+        let mut volumes = std::collections::BTreeMap::new();
+        for peer in &data_links.peers {
+            if peer.services.is_empty() {
+                continue;
+            }
+            let peer_workspace =
+                resolve_operator_workspace_for_container(manifest, Some(&peer.environment))?;
+            if workspace.is_none()
+                && peer_workspace.is_none()
+                && forced_workspace_data_peer != Some(peer.environment.as_str())
+            {
+                continue;
+            }
+            let borrowing = data_links.data_from.as_deref() == Some(&peer.environment);
+            let (inventory, owner_project, owner_workspace, owner_primary) = if borrowing {
+                (
+                    &borrowed_volumes,
+                    &peer.project_name,
+                    peer_workspace.as_ref(),
+                    containers.environments[&peer.environment]
+                        .primary_service
+                        .as_deref(),
+                )
+            } else {
+                (
+                    &managed_volumes,
+                    &project_name,
+                    workspace,
+                    Some(primary_service.as_str()),
+                )
+            };
+            for volume in inventory
+                .iter()
+                .filter(|volume| peer.services.contains(&volume.service))
+            {
+                volumes.insert(
+                    volume.name.clone(),
+                    WorkspaceDataVolume {
+                        volume: volume.clone(),
+                        owner_project: owner_project.clone(),
+                        borrowed: borrowing,
+                        mounted: false,
+                        legacy_compact_name: (owner_workspace.is_some()
+                            && owner_primary == Some(volume.service.as_str()))
+                        .then(|| crate::workspace::compact_named_volume_name(&volume.name)),
+                    },
+                );
+            }
+        }
+        volumes
+    } else {
+        Default::default()
+    };
+    let original_mounts = crate::workspace::prove_workspace_data_volumes(
+        name,
+        &compose_files,
+        &workspace_data_volumes,
+        &mut draft,
+    )?;
+    for (name, proof) in &mut workspace_data_volumes {
+        proof.mounted = original_mounts.contains(name);
+    }
+    if config.share_runtime_identity && !workspace_data_volumes.is_empty() {
+        return Err(ContainerPolicyError::TaskInvocation(format!(
+            "container `{name}` cannot use share_runtime_identity with workspace data_from volumes"
+        )));
+    }
     let mut workspace_mount_decisions = Vec::new();
     if driver == ManifestContainerDriver::Colima {
         if let Some(workspace) = workspace {
@@ -600,13 +688,66 @@ fn build_effective_policy(
                     primary_service: &primary_service,
                     library_mounts,
                     managed_volumes: &managed_volumes,
+                    data_volumes: &workspace_data_volumes,
                 },
                 &mut compose_files,
                 record_optional_extra_mount_decisions,
                 &mut draft,
             )?;
+            let workspace_mounts = crate::workspace::prove_workspace_data_volumes(
+                name,
+                &compose_files,
+                &workspace_data_volumes,
+                &mut draft,
+            )?;
+            if workspace_mounts != original_mounts {
+                return Err(ContainerPolicyError::TaskInvocation(format!(
+                    "container `{name}` workspace rewrite changed the catalog data_from mount set"
+                )));
+            }
         }
     }
+    let workspace_data_owner_profile = if workspace_data_volumes
+        .values()
+        .any(|proof| proof.borrowed)
+    {
+        let owner_name = data_links
+            .data_from
+            .as_deref()
+            .expect("borrow has an owner");
+        let owner_workspace = resolve_container_workspace(manifest, Some(owner_name), None)?;
+        let (owner, _) = build_effective_policy(PolicyBuildContext {
+            name: owner_name,
+            config: &containers.environments[owner_name],
+            workspace: owner_workspace.as_ref(),
+            forced_workspace_data_peer: Some(name),
+            record_optional_extra_mount_decisions: false,
+            resolve_staged_workspace_source: false,
+            ..context
+        })?;
+        let owner_volumes = &owner
+            .render
+            .as_ref()
+            .expect("generated owner render")
+            .workspace_data_volumes;
+        for (name, proof) in workspace_data_volumes
+            .iter()
+            .filter(|(_, proof)| proof.borrowed)
+        {
+            if !owner_volumes.get(name).is_some_and(|declared| {
+                !declared.borrowed
+                    && declared.volume.service == proof.volume.service
+                    && declared.mounted == proof.mounted
+            }) {
+                return Err(ContainerPolicyError::TaskInvocation(format!(
+                    "container `{owner_name}` does not generate the borrowed catalog volume `{name}`"
+                )));
+            }
+        }
+        Some(owner.profile)
+    } else {
+        None
+    };
     let dns = config.dns.as_ref().cloned().unwrap_or_default();
     let dns_base_domain = dns.base_domain.clone();
     let mut dns_routes = Vec::new();
@@ -759,6 +900,8 @@ fn build_effective_policy(
     if let Some(render) = &mut policy.render {
         render.request = super::render::Request::Named(workspace.cloned());
         render.share_runtime_identity = config.share_runtime_identity;
+        render.workspace_data_volumes = workspace_data_volumes;
+        render.workspace_data_owner_profile = workspace_data_owner_profile;
     }
     Ok((policy, workspace_mount_decisions))
 }

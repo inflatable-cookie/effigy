@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -5,7 +6,8 @@ use crate::{looks_like_bind_mount_source, parse_mount_parts, ContainerPolicyErro
 
 use super::{
     build_workspace_runtime_environment, build_workspace_runtime_mounts, is_guest_mask_target,
-    RenderedWorkspaceMount, WorkspaceComposeRewrite, WorkspaceExtraMountDecision,
+    RenderedWorkspaceMount, WorkspaceComposeRewrite, WorkspaceDataVolume,
+    WorkspaceExtraMountDecision,
 };
 
 /// Rewrite and validate every Compose file the workspace container will be
@@ -27,11 +29,11 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
         repo_root,
         container_name,
         config,
-        workspace,
         working_dir,
         primary_service,
-        library_mounts,
         managed_volumes,
+        data_volumes,
+        ..
     } = request;
     if compose_files.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -49,19 +51,8 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
             error: std::io::Error::other("compose file has no parent directory"),
         })?
         .to_path_buf();
-    let (injected_mounts, extra_mount_decisions) = build_workspace_runtime_mounts(
-        WorkspaceComposeRewrite {
-            repo_root,
-            container_name,
-            config,
-            workspace,
-            working_dir,
-            primary_service,
-            library_mounts,
-            managed_volumes,
-        },
-        record_optional_extra_mount_decisions,
-    )?;
+    let (injected_mounts, extra_mount_decisions) =
+        build_workspace_runtime_mounts(request, record_optional_extra_mount_decisions)?;
     let injected_targets = injected_mounts
         .iter()
         .map(|mount| mount.target.clone())
@@ -140,6 +131,7 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
     let mut mount_context =
         super::ComposeMountContext::read(&project_dir, Some(&merged_volumes), managed_volumes);
     mount_context.include_workspace_volumes(&injected_mounts);
+    mount_context.include_borrowed_data_volumes(data_volumes);
     // The injected mounts belong to the first file that defines the primary
     // service; the masks belong to the last one, so they are applied after
     // every source file that can replace them.
@@ -219,7 +211,12 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
                 inject_workspace_service_environment(service, &injected_env);
             }
         }
-        compact_workspace_named_volume_mounts(&mut parsed, primary_service, &mask_names);
+        compact_workspace_named_volume_mounts(
+            &mut parsed,
+            primary_service,
+            &mask_names,
+            data_volumes,
+        );
         normalize_runtime_rewrite_paths(&mut parsed, &compose_dir, index == 0);
 
         let rewrite_path = if index == 0 {
@@ -436,7 +433,7 @@ fn describe_compose_entry(entry: &serde_yaml::Value) -> String {
 }
 
 /// The guest target one Compose `volumes` entry names, in either form.
-fn compose_mount_target(entry: &serde_yaml::Value) -> Option<String> {
+pub(super) fn compose_mount_target(entry: &serde_yaml::Value) -> Option<String> {
     if let Some(raw) = entry.as_str() {
         let mut parts = raw.splitn(3, ':');
         let first = parts.next()?.trim();
@@ -458,7 +455,7 @@ fn compose_mount_target(entry: &serde_yaml::Value) -> Option<String> {
 }
 
 /// The source one Compose `volumes` entry names, in either form.
-fn compose_mount_source(entry: &serde_yaml::Value) -> Option<String> {
+pub(super) fn compose_mount_source(entry: &serde_yaml::Value) -> Option<String> {
     if let Some(raw) = entry.as_str() {
         let mut parts = raw.splitn(3, ':');
         let source = parts.next()?.trim();
@@ -571,6 +568,7 @@ fn compact_workspace_named_volume_mounts(
     parsed: &mut serde_yaml::Value,
     primary_service: &str,
     mask_names: &std::collections::BTreeSet<String>,
+    data_volumes: &BTreeMap<String, WorkspaceDataVolume>,
 ) {
     let Some(root) = parsed.as_mapping_mut() else {
         return;
@@ -600,7 +598,7 @@ fn compact_workspace_named_volume_mounts(
             let Some((source, target, options)) = parse_mount_parts(raw) else {
                 continue;
             };
-            if looks_like_bind_mount_source(source) {
+            if looks_like_bind_mount_source(source) || data_volumes.contains_key(source) {
                 continue;
             }
             let short = renamed
@@ -684,7 +682,7 @@ fn compact_workspace_named_volume_mounts(
     }
 }
 
-fn compact_named_volume_name(source: &str) -> String {
+pub(crate) fn compact_named_volume_name(source: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hasher);
     format!("efv-{:016x}", hasher.finish())
@@ -928,6 +926,7 @@ mod overlay_tests {
         config: &'a effigy_manifest::ManifestContainerConfig,
         workspace: &'a effigy_manifest::ManifestWorkspaceConfig,
     ) -> WorkspaceComposeRewrite<'a> {
+        static NO_DATA_VOLUMES: BTreeMap<String, WorkspaceDataVolume> = BTreeMap::new();
         WorkspaceComposeRewrite {
             repo_root,
             container_name: "web",
@@ -937,6 +936,7 @@ mod overlay_tests {
             primary_service: "app",
             library_mounts: &[],
             managed_volumes: &[],
+            data_volumes: &NO_DATA_VOLUMES,
         }
     }
 
