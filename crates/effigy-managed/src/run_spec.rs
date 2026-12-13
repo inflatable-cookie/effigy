@@ -22,8 +22,9 @@ mod sequence;
 pub use sequence::StepEnvAccumulator;
 
 use command::{
-    render_builtin_task_reference_invocation, render_command_template, render_remote_step_command,
-    render_task_command, wrap_command_with_cwd, wrap_command_with_task_env,
+    render_builtin_task_reference_invocation, render_builtin_task_reference_invocation_with_repo,
+    render_command_template, render_remote_step_command, render_task_command,
+    wrap_command_with_cwd, wrap_command_with_task_env,
 };
 pub use command::{render_remote_template, render_unwrapped_task_command};
 
@@ -141,6 +142,20 @@ pub fn render_builtin_reference_invocation(
     repo_root: &Path,
 ) -> Result<String, ManagedError> {
     render_builtin_task_reference_invocation(task_ref, args_rendered, repo_root)
+}
+
+pub fn render_builtin_reference_invocation_with_repo(
+    task_ref: &str,
+    args_rendered: &str,
+    repo_root: &Path,
+    repo_override: Option<&Path>,
+) -> Result<String, ManagedError> {
+    render_builtin_task_reference_invocation_with_repo(
+        task_ref,
+        args_rendered,
+        repo_root,
+        repo_override,
+    )
 }
 
 pub fn render_step_command_template(

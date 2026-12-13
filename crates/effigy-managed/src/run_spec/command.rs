@@ -210,15 +210,27 @@ pub fn render_builtin_task_reference_invocation(
     args_rendered: &str,
     repo_root: &Path,
 ) -> Result<String, ManagedError> {
+    render_builtin_task_reference_invocation_with_repo(task_ref, args_rendered, repo_root, None)
+}
+
+pub fn render_builtin_task_reference_invocation_with_repo(
+    task_ref: &str,
+    args_rendered: &str,
+    repo_root: &Path,
+    repo_override: Option<&Path>,
+) -> Result<String, ManagedError> {
     let executable = resolve_internal_effigy_invocation_prefix(repo_root)?;
     let task = shell_quote(task_ref);
+    let repo = repo_override
+        .map(|repo| format!(" --repo {}", shell_quote(&repo.display().to_string())))
+        .unwrap_or_default();
     if args_rendered.is_empty() {
         Ok(format!(
-            "env EFFIGY_INTERNAL_SUPPRESS_HEADER=1 {executable} {task}"
+            "env EFFIGY_INTERNAL_SUPPRESS_HEADER=1 {executable}{repo} {task}"
         ))
     } else {
         Ok(format!(
-            "env EFFIGY_INTERNAL_SUPPRESS_HEADER=1 {executable} {task} {args_rendered}"
+            "env EFFIGY_INTERNAL_SUPPRESS_HEADER=1 {executable}{repo} {task} {args_rendered}"
         ))
     }
 }
@@ -407,7 +419,8 @@ mod tests {
     use effigy_manifest::ManifestEnvEntry;
 
     use super::{
-        render_builtin_task_reference_invocation, render_command_template,
+        render_builtin_task_reference_invocation,
+        render_builtin_task_reference_invocation_with_repo, render_command_template,
         render_remote_step_command, render_remote_template, render_rhai_step_invocation,
         render_unwrapped_task_command, wrap_remote_command_with_task_env,
     };
@@ -478,6 +491,22 @@ mod tests {
         assert!(
             !rendered.contains("/usr/local/bin/effigy"),
             "a host path uses the host effigy, not the container install: {rendered}"
+        );
+    }
+
+    #[test]
+    fn builtin_task_reference_places_repo_override_before_selector_and_arguments() {
+        let rendered = render_builtin_task_reference_invocation_with_repo(
+            "api",
+            "'--user-option' 'two words'",
+            Path::new("/workspace-root/acowtancy/apps/farmyard"),
+            Some(Path::new("/workspace-root/acowtancy")),
+        )
+        .expect("render child invocation");
+
+        assert_eq!(
+            rendered,
+            "env EFFIGY_INTERNAL_SUPPRESS_HEADER=1 /usr/local/bin/effigy --repo '/workspace-root/acowtancy' 'api' '--user-option' 'two words'"
         );
     }
 

@@ -253,6 +253,38 @@ fn run_manifest_task_run_array_prefixed_task_reference_uses_selected_catalog_cwd
 }
 
 #[test]
+fn run_manifest_task_sequence_run_prefixed_selector_keeps_repo_out_of_forwarded_args() {
+    let root = temp_workspace("run-array-prefixed-sequence-repo-flag-order");
+    let farmyard = root.join("apps/farmyard");
+    fs::create_dir_all(&farmyard).expect("mkdir nested catalog");
+    write_manifest(
+        &root.join("effigy.toml"),
+        r#"[catalog.members]
+farmyard = "apps/farmyard"
+
+[tasks.validate]
+run = [{ task = "farmyard/api alpha --user-option 'two words'" }]
+"#,
+    );
+    write_manifest(
+        &farmyard.join("effigy.toml"),
+        r#"[catalog]
+alias = "farmyard"
+
+[tasks.api]
+run = [{ run = "printf '%s\\n' {args} > ../../forwarded-args.log" }]
+"#,
+    );
+
+    run_validate_ok(&root, &[]);
+
+    assert_file_text_equals(
+        &root.join("forwarded-args.log"),
+        "alpha\n--user-option\ntwo words\n",
+    );
+}
+
+#[test]
 fn run_manifest_task_run_array_task_reference_env_contract_table() {
     let cases = [
         RunArrayTaskOutputDerivedCase {
