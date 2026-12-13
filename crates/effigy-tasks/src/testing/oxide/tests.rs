@@ -213,3 +213,66 @@ fn oxide_route_leaves_vitest_alone() {
     assert_eq!(routed.command, "vitest run");
     assert_eq!(routed.evidence, vec!["found `Cargo.toml`".to_owned()]);
 }
+
+#[test]
+fn oxide_probe_cache_tracks_binary_pool_escape_and_bad_entries() {
+    use super::{cache, detect_route, Route};
+    let workspace = fixture("cache");
+    let count = workspace.path().join("calls");
+    let body = format!("  echo x >> '{}';\n{SCHEMA_OK}", count.display());
+    let bin = fake_oxide(workspace.path(), &body);
+    let cache_home = workspace.path().join("cache");
+    let _env = EnvGuard::set_many(&[
+        ("PATH", Some(bin.display().to_string())),
+        ("XDG_CACHE_HOME", Some(cache_home.display().to_string())),
+        ("OXIDE_POOL", Some("first".into())),
+        (ESCAPE_ENV, None),
+    ]);
+    let calls = || {
+        fs::read_to_string(&count)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert_eq!(calls(), 1, "warm proof avoids a subprocess");
+
+    fake_oxide(workspace.path(), &format!("{body}\n# changed size"));
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert_eq!(calls(), 2, "binary change invalidates proof");
+    std::env::set_var("OXIDE_POOL", "second");
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert_eq!(calls(), 3, "pool change invalidates proof");
+    std::env::set_var(ESCAPE_ENV, "cargo");
+    assert!(matches!(detect_route(), Ok(Route::Cargo { .. })));
+    assert_eq!(calls(), 3, "escape bypasses the cache and probe");
+    std::env::remove_var(ESCAPE_ENV);
+    let cache_file = cache_home.join("effigy/oxide-pool-probe-v1.json");
+    fs::write(&cache_file, "invalid json").unwrap();
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert_eq!(calls(), 4, "corrupt proof triggers a live probe");
+    fs::remove_file(&cache_file).unwrap();
+    fs::create_dir(&cache_file).unwrap();
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert_eq!(calls(), 5, "unreadable proof triggers a live probe");
+    fs::remove_dir(&cache_file).unwrap();
+    fake_oxide(
+        workspace.path(),
+        &format!("  echo x >> '{}'; exit 1", count.display()),
+    );
+    assert!(detect_route().is_err());
+    assert!(detect_route().is_err());
+    assert_eq!(calls(), 7, "failed probes are never cached");
+    assert!(!cache::hit(&cache::key(&bin.join("oxide")).unwrap()));
+
+    fs::create_dir(workspace.path().join(".git")).unwrap();
+    fake_oxide(workspace.path(), &body);
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert_eq!(
+        calls(),
+        9,
+        "a cache directory inside a checkout is never used"
+    );
+    assert!(!cache_file.exists());
+}
