@@ -1428,6 +1428,32 @@ fn a_shared_restart_update_names_only_the_verified_full_id() {
     assert!(!updates[0].contains(&name), "{updates:?}");
 }
 
+#[test]
+fn a_shared_container_with_the_desired_restart_policy_needs_no_update() {
+    let project = "effigy-shared-restart-current";
+    let name = format!("{project}-legacy_mysql-1");
+    let mut verified: serde_json::Value = serde_json::from_str(&shared_inspect_record(
+        'a',
+        &name,
+        project,
+        "legacy_mysql",
+        Some("this-render"),
+        true,
+    ))
+    .expect("inspect record");
+    verified[0]["HostConfig"] = serde_json::json!({"RestartPolicy": {"Name": "unless-stopped"}});
+    let (calls, _) = shared_restart_run(project, &name, &[verified.to_string()]);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.contains("inspect "))
+            .count(),
+        1,
+        "{calls:?}"
+    );
+    assert!(restart_updates(&calls).is_empty(), "{calls:?}");
+}
+
 /// A container created from the current render, whose render directory has
 /// vanished, is refused before anything is published, stopped, removed or
 /// started. Its identity and named volume are unchanged (ef5780da).

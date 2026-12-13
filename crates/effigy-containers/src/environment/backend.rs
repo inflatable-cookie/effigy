@@ -635,17 +635,7 @@ fn inventory_until(
     project: &str,
     deadline: Option<Instant>,
 ) -> Observed<Vec<Workload>> {
-    let filter = format!("label={COMPOSE_PROJECT_LABEL}={project}");
-    let ps = [
-        "ps",
-        "--all",
-        "--no-trunc",
-        "--filter",
-        filter.as_str(),
-        "--format",
-        "{{.ID}}",
-    ]
-    .map(OsString::from);
+    let ps = project_container_list_args(project);
     let (program, args) = runtime_invocation(selection, &ps);
     let ids = match capture(workdir, &program, &args, "list project", deadline) {
         Ok(output) => String::from_utf8_lossy(&output.stdout)
@@ -714,6 +704,20 @@ fn inventory_until(
         }
         Err(error) => Observed::Unknown(read_reason("inspect project", error)),
     }
+}
+
+fn project_container_list_args(project: &str) -> [OsString; 7] {
+    let filter = format!("label={COMPOSE_PROJECT_LABEL}={project}");
+    [
+        "ps",
+        "--all",
+        "--no-trunc",
+        "--filter",
+        &filter,
+        "--format",
+        "{{.ID}}",
+    ]
+    .map(OsString::from)
 }
 
 /// One backend read on the caller's deadline, or unbounded when the caller set
@@ -823,6 +827,29 @@ pub fn project_resources(
         effigy_kernel::observe::Evidence::new("backend project resources".into(), None)
             .expect("fixed evidence"),
     )
+}
+
+/// A down no-op only needs proof that the project owns nothing. A non-empty
+/// or failed listing requires the normal teardown, so there's no need to
+/// inspect container identities or continue listing other resources then.
+pub(super) fn project_has_no_resources(
+    selection: &BackendSelection,
+    workdir: &Path,
+    project: &str,
+) -> bool {
+    let (program, args) = runtime_invocation(selection, &project_container_list_args(project));
+    capture(workdir, &program, &args, "list project", None)
+        .is_ok_and(|output| non_empty_lines(&output.stdout) == 0)
+        && [
+            ("network", COMPOSE_PROJECT_LABEL),
+            ("volume", COMPOSE_PROJECT_LABEL),
+            ("volume", EFFIGY_PROJECT_LABEL),
+        ]
+        .into_iter()
+        .all(|(kind, label)| {
+            count_project_rows(selection, workdir, kind, label, project)
+                .is_ok_and(|count| count == 0)
+        })
 }
 
 /// How many rows of one backend listing carry the project label.

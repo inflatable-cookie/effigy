@@ -64,6 +64,7 @@ pub use compose_progress::{
 };
 pub use compose_steps::{runtime_wait, ComposeSteps, TimedStep};
 pub use engine::EngineAbsence;
+pub(crate) use implementation::verify_shared_render_container;
 pub use implementation::{
     capture_compose_ps, capture_running_container_stats,
     capture_running_container_stats_for_profile, compose_stack_is_running,
@@ -86,9 +87,9 @@ pub use implementation::{
     run_compose_invocation_streaming_with_env, run_compose_invocation_streaming_with_env_owner,
     run_docker_capture, set_restart_policy, shared_project_containers, shared_render_identity,
     shutdown_container, verify_owned_running_compose_identities, verify_owned_running_compose_rows,
-    verify_shared_render_container, ContainerExecError, OwnershipContext,
-    RunningComposeContainerInventory, RuntimeInventoryFailure, RuntimeInventoryProfile,
-    SharedProjectContainer, VerifiedComposeContainer,
+    ContainerExecError, OwnershipContext, RunningComposeContainerInventory,
+    RuntimeInventoryFailure, RuntimeInventoryProfile, SharedProjectContainer,
+    VerifiedComposeContainer,
 };
 pub use managed_stop::{end_owned_container_process_group, verify_owned_stack_for_shutdown};
 pub use mounts::ensure_isolated_mount_host_points;

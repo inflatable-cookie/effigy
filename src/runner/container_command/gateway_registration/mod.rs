@@ -32,6 +32,7 @@ use effigy_containers::exec::{
     list_running_compose_containers_for_policy_with_deadline, RunningComposeContainer,
 };
 use effigy_containers::{EffectiveContainerPolicy, EffectiveDnsRoute};
+use effigy_ui::steps::ContainerPhase;
 
 const GATEWAY_SERVICE_PORT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const GATEWAY_SERVICE_PORT_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -293,7 +294,9 @@ pub(in crate::runner) fn register_gateway_routes_for_verified_container_observed
     binding: Option<&effigy_containers::exec::VerifiedComposeContainer>,
     on_wait: &mut dyn FnMut(GatewayPortWait<'_>),
 ) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
-    let rows = wait_for_gateway_service_ports_ready(repo_root, policy, on_wait)?;
+    let rows = ContainerPhase::measure("gateway_port_wait", &policy.project_name, || {
+        wait_for_gateway_service_ports_ready(repo_root, policy, on_wait)
+    })?;
     finish_gateway_route_registration(repo_root, policy, binding, &rows, on_wait)
 }
 
@@ -310,13 +313,32 @@ fn finish_gateway_route_registration(
 ) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
     if let Some(binding) = binding {
         on_wait(GatewayPortWait::ConfirmingOwnership);
-        binding.reverify(
-            repo_root,
-            policy,
-            Instant::now() + crate::runner::container_runtime_prep::OWNED_EXEC_VERIFICATION_TIMEOUT,
-        )?;
+        ContainerPhase::measure("gateway_verify_binding", &policy.project_name, || {
+            binding.reverify(
+                repo_root,
+                policy,
+                Instant::now()
+                    + crate::runner::container_runtime_prep::OWNED_EXEC_VERIFICATION_TIMEOUT,
+            )
+        })?;
     }
     on_wait(GatewayPortWait::ResolvingRoutes);
+    let mut routes =
+        ContainerPhase::measure("gateway_resolve_routes", &policy.project_name, || {
+            resolve_gateway_routes_for_registration(repo_root, policy, rows)
+        })?;
+    on_wait(GatewayPortWait::ReconcilingRoutes);
+    ContainerPhase::measure("gateway_publish", &policy.project_name, || {
+        reconcile_gateway_routes(&active_home(None)?, repo_root, policy, &mut routes)
+    })?;
+    Ok(routes)
+}
+
+fn resolve_gateway_routes_for_registration(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    rows: &[RunningComposeContainer],
+) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
     let mut routes = match observe_gateway_routes(repo_root, policy, rows)? {
         GatewayRoutes::Published(routes) => routes,
         GatewayRoutes::Unpublished { route, .. } => {
@@ -335,8 +357,6 @@ fn finish_gateway_route_registration(
     routes.extend(shared_alias_routes);
     validate_gateway_routes_against_rows(repo_root, policy, &routes, rows)?;
     validate_gateway_routes_against_host_listeners(policy, &routes)?;
-    on_wait(GatewayPortWait::ReconcilingRoutes);
-    reconcile_gateway_routes(&active_home(None)?, repo_root, policy, &mut routes)?;
     Ok(routes)
 }
 
@@ -874,6 +894,11 @@ pub(in crate::runner) fn resolve_gateway_tcp_alias_routes_for_container(
     policy: &EffectiveContainerPolicy,
     deadline: Option<std::time::Instant>,
 ) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
+    if project_base_domain(policy).is_none()
+        || (policy.service_aliases.is_empty() && policy.shared_services.is_empty())
+    {
+        return Ok(Vec::new());
+    }
     let rows = list_running_rows_with_colima_repair(repo_root, policy, deadline)?;
     let mut project_alias_routes =
         resolve_gateway_service_alias_routes(repo_root, policy, true, Some(&rows))?;
@@ -892,7 +917,9 @@ pub(in crate::runner) fn resolve_gateway_tcp_alias_routes_for_container(
 pub(in crate::runner) fn deregister_gateway_routes_for_container(
     policy: &EffectiveContainerPolicy,
 ) -> Result<Vec<String>, RunnerError> {
-    withdraw_container_routes(&active_home(None)?, &policy.repo_root, &policy.name)
+    ContainerPhase::measure("gateway_withdraw", &policy.project_name, || {
+        withdraw_container_routes(&active_home(None)?, &policy.repo_root, &policy.name)
+    })
 }
 
 fn withdraw_container_routes(

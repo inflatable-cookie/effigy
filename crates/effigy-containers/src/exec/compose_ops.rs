@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use barge_containers::compose::{
     Compose, ComposeContainer, ComposeTarget, DownOptions, ExecSpec, KillOptions, LogsOptions,
-    ProgressEvent, PsScope, PullPolicy, UpOptions,
+    ProgressEvent, ProgressKind, PsScope, PullPolicy, UpOptions,
 };
+use effigy_ui::steps::ContainerPhase;
 
 use super::implementation::{
     name_store_conflict, take_stale_owned_container, ContainerExecError, CONTAINER_SHUTDOWN_TIMEOUT,
@@ -238,12 +239,25 @@ pub fn shutdown_container_with_progress(
     down_options.remove_volumes = remove_volumes;
     down_options.remove_orphans = true;
     let shutdown_timeout = shutdown_timeout_for_policy_with_grace(policy, down_options.grace_secs);
-    compose
-        .down_with_progress(&down_options, shutdown_timeout, progress)
+    let timing = ContainerPhase::start("compose_down", &policy.project_name);
+    let result = compose
+        .down_with_progress(&down_options, shutdown_timeout, |event| {
+            let action = match event.kind {
+                ProgressKind::Stopping => Some("stopping"),
+                ProgressKind::Stopped => Some("stopped"),
+                ProgressKind::Removing => Some("removing"),
+                ProgressKind::Removed => Some("removed"),
+                _ => None,
+            };
+            if let Some(action) = action {
+                timing.progress(action, &event.subject);
+            }
+            progress(event);
+        })
         .map_err(|error| {
             map_compose_down_error("docker compose down", policy, shutdown_timeout, error)
-        })?;
-    Ok(())
+        });
+    timing.finish(result)
 }
 
 /// Query Compose container inventory for `policy` through Barge [`Compose::ps`].
@@ -381,17 +395,19 @@ pub fn run_compose_up_with_env_owner(
             unreachable!("colima with non-empty env always requires retained custody");
         };
         let deadline = deadline.unwrap_or_else(|| Instant::now() + DEFAULT_COMPOSE_CAPTURE_TIMEOUT);
-        return retained_detached(
-            repo_root,
-            &program,
-            &args,
-            label,
-            env,
-            stop_requested,
-            on_line,
-            deadline,
-            owner,
-        );
+        return ContainerPhase::measure("compose_up", &policy.project_name, || {
+            retained_detached(
+                repo_root,
+                &program,
+                &args,
+                label,
+                env,
+                stop_requested,
+                on_line,
+                deadline,
+                owner,
+            )
+        });
     }
 
     run_barge_compose_up_observed(
@@ -485,7 +501,9 @@ fn run_barge_compose_up_observed(
         options.services = request.services.clone();
         options.on_output_line = Some(&callback);
         options.stop_requested = stop_requested;
-        let result = compose_ref.up(&options, remaining, |_| {});
+        let result = ContainerPhase::measure("compose_up", &policy.project_name, || {
+            compose_ref.up(&options, remaining, |_| {})
+        });
         let retention_error = record.retain_tail().err();
         match result {
             Ok(()) => Ok(success_output()),

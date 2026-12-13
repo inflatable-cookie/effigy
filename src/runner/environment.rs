@@ -804,10 +804,13 @@ pub(in crate::runner) fn stop_container_integrations(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) {
+    let timing =
+        effigy_ui::steps::ContainerPhase::start("host_integration_stop", &policy.project_name);
     crate::runner::fs_relay::stop_stack_relay(repo_root, policy);
     report_host_process_stop(
         crate::runner::host_process::stop_host_processes_for_container(repo_root, policy),
     );
+    timing.complete();
 }
 
 /// A stop report is never dropped: every stopped process and every residue

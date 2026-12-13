@@ -34,6 +34,7 @@ mod workspace_preparation;
 
 pub(super) use container_readiness::wait_for_container_ready;
 pub(super) use gateway_aliases::annotate_registered_gateway_routes;
+pub(in crate::runner::container_command) use gateway_aliases::install_primary_service_tcp_alias_hosts;
 pub(in crate::runner) use gateway_aliases::reconcile_primary_service_tcp_alias_hosts;
 pub(super) use host_ports::ensure_pinned_host_ports_available;
 #[cfg(test)]

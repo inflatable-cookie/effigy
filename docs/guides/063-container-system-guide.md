@@ -1270,6 +1270,14 @@ Attached mode behavior:
 - interactive runs use Effigy's tabbed session runtime
 - non-interactive runs fall back to stream-mode output
 
+Use `effigy --verbose container up` or `effigy --verbose container down`
+to measure lifecycle phases. Stderr carries one JSON object per timing event
+with `kind: "container_phase"`, the process ID, Compose project and phase,
+the Unix timestamp in milliseconds, and elapsed milliseconds since the phase
+started. A Compose teardown can also emit progress events when the backend
+reports which service it is stopping or removing. With `--verbose --json`,
+stdout still carries the command result envelope.
+
 `effigy container down` is intentionally narrow:
 
 - it tears down the compose environment

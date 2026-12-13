@@ -246,11 +246,14 @@ pub fn verify_owned_running_compose_identities(
     Ok(verified)
 }
 
-/// The full ID of one shared-service container the restart-policy apply may
-/// update. A shared stack belongs to no checkout, so its container is proven by
-/// its own inspected identity: full ID, shared project, declared service,
-/// running state and the render label equal to the render `up` just published.
-pub fn verify_shared_render_container(
+pub(crate) struct SharedRenderContainer {
+    pub(crate) id: String,
+    pub(crate) restart_policy: Option<String>,
+}
+
+/// The identity and current restart policy of the running container proven
+/// to belong to the shared service and render that Compose just applied.
+pub(crate) fn verify_shared_render_container(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     project_name: &str,
@@ -258,7 +261,7 @@ pub fn verify_shared_render_container(
     container_name: &str,
     render_digest: &str,
     deadline: Instant,
-) -> Result<String, ContainerExecError> {
+) -> Result<SharedRenderContainer, ContainerExecError> {
     let remaining =
         crate::exec::process::remaining_until_deadline(deadline, "inspect shared container")?;
     let output = run_runtime_command_capture_for_policy_with_absolute_deadline(
@@ -269,7 +272,7 @@ pub fn verify_shared_render_container(
         deadline,
         remaining,
     )?;
-    shared_render_identity(
+    inspect_shared_render_container(
         &output.stdout,
         project_name,
         service,
@@ -288,6 +291,17 @@ pub fn shared_render_identity(
     container_name: &str,
     render_digest: &str,
 ) -> Result<String, ContainerExecError> {
+    inspect_shared_render_container(stdout, project_name, service, container_name, render_digest)
+        .map(|container| container.id)
+}
+
+fn inspect_shared_render_container(
+    stdout: &[u8],
+    project_name: &str,
+    service: &str,
+    container_name: &str,
+    render_digest: &str,
+) -> Result<SharedRenderContainer, ContainerExecError> {
     let refuse = |reason: String| ContainerExecError::Failure {
         command: "inspect shared container".to_owned(),
         code: None,
@@ -303,13 +317,7 @@ pub fn shared_render_identity(
             })?;
     let raw: serde_json::Value = serde_json::from_slice(stdout)
         .map_err(|_| refuse(format!("inspect of `{container_name}` is not JSON")))?;
-    let render = raw
-        .as_array()
-        .and_then(|records| records.first())
-        .and_then(|record| record.get("Config"))
-        .and_then(|config| config.get("Labels"))
-        .and_then(|labels| labels.get(crate::runtime::scope::SHARED_RENDER_LABEL))
-        .and_then(|value| value.as_str());
+    let render = raw[0]["Config"]["Labels"][crate::runtime::scope::SHARED_RENDER_LABEL].as_str();
     if identity.name != container_name {
         return Err(refuse(format!(
             "`{container_name}` now inspects as `{}`",
@@ -331,7 +339,12 @@ pub fn shared_render_identity(
         return Err(refuse(format!("`{container_name}` is not running")));
     }
     match render {
-        Some(rendered) if rendered == render_digest => Ok(identity.id),
+        Some(rendered) if rendered == render_digest => Ok(SharedRenderContainer {
+            id: identity.id,
+            restart_policy: raw[0]["HostConfig"]["RestartPolicy"]["Name"]
+                .as_str()
+                .map(str::to_owned),
+        }),
         Some(rendered) => Err(refuse(format!(
             "`{container_name}` was rendered from `{rendered}`, not the current render `{render_digest}`"
         ))),
