@@ -407,6 +407,9 @@ impl Run<'_> {
                 }
                 crate::fault_point!(SettleEffectAfter)?;
             }
+            // Machine/gateway runs (`batch`) defer effect writes to the close
+            // transaction and do not host container exec-groups, so they
+            // deliberately settle in a single pass.
             if batch || !saw_unresolved || !released_after_unresolved {
                 break;
             }

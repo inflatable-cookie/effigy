@@ -492,7 +492,7 @@ mod tests {
 
     fn resolved_invocation(
         owner: ResourceId,
-        checkout: &effigy_kernel::id::CheckoutId,
+        checkout: effigy_kernel::id::CheckoutId,
         label: &str,
     ) -> effigy_kernel::id::ResolvedInvocation {
         use effigy_kernel::id::{
@@ -501,8 +501,7 @@ mod tests {
         use std::collections::BTreeMap;
 
         ResolvedInvocation::new(InvocationSpec {
-            task: TaskId::new(checkout.clone(), ".", Surface::Published, label, None)
-                .expect("task id"),
+            task: TaskId::new(checkout, ".", Surface::Published, label, None).expect("task id"),
             route: Route::Task,
             argv: vec![
                 std::ffi::OsString::from("effigy"),
@@ -533,9 +532,9 @@ mod tests {
         use effigy_kernel::run::{AttachMode, Attachments, BeginOpts, Run};
 
         let checkout = CheckoutId::new(CheckoutKind::Primary, [7; 16]);
-        let env_resource = ResourceId::environment(checkout.clone(), "dev").expect("env resource");
+        let env_resource = ResourceId::environment(checkout, "dev").expect("env resource");
         let task_resource = effigy_kernel::id::TaskId::new(
-            checkout.clone(),
+            checkout,
             "",
             effigy_kernel::id::Surface::Published,
             "dev:container:release",
@@ -555,7 +554,7 @@ mod tests {
             |_| true,
         )
         .expect("env next");
-        let env_inv = resolved_invocation(env_resource, &checkout, "container");
+        let env_inv = resolved_invocation(env_resource, checkout, "container");
         let mut env_run = Run::begin(
             cx,
             root,
@@ -591,7 +590,7 @@ mod tests {
             |_| true,
         )
         .expect("task next");
-        let task_inv = resolved_invocation(task_resource, &checkout, "dev:container:release");
+        let task_inv = resolved_invocation(task_resource, checkout, "dev:container:release");
         let mut run = Run::begin(
             cx,
             root,

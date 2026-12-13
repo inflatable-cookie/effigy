@@ -129,7 +129,9 @@ pub fn end_owned_container_process_group_within(
                 // `project_ids` (`ps --all`), which still includes a stopped
                 // retained container. Re-check whether the primary container is
                 // actually still running before treating a failed exec stop as
-                // live residue.
+                // live residue; intentionally give this liveness check its own
+                // bounded `RECHECK_RUNNING_BUDGET` so a `stop_exec_group`
+                // timeout can still prove a dead container ended.
                 let recheck_deadline = Instant::now() + RECHECK_RUNNING_BUDGET;
                 match running_primary_container_id(repo_root, policy, &ownership, recheck_deadline)
                 {
