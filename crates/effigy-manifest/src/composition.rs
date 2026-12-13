@@ -481,6 +481,12 @@ fn merge_value_inner(
     context: &mut MergeContext<'_>,
 ) -> Result<(), ManifestError> {
     if !path.is_empty() && context.extend_set.contains(path) {
+        if crate::config_sections::is_container_secret_scope_path(path) {
+            return Err(ManifestError::Compose {
+                path: context.root_manifest_path.to_path_buf(),
+                detail: format!("cannot append to `{path}` with `[manifest].extend`; declare the complete container secret allowlist"),
+            });
+        }
         let existing_source =
             current_value_source(path, context.current_sources, context.root_manifest_path)
                 .to_path_buf();

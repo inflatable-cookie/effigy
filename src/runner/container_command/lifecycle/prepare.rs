@@ -58,9 +58,9 @@ fn prepare_container_up_with_loader(
     operation.preparation_step = Some("declaration");
     let stop_flag = install_stop_requested_flag()?;
     // Resolve the attach declaration without materializing policy or probing runtime.
-    let declared =
-        effigy_manifest::load_task_manifest_with_inspection(&repo_root.join("effigy.toml"))
-            .map_err(|_| RunnerError::task_invocation("original declaration unavailable"))?;
+    let declared = crate::runner::manifest::load_task_manifest_with_inspection(
+        &repo_root.join("effigy.toml"),
+    )?;
     let selected = name.or_else(|| {
         declared
             .manifest

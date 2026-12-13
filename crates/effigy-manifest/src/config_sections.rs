@@ -43,7 +43,8 @@ pub use release::{
     ManifestReleaseIdentityKind, ManifestReleaseTargetConfig, ManifestReleaseTargetKind,
 };
 pub(crate) use secrets::{
-    reject_retired_vault_keys, retired_vault_policy_key, retired_vault_policy_line,
+    is_container_secret_scope_path, reject_retired_vault_keys, retired_vault_policy_key,
+    retired_vault_policy_line,
 };
 pub use secrets::{
     secret_env_name, ManifestSecretKeyConfig, ManifestSecretTarget, ManifestSecretsBackend,

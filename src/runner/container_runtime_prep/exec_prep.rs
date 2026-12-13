@@ -62,7 +62,7 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
                 return Ok(());
             }
             // Task preparation runs the same apply as `container up`: the
-            // shared services are started first, the same secrets reach the
+            // shared services are ready before Compose, the same secrets reach the
             // same Compose args, and Compose recreates only changed services
             // (effigy#371).
             // The apply owns this reconcile run's custody, so a secret-bearing
@@ -135,22 +135,27 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
                         effigy_containers::environment::BackendError::Uncertain(message)
                     })
                 },
+                || {
+                    use crate::runner::container_command::secret_env;
+                    let reuse = || {
+                        if let Some(secrets) =
+                            secret_env::resolve_secret_runtime_for_reuse(repo_root, policy)?
+                        {
+                            secret_env::reuse_container_secret_runtime(
+                                repo_root, policy, &secrets,
+                            )?;
+                            *applied_secrets.borrow_mut() = Some(secrets);
+                        }
+                        Ok::<_, RunnerError>(())
+                    };
+                    reuse().map_err(|error| {
+                        let message = error.to_string();
+                        *failure.borrow_mut() = Some(error);
+                        effigy_containers::environment::BackendError::NotStarted(message)
+                    })
+                },
             );
             let applied = result.map_err(|error| failure.into_inner().unwrap_or(error))?;
-            if !applied.holders.is_empty()
-                && policy.compose_source == effigy_containers::EffectiveComposeSource::Generated
-                && policy.secret_delivery
-                    == effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles
-            {
-                let secrets =
-                    crate::runner::container_command::secret_env::resolve_secret_runtime_for_apply(
-                        repo_root, policy,
-                    )?;
-                crate::runner::container_command::secret_env::stage_container_secret_runtime(
-                    repo_root, policy, &secrets,
-                )?;
-                *applied_secrets.borrow_mut() = Some(secrets);
-            }
             crate::runner::environment::refuse_held_detached_mounts(
                 &applied,
                 policy,
@@ -195,8 +200,8 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
     Ok(())
 }
 
-/// A task's environment apply, as one unit: start the shared services, resolve
-/// the secrets the stack delivers, then run the one Compose apply with exactly
+/// A task's environment apply, as one unit: resolve the secrets the stack
+/// delivers, start shared services, then run the one Compose apply with exactly
 /// the arguments `container up` passes.
 pub(super) fn run_task_apply(
     repo_root: &Path,
@@ -215,8 +220,8 @@ pub(super) fn run_task_apply(
         &[(String, OsString)],
     ) -> Result<(), RunnerError>,
 ) -> Result<(), RunnerError> {
-    apply_shared_services(policy, reconcile_shared_services, ensure_shared)?;
     let secrets = secret_env(repo_root, policy)?;
+    apply_shared_services(policy, reconcile_shared_services, ensure_shared)?;
     crate::runner::container_command::secret_env::stage_container_secret_runtime(
         repo_root, policy, &secrets,
     )?;
@@ -269,14 +274,15 @@ pub(super) fn deliver_applied_runtime_secret_files(
     Ok(())
 }
 
-/// The delivery decision, testable without a container: only a runtime-file
-/// delivery that resolved values writes anything, and an empty delivery is
-/// never written (the undelivered keys already warned).
+/// A runtime-file delivery with values writes them after readiness. An apply
+/// with exclusions still checks a direct Compose service's existing files.
 pub(super) fn deliver_applied_runtime_secret_files_with(
     secrets: &ResolvedContainerSecretRuntime,
     write: impl FnOnce(&ResolvedContainerSecretRuntime) -> Result<Vec<String>, RunnerError>,
 ) -> Result<Vec<String>, RunnerError> {
-    if !crate::runner::container_command::secret_env::writes_runtime_secret_files(secrets) {
+    if !crate::runner::container_command::secret_env::writes_runtime_secret_files(secrets)
+        && secrets.excluded_env.is_empty()
+    {
         return Ok(Vec::new());
     }
     write(secrets)

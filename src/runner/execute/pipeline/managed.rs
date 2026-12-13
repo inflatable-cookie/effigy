@@ -428,6 +428,36 @@ fn start_managed_run(
         &context.preflight.resolved.resolved_root,
         &context.preflight.selector.task_name,
         &plan.profile,
+        |secrets| {
+            // Legacy manifests keep the session's existing vault access. A
+            // scoped environment consults its eligible keys, alongside any
+            // independent task-secret request.
+            let has_task_secrets = context.secrets_required()
+                && (!context.preflight.secret_targets.is_empty()
+                    || secrets.keys.values().any(|key| {
+                        key.targets
+                            .contains(&effigy_manifest::ManifestSecretTarget::Tasks)
+                    }));
+            if secrets
+                .keys
+                .values()
+                .all(|key| key.container_environments.is_none())
+                || has_task_secrets
+                || !plan.owns_environment
+                || context.container_handoff
+            {
+                return Ok(true);
+            }
+            let policy = environment_policy(context)?;
+            Ok(policy.as_ref().is_none_or(|policy| {
+                let environment =
+                    crate::runner::container_command::secret_env::named_secret_environment(policy);
+                secrets
+                    .keys
+                    .values()
+                    .any(|key| key.targets_container(environment))
+            }))
+        },
     )?;
     // Reading the task's secrets here prompts once for the passphrase on
     // this terminal; the supervisor receives it in its spawn environment.
@@ -556,11 +586,13 @@ pub(in crate::runner) fn resolve_managed_session_secret_access(
     repo_root: &std::path::Path,
     task: &str,
     profile: &str,
+    needs_vault: impl FnOnce(&effigy_manifest::ManifestSecretsConfig) -> Result<bool, RunnerError>,
 ) -> Result<(), RunnerError> {
     if crate::runner::secret_session::session_passphrase().is_some() {
         return Ok(());
     }
-    let Some(vault_path) = crate::runner::task_secrets::managed_session_vault_path(repo_root)?
+    let Some(vault_path) =
+        crate::runner::task_secrets::managed_session_vault_path(repo_root, needs_vault)?
     else {
         return Ok(());
     };

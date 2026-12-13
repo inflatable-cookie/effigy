@@ -1253,6 +1253,12 @@ fn apply_bundle_extend_path(
     if let (Some(default_array), Some(current_array)) =
         (default_value.as_array(), current_value.as_array_mut())
     {
+        if crate::config_sections::is_container_secret_scope_path(path) {
+            return Err(ManifestError::Compose {
+                path: manifest_path.to_path_buf(),
+                detail: format!("cannot append to `{path}` when composing bundle defaults; declare the complete container secret allowlist"),
+            });
+        }
         let mut combined = default_array.clone();
         combined.extend(current_array.iter().cloned());
         *current_array = combined;
