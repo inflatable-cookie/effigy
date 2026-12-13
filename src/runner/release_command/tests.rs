@@ -796,3 +796,44 @@ esac
         }
     }
 }
+
+/// Non-TTY text mode emits plain per-gate start and finish lines on stderr:
+/// index/total, gate name, pass/fail status and elapsed duration. The start
+/// line names the command; the finish line is the same summary the TTY step
+/// draws (effigy#1343).
+#[test]
+fn release_gate_plain_progress_lines_name_the_gate_index_outcome_and_duration() {
+    use super::ops::{gate_start_line, release_gate_summary};
+    use effigy_release::GateResult;
+
+    let gate = effigy_release::ResolvedGate {
+        name: "cargo test".to_owned(),
+        command: "effigy test".to_owned(),
+        task: Some("test".to_owned()),
+        description: None,
+        stage: effigy_release::GateStage::Certify,
+    };
+    let start = gate_start_line(2, 5, &gate);
+    assert!(start.contains("2/5"), "{start}");
+    assert!(start.contains("`cargo test`"), "{start}");
+    assert!(start.contains("starting"), "{start}");
+    assert!(start.contains("effigy test"), "{start}");
+
+    let result = GateResult {
+        name: "cargo test".to_owned(),
+        description: None,
+        command: "effigy test".to_owned(),
+        passed: true,
+        exit_code: Some(0),
+        stdout: String::new(),
+        stderr: String::new(),
+        launch_error: None,
+        duration_ms: 12_000,
+        log_path: None,
+    };
+    let summary = release_gate_summary(2, 5, &result);
+    assert!(summary.contains("`cargo test`"), "{summary}");
+    assert!(summary.contains("passed"), "{summary}");
+    assert!(summary.contains("(2/5)"), "{summary}");
+    assert!(summary.contains("12s"), "{summary}");
+}

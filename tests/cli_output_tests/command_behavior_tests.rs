@@ -2055,6 +2055,111 @@ fn cli_release_gates_refused_config_exits_nonzero_in_text_and_json() {
     assert_eq!(parsed["ok"], false);
 }
 
+/// With piped (non-TTY) text output, `effigy release gates` emits plain,
+/// flushed per-gate start and finish progress lines on stderr while stdout
+/// keeps the final report (effigy#1343). `--json` keeps stdout as pure JSON.
+#[test]
+fn cli_release_gates_text_mode_emits_per_gate_progress_on_stderr() {
+    let root = temp_workspace("cli-release-gates-non-tty-progress");
+    fs::write(
+        root.join("effigy.toml"),
+        "[release.identities.contracts]\nkind = \"source\"\n\n[release.gates.alpha]\ncommand = \"printf alpha-ok > alpha.txt\"\n\n[release.gates.beta]\ncommand = \"printf beta-ok > beta.txt\"\n",
+    )
+    .expect("write manifest");
+
+    // `run_cli_command` pipes stdout/stderr, which is the non-TTY text mode
+    // under test: no `--json`, no terminal.
+    let text = run_cli_command(&root, &["release", "gates"]);
+    assert!(
+        text.status.success(),
+        "text gates failed: {}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let stdout = String::from_utf8(text.stdout.clone()).expect("utf8 stdout");
+    let stderr = String::from_utf8(text.stderr.clone()).expect("utf8 stderr");
+    // Stdout keeps the final report and carries no progress noise.
+    assert!(stdout.contains("Release Gates"), "{stdout}");
+    assert!(stdout.contains("Passed: yes"), "{stdout}");
+    assert!(!stdout.contains("[release]"), "{stdout}");
+    assert!(!stdout.contains("starting:"), "{stdout}");
+    // Stderr carries the inventory plus one start and one finish line per
+    // gate: index/total, gate name, outcome and elapsed duration.
+    assert!(
+        stderr.contains("[release] configured gates (2):"),
+        "{stderr}"
+    );
+    for (position, name) in [(1, "alpha"), (2, "beta")] {
+        assert!(
+            stderr.contains(&format!("[release] gate {position}/2 `{name}` starting:")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("gate `{name}` passed")),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&format!("({position}/2)")), "{stderr}");
+    }
+    assert!(root.join("alpha.txt").is_file(), "first gate ran");
+    assert!(root.join("beta.txt").is_file(), "second gate ran");
+
+    // `--json` keeps stdout as pure JSON: parseable, with no progress lines
+    // mixed into it.
+    let json = run_json_cli_command(&root, &["release", "gates"]);
+    let parsed = parse_stdout_json(&json);
+    assert!(json.status.success(), "json gates failed: {parsed:?}");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["result"]["schema"], "effigy.release.gates.v1");
+    assert_eq!(parsed["result"]["passed"], true);
+    let stdout = String::from_utf8(json.stdout.clone()).expect("utf8 stdout");
+    assert!(!stdout.contains("[release]"), "{stdout}");
+    assert!(!stdout.contains("starting:"), "{stdout}");
+}
+
+/// With piped (non-TTY) text output, a failing `effigy release gates` run
+/// still emits the per-gate start line and the failed finish line (status
+/// and duration) on stderr, alongside the final failure report, while
+/// stdout stays clean of progress noise (effigy#1343). This covers the
+/// `Silent` finish path: verbose `Lines` mode draws the finish through the
+/// step instead.
+#[test]
+fn cli_release_gates_text_mode_emits_failed_gate_progress_on_stderr() {
+    let root = temp_workspace("cli-release-gates-non-tty-failure");
+    fs::write(
+        root.join("effigy.toml"),
+        "[release.identities.contracts]\nkind = \"source\"\n\n[release.gates.alpha]\ncommand = \"printf alpha-ok > alpha.txt\"\n\n[release.gates.beta]\ncommand = \"printf gate-fail >&2; exit 7\"\n",
+    )
+    .expect("write manifest");
+
+    let text = run_cli_command(&root, &["release", "gates"]);
+    assert!(
+        !text.status.success(),
+        "a failed gate must exit non-zero in text mode"
+    );
+    let stdout = String::from_utf8(text.stdout.clone()).expect("utf8 stdout");
+    let stderr = String::from_utf8(text.stderr.clone()).expect("utf8 stderr");
+    // A failed run reports through the error block on stderr, so stdout
+    // carries no report and no progress noise.
+    assert!(!stdout.contains("[release]"), "{stdout}");
+    assert!(!stdout.contains("starting:"), "{stdout}");
+    assert!(!stdout.contains("Release Gates"), "{stdout}");
+    // Stderr carries both start lines, the passed finish for the first
+    // gate, the failed finish (status and duration) for the second, and
+    // the final failure report.
+    assert!(stderr.contains("Release Gates Failed"), "{stderr}");
+    assert!(
+        stderr.contains("[release] gate 1/2 `alpha` starting:"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[release] gate 2/2 `beta` starting:"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("gate `alpha` passed"), "{stderr}");
+    assert!(stderr.contains("(1/2)"), "{stderr}");
+    assert!(stderr.contains("gate `beta` failed"), "{stderr}");
+    assert!(stderr.contains("(2/2)"), "{stderr}");
+}
+
 /// `effigy release verify-install` retired into the repo task
 /// `release:verify:install` (contract 054 §4.4). The task installs a tag into a
 /// private root and exercises the installed binary.
