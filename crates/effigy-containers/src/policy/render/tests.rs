@@ -1076,7 +1076,7 @@ fn generated_yaml_config_is_literal_even_when_it_has_compose_keys() {
             .unwrap();
         let mut policy = crate::policy::model::test_policy(&checkout);
         policy.compose_files = vec![compose];
-        draft.finish(&mut policy, "").unwrap();
+        draft.finish(&mut policy, "", true).unwrap();
         let render = policy.render.unwrap();
         assert_eq!(
             render.closure.files()["checkout/settings.yaml"],

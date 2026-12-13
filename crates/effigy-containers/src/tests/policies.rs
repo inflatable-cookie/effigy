@@ -1930,6 +1930,118 @@ catalog = "builder"
     );
 }
 
+/// Read-only inspection must not require the host state root: inside a
+/// workspace container `.effigy/state` is root-masked by design (contract
+/// 052 §7.1), and `container hosts` runs there as the non-root workspace
+/// user. The recorded-backend read at render finish used to refuse the
+/// whole inspection load with `PermissionDenied`; inspection now degrades
+/// to the declared backend selection, while the full (render) load keeps
+/// the fail-closed refusal.
+#[test]
+fn inspection_policy_loads_when_checkout_state_is_unreadable() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    with_temp_effigy_home("inspection-masked-state", |_| {
+        let _lock = crate::test_env_lock();
+        let root = temp_repo("inspection-masked-state");
+        // Root bypasses permission bits, so a masked state root cannot be
+        // simulated; there is nothing to prove under root.
+        if fs::metadata(&root).expect("fixture metadata").uid() == 0 {
+            return;
+        }
+        fs::write(
+            root.join("effigy.toml"),
+            r#"
+[containers]
+default = "web"
+
+[containers.web]
+project_name = "app-dev"
+primary_service = "app"
+
+[containers.web.dns]
+base_domain = "acme.test"
+routes = [{ domain = "app.acme.test", tls = true, service = "app" }]
+
+[containers.web.services.app]
+catalog = "workspace-rust-bun"
+
+[containers.web.services.postgres]
+catalog = "postgres"
+
+[containers.hybrid]
+project_name = "app-hybrid"
+primary_service = "api"
+
+[containers.hybrid.dns]
+base_domain = "acme.test"
+routes = [{ domain = "api.acme.test", tls = false, service = "api" }]
+
+[containers.hybrid.services.api]
+catalog = "workspace-rust-bun"
+"#,
+        )
+        .expect("write manifest");
+        // A recorded checkout identity is what makes the recorded-backend
+        // read reach the state root at all; without it the read is absent
+        // and the masked-state failure never triggers.
+        fs::create_dir_all(root.join(".git")).expect("git dir");
+        fs::write(
+            root.join(".git/effigy-checkout-id"),
+            "0123456789abcdef0123456789abcdef",
+        )
+        .expect("checkout token");
+        let state = root.join(".effigy/state");
+        fs::create_dir_all(&state).expect("state dir");
+
+        let baseline = crate::load_container_policy_for_inspection(&root, Some("web"))
+            .expect("readable-state inspection policy");
+        let baseline_fields = (
+            baseline.dns_routes.clone(),
+            baseline.service_aliases.clone(),
+            baseline.dns_base_domain.clone(),
+            baseline.project_name.clone(),
+        );
+
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o000)).expect("mask state");
+        let masked_web = crate::load_container_policy_for_inspection(&root, Some("web"));
+        let masked_hybrid = crate::load_container_policy_for_inspection(&root, Some("hybrid"));
+        let masked_all = crate::load_all_container_policies(&root);
+        let masked_full = crate::load_container_policy(&root, Some("web"));
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).expect("restore state");
+
+        let masked_web = masked_web.expect("inspection loads with masked state");
+        assert_eq!(
+            (
+                masked_web.dns_routes,
+                masked_web.service_aliases,
+                masked_web.dns_base_domain,
+                masked_web.project_name,
+            ),
+            baseline_fields,
+            "masked-state inspection must report the host's exact manifest fields"
+        );
+        let masked_hybrid = masked_hybrid.expect("sibling inspection loads with masked state");
+        assert_eq!(
+            masked_hybrid.dns_routes[0].declared(),
+            "api.acme.test",
+            "sibling container hosts fields stay exact under the mask"
+        );
+        assert_eq!(
+            masked_all
+                .expect("all-policies inspection loads with masked state")
+                .len(),
+            2,
+            "inventory inspection loads every declared environment under the mask"
+        );
+        let full_error = masked_full.expect_err("full load still fails closed under the mask");
+        assert!(
+            full_error.to_string().contains("may not read the state"),
+            "full load names the unreadable state: {full_error}"
+        );
+    });
+}
+
 /// `[containers.<name>.host].fs_events` loads in shorthand and table form,
 /// defaults when omitted, and refuses bad values at policy load.
 #[test]
