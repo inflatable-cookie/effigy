@@ -1,0 +1,1 @@
+Managed tasks can own a hybrid container lifecycle through an identity-free workspace when every workload targeting it declares `run_in = "host"` and no guest shell targets it. Effigy skips guest publication and entry verification for that binding in both managed sessions and standalone container commands, including environments that borrow stack data.

@@ -6,7 +6,10 @@ use crate::runner::workspace_client::context::{
 };
 use crate::runner::RunnerError;
 use effigy_containers::EffectiveContainerPolicy;
-use effigy_manifest::TASK_MANIFEST_FILE;
+use effigy_manifest::{
+    resolve_task_execution_binding, ManifestTask, ManifestTaskRunIn, ResolvedTaskExecutionBinding,
+    ResolvedWorkspaceContainer, TaskManifest, TASK_MANIFEST_FILE,
+};
 use std::path::{Path, PathBuf};
 /// The declared container-mode workspace (§8.1); hybrid mode has none.
 /// Names and user-exported variables never infer a declaration.
@@ -22,28 +25,41 @@ pub(in crate::runner) fn operator_workspace_for_policy(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<Option<OperatorWorkspace>, RunnerError> {
-    // Only a declared operator workspace crosses the mode boundary (§8.1).
-    if !environment_declares_operator_workspace(repo_root, policy)? {
+    let manifest =
+        crate::runner::manifest::load_task_manifest(&repo_root.join(TASK_MANIFEST_FILE))?;
+    // Resolve every declaration first so a hybrid candidate still refuses conflicts.
+    let Some(declared) =
+        effigy_containers::resolve_operator_workspace_for_container(&manifest, Some(&policy.name))
+            .map_err(|error| RunnerError::task_invocation(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let declared_identity = (declared.user.as_deref(), declared.home.as_deref());
+    let effective_identity = (
+        policy.workspace_user.as_deref(),
+        policy.workspace_home.as_deref(),
+    );
+    let identity_omitted = declared_identity == (None, None);
+    if identity_omitted
+        && effective_identity == (None, None)
+        && has_host_only_workspace_tasks(&manifest, &policy.name)
+    {
         return Ok(None);
     }
-    let user = policy
-        .workspace_user
-        .as_deref()
-        .map(str::trim)
-        .filter(|user| !user.is_empty());
-    let home = policy
-        .workspace_home
-        .as_deref()
-        .map(str::trim)
-        .filter(|home| Path::new(home).is_absolute());
-    let (Some(user), Some(home)) = (user, home) else {
-        return Err(RunnerError::task_invocation(format!(
+    let missing_identity = || {
+        RunnerError::task_invocation(format!(
             "container `{}` declares an operator workspace but has no usable workspace identity; \
              configure a non-empty `user` and absolute `home` in its system/workspace declaration, \
              then run `{HOST_REPREPARE_COMMAND}` on the host to re-prepare the workspace",
             policy.name,
-        )));
+        ))
     };
+    // Policy normalization can drop blank fields or fill them from the catalog.
+    if !identity_omitted && usable_workspace_identity(declared_identity).is_none() {
+        return Err(missing_identity());
+    }
+    let (user, home) =
+        usable_workspace_identity(effective_identity).ok_or_else(missing_identity)?;
     let guest_checkout =
         effigy_containers::load_container_exec_working_dir(repo_root, Some(&policy.name))
             .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
@@ -54,17 +70,53 @@ pub(in crate::runner) fn operator_workspace_for_policy(
     }))
 }
 
-/// Ask the manifest resolver whether a system workspace names this container.
-/// A catalog default user never promotes a hybrid environment (§8.1).
-fn environment_declares_operator_workspace(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-) -> Result<bool, RunnerError> {
-    let manifest =
-        crate::runner::manifest::load_task_manifest(&repo_root.join(TASK_MANIFEST_FILE))?;
-    effigy_containers::resolve_operator_workspace_for_container(&manifest, Some(&policy.name))
-        .map(|workspace| workspace.is_some())
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))
+fn usable_workspace_identity<'a>(
+    (user, home): (Option<&'a str>, Option<&'a str>),
+) -> Option<(&'a str, &'a str)> {
+    let user = user?.trim();
+    let home = home?.trim();
+    (!user.is_empty() && Path::new(home).is_absolute()).then_some((user, home))
+}
+
+/// Consider all task bindings to the named container, including workspace
+/// aliases and implicit defaults. Standalone lifecycle commands use the same proof.
+fn has_host_only_workspace_tasks(manifest: &TaskManifest, container: &str) -> bool {
+    let mut owns_lifecycle = false;
+    for (name, task) in &manifest.tasks {
+        let Ok(Some(ResolvedTaskExecutionBinding::Workspace(binding))) =
+            resolve_task_execution_binding(manifest, name, task)
+        else {
+            continue;
+        };
+        if !matches!(binding.container, Some(ResolvedWorkspaceContainer::Named(name)) if name == container)
+        {
+            continue;
+        }
+        if task.mode.as_deref() != Some("tui") || !managed_workloads_are_host_only(task) {
+            return false;
+        }
+        owns_lifecycle |= task.container_lifecycle == Some(true);
+    }
+    owns_lifecycle
+}
+
+fn managed_workloads_are_host_only(task: &ManifestTask) -> bool {
+    let profiles = effigy_managed::available_concurrent_profiles(task);
+    if profiles.is_empty() {
+        // The environment-only profile uses the task's own run as its workload.
+        return task.run.is_none() || task.run_in == Some(ManifestTaskRunIn::Host);
+    }
+    profiles.iter().all(|name| {
+        effigy_managed::resolve_concurrent_profile(task, name).is_some_and(|profile| {
+            profile.entries.iter().all(|entry| {
+                match entry.role.as_deref().map(str::trim).unwrap_or_default() {
+                    "" => entry.run_in == Some(ManifestTaskRunIn::Host),
+                    "lifecycle" => true, // Host engine operation, with no guest workload.
+                    _ => false,
+                }
+            })
+        })
+    })
 }
 
 pub(in crate::runner) fn workspace_path_map(
