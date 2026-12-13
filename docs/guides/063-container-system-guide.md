@@ -1765,8 +1765,9 @@ effigy container volume list --dormant
 ```
 
 Add `--global` to inspect the current Docker endpoint and running Colima
-containerd profiles. The full list includes persistent data, even when the
-owning checkout is gone.
+containerd profiles. Stopped Colima profiles are outside this inventory.
+The full list includes persistent data, even when the owning checkout is
+gone.
 
 ```sh
 # List all Effigy-managed volumes across repos
@@ -1799,6 +1800,8 @@ Safety rules:
 - `--dormant` and `--global` are mutually exclusive
 - prune requires confirmation unless `--yes` is passed
 - prune requires complete discovery
+- prune removes each volume from the endpoint that reported it, even when
+  `EFFIGY_COMPOSE_BACKEND` names a different backend
 - persistent app data volumes are never included in orphan or dormant cleanup
 
 ## DNS and Gateway

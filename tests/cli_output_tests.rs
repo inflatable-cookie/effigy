@@ -53,6 +53,9 @@ mod task_description_tests;
 mod tasks_rendering_tests;
 #[path = "cli_output_tests/visibility_tests.rs"]
 mod visibility_tests;
+#[cfg(unix)]
+#[path = "cli_output_tests/volume_inventory_tests.rs"]
+mod volume_inventory_tests;
 #[path = "cli_output_tests/wave1_papercuts_tests.rs"]
 mod wave1_papercuts_tests;
 #[path = "cli_output_tests/wave4_papercuts_tests.rs"]

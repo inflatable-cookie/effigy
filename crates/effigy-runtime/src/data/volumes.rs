@@ -1063,8 +1063,7 @@ mod tests {
             .contains("[partial] 1 Effigy-managed volume"));
         let error = inventory
             .into_complete_entries()
-            .err()
-            .expect("prune must refuse");
+            .expect_err("prune must refuse");
         assert!(error
             .to_string()
             .contains("volume prune requires complete discovery"));
