@@ -89,6 +89,7 @@ pub(super) fn render_inspect_payload(
                         .collect::<Vec<_>>(),
                 })
             }),
+            bundle_git: loaded.bundle_git.clone(),
             selected_path,
             // A value the text form cannot render fails the inspection;
             // `--json` never reports a placeholder instead.
@@ -129,6 +130,7 @@ pub(super) struct ConfigInspect {
     pub(super) value_sources: Vec<serde_json::Value>,
     pub(super) effective_manifest: String,
     pub(super) bundle_inputs: Option<serde_json::Value>,
+    pub(super) bundle_git: Option<effigy_manifest::BundleGitProvenance>,
     pub(super) selected_path: Option<String>,
     pub(super) selected_value: Option<serde_json::Value>,
 }
@@ -180,6 +182,16 @@ fn render_manifest_inspection(
         }
     }
     out.push('\n');
+
+    if let Some(git) = &loaded.bundle_git {
+        out.push_str("Bundle Git Source\n-----------------\n");
+        out.push_str(&format!(
+            "Requested ref: {}\nSelected ref: {}\nRevision: {}\n\n",
+            git.requested_ref.as_deref().unwrap_or("(default floating)"),
+            git.selected_ref.as_deref().unwrap_or("(default floating)"),
+            git.revision.as_deref().unwrap_or("(unavailable)")
+        ));
+    }
 
     if let Some(name) = loaded.bundle_name.as_deref() {
         out.push_str("Bundle Inputs\n");

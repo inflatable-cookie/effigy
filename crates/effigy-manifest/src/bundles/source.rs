@@ -73,6 +73,7 @@ pub(super) struct ResolvedBundleSource {
     pub version_hint: Option<String>,
     pub stale: bool,
     pub fallback: Option<SourceCompatibilityFallback>,
+    pub git_provenance: Option<super::BundleGitProvenance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -365,6 +366,12 @@ fn resolve_source(
             version_hint: pin.revision.clone().or_else(|| Some(pin.version.clone())),
             stale,
             fallback: pin.fallback.clone(),
+            git_provenance: git_provenance(
+                selection,
+                &selected,
+                pin.revision.as_deref().or(Some(&pin.version)),
+                pin.fallback.as_ref(),
+            ),
         });
     }
     // Read-only migration view. Prepare imports these exact bytes before any
@@ -376,12 +383,49 @@ fn resolve_source(
             source_type: selection.kind(),
             source_path: selection.label(),
             version_hint: legacy_version(&root, selection),
-            local_path: root,
+            local_path: root.clone(),
             stale: false,
             fallback: None,
+            git_provenance: git_provenance(
+                selection,
+                selection,
+                legacy_version(&root, selection).as_deref(),
+                None,
+            ),
         });
     }
     Err(error(manifest, format!("source `{name}` is not prepared; run `effigy bundle sync` (or start `effigy dev` / `effigy bootstrap`)")))
+}
+fn git_provenance(
+    requested: &BundleSelection,
+    selected: &BundleSelection,
+    revision: Option<&str>,
+    fallback: Option<&SourceCompatibilityFallback>,
+) -> Option<super::BundleGitProvenance> {
+    fn declared(selection: &BundleSelection) -> Option<String> {
+        match selection {
+            BundleSelection::Git { reference, rev, .. } => {
+                reference.clone().or_else(|| rev.clone())
+            }
+            _ => None,
+        }
+    }
+    if !matches!(selected, BundleSelection::Git { .. }) {
+        return None;
+    }
+    let revision = revision
+        .filter(|value| {
+            (value.len() == 40 || value.len() == 64)
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .map(str::to_owned);
+    Some(super::BundleGitProvenance {
+        requested_ref: declared(requested),
+        selected_ref: fallback
+            .map(|entry| entry.selected_tag.clone())
+            .or_else(|| declared(selected)),
+        revision,
+    })
 }
 fn inspect(resolved: ResolvedBundleSource) -> BundleSourceInspectReport {
     BundleSourceInspectReport {

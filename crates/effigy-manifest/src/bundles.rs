@@ -70,6 +70,15 @@ pub struct BundleInputResolution {
     pub source: BundleInputSource,
 }
 
+/// Git selection and commit used for the bundle actually loaded. A null ref
+/// denotes the default floating ref; a null revision means it was unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BundleGitProvenance {
+    pub requested_ref: Option<String>,
+    pub selected_ref: Option<String>,
+    pub revision: Option<String>,
+}
+
 /// What resolving a project's `[bundle]` produced beyond the rendered
 /// defaults: the active bundle's local root, its declared name and one entry
 /// per resolved input.
@@ -78,6 +87,7 @@ pub(crate) struct BundleDefaults {
     pub root: Option<PathBuf>,
     pub name: Option<String>,
     pub inputs: Vec<BundleInputResolution>,
+    pub git_provenance: Option<BundleGitProvenance>,
 }
 
 /// What `resolve_local_bundle_defaults` read back for one bundle directory.
@@ -138,6 +148,7 @@ pub(crate) fn apply_bundle_defaults_for_version(
             version_hint: None,
             stale: false,
             fallback: None,
+            git_provenance: None,
         },
         None => resolve_materialized_bundle_source(manifest_path, &selection)?,
     };
@@ -181,6 +192,7 @@ pub(crate) fn apply_bundle_defaults_for_version(
         root: Some(resolved_source.local_path),
         name: Some(bundle_name),
         inputs: resolved_inputs,
+        git_provenance: resolved_source.git_provenance,
     })
 }
 

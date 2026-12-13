@@ -193,3 +193,10 @@ Bundle-owned assets are available under `{{ bundle.root }}`.
 
 That keeps repo manifests small while still letting the bundle ship helper
 scripts, env templates, and other glue beside the defaults template.
+
+For a Git bundle, `effigy config inspect` also shows the requested ref, the
+selected ref and the full revision of the bundle actually loaded. A default
+floating ref is labelled as such; a compatibility selection or an older lock
+can select a different ref. Inspection reads the local selection without
+refreshing it. The revision is shown as unavailable if the local record does
+not contain a full Git object ID.

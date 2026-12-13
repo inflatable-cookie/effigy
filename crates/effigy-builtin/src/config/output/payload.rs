@@ -46,6 +46,7 @@ pub(super) fn render_config_payload(
     let target = payload.target.map(ConfigSchemaTarget::as_str);
     let bundle = payload.bundle;
     let bundle_inputs = payload.bundle_inputs;
+    let bundle_git = payload.bundle_git;
     let runner = payload.runner.map(ConfigTestRunner::as_str);
     let manifest_path = payload.manifest_path;
     let evaluation_order = payload.evaluation_order;
@@ -71,6 +72,7 @@ pub(super) fn render_config_payload(
                 "target": target,
                 "bundle": bundle,
                 "bundle_inputs": bundle_inputs,
+                "bundle_git": bundle_git,
                 "runner": runner,
                 "manifest_path": manifest_path,
                 "evaluation_order": evaluation_order,
@@ -100,6 +102,7 @@ pub(super) struct ConfigPayload {
     /// Inspect mode only: the active bundle, its declared inputs and where
     /// each effective value came from.
     bundle_inputs: Option<serde_json::Value>,
+    bundle_git: Option<effigy_manifest::BundleGitProvenance>,
     runner: Option<ConfigTestRunner>,
     manifest_path: Option<String>,
     evaluation_order: Option<Vec<String>>,
@@ -125,6 +128,7 @@ impl ConfigPayload {
             target: None,
             bundle: None,
             bundle_inputs: None,
+            bundle_git: None,
             runner: None,
             manifest_path: None,
             evaluation_order: None,
@@ -172,6 +176,7 @@ impl ConfigPayload {
             value_sources,
             effective_manifest,
             bundle_inputs,
+            bundle_git,
             selected_path,
             selected_value,
         } = inspect;
@@ -183,6 +188,7 @@ impl ConfigPayload {
         payload.value_sources = Some(value_sources);
         payload.effective_manifest = Some(effective_manifest);
         payload.bundle_inputs = bundle_inputs;
+        payload.bundle_git = bundle_git;
         payload.selected_path = selected_path;
         payload.selected_value = selected_value;
         payload

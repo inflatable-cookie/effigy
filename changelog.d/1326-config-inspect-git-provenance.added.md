@@ -1,0 +1,1 @@
+`effigy config inspect` now shows the requested and selected Git bundle refs and the full revision actually loaded, including on cached and focused inspections. JSON exposes the same information under `bundle_git`.

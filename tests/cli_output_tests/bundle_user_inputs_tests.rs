@@ -65,6 +65,16 @@ default = "8.4"
         fs::write(self.repo.join("effigy.toml"), body).expect("write manifest");
     }
 
+    fn sync(&self) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .args(["bundle", "sync"])
+            .current_dir(&self.repo)
+            .env("HOME", &self.home)
+            .env("NO_COLOR", "1")
+            .output_owned()
+            .expect("sync bundle")
+    }
+
     fn run(&self, args: &[&str]) -> Output {
         self.run_with_env(args, &[])
     }
@@ -90,8 +100,9 @@ default = "8.4"
 fn stdout_of(output: &Output) -> String {
     assert!(
         output.status.success(),
-        "command failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "command failed: {}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
     String::from_utf8(output.stdout.clone()).expect("utf8 stdout")
 }
@@ -167,6 +178,16 @@ inputs = { php_version = "8.5" }
 }
 
 #[test]
+fn config_inspect_omits_git_provenance_for_a_path_bundle() {
+    let fixture = Fixture::new("bundle-path-provenance", "decodelabs");
+    let text = stdout_of(&fixture.run(&["config", "inspect"]));
+    assert!(!text.contains("Bundle Git Source"), "{text}");
+    let json = parse_stdout_json(&fixture.run(&["config", "inspect", "--json"]));
+    assert!(json["result"]["bundle_git"].is_null(), "{json}");
+    assert_eq!(json["result"]["bundle_inputs"]["bundle"], "decodelabs");
+}
+
+#[test]
 fn config_inspect_leaves_bundle_inputs_null_without_a_bundle() {
     let fixture = Fixture::new("bundle-user-inputs-none", "decodelabs");
     fixture.write_manifest("[tasks.php]\nrun = \"echo plain\"\n");
@@ -177,6 +198,7 @@ fn config_inspect_leaves_bundle_inputs_null_without_a_bundle() {
         String::from_utf8_lossy(&output.stderr)
     );
     let json = parse_stdout_json(&output);
+    assert!(json["result"]["bundle_git"].is_null());
     assert!(
         json["result"]["bundle_inputs"].is_null(),
         "no bundle means no bundle input report: {json}"
@@ -275,4 +297,106 @@ inputs = { php_versoin = "8.5" }
             .is_some_and(|text| text.contains("php_versoin"))),
         "{json}"
     );
+}
+
+#[test]
+fn config_inspect_reports_the_loaded_git_revision_on_cached_and_focused_reads() {
+    let fixture = Fixture::new("bundle-git-provenance", "decodelabs");
+    let source = fixture.repo.join("bundles/acme");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--initial-branch=main", "--quiet"]);
+    let commit = || {
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+        ]);
+        git(&["rev-parse", "HEAD"])
+    };
+    let first = commit();
+    git(&["tag", "v1.0.0"]);
+    fixture.write_manifest(&format!(
+        "[bundle]\nbase = {{ type = \"git\", url = \"file://{}\", ref = \"main\" }}\n",
+        source.display()
+    ));
+    stdout_of(&fixture.sync());
+    for args in [
+        &["config", "inspect", "--json"][..],
+        &["config", "--inspect", "--path", "tasks.php.run", "--json"][..],
+    ] {
+        let json: Value = serde_json::from_str(&stdout_of(&fixture.run(args))).unwrap();
+        assert_eq!(json["result"]["bundle_git"]["requested_ref"], "main");
+        assert_eq!(json["result"]["bundle_git"]["selected_ref"], "main");
+        assert_eq!(json["result"]["bundle_git"]["revision"], first);
+    }
+    fs::write(source.join("extra"), "changed").unwrap();
+    assert_ne!(commit(), first);
+    fixture.write_manifest(&format!(
+        "[bundle]\nbase = {{ type = \"git\", url = \"file://{}\" }}\n",
+        source.display()
+    ));
+    let json: Value =
+        serde_json::from_str(&stdout_of(&fixture.run(&["config", "inspect", "--json"]))).unwrap();
+    assert!(json["result"]["bundle_git"]["requested_ref"].is_null());
+    assert_eq!(json["result"]["bundle_git"]["selected_ref"], "main");
+    assert_eq!(json["result"]["bundle_git"]["revision"], first);
+    let text = stdout_of(&fixture.run(&["config", "inspect"]));
+    assert!(text.contains("Requested ref: (default floating)"), "{text}");
+    assert!(text.contains("Selected ref: main"), "{text}");
+    assert!(text.contains(&format!("Revision: {first}")), "{text}");
+    stdout_of(&fixture.sync());
+    let floating: Value =
+        serde_json::from_str(&stdout_of(&fixture.run(&["config", "inspect", "--json"]))).unwrap();
+    assert!(floating["result"]["bundle_git"]["selected_ref"].is_null());
+    assert_eq!(
+        floating["result"]["bundle_git"]["revision"],
+        git(&["rev-parse", "HEAD"])
+    );
+    fixture.write_manifest(&format!(
+        "[bundle]\nbase = {{ type = \"git\", url = \"file://{}\", rev = \"{}\" }}\n",
+        source.display(),
+        first
+    ));
+    stdout_of(&fixture.sync());
+    let pinned: Value =
+        serde_json::from_str(&stdout_of(&fixture.run(&["config", "inspect", "--json"]))).unwrap();
+    assert_eq!(pinned["result"]["bundle_git"]["selected_ref"], first);
+    assert_eq!(pinned["result"]["bundle_git"]["revision"], first);
+
+    fs::write(
+        source.join("bundle.toml"),
+        "[bundle]\nname = \"decodelabs\"\nminimum_effigy_version = \"999.0.0\"\n",
+    )
+    .unwrap();
+    commit();
+    fixture.write_manifest(&format!(
+        "[bundle]\nbase = {{ type = \"git\", url = \"file://{}\", ref = \"main\" }}\n",
+        source.display()
+    ));
+    stdout_of(&fixture.sync());
+    let fallback: Value =
+        serde_json::from_str(&stdout_of(&fixture.run(&["config", "inspect", "--json"]))).unwrap();
+    assert_eq!(fallback["result"]["bundle_git"]["requested_ref"], "main");
+    assert_eq!(fallback["result"]["bundle_git"]["selected_ref"], "v1.0.0");
+    assert_eq!(fallback["result"]["bundle_git"]["revision"], first);
+    assert!(stdout_of(&fixture.run(&["config", "inspect"])).contains(&format!("Revision: {first}")));
 }
