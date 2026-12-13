@@ -643,8 +643,9 @@ pub(in crate::runner) fn valid_next(argv: &[OsString]) -> bool {
     };
     // A repository may explicitly own a parser-claimed built-in, including a
     // retired one. The context-free parser cannot see that deferral. Accept
-    // its bare spelling here as well; dispatch still resolves it in the
-    // checkout, and the exception cannot admit arbitrary malformed argv.
+    // its bare spelling here as well for older records. Those resolve against
+    // the caller's current directory; rooted commands use the recorded root.
+    // Neither exception admits arbitrary malformed argv.
     let deferred_selector = match args.as_slice() {
         [selector] => Some(selector),
         [flag, root, selector] if flag == "--repo" && Path::new(root).is_absolute() => {

@@ -3,7 +3,7 @@
 //! while custody holds a gate. Reads are pure (R2). Foreground stop never
 //! opens a journal or reconstructs signalling authority from old gate bytes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use effigy_kernel::custody::Stream;
@@ -26,6 +26,8 @@ pub(in crate::runner) struct RunRecord {
     pub(in crate::runner) id: RunId,
     /// Bound once by lookup; stop and logs retain this checkout generation.
     pub(super) root: effigy_kernel::root::StateRoot,
+    /// The root used to address the run, which may differ from its state owner.
+    invocation_root: Option<PathBuf>,
     source: RunSource,
     pub(in crate::runner) view: RunView,
     /// The selector the run was admitted for.
@@ -94,6 +96,7 @@ impl RunRecord {
     }
     pub(in crate::runner) fn refresh(&self) -> Lookup {
         lookup_at(&kernel::observe(), &self.root, self.id)
+            .with_invocation_root(self.invocation_root.as_deref())
     }
     /// The run's workload process, read from this record's own journal: a poll
     /// pays one read here, not another lookup (effigy#339).
@@ -142,6 +145,15 @@ pub(in crate::runner) enum Lookup {
     NotFound,
     /// The journal could not be observed (R3).
     Unknown(String),
+}
+
+impl Lookup {
+    fn with_invocation_root(mut self, root: Option<&Path>) -> Self {
+        if let (Self::Found(record), Some(root)) = (&mut self, root) {
+            record.invocation_root = Some(root.to_path_buf());
+        }
+        self
+    }
 }
 
 /// A run id, else a `--run-id` key, in `checkout`. A string that is a valid
@@ -218,7 +230,9 @@ fn journal_unknown(
 fn lookup_key_in(checkout: &Path, key: &RunKey) -> Lookup {
     let cx = kernel::observe();
     match kernel::observe_root(&cx, checkout) {
-        Observed::Verified(root, _) => lookup_key_at(&cx, &root, key),
+        Observed::Verified(root, _) => {
+            lookup_key_at(&cx, &root, key).with_invocation_root(Some(checkout))
+        }
         Observed::Absent(_) => Lookup::NotFound,
         Observed::Unknown(reason) => Lookup::Unknown(format!("{}: {reason}", checkout.display())),
     }
@@ -229,7 +243,9 @@ fn lookup_key_in(checkout: &Path, key: &RunKey) -> Lookup {
 pub(in crate::runner) fn lookup_checkout(checkout: &Path, id: RunId) -> Lookup {
     let cx = kernel::observe();
     match kernel::observe_root(&cx, checkout) {
-        Observed::Verified(root, _) => lookup_at(&cx, &root, id),
+        Observed::Verified(root, _) => {
+            lookup_at(&cx, &root, id).with_invocation_root(Some(checkout))
+        }
         Observed::Absent(_) => Lookup::NotFound,
         Observed::Unknown(reason) => Lookup::Unknown(format!("{}: {reason}", checkout.display())),
     }
@@ -279,6 +295,7 @@ fn lookup_at(
             Observed::Verified(Some(record), _) => Lookup::Found(Box::new(RunRecord {
                 id,
                 root: root.clone(),
+                invocation_root: None,
                 view: project_terminal(&record),
                 task: record.task.clone(),
                 source: RunSource::Terminal(record),
@@ -300,6 +317,7 @@ fn terminal_record(
             .parse::<RunId>()
             .unwrap_or_else(|_| RunId::new(0, [0; 10]).expect("fixed run id")),
         root: state.clone(),
+        invocation_root: None,
         view: project_terminal(&terminal),
         task: terminal.task.clone(),
         source: RunSource::Terminal(terminal),
@@ -348,6 +366,7 @@ fn foreground_records(
             RunRecord {
                 id,
                 root: root.clone(),
+                invocation_root: None,
                 view: project_foreground(&row, id.to_string()),
                 task: row.coordinates.task.task().to_owned(),
                 source: RunSource::Foreground(row),
@@ -381,6 +400,7 @@ fn record(
     RunRecord {
         id: summary.id,
         root: root.clone(),
+        invocation_root: None,
         source: RunSource::Journal(summary),
         view,
         task,
@@ -607,6 +627,20 @@ fn effects_for_record(record: &RunRecord) -> Result<effigy_kernel::root::StateRo
     Ok(root)
 }
 
+fn recovery_next(record: &RunRecord) -> Result<effigy_kernel::outcome::Invocation, RunnerError> {
+    let root = record
+        .summary()
+        .and_then(|summary| summary.invocation.as_ref())
+        .and_then(|invocation| invocation.recovery_root())
+        .or(record.invocation_root.as_deref())
+        .ok_or_else(|| {
+            RunnerError::task_invocation(
+                "the invocation root is unavailable; address the run from its task root",
+            )
+        })?;
+    kernel::next_invocation(&record.task, root)
+}
+
 /// The kernel stop path: a generation-fenced `Stop` request the live owner
 /// acts on, or, when the owner is gone, the one settle under its gate.
 pub(in crate::runner) fn request_stop(record: &RunRecord) -> Result<StopStarted, RunnerError> {
@@ -627,7 +661,7 @@ pub(in crate::runner) fn request_stop(record: &RunRecord) -> Result<StopStarted,
     let cx = kernel::effects();
     if record.view.state == "interrupted" {
         let cleanup = kernel::cleanup()?;
-        let next = kernel::next_invocation(&record.task, record.root.owning_directory().path())?;
+        let next = recovery_next(record)?;
         return effigy_kernel::run::settle_interrupted(
             &cx,
             &root,
@@ -748,3 +782,72 @@ pub(in crate::runner) fn acknowledge_run(
 /// Bound for one journal poll while following or stopping: one cheap read of
 /// the run's own journal per interval, never a tight spin.
 pub(in crate::runner) const POLL: Duration = Duration::from_millis(250);
+
+#[cfg(test)]
+mod interrupted_recovery_tests {
+    use super::*;
+    use crate::runner::task_engine::{TaskRun, TaskRunRequest, TaskTarget};
+    use effigy_core::task_selection::TaskSurface;
+
+    #[test]
+    fn interrupted_stop_uses_the_nested_task_root_for_recovery() {
+        let fixture = tempfile::tempdir().unwrap();
+        std::fs::create_dir(fixture.path().join(".git")).unwrap();
+        let app = fixture.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        std::fs::write(app.join("effigy.toml"), "[tasks.demo]\nmode = 'tui'\nconcurrent = [{ name = 'finite', run = 'true', shutdown_on_exit = true }]\n").unwrap();
+        let target = TaskTarget {
+            root: app.clone(),
+            catalog: String::new(),
+            task: "demo".into(),
+            surface: TaskSurface::Published,
+            profile: None,
+            shared_lock: None,
+            argument_scope: None,
+            label: "demo".into(),
+        };
+        let run = TaskRun::begin(TaskRunRequest {
+            target: &target,
+            lock_wait_ms: 0,
+            custody: false,
+            scratch: false,
+            managed_run_token: Some("managed-fixture"),
+            args: &[],
+            key: None,
+            admission: None,
+            cwd: None,
+        })
+        .unwrap();
+        let id = run.id();
+        run.abandon_for_tests();
+        // A run ID may be addressed via the parent, which shares the journal.
+        let Lookup::Found(record) = lookup_checkout(fixture.path(), id) else {
+            panic!("missing run")
+        };
+        assert_eq!(record.view.state, "interrupted");
+        assert_eq!(record.root.owning_directory().path(), fixture.path());
+        let Lookup::Found(refreshed) = record.refresh() else {
+            panic!("missing refreshed run")
+        };
+        let next = recovery_next(&refreshed).unwrap();
+        assert_eq!(
+            next.argv(),
+            ["effigy", "--repo", app.to_str().unwrap(), "demo"]
+        );
+        let command = crate::cli::entrypoint::parse_command_with_builtin_deferral(
+            vec!["demo".into()],
+            fixture.path(),
+            &effigy_cli::GlobalCliOptions {
+                repo_override: Some(app.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(matches!(command, effigy_cli::Command::Task(task) if task.name == "demo"));
+        assert_eq!(request_stop(&refreshed).unwrap(), StopStarted::Settled);
+        let Lookup::Found(settled) = refreshed.refresh() else {
+            panic!("missing settled run")
+        };
+        assert!(settled.closed());
+    }
+}

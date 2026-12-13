@@ -594,6 +594,8 @@ pub struct InvocationSpec {
 pub struct ResolvedInvocation {
     schema: u16,
     spec: InvocationSpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_root: Option<std::path::PathBuf>,
     digest: Digest,
 }
 impl ResolvedInvocation {
@@ -606,9 +608,30 @@ impl ResolvedInvocation {
         Ok(Self {
             schema: 1,
             spec,
+            recovery_root: None,
             digest: Digest::of(&canonical),
         })
     }
+    /// Bind a recovery command to the original invocation root. The optional
+    /// field is absent for older invocation frames, preserving their digest.
+    pub fn with_recovery_root(mut self, root: &std::path::Path) -> Result<Self, IdentityError> {
+        if !root.is_absolute() {
+            return Err(IdentityError::InvalidPath);
+        }
+        let mut canonical = b"effigy.invocation\0\x01".to_vec();
+        canonical
+            .extend(serde_json::to_vec(&self.spec).map_err(|_| IdentityError::InvalidInvocation)?);
+        canonical.extend(b"\0recovery-root\0");
+        canonical.extend(serde_json::to_vec(root).map_err(|_| IdentityError::InvalidInvocation)?);
+        self.recovery_root = Some(root.to_path_buf());
+        self.digest = Digest::of(&canonical);
+        Ok(self)
+    }
+
+    pub fn recovery_root(&self) -> Option<&std::path::Path> {
+        self.recovery_root.as_deref()
+    }
+
     /// Maximum canonical invocation frame accepted from a helper pipe.
     pub const MAX_WIRE_BYTES: usize = 1 << 20;
 
@@ -624,6 +647,8 @@ impl ResolvedInvocation {
         struct Wire {
             schema: u16,
             spec: InvocationSpec,
+            #[serde(default)]
+            recovery_root: Option<std::path::PathBuf>,
             digest: Digest,
         }
         let wire: Wire =
@@ -631,7 +656,10 @@ impl ResolvedInvocation {
         if wire.schema != 1 {
             return Err(IdentityError::InvalidInvocation);
         }
-        let invocation = Self::new(wire.spec)?;
+        let mut invocation = Self::new(wire.spec)?;
+        if let Some(root) = wire.recovery_root {
+            invocation = invocation.with_recovery_root(&root)?;
+        }
         if invocation.digest != wire.digest
             || serde_json::to_vec(&invocation).map_err(|_| IdentityError::InvalidInvocation)?
                 != bytes

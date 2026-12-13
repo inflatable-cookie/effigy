@@ -142,5 +142,8 @@ only under test builds.
 
 Managed task recovery accepts repository-owned built-in names, including retired
 names. For these names the recorded recovery command includes the resolved
-checkout root, so dispatch applies the same explicit-task precedence even when
-invoked from another directory. Undeclared retired commands remain retired.
+task's invocation root, so dispatch applies the same explicit-task precedence
+even when invoked from another directory. Interrupted stop uses the root retained
+with the admitted invocation, including when the run is addressed from a
+surrounding checkout. Older records use the addressed task root. Undeclared
+retired commands remain retired.

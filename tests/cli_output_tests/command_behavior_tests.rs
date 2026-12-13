@@ -5029,19 +5029,24 @@ mode = "tui"
         if selector == "demo" {
             // The recorded command includes the original root, even when the
             // operator runs it from a different checkout.
-            let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-                .current_dir(home.path())
-                .env("HOME", home.path())
-                .args(["--repo", root.to_str().unwrap(), selector, "--plan"])
-                .output()
-                .unwrap();
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(output.status.success(), "recovery routing: {text}");
-            assert!(!text.contains("retired in v0.15"), "{text}");
+            for flag in ["--plan", "--headless"] {
+                let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+                    .current_dir(home.path())
+                    .env("HOME", home.path())
+                    .args(["--repo", root.to_str().unwrap(), selector, flag])
+                    .output()
+                    .unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(output.status.success(), "recovery routing: {text}");
+                assert!(!text.contains("retired in v0.15"), "{text}");
+                if flag == "--headless" {
+                    assert!(text.contains("collision-ok"), "{text}");
+                }
+            }
         }
     }
     let home = effigy_test_support::short_tempdir("e1327.").unwrap();
