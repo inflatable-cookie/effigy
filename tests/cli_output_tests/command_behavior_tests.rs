@@ -3940,8 +3940,8 @@ fn cli_container_data_list_json_reports_managed_volumes() {
                 "fixture-web-dev-app-node-modules",
                 "app",
                 "ephemeral",
-                true,
-                false
+                false,
+                true
             ),
             ("fixture-web-dev-db-data", "db", "persistent", false, true),
         ])
@@ -4036,14 +4036,14 @@ fn cli_container_cache_list_json_reports_purge_safe_isolated_volumes() {
             (
                 "fixture-web-dev-app-node-modules",
                 "node-modules",
+                false,
                 true,
-                true,
-                false
+                true
             ),
         ])
     );
-    assert_eq!(parsed["result"]["reclaimable_size_bytes"], 0);
-    assert_eq!(parsed["result"]["unknown_size_count"], 2);
+    assert_eq!(parsed["result"]["reclaimable_size_bytes"], 1024);
+    assert_eq!(parsed["result"]["unknown_size_count"], 1);
     assert_eq!(parsed["result"]["size_complete"], false);
 }
 
