@@ -1,0 +1,1 @@
+Recognize `OXIDE_SCRATCH_ROOT` as non-secret host path metadata in host-process environment provenance alongside `TMPDIR`, allowing checkouts below an exported Oxide scratch root to launch managed host listeners without relaxing schema sensitivity, injected secrets, known-secret alias protection, unknown ambient credential classification, or the kernel argv guard.

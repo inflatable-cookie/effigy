@@ -1693,7 +1693,13 @@ Schema-sensitive values and Effigy-supplied `EnvValue::Secret` values retain ful
 argv refusal and output redaction at every nonempty length. Their aliases also
 remain protected, including aliases in otherwise plain metadata or literals.
 The kernel custody guard itself applies to every classified secret unchanged;
-no launcher namespace or growing switch-name exception is needed.
+no launcher namespace or growing switch-name exception is needed. Exact
+established transport and host-path keys in `nonsecret_transport` (including
+`TMPDIR` and `OXIDE_SCRATCH_ROOT`) classify as non-secret metadata unless
+overridden by explicit schema sensitivity, supplied as `EnvValue::Secret`, or
+carrying a known secret alias. There is no generic path-value exemption;
+unrelated unknown ambient values still follow the eight-byte classification rule
+and kernel argv guard.
 
 Canonical shared-lock reads intentionally return `WouldBlock` during writer
 commit. TUI followers retry on their next poll without blocking all panes;
