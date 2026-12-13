@@ -4,12 +4,12 @@ use crate::runner::container_command::secret_env::{
     materialize_container_secret_runtime, ResolvedContainerSecretRuntime,
 };
 use crate::runner::container_command::steps::ProgressSource;
-use crate::runner::container_command::support::reconcile_primary_service_tcp_alias_hosts;
+use crate::runner::container_command::support::install_primary_service_tcp_alias_hosts;
 use crate::runner::container_command::{
     gateway_registration, support, workspace_integrations, RunnerError,
 };
 use effigy_containers::{EffectiveAttachMode, EffectiveContainerPolicy};
-use effigy_ui::steps::ProgressFrame;
+use effigy_ui::steps::{ContainerPhase, ProgressFrame};
 use std::path::Path;
 
 #[derive(Default)]
@@ -183,7 +183,9 @@ impl RuntimeIntegrationContext<'_> {
                 self.stage(3, "checking pinned host ports");
                 support::ensure_pinned_host_ports_available(root, policy, deadline)?;
                 self.stage(4, "starting the gateway");
-                gateway_registration::ensure_gateway_running_for_container(policy)?;
+                ContainerPhase::measure("gateway_start", &policy.project_name, || {
+                    gateway_registration::ensure_gateway_running_for_container(policy)
+                })?;
                 self.stage(5, "registering gateway routes");
                 let mut observe = |wait: gateway_registration::GatewayPortWait<'_>| {
                     if let Some(progress) = self.progress {
@@ -200,8 +202,17 @@ impl RuntimeIntegrationContext<'_> {
             }
             Step::HostIntegrations => {
                 self.stage(6, "reconciling tcp alias hosts");
+                // Registration already resolved both project and shared TCP
+                // aliases. The write still re-verifies the primary binding.
                 state.report.tcp_alias_host_notes =
-                    reconcile_primary_service_tcp_alias_hosts(root, policy, binding, deadline)?;
+                    ContainerPhase::measure("tcp_alias_reconcile", &policy.project_name, || {
+                        install_primary_service_tcp_alias_hosts(
+                            root,
+                            policy,
+                            &state.report.gateway_routes,
+                            binding,
+                        )
+                    })?;
                 // Host startup has its own lifecycle: a live child may still
                 // be building when the container observation window ends.
                 // Keep custody until verified readiness or actual failure;

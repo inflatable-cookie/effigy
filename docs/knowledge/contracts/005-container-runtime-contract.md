@@ -366,6 +366,11 @@ same strict re-inspection runs before the update. A missing, foreign,
 stale-render, changed or ambiguous (more than one listed container of the
 service) identity receives no update and is named in a warning; no path falls
 back to a container name. A service's declared
+Verbose lifecycle diagnostics emit `container_phase` JSON lines on stderr as
+Compose, health waits, shared services, and gateway integration run. Each
+event carries a Unix timestamp and monotonic elapsed time in milliseconds.
+These diagnostics leave command result envelopes unchanged.
+
 `restart:` always wins, `"no"` included; a service whose stack declares none
 keeps running because `up` asks the runtime for `restart: unless-stopped` with
 its own `update` once the stack is started (effigy#383), so a one-shot job stays

@@ -10,7 +10,7 @@ use effigy_containers::exec::{
 };
 use effigy_containers::health::{wait_for_ready, HealthWaitError};
 use effigy_containers::EffectiveContainerPolicy;
-use effigy_ui::steps::{ProgressFrame, ProgressSource};
+use effigy_ui::steps::{ContainerPhase, ProgressFrame, ProgressSource};
 
 use crate::runner::container_command::RunnerError;
 
@@ -48,6 +48,17 @@ struct DeclaredHealthRefusal<'a> {
 /// the old behaviour. `deadline` is the bring-up's one observation budget; a
 /// caller without one starts the environment's own health timeout now.
 pub(in crate::runner::container_command) fn wait_for_container_ready(
+    policy: &EffectiveContainerPolicy,
+    stop_requested: Option<&std::sync::atomic::AtomicBool>,
+    budget: crate::runner::container_command::readiness::ObservationBudget,
+    waits: crate::runner::container_command::readiness::PhaseObserver<'_>,
+) -> Result<Option<&'static str>, RunnerError> {
+    ContainerPhase::measure("health_wait", &policy.project_name, || {
+        wait_for_services_and_declared_health(policy, stop_requested, budget, waits)
+    })
+}
+
+fn wait_for_services_and_declared_health(
     policy: &EffectiveContainerPolicy,
     stop_requested: Option<&std::sync::atomic::AtomicBool>,
     budget: crate::runner::container_command::readiness::ObservationBudget,

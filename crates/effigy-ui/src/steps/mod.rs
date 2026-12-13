@@ -705,6 +705,71 @@ pub fn print_line(line: &str) {
     print_line_to(global_sink(), JSON_OUTPUT.load(Ordering::SeqCst), line);
 }
 
+/// Timestamped diagnostics for a container lifecycle phase. Verbose output
+/// uses stderr even when stdout is reserved for a JSON command result.
+pub struct ContainerPhase<'a> {
+    phase: &'static str,
+    project: &'a str,
+    started: Option<Instant>,
+}
+
+impl<'a> ContainerPhase<'a> {
+    pub fn start(phase: &'static str, project: &'a str) -> Self {
+        let timing = Self {
+            phase,
+            project,
+            started: VERBOSE.load(Ordering::SeqCst).then(Instant::now),
+        };
+        timing.emit("started", None, None);
+        timing
+    }
+
+    pub fn measure<T, E>(
+        phase: &'static str,
+        project: &'a str,
+        operation: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        Self::start(phase, project).finish(operation())
+    }
+
+    pub fn progress(&self, action: &str, subject: &str) {
+        self.emit("progress", None, Some((action, subject)));
+    }
+
+    pub fn finish<T, E>(self, result: Result<T, E>) -> Result<T, E> {
+        self.emit("finished", Some(result.is_ok()), None);
+        result
+    }
+
+    pub fn complete(self) {
+        self.emit("finished", None, None);
+    }
+
+    fn emit(&self, event: &str, ok: Option<bool>, progress: Option<(&str, &str)>) {
+        let Some(started) = self.started else {
+            return;
+        };
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let line = serde_json::json!({
+            "kind": "container_phase",
+            "event": event,
+            "pid": std::process::id(),
+            "project": self.project,
+            "phase": self.phase,
+            "timestamp_unix_ms": timestamp.as_millis(),
+            "elapsed_ms": started.elapsed().as_millis(),
+            "ok": ok,
+            "progress": progress.map(|(action, subject)| serde_json::json!({
+                "action": action,
+                "subject": subject,
+            })),
+        });
+        global_sink().write_above_bars(&format!("{line}\n"));
+    }
+}
+
 fn print_line_to(sink: &Sink, json: bool, line: &str) {
     if json {
         return;

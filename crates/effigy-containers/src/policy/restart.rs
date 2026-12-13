@@ -255,15 +255,18 @@ fn update_shared_container(
         )
     };
     let proven = prove()?;
+    if proven.restart_policy.as_deref() == Some(RESTART_POLICY) {
+        return Ok(());
+    }
     // Immediately before the effect: a replacement between the two inspections
     // changes the full ID and sends nothing.
-    if prove()? != proven {
+    if prove()?.id != proven.id {
         return Err(restart_refusal(format!(
             "`{}` changed its full ID between inspections",
             row.container_name
         )));
     }
-    crate::exec::set_restart_policy(repo_root, policy, &[proven], RESTART_POLICY)
+    crate::exec::set_restart_policy(repo_root, policy, &[proven.id], RESTART_POLICY)
 }
 
 /// The reason a refused update names. A refusal carries its reason in stderr,

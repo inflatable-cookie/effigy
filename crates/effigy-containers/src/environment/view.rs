@@ -8,7 +8,7 @@ use effigy_kernel::observe::{Observed, UnknownReason};
 use effigy_kernel::run::Liveness;
 use serde_json::{json, Value};
 
-use super::backend::{effective, project_resources, BackendSelection};
+use super::backend::{effective, project_has_no_resources, BackendSelection};
 use super::reconcile::EnvRef;
 use super::record::{EnvRecord, EnvState, Retention};
 use crate::{ContainerCommandReport, EffectiveContainerPolicy};
@@ -171,11 +171,10 @@ pub fn nothing_to_stop(repo_root: &Path, policy: &EffectiveContainerPolicy) -> O
     if !never_prepared {
         return None;
     }
-    match project_resources(&view.backend, repo_root, &policy.project_name) {
-        Observed::Verified(resources, _) if resources.empty() => Some(format!(
+    project_has_no_resources(&view.backend, repo_root, &policy.project_name).then(|| {
+        format!(
             "the environment was never prepared and Compose project `{}` owns no container, network or volume",
             policy.project_name
-        )),
-        _ => None,
-    }
+        )
+    })
 }

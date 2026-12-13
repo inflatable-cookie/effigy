@@ -668,12 +668,14 @@ pub fn release_colima_virtiofs_references_after_teardown(
     let Ok(colima) = crate::colima::colima_handle() else {
         return;
     };
+    let timing = effigy_ui::steps::ContainerPhase::start("virtiofs_release", &policy.project_name);
     for warning in colima.release_virtiofs_references_after_teardown(&policy.profile, repo_root) {
         eprintln!(
             "{}",
             reword_colima_virtiofs_teardown_warning(&warning, &policy.profile)
         );
     }
+    timing.complete();
 }
 
 fn reword_colima_virtiofs_teardown_warning(warning: &str, profile: &str) -> String {

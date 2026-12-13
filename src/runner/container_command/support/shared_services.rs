@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 
 use effigy_containers::EffectiveContainerPolicy;
-use effigy_ui::steps::{ProgressFrame, ProgressSource};
+use effigy_ui::steps::{ContainerPhase, ProgressFrame, ProgressSource};
 
 use crate::runner::container_command::RunnerError;
 
@@ -43,7 +43,9 @@ pub(in crate::runner) fn ensure_shared_services_observed(
         .render
         .as_ref()
         .map_or(&[][..], |render| render.shared.as_slice());
-    ensure_shared_services_with_renders_observed(policy, renders, progress)
+    ContainerPhase::measure("shared_services_reconcile", &policy.project_name, || {
+        ensure_shared_services_with_renders_observed(policy, renders, progress)
+    })
 }
 
 /// The ensure with the shared renders it may publish. They are the ones the
@@ -97,12 +99,15 @@ pub(super) fn ensure_shared_services_with_renders_observed(
         });
         // Ok(empty) proves absence; Ok(rows) is verified inventory; Err is
         // unknown and refuses before any publication or runtime mutation.
-        let containers = effigy_containers::exec::shared_project_containers(
-            &policy.repo_root,
-            policy,
-            &service.project_name,
-        )
-        .map_err(|error| shared_service_refusal(policy, service, "inventory", error.into()))?;
+        let containers =
+            ContainerPhase::measure("shared_service_inventory", &service.project_name, || {
+                effigy_containers::exec::shared_project_containers(
+                    &policy.repo_root,
+                    policy,
+                    &service.project_name,
+                )
+            })
+            .map_err(|error| shared_service_refusal(policy, service, "inventory", error.into()))?;
         refuse_vanished_shared_render(policy, service, &containers)
             .map_err(|error| shared_service_refusal(policy, service, "render check", error))?;
         if let Some(render) = renders
@@ -174,12 +179,14 @@ pub(super) fn ensure_shared_services_with_renders_observed(
             .count(Some((done, total)))
             .label("Starting shared service")
         });
-        run_shared_compose_capture(
-            workdir,
-            policy,
-            &shared_compose_args(service, ["up", "-d", "--remove-orphans"]),
-            &format!("docker compose up (shared {})", service.service_name),
-        )
+        ContainerPhase::measure("compose_up", &service.project_name, || {
+            run_shared_compose_capture(
+                workdir,
+                policy,
+                &shared_compose_args(service, ["up", "-d", "--remove-orphans"]),
+                &format!("docker compose up (shared {})", service.service_name),
+            )
+        })
         .map_err(|error| shared_service_refusal(policy, service, "docker compose up", error))?;
         // Compose has returned for this shared stack, so the frame follows the
         // restart-policy apply stage by stage: the Compose declaration read,
@@ -198,6 +205,7 @@ pub(super) fn ensure_shared_services_with_renders_observed(
         // The shared stack is started, so it gets the restart policy here too
         // (effigy#383). Its containers are proven against the render just
         // published, not against a checkout.
+        let timing = ContainerPhase::start("restart_policy", &service.project_name);
         effigy_containers::policy::restart::apply_after_start_shared_observed(
             &policy.repo_root,
             policy,
@@ -207,6 +215,7 @@ pub(super) fn ensure_shared_services_with_renders_observed(
             None,
             &mut restart_stage,
         );
+        timing.complete();
         notes.push(match replaced {
             true => format!("replaced shared {} (render changed)", service.service_name),
             false => format!(

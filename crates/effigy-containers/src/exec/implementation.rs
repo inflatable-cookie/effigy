@@ -597,10 +597,11 @@ pub fn list_running_compose_containers_for_policy_with_timeout(
 /// and a missing `oneoff` is accepted (the inspected identity still rejects
 /// one-off containers).
 mod ownership;
+pub(crate) use ownership::verify_shared_render_container;
 pub use ownership::{
     compose_stack_is_running, owned_service_listing_args, shared_render_identity,
-    verify_owned_running_compose_identities, verify_owned_running_compose_rows,
-    verify_shared_render_container, OwnershipContext, VerifiedComposeContainer,
+    verify_owned_running_compose_identities, verify_owned_running_compose_rows, OwnershipContext,
+    VerifiedComposeContainer,
 };
 
 pub fn list_compose_containers_for_project_including_stopped(

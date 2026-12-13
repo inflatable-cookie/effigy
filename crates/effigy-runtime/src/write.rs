@@ -13,7 +13,7 @@ use effigy_containers::{
     validate_container_policy, EffectiveComposeSource, EffectiveContainerPolicy,
 };
 use effigy_containers::{ContainerAction, ContainerCleanupResult, ContainerRuntimeState};
-use effigy_ui::steps::{ProgressFrame, ProgressSource};
+use effigy_ui::steps::{ContainerPhase, ProgressFrame, ProgressSource};
 
 use crate::container_manager::lifecycle_operation_report;
 use crate::read::{discover_running_environments, filter_running_environments_for_scope};
@@ -70,7 +70,10 @@ where
             return Ok(render_container_report(report, output_json));
         }
     }
-    let runtime_running = runtime_backend_is_running(&policy, repo_root)
+    let runtime_running =
+        ContainerPhase::measure("teardown_runtime_probe", &policy.project_name, || {
+            runtime_backend_is_running(&policy, repo_root)
+        })
         .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
     let prepared = runtime_running && prepare_shutdown(repo_root, &policy)?;
     // The stop is one line: the environment transition owns the step, and the
@@ -95,17 +98,18 @@ where
             // `compose down` that left a container behind read as clean.)
             // An inventory that cannot be read warns too: it confirms
             // nothing, so it never reads as empty (second review).
-            let inventory =
+            let inventory = ContainerPhase::measure("teardown_inventory", &project, || {
                 effigy_containers::exec::list_compose_containers_for_policy_including_stopped(
                     repo_root, &policy,
                 )
-                .ok()
-                .map(|rows| {
-                    rows.into_iter()
-                        .filter(|row| !row.oneoff)
-                        .map(|row| row.container_name)
-                        .collect::<Vec<_>>()
-                });
+            })
+            .ok()
+            .map(|rows| {
+                rows.into_iter()
+                    .filter(|row| !row.oneoff)
+                    .map(|row| row.container_name)
+                    .collect::<Vec<_>>()
+            });
             if let Some(note) =
                 teardown_inventory_note(&policy.project_name, inventory, started.elapsed())
             {
