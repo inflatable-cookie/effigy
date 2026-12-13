@@ -34,6 +34,19 @@ pub(in crate::runner) fn resolve_effigy_vault_path(
 ///
 /// Only vault *creation* (`secrets init`) uses [`resolve_effigy_vault_path`]
 /// directly, so authoring a new vault stays where the caller asked for it.
+/// Distinguish an absent vault (`NotFound`) from an existing entry or an
+/// inspection failure (`PermissionDenied`, `NotADirectory`, symlink loops).
+pub(in crate::runner) fn vault_file_exists(vault_path: &Path) -> Result<bool, RunnerError> {
+    match fs::symlink_metadata(vault_path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(RunnerError::task_invocation(format!(
+            "could not inspect the vault at {}: {error}",
+            vault_path.display()
+        ))),
+    }
+}
+
 pub(in crate::runner) fn resolve_shared_effigy_vault_path(
     repo_root: &Path,
     secrets: &ManifestSecretsConfig,
@@ -41,7 +54,7 @@ pub(in crate::runner) fn resolve_shared_effigy_vault_path(
 ) -> Result<PathBuf, RunnerError> {
     let declared = declared_vault_path(secrets, purpose)?;
     let resolved = resolve_effigy_vault_path(repo_root, secrets, purpose)?;
-    if resolved.exists() || declared.is_absolute() {
+    if declared.is_absolute() || vault_file_exists(&resolved)? {
         return Ok(resolved);
     }
     if let Some(shared) = effigy_core::git_worktree::primary_checkout_fallback(repo_root, &declared)

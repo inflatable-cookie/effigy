@@ -22,7 +22,7 @@ use crate::runner::manifest::{load_task_manifest, TASK_MANIFEST_FILE};
 use crate::runner::secret_vault::{
     begin_vault_write, read_effigy_vault_payload_for_local_dev,
     read_effigy_vault_payload_with_local_dev_key, resolve_shared_effigy_vault_path,
-    write_effigy_vault_payload,
+    vault_file_exists, write_effigy_vault_payload,
 };
 use crate::runner::secrets_command::{
     decrypt_vault_with_progress, run_configured_vault_generate_task,
@@ -193,21 +193,19 @@ pub(in crate::runner) fn resolve_task_secret_env(
     }
 
     let vault_path = resolve_shared_effigy_vault_path(repo_root, secrets, "task secret injection")?;
-    if !vault_path.exists() && eager_load {
-        crate::runner::run_command(effigy_cli::Command::Secrets(SecretsArgs {
-            subcommand: SecretsSubcommand::Init,
-            repo_override: Some(repo_root.to_path_buf()),
-            output_json: false,
-        }))?;
+    if !vault_file_exists(&vault_path)? {
         if required_names.is_empty() {
             return Ok(Vec::new());
         }
-        if !vault_path.exists() {
-            return Err(RunnerError::task_invocation(format!(
-                "required task secrets ({}) are declared, but the vault is missing\nvault: {}\nnext: run `effigy secrets init` and add each key with `effigy secrets set <KEY>`",
-                required_names.join(", "),
-                vault_path.display()
-            )));
+        if eager_load && has_configured_vault_generate_hook(secrets) {
+            crate::runner::run_command(effigy_cli::Command::Secrets(SecretsArgs {
+                subcommand: SecretsSubcommand::Init,
+                repo_override: Some(repo_root.to_path_buf()),
+                output_json: false,
+            }))?;
+        }
+        if !vault_file_exists(&vault_path)? {
+            return Err(missing_task_vault_error(&required_names, &vault_path));
         }
     }
 
@@ -238,8 +236,10 @@ pub(in crate::runner) fn resolve_task_secret_env(
 
     let mut missing_required =
         task_required_secret_names_missing_from_payload(&payload, &task_keys);
-    if !missing_required.is_empty() && eager_load {
-        run_configured_vault_generate_task(repo_root, Some(secrets)).map(|_| ())?;
+    if !missing_required.is_empty()
+        && eager_load
+        && run_configured_vault_generate_task(repo_root, Some(secrets))?
+    {
         payload = if local_dev {
             read_effigy_vault_payload_for_local_dev(&vault_path)?
         } else {
@@ -328,7 +328,25 @@ pub(in crate::runner) fn managed_session_vault_path(
     }
     let vault_path =
         resolve_shared_effigy_vault_path(repo_root, secrets, "managed session secret access")?;
-    Ok(vault_path.exists().then_some(vault_path))
+    Ok(vault_file_exists(&vault_path)?.then_some(vault_path))
+}
+
+fn has_configured_vault_generate_hook(secrets: &effigy_manifest::ManifestSecretsConfig) -> bool {
+    secrets
+        .vault
+        .as_ref()
+        .and_then(|vault| vault.generate.as_ref())
+        .is_some_and(|generate| {
+            generate.run.is_some() || generate.task.is_some() || generate.rhai.is_some()
+        })
+}
+
+fn missing_task_vault_error(required_names: &[String], vault_path: &Path) -> RunnerError {
+    RunnerError::task_invocation(format!(
+        "required task secrets ({}) are declared, but the vault is missing\nvault: {}\nnext: run `effigy secrets init` and add each key with `effigy secrets set <KEY>`",
+        required_names.join(", "),
+        vault_path.display()
+    ))
 }
 
 /// Whether this task's preflight can run the manifest's declared
@@ -356,15 +374,8 @@ pub(in crate::runner) fn startup_can_run_vault_generate_hook(
     let Some(secrets) = manifest.secrets.as_ref() else {
         return Ok(false);
     };
-    let Some(generate) = secrets
-        .vault
-        .as_ref()
-        .and_then(|vault| vault.generate.as_ref())
-    else {
-        return Ok(false);
-    };
     if !matches!(secrets.backend, Some(ManifestSecretsBackend::EffigyVault))
-        || (generate.run.is_none() && generate.task.is_none() && generate.rhai.is_none())
+        || !has_configured_vault_generate_hook(secrets)
     {
         return Ok(false);
     }
@@ -431,5 +442,100 @@ mod tests {
         assert!(names("${TOKEN $ ${} $").is_empty());
         // A reference after an unterminated brace is still read.
         assert_eq!(names("${A$B"), ["B"]);
+    }
+
+    #[test]
+    fn non_eager_and_dev_tasks_report_missing_vault_before_unlock_guidance() {
+        let fixture = effigy_test_support::Fixture::workspace("task-secrets-missing-")
+            .expect("fixture workspace");
+        let root = fixture.path();
+        std::fs::write(
+            root.join("effigy.toml"),
+            r#"
+[secrets]
+backend = "effigy-vault"
+[secrets.vault]
+path = ".effigy/secrets/local.vault"
+[secrets.keys.api_token]
+required = true
+targets = ["tasks"]
+[secrets.keys.opt_token]
+required = false
+targets = ["tasks"]
+"#,
+        )
+        .expect("write manifest");
+        let required_task = effigy_manifest::ManifestTask {
+            run: Some(ManifestManagedRun::Command(
+                "printf %s \"$API_TOKEN\"".to_owned(),
+            )),
+            ..Default::default()
+        };
+        let optional_task = effigy_manifest::ManifestTask {
+            run: Some(ManifestManagedRun::Command(
+                "printf %s \"$OPT_TOKEN\"".to_owned(),
+            )),
+            ..Default::default()
+        };
+
+        for local_dev in [false, true] {
+            let error = resolve_task_secret_env(root, &[], &required_task, false, local_dev)
+                .expect_err("missing vault with required key must refuse");
+            let message = error.to_string();
+            assert!(message.contains("the vault is missing"), "{message}");
+            assert!(message.contains("effigy secrets init"), "{message}");
+            assert!(!message.contains("effigy secrets unlock"), "{message}");
+
+            let optional = resolve_task_secret_env(root, &[], &optional_task, false, local_dev)
+                .expect("missing vault with optional-only key must succeed");
+            assert!(optional.is_empty());
+        }
+        assert!(!root.join(".effigy/secrets/local.vault").exists());
+    }
+
+    #[test]
+    fn non_not_found_vault_io_errors_are_not_treated_as_missing() {
+        let fixture = effigy_test_support::Fixture::workspace("task-secrets-io-error-")
+            .expect("fixture workspace");
+        let root = fixture.path();
+        std::fs::write(
+            root.join("effigy.toml"),
+            r#"
+[secrets]
+backend = "effigy-vault"
+[secrets.vault]
+path = ".effigy/secrets/local.vault"
+[secrets.keys.opt_token]
+required = false
+targets = ["tasks"]
+"#,
+        )
+        .expect("write manifest");
+        // Place a regular file at `.effigy/secrets` so inspecting
+        // `.effigy/secrets/local.vault` fails with `NotADirectory`, not `NotFound`.
+        std::fs::create_dir_all(root.join(".effigy")).expect("mkdir .effigy");
+        std::fs::write(root.join(".effigy/secrets"), b"not-a-directory").expect("write blocker");
+
+        let optional_task = effigy_manifest::ManifestTask {
+            run: Some(ManifestManagedRun::Command(
+                "printf %s \"$OPT_TOKEN\"".to_owned(),
+            )),
+            ..Default::default()
+        };
+        let task_err = resolve_task_secret_env(root, &[], &optional_task, false, false)
+            .expect_err("NotADirectory must not be treated as missing");
+        assert!(
+            task_err.to_string().contains("could not inspect the vault"),
+            "{task_err}"
+        );
+
+        let managed_err = managed_session_vault_path(root)
+            .expect_err("managed_session_vault_path must surface IO errors");
+        assert!(
+            managed_err
+                .to_string()
+                .contains("could not inspect the vault"),
+            "{managed_err}"
+        );
     }
 }
