@@ -1038,7 +1038,8 @@ fn default_system_container_name(
     binding.container
 }
 
-pub(crate) fn resolve_container_name(
+/// Select the named environment without preparing its Compose policy.
+pub fn resolve_container_name(
     manifest: &effigy_manifest::TaskManifest,
     containers: &ManifestContainersConfig,
     requested_name: Option<&str>,

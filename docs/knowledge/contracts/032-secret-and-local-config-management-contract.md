@@ -497,12 +497,16 @@ CLI/Rhai/task/container parity, including simultaneous CLI and Rhai updates.
 ## Moving delivery from containers to tasks
 
 Target changes govern future resolution. A live holder can keep a Compose
-service and its old environment running, and an empty runtime-file delivery
-leaves the previous files in place. Finish the affected sessions and tear down
-the old environment before changing targets. Verify that the old services are
-gone and remove remaining Effigy `runtime.env` and `runtime.json` files from
-persistent delivery locations. Rotate the value when previously delivered
-copies need to lose access. See the
+service and its old environment running. Reapply refuses before reusing or
+refreshing Effigy-staged host runtime files when a staged environment name
+matches a declared secret and no declaration for that name still targets
+containers. An empty delivery by itself leaves the previous files in place,
+including when an unchanged optional container secret is unavailable.
+
+Finish the affected sessions and tear down the old environment before changing
+targets. Verify that the old services are gone and remove remaining Effigy
+`runtime.env` and `runtime.json` files from persistent delivery locations.
+Rotate the value when previously delivered copies need to lose access. See the
 [secrets guide](../../guides/075-secrets-and-vault-guide.md#use-in-containers).
 
 ## Acceptance Criteria

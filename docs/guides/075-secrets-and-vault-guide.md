@@ -362,9 +362,10 @@ existing stack.
 3. Update the targets and bring the stack back up. Rotate the credential if
    you need to invalidate copies already read or stored elsewhere.
 
-Editing targets alone can leave prior delivery in place. For example, an
-empty runtime-file delivery leaves existing files on disk, and live holders
-can prevent Compose from recreating services with a new environment.
+If a retargeted key is still in Effigy's staged host runtime files, reapply
+refuses and shows how to stop the old stack and clear the files. A live holder
+can also keep a service running with the environment it received at startup,
+so finish the affected sessions before tearing it down.
 
 Read-only checks (`status`, `logs`, `stats`), exec/shell against an
 already running runtime, `down`, and `reset` do not unlock the vault. Reset

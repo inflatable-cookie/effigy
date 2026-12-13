@@ -37,6 +37,10 @@ pub enum RunnerError {
     Task(TaskError),
     Ui(String),
     TaskInvocation(String),
+    StagedContainerSecrets {
+        detail: String,
+        remediation: String,
+    },
     DetachedNamedVolumes {
         mounts: Vec<String>,
         detail: String,
@@ -508,6 +512,7 @@ impl RunnerError {
             | RunnerError::Task(_)
             | RunnerError::Ui(_)
             | RunnerError::TaskInvocation(_)
+            | RunnerError::StagedContainerSecrets { .. }
             | RunnerError::DetachedNamedVolumes { .. }
             | RunnerError::HostDependencyDrift { .. }
             | RunnerError::ContainerWaitRefused { .. }
