@@ -376,10 +376,7 @@ fn gate_plain_start_enabled() -> bool {
 /// mode draws its own ending.
 fn gate_plain_finish_enabled() -> bool {
     !effigy_ui::steps::json_output()
-        && matches!(
-            effigy_ui::steps::mode(),
-            effigy_ui::steps::StepMode::Silent
-        )
+        && matches!(effigy_ui::steps::mode(), effigy_ui::steps::StepMode::Silent)
 }
 
 /// One plain gate progress line on stderr, flushed so a slow gate's start is
