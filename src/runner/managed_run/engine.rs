@@ -30,7 +30,7 @@ use effigy_kernel::outcome::{CleanupOutcome, WorkloadOutcome};
 use effigy_kernel::run::{EffectSpec, RequestAction, RunError, Settlement};
 use effigy_kernel::supervise::{EngineSession, OwnerWatch};
 
-use super::environment::{self, EnvironmentPlan, Health, NotReady, RouteHealth};
+use super::environment::{self, EnvironmentPlan, Health, NotReady, RouteHealth, WorkloadLiveness};
 use super::settlement::{self, Binding, ExecGroupEffect};
 use super::wire::{self, ClientFrame, EngineEvent, Payload};
 use crate::runner::error::RunnerError;
@@ -193,6 +193,10 @@ struct Workload {
     exit: Option<i32>,
     starts: u32,
     watermark_sent: Option<Instant>,
+    /// Most recent instant this workload started or produced output.
+    last_activity: Option<Instant>,
+    /// Last committed byte offset observed on this workload's canonical log.
+    last_output_offset: u64,
     /// The redacted output tail of its last exit, for the failure report.
     tail: String,
 }
@@ -570,6 +574,8 @@ impl Owner {
                 exit: None,
                 starts: 0,
                 watermark_sent: None,
+                last_activity: None,
+                last_output_offset: 0,
                 tail: String::new(),
             })
             .collect();
@@ -680,7 +686,8 @@ impl Owner {
                 active = true;
             }
             if active {
-                let health = self.health.as_mut().map(RouteHealth::poll);
+                let liveness = self.workload_liveness();
+                let health = self.health.as_mut().map(|health| health.poll(&liveness));
                 match health {
                     Some(Health::Ready) => {
                         self.health = None;
@@ -851,6 +858,8 @@ impl Owner {
         );
         workload.process = Some(process);
         workload.exit = None;
+        workload.last_activity = Some(Instant::now());
+        workload.last_output_offset = 0;
         let event = EngineEvent::Started {
             process: workload.spec.name.clone(),
             sequence,
@@ -931,9 +940,17 @@ impl Owner {
             let workload = &mut self.workloads[index];
             let process = workload.process.as_mut()?;
             // Output is already in the run log; only live styles travel in memory.
-            let _ = process.take_output();
+            let output = process.take_output();
             let styled = process.take_styled_output();
             let exit = process.poll();
+            if !output.is_empty()
+                || !styled.chunks.is_empty()
+                || styled.truncated
+                || styled.through > workload.last_output_offset
+            {
+                workload.last_activity = Some(Instant::now());
+                workload.last_output_offset = styled.through;
+            }
             let send_watermark = !styled.chunks.is_empty()
                 || styled.truncated
                 || workload
@@ -1110,6 +1127,32 @@ impl Owner {
                 process: name.to_owned(),
                 code: exit.code,
             });
+        }
+    }
+
+    fn workload_liveness(&self) -> WorkloadLiveness {
+        let total = self.workloads.len();
+        let alive = self
+            .workloads
+            .iter()
+            .filter(|workload| workload.process.is_some())
+            .count();
+        let failed_exit = self.workloads.iter().find_map(|workload| {
+            workload
+                .exit
+                .filter(|code| *code != 0)
+                .map(|code| (workload.spec.name.clone(), code))
+        });
+        let last_activity = self
+            .workloads
+            .iter()
+            .filter_map(|workload| workload.last_activity)
+            .max();
+        WorkloadLiveness {
+            total,
+            alive,
+            failed_exit,
+            last_activity,
         }
     }
 

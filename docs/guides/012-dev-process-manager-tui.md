@@ -435,8 +435,14 @@ never a fixed timer, so a slow first engine start delays the workloads
 instead of failing them, and workloads need no `start_after_ms` to wait for
 the environment. With `health_wait = true`, the task's routes are probed once
 every workload has started, since the workloads serve them; the ready
-message prints when they answer, and a route that never answers within the
-budget fails the run.
+message prints when they answer. Under the default 60-second budget (when
+`health_wait_timeout_secs` is not explicitly configured), while live managed
+workloads are still compiling or starting and the backend listener has not
+opened yet (`000`/`502`), the readiness clock waits until the listener becomes
+reachable (bounded by a 300-second workload-silence stall window). A workload
+exit during `health_wait` fails fast immediately, a route that stays unhealthy
+once its listener opens fails at the 60-second budget, and an explicit
+`health_wait_timeout_secs` enforces a hard deadline from workload start.
 
 The environment's host processes belong to the run's environment, so the same
 close applies to them in both placements: a run that started the environment

@@ -1312,6 +1312,7 @@ fn environment_plan(
             Vec::new()
         },
         readiness_budget: Duration::from_secs(plan.readiness.timeout_secs),
+        readiness_budget_explicit: plan.readiness.timeout_explicit,
         ready_lines,
     }))
 }

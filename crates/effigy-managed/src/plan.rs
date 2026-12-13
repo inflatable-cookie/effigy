@@ -169,6 +169,7 @@ fn build_managed_task_plan(
             timeout_secs: task
                 .health_wait_timeout_secs
                 .unwrap_or(DEFAULT_MANAGED_HEALTH_WAIT_TIMEOUT_SECS),
+            timeout_explicit: task.health_wait_timeout_secs.is_some(),
             ready_message: task.ready_message.clone(),
         },
         // The runner fills this in once it resolves the container
@@ -901,5 +902,32 @@ concurrent = [
             error.contains("`health_wait_timeout_secs` requires `health_wait = true`"),
             "timeout without wait: {error}"
         );
+    }
+
+    #[test]
+    fn health_wait_timeout_records_whether_it_was_explicitly_configured() {
+        let defaulted = BOUND_DEV.replace("# BOUND_DEV_TASK_FIELDS", "health_wait = true");
+        let (_root_default, plan) = plan_for(&defaulted, "dev", &[]);
+        let plan = plan
+            .expect("defaulted health_wait plan")
+            .expect("managed plan");
+        assert!(plan.readiness.health_wait);
+        assert_eq!(
+            plan.readiness.timeout_secs,
+            crate::DEFAULT_MANAGED_HEALTH_WAIT_TIMEOUT_SECS
+        );
+        assert!(!plan.readiness.timeout_explicit);
+
+        let explicit = BOUND_DEV.replace(
+            "# BOUND_DEV_TASK_FIELDS",
+            "health_wait = true\nhealth_wait_timeout_secs = 180",
+        );
+        let (_root_explicit, plan) = plan_for(&explicit, "dev", &[]);
+        let plan = plan
+            .expect("explicit health_wait plan")
+            .expect("managed plan");
+        assert!(plan.readiness.health_wait);
+        assert_eq!(plan.readiness.timeout_secs, 180);
+        assert!(plan.readiness.timeout_explicit);
     }
 }
