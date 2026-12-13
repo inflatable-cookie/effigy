@@ -38,25 +38,56 @@ effigy doctor --verbose
 
 `bundle inspect` reports the active source and materialized bundle root.
 
-You never have to run `effigy bundle sync` in normal work. Ordinary task runs, `effigy dev`,
-`effigy bootstrap` and `effigy container up` update a stale source themselves,
-before they compose the manifest from it, and say so in one line:
+### Refreshing an existing checkout
+
+When an existing checkout needs inputs added to a floating source, refresh it
+from the host before checking selector help or the composed config. Run these
+commands outside a workspace container:
+
+```sh
+effigy bundle sync
+effigy bundle inspect
+effigy <selector> --help
+effigy config --inspect
+```
+
+Check the revision reported by `bundle inspect` and confirm it is the expected,
+Effigy-compatible revision before relying on the new inputs. Inspection, help
+and config views do not refresh an existing pin. In particular, `stale: false`
+means the selected pin matches the current source declaration; it does not say
+that a floating Git source is current with upstream.
+
+Ordinary task runs and Prepare paths such as `effigy dev`, `effigy bootstrap`
+and `effigy container up` refresh eligible stale sources before composing the
+manifest, and report the selected update in one line:
 
 ```text
 [bundle] bundle updated 544c0cc9 → 7111bf60 (upstream moved)
 ```
 
-A fresh checkout acquires missing sources before running a task. Read-only task
-listing and planning acquire missing pins without refreshing existing ones.
+A floating Git ref is checked at most once per checkout per 10 minutes, so an
+automatic check can use the previously selected revision while that check is
+cached. An explicit `effigy bundle sync` reacquires selected sources without
+waiting for that cache. A command uses the bytes it selected when it starts;
+an upstream change during a task or managed run is picked up by a later
+command.
 
-`bundle sync` stays as the explicit command, and it is the only updater a source
-declared `update = "manual"` has. It acquires and validates a new generation
-before atomically selecting it in `.effigy/sources.lock.json`. A failed
-acquisition keeps the previous bytes.
+A fresh checkout acquires missing sources before running a task. Help, task
+listing and planning can also acquire a missing pin, but do not refresh an
+existing one.
 
-What a Prepare path updates. A command checks once, when it starts, and then
-runs on the bytes it selected: a source that moves while a task or managed run
-is going is picked up by the next command, not by the one already running.
+For a source declared `update = "manual"`, normal Prepare paths do not move an
+existing pin; `effigy bundle sync` is the explicit updater. A full commit SHA
+in `ref`, an explicit `rev` commit, and an OCI digest are immutable pins. A
+branch or tag ref can follow upstream in auto mode; a tag stays at the selected
+revision while its remote target is unchanged. If a floating branch declares
+Effigy version bounds the running binary cannot meet, Effigy selects the newest
+compatible tag and reports that selection. Explicit commit and tag pins do not
+silently fall back when incompatible. Sync acquires and validates a new
+generation before atomically selecting it in `.effigy/sources.lock.json`; a
+failed acquisition keeps the previous bytes.
+
+What an automatic Prepare path updates:
 
 - a changed declaration (url, ref or path) is re-acquired immediately;
 - a path bundle is re-snapshotted when its content changed, so editing a local
@@ -76,10 +107,11 @@ is going is picked up by the next command, not by the one already running.
 - an offline or failed update keeps the current pins and warns once; only a
   changed declaration with no usable pin fails the command.
 
-Help, version, completion, tasks, plans, status, config views, doctor and bundle
-inspection read paths never fetch, check or write source state. When a declaration
-has changed they name the locked revision and say the next `effigy dev` or
-`effigy container up` will update it.
+Help, version, completion, task listing, plans, status, config views, doctor
+and bundle inspection do not refresh an existing pin or check upstream. A read
+can still acquire a missing pin in a fresh checkout. When a declaration has
+changed, read paths name the locked revision and say the next Prepare path will
+update it.
 
 Existing v0.14.1 cache bytes are imported automatically at the first Prepare.
 Declared `[catalog.sources.<name>]` use the same typed grammar and checkout lock
@@ -101,8 +133,10 @@ exported manifest fragments, Rhai helpers, and onboarding docs.
 ## Adoption Checklist
 
 1. Add a typed `[bundle].base` source.
-2. Run `effigy dev` (which prepares the source) or `effigy bundle sync`, then
-   `effigy bundle inspect`.
+2. For an existing checkout adopting new floating-source inputs, run
+   `effigy bundle sync` on the host, inspect the selected revision, and confirm
+   it is compatible before checking selector help or config. A fresh checkout
+   acquires missing sources automatically before its first task.
 3. Run `effigy config --inspect` and check the composed manifest.
 4. Run `effigy tasks` and `effigy doctor --verbose`.
 5. Keep product-specific starter or migration checklists in the external
