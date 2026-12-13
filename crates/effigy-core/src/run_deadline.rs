@@ -662,8 +662,12 @@ mod tests {
 
     #[test]
     fn the_evidence_records_the_observable_origin_and_each_phase() {
-        let deadline = injected(30_000);
+        clear_clock_for_tests();
         freeze_clock_for_tests();
+        let deadline = RunDeadline::from_origin(now(), 30_000).expect("deadline");
+        inject_for_tests(Some(deadline));
+        clear_phases();
+        assert_eq!(deadline.since_origin(), Duration::ZERO);
         let _scope = begin_run();
         advance_clock_for_tests(Duration::from_secs(2));
         note_phase(Phase::Admission);
