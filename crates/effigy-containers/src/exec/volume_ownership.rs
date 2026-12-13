@@ -19,8 +19,8 @@ use crate::policy::data_from::{
     borrowed_volume_ensure_commands, peer_project_name, workspace_data_volume_create_command,
 };
 use crate::runtime::scope::{
-    verify_volume_checkout_labels, COMPOSE_PROJECT_LABEL, MANAGED_LABEL, PROJECT_LABEL,
-    SCOPE_LABEL, VOLUME_NAME_LABEL,
+    verify_volume_checkout_labels, CHECKOUT_LABEL, COMPOSE_PROJECT_LABEL, MANAGED_LABEL,
+    PROJECT_LABEL, REPO_ROOT_LABEL, SCOPE_LABEL, VOLUME_NAME_LABEL,
 };
 use crate::workspace::WorkspaceDataVolume;
 use crate::EffectiveContainerPolicy;
@@ -454,10 +454,18 @@ impl<'a> VolumeRuntime<'a> {
                     volume.name
                 )));
             }
-            let project = if targets[&volume.name] {
+            let borrowed = targets[&volume.name];
+            let project = if borrowed {
                 peer_project_name(policy)
             } else {
                 &policy.project_name
+            };
+            // A borrowed volume belongs to the `data_from` owner, so recovery
+            // guidance names the environment that can recreate it.
+            let owner_environment = if borrowed {
+                policy.data_from.as_deref().unwrap_or(policy.name.as_str())
+            } else {
+                policy.name.as_str()
             };
             if let Some(proof) = policy
                 .render
@@ -465,9 +473,15 @@ impl<'a> VolumeRuntime<'a> {
                 .and_then(|render| render.workspace_data_volumes.get(&volume.name))
                 .filter(|proof| proof.mounted)
             {
-                verify_workspace_data_volume(policy, &volume, proof, self.engine)?;
+                verify_workspace_data_volume(
+                    policy,
+                    &volume,
+                    proof,
+                    self.engine,
+                    owner_environment,
+                )?;
             } else {
-                verify_owner(policy, &volume, project, remove)?;
+                verify_owner(policy, &volume, project, remove, owner_environment)?;
             }
             inspected.insert(volume.name.clone(), volume);
         }
@@ -529,15 +543,21 @@ fn verify_workspace_data_volume(
     volume: &VolumeInspection,
     proof: &WorkspaceDataVolume,
     engine: &str,
+    owner_environment: &str,
 ) -> Result<(), ContainerExecError> {
     let checkout = &policy.repo_root;
+    let project = proof.owner_project.as_str();
     let Some(labels) = &volume.labels else {
-        return Err(unverified_owner(volume, checkout));
+        return Err(unverified_owner(
+            volume,
+            checkout,
+            project,
+            owner_environment,
+        ));
     };
     let checkout_matches =
         verify_volume_checkout_labels(&volume.name, checkout, labels, false).map_err(refusal)?;
     let scope = crate::policy::hosts::scope_token(checkout, false).map_err(refusal)?;
-    let project = proof.owner_project.as_str();
     let compose_project = volume.label(COMPOSE_PROJECT_LABEL);
     let effigy_project = volume.label(PROJECT_LABEL);
     if !checkout_matches
@@ -546,7 +566,12 @@ fn verify_workspace_data_volume(
         || effigy_project.is_some_and(|label| label != project)
         || !(compose_project == Some(project) || volume.managed_by(project))
     {
-        return Err(unverified_owner(volume, checkout));
+        return Err(unverified_owner(
+            volume,
+            checkout,
+            project,
+            owner_environment,
+        ));
     }
     // Docker reports driver options. Native nerdctl volumes have no configurable
     // driver or options and inspect reports their path inside its volume store.
@@ -589,6 +614,7 @@ fn verify_owner(
     volume: &VolumeInspection,
     project: &str,
     remove: bool,
+    owner_environment: &str,
 ) -> Result<(), ContainerExecError> {
     let checkout = &policy.repo_root;
     let known_project =
@@ -611,13 +637,63 @@ fn verify_owner(
     if checkout_label || known_project {
         return Ok(());
     }
-    Err(unverified_owner(volume, checkout))
+    Err(unverified_owner(
+        volume,
+        checkout,
+        project,
+        owner_environment,
+    ))
 }
 
-fn unverified_owner(volume: &VolumeInspection, checkout: &Path) -> ContainerExecError {
+/// A volume that names a checkout through either label proves which checkout
+/// owns it. Without one, only a legacy project match can attribute it: a
+/// volume predating that label set was created by an older Effigy release or
+/// by plain Compose, so its checkout ownership cannot be read from labels.
+const CHECKOUT_OWNERSHIP_LABELS: [&str; 2] = [REPO_ROOT_LABEL, CHECKOUT_LABEL];
+
+fn unverified_owner(
+    volume: &VolumeInspection,
+    checkout: &Path,
+    expected_project: &str,
+    owner_environment: &str,
+) -> ContainerExecError {
+    let checkout_labelled = volume.labels.as_ref().is_some_and(|labels| {
+        CHECKOUT_OWNERSHIP_LABELS
+            .iter()
+            .any(|key| labels.contains_key(*key))
+    });
+    let compose_project = volume.label(COMPOSE_PROJECT_LABEL);
+    let own_project = compose_project == Some(expected_project)
+        || volume.label(PROJECT_LABEL) == Some(expected_project);
+    let project_note = match compose_project {
+        Some(project) if project == expected_project => format!(
+            "; its `{COMPOSE_PROJECT_LABEL}` label matches `{expected_project}`"
+        ),
+        Some(project) => format!(
+            "; its `{COMPOSE_PROJECT_LABEL}` label names `{project}`, not this environment's `{expected_project}`"
+        ),
+        None => format!("; it has no `{}` label", COMPOSE_PROJECT_LABEL),
+    };
+    // Effigy never relabels, adopts or deletes a volume it cannot prove it
+    // owns, so recovery is an explicit runtime operation the operator runs.
+    let name = &volume.name;
+    let detail = if checkout_labelled {
+        format!(
+            "Its Effigy checkout labels do not name this checkout's project `{expected_project}` and worktree scope{project_note}, so another environment or checkout owns it. Work from the owning checkout, or give this environment a distinct `project_name` or `checkout_scoped_identity`; Effigy never reuses another checkout's data."
+        )
+    } else if own_project {
+        format!(
+            "It carries no Effigy checkout labels{project_note}, so this is an older Effigy release's own volume from before checkout labels: Effigy never relabels, adopts or deletes such a volume. With the stack stopped, copy its data out with the runtime's own tooling, remove the volume on the selected runtime (`docker volume rm {name}`, or `nerdctl volume rm {name}` on a Colima profile), then run `effigy container {owner_environment} up` to recreate it with checkout labels before restoring the copy. To discard the data instead, remove the volume the same way and run `effigy container {owner_environment} up`."
+        )
+    } else {
+        format!(
+            "It carries no Effigy checkout labels{project_note}, so Effigy cannot tell whether this environment or another Compose project created it, and it never relabels, adopts or deletes such a volume. Confirm what the volume holds on the selected runtime first; if it is this environment's pre-upgrade data volume, stop the stack, copy the data out, remove the volume there, then run `effigy container {owner_environment} up` and `effigy container {owner_environment} data import {name} <archive>` to restore it."
+        )
+    };
     refusal(format!(
-        "cannot verify ownership of volume `{}` for checkout `{}`. Inspect the volume's labels on the selected runtime or use a separate runtime identity.",
-        volume.name, checkout.display()
+        "cannot verify ownership of volume `{}` for checkout `{}`. {detail}",
+        volume.name,
+        checkout.display()
     ))
 }
 
@@ -642,6 +718,196 @@ fn refusal(error: impl std::fmt::Display) -> ContainerExecError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn workspace_policy(
+        root: &Path,
+        borrowed: bool,
+    ) -> (EffectiveContainerPolicy, WorkspaceDataVolume) {
+        let mut policy = crate::policy::model::test_policy(root);
+        policy.data_from = Some("dev".to_owned());
+        let proof = WorkspaceDataVolume {
+            volume: effigy_catalog::volumes::ManagedVolume {
+                name: "owner-db-data".into(),
+                service: "db".into(),
+                persist: true,
+                size_bytes: None,
+                mount_point: None,
+                mount_target: Some("/data".into()),
+            },
+            owner_project: "owner".into(),
+            borrowed,
+            mounted: true,
+            legacy_compact_name: None,
+        };
+        (policy, proof)
+    }
+
+    fn refusal_text(result: Result<(), ContainerExecError>) -> String {
+        match result {
+            Err(ContainerExecError::Failure { stderr, .. }) => stderr,
+            Err(other) => panic!("expected a volume refusal: {other}"),
+            Ok(()) => panic!("expected a volume refusal"),
+        }
+    }
+
+    #[test]
+    fn legacy_compose_only_workspace_volume_refusal_names_migration() {
+        let root = tempfile::tempdir().unwrap();
+        let (policy, proof) = workspace_policy(root.path(), true);
+        // Underlay `bundle#16`: Colima Compose created the volume, so it carries
+        // only the Compose project label and no Effigy ownership labels.
+        let volume: VolumeInspection = serde_json::from_value(serde_json::json!({
+            "Name": "owner-db-data",
+            "Mountpoint": "/var/lib/nerdctl/abcd/volumes/default/owner-db-data/_data",
+            "Labels": {"com.docker.compose.project": "owner"}
+        }))
+        .unwrap();
+        let text = refusal_text(verify_workspace_data_volume(
+            &policy,
+            &volume,
+            &proof,
+            "colima-nerdctl",
+            "dev",
+        ));
+        assert!(text.contains("cannot verify ownership of volume `owner-db-data`"));
+        assert!(text.contains("no Effigy checkout labels"), "{text}");
+        assert!(
+            text.contains("label matches `owner`"),
+            "the diagnostic names the matching project: {text}"
+        );
+        assert!(text.contains("nerdctl volume rm owner-db-data"), "{text}");
+        assert!(text.contains("docker volume rm owner-db-data"), "{text}");
+        // Recovery names the `data_from` owner, which recreates the volume.
+        assert!(text.contains("effigy container dev up"), "{text}");
+        assert!(!text.contains("effigy container hybrid up"), "{text}");
+    }
+
+    #[test]
+    fn unattributable_unlabelled_volume_refusal_asks_for_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let (policy, proof) = workspace_policy(root.path(), false);
+        let volume: VolumeInspection = serde_json::from_value(serde_json::json!({
+            "Name": "owner-db-data",
+            "Mountpoint": "/var/lib/nerdctl/abcd/volumes/default/owner-db-data/_data"
+        }))
+        .unwrap();
+        let text = refusal_text(verify_workspace_data_volume(
+            &policy,
+            &volume,
+            &proof,
+            "colima-nerdctl",
+            "hybrid",
+        ));
+        assert!(text.contains("no Effigy checkout labels"), "{text}");
+        assert!(
+            text.contains("no `com.docker.compose.project` label"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "cannot tell whether this environment or another Compose project created it"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("effigy container hybrid up"), "{text}");
+    }
+
+    #[test]
+    fn legacy_managed_volume_without_checkout_label_refusal_names_migration() {
+        let root = tempfile::tempdir().unwrap();
+        let (policy, proof) = workspace_policy(root.path(), true);
+        // A managed volume from a release that wrote project labels before it
+        // wrote a checkout label still proves which environment it belongs to.
+        let volume: VolumeInspection = serde_json::from_value(serde_json::json!({
+            "Name": "owner-db-data",
+            "Mountpoint": "/var/lib/nerdctl/abcd/volumes/default/owner-db-data/_data",
+            "Labels": {
+                "com.effigy.managed": "true",
+                "com.effigy.project": "owner",
+                "com.effigy.volume-name": "owner-db-data"
+            }
+        }))
+        .unwrap();
+        let text = refusal_text(verify_workspace_data_volume(
+            &policy,
+            &volume,
+            &proof,
+            "colima-nerdctl",
+            "dev",
+        ));
+        assert!(text.contains("no Effigy checkout labels"), "{text}");
+        assert!(
+            text.contains("no `com.docker.compose.project` label"),
+            "{text}"
+        );
+        assert!(
+            text.contains("docker volume rm owner-db-data"),
+            "an own-project legacy volume gets the migration recipe: {text}"
+        );
+        assert!(text.contains("effigy container dev up"), "{text}");
+    }
+
+    #[test]
+    fn foreign_project_refusal_differs_from_a_legacy_volume() {
+        let root = tempfile::tempdir().unwrap();
+        let (policy, proof) = workspace_policy(root.path(), true);
+        let volume: VolumeInspection = serde_json::from_value(serde_json::json!({
+            "Name": "owner-db-data",
+            "Mountpoint": "/var/lib/nerdctl/abcd/volumes/default/owner-db-data/_data",
+            "Labels": {
+                "com.effigy.repo-root": root.path(),
+                "com.docker.compose.project": "foreign-project"
+            }
+        }))
+        .unwrap();
+        let text = refusal_text(verify_workspace_data_volume(
+            &policy,
+            &volume,
+            &proof,
+            "colima-nerdctl",
+            "dev",
+        ));
+        assert!(text.contains("cannot verify ownership of volume `owner-db-data`"));
+        assert!(
+            text.contains("another environment or checkout owns it"),
+            "{text}"
+        );
+        assert!(
+            text.contains("label names `foreign-project`, not this environment's `owner`"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("volume rm"),
+            "a foreign owner is not deleted: {text}"
+        );
+    }
+
+    #[test]
+    fn foreign_checkout_refusal_still_names_the_owning_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let (policy, proof) = workspace_policy(root.path(), true);
+        let volume: VolumeInspection = serde_json::from_value(serde_json::json!({
+            "Name": "owner-db-data",
+            "Mountpoint": "/var/lib/nerdctl/abcd/volumes/default/owner-db-data/_data",
+            "Labels": {
+                "com.effigy.repo-root": "/checkouts/elsewhere",
+                "com.docker.compose.project": "owner"
+            }
+        }))
+        .unwrap();
+        let text = refusal_text(verify_workspace_data_volume(
+            &policy,
+            &volume,
+            &proof,
+            "colima-nerdctl",
+            "dev",
+        ));
+        assert!(
+            text.contains("belongs to checkout `/checkouts/elsewhere`"),
+            "{text}"
+        );
+        assert!(text.contains("separate runtime identity"), "{text}");
+    }
 
     #[test]
     fn workspace_data_volume_nerdctl_source_requires_native_store_path() {
@@ -671,7 +937,7 @@ mod tests {
         });
         let inspect = |json: &serde_json::Value| {
             let volume = serde_json::from_value(json.clone()).unwrap();
-            verify_workspace_data_volume(&policy, &volume, &proof, "colima-nerdctl")
+            verify_workspace_data_volume(&policy, &volume, &proof, "colima-nerdctl", "hybrid")
         };
         inspect(&json).unwrap();
         json["Options"] = serde_json::json!({});

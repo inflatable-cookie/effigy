@@ -1314,6 +1314,62 @@ and creates them if they are absent. A declared `share_runtime_identity = true`
 allows the shared project's volumes to be mounted across checkouts. Reset
 protects volumes labelled with a different checkout.
 
+Workspace data volumes that `data_from` and workspace-bound environments mount
+are stricter: the volume must resolve a checkout label, because an owned
+data volume is shared across a checkout's worktrees and a borrower mounts it
+from the owner's scope. A volume carrying only Compose labels is refused even
+when its project label matches. See
+[Upgrading volumes created before checkout labels](#upgrading-volumes-created-before-checkout-labels).
+
+### Upgrading volumes created before checkout labels
+
+Effigy labels the volumes it creates with `com.effigy.managed`,
+`com.effigy.project`, `com.effigy.volume-name` and `com.effigy.repo-root`
+(plus `com.effigy.scope` when the checkout has a scope token), and creates a
+workspace data volume itself before Compose mounts it. On a runtime where
+Compose creates the volume instead, such as a Colima containerd profile that
+applies only its own project and volume labels, an older Effigy release let
+Compose create those workspace data volumes. Those volumes carry no Effigy
+checkout label, so the first `up`, `reset` or other volume action after the
+upgrade refuses them:
+
+```text
+verify checkout volume ownership failed: cannot verify ownership of volume
+`<project>-<service>-data` for checkout `<path>`. It carries no Effigy checkout
+labels; its `com.docker.compose.project` label matches `<project>`, so this is
+an older Effigy release's own volume from before checkout labels ...
+```
+
+Effigy never adopts, relabels or deletes a volume whose checkout ownership it
+cannot prove, so each affected volume is an explicit one-time migration:
+
+1. `effigy container <NAME> down` stops the stack and keeps the volumes.
+2. Copy the data out with the runtime's own tooling, using the same archive
+   shape `data import` expects:
+
+   ```sh
+   docker run --rm -v <VOLUME>:/source:ro -v "$PWD":/output alpine:latest \
+     tar czf /output/<VOLUME>.tar.gz -C /source .
+   ```
+
+   On a Colima profile, run the same recipe as
+   `nerdctl --profile <PROFILE> run --rm ...`.
+3. Remove the volume on the same runtime with `docker volume rm <VOLUME>`
+   (`nerdctl --profile <PROFILE> volume rm <VOLUME>` for Colima). Effigy has
+   no command for this step by design: it only deletes volumes its labels
+   prove it owns.
+4. `effigy container <NAME> up` recreates the volume with checkout labels, and
+   `effigy container <NAME> data import <VOLUME> <archive>` restores the copy.
+
+To discard the data instead, stop the stack, remove the volume as in step 3
+and run `effigy container <NAME> up`; the next `up` starts from an empty,
+correctly labelled volume. A borrowed volume belongs to the environment named
+by `data_from`, so run the steps on that owner environment.
+
+Nothing is cleared automatically. `reset --wipe-data` does not clear such a
+volume either, because reset refuses every volume it cannot prove it owns. The
+volume stays on the runtime until an operator removes it.
+
 ### Runtime inventory participation
 
 Loopback stale reclamation and the cross-project `--global` views read the
