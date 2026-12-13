@@ -66,16 +66,14 @@ impl Fixture {
         fs::write(repo.join("effigy.toml"), MANIFEST).unwrap();
         let state = repo.join(".effigy/state");
         fs::create_dir_all(&state).unwrap();
-        for directory in [root.join("home")] {
-            fs::create_dir_all(directory).unwrap();
-        }
+        fs::create_dir_all(root.join("home")).unwrap();
         Self { owner, repo, state }
     }
 
     fn masked_state_is_simulable(&self) -> bool {
         // Root bypasses permission bits, so a masked state root cannot be
         // simulated; there is nothing to prove under root.
-        fs::metadata(&self.owner.path()).unwrap().uid() != 0
+        fs::metadata(self.owner.path()).unwrap().uid() != 0
     }
 
     fn mask_state(&self) {
