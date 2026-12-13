@@ -5984,6 +5984,8 @@ fn container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over() {
             .env("FAKE_OWNED_STATE", &state)
             .env("FAKE_GUEST_ADAPTER", &guest_adapter)
             .env("FAKE_GUEST_ROOT", fixture.path().join("guest"))
+            .env("FAKE_GUEST_BOOT_ID", "fake-handover-boot")
+            .env("FAKE_GUEST_CONTAINER_ID", "a".repeat(64))
             .env_remove("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF")
             .env("EFFIGY_WORKSPACE_EFFIGY_ARTIFACT_SOURCE", "local")
             .args(["container", env])
@@ -6345,6 +6347,8 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
             .env("FAKE_OWNED_STATE", &state)
             .env("FAKE_GUEST_ADAPTER", &guest_adapter)
             .env("FAKE_GUEST_ROOT", fixture.path().join("guest"))
+            .env("FAKE_GUEST_BOOT_ID", "fake-handover-boot")
+            .env("FAKE_GUEST_CONTAINER_ID", "a".repeat(64))
             .env_remove("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF")
             .env("EFFIGY_WORKSPACE_EFFIGY_ARTIFACT_SOURCE", "local")
             .current_dir(&checkout)
@@ -7961,98 +7965,7 @@ fn write_switch_fake_guest(root: &Path) -> PathBuf {
     fs::create_dir(root.join("guest")).expect("private guest store");
     fs::write(
         &adapter,
-        r#"import hashlib, os, pathlib, shlex, shutil, sys
-root = pathlib.Path(os.environ['FAKE_GUEST_ROOT']).resolve()
-identity = 'a' * 64
-def guest(name):
-    path = pathlib.PurePosixPath(name)
-    assert path.is_absolute() and '..' not in path.parts, name
-    assert name == '/usr/local/bin' or name.startswith(('/run/effigy/', '/tmp/effigy-host-', '/usr/local/bin/effigy')), name
-    local = root.joinpath(*path.parts[1:])
-    assert local.resolve().is_relative_to(root), name
-    return local
-def read(path):
-    if not path.is_file(): sys.exit(3)
-    return path.read_bytes()
-args = sys.argv[1:]
-if args[0] == 'cp':
-    target, dest = args[2].split(':', 1)
-    assert target == identity, target
-    dest = guest(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(args[1], dest)
-    sys.exit(0)
-assert args[:3] == [identity, 'sh', '-lc'], args
-script = args[3]
-probe = '''printf 'boot=%s\\n' "$(cat /proc/sys/kernel/random/boot_id)"
-printf 'platform=%s\\n' "$(uname -m)"
-printf 'libc_musl=%s\\n' "$(ls /lib/ld-musl-*.so.1 2>/dev/null | head -n1)"
-printf 'libc_glibc=%s\\n' "$(ls /lib/*-linux-gnu*/libc.so.6 /lib/libc.so.6 /lib64/libc.so.6 2>/dev/null | head -n1)"'''
-if script == probe:
-    # The full container id is proven by the exec target, never a guest claim.
-    print('boot=fake-handover-boot\nplatform=x86_64\nlibc_musl=\nlibc_glibc=/lib/x86_64-linux-gnu/libc.so.6')
-elif script.startswith('set -eu\npatch_alias()'):
-    pass  # DNS alias preparation, also modeled by the switch fake.
-elif script.startswith('p=') and 'sha256sum' in script:
-    path = guest(shlex.split(script.splitlines()[0])[0][2:])
-    if path.is_file():
-        print('P\n' + hashlib.sha256(read(path)).hexdigest())
-    else:
-        print('A')
-elif script.startswith('p=') and 'cat "$p"' in script:
-    path = guest(shlex.split(script.splitlines()[0])[0][2:])
-    sys.stdout.buffer.write(b'P\n' + path.read_bytes() if path.exists() else b'A\n')
-elif script.startswith('if [ -L '):
-    path = guest(shlex.split(script)[3])
-    if path.is_symlink():
-        print('P\n/' + str(path.resolve().relative_to(root)))
-    else:
-        print('A')
-else:
-    words = shlex.split(script)
-    if words[:5] == ['mkdir', '-p', '-m', '0755', '--'] and words[6] == '&&':
-        guest(words[5]).mkdir(parents=True, exist_ok=True)
-        words = words[7:]
-    if words[:1] == ['cat'] and words[2:] == ['2>/dev/null', '||', 'exit', '3']:
-        sys.stdout.buffer.write(read(guest(words[1])))
-    elif words[:2] == ['mkdir', '-p'] and words[3:5] == ['&&', 'chmod']:
-        guest(words[2]).mkdir(parents=True, exist_ok=True)
-    elif words[:2] == ['install', '-m'] and words[5:8] == ['&&', 'rm', '-f']:
-        dest = guest(words[4])
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(guest(words[3]), dest)
-        guest(words[3]).unlink()
-    elif (len(words) == 17 and words[0] == 'object=$(mktemp'
-          and words[2:5] == ['||', 'exit', '1;'] and words[5] == 'trap'
-          and words[7] == 'EXIT;' and words[8] == 'install' and words[9] == '-m'
-          and words[12] == '$object' and words[13:15] == ['&&', 'ln']
-          and words[15] == '$object'):
-        # `install_immutable`: mktemp a fresh object beside the target, install
-        # the staged bytes into it, then hard-link it into place (effigy#1014
-        # publishes the pinned active version this way). Modelled as one
-        # no-replace copy, which is the outcome the guest observes.
-        dest = guest(words[16])
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists() or dest.is_symlink(): sys.exit(3)
-        shutil.copyfile(guest(words[11]), dest)
-        dest.chmod(int(words[10], 8))
-        guest(words[11]).unlink()
-    elif words[:2] == ['printf', '%s\\n'] and words[3] == '>' and words[5:8] == ['&&', 'mv', '-f']:
-        dest = guest(words[-1])
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(words[2] + '\n')
-    elif words[:2] == ['ln', '-sfn'] and words[4:7] == ['&&', 'mv', '-Tf']:
-        dest = guest(words[-1])
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.unlink(missing_ok=True)
-        dest.symlink_to(guest(words[2]))
-    elif words[:2] == ['[', '-L'] and words[3:] == [']', '||', 'exit', '3', 'readlink', words[2]]:
-        path = guest(words[2])
-        if not path.is_symlink(): sys.exit(3)
-        print('/' + str(path.resolve().relative_to(root)))
-    else:
-        sys.exit('unmodeled guest preparation command: ' + repr(script))
-"#,
+        include_str!("fixtures/workspace-publication-docker.py"),
     )
     .expect("write private guest adapter");
     adapter
@@ -8185,16 +8098,18 @@ VOLUMES
   exit 0
 elif [ "${1-}" = exec ]; then
   shift
+  interactive=
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      -i|-t|--tty=false) shift ;;
+      -i) interactive=-i; shift ;;
+      -t|--tty=false) shift ;;
       -w|-e|-u|--user|--env|--workdir) shift 2 ;;
       *) break ;;
     esac
   done
   if [ -n "${MATRIX_EXEC:-}" ]; then perl "$MATRIX_ADAPTER" exec "$@"; exit $?; fi
   [ "${1-}" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ] || exit 96
-  if [ -n "${FAKE_GUEST_ADAPTER:-}" ]; then exec python3 "$FAKE_GUEST_ADAPTER" "$@"; fi
+  if [ -n "${FAKE_GUEST_ADAPTER:-}" ]; then exec python3 "$FAKE_GUEST_ADAPTER" exec ${interactive:+"$interactive"} "$@"; fi
   exit 0
 elif [ "${1-}" = cp ] && [ -n "${FAKE_GUEST_ADAPTER:-}" ]; then
   exec python3 "$FAKE_GUEST_ADAPTER" "$@"

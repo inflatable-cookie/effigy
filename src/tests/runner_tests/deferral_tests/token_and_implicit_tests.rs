@@ -16,43 +16,6 @@ fn fake_app_full_id(root: &std::path::Path) -> String {
     )
 }
 
-/// Runs one guest-owned script (the provisioning seam's `sh -lc` text) against
-/// the private guest root `$1`. Guest absolute paths are rooted under it and
-/// command output maps back, so the script and its read-back are the production
-/// bytes; only where they land changes.
-const GUEST_EXEC_SCRIPT: &str = r#"#!/bin/bash
-# usage: effigy-guest-exec <guest-root> <script>
-set -o pipefail
-root=$1
-script=$2
-here=$(dirname "$0")
-mapped=$(printf '%s\n' "$script" | sed -E -e "s#(^|[^A-Za-z0-9_./-])/(run/effigy|usr/local/bin|tmp/effigy-host)#\1$root/\2#g") || exit 1
-PATH="$here/guest-shims:$PATH" sh -c "$mapped" | sed -e "s#$root##g"
-"#;
-
-/// Copies one host file to a container path inside the private guest root. The
-/// `guest-drop-copy` and `guest-tamper-copy` markers under the fake HOME model
-/// lost and corrupted staged bytes for the negative cases.
-const GUEST_CP_SCRIPT: &str = r#"#!/bin/sh
-# usage: effigy-guest-cp <guest-root> <host-source> <container-dest>
-root=$1
-src=$2
-target="$root$3"
-if [ -f "$HOME/guest-drop-copy" ]; then exit 0; fi
-mkdir -p "$(dirname "$target")" && cp "$src" "$target" || exit 1
-if [ -f "$HOME/guest-tamper-copy" ]; then printf 'tampered\n' >> "$target"; fi
-"#;
-
-/// The guest runs as root and the fixture host does not, so ownership is not
-/// modelled: `chown` is a successful no-op inside the guest-only PATH.
-const GUEST_CHOWN_SHIM: &str = "#!/bin/sh\nexit 0\n";
-
-/// BSD `mv` has no `-T`; the guest's `mv -Tf` is a plain forced rename.
-const GUEST_MV_SHIM: &str = r#"#!/bin/sh
-if [ "$1" = -Tf ]; then shift; set -- -f "$@"; fi
-exec /bin/mv "$@"
-"#;
-
 /// Seeds the release cache that the guest artifact resolves to under the fake
 /// HOME. The receipt digest is computed from these bytes, so the normal
 /// authentication in `verify_guest_artifact` still runs; nothing is skipped.
@@ -106,6 +69,15 @@ fn setup_fake_docker_deferral_runtime(root: &std::path::Path) -> (std::path::Pat
     let runtime_state = root.join("fake-docker-running");
     // Every deferral fixture starts from a stopped runtime so the run exercises
     // the cold activation path; `compose up` and `down` maintain the state file.
+    let guest_adapter = bin_dir.join("guest-adapter.py");
+    fs::write(
+        &guest_adapter,
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/workspace-publication-docker.py"
+        )),
+    )
+    .expect("write private guest adapter");
     let inspect = bin_dir.join("inspect-proof.py");
     fs::write(&inspect, r#"import sys,os,json,hashlib
 name=sys.argv[1];project=name.removesuffix('-app-1')
@@ -131,13 +103,6 @@ for arg in "$@"; do
     -g) if [ -n "$saw_id" ]; then id_mode=gid; fi ;;
   esac
 done
-case "$*" in
-  *boot_id*)
-    if [ -f "$HOME/fake-guest-identity-absent" ]; then exit 0; fi
-    printf 'boot=fake-boot\nplatform=x86_64\nlibc_musl=\nlibc_glibc=/lib/x86_64-linux-gnu/libc.so.6\n'
-    exit 0
-    ;;
-esac
 case "$*" in
   *'id -u'*'id -g'*) printf '501\n20\n'; exit 0 ;;
 esac
@@ -209,19 +174,18 @@ case "$*" in
     if [ -f "$PWD/defer-probe.py" ]; then python3 "$PWD/defer-probe.py" || exit $?; fi
     ;;
 esac
-if [ "$1" = exec ] || [ "$1" = compose ]; then
-  # Guest-owned provisioning scripts run against the private guest root. Any
-  # other exec (the deferred user command) keeps its recorded no-op behaviour.
+if [ "$1" = exec ]; then
+  # Deferred user commands keep their recorded no-op behavior. Run the real
+  # guest-owned scripts, including the transaction delivered over exec stdin.
   script=
   for arg in "$@"; do script=$arg; done
   case "$script" in
-    *'/run/effigy'*|*'/usr/local/bin/effigy'*|*'/tmp/effigy-host'*)
-      exec effigy-guest-exec "$HOME/guest" "$script" ;;
+    *boot_id*|*'/run/effigy'*|*'/usr/local/bin/effigy'*|*'/tmp/effigy-host'*|'exec sh -s # commit workspace publication')
+      exec python3 '{}' "$@" ;;
   esac
 fi
 if [ "$1" = cp ]; then
-  dest=$(printf '%s' "$3" | sed 's/^[^:]*://')
-  exec effigy-guest-cp "$HOME/guest" "$2" "$dest"
+  exec python3 '{}' "$@"
 fi
 if [ "$1" = ps ]; then
   if [ -f '{}' ]; then
@@ -259,6 +223,8 @@ exit 0
             vendor_repaired.display(),
             vendor_exists.display(),
             vendor_repaired.display(),
+            guest_adapter.display(),
+            guest_adapter.display(),
             runtime_state.display(),
             runtime_state.display(),
             runtime_state.display(),
@@ -290,27 +256,24 @@ exit 0
             mkcert_caroot.display()
         ),
     );
-    // The guest runner and its shims live beside the fake docker, but the shims
-    // sit in a subdirectory so they reach only the guest scripts, never the host.
-    write_executable(&bin_dir.join("effigy-guest-exec"), GUEST_EXEC_SCRIPT);
-    write_executable(&bin_dir.join("effigy-guest-cp"), GUEST_CP_SCRIPT);
-    let guest_shims = bin_dir.join("guest-shims");
-    fs::create_dir_all(&guest_shims).expect("mkdir guest shims");
-    write_executable(&guest_shims.join("chown"), GUEST_CHOWN_SHIM);
-    write_executable(&guest_shims.join("mv"), GUEST_MV_SHIM);
     let old_path = std::env::var("PATH").ok().unwrap_or_default();
     let lease_home = root.join("lease-home");
     let temp_home = root.join("fake-home");
     fs::create_dir_all(&lease_home).expect("mkdir lease home");
-    // The guest root is the image's filesystem: base directories the image
-    // always ships, then the artifact cache the host seeds for the guest.
-    for base in ["guest/usr/local/bin", "guest/tmp"] {
-        fs::create_dir_all(temp_home.join(base)).expect("mkdir fake guest image base");
-    }
+    fs::create_dir_all(temp_home.join("guest")).expect("mkdir private guest root");
     seed_guest_effigy_artifact(&temp_home);
     let env = EnvGuard::set_many(&[
         ("PATH", Some(format!("{}:{old_path}", bin_dir.display()))),
         ("HOME", Some(temp_home.display().to_string())),
+        (
+            "FAKE_GUEST_ROOT",
+            Some(temp_home.join("guest").display().to_string()),
+        ),
+        ("FAKE_GUEST_BOOT_ID", Some("fake-boot".to_owned())),
+        (
+            "FAKE_GUEST_COPY_FAULT_DIR",
+            Some(temp_home.display().to_string()),
+        ),
         ("EFFIGY_EXECUTABLE", Some(fake_effigy.display().to_string())),
         ("EFFIGY_COMPOSE_BACKEND", Some("docker".to_owned())),
         ("EFFIGY_CONTAINER_IDLE_TIMEOUT_SECS", Some("0".to_owned())),
@@ -1075,8 +1038,8 @@ base = { type = "path", dir = "bundles/php-library" }
 
 /// Runs the PHP library bundle deferral with one guest copy fault armed under
 /// the fake HOME and returns the refusal. The fault is the guest-side marker
-/// read by `effigy-guest-cp`, so the refusal comes from the normal publish and
-/// read-back checks, not from a fixture shortcut.
+/// read by the guest copy adapter. The production publication script checks
+/// the staged bytes before it switches selectors.
 fn php_bundle_refusal_with_guest_copy_fault(label: &str, marker: &str) -> String {
     let root = temp_workspace(label);
     std::fs::create_dir(root.join(".git")).expect("git dir");
@@ -1092,6 +1055,17 @@ base = { type = "path", dir = "bundles/php-library" }
     let err =
         crate::runner::tests::prelude::run_task_in_workspace(&root, "missing-task", &["--watch"])
             .expect_err("a guest copy fault must refuse the deferral");
+    let guest_root = root.join("fake-home/guest");
+    for selector in [
+        "run/effigy/bin/current",
+        "run/effigy/context/current",
+        "usr/local/bin/effigy",
+    ] {
+        assert!(
+            guest_root.join(selector).symlink_metadata().is_err(),
+            "a failed publication selected {selector}"
+        );
+    }
     format!("{err:?}")
 }
 
@@ -1101,7 +1075,8 @@ fn run_manifest_task_php_app_bundle_refuses_missing_staged_guest_bytes() {
     let message =
         php_bundle_refusal_with_guest_copy_fault("php_library-staged-missing", "guest-drop-copy");
     assert!(
-        message.contains("cannot install the pinned guest executable"),
+        message.contains("committing workspace publication failed")
+            && message.contains("workspace path is not a regular file: /run/.effigy-publication-"),
         "a lost staged copy must refuse at install, got {message}"
     );
 }
@@ -1114,7 +1089,8 @@ fn run_manifest_task_php_app_bundle_refuses_tampered_staged_guest_bytes() {
         "guest-tamper-copy",
     );
     assert!(
-        message.contains("does not match the pinned digest"),
+        message.contains("committing workspace publication failed")
+            && message.contains("workspace object does not match its pinned digest"),
         "tampered staged bytes must refuse at read-back, got {message}"
     );
 }

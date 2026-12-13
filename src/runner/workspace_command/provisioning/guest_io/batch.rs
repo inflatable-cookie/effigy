@@ -297,3 +297,67 @@ fn render_commit(publication: &GuestPublication<'_>, copy_stage: Option<&str>) -
     script.push_str("printf 'published\\n'\n}\npublish\n");
     script
 }
+
+#[cfg(test)]
+mod provisioning_guest_tests {
+    use super::*;
+
+    const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const IDENTITY: &str = "boot=boot-a\nplatform=x86_64\nlibc=gnu\n";
+
+    #[test]
+    fn inspection_refuses_invalid_framing_and_digest_counts() {
+        let valid = format!("{IDENTITY}digest=-\ndigest=-\ngeneration=1\n");
+        let over_budget = format!("{valid}body=P\n{}", "x".repeat(MAX_CONTEXT_BYTES + 1));
+        let cases = [
+            (format!("{valid}body=A\nextra"), 1),
+            (format!("{valid}body=unknown\n"), 1),
+            (over_budget, 1),
+            (format!("{valid}body=A\n"), 0),
+            (format!("{valid}body=A\n"), 2),
+        ];
+        for (reply, snapshots) in cases {
+            let result = parse_inspection(reply.as_bytes(), ID, snapshots);
+            assert!(matches!(result, Err(RunnerError::TaskInvocation(_))));
+        }
+    }
+
+    #[test]
+    fn inspection_reports_when_the_current_generation_cannot_advance() {
+        let reply = format!("{IDENTITY}digest=-\ngeneration={}\nbody=A\n", u64::MAX);
+        let state = parse_inspection(reply.as_bytes(), ID, 0).unwrap();
+        assert_eq!(state.current, Some(u64::MAX));
+        assert_eq!(state.next_generation, None);
+    }
+
+    #[test]
+    fn bounded_guest_refuses_publication_before_transport() {
+        use crate::runner::exec_command::BoundedCommandBudget;
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, Instant};
+
+        let root = Path::new("/");
+        let policy = crate::runner::test_support::effective_container_policy(
+            "dev",
+            "dev",
+            "app",
+            PathBuf::from("/unused-compose.yml"),
+        );
+        let now = Instant::now();
+        let mut budget = BoundedCommandBudget::new(now, now + Duration::from_secs(1), 4096, 4096);
+        let mut guest = ComposeWorkspaceGuest::bounded(root, &policy, ID, &mut budget);
+        let container = parse_container_identity(IDENTITY, ID).unwrap();
+        let error = guest
+            .commit_batch(&GuestPublication {
+                container: &container,
+                previous_generation: None,
+                objects: Vec::new(),
+                selectors: Vec::new(),
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "a bounded workspace verification cannot publish a guest"
+        );
+    }
+}
