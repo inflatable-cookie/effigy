@@ -65,6 +65,8 @@ fn nonsecret_transport(name: &str) -> bool {
     matches!(
         name,
         "OXIDE_PLATFORM"
+            // Oxide scratch_io.rs consumes this key as a host path like TMPDIR.
+            | "OXIDE_SCRATCH_ROOT"
             | "EFFIGY_MANAGED_HOST_LISTENER_BIND"
             | "NEXTEST_RUN_ID"
             | "NEXTEST_TEST_GROUP"
@@ -222,5 +224,89 @@ mod tests {
             }
         }
         assert!(matches!(classified[OsStr::new("OWN")], EnvValue::Secret(_)));
+    }
+
+    #[test]
+    fn oxide_scratch_root_provenance_preserves_sensitivity_aliases_and_unknowns() {
+        let scratch_root = "/Volumes/Stash/synthetic-oxide-scratch";
+        let secret = "known-secret-value";
+        let aliased_scratch = format!("/Volumes/Stash/{secret}/oxide-scratch");
+        let unknown_credential = "opaque-unknown-credential";
+        let other_path = "/Volumes/Stash/synthetic-other-path";
+
+        // Default provenance treats OXIDE_SCRATCH_ROOT as plain path transport,
+        // while unknown credentials and arbitrary path-valued keys remain Secret.
+        let values = BTreeMap::from([
+            (
+                OsString::from("OXIDE_SCRATCH_ROOT"),
+                EnvValue::Plain(OsString::from(scratch_root)),
+            ),
+            (
+                OsString::from("UNRELATED_CREDENTIAL"),
+                EnvValue::Plain(OsString::from(unknown_credential)),
+            ),
+            (
+                OsString::from("GENERIC_SCRATCH_PATH"),
+                EnvValue::Plain(OsString::from(other_path)),
+            ),
+        ]);
+        let classified = classify(values, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert!(matches!(
+            &classified[OsStr::new("OXIDE_SCRATCH_ROOT")],
+            EnvValue::Plain(value) if value == scratch_root
+        ));
+        assert!(matches!(
+            classified[OsStr::new("UNRELATED_CREDENTIAL")],
+            EnvValue::Secret(_)
+        ));
+        assert!(matches!(
+            classified[OsStr::new("GENERIC_SCRATCH_PATH")],
+            EnvValue::Secret(_)
+        ));
+
+        // Explicit schema sensitivity overrides nonsecret transport classification.
+        let schema = BTreeMap::from([("OXIDE_SCRATCH_ROOT".to_owned(), true)]);
+        let values = BTreeMap::from([(
+            OsString::from("OXIDE_SCRATCH_ROOT"),
+            EnvValue::Plain(OsString::from(scratch_root)),
+        )]);
+        let classified = classify(values, &BTreeMap::new(), &schema).unwrap();
+        assert!(matches!(
+            classified[OsStr::new("OXIDE_SCRATCH_ROOT")],
+            EnvValue::Secret(_)
+        ));
+
+        // Injected EnvValue::Secret values stay Secret.
+        let values = BTreeMap::from([(
+            OsString::from("OXIDE_SCRATCH_ROOT"),
+            EnvValue::Secret(SecretValue::new(scratch_root.as_bytes().to_vec()).unwrap()),
+        )]);
+        let classified = classify(values, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert!(matches!(
+            classified[OsStr::new("OXIDE_SCRATCH_ROOT")],
+            EnvValue::Secret(_)
+        ));
+
+        // An OXIDE_SCRATCH_ROOT containing a known secret stays protected as an alias.
+        let schema = BTreeMap::from([("KNOWN_SECRET".to_owned(), true)]);
+        let values = BTreeMap::from([
+            (
+                OsString::from("KNOWN_SECRET"),
+                EnvValue::Plain(OsString::from(secret)),
+            ),
+            (
+                OsString::from("OXIDE_SCRATCH_ROOT"),
+                EnvValue::Plain(OsString::from(&aliased_scratch)),
+            ),
+        ]);
+        let classified = classify(values, &BTreeMap::new(), &schema).unwrap();
+        assert!(matches!(
+            classified[OsStr::new("KNOWN_SECRET")],
+            EnvValue::Secret(_)
+        ));
+        assert!(matches!(
+            classified[OsStr::new("OXIDE_SCRATCH_ROOT")],
+            EnvValue::Secret(_)
+        ));
     }
 }

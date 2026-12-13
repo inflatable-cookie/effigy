@@ -4425,4 +4425,332 @@ os.chmod(gateway_root, 0o755)
     fn host_process_listener_route_publication_retains_custody_stop_receipt() {
         assert_listener_route_failure_retains_custody_stop_receipt(false);
     }
+
+    fn init_synthetic_checkout(checkout: &Path) {
+        fs::create_dir_all(checkout).expect("checkout dir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "--initial-branch=main"])
+            .current_dir(checkout)
+            .status()
+            .expect("git");
+        assert!(status.success(), "fixture git init");
+        effigy_core::worktree_scope::prepare_checkout_token(checkout)
+            .expect("checkout runtime identity");
+    }
+
+    struct StopHostProcesses<'a>(&'a Path, &'a EffectiveContainerPolicy);
+    impl Drop for StopHostProcesses<'_> {
+        fn drop(&mut self) {
+            let _ = super::kernel_run::stop_host_processes_for_container(self.0, self.1);
+        }
+    }
+
+    fn wait_for_canonical_log_containing(log: &Path, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match effigy_kernel::custody::MergedLog::read_plain(log, None, 0, 64 * 1024) {
+                Ok(read) => {
+                    let text = String::from_utf8_lossy(&read.bytes).into_owned();
+                    if text.contains(needle) {
+                        return text;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("canonical log read failed: {error}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {needle:?} in {}",
+                log.display()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn assert_listener_argv_refused(
+        checkout: &Path,
+        policy: &EffectiveContainerPolicy,
+        domain: &str,
+        expected_key: &str,
+        protected_value: &str,
+        marker_name: &str,
+    ) {
+        let _cleanup = StopHostProcesses(checkout, policy);
+        let started = Instant::now();
+        let result = super::kernel_run::start_host_processes_for_container(
+            checkout,
+            policy,
+            Some(started + Duration::from_secs(20)),
+        )
+        .expect("a refused listener reports its withheld route");
+        let elapsed = started.elapsed();
+        let stopped = super::kernel_run::stop_host_processes_for_container(checkout, policy);
+        assert!(stopped.complete(), "{stopped:?}");
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "a pre-exec refusal must not spend readiness or activation budgets: {elapsed:?}; {result:?}"
+        );
+        assert!(result.ready.is_empty(), "{result:?}");
+        assert_eq!(result.failures.len(), 1, "{result:?}");
+        let diagnostic = &result.failures[0].detail;
+        assert!(
+            diagnostic.contains("secret in argv")
+                && diagnostic.contains(expected_key)
+                && !diagnostic.contains("observation budget expired"),
+            "the classified-key refusal reaches the caller without leaking: {diagnostic}"
+        );
+        assert!(
+            !diagnostic.contains(protected_value),
+            "the refusal diagnostic must never leak the protected value: {diagnostic}"
+        );
+        assert!(
+            !checkout.join(marker_name).exists(),
+            "the kernel refusal prevents the workload from executing"
+        );
+        assert!(
+            load_desired_routes(&route_home())
+                .expect("route table")
+                .iter()
+                .all(|route| route.domain != domain),
+            "a refused generation never publishes its listener route"
+        );
+        assert!(
+            super::kernel_run::host_process_status(checkout, policy)
+                .iter()
+                .all(|process| process.state.as_str() == "closed"),
+            "the refused supervisor is settled before reporting"
+        );
+    }
+
+    /// A synthetic checkout below an exported absolute `OXIDE_SCRATCH_ROOT`
+    /// starts its managed host listener even when its command argv carries
+    /// checkout paths, while unrelated unknown credentials stay redacted.
+    #[test]
+    fn listener_checkout_under_oxide_scratch_root_starts_and_redacts_unknown_credential() {
+        let _ambient = crate::contract_test_support::clean_fixture_environment();
+        let scratch_dir = tempfile::tempdir().expect("synthetic oxide scratch root");
+        let scratch_root = scratch_dir
+            .path()
+            .canonicalize()
+            .expect("canonical synthetic oxide scratch root");
+        assert!(scratch_root.is_absolute());
+        let checkout = scratch_root.join("work/checkout");
+        init_synthetic_checkout(&checkout);
+
+        let unknown_credential = "opaque-unrelated-secret-999";
+        let _env = crate::contract_test_support::EnvGuard::set_many(&[
+            (
+                "OXIDE_SCRATCH_ROOT",
+                Some(scratch_root.to_string_lossy().into_owned()),
+            ),
+            ("UNRELATED_CREDENTIAL", Some(unknown_credential.to_owned())),
+        ]);
+
+        let script = checkout.join("listener.py");
+        fs::write(
+            &script,
+            format!(
+                "import os\nprint(f\"scratch={{os.environ['OXIDE_SCRATCH_ROOT']}}\", flush=True)\nprint(f\"cred={{os.environ['UNRELATED_CREDENTIAL']}}\", flush=True)\n{}",
+                LISTENER_CHILD
+                    .trim()
+                    .replace("http.server.HTTPServer", "NoReverseDnsServer")
+            ),
+        )
+        .expect("write listener script");
+        let script_source = format!(
+            "import http.server, socketserver\nclass NoReverseDnsServer(http.server.HTTPServer):\n    def server_bind(self):\n        socketserver.TCPServer.server_bind(self)\n        self.server_name, self.server_port = self.server_address[:2]\n{}",
+            fs::read_to_string(&script).expect("listener script")
+        );
+        fs::write(&script, script_source).expect("rewrite listener script");
+
+        let domain = "oxide-scratch-listener.host.test";
+        let (_gateway_home, mut policy) =
+            listener_policy_running(&checkout, domain, "oxide-scratch-root", LISTENER_CHILD, 30);
+        policy.host_processes[0].run = format!("exec python3 {}", script.display());
+        let _cleanup = StopHostProcesses(&checkout, &policy);
+
+        let report =
+            super::kernel_run::start_host_processes_for_container(&checkout, &policy, None)
+                .expect("a checkout under OXIDE_SCRATCH_ROOT starts its managed listener");
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert_eq!(report.ready.len(), 1, "{report:?}");
+        assert!(
+            load_desired_routes(&route_home())
+                .expect("route table")
+                .iter()
+                .any(|route| route.domain == domain),
+            "the listener publishes its route"
+        );
+
+        let log = host_process_dir_for_policy(&checkout, &policy).join("app.log");
+        let text = wait_for_canonical_log_containing(&log, "cred=");
+        assert!(
+            text.contains(&format!("scratch={}", scratch_root.display())),
+            "OXIDE_SCRATCH_ROOT stays plain host metadata: {text:?}"
+        );
+        assert!(
+            !text.contains(unknown_credential) && text.contains("cred=[REDACTED]"),
+            "an unrelated unknown credential is redacted without output leaks: {text:?}"
+        );
+
+        let stopped = super::kernel_run::stop_host_processes_for_container(&checkout, &policy);
+        assert!(stopped.complete(), "{stopped:?}");
+    }
+
+    /// Explicit schema sensitivity, known-secret aliases, and unrelated unknown
+    /// credentials remain protected by both the kernel argv guard and output
+    /// redaction when `OXIDE_SCRATCH_ROOT` is exported.
+    #[test]
+    fn listener_oxide_scratch_root_protects_sensitive_override_alias_and_unknown_credential() {
+        let _ambient = crate::contract_test_support::clean_fixture_environment();
+
+        // 1. Sensitive schema override re-enables argv refusal for OXIDE_SCRATCH_ROOT.
+        {
+            let scratch_dir = tempfile::tempdir().expect("synthetic sensitive scratch root");
+            let scratch_root = scratch_dir
+                .path()
+                .canonicalize()
+                .expect("canonical sensitive scratch root");
+            let checkout = scratch_root.join("sensitive/checkout");
+            init_synthetic_checkout(&checkout);
+            fs::write(
+                checkout.join(".env.schema"),
+                "# @sensitive\nOXIDE_SCRATCH_ROOT=\n",
+            )
+            .expect("sensitive OXIDE_SCRATCH_ROOT schema");
+            let scratch_value = scratch_root.to_string_lossy().into_owned();
+            let _env = crate::contract_test_support::EnvGuard::set_many(&[(
+                "OXIDE_SCRATCH_ROOT",
+                Some(scratch_value.clone()),
+            )]);
+            let domain = "oxide-scratch-sensitive.host.test";
+            let (_gateway_home, mut policy) = listener_policy_running(
+                &checkout,
+                domain,
+                "oxide-scratch-sensitive",
+                LISTENER_CHILD,
+                120,
+            );
+            policy.host_processes[0].run = format!(
+                "printf '^' > {}/refused-sensitive; exec /bin/sleep 120",
+                checkout.display()
+            );
+            assert_listener_argv_refused(
+                &checkout,
+                &policy,
+                domain,
+                "OXIDE_SCRATCH_ROOT",
+                &scratch_value,
+                "refused-sensitive",
+            );
+        }
+
+        // 2. A scratch root containing a known secret stays protected as an alias,
+        // and unrelated unknown credentials remain protected in both argv and logs.
+        {
+            let base_dir = tempfile::tempdir().expect("synthetic alias scratch root");
+            let base_root = base_dir
+                .path()
+                .canonicalize()
+                .expect("canonical alias root");
+            let known_secret = "known-secret-canary-777";
+            let unknown_credential = "opaque-unrelated-secret-888";
+            let aliased_scratch = base_root.join(known_secret).join("oxide-scratch");
+            let checkout = aliased_scratch.join("aliased/checkout");
+            init_synthetic_checkout(&checkout);
+            fs::write(
+                checkout.join(".env.schema"),
+                "# @sensitive\nKNOWN_SECRET=\n",
+            )
+            .expect("sensitive KNOWN_SECRET schema");
+            let aliased_value = aliased_scratch.to_string_lossy().into_owned();
+            let _env = crate::contract_test_support::EnvGuard::set_many(&[
+                ("KNOWN_SECRET", Some(known_secret.to_owned())),
+                ("OXIDE_SCRATCH_ROOT", Some(aliased_value.clone())),
+                ("UNRELATED_CREDENTIAL", Some(unknown_credential.to_owned())),
+            ]);
+
+            // 2a. Alias containing a known secret refuses argv before exec.
+            let domain = "oxide-scratch-alias.host.test";
+            let (_gateway_home, mut policy) = listener_policy_running(
+                &checkout,
+                domain,
+                "oxide-scratch-alias",
+                LISTENER_CHILD,
+                120,
+            );
+            policy.host_processes[0].run = format!(
+                "printf '^' > {}/refused-alias; exec /bin/sleep 120",
+                checkout.display()
+            );
+            assert_listener_argv_refused(
+                &checkout,
+                &policy,
+                domain,
+                "KNOWN_SECRET",
+                known_secret,
+                "refused-alias",
+            );
+
+            // 2b. Without secret bytes in argv, aliased OXIDE_SCRATCH_ROOT and
+            // unrelated unknown credential are still redacted from output logs.
+            let domain_redacted = "oxide-scratch-redacted.host.test";
+            let redacted_child = format!(
+                "import os\nprint(\"scratch=\" + os.environ[\"OXIDE_SCRATCH_ROOT\"], flush=True)\nprint(\"secret=\" + os.environ[\"KNOWN_SECRET\"], flush=True)\nprint(\"cred=\" + os.environ[\"UNRELATED_CREDENTIAL\"], flush=True)\n{}",
+                LISTENER_CHILD.trim()
+            );
+            let (_gateway_home, policy_redacted) = listener_policy_running(
+                &checkout,
+                domain_redacted,
+                "oxide-scratch-redacted",
+                &redacted_child,
+                30,
+            );
+            let _cleanup = StopHostProcesses(&checkout, &policy_redacted);
+            let started = super::kernel_run::start_host_processes_for_container(
+                &checkout,
+                &policy_redacted,
+                None,
+            )
+            .expect("listener without secret in argv starts");
+            assert!(started.failures.is_empty(), "{started:?}");
+            let log = host_process_dir_for_policy(&checkout, &policy_redacted).join("app.log");
+            let text = wait_for_canonical_log_containing(&log, "cred=");
+            assert!(
+                !text.contains(known_secret)
+                    && !text.contains("oxide-scratch")
+                    && !text.contains(unknown_credential),
+                "aliased OXIDE_SCRATCH_ROOT and unknown credential must not leak: {text:?}"
+            );
+            assert!(
+                text.contains("scratch=[REDACTED]")
+                    && text.contains("secret=[REDACTED]")
+                    && text.contains("cred=[REDACTED]"),
+                "the entire alias and unknown credential are redacted: {text:?}"
+            );
+            let stopped =
+                super::kernel_run::stop_host_processes_for_container(&checkout, &policy_redacted);
+            assert!(stopped.complete(), "{stopped:?}");
+
+            // 2c. Unrelated unknown credential in argv refuses before exec.
+            let domain_unknown = "oxide-scratch-unknown.host.test";
+            let (_gateway_home, mut policy_unknown) = listener_policy_running(
+                &checkout,
+                domain_unknown,
+                "oxide-scratch-unknown",
+                LISTENER_CHILD,
+                120,
+            );
+            policy_unknown.host_processes[0].run =
+                format!("printf '^' > refused-unknown; exec /bin/sleep 120 # {unknown_credential}");
+            assert_listener_argv_refused(
+                &checkout,
+                &policy_unknown,
+                domain_unknown,
+                "UNRELATED_CREDENTIAL",
+                unknown_credential,
+                "refused-unknown",
+            );
+        }
+    }
 }
