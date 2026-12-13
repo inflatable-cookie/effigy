@@ -23,20 +23,15 @@ pub(super) enum Provenance {
     AmbientCandidate,
 }
 
-pub(super) fn classify(
-    environment: BTreeMap<OsString, EnvValue>,
-    literals: &BTreeMap<String, String>,
-    schema: &BTreeMap<String, bool>,
-) -> std::io::Result<BTreeMap<OsString, EnvValue>> {
-    classify_with_provenance(environment, literals, schema).map(|(values, _)| values)
-}
+/// The classified environment and the rule behind each of its keys.
+pub(super) type Classified = (BTreeMap<OsString, EnvValue>, BTreeMap<OsString, Provenance>);
 
 /// Classifies every value and records the rule behind each key's provenance.
 pub(super) fn classify_with_provenance(
     environment: BTreeMap<OsString, EnvValue>,
     literals: &BTreeMap<String, String>,
     schema: &BTreeMap<String, bool>,
-) -> std::io::Result<(BTreeMap<OsString, EnvValue>, BTreeMap<OsString, Provenance>)> {
+) -> std::io::Result<Classified> {
     let known = environment
         .iter()
         .filter_map(|(key, value)| match value {
@@ -383,6 +378,15 @@ mod tests {
 
     fn plain(value: &str) -> EnvValue {
         EnvValue::Plain(OsString::from(value))
+    }
+
+    /// The values alone, for the rows that check classification and not provenance.
+    fn classify(
+        environment: BTreeMap<OsString, EnvValue>,
+        literals: &BTreeMap<String, String>,
+        schema: &BTreeMap<String, bool>,
+    ) -> std::io::Result<BTreeMap<OsString, EnvValue>> {
+        classify_with_provenance(environment, literals, schema).map(|(values, _)| values)
     }
 
     /// The spawn argv shape: `/bin/sh -c <run>`.

@@ -646,13 +646,7 @@ impl HostEnvironment {
         spec: &HostProcessRuntimeSpec,
         generated: &[(String, String)],
         listener: Option<&str>,
-    ) -> Result<
-        (
-            BTreeMap<OsString, EnvValue>,
-            BTreeMap<OsString, crate::runner::secret_environment::Provenance>,
-        ),
-        SpawnError,
-    > {
+    ) -> Result<crate::runner::secret_environment::Classified, SpawnError> {
         let environment = child_environment(self.values.clone(), spec, generated, listener);
         let mut literals = spec.env.clone();
         literals.extend(generated.iter().cloned());
