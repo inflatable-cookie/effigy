@@ -825,7 +825,10 @@ mod interrupted_recovery_tests {
             panic!("missing run")
         };
         assert_eq!(record.view.state, "interrupted");
-        assert_eq!(record.root.owning_directory().path(), fixture.path());
+        assert_eq!(
+            std::fs::canonicalize(record.root.owning_directory().path()).unwrap(),
+            std::fs::canonicalize(fixture.path()).unwrap()
+        );
         let Lookup::Found(refreshed) = record.refresh() else {
             panic!("missing refreshed run")
         };
