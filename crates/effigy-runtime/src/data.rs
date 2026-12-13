@@ -38,7 +38,9 @@ use report::{
 use transfer::{resolve_managed_volume, validate_transfer_path};
 pub use volume_io::volume_identities;
 use volume_io::{hydrate_managed_volumes, run_volume_transfer};
-use volumes::{collect_global_volume_entries, collect_repo_volume_entries};
+use volumes::{
+    collect_global_volume_entries, collect_repo_volume_entries, verify_repo_prune_volume,
+};
 
 pub fn run_container_data_list<F>(
     repo_root: &Path,
@@ -642,6 +644,9 @@ where
         for (index, volume) in volumes.into_iter().enumerate() {
             let done = index as u64 + 1;
             let name = volume.name.clone();
+            if volume.persist == Some(true) {
+                continue;
+            }
             if volume.in_use {
                 progress.update(|_| {
                     ProgressFrame::new(format!("skipping volume `{name}`"))
@@ -658,6 +663,9 @@ where
                     in_use: true,
                     orphan_reason: volume.orphan_reason,
                 });
+                continue;
+            }
+            if !verify_repo_prune_volume(repo_root, &volume, &run_runtime_volume_capture)? {
                 continue;
             }
             progress.update(|_| {

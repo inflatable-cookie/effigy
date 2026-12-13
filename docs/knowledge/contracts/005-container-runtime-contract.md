@@ -988,6 +988,14 @@ volumes and never reads a volume's contents or guesses its kind from a foreign
 name; a cache it cannot classify is reported as `unknown`. That classification
 is diagnostic and never admits removal (effigy#611).
 
+Repo-scoped `container volume prune --dormant` checks the volume's own
+`com.effigy.repo-root` and `com.effigy.checkout` labels on the endpoint that
+reported it before removing it. At least one label must resolve to the current
+root or checkout, respectively, and all present checkout labels must agree.
+Project matches and inferred ownership are read-only inventory signals.
+Prune preserves in-use and persistent volumes. Explicit
+`--global --orphans` uses the global orphan policy (effigy#1324).
+
 The focused `test:containers:generations:cli` proof snapshots bytes and filesystem
 metadata around status, hosts, scope, plan, render and logs for a migrated `compose_file`
 and pinned bundles. The operator-only `test:containers:generations:consumers`

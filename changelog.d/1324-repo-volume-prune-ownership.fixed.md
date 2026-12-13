@@ -1,0 +1,1 @@
+Repo-scoped `effigy container volume prune --dormant` now requires checkout ownership labels before removing a volume, protecting persistent data, volumes from other checkouts, and legacy volumes with unverified ownership.

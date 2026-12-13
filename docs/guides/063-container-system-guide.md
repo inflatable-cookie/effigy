@@ -1818,6 +1818,10 @@ Safety rules:
   `EFFIGY_COMPOSE_BACKEND` names a different backend
 - persistent app data volumes are never included in orphan or dormant cleanup
 
+Repo-scoped prune removes only volumes whose runtime labels identify the
+current checkout. The read-only dormant list can also show volumes matched by
+project name, including older volumes without checkout labels.
+
 ## DNS and Gateway
 
 `[containers.<name>.dns]` integrates with the gateway:
