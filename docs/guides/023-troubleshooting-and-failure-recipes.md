@@ -674,6 +674,34 @@ Use `cache` for disposable artifacts such as `target`, `node_modules`,
 `pnpm-store`, and Cargo caches. Use `volume` for repo-owned named volumes that
 have gone stale as the repo evolved.
 
+### Symptom: `cannot verify ownership of volume ...` after upgrading Effigy
+
+A named volume on the runtime either has no `com.effigy.repo-root` or
+`com.effigy.checkout` label that resolves to this checkout, or its labels name
+another checkout's project and worktree scope, so Effigy refuses to mount,
+relabel or delete it. On a Colima containerd profile the first case is usually
+a workspace data volume that an older Effigy release let Compose create with
+only Compose's labels. The refusal says which case it is, names the environment
+that can recreate the volume, and gives the migration steps.
+
+Diagnosis:
+
+```sh
+# Docker backend
+docker volume inspect <VOLUME> --format '{{json .Labels}}'
+
+# Colima profile
+nerdctl --profile <PROFILE> volume inspect <VOLUME>
+```
+
+Fix: the one-time migration in
+[the container guide](063-container-system-guide.md#upgrading-volumes-created-before-checkout-labels).
+Stop the environment, copy the data out, remove the volume on the runtime, run
+`effigy container <NAME> up` to recreate it with checkout labels, then
+`effigy container <NAME> data import`. `reset --wipe-data` does not clear it,
+because reset refuses every volume it cannot prove it owns. Relabelling the
+volume by hand is unsupported: a fabricated label is not ownership evidence.
+
 ### Symptom: need to extract a bundled service for customization
 
 ```sh

@@ -978,6 +978,18 @@ project across checkouts. Reset still requires checkout ownership before
 deleting a checkout-labelled volume. Machine-wide shared services keep their
 own Compose projects and volumes.
 
+A workspace data volume is stricter than a declared Compose volume: the same
+volume is shared across a checkout's worktrees and borrowed by a `data_from`
+peer, so it must resolve a checkout label even when its Compose project label
+matches. `container up` creates it with Effigy's labels before Compose mounts
+it. A volume that does not resolve one — typically created by an older Effigy
+release whose Compose backend applied only its own project and volume labels —
+refuses with guidance that names the runtime removal, because Effigy never
+adopts, relabels or deletes unproven volumes. `reset --wipe-data` refuses it
+too; the operator migrates or discards it on the runtime. Foreign-checkout
+volumes keep their existing "belongs to checkout" refusal and are never
+removal candidates.
+
 A managed volume is adopted for data transfer, cache pruning, or explicit reset cleanup
 only when Effigy's labels prove it: `com.effigy.managed=true`,
 `com.effigy.project` naming the environment's project and
