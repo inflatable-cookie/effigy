@@ -138,11 +138,19 @@ where
         policy,
         service,
         working_dir,
-        command,
-        false,
+        ShellCommand {
+            command,
+            stream: false,
+        },
         probe_shell,
         run_exec,
     )
+}
+
+/// Command-mode options for a resolved container shell.
+pub struct ShellCommand<'a> {
+    pub command: Option<&'a str>,
+    pub stream: bool,
 }
 
 /// Stream a managed command through its parent's pane capture.
@@ -151,8 +159,7 @@ pub fn run_container_shell_with_streaming<FProbeShell, FRunExec>(
     policy: &EffectiveContainerPolicy,
     service: &str,
     working_dir: Option<&Path>,
-    command: Option<&str>,
-    stream_command: bool,
+    options: ShellCommand<'_>,
     probe_shell: FProbeShell,
     run_exec: FRunExec,
 ) -> Result<String, EffigyRuntimeError>
@@ -164,7 +171,8 @@ where
         bool,
     ) -> Result<Output, EffigyRuntimeError>,
 {
-    if stream_command {
+    let ShellCommand { command, stream } = options;
+    if stream {
         if let Some(command) = command {
             let identity = resolve_workspace_exec_identity(repo_root, policy, service, &run_exec)?;
             let args = build_container_shell_args(
@@ -519,8 +527,10 @@ mod tests {
             &policy,
             "app",
             None,
-            Some("printf live"),
-            true,
+            super::ShellCommand {
+                command: Some("printf live"),
+                stream: true,
+            },
             |_, _, _| unreachable!(),
             |_, plan, capture| {
                 calls.lock().unwrap().push((plan.args.clone(), capture));
