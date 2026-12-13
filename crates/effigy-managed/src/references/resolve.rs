@@ -1,7 +1,5 @@
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use effigy_core::shell::shell_quote;
 use effigy_manifest::{
     resolve_task_execution_binding, LoadedCatalog, ManifestManagedRun, ManifestTaskRunIn,
     ResolvedTaskExecutionBinding, TaskResolverFn, TaskSelection,
@@ -11,7 +9,8 @@ use super::parser::{is_builtin_task_selector, ParsedTaskRef};
 use super::ReferenceResolution;
 use crate::profiles::has_concurrent_schema;
 use crate::run_spec::{
-    render_builtin_reference_invocation, resolve_task_run_spec, RenderedRun, RunSpecContext,
+    render_builtin_reference_invocation, render_builtin_reference_invocation_with_repo,
+    resolve_task_run_spec, RenderedRun, RunSpecContext,
 };
 use crate::{resolve_catalog_env_schema_with_ancestors, ManagedError};
 
@@ -149,43 +148,31 @@ fn render_nested_catalog_invocation(
     selection: &TaskSelection<'_>,
     resolution: ReferenceResolution<'_, '_>,
 ) -> Result<RenderedRun, ManagedError> {
-    let args = nested_discovery_args(
-        resolution.args_rendered,
-        resolution.catalogs,
-        &selection.catalog.catalog_root,
-    );
+    let repo_override = nested_discovery_repo(resolution.catalogs, &selection.catalog.catalog_root);
     Ok(RenderedRun {
-        command: render_builtin_reference_invocation(
+        command: render_builtin_reference_invocation_with_repo(
             selector_rendered,
-            args.as_ref(),
+            resolution.args_rendered,
             &selection.catalog.catalog_root,
+            repo_override,
         )?,
         env: Default::default(),
     })
 }
 
-fn nested_discovery_args<'a>(
-    args_rendered: &'a str,
-    catalogs: &[LoadedCatalog],
+fn nested_discovery_repo<'a>(
+    catalogs: &'a [LoadedCatalog],
     selected_root: &Path,
-) -> Cow<'a, str> {
-    let Some(origin) = catalogs
+) -> Option<&'a Path> {
+    let origin = catalogs
         .iter()
         .filter(|catalog| selected_root.starts_with(&catalog.catalog_root))
         .min_by_key(|catalog| catalog.depth)
-        .map(|catalog| catalog.catalog_root.as_path())
-    else {
-        return Cow::Borrowed(args_rendered);
-    };
+        .map(|catalog| catalog.catalog_root.as_path())?;
     if origin == selected_root {
-        return Cow::Borrowed(args_rendered);
+        return None;
     }
-    let pin = format!("--repo {}", shell_quote(&origin.display().to_string()));
-    if args_rendered.is_empty() {
-        Cow::Owned(pin)
-    } else {
-        Cow::Owned(format!("{pin} {args_rendered}"))
-    }
+    Some(origin)
 }
 
 fn render_selected_task_run<'request, 'a>(
@@ -256,9 +243,11 @@ fn render_selected_task_run<'request, 'a>(
 mod tests {
     use std::path::Path;
 
-    use effigy_manifest::{LoadedCatalog, TaskResolveError, TaskResolverFn, TaskSelection};
+    use effigy_manifest::{
+        LoadedCatalog, TaskManifest, TaskResolveError, TaskResolverFn, TaskSelection,
+    };
 
-    use super::resolve_reference_run;
+    use super::{nested_discovery_repo, resolve_reference_run};
     use crate::references::parser::parse_task_ref;
     use crate::references::ReferenceResolution;
 
@@ -289,6 +278,29 @@ mod tests {
             host_env_aliases: &[],
             host_launched: false,
         }
+    }
+
+    #[test]
+    fn nested_discovery_pins_the_origin_only_for_a_nested_catalog() {
+        let root = Path::new("/workspace/acowtancy");
+        let child = root.join("apps/farmyard");
+        let catalogs = [
+            LoadedCatalog::for_test(
+                "root",
+                root,
+                toml::from_str::<TaskManifest>("").expect("empty root manifest"),
+                0,
+            ),
+            LoadedCatalog::for_test(
+                "farmyard",
+                &child,
+                toml::from_str::<TaskManifest>("").expect("empty child manifest"),
+                1,
+            ),
+        ];
+
+        assert_eq!(nested_discovery_repo(&catalogs, &child), Some(root));
+        assert_eq!(nested_discovery_repo(&catalogs, root), None);
     }
 
     /// Resolve one reference through the real reference boundary. The container
