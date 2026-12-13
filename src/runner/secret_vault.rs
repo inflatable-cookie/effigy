@@ -57,15 +57,16 @@ pub(in crate::runner) fn resolve_shared_effigy_vault_path(
     if declared.is_absolute() || vault_file_exists(&resolved)? {
         return Ok(resolved);
     }
-    if let Some(shared) = effigy_core::git_worktree::primary_checkout_fallback(repo_root, &declared)
-    {
-        return Ok(shared);
-    }
-    // Still worth saying where a shared vault would have to live: the caller's
-    // own "vault is missing" error only names this worktree.
     if let Some(primary) = effigy_core::git_worktree::detect_linked_worktree(repo_root)
         .and_then(|layout| layout.primary_checkout_root)
+        .filter(|primary| primary != repo_root)
     {
+        let shared = primary.join(&declared);
+        if vault_file_exists(&shared)? {
+            return Ok(shared);
+        }
+        // Still worth saying where a shared vault would have to live: the caller's
+        // own "vault is missing" error only names this worktree.
         eprintln!(
             "[warn] no local vault for {purpose} at {} and none in the primary checkout {}; run `effigy secrets init` there so registered worktrees share one vault",
             resolved.display(),
@@ -269,6 +270,27 @@ mod tests {
             resolve_shared_effigy_vault_path(&worktree, &secrets(), "test").expect("read path");
 
         assert_eq!(resolved, worktree.join(VAULT_RELATIVE));
+    }
+
+    #[test]
+    fn worktree_read_surfaces_primary_vault_io_errors_instead_of_missing() {
+        let (_root, primary, worktree) = worktree_fixture();
+        // Block the primary vault directory with a regular file so inspecting
+        // `primary/.effigy/secrets/local.vault` fails with `NotADirectory`.
+        fs::create_dir_all(primary.join(".effigy")).expect("mkdir primary .effigy");
+        fs::write(primary.join(".effigy/secrets"), b"not-a-directory").expect("write blocker");
+
+        let error = resolve_shared_effigy_vault_path(&worktree, &secrets(), "test")
+            .expect_err("primary vault IO error must not be treated as missing");
+        let message = error.to_string();
+        assert!(
+            message.contains("could not inspect the vault"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains(&primary.join(VAULT_RELATIVE).display().to_string()),
+            "error should name the primary candidate path: {message}"
+        );
     }
 
     #[test]

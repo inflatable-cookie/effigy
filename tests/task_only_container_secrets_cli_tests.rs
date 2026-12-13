@@ -268,6 +268,99 @@ concurrent = [
     assert!(delivered.contains("task saw [REDACTED]"), "{delivered}");
 }
 
+#[test]
+fn linked_worktree_surfaces_primary_vault_io_errors_instead_of_missing() {
+    let temp = Fixture::workspace("effigy-worktree-vault-io-").unwrap();
+    let temp_root = temp.path().canonicalize().unwrap();
+    let primary = temp_root.join("primary");
+    let worktree = temp_root.join("wt/feature");
+    let home = Fixture::short_home("e1334.").unwrap();
+    let worktree_git_dir = primary.join(".git/worktrees/feature");
+    fs::create_dir_all(&worktree_git_dir).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(worktree_git_dir.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", worktree_git_dir.display()),
+    )
+    .unwrap();
+    // Block the primary vault directory with a regular file so inspecting the
+    // primary fallback candidate fails with `NotADirectory`, not `NotFound`.
+    fs::create_dir_all(primary.join(".effigy")).unwrap();
+    fs::write(primary.join(".effigy/secrets"), b"not-a-directory").unwrap();
+
+    fs::write(
+        worktree.join("effigy.toml"),
+        r#"
+[secrets]
+backend = 'effigy-vault'
+[secrets.vault]
+path = '.effigy/secrets/local.vault'
+generate = { task = 'gen' }
+[secrets.keys.jwt]
+targets = ['tasks']
+required = true
+[secrets.keys.opt_token]
+targets = ['tasks']
+required = false
+
+[tasks.gen]
+run = 'printf "should not run\n"'
+
+[tasks.check]
+run = 'printf "task saw %s\n" "$JWT"'
+
+[tasks.optional]
+run = 'printf "opt=%s\n" "$OPT_TOKEN"'
+
+[tasks.eager]
+secrets = 'required'
+run = 'printf "eager saw %s\n" "$JWT"'
+
+[tasks.apps]
+mode = 'tui'
+secrets = 'required'
+concurrent = [
+  { name = 'api', run = 'printf "managed app saw %s\n" "$JWT"', start = 1, shutdown_on_exit = true },
+]
+"#,
+    )
+    .unwrap();
+
+    for args in [
+        &["check"][..],
+        &["optional"][..],
+        &["eager"][..],
+        &["apps", "--headless"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .env_clear()
+            .current_dir(&worktree)
+            .args(args)
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("NO_COLOR", "1")
+            .env("EFFIGY_SECRET_PASSPHRASE", PASSPHRASE)
+            .stdin(Stdio::null())
+            .output_owned()
+            .expect("run effigy in linked worktree");
+        let combined = transcript(&output);
+        assert!(!output.status.success(), "{args:?}: {combined}");
+        assert!(
+            combined.contains("could not inspect the vault"),
+            "{args:?}: {combined}"
+        );
+        assert!(
+            !combined.contains("the vault is missing")
+                && !combined.contains("no local vault")
+                && !combined.contains("effigy secrets init"),
+            "{args:?}: {combined}"
+        );
+    }
+    assert!(!worktree.join(".effigy/secrets/local.vault").exists());
+}
+
 struct StackFixture {
     _temp: Fixture,
     root: PathBuf,
