@@ -91,7 +91,10 @@ pub use implementation::{
     RuntimeInventoryFailure, RuntimeInventoryProfile, SharedProjectContainer,
     VerifiedComposeContainer,
 };
-pub use managed_stop::{end_owned_container_process_group, verify_owned_stack_for_shutdown};
+pub use managed_stop::{
+    end_owned_container_process_group, end_owned_container_process_group_within,
+    verify_owned_stack_for_shutdown,
+};
 pub use mounts::ensure_isolated_mount_host_points;
 pub use parse::{
     compose_status_is_created, compose_status_is_running, parse_running_compose_containers,

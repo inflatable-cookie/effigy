@@ -85,7 +85,9 @@ pub(in crate::runner) fn release(effect: &Effect, cx: &CleanupContext) -> Observ
         ENVIRONMENT => {
             payload::<EnvironmentEffect>(effect).and_then(|env| release_environment(&env))
         }
-        EXEC_GROUP => payload::<ExecGroupEffect>(effect).and_then(|group| end_exec_group(&group)),
+        EXEC_GROUP => {
+            payload::<ExecGroupEffect>(effect).and_then(|group| end_exec_group(&group, cx))
+        }
         crate::runner::managed_secrets::EFFECT => crate::runner::managed_secrets::release(effect)
             .map_err(|_| UnknownReason::Inconsistent("managed secret cleanup failed".into())),
         other => Err(UnknownReason::Inconsistent(format!(
@@ -168,22 +170,49 @@ pub(in crate::runner) fn discharge_environment(effect: &EnvironmentEffect) -> Re
     release_environment(effect).map_err(|reason| reason.to_string())
 }
 
-fn end_exec_group(group: &ExecGroupEffect) -> Result<(), UnknownReason> {
+fn end_exec_group(group: &ExecGroupEffect, cx: &CleanupContext) -> Result<(), UnknownReason> {
+    end_exec_group_with(
+        group,
+        cx,
+        policy,
+        effigy_containers::exec::end_owned_container_process_group_within,
+    )
+}
+
+fn end_exec_group_with<P, E>(
+    group: &ExecGroupEffect,
+    cx: &CleanupContext,
+    resolve_policy: P,
+    end_group: E,
+) -> Result<(), UnknownReason>
+where
+    P: FnOnce(&Path, &Binding) -> Result<effigy_containers::EffectiveContainerPolicy, String>,
+    E: FnOnce(
+        &Path,
+        &effigy_containers::EffectiveContainerPolicy,
+        u32,
+        std::time::Duration,
+    ) -> Result<(), effigy_containers::exec::ContainerExecError>,
+{
     let pgid = match marker_pgid(group) {
         Observed::Verified(pgid, _) => pgid,
         // Nothing started remotely under this effect: nothing to end.
         Observed::Absent(_) => return Ok(()),
         Observed::Unknown(reason) => return Err(reason),
     };
-    let policy = policy(&group.repo, &group.binding).map_err(UnknownReason::Inconsistent)?;
-    effigy_containers::exec::end_owned_container_process_group(&group.repo, &policy, pgid).map_err(
-        |error| {
-            UnknownReason::Inconsistent(format!(
-                "remote group {pgid} of `{}` was not ended: {error}",
-                group.process
-            ))
-        },
-    )
+    let policy =
+        resolve_policy(&group.repo, &group.binding).map_err(UnknownReason::Inconsistent)?;
+    let budget = cx
+        .operation()
+        .remaining()
+        .unwrap_or(std::time::Duration::from_secs(30))
+        .min(std::time::Duration::from_secs(30));
+    end_group(&group.repo, &policy, pgid, budget).map_err(|error| {
+        UnknownReason::Inconsistent(format!(
+            "remote group {pgid} of `{}` was not ended: {error}",
+            group.process
+        ))
+    })
 }
 
 /// The effective policy of a run's environment, re-resolved for its settle.
@@ -386,6 +415,355 @@ mod tests {
         assert!(
             !rendered.contains("TimedOut"),
             "no variant name reaches a person: {rendered}"
+        );
+    }
+
+    struct ManagedExecStopAdapter {
+        container_running: bool,
+        end_attempts: usize,
+    }
+
+    impl effigy_kernel::run::SettlementAdapter for ManagedExecStopAdapter {
+        fn observe(&mut self, effect: &Effect, cx: &CleanupContext) -> Observed<Fence> {
+            observe(effect, cx)
+        }
+
+        fn release(&mut self, effect: &Effect, cx: &CleanupContext) -> Observed<()> {
+            match effect.spec.kind.as_str() {
+                EXEC_GROUP => {
+                    let result = payload::<ExecGroupEffect>(effect).and_then(|group| {
+                        end_exec_group_with(
+                            &group,
+                            cx,
+                            |repo, binding| match binding {
+                                Binding::Named { selector } => {
+                                    effigy_containers::load_container_policy_for_inspection(
+                                        repo,
+                                        selector.as_deref(),
+                                    )
+                                    .map_err(|error| error.to_string())
+                                }
+                                Binding::Inline { task } => {
+                                    policy(repo, &Binding::Inline { task: task.clone() })
+                                }
+                            },
+                            |_repo, _policy, pgid, _budget| {
+                                self.end_attempts += 1;
+                                if self.container_running {
+                                    Err(effigy_containers::exec::ContainerExecError::Failure {
+                                        command: "end managed exec group".to_owned(),
+                                        code: Some(1),
+                                        stdout: String::new(),
+                                        stderr: format!("process group {pgid} still compiling"),
+                                    })
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        )
+                    });
+                    match result {
+                        Ok(()) => Observed::Verified((), evidence()),
+                        Err(reason) => Observed::Unknown(reason),
+                    }
+                }
+                ENVIRONMENT => {
+                    self.container_running = false;
+                    Observed::Verified((), evidence())
+                }
+                other => unknown(format!("unexpected managed effect `{other}`")),
+            }
+        }
+
+        fn reconcile(&mut self, effect: &Effect, cx: &CleanupContext) -> Observed<Reconciled> {
+            reconcile(effect, cx)
+        }
+    }
+
+    fn write_container_manifest(dir: &Path) {
+        std::fs::write(
+            dir.join("effigy.toml"),
+            "[containers]\ndefault = \"dev\"\n\n[containers.dev]\nprimary_service = \"db\"\n\n[containers.dev.services.db]\ncatalog = \"postgres\"\n",
+        )
+        .expect("write manifest");
+        effigy_containers::load_container_policy_for_inspection(dir, Some("dev"))
+            .expect("test manifest must load container policy");
+    }
+
+    fn resolved_invocation(
+        owner: ResourceId,
+        checkout: &effigy_kernel::id::CheckoutId,
+        label: &str,
+    ) -> effigy_kernel::id::ResolvedInvocation {
+        use effigy_kernel::id::{
+            ExecutionTarget, InvocationSpec, ResolvedInvocation, Route, Surface, TaskId,
+        };
+        use std::collections::BTreeMap;
+
+        ResolvedInvocation::new(InvocationSpec {
+            task: TaskId::new(checkout.clone(), ".", Surface::Published, label, None)
+                .expect("task id"),
+            route: Route::Task,
+            argv: vec![
+                std::ffi::OsString::from("effigy"),
+                std::ffi::OsString::from(label),
+            ],
+            cwd: ".".to_owned(),
+            target: ExecutionTarget::Host,
+            env: BTreeMap::new(),
+            gates: vec![owner.clone()],
+            owner,
+            attachments: Vec::new(),
+            class: EffectClass::Mutate,
+            placement: Placement::Host,
+            provenance: BTreeMap::new(),
+        })
+        .expect("resolved invocation")
+    }
+
+    fn begin_managed_container_session<'r>(
+        cx: &effigy_kernel::ctx::EffectContext,
+        root: &'r effigy_kernel::root::StateRoot,
+        repo: &Path,
+        borrowed_environment: bool,
+    ) -> effigy_kernel::run::Run<'r> {
+        use effigy_kernel::gate::Wait;
+        use effigy_kernel::id::{CheckoutId, CheckoutKind, RunId};
+        use effigy_kernel::outcome::Invocation;
+        use effigy_kernel::run::{AttachMode, Attachments, BeginOpts, Run};
+
+        let checkout = CheckoutId::new(CheckoutKind::Primary, [7; 16]);
+        let env_resource = ResourceId::environment(checkout.clone(), "dev").expect("env resource");
+        let task_resource = effigy_kernel::id::TaskId::new(
+            checkout.clone(),
+            "",
+            effigy_kernel::id::Surface::Published,
+            "dev:container:release",
+            None,
+        )
+        .expect("task id")
+        .resource();
+        let mut bootstrap = ManagedExecStopAdapter {
+            container_running: true,
+            end_attempts: 0,
+        };
+        let env_next = Invocation::validated(
+            vec![
+                std::ffi::OsString::from("effigy"),
+                std::ffi::OsString::from("container"),
+            ],
+            |_| true,
+        )
+        .expect("env next");
+        let env_inv = resolved_invocation(env_resource, &checkout, "container");
+        let mut env_run = Run::begin(
+            cx,
+            root,
+            &env_inv,
+            BeginOpts {
+                id: RunId::new(1_700_000_000_100, [1; 10]).expect("env run id"),
+                next: env_next,
+                wait: Wait::FailFast,
+                acknowledge: Vec::new(),
+                custody: None,
+            },
+            &cleanup(std::time::Duration::from_secs(10), None),
+            &mut bootstrap,
+        )
+        .expect("env run");
+        let env_fence = env_run.fence().clone();
+        Attachments::publish_active(&mut env_run).expect("publish active");
+        env_run
+            .finish(effigy_kernel::outcome::WorkloadOutcome::Succeeded)
+            .expect("finish env run");
+        env_run
+            .settle(
+                &cleanup(std::time::Duration::from_secs(10), None),
+                &mut bootstrap,
+            )
+            .expect("settle env run");
+
+        let task_next = Invocation::validated(
+            vec![
+                std::ffi::OsString::from("effigy"),
+                std::ffi::OsString::from("dev:container:release"),
+            ],
+            |_| true,
+        )
+        .expect("task next");
+        let task_inv = resolved_invocation(task_resource, &checkout, "dev:container:release");
+        let mut run = Run::begin(
+            cx,
+            root,
+            &task_inv,
+            BeginOpts {
+                id: RunId::new(1_700_000_000_101, [2; 10]).expect("task run id"),
+                next: task_next,
+                wait: Wait::FailFast,
+                acknowledge: Vec::new(),
+                custody: None,
+            },
+            &cleanup(std::time::Duration::from_secs(10), None),
+            &mut bootstrap,
+        )
+        .expect("task run");
+        Attachments::attach(&mut run, &env_fence, AttachMode::Borrow, Wait::FailFast)
+            .expect("attach");
+
+        let env_effect = EnvironmentEffect {
+            repo: repo.to_path_buf(),
+            environment: "dev".to_owned(),
+            binding: Binding::Named {
+                selector: Some("dev".to_owned()),
+            },
+            token: "tok-1".to_owned(),
+            borrowed: borrowed_environment,
+            run: Some(run.id().to_string()),
+        };
+        let env_ticket = run
+            .intend(EffectSpec {
+                target: run.fence().clone(),
+                kind: ENVIRONMENT.to_owned(),
+                payload: serde_json::to_value(&env_effect).expect("env json"),
+                settlement: if borrowed_environment {
+                    EffectSettlement::Retain
+                } else {
+                    EffectSettlement::Release(serde_json::Value::Null)
+                },
+                required: false,
+            })
+            .expect("env intent");
+        run.applied(&env_ticket, serde_json::Value::Bool(true))
+            .expect("env applied");
+
+        let marker = repo.join("admin.pgid");
+        let nonce = "run-101:admin:1".to_owned();
+        std::fs::write(&marker, format!("4321 {nonce}\n")).expect("write marker");
+        let exec_effect = ExecGroupEffect {
+            repo: repo.to_path_buf(),
+            binding: Binding::Named {
+                selector: Some("dev".to_owned()),
+            },
+            process: "admin".to_owned(),
+            marker,
+            nonce,
+        };
+        let exec_ticket = run
+            .intend(EffectSpec {
+                target: run.fence().clone(),
+                kind: EXEC_GROUP.to_owned(),
+                payload: serde_json::to_value(&exec_effect).expect("exec json"),
+                settlement: EffectSettlement::Release(serde_json::Value::Null),
+                required: false,
+            })
+            .expect("exec intent");
+        run.applied(&exec_ticket, serde_json::Value::Bool(true))
+            .expect("exec applied");
+        run.finish(effigy_kernel::outcome::WorkloadOutcome::Cancelled {
+            cause: StopCause::Requested,
+            signal: None,
+        })
+        .expect("finish task run");
+        run
+    }
+
+    fn effect_context_and_root(
+        home: &Path,
+    ) -> (
+        effigy_kernel::ctx::EffectContext,
+        effigy_kernel::root::StateRoot,
+    ) {
+        let op = OperationContext::new(
+            Deadline::At(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            CancelToken::default(),
+            Limits {
+                capture_tail: 1024,
+                log_rotate: 4096,
+                log_keep: 1,
+                line_max: 4096,
+                queue_bytes: 4096,
+                probe_concurrency: 1,
+            },
+            EffectClass::Mutate,
+            Placement::Host,
+        );
+        let cx = op.effects().expect("effect context");
+        let root = effigy_kernel::root::StateRoot::effects(&cx, home).expect("state root");
+        (cx, root)
+    }
+
+    #[test]
+    fn managed_container_stop_mid_compile_settles_exec_group_and_attachment_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        write_container_manifest(&repo);
+
+        let (cx, root) = effect_context_and_root(&home);
+        let run = begin_managed_container_session(&cx, &root, &repo, false);
+        let mut adapter = ManagedExecStopAdapter {
+            container_running: true,
+            end_attempts: 0,
+        };
+        let outcome = run
+            .settle(
+                &cleanup(std::time::Duration::from_secs(10), None),
+                &mut adapter,
+            )
+            .expect("settle");
+        assert_eq!(
+            outcome.cleanup(),
+            effigy_kernel::outcome::CleanupOutcome::Complete
+        );
+        assert!(
+            outcome.unresolved().is_empty(),
+            "{:?}",
+            outcome.unresolved()
+        );
+        assert!(!adapter.container_running);
+        assert_eq!(adapter.end_attempts, 2);
+    }
+
+    #[test]
+    fn managed_container_stop_keeps_residue_when_live_remote_group_survives_on_running_container() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        write_container_manifest(&repo);
+
+        let (cx, root) = effect_context_and_root(&home);
+        let run = begin_managed_container_session(&cx, &root, &repo, true);
+        let mut adapter = ManagedExecStopAdapter {
+            container_running: true,
+            end_attempts: 0,
+        };
+        let outcome = run
+            .settle(
+                &cleanup(std::time::Duration::from_secs(10), None),
+                &mut adapter,
+            )
+            .expect("settle");
+        assert_eq!(
+            outcome.cleanup(),
+            effigy_kernel::outcome::CleanupOutcome::Incomplete
+        );
+        assert!(adapter.container_running);
+        assert_eq!(adapter.end_attempts, 1);
+        let unresolved = outcome.unresolved();
+        assert!(
+            unresolved.iter().any(|item| item.contains(EXEC_GROUP)
+                && item.contains("remote group 4321 of `admin` was not ended")),
+            "{unresolved:?}"
+        );
+        assert!(
+            unresolved
+                .iter()
+                .any(|item| item.contains("kernel:attachment")),
+            "{unresolved:?}"
         );
     }
 }

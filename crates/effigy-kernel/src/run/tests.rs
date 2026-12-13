@@ -618,6 +618,173 @@ fn attachments_residue_keeps_holder_protection_even_when_acknowledged() {
     assert!(Attachments::permit(&mut transition).is_ok());
     transition.settle(&cleanup(&cx), &mut fake).unwrap();
 }
+
+struct ContainerRemoteAdapter {
+    container_running: bool,
+    remote_release_attempts: usize,
+    env_released: bool,
+}
+
+impl SettlementAdapter for ContainerRemoteAdapter {
+    fn observe(&mut self, effect: &Effect, _: &CleanupContext) -> Observed<Fence> {
+        Observed::Verified(effect.spec.target.clone(), settle::evidence())
+    }
+
+    fn release(&mut self, effect: &Effect, _: &CleanupContext) -> Observed<()> {
+        match effect.spec.kind.as_str() {
+            "managed:exec-group" => {
+                self.remote_release_attempts += 1;
+                if self.container_running {
+                    Observed::Unknown(UnknownReason::Inconsistent(
+                        "remote group 4321 of `admin` was not ended: still compiling".into(),
+                    ))
+                } else {
+                    Observed::Verified((), settle::evidence())
+                }
+            }
+            "managed:environment" => {
+                self.env_released = true;
+                self.container_running = false;
+                Observed::Verified((), settle::evidence())
+            }
+            other => Observed::Unknown(UnknownReason::Inconsistent(format!(
+                "unexpected effect kind `{other}`"
+            ))),
+        }
+    }
+
+    fn reconcile(&mut self, _: &Effect, _: &CleanupContext) -> Observed<Reconciled> {
+        Observed::Unknown(UnknownReason::Inconsistent("no reconcile".into()))
+    }
+}
+
+#[test]
+fn settle_rechecks_unresolved_remote_effect_after_later_environment_release_and_clears_attachment()
+{
+    let home = home();
+    let cx = context();
+    let root = StateRoot::effects(&cx, home.path()).unwrap();
+    let mut fake = Fake::new(home.path());
+    let env_fence = active_environment(&cx, &root, &mut fake);
+    let mut holder = begin(&cx, &root, owner(), 1, &mut fake);
+    Attachments::attach(&mut holder, &env_fence, AttachMode::Borrow, Wait::FailFast).unwrap();
+    let env_ticket = holder
+        .intend(EffectSpec {
+            target: holder.fence().clone(),
+            kind: "managed:environment".into(),
+            payload: serde_json::json!({ "label": "dev" }),
+            settlement: Settlement::Release(Value::Null),
+            required: false,
+        })
+        .unwrap();
+    holder.applied(&env_ticket, Value::Bool(true)).unwrap();
+    let remote_ticket = holder
+        .intend(EffectSpec {
+            target: holder.fence().clone(),
+            kind: "managed:exec-group".into(),
+            payload: serde_json::json!({ "label": "admin" }),
+            settlement: Settlement::Release(Value::Null),
+            required: false,
+        })
+        .unwrap();
+    holder.applied(&remote_ticket, Value::Bool(true)).unwrap();
+    holder
+        .finish(WorkloadOutcome::Cancelled {
+            cause: StopCause::Requested,
+            signal: None,
+        })
+        .unwrap();
+
+    let mut adapter = ContainerRemoteAdapter {
+        container_running: true,
+        remote_release_attempts: 0,
+        env_released: false,
+    };
+    let outcome = holder.settle(&cleanup(&cx), &mut adapter).unwrap();
+    assert_eq!(outcome.cleanup(), CleanupOutcome::Complete);
+    assert!(
+        outcome.unresolved().is_empty(),
+        "{:?}",
+        outcome.unresolved()
+    );
+    assert!(adapter.env_released);
+    assert_eq!(adapter.remote_release_attempts, 2);
+
+    let view = reader(&cx, &root);
+    let observed = cx.operation().observe().unwrap();
+    assert!(matches!(
+        Attachments::holders(&observed, &root, &view, &env()),
+        Observed::Verified(ref holders, _) if holders.is_empty()
+    ));
+    let mut transition = begin(&cx, &root, env(), 91, &mut fake);
+    assert!(Attachments::permit(&mut transition).is_ok());
+    transition.settle(&cleanup(&cx), &mut fake).unwrap();
+}
+
+#[test]
+fn settle_keeps_remote_and_attachment_residue_when_container_remains_running() {
+    let home = home();
+    let cx = context();
+    let root = StateRoot::effects(&cx, home.path()).unwrap();
+    let mut fake = Fake::new(home.path());
+    let env_fence = active_environment(&cx, &root, &mut fake);
+    let mut holder = begin(&cx, &root, owner(), 1, &mut fake);
+    Attachments::attach(&mut holder, &env_fence, AttachMode::Borrow, Wait::FailFast).unwrap();
+    let env_ticket = holder
+        .intend(EffectSpec {
+            target: holder.fence().clone(),
+            kind: "managed:environment".into(),
+            payload: serde_json::json!({ "label": "dev" }),
+            settlement: Settlement::Retain,
+            required: false,
+        })
+        .unwrap();
+    holder.applied(&env_ticket, Value::Bool(true)).unwrap();
+    let remote_ticket = holder
+        .intend(EffectSpec {
+            target: holder.fence().clone(),
+            kind: "managed:exec-group".into(),
+            payload: serde_json::json!({ "label": "admin" }),
+            settlement: Settlement::Release(Value::Null),
+            required: false,
+        })
+        .unwrap();
+    holder.applied(&remote_ticket, Value::Bool(true)).unwrap();
+    holder
+        .finish(WorkloadOutcome::Cancelled {
+            cause: StopCause::Requested,
+            signal: None,
+        })
+        .unwrap();
+
+    let mut adapter = ContainerRemoteAdapter {
+        container_running: true,
+        remote_release_attempts: 0,
+        env_released: false,
+    };
+    let outcome = holder.settle(&cleanup(&cx), &mut adapter).unwrap();
+    assert_eq!(outcome.cleanup(), CleanupOutcome::Incomplete);
+    assert!(!adapter.env_released);
+    assert_eq!(adapter.remote_release_attempts, 1);
+    let unresolved = outcome.unresolved();
+    assert!(
+        unresolved
+            .iter()
+            .any(|item| item.contains("managed:exec-group")
+                && item.contains("remote group 4321 of `admin` was not ended")),
+        "{unresolved:?}"
+    );
+    assert!(
+        unresolved
+            .iter()
+            .any(|item| item.contains(attachments::KIND)),
+        "{unresolved:?}"
+    );
+
+    let mut transition = begin(&cx, &root, env(), 91, &mut fake);
+    assert!(Attachments::permit(&mut transition).is_err());
+    transition.settle(&cleanup(&cx), &mut fake).unwrap();
+}
 #[test]
 fn attachments_stalled_permit_excludes_concurrent_attach_and_intent_rechecks() {
     let home = home();
