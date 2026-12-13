@@ -1,0 +1,1 @@
+Listener refusals for a secret in argv now name the rule that classified the withheld key: a key declared `@sensitive` in the env schema, a value containing a declared secret, or an undeclared ambient value of eight bytes or more, which says to declare the key non-sensitive if it is not a credential. The classification and the withholding rule are unchanged.

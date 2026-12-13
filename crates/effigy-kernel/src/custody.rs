@@ -161,6 +161,21 @@ pub enum Terminal {
         capture: bool,
     },
 }
+/// An environment key as a refusal names it: ASCII word characters only, at
+/// most 128 of them, so a diagnostic never echoes an arbitrary key verbatim.
+pub fn diagnostic_key(name: &std::ffi::OsStr) -> String {
+    name.to_string_lossy()
+        .chars()
+        .take(128)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
 #[derive(Clone)]
 pub struct ProcessSpec {
     pub argv: Vec<OsString>,
@@ -194,18 +209,7 @@ impl ProcessSpec {
             }),
             EnvValue::Plain(_) => false,
         }) {
-            let name: String = name
-                .to_string_lossy()
-                .chars()
-                .take(128)
-                .map(|ch| {
-                    if ch.is_ascii_alphanumeric() || ch == '_' {
-                        ch
-                    } else {
-                        '?'
-                    }
-                })
-                .collect();
+            let name = diagnostic_key(name);
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("secret in argv from classified environment key `{name}`; pass the value through environment access")));
         }
         Ok(secrets)

@@ -554,6 +554,12 @@ pub(super) fn stop_generation(
     custody
 }
 
+/// The spawn argv of a host process. The named argv check and the kernel spawn
+/// both read this one vector, so they cannot disagree about what is in argv.
+fn spawn_argv(run: &str) -> Vec<OsString> {
+    ["/bin/sh", "-c", run].map(OsString::from).into()
+}
+
 /// One kernel generation: argv, cwd, complete environment, grace and
 /// terminal. Custody appends parsed, redacted output to the follower path.
 pub(super) fn spawn_generation(
@@ -565,11 +571,17 @@ pub(super) fn spawn_generation(
     listener: Option<&str>,
 ) -> Result<effigy_kernel::custody::OwnedProcess, effigy_kernel::custody::SpawnError> {
     use effigy_kernel::custody::{Custody, Lifetime, ProcessSpec, Terminal};
-    let environment = environment.generation(spec, dependency_env, listener)?;
+    let (environment, provenance) =
+        environment.generation_with_provenance(spec, dependency_env, listener)?;
+    let argv = spawn_argv(&spec.run);
+    // The kernel guard below stays the authority; this names the rule first.
+    if let Some(refusal) =
+        crate::runner::secret_environment::argv_refusal(&environment, &provenance, &argv)
+    {
+        return Err(effigy_kernel::custody::SpawnError::Refused(refusal));
+    }
     let process = ProcessSpec {
-        argv: ["/bin/sh", "-c", spec.run.as_str()]
-            .map(OsString::from)
-            .into(),
+        argv,
         cwd: spec.cwd.clone(),
         env: environment,
         grace: Duration::from_secs(spec.shutdown_grace_secs.max(1)),
@@ -624,13 +636,28 @@ impl HostEnvironment {
         generated: &[(String, String)],
         listener: Option<&str>,
     ) -> Result<BTreeMap<OsString, EnvValue>, SpawnError> {
+        self.generation_with_provenance(spec, generated, listener)
+            .map(|(environment, _)| environment)
+    }
+
+    /// The spawn environment and the rule that classified each of its keys.
+    pub(super) fn generation_with_provenance(
+        &self,
+        spec: &HostProcessRuntimeSpec,
+        generated: &[(String, String)],
+        listener: Option<&str>,
+    ) -> Result<crate::runner::secret_environment::Classified, SpawnError> {
         let environment = child_environment(self.values.clone(), spec, generated, listener);
         let mut literals = spec.env.clone();
         literals.extend(generated.iter().cloned());
-        let mut classified =
-            crate::runner::secret_environment::classify(environment, &literals, &self.schema)?;
+        let (mut classified, provenance) =
+            crate::runner::secret_environment::classify_with_provenance(
+                environment,
+                &literals,
+                &self.schema,
+            )?;
         crate::runner::managed_color::apply(&mut classified, spec.ansi_front);
-        Ok(classified)
+        Ok((classified, provenance))
     }
 }
 
