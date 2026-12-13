@@ -89,19 +89,20 @@ pub(super) fn classify_with_provenance(
     Ok((values, provenance))
 }
 
-/// The spawn argv is `/bin/sh -c <run>`. Names the first secret the run carries
-/// and the rule that classified it. The kernel guard still refuses any secret in
-/// argv; this only adds the reason before spawn, and never includes the value.
+/// Names the first secret that any argument of the spawn argv carries, and the
+/// rule that classified it. Matches the kernel guard's own argument scan, so a
+/// secret that appears only in a shell argument is still named. The kernel guard
+/// still refuses; this only adds the reason before spawn, and never the value.
 pub(super) fn argv_refusal(
     values: &BTreeMap<OsString, EnvValue>,
     provenance: &BTreeMap<OsString, Provenance>,
-    run: &str,
+    argv: &[OsString],
 ) -> Option<String> {
     values.iter().find_map(|(name, value)| {
         let EnvValue::Secret(secret) = value else {
             return None;
         };
-        if !secret.occurs_in(run.as_bytes()) {
+        if !argv.iter().any(|arg| secret.occurs_in(arg.as_bytes())) {
             return None;
         }
         let key = effigy_kernel::custody::diagnostic_key(name);
@@ -384,6 +385,35 @@ mod tests {
         EnvValue::Plain(OsString::from(value))
     }
 
+    /// The spawn argv shape: `/bin/sh -c <run>`.
+    fn shell_argv(run: &str) -> Vec<OsString> {
+        vec![
+            OsString::from("/bin/sh"),
+            OsString::from("-c"),
+            OsString::from(run),
+        ]
+    }
+
+    #[test]
+    fn argv_refusal_names_a_secret_that_only_a_shell_argument_carries() {
+        // The kernel guard scans every argument, so a secret equal to the shell
+        // path or to `-c` is refused too, and the refusal must name its rule.
+        for (key, secret) in [("SHELL_PATH", "/bin/sh"), ("FLAG", "-c")] {
+            let values = BTreeMap::from([(OsString::from(key), plain(secret))]);
+            let schema = BTreeMap::from([(key.to_owned(), true)]);
+            let (classified, provenance) =
+                classify_with_provenance(values, &BTreeMap::new(), &schema).unwrap();
+            let refusal = argv_refusal(&classified, &provenance, &shell_argv("exec sleep 1"))
+                .unwrap_or_else(|| panic!("a shell-argument-only {key} must be named"));
+            assert!(
+                refusal.contains(&format!("classified environment key `{key}`"))
+                    && refusal.contains("declared secret: @sensitive in the env schema"),
+                "{refusal}"
+            );
+            assert!(!refusal.contains(secret), "{refusal}");
+        }
+    }
+
     #[test]
     fn argv_refusal_names_a_declared_secret_without_its_value() {
         let canary = "declared-canary-value";
@@ -392,7 +422,8 @@ mod tests {
         let (classified, provenance) =
             classify_with_provenance(values, &BTreeMap::new(), &schema).unwrap();
         let run = format!("exec tool # {canary}");
-        let refusal = argv_refusal(&classified, &provenance, &run).expect("a declared secret");
+        let refusal =
+            argv_refusal(&classified, &provenance, &shell_argv(&run)).expect("a declared secret");
         assert!(
             refusal.contains("classified environment key `DB_PASSWORD`")
                 && refusal.contains("declared secret: @sensitive in the env schema"),
@@ -412,7 +443,8 @@ mod tests {
         let (classified, provenance) =
             classify_with_provenance(values, &BTreeMap::new(), &BTreeMap::new()).unwrap();
         assert_eq!(provenance[OsStr::new("S")], Provenance::AmbientCandidate);
-        let refusal = argv_refusal(&classified, &provenance, &run).expect("an ambient candidate");
+        let refusal = argv_refusal(&classified, &provenance, &shell_argv(&run))
+            .expect("an ambient candidate");
         assert!(
             refusal.contains("classified environment key `S`")
                 && refusal.contains("undeclared ambient value")
@@ -428,7 +460,7 @@ mod tests {
         let (classified, provenance) =
             classify_with_provenance(values, &BTreeMap::new(), &schema).unwrap();
         assert_eq!(provenance[OsStr::new("S")], Provenance::Plain);
-        assert!(argv_refusal(&classified, &provenance, &run).is_none());
+        assert!(argv_refusal(&classified, &provenance, &shell_argv(&run)).is_none());
     }
 
     #[test]

@@ -554,6 +554,12 @@ pub(super) fn stop_generation(
     custody
 }
 
+/// The spawn argv of a host process. The named argv check and the kernel spawn
+/// both read this one vector, so they cannot disagree about what is in argv.
+fn spawn_argv(run: &str) -> Vec<OsString> {
+    ["/bin/sh", "-c", run].map(OsString::from).into()
+}
+
 /// One kernel generation: argv, cwd, complete environment, grace and
 /// terminal. Custody appends parsed, redacted output to the follower path.
 pub(super) fn spawn_generation(
@@ -567,16 +573,15 @@ pub(super) fn spawn_generation(
     use effigy_kernel::custody::{Custody, Lifetime, ProcessSpec, Terminal};
     let (environment, provenance) =
         environment.generation_with_provenance(spec, dependency_env, listener)?;
+    let argv = spawn_argv(&spec.run);
     // The kernel guard below stays the authority; this names the rule first.
     if let Some(refusal) =
-        crate::runner::secret_environment::argv_refusal(&environment, &provenance, &spec.run)
+        crate::runner::secret_environment::argv_refusal(&environment, &provenance, &argv)
     {
         return Err(effigy_kernel::custody::SpawnError::Refused(refusal));
     }
     let process = ProcessSpec {
-        argv: ["/bin/sh", "-c", spec.run.as_str()]
-            .map(OsString::from)
-            .into(),
+        argv,
         cwd: spec.cwd.clone(),
         env: environment,
         grace: Duration::from_secs(spec.shutdown_grace_secs.max(1)),
