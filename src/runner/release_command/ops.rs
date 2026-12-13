@@ -296,6 +296,11 @@ fn run_release_gates(
 /// Draw each gate as a live step: `running gate cargo test (2/5)` while it
 /// runs, then one line saying whether it passed, how long it took and, when it
 /// failed, that the log is where the detail is.
+///
+/// On a terminal the spinner draws the gate; with piped (non-TTY) text output
+/// the spinner draws nothing, so each gate also emits a plain, flushed
+/// start/finish line on stderr. `--json` stays silent (stdout keeps the
+/// envelope) and managed panes keep their own `Started:`/`Finished:` lines.
 #[derive(Default)]
 struct ReleaseGateSteps {
     running: Option<Step>,
@@ -323,6 +328,9 @@ impl GateObserver for ReleaseGateSteps {
     fn gate_started(&mut self, position: usize, total: usize, gate: &ResolvedGate) {
         self.clear();
         self.running = Some(live_step(gate_progress(position, total, gate)));
+        if gate_plain_start_enabled() {
+            emit_flushed_gate_line(&gate_start_line(position, total, gate));
+        }
     }
 
     fn gate_finished(&mut self, position: usize, total: usize, result: &GateResult) {
@@ -332,7 +340,55 @@ impl GateObserver for ReleaseGateSteps {
             Some(step) => step.fail(&summary),
             None => finish_line(result.passed, &summary),
         }
+        // In silent piped text mode the step above drew nothing, so leave a
+        // plain flushed finish line on stderr: index/total, name, outcome
+        // and elapsed duration. Verbose `Lines` mode already drew the same
+        // summary through the step; TTY, `--json` and managed panes keep
+        // their existing rendering.
+        if gate_plain_finish_enabled() {
+            emit_flushed_gate_line(&summary);
+        }
     }
+}
+
+/// One plain per-gate start line: index/total, gate name and command.
+/// The `[release]` prefix is added by the emitter.
+pub(super) fn gate_start_line(position: usize, total: usize, gate: &ResolvedGate) -> String {
+    format!(
+        "gate {position}/{total} `{}` starting: {}",
+        gate.name, gate.command
+    )
+}
+
+/// A plain per-gate start line is needed whenever the spinner draws nothing
+/// but text output is wanted: piped output with or without `--verbose`.
+/// `--json` stays silent and managed panes keep their own lines.
+fn gate_plain_start_enabled() -> bool {
+    !effigy_ui::steps::json_output()
+        && matches!(
+            effigy_ui::steps::mode(),
+            effigy_ui::steps::StepMode::Silent | effigy_ui::steps::StepMode::Lines
+        )
+}
+
+/// The finish line is only emitted explicitly in silent piped text mode:
+/// verbose `Lines` mode already drew it through the step, and every other
+/// mode draws its own ending.
+fn gate_plain_finish_enabled() -> bool {
+    !effigy_ui::steps::json_output()
+        && matches!(
+            effigy_ui::steps::mode(),
+            effigy_ui::steps::StepMode::Silent
+        )
+}
+
+/// One plain gate progress line on stderr, flushed so a slow gate's start is
+/// visible while the gate still runs. The `[release]` prefix matches the
+/// gate inventory lines.
+fn emit_flushed_gate_line(message: &str) {
+    use std::io::Write;
+    eprintln!("[release] {message}");
+    let _ = std::io::stderr().flush();
 }
 
 /// A gate's live step, for example `running gate cargo test (2/5); waiting for
@@ -370,5 +426,7 @@ pub(super) fn release_gate_summary(position: usize, total: usize, result: &GateR
 }
 
 pub(super) fn emit_release_progress_line(message: &str) {
+    use std::io::Write;
     eprintln!("[release] {message}");
+    let _ = std::io::stderr().flush();
 }
