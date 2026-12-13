@@ -1764,15 +1764,23 @@ effigy container volume list
 effigy container volume list --dormant
 ```
 
-Add `--global` for a machine-wide view across all runtimes:
+Add `--global` to inspect the current Docker endpoint and running Colima
+containerd profiles. The full list includes persistent data, even when the
+owning checkout is gone.
 
 ```sh
 # List all Effigy-managed volumes across repos
 effigy container volume list --global
 
-# Show only orphaned volumes whose owning repo is gone or no longer declares them
+# Show orphan candidates whose owning repo is gone or no longer declares them
 effigy container volume list --global --orphans
 ```
+
+An incomplete inventory shows the volumes it found and names the failed
+profiles and probes. With `--json`, check `result.complete` before treating
+the counts as definitive. `result.failures` contains the backend, profile,
+stage, and error for each failed probe. Volume sizes are optional and can
+be unavailable in a complete inventory.
 
 `volume prune` removes volumes. It requires either `--dormant` for repo-scoped
 cleanup or `--global --orphans` for machine-wide orphan cleanup:
@@ -1790,6 +1798,7 @@ Safety rules:
 - `--orphans` is only valid with `--global`
 - `--dormant` and `--global` are mutually exclusive
 - prune requires confirmation unless `--yes` is passed
+- prune requires complete discovery
 - persistent app data volumes are never included in orphan or dormant cleanup
 
 ## DNS and Gateway

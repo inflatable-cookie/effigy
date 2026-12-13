@@ -341,6 +341,23 @@ pub fn parse_inspect_volume_metadata_list_strict(
     for (index, entry) in entries.iter().enumerate() {
         let parsed_entry = parse_inspect_volume_entry(entry)
             .ok_or_else(|| format!("volume inspect entry {index} is missing a usable Name"))?;
+        if entry.get("Labels").is_some_and(|labels| {
+            !labels.is_null()
+                && !labels
+                    .as_object()
+                    .is_some_and(|labels| labels.values().all(JsonValue::is_string))
+        }) {
+            return Err(format!(
+                "volume inspect returned invalid labels for `{}`",
+                parsed_entry.name
+            ));
+        }
+        if !expected_names.contains(&parsed_entry.name) {
+            return Err(format!(
+                "volume inspect returned unexpected volume `{}`",
+                parsed_entry.name
+            ));
+        }
         metadata.push(parsed_entry);
     }
     for name in expected_names {

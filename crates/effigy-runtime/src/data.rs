@@ -493,8 +493,9 @@ where
 {
     CacheVolumeProgress::run(PROBE_VOLUME_INSPECT, |progress| {
         progress.update(|_| ProgressFrame::new("inspecting managed volumes"));
-        let volumes =
-            collect_global_volume_entries(cwd, orphans_only, &run_runtime_volume_capture)?;
+        let inventory =
+            collect_global_volume_entries(cwd, orphans_only, &run_runtime_volume_capture);
+        let volumes = &inventory.entries;
         progress.update(|_| {
             ProgressFrame::new("inspecting managed volumes")
                 .count(Some((volumes.len() as u64, volumes.len() as u64)))
@@ -504,7 +505,8 @@ where
             volume_list_report(
                 "global runtime volume inventory",
                 orphans_only.then_some("orphans"),
-                &volumes,
+                volumes,
+                &inventory.failures,
             ),
             output_json,
         ))
@@ -525,8 +527,9 @@ where
             ProgressFrame::new(format!("inspecting volumes for `{}`", repo_root.display()))
                 .label("Inspecting volumes")
         });
-        let volumes =
+        let inventory =
             collect_repo_volume_entries(repo_root, orphans_only, &run_runtime_volume_capture)?;
+        let volumes = &inventory.entries;
         progress.update(|_| {
             ProgressFrame::new(format!("inspecting volumes for `{}`", repo_root.display()))
                 .count(Some((volumes.len() as u64, volumes.len() as u64)))
@@ -537,7 +540,8 @@ where
             volume_list_report(
                 &format!("repo volume inventory for {}", repo_root.display()),
                 orphans_only.then_some("dormant"),
-                &volumes,
+                volumes,
+                &inventory.failures,
             ),
             output_json,
         ))
@@ -554,7 +558,8 @@ where
 {
     CacheVolumeProgress::run(PROBE_VOLUME_INSPECT, |progress| {
         progress.update(|_| ProgressFrame::new("inspecting managed volumes"));
-        let volumes = collect_global_volume_entries(cwd, true, &run_runtime_volume_capture)?;
+        let volumes = collect_global_volume_entries(cwd, true, &run_runtime_volume_capture)
+            .into_complete_entries()?;
         let total = volumes.len() as u64;
         progress.update(|_| {
             ProgressFrame::new("removing volumes")
@@ -624,7 +629,8 @@ where
             ProgressFrame::new(format!("inspecting volumes for `{}`", repo_root.display()))
                 .label("Inspecting volumes")
         });
-        let volumes = collect_repo_volume_entries(repo_root, true, &run_runtime_volume_capture)?;
+        let volumes = collect_repo_volume_entries(repo_root, true, &run_runtime_volume_capture)?
+            .into_complete_entries()?;
         let total = volumes.len() as u64;
         progress.update(|_| {
             ProgressFrame::new("removing volumes")

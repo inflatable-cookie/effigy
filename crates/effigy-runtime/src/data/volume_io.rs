@@ -12,6 +12,10 @@ use effigy_containers::{ContainerDataTransferAction, EffectiveContainerPolicy};
 
 use crate::EffigyRuntimeError;
 
+// Colima forwards the arguments as a remote command string with its own
+// length limit. Bound each request independently of the inventory size.
+pub(super) const VOLUME_BATCH_SIZE: usize = 64;
+
 pub(super) fn run_volume_transfer<F>(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
@@ -130,35 +134,64 @@ where
         .filter(|volume| listed_names.contains(&volume.name))
         .map(|volume| volume.name.clone())
         .collect::<Vec<_>>();
-    let runtime = inspect_runtime_volume_metadata_batch(
-        repo_root,
-        &endpoint,
-        &inspect_names,
-        run_runtime_volume_capture,
-    )?;
+    // Data list already knows the declared volumes. The runtime inspection
+    // only enriches their display with optional sizes and mount paths.
+    let runtime = if inspect_names.is_empty() {
+        Vec::new()
+    } else {
+        run_runtime_volume_capture(
+            repo_root,
+            &endpoint,
+            &inspect_volumes_command(&inspect_names),
+        )
+        .map(|output| parse_inspect_volume_metadata_list(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+    };
 
     Ok(merge_runtime_volume_metadata(&volumes, &runtime))
 }
 
-pub(super) fn inspect_runtime_volume_metadata_batch<F>(
+pub(super) fn list_runtime_volume_names<F>(
     cwd: &Path,
     profile: &str,
-    names: &[String],
     run_runtime_volume_capture: &F,
-) -> Result<Vec<RuntimeVolumeMetadata>, EffigyRuntimeError>
+) -> Result<Vec<String>, EffigyRuntimeError>
 where
     F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
 {
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let Ok(output) = run_runtime_volume_capture(cwd, profile, &inspect_volumes_command(names))
-    else {
-        return Ok(Vec::new());
+    let command = DockerCommand {
+        program: "docker".to_owned(),
+        args: ["volume", "ls", "--format", "{{.Name}}"]
+            .map(str::to_owned)
+            .to_vec(),
+        description: "List runtime volume names".to_owned(),
     };
-    Ok(parse_inspect_volume_metadata_list(
-        String::from_utf8_lossy(&output.stdout).as_ref(),
-    ))
+    let output = run_runtime_volume_capture(cwd, profile, &command)?;
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|error| {
+        EffigyRuntimeError::task_invocation(format!(
+            "volume listing returned invalid UTF-8: {error}"
+        ))
+    })?;
+    let mut names = BTreeSet::new();
+    for name in stdout.lines().filter(|line| !line.trim().is_empty()) {
+        let mut bytes = name.bytes();
+        if !bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+            || !bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+        {
+            return Err(EffigyRuntimeError::task_invocation(format!(
+                "volume listing returned an invalid name: `{}`",
+                name.escape_debug()
+            )));
+        }
+        if !names.insert(name) {
+            return Err(EffigyRuntimeError::task_invocation(format!(
+                "volume listing returned duplicate name `{name}`"
+            )));
+        }
+    }
+    Ok(names.into_iter().map(str::to_owned).collect())
 }
 
 /// Complete, unambiguous runtime metadata for named volumes on one endpoint.
@@ -178,11 +211,13 @@ where
         return Ok(Vec::new());
     }
     let output = run_runtime_volume_capture(cwd, profile, &inspect_volumes_command(names))?;
-    let metadata = parse_inspect_volume_metadata_list_strict(
-        String::from_utf8_lossy(&output.stdout).as_ref(),
-        names,
-    )
-    .map_err(EffigyRuntimeError::task_invocation)?;
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|error| {
+        EffigyRuntimeError::task_invocation(format!(
+            "volume inspect returned invalid UTF-8: {error}"
+        ))
+    })?;
+    let metadata = parse_inspect_volume_metadata_list_strict(stdout, names)
+        .map_err(EffigyRuntimeError::task_invocation)?;
     let mut seen = BTreeSet::new();
     for entry in &metadata {
         if !seen.insert(entry.name.as_str()) {

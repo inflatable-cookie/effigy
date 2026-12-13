@@ -485,6 +485,14 @@ inspection or discovery is an error, never absence. Persistent application
 data is never swept as a dormant or orphan cache. Explicit destructive
 operations require confirmation.
 
+Global volume inventory uses the observed Docker endpoint and running Colima
+containerd profiles. It lists names, then inspects labels in bounded batches
+because Colima forwards arguments through a VM command string. The v1 report
+marks incomplete discovery with `complete: false` and per-profile `failures`
+while keeping rows from successful batches. Volume prune requires a complete
+inventory. Persistent volumes are visible in the full list and excluded from
+orphan and dormant classification.
+
 ```sh
 effigy container cache list --global
 effigy container cache prune --global --yes

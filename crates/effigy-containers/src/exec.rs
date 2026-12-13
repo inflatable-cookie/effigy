@@ -82,8 +82,8 @@ pub use implementation::{
     run_docker_capture, set_restart_policy, shared_project_containers, shared_render_identity,
     shutdown_container, verify_owned_running_compose_identities, verify_owned_running_compose_rows,
     verify_shared_render_container, ContainerExecError, OwnershipContext,
-    RunningComposeContainerInventory, RuntimeInventoryFailure, SharedProjectContainer,
-    VerifiedComposeContainer,
+    RunningComposeContainerInventory, RuntimeInventoryFailure, RuntimeInventoryProfile,
+    SharedProjectContainer, VerifiedComposeContainer,
 };
 pub use managed_stop::{end_owned_container_process_group, verify_owned_stack_for_shutdown};
 pub use mounts::ensure_isolated_mount_host_points;

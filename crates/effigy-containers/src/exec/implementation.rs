@@ -168,6 +168,15 @@ pub struct RuntimeInventoryFailure {
 pub struct RunningComposeContainerInventory {
     pub rows: Vec<RunningComposeContainerProfiled>,
     pub failures: Vec<RuntimeInventoryFailure>,
+    /// Participating Docker endpoint and running Colima profiles, including
+    /// those with no containers or whose container listing failed.
+    pub profiles: Vec<RuntimeInventoryProfile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeInventoryProfile {
+    Docker,
+    Colima(String),
 }
 
 impl RunningComposeContainerInventory {
