@@ -319,18 +319,20 @@ impl WorkloadLiveness {
     }
 
     /// Returns a diagnostic detail when the workload(s) responsible for `route`
-    /// have exited before it answered:
-    /// - When `route.owner_workloads` is populated from manifest metadata, fails
-    ///   fast once all listed owning workloads have exited (preserving
-    ///   legitimate non-owner one-shot sibling exits).
-    /// - When `route.owner_workloads` is empty (ordinary multi-workload manifest
-    ///   without optional ownership metadata), fails fast if any relevant
-    ///   container workload exits before the route answers so a serving process
-    ///   exiting `0` never stalls until the cold-build ceiling.
+    /// have exited before it answered (per planner ruling):
+    /// - When `route.owner_workloads` is populated from manifest metadata
+    ///   (`PORT`, `[[deploy.model.services]]`, distinct `service`, or a single
+    ///   container workload), fails fast once all listed owning workloads have
+    ///   exited (preserving legitimate non-owner one-shot sibling exits).
+    /// - When `route.owner_workloads` is empty (no-metadata multi-workload
+    ///   manifest), preserves clean `exit 0` siblings while another relevant
+    ///   workload remains alive, failing fast once all relevant workloads have
+    ///   exited (non-zero exits still fail fast unconditionally via
+    ///   `failed_exit`).
     fn exited_owner_detail(&self, route: &RouteCheck) -> Option<String> {
         let relevant = self.relevant_workloads_for(route);
-        if !route.owner_workloads.is_empty() {
-            if !relevant.is_empty() && relevant.iter().all(|workload| !workload.alive) {
+        if !relevant.is_empty() && relevant.iter().all(|workload| !workload.alive) {
+            if !route.owner_workloads.is_empty() {
                 if relevant.len() == 1 {
                     return Some(format!(
                         "owning workload `{}` exited before it answered",
@@ -339,14 +341,7 @@ impl WorkloadLiveness {
                 }
                 return Some("all owning workloads exited before it answered".to_owned());
             }
-            return None;
-        }
-        if let Some(exited) = relevant.iter().find(|workload| !workload.alive) {
-            let code = exited.exit.unwrap_or(0);
-            return Some(format!(
-                "workload `{}` exited with code {code} before it answered",
-                exited.name
-            ));
+            return Some("all managed workloads exited before it answered".to_owned());
         }
         if self.total() > 0 && self.alive() == 0 {
             return Some("all managed workloads exited before it answered".to_owned());
@@ -1982,30 +1977,37 @@ mod tests {
             |_, _| Ok(ProbeOutcome::Unreachable("answered 502".to_owned())),
         );
         let start = Instant::now();
-        // In an ordinary multi-workload manifest without optional ownership metadata,
-        // a serving workload exiting 0 before the route answers fails fast immediately
-        // even while a sibling workload stays alive and logging.
-        let initial = WorkloadLiveness {
+        // In a no-metadata multi-workload manifest (empty `owner_workloads`),
+        // a legitimate one-shot sibling exiting 0 while the compiling owner
+        // remains alive is preserved; once all relevant workloads exit before
+        // the route answers, health_wait fails fast immediately.
+        let one_still_alive = WorkloadLiveness {
             workloads: vec![
-                live_workload("api", true, start),
-                live_workload("web", true, start),
+                exited_workload("migrate", true, 0, start),
+                live_workload("api", true, start + Duration::from_secs(90)),
             ],
         };
-        assert!(matches!(health.poll_at(start, &initial), Health::Pending));
+        assert!(matches!(
+            health.poll_at(start, &one_still_alive),
+            Health::Pending
+        ));
+        assert!(matches!(
+            health.poll_at(start + Duration::from_secs(90), &one_still_alive),
+            Health::Pending
+        ));
 
-        let serving_exited_zero = WorkloadLiveness {
+        let all_exited = WorkloadLiveness {
             workloads: vec![
-                exited_workload("api", true, 0, start),
-                live_workload("web", true, start + Duration::from_secs(2)),
+                exited_workload("migrate", true, 0, start),
+                exited_workload("api", true, 0, start + Duration::from_secs(90)),
             ],
         };
-        let Health::Failed(reason) =
-            health.poll_at(start + Duration::from_secs(2), &serving_exited_zero)
+        let Health::Failed(reason) = health.poll_at(start + Duration::from_secs(91), &all_exited)
         else {
-            panic!("serving workload exiting 0 in ordinary multi-workload manifest must fail fast");
+            panic!("all relevant workloads exiting before route answers must fail fast");
         };
         assert!(
-            reason.contains("workload `api` exited with code 0 before it answered"),
+            reason.contains("all managed workloads exited before it answered"),
             "{reason}"
         );
         assert!(reason.contains("answered 502"), "{reason}");
