@@ -130,6 +130,15 @@ fn strip_comments_into(
     in_block: &mut bool,
     out: &mut String,
 ) {
+    // Fast path: outside a block comment, a line with no comment marker at
+    // all has nothing to strip. Masking only turns characters into spaces, so
+    // it cannot create a marker either, and the line copies through unchanged
+    // without allocating a masked copy.
+    if !*in_block && !has_comment_marker(raw_line, syntax) {
+        out.push_str(raw_line);
+        return;
+    }
+
     // Masking keeps byte offsets aligned with `raw_line`, so comment markers
     // inside string literals are invisible here while the original characters
     // (literal contents included) are copied through.
@@ -166,6 +175,13 @@ fn strip_comments_into(
         out.push(character);
         index += character.len_utf8();
     }
+}
+
+fn has_comment_marker(line: &str, syntax: CommentSyntax) -> bool {
+    syntax.line.is_some_and(|prefix| line.contains(prefix))
+        || syntax
+            .block
+            .is_some_and(|(block_start, _)| line.contains(block_start))
 }
 
 fn next_char_len(text: &str) -> usize {

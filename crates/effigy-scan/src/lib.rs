@@ -27,8 +27,8 @@ mod tests;
 pub use error::ScanError;
 
 pub use execution::{
-    run_doctor_scan_inventory, run_duplicate_block_scan_workspace, run_god_file_scan_workspace,
-    run_workspace_scan, walk_text_scan_files, DoctorScanInventoryOptions,
+    analyze_text_scan_files, run_doctor_scan_inventory, run_duplicate_block_scan_workspace,
+    run_god_file_scan_workspace, run_workspace_scan, DoctorScanInventoryOptions,
     DoctorScanInventoryResult, ScanWorkspaceCounts,
 };
 

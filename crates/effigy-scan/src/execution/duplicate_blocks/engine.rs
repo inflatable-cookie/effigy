@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use super::*;
@@ -32,27 +32,34 @@ pub(crate) fn detect_duplicate_blocks_bounded(
     deadline: Option<Instant>,
 ) -> Result<Vec<DuplicateBlockFinding>, ScanError> {
     let seed_lines = options.thresholds.warn;
-    let mut seed_map = BTreeMap::<u64, Vec<DuplicateSeed>>::new();
+    // One `(fingerprint, file_index, start)` entry per window. Sorting the flat
+    // list groups equal fingerprints in ascending order, with each group's
+    // seeds already in file and start order, so no map entry or per-group
+    // allocation is needed for the windows that never repeat.
+    let mut seeds = Vec::<(u64, usize, usize)>::with_capacity(
+        files.iter().map(|file| file.windows.len()).sum(),
+    );
     for (file_index, file) in files.iter().enumerate() {
         ensure_deadline(deadline)?;
-        if file.lines.len() < seed_lines {
-            continue;
-        }
-        for (start, fingerprint) in seed_fingerprints(&file.lines, seed_lines) {
-            seed_map
-                .entry(fingerprint)
-                .or_default()
-                .push(DuplicateSeed { file_index, start });
-        }
+        seeds.extend(
+            file.windows
+                .iter()
+                .map(|&(fingerprint, start)| (fingerprint, file_index, start)),
+        );
     }
+    seeds.sort_unstable();
 
     let mut findings = Vec::<DuplicateBlockFinding>::new();
     let mut seen = BTreeSet::<String>::new();
-    for seeds in seed_map.into_values() {
+    for group in seeds.chunk_by(|left, right| left.0 == right.0) {
         ensure_deadline(deadline)?;
-        if seeds.len() < options.thresholds.min_occurrences {
+        if group.len() < options.thresholds.min_occurrences {
             continue;
         }
+        let seeds = group
+            .iter()
+            .map(|&(_, file_index, start)| DuplicateSeed { file_index, start })
+            .collect::<Vec<_>>();
         let distinct_files = seeds
             .iter()
             .map(|seed| seed.file_index)
@@ -89,18 +96,18 @@ pub(crate) fn detect_duplicate_blocks_bounded(
     Ok(findings)
 }
 
-/// Rolling fingerprints for every `seed_lines`-long window in a file. Each line
-/// is hashed once, so a window costs one subtraction and one multiply instead of
-/// re-hashing its whole text.
-fn seed_fingerprints(lines: &[NormalizedCodeLine], seed_lines: usize) -> Vec<(usize, u64)> {
+/// Rolling fingerprint and start line for every `seed_lines`-long window in a
+/// file. Each line is hashed once, so a window costs one subtraction and one
+/// multiply instead of re-hashing its whole text.
+fn window_fingerprints(lines: &[NormalizedCodeLine], seed_lines: usize) -> Vec<(u64, usize)> {
+    if lines.len() < seed_lines {
+        return Vec::new();
+    }
     let line_hashes = lines
         .iter()
         .map(|line| hash_line(&line.text))
         .collect::<Vec<u64>>();
-    let mut fingerprints = Vec::with_capacity(lines.len().saturating_sub(seed_lines) + 1);
-    if lines.len() < seed_lines {
-        return fingerprints;
-    }
+    let mut fingerprints = Vec::with_capacity(lines.len() - seed_lines + 1);
     let mut leading_power = 1u64;
     for _ in 0..seed_lines.saturating_sub(1) {
         leading_power = leading_power.wrapping_mul(WINDOW_HASH_BASE);
@@ -109,14 +116,14 @@ fn seed_fingerprints(lines: &[NormalizedCodeLine], seed_lines: usize) -> Vec<(us
     for hash in line_hashes.iter().take(seed_lines) {
         window = window.wrapping_mul(WINDOW_HASH_BASE).wrapping_add(*hash);
     }
-    fingerprints.push((0usize, window));
+    fingerprints.push((window, 0));
     for start in 1..=lines.len() - seed_lines {
         let outgoing = line_hashes[start - 1].wrapping_mul(leading_power);
         window = window.wrapping_sub(outgoing);
         window = window
             .wrapping_mul(WINDOW_HASH_BASE)
             .wrapping_add(line_hashes[start + seed_lines - 1]);
-        fingerprints.push((start, window));
+        fingerprints.push((window, start));
     }
     fingerprints
 }
@@ -333,6 +340,20 @@ where
 pub(crate) struct DuplicateBlockFile {
     pub(crate) path: String,
     pub(crate) lines: Vec<NormalizedCodeLine>,
+    /// Window fingerprints for `seed_lines`, computed when the file is built so
+    /// the hashing runs on the scan workers instead of the merge thread.
+    windows: Vec<(u64, usize)>,
+}
+
+impl DuplicateBlockFile {
+    pub(crate) fn new(path: String, lines: Vec<NormalizedCodeLine>, seed_lines: usize) -> Self {
+        let windows = window_fingerprints(&lines, seed_lines);
+        Self {
+            path,
+            lines,
+            windows,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

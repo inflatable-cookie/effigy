@@ -1,0 +1,1 @@
+`effigy scan god-files` and `effigy scan duplicate-blocks` walk and analyze files in parallel and find duplicate windows with a single sorted pass, so both run several times faster on large repositories. Findings, counts and JSON output are unchanged.

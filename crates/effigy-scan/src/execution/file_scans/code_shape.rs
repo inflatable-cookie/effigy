@@ -8,7 +8,7 @@ use super::super::super::support::{
     should_skip_path,
 };
 use super::super::{
-    run_workspace_scan, walk_text_scan_files, ScanError, ScanWorkspaceCounts, WorkspaceScan,
+    analyze_text_scan_files, run_workspace_scan, ScanError, ScanWorkspaceCounts, WorkspaceScan,
 };
 
 pub fn run_god_file_scan_workspace(
@@ -43,6 +43,12 @@ pub fn run_god_file_scan_workspace(
     )
 }
 
+/// Per-file outcome computed on the scan workers; folded in path order.
+enum GodFileProbe {
+    Generated,
+    Measured(Option<GodFileFinding>),
+}
+
 fn run_god_file_scan_single(
     root: &Path,
     skipped_roots: &[PathBuf],
@@ -52,32 +58,36 @@ fn run_god_file_scan_single(
     let mut findings = Vec::<GodFileFinding>::new();
     let mut scanned_files = 0usize;
     let mut skipped_generated = 0usize;
-    walk_text_scan_files(
+    analyze_text_scan_files(
         root,
         skipped_roots,
         options.respect_gitignore,
         &options.include,
         &options.exclude,
         should_skip_path,
-        |_path, rel, rel_str, contents| {
+        |rel, rel_str, contents| {
             if is_generated_artifact(rel, &contents) {
-                skipped_generated += 1;
-                return Ok(());
+                return Ok(GodFileProbe::Generated);
             }
 
             let code_lines = count_code_lines(rel, &contents);
-            scanned_files += 1;
             let thresholds = options.thresholds_for(rel);
-            if let Some(severity) = classify_severity(code_lines, &thresholds) {
-                findings.push(GodFileFinding {
+            let finding =
+                classify_severity(code_lines, &thresholds).map(|severity| GodFileFinding {
                     path: rel_str.to_owned(),
                     code_lines,
                     total_lines: contents.lines().count(),
                     severity,
                     language: god_file_language(rel),
                 });
+            Ok(GodFileProbe::Measured(finding))
+        },
+        |probe| match probe {
+            GodFileProbe::Generated => skipped_generated += 1,
+            GodFileProbe::Measured(finding) => {
+                scanned_files += 1;
+                findings.extend(finding);
             }
-            Ok(())
         },
     )?;
 

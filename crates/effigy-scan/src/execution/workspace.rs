@@ -1,7 +1,17 @@
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
-use super::super::support::{walk_scan_files, workspace_scan_roots};
+use super::super::support::{collect_scan_candidates, workspace_scan_roots, ScanCandidate};
 use super::ScanError;
+
+/// Upper bound on scan worker threads. Scans share the machine with builds,
+/// so the pool stays well below the core count of large hosts.
+const MAX_SCAN_WORKERS: usize = 16;
+
+/// Each worker needs at least this many files to pay for its thread.
+const MIN_FILES_PER_WORKER: usize = 64;
 
 pub fn run_workspace_scan<
     TStats,
@@ -61,40 +71,110 @@ pub struct WorkspaceScan<'a, TStats> {
     pub stats: TStats,
 }
 
-pub fn walk_text_scan_files<ShouldSkip, Visit>(
+/// Reads and analyzes every text file under `root` in parallel, then folds the
+/// per-file results in relative-path order.
+///
+/// `analyze` receives the relative path, its validated text form and the file
+/// contents. Unreadable files are typed read failures and non-UTF-8 contents
+/// are typed refusals. When several files fail, the first failure in
+/// relative-path order is returned, whichever worker hit it first.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_text_scan_files<T, ShouldSkip, Analyze, Fold>(
     root: &Path,
     skipped_roots: &[PathBuf],
     respect_gitignore: bool,
     include_patterns: &[String],
     exclude_patterns: &[String],
     should_skip: ShouldSkip,
-    mut visit: Visit,
+    analyze: Analyze,
+    mut fold: Fold,
 ) -> Result<(), ScanError>
 where
-    ShouldSkip: Fn(&Path, &str, Option<&globset::GlobSet>, Option<&globset::GlobSet>) -> bool,
-    Visit: FnMut(&Path, &Path, &str, String) -> Result<(), ScanError>,
+    T: Send,
+    ShouldSkip:
+        Fn(&Path, &str, Option<&globset::GlobSet>, Option<&globset::GlobSet>) -> bool + Sync,
+    Analyze: Fn(&Path, &str, String) -> Result<T, ScanError> + Sync,
+    Fold: FnMut(T),
 {
-    walk_scan_files(
+    let candidates = collect_scan_candidates(
         root,
         skipped_roots,
         respect_gitignore,
         include_patterns,
         exclude_patterns,
         should_skip,
-        |path, rel, rel_str| {
-            // Text scans need text: unreadable files are typed read
-            // failures and non-UTF-8 bytes are typed content refusals,
-            // never a generic invocation string.
-            let contents = std::fs::read_to_string(path).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::InvalidData {
-                    ScanError::non_utf8_contents(path)
-                } else {
-                    ScanError::read_failed(path.display(), error)
-                }
-            })?;
-            visit(path, rel, rel_str, contents)
-        },
-    )
+    )?;
+    let analyzed = map_candidates_in_parallel(&candidates, |candidate| {
+        // Text scans need text: unreadable files are typed read failures and
+        // non-UTF-8 bytes are typed content refusals, never a generic
+        // invocation string.
+        let contents = std::fs::read_to_string(&candidate.path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                ScanError::non_utf8_contents(&candidate.path)
+            } else {
+                ScanError::read_failed(candidate.path.display(), error)
+            }
+        })?;
+        analyze(candidate.rel.as_path(), &candidate.rel_str, contents)
+    });
+    for result in analyzed {
+        fold(result?);
+    }
+    Ok(())
+}
+
+/// Applies `map` to every candidate on a small pool of scoped threads. The
+/// results come back in candidate order regardless of scheduling.
+fn map_candidates_in_parallel<T, Map>(
+    candidates: &[ScanCandidate],
+    map: Map,
+) -> Vec<Result<T, ScanError>>
+where
+    T: Send,
+    Map: Fn(&ScanCandidate) -> Result<T, ScanError> + Sync,
+{
+    let workers = scan_worker_count(candidates.len());
+    if workers <= 1 {
+        return candidates.iter().map(&map).collect();
+    }
+
+    let next = AtomicUsize::new(0);
+    let mut indexed = thread::scope(|scope| {
+        let handles = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(candidate) = candidates.get(index) else {
+                            break;
+                        };
+                        local.push((index, map(candidate)));
+                    }
+                    local
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let mut indexed = Vec::with_capacity(candidates.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(local) => indexed.extend(local),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        indexed
+    });
+    indexed.sort_unstable_by_key(|(index, _)| *index);
+    indexed.into_iter().map(|(_, result)| result).collect()
+}
+
+fn scan_worker_count(file_count: usize) -> usize {
+    let available = thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    available
+        .min(MAX_SCAN_WORKERS)
+        .min(file_count / MIN_FILES_PER_WORKER)
+        .max(1)
 }
 
 #[derive(Default)]
@@ -109,17 +189,15 @@ mod tests {
 
     fn collect(root: &std::path::Path) -> Result<Vec<String>, ScanError> {
         let mut seen = Vec::new();
-        walk_text_scan_files(
+        analyze_text_scan_files(
             root,
             &[],
             false,
             &[],
             &[],
             |_, _, _, _| false,
-            |_, _, rel_str, _| {
-                seen.push(rel_str.to_owned());
-                Ok(())
-            },
+            |_, rel_str, _| Ok(rel_str.to_owned()),
+            |rel_str| seen.push(rel_str),
         )?;
         Ok(seen)
     }
@@ -135,6 +213,50 @@ mod tests {
             matches!(error, ScanError::NonUtf8Contents { .. }),
             "got: {error}"
         );
+    }
+
+    #[test]
+    fn parallel_scan_visits_every_file_in_path_order() {
+        // Enough files to take the threaded path; results must still fold in
+        // sorted relative-path order.
+        let temp = tempfile::tempdir().expect("tempdir");
+        for index in (0..200).rev() {
+            std::fs::write(
+                temp.path().join(format!("file_{index:03}.rs")),
+                "fn f() {}\n",
+            )
+            .expect("write");
+        }
+        let seen = collect(temp.path()).expect("walk");
+        let mut expected = (0..200)
+            .map(|index| format!("file_{index:03}.rs"))
+            .collect::<Vec<_>>();
+        expected.sort();
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn parallel_scan_reports_the_first_bad_file_in_path_order() {
+        // Two files fail. Whichever worker reaches them first, the error must
+        // name the one that sorts first, every time.
+        let temp = tempfile::tempdir().expect("tempdir");
+        for index in 0..200 {
+            let contents: &[u8] = if index == 17 || index == 150 {
+                &[0xff, 0xfe]
+            } else {
+                b"fn f() {}\n"
+            };
+            std::fs::write(temp.path().join(format!("file_{index:03}.rs")), contents)
+                .expect("write");
+        }
+        for _ in 0..5 {
+            let error = collect(temp.path()).expect_err("non-UTF-8 contents must fail");
+            assert!(
+                matches!(error, ScanError::NonUtf8Contents { .. }),
+                "got: {error}"
+            );
+            assert!(error.to_string().contains("file_017.rs"), "got: {error}");
+        }
     }
 
     #[cfg(unix)]

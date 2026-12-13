@@ -10,7 +10,7 @@ use super::super::support::{
     trim_snippet, NormalizedCodeLine,
 };
 use super::{
-    run_workspace_scan, walk_text_scan_files, ScanError, ScanWorkspaceCounts, WorkspaceScan,
+    analyze_text_scan_files, run_workspace_scan, ScanError, ScanWorkspaceCounts, WorkspaceScan,
 };
 
 pub(super) mod engine;
@@ -53,6 +53,12 @@ pub fn run_duplicate_block_scan_workspace(
     )
 }
 
+/// Per-file outcome computed on the scan workers; folded in path order.
+enum DuplicateProbe {
+    Generated,
+    Measured(Option<DuplicateBlockFile>),
+}
+
 fn run_duplicate_block_scan_single(
     root: &Path,
     skipped_roots: &[PathBuf],
@@ -62,27 +68,30 @@ fn run_duplicate_block_scan_single(
     let mut scanned_files = 0usize;
     let mut file_blocks = Vec::<DuplicateBlockFile>::new();
 
-    walk_text_scan_files(
+    analyze_text_scan_files(
         root,
         skipped_roots,
         options.respect_gitignore,
         &options.include,
         &options.exclude,
         should_skip_path,
-        |_path, rel, rel_str, contents| {
+        |rel, rel_str, contents| {
             if is_generated_artifact(rel, &contents) {
-                return Ok(());
+                return Ok(DuplicateProbe::Generated);
             }
 
             let lines = normalized_code_lines(rel, &contents);
-            scanned_files += 1;
-            if lines.len() >= options.thresholds.warn {
-                file_blocks.push(DuplicateBlockFile {
-                    path: rel_str.to_owned(),
-                    lines,
-                });
+            let block_file = (lines.len() >= options.thresholds.warn).then(|| {
+                DuplicateBlockFile::new(rel_str.to_owned(), lines, options.thresholds.warn)
+            });
+            Ok(DuplicateProbe::Measured(block_file))
+        },
+        |probe| match probe {
+            DuplicateProbe::Generated => {}
+            DuplicateProbe::Measured(block_file) => {
+                scanned_files += 1;
+                file_blocks.extend(block_file);
             }
-            Ok(())
         },
     )?;
 
