@@ -454,6 +454,21 @@ failing later at bind time. Managed run sockets in a deep home are bound relativ
 to a verified directory on macOS and Linux; other platforms still require the
 short absolute layout.
 
+The vault-validation wrapper (`tests/scripts/vault-validation.sh`) follows
+the same budget from the shell side. Its root becomes `HOME` and `TMPDIR`, so
+a fixture home inside it owes the same 84-byte root cap: a minimal home plus
+`/control.sock` must fit the 103-byte socket budget. The wrapper therefore
+creates its root with the minimal `e.XXXXXX` template, the shell form of the
+minimal `e` prefix above, inside the run's `TMPDIR`, never outside it. A
+descriptive template name spent that budget on the name alone under a long
+managed root and every short-home fixture in `test:secrets:callers` was
+refused at creation (effigy#1329). `tests/scripts/vault-validation-tests.sh`
+is the regression: it pads the managed root to 75 bytes, and again at the
+74-byte boundary where no padding component fits, runs the real wrapper, and
+proves an actual `control.sock` bind inside a minimal home, isolation,
+`OXIDE_POOL` pass-through, and cleanup on success and failure. It runs as the
+first step of `test:secrets:callers`.
+
 The recovery fixtures (`builder_fixture`) follow that same root, with
 `EFFIGY_RECOVERY_FIXTURE_PARENT` for a confined worker. They used to fall back
 to `HOME`, which is unmanaged scratch: a lost volume left one under `/Users/tom`
