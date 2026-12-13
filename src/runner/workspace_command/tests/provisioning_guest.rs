@@ -157,25 +157,53 @@ esac
     std::fs::set_permissions(&backend, std::fs::Permissions::from_mode(0o755)).unwrap();
     let trace = repo.join("calls");
     let _env = EnvGuard::set_many(&[
-        ("PATH", Some(format!("{}:{}", repo.display(), std::env::var("PATH").unwrap()))),
+        (
+            "PATH",
+            Some(format!(
+                "{}:{}",
+                repo.display(),
+                std::env::var("PATH").unwrap()
+            )),
+        ),
         ("EFFIGY_COMPOSE_BACKEND", Some("colima".to_owned())),
         ("PUBLICATION_TARGET", Some(HOST_CONTAINER_ID.to_owned())),
         ("PUBLICATION_BOOT", Some(container_identity().vm_boot_id)),
         ("PUBLICATION_TRACE", Some(trace.display().to_string())),
-        ("PUBLICATION_STATE", Some(repo.join("installed").display().to_string())),
+        (
+            "PUBLICATION_STATE",
+            Some(repo.join("installed").display().to_string()),
+        ),
     ]);
     let policy = policy(&repo, true);
     let mut guest = ComposeWorkspaceGuest::test_target(&repo, &policy, HOST_CONTAINER_ID);
     let artifact = artifact(&repo, "pinned fixture executable");
-    let cold = prepare(&repo, &mut guest, &artifact, Some(operator_workspace()), container_identity())
-        .unwrap();
+    let cold = prepare(
+        &repo,
+        &mut guest,
+        &artifact,
+        Some(operator_workspace()),
+        container_identity(),
+    )
+    .unwrap();
     assert_eq!(cold.context_generation, 1);
-    assert_eq!(std::fs::read_to_string(&trace).unwrap(), "inspect\ncopy\ncommit\n");
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap(),
+        "inspect\ncopy\ncommit\n"
+    );
     std::fs::write(&trace, "").unwrap();
-    let warm = prepare(&repo, &mut guest, &artifact, Some(operator_workspace()), container_identity())
-        .unwrap();
+    let warm = prepare(
+        &repo,
+        &mut guest,
+        &artifact,
+        Some(operator_workspace()),
+        container_identity(),
+    )
+    .unwrap();
     assert_eq!(warm.context_generation, 2);
-    assert_eq!(std::fs::read_to_string(&trace).unwrap(), "inspect\ncommit\n");
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap(),
+        "inspect\ncommit\n"
+    );
     std::fs::remove_dir_all(&repo).unwrap();
 }
 
