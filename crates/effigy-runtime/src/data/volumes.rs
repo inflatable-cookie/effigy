@@ -505,6 +505,46 @@ fn should_skip_legacy_noise_volume(
     volume_name.starts_with("efi-iso-") && service.is_none() && persist.is_none()
 }
 
+pub(super) fn verify_repo_prune_volume<F>(
+    repo_root: &Path,
+    volume: &ContainerVolumeGlobalEntry,
+    capture: &F,
+) -> Result<bool, EffigyRuntimeError>
+where
+    F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
+{
+    use super::volume_io::inspect_runtime_volume_metadata_batch_strict;
+    use effigy_containers::verify_volume_checkout_labels;
+
+    // Inventory can infer ownership from a project name. Only the volume's
+    // own checkout labels on the endpoint being pruned can authorize removal.
+    let metadata = inspect_runtime_volume_metadata_batch_strict(
+        repo_root,
+        &volume.profile,
+        std::slice::from_ref(&volume.name),
+        capture,
+    )?;
+    let [metadata] = metadata.as_slice() else {
+        return Err(EffigyRuntimeError::task_invocation(format!(
+            "volume inspect returned unexpected entries for `{}`",
+            volume.name
+        )));
+    };
+    if !volume_has_effigy_ownership_signal(metadata)
+        || metadata
+            .labels
+            .get(LABEL_PERSIST)
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    {
+        return Ok(false);
+    }
+
+    Ok(
+        verify_volume_checkout_labels(&volume.name, repo_root, &metadata.labels, false)
+            .unwrap_or(false),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeclaredRepoVolumes {
     repo_root: String,
