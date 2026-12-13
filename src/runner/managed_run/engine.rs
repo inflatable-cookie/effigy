@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use effigy_containers::fs_relay::detect::Invocation;
 use effigy_containers::fs_relay::host::FsRelaySession;
 use effigy_core::managed_waits::{
-    should_publish, EntryPhase, EntryState, EntryWaits, SessionOrder, WaitOn,
+    EntryPhase, EntryState, EntryWaits, SessionOrder, WaitOn, should_publish,
 };
 use effigy_kernel::ctx::{OpenReason, StopCause};
 use effigy_kernel::custody::{
@@ -30,12 +30,14 @@ use effigy_kernel::outcome::{CleanupOutcome, WorkloadOutcome};
 use effigy_kernel::run::{EffectSpec, RequestAction, RunError, Settlement};
 use effigy_kernel::supervise::{EngineSession, OwnerWatch};
 
-use super::environment::{self, EnvironmentPlan, Health, NotReady, RouteHealth, WorkloadLiveness};
+use super::environment::{
+    self, EnvironmentPlan, Health, NotReady, RouteHealth, WorkloadActivity, WorkloadLiveness,
+};
 use super::settlement::{self, Binding, ExecGroupEffect};
 use super::wire::{self, ClientFrame, EngineEvent, Payload};
 use crate::runner::error::RunnerError;
 use crate::runner::fs_relay::RelayInvocation;
-use crate::runner::host_process::{attributed_environment_failure, HostWaitGraph};
+use crate::runner::host_process::{HostWaitGraph, attributed_environment_failure};
 use crate::runner::managed_wait::{WaitLedger, WaitPublisher};
 use crate::runner::task_engine::{self, EnvOverride, TaskRun, TaskRunRequest, TaskTarget};
 
@@ -1131,28 +1133,18 @@ impl Owner {
     }
 
     fn workload_liveness(&self) -> WorkloadLiveness {
-        let total = self.workloads.len();
-        let alive = self
-            .workloads
-            .iter()
-            .filter(|workload| workload.process.is_some())
-            .count();
-        let failed_exit = self.workloads.iter().find_map(|workload| {
-            workload
-                .exit
-                .filter(|code| *code != 0)
-                .map(|code| (workload.spec.name.clone(), code))
-        });
-        let last_activity = self
-            .workloads
-            .iter()
-            .filter_map(|workload| workload.last_activity)
-            .max();
         WorkloadLiveness {
-            total,
-            alive,
-            failed_exit,
-            last_activity,
+            workloads: self
+                .workloads
+                .iter()
+                .map(|workload| WorkloadActivity {
+                    name: workload.spec.name.clone(),
+                    alive: workload.process.is_some(),
+                    exit: workload.exit,
+                    exec: workload.spec.exec_group.is_some(),
+                    last_activity: workload.last_activity,
+                })
+                .collect(),
         }
     }
 
@@ -1452,7 +1444,7 @@ fn bounded_plain_tail(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{start_failure_end, workload_start_command, End, SpawnError};
+    use super::{End, SpawnError, start_failure_end, workload_start_command};
     use effigy_kernel::ctx::StopCause;
 
     /// A malformed mailbox must stop a blocked phase, while preserving the

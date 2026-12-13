@@ -221,17 +221,135 @@ fn proven_up_stop_exit(observed: &Observed<effigy_kernel::custody::Exit>) -> Res
     }
 }
 
+/// Live snapshot of one managed workload in the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::runner) struct WorkloadActivity {
+    pub(in crate::runner) name: String,
+    pub(in crate::runner) alive: bool,
+    pub(in crate::runner) exit: Option<i32>,
+    /// `true` for container exec workloads; `false` for host workloads.
+    pub(in crate::runner) exec: bool,
+    /// Most recent instant this workload started or produced output.
+    pub(in crate::runner) last_activity: Option<Instant>,
+}
+
 /// Live snapshot of the managed workloads serving `health_wait` routes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::runner) struct WorkloadLiveness {
-    /// Total number of managed workloads in the run.
-    pub(in crate::runner) total: usize,
-    /// Number of managed workloads currently alive.
-    pub(in crate::runner) alive: usize,
-    /// First workload that exited non-zero, if any (`(name, exit_code)`).
-    pub(in crate::runner) failed_exit: Option<(String, i32)>,
-    /// Most recent instant any managed workload started or produced output.
-    pub(in crate::runner) last_activity: Option<Instant>,
+    pub(in crate::runner) workloads: Vec<WorkloadActivity>,
+}
+
+impl WorkloadLiveness {
+    fn total(&self) -> usize {
+        self.workloads.len()
+    }
+
+    fn alive(&self) -> usize {
+        self.workloads
+            .iter()
+            .filter(|workload| workload.alive)
+            .count()
+    }
+
+    fn failed_exit(&self) -> Option<(&str, i32)> {
+        self.workloads.iter().find_map(|workload| {
+            workload
+                .exit
+                .filter(|code| *code != 0)
+                .map(|code| (workload.name.as_str(), code))
+        })
+    }
+
+    /// Selects the workloads that can own `url`:
+    /// - Container-owned routes prefer container exec workloads when any exist,
+    ///   so host watchers/frontends cannot reset a stalled container route.
+    /// - When the route's first DNS label (e.g. `api` in `api.acme.test`)
+    ///   matches one or more candidate workload names, only those matching
+    ///   workloads own the route.
+    fn route_owners(&self, url: &str) -> Vec<&WorkloadActivity> {
+        let has_exec = self.workloads.iter().any(|workload| workload.exec);
+        let candidates: Vec<&WorkloadActivity> = self
+            .workloads
+            .iter()
+            .filter(|workload| !has_exec || workload.exec)
+            .collect();
+        if let Some(label) = url_first_label(url) {
+            let matched: Vec<&WorkloadActivity> = candidates
+                .iter()
+                .copied()
+                .filter(|workload| workload_matches_label(&workload.name, label))
+                .collect();
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+        candidates
+    }
+
+    /// Returns the stalest live owning workload for `url` and its last activity
+    /// timestamp, so a silent stalled workload cannot be masked by an unrelated
+    /// noisy sibling.
+    fn stalest_owner_activity(&self, url: &str, started: Instant) -> Option<(&str, Instant)> {
+        self.route_owners(url)
+            .into_iter()
+            .filter(|workload| workload.alive)
+            .map(|workload| {
+                (
+                    workload.name.as_str(),
+                    workload.last_activity.unwrap_or(started),
+                )
+            })
+            .min_by_key(|(_, activity)| *activity)
+    }
+
+    fn all_owners_exited(&self, url: &str) -> Option<String> {
+        let owners = self.route_owners(url);
+        if owners.is_empty() {
+            return None;
+        }
+        if owners.iter().all(|workload| !workload.alive) {
+            if owners.len() == 1 {
+                let owner = owners[0];
+                return Some(format!(
+                    "owning workload `{}` exited before it answered",
+                    owner.name
+                ));
+            }
+            return Some("all managed workloads exited before it answered".to_owned());
+        }
+        None
+    }
+}
+
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split('/').next()?;
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    let host = host.trim();
+    (!host.is_empty()).then_some(host)
+}
+
+fn url_first_label(url: &str) -> Option<&str> {
+    let host = url_host(url)?;
+    if host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let label = host.split('.').next()?.trim();
+    (!label.is_empty()).then_some(label)
+}
+
+fn workload_matches_label(workload_name: &str, label: &str) -> bool {
+    let name = workload_name.trim();
+    if name.eq_ignore_ascii_case(label) {
+        return true;
+    }
+    let leaf = name.rsplit('/').next().unwrap_or(name);
+    let base = leaf.split(':').next().unwrap_or(leaf);
+    base.eq_ignore_ascii_case(label)
 }
 
 /// Outcome of one `health_wait` route probe.
@@ -330,20 +448,34 @@ impl RouteHealth {
         liveness: &WorkloadLiveness,
     ) -> Health {
         let started = *self.started.get_or_insert(now);
-        if let Some(url) = self.urls.first() {
-            if let Some((name, code)) = &liveness.failed_exit {
+        if let Some(url) = self.urls.first().cloned() {
+            if let Some((name, code)) = liveness.failed_exit() {
                 return Health::Failed(format_workload_exit_failure(
-                    url,
+                    &url,
                     &format!("workload `{name}` exited with code {code}"),
                     &self.last,
                 ));
             }
-            if liveness.total > 0 && liveness.alive == 0 && !self.last.is_empty() {
-                return Health::Failed(format_workload_exit_failure(
-                    url,
-                    "all managed workloads exited before it answered",
-                    &self.last,
-                ));
+            if !self.last.is_empty() {
+                if let Some(detail) = liveness.all_owners_exited(&url) {
+                    return Health::Failed(format_workload_exit_failure(&url, &detail, &self.last));
+                }
+                if liveness.total() > 0 && liveness.alive() == 0 {
+                    return Health::Failed(format_workload_exit_failure(
+                        &url,
+                        "all managed workloads exited before it answered",
+                        &self.last,
+                    ));
+                }
+            }
+            // Enforce deadlines before accepting late readiness, even if a
+            // backoff window pushed this poll past the deadline. Allow a single
+            // initial probe when `budget == Duration::ZERO` at `now == started`
+            // so the failure names what it observed.
+            if !self.last.is_empty() || now > started {
+                if let Some(reason) = self.check_pre_probe_deadline(&url, started, now, liveness) {
+                    return Health::Failed(reason);
+                }
             }
         }
         if self.next_at.is_some_and(|next_at| now < next_at) {
@@ -377,7 +509,12 @@ impl RouteHealth {
                         println!("[environment] waiting: route {url}: {observed}");
                         self.last = observed;
                     }
-                    if liveness.total > 0 && liveness.alive == 0 {
+                    if let Some(detail) = liveness.all_owners_exited(&url) {
+                        return Health::Failed(format_workload_exit_failure(
+                            &url, &detail, &self.last,
+                        ));
+                    }
+                    if liveness.total() > 0 && liveness.alive() == 0 {
                         return Health::Failed(format_workload_exit_failure(
                             &url,
                             "all managed workloads exited before it answered",
@@ -398,7 +535,12 @@ impl RouteHealth {
                         println!("[environment] waiting: route {url}: {observed}");
                         self.last = observed;
                     }
-                    if liveness.total > 0 && liveness.alive == 0 {
+                    if let Some(detail) = liveness.all_owners_exited(&url) {
+                        return Health::Failed(format_workload_exit_failure(
+                            &url, &detail, &self.last,
+                        ));
+                    }
+                    if liveness.total() > 0 && liveness.alive() == 0 {
                         return Health::Failed(format_workload_exit_failure(
                             &url,
                             "all managed workloads exited before it answered",
@@ -422,6 +564,28 @@ impl RouteHealth {
         Health::Ready
     }
 
+    fn check_pre_probe_deadline(
+        &self,
+        url: &str,
+        started: Instant,
+        now: Instant,
+        liveness: &WorkloadLiveness,
+    ) -> Option<String> {
+        if self.explicit_budget || liveness.total() == 0 {
+            if now.saturating_duration_since(started) >= self.budget {
+                return Some(self.format_start_budget_failure(url));
+            }
+            return None;
+        }
+        if let Some(opened) = self.listener_opened {
+            if now.saturating_duration_since(opened) >= self.budget {
+                return Some(self.format_post_listener_budget_failure(url));
+            }
+            return None;
+        }
+        self.check_stall_deadline(url, started, now, liveness)
+    }
+
     fn check_unreachable_deadline(
         &mut self,
         url: &str,
@@ -429,37 +593,20 @@ impl RouteHealth {
         now: Instant,
         liveness: &WorkloadLiveness,
     ) -> Option<String> {
-        if self.explicit_budget || liveness.total == 0 {
+        if self.explicit_budget || liveness.total() == 0 {
             if now.saturating_duration_since(started) >= self.budget {
-                return Some(format!(
-                    "route {url} was not ready within {}s of the workloads starting; \
-                     last observed: {}",
-                    self.budget.as_secs(),
-                    self.last
-                ));
+                return Some(self.format_start_budget_failure(url));
             }
             return None;
         }
         if let Some(opened) = self.listener_opened {
             if now.saturating_duration_since(opened) >= self.budget {
-                return Some(format!(
-                    "route {url} was not ready within {}s after its listener became reachable; \
-                     last observed: {}",
-                    self.budget.as_secs(),
-                    self.last
-                ));
+                return Some(self.format_post_listener_budget_failure(url));
             }
             return None;
         }
-        let last_activity = liveness.last_activity.unwrap_or(started);
-        if now.saturating_duration_since(last_activity) >= self.stall_budget {
-            return Some(format!(
-                "route {url} was not ready after {}s: managed workloads produced no output \
-                 for {}s while waiting for the listener to open; last observed: {}",
-                now.saturating_duration_since(started).as_secs(),
-                self.stall_budget.as_secs(),
-                self.last
-            ));
+        if let Some(reason) = self.check_stall_deadline(url, started, now, liveness) {
+            return Some(reason);
         }
         let next_progress = *self
             .next_progress
@@ -483,27 +630,80 @@ impl RouteHealth {
         now: Instant,
         liveness: &WorkloadLiveness,
     ) -> Option<String> {
-        if self.explicit_budget || liveness.total == 0 {
+        if self.explicit_budget || liveness.total() == 0 {
             if now.saturating_duration_since(started) >= self.budget {
-                return Some(format!(
-                    "route {url} was not ready within {}s of the workloads starting; \
-                     last observed: {}",
-                    self.budget.as_secs(),
-                    self.last
-                ));
+                return Some(self.format_start_budget_failure(url));
             }
             return None;
         }
         let opened = *self.listener_opened.get_or_insert(now);
         if now.saturating_duration_since(opened) >= self.budget {
+            return Some(self.format_post_listener_budget_failure(url));
+        }
+        None
+    }
+
+    fn check_stall_deadline(
+        &self,
+        url: &str,
+        started: Instant,
+        now: Instant,
+        liveness: &WorkloadLiveness,
+    ) -> Option<String> {
+        let (stalled_name, last_activity) = liveness
+            .stalest_owner_activity(url, started)
+            .unwrap_or(("", started));
+        if now.saturating_duration_since(last_activity) >= self.stall_budget {
+            let subject = if stalled_name.is_empty() {
+                "managed workloads".to_owned()
+            } else {
+                format!("workload `{stalled_name}`")
+            };
+            let suffix = if self.last.is_empty() {
+                String::new()
+            } else {
+                format!("; last observed: {}", self.last)
+            };
             return Some(format!(
+                "route {url} was not ready after {}s: {subject} produced no output \
+                 for {}s while waiting for the listener to open{suffix}",
+                now.saturating_duration_since(started).as_secs(),
+                self.stall_budget.as_secs(),
+            ));
+        }
+        None
+    }
+
+    fn format_start_budget_failure(&self, url: &str) -> String {
+        if self.last.is_empty() {
+            format!(
+                "route {url} was not ready within {}s of the workloads starting",
+                self.budget.as_secs()
+            )
+        } else {
+            format!(
+                "route {url} was not ready within {}s of the workloads starting; \
+                 last observed: {}",
+                self.budget.as_secs(),
+                self.last
+            )
+        }
+    }
+
+    fn format_post_listener_budget_failure(&self, url: &str) -> String {
+        if self.last.is_empty() {
+            format!(
+                "route {url} was not ready within {}s after its listener became reachable",
+                self.budget.as_secs()
+            )
+        } else {
+            format!(
                 "route {url} was not ready within {}s after its listener became reachable; \
                  last observed: {}",
                 self.budget.as_secs(),
                 self.last
-            ));
+            )
         }
-        None
     }
 }
 
@@ -743,16 +943,77 @@ fn probe_route(curl: &Path, url: &str, private: Option<SocketAddr>) -> ProbeOutc
         Observed::Verified(output, _) => {
             let code = String::from_utf8_lossy(&output.output).trim().to_owned();
             match code.as_str() {
-                "" | "000" | "502" => ProbeOutcome::Unreachable(format!(
+                "" | "000" => ProbeOutcome::Unreachable(format!(
                     "answered {}",
                     if code.is_empty() { "nothing" } else { &code }
                 )),
+                "502" => {
+                    if backend_listener_proven_closed(url) {
+                        ProbeOutcome::Unreachable("answered 502".to_owned())
+                    } else {
+                        ProbeOutcome::Unhealthy("answered 502".to_owned())
+                    }
+                }
                 "503" | "504" => ProbeOutcome::Unhealthy(format!("answered {code}")),
                 _ => ProbeOutcome::Ready,
             }
         }
         Observed::Absent(_) => ProbeOutcome::Unhealthy("probe produced no observation".to_owned()),
         Observed::Unknown(reason) => ProbeOutcome::Unhealthy(format!("unobservable: {reason}")),
+    }
+}
+
+/// Returns `true` only when the route is registered on the active gateway with
+/// a numeric upstream target whose socket definitively fails to answer HTTP
+/// (connection refused, reset, or immediate EOF from a container port
+/// forwarder). Any target that answers HTTP (including 502) or any unknown
+/// upstream returns `false` so the route fails closed as reachable/unhealthy.
+fn backend_listener_proven_closed(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    let Some(target) = crate::runner::gateway_client::route_upstream_target(host) else {
+        return false;
+    };
+    !backend_listener_accepts_http(target)
+}
+
+/// Probes `target` directly to determine whether a backend HTTP listener is
+/// open and answering, independent of the HTTP status code it returns.
+fn backend_listener_accepts_http(target: SocketAddr) -> bool {
+    use std::io::{ErrorKind, Read, Write};
+    let timeout = Duration::from_millis(500);
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&target, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    if stream
+        .write_all(b"HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 16];
+    match stream.read(&mut buf) {
+        // Immediate EOF (e.g. Docker/Colima port-forwarder when container port
+        // is closed) or reset means no backend listener is serving.
+        Ok(0) => false,
+        Ok(_) => true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            ) =>
+        {
+            false
+        }
+        // A read timeout after a successful TCP connect means a peer accepted
+        // and held the connection open: fail closed as reachable.
+        Err(_) => true,
     }
 }
 
@@ -1269,9 +1530,9 @@ mod tests {
     fn managed_readiness_reaches_a_verified_selected_private_gateway() {
         use crate::runner::gateway_client::{
             desired::DesiredRoute,
-            paths::{private_paths, PRIVATE_STATE_ROOT_ENV},
+            paths::{PRIVATE_STATE_ROOT_ENV, private_paths},
             register_routes_sync,
-            tests::{gateway_state, RunningHost},
+            tests::{RunningHost, gateway_state},
         };
         let root = gateway_state("mr");
         let paths = private_paths(root.path());
@@ -1329,11 +1590,36 @@ mod tests {
         assert!(reason.contains("503"), "{reason}");
     }
 
+    fn live_workload(name: &str, exec: bool, last_activity: Instant) -> WorkloadActivity {
+        WorkloadActivity {
+            name: name.to_owned(),
+            alive: true,
+            exit: None,
+            exec,
+            last_activity: Some(last_activity),
+        }
+    }
+
+    fn exited_workload(
+        name: &str,
+        exec: bool,
+        code: i32,
+        last_activity: Instant,
+    ) -> WorkloadActivity {
+        WorkloadActivity {
+            name: name.to_owned(),
+            alive: false,
+            exit: Some(code),
+            exec,
+            last_activity: Some(last_activity),
+        }
+    }
+
     #[test]
     fn cold_build_past_default_budget_succeeds_once_listener_opens() {
         use std::sync::{
-            atomic::{AtomicBool, Ordering},
             Arc,
+            atomic::{AtomicBool, Ordering},
         };
         let ready = Arc::new(AtomicBool::new(false));
         let probe_ready = ready.clone();
@@ -1354,23 +1640,24 @@ mod tests {
         for secs in [0_u64, 30, 65, 180, 300, 400] {
             let now = start + Duration::from_secs(secs);
             let liveness = WorkloadLiveness {
-                total: 2,
-                alive: 2,
-                failed_exit: None,
-                last_activity: Some(now),
+                workloads: vec![
+                    live_workload("api", true, now),
+                    // Even if `web` finished starting and is quiet, `api` owns `api.acme.test`.
+                    live_workload("web", true, start),
+                ],
             };
             assert!(
                 matches!(health.poll_at(now, &liveness), Health::Pending),
-                "cold build at {secs}s should stay pending while workload is active"
+                "cold build at {secs}s should stay pending while owning workload is active"
             );
         }
         ready.store(true, Ordering::Release);
         let finish = start + Duration::from_secs(409);
         let liveness = WorkloadLiveness {
-            total: 2,
-            alive: 2,
-            failed_exit: None,
-            last_activity: Some(finish),
+            workloads: vec![
+                live_workload("api", true, finish),
+                live_workload("web", true, start),
+            ],
         };
         assert!(matches!(health.poll_at(finish, &liveness), Health::Ready));
     }
@@ -1386,19 +1673,13 @@ mod tests {
         );
         let start = Instant::now();
         let alive = WorkloadLiveness {
-            total: 1,
-            alive: 1,
-            failed_exit: None,
-            last_activity: Some(start),
+            workloads: vec![live_workload("api", true, start)],
         };
         assert!(matches!(health.poll_at(start, &alive), Health::Pending));
 
         // Fail fast even before the next probe backoff is due.
         let crashed = WorkloadLiveness {
-            total: 1,
-            alive: 0,
-            failed_exit: Some(("api".to_owned(), 101)),
-            last_activity: Some(start),
+            workloads: vec![exited_workload("api", true, 101, start)],
         };
         let Health::Failed(reason) = health.poll_at(start + Duration::from_millis(20), &crashed)
         else {
@@ -1411,7 +1692,7 @@ mod tests {
     #[test]
     fn all_workloads_exiting_cleanly_before_route_answers_fails_fast() {
         let mut health = scripted_health(
-            "https://api.acme.test/health".to_owned(),
+            "https://app.acme.test/health".to_owned(),
             Duration::from_secs(60),
             false,
             Duration::from_secs(300),
@@ -1420,10 +1701,10 @@ mod tests {
         let start = Instant::now();
         // One-shot workload exited 0 while another workload is still alive: keep waiting.
         let one_still_alive = WorkloadLiveness {
-            total: 2,
-            alive: 1,
-            failed_exit: None,
-            last_activity: Some(start),
+            workloads: vec![
+                exited_workload("migrate", true, 0, start),
+                live_workload("server", true, start),
+            ],
         };
         assert!(matches!(
             health.poll_at(start, &one_still_alive),
@@ -1432,10 +1713,10 @@ mod tests {
 
         // Once all workloads exit before the route answers, fail fast.
         let all_exited = WorkloadLiveness {
-            total: 2,
-            alive: 0,
-            failed_exit: None,
-            last_activity: Some(start),
+            workloads: vec![
+                exited_workload("migrate", true, 0, start),
+                exited_workload("server", true, 0, start),
+            ],
         };
         let Health::Failed(reason) = health.poll_at(start + Duration::from_millis(20), &all_exited)
         else {
@@ -1451,8 +1732,8 @@ mod tests {
     #[test]
     fn unhealthy_route_after_listener_opens_fails_at_budget() {
         use std::sync::{
-            atomic::{AtomicBool, Ordering},
             Arc,
+            atomic::{AtomicBool, Ordering},
         };
         let opened = Arc::new(AtomicBool::new(false));
         let probe_opened = opened.clone();
@@ -1473,10 +1754,7 @@ mod tests {
         for secs in [0_u64, 100, 190] {
             let now = start + Duration::from_secs(secs);
             let liveness = WorkloadLiveness {
-                total: 1,
-                alive: 1,
-                failed_exit: None,
-                last_activity: Some(now),
+                workloads: vec![live_workload("api", true, now)],
             };
             assert!(matches!(health.poll_at(now, &liveness), Health::Pending));
         }
@@ -1484,10 +1762,7 @@ mod tests {
         opened.store(true, Ordering::Release);
         let t_open = start + Duration::from_secs(200);
         let liveness = WorkloadLiveness {
-            total: 1,
-            alive: 1,
-            failed_exit: None,
-            last_activity: Some(t_open),
+            workloads: vec![live_workload("api", true, t_open)],
         };
         assert!(matches!(health.poll_at(t_open, &liveness), Health::Pending));
 
@@ -1519,10 +1794,11 @@ mod tests {
         );
         let start = Instant::now();
         let active = |secs: u64| WorkloadLiveness {
-            total: 1,
-            alive: 1,
-            failed_exit: None,
-            last_activity: Some(start + Duration::from_secs(secs)),
+            workloads: vec![live_workload(
+                "api",
+                true,
+                start + Duration::from_secs(secs),
+            )],
         };
         assert!(matches!(health.poll_at(start, &active(0)), Health::Pending));
         assert!(matches!(
@@ -1551,10 +1827,7 @@ mod tests {
         );
         let start = Instant::now();
         let silent = WorkloadLiveness {
-            total: 1,
-            alive: 1,
-            failed_exit: None,
-            last_activity: Some(start),
+            workloads: vec![live_workload("api", true, start)],
         };
         assert!(matches!(health.poll_at(start, &silent), Health::Pending));
         assert!(matches!(
@@ -1566,7 +1839,9 @@ mod tests {
             panic!("stalled workload must fail closed");
         };
         assert!(
-            reason.contains("produced no output for 300s while waiting for the listener to open"),
+            reason.contains(
+                "workload `api` produced no output for 300s while waiting for the listener to open"
+            ),
             "{reason}"
         );
         assert!(reason.contains("answered 502"), "{reason}");
@@ -1575,8 +1850,8 @@ mod tests {
     #[test]
     fn flapping_listener_keeps_readiness_clock_after_opening() {
         use std::sync::{
-            atomic::{AtomicBool, Ordering},
             Arc,
+            atomic::{AtomicBool, Ordering},
         };
         let unhealthy = Arc::new(AtomicBool::new(true));
         let probe_unhealthy = unhealthy.clone();
@@ -1595,10 +1870,11 @@ mod tests {
         );
         let start = Instant::now();
         let active = |secs: u64| WorkloadLiveness {
-            total: 1,
-            alive: 1,
-            failed_exit: None,
-            last_activity: Some(start + Duration::from_secs(secs)),
+            workloads: vec![live_workload(
+                "api",
+                true,
+                start + Duration::from_secs(secs),
+            )],
         };
         // Listener opens at t=0 with 503, then flaps back to 502 at t=10s.
         assert!(matches!(health.poll_at(start, &active(0)), Health::Pending));
@@ -1616,6 +1892,245 @@ mod tests {
             "{reason}"
         );
         assert!(reason.contains("answered 502"), "{reason}");
+    }
+
+    /// A backend listener that is up and answers HTTP 502 (broken upstream)
+    /// must be classified as reachable/unhealthy, starting the 60s post-listener
+    /// readiness clock even while the workload keeps logging. Conversely, a
+    /// closed port or an accept-then-EOF port forwarder reports not accepting HTTP.
+    #[test]
+    fn listening_backend_returning_502_is_unhealthy_and_fails_at_budget() {
+        use std::io::{Read, Write};
+
+        // 1. Real listener returning HTTP 502: direct probe classifies it as Unhealthy
+        //    and backend_listener_accepts_http returns true.
+        let listener_502 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 502 listener");
+        let addr_502 = listener_502.local_addr().expect("502 addr");
+        std::thread::spawn(move || {
+            for stream in listener_502.incoming().take(4) {
+                let Ok(mut stream) = stream else { return };
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        assert!(
+            backend_listener_accepts_http(addr_502),
+            "an HTTP 502 listener is open and answering"
+        );
+        let curl = find_program("curl").expect("curl on PATH");
+        assert_eq!(
+            probe_route(&curl, &format!("http://{addr_502}/"), None),
+            ProbeOutcome::Unhealthy("answered 502".to_owned())
+        );
+
+        // 2. Accept-then-EOF (simulates Docker/Colima port-forwarder with closed container port)
+        //    and closed port both report not accepting HTTP.
+        let eof_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind eof listener");
+        let eof_addr = eof_listener.local_addr().expect("eof addr");
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = eof_listener.accept() {
+                drop(stream);
+            }
+        });
+        assert!(
+            !backend_listener_accepts_http(eof_addr),
+            "immediate EOF means no backend listener is serving"
+        );
+        let closed_addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp");
+            l.local_addr().expect("temp addr")
+        };
+        assert!(
+            !backend_listener_accepts_http(closed_addr),
+            "connection refused means backend listener is closed"
+        );
+
+        // 3. RouteHealth against the live 502 listener fails at the 60s budget even
+        //    while the workload keeps producing output.
+        let mut health = health(format!("http://{addr_502}/"), Duration::from_secs(60));
+        let start = Instant::now();
+        let active = |secs: u64| WorkloadLiveness {
+            workloads: vec![live_workload(
+                "api",
+                true,
+                start + Duration::from_secs(secs),
+            )],
+        };
+        assert!(matches!(health.poll_at(start, &active(0)), Health::Pending));
+        assert!(
+            health.listener_opened.is_some(),
+            "live 502 listener must start the post-listener readiness clock"
+        );
+        let Health::Failed(reason) = health.poll_at(start + Duration::from_secs(60), &active(60))
+        else {
+            panic!("listening backend returning 502 must fail at 60s budget");
+        };
+        assert!(
+            reason.contains("within 60s after its listener became reachable"),
+            "{reason}"
+        );
+        assert!(reason.contains("answered 502"), "{reason}");
+    }
+
+    /// A silent stalled API cannot wait forever while an unrelated frontend or
+    /// host watcher keeps logging periodically.
+    #[test]
+    fn stalled_api_fails_even_while_unrelated_workload_logs() {
+        let start = Instant::now();
+
+        // Case 1: Named owning workload `api` is silent while sibling exec workload `web` logs.
+        let mut health = scripted_health(
+            "https://api.acme.test/health".to_owned(),
+            Duration::from_secs(60),
+            false,
+            Duration::from_secs(300),
+            |_, _| Ok(ProbeOutcome::Unreachable("answered 502".to_owned())),
+        );
+        for secs in [0_u64, 60, 180, 299] {
+            let now = start + Duration::from_secs(secs);
+            let liveness = WorkloadLiveness {
+                workloads: vec![
+                    live_workload("api", true, start),
+                    live_workload("web", true, now),
+                ],
+            };
+            assert!(matches!(health.poll_at(now, &liveness), Health::Pending));
+        }
+        let now = start + Duration::from_secs(300);
+        let liveness = WorkloadLiveness {
+            workloads: vec![
+                live_workload("api", true, start),
+                live_workload("web", true, now),
+            ],
+        };
+        let Health::Failed(reason) = health.poll_at(now, &liveness) else {
+            panic!("stalled `api` must fail at stall window even while `web` logs");
+        };
+        assert!(
+            reason.contains("workload `api` produced no output for 300s"),
+            "{reason}"
+        );
+
+        // Case 2: Unmatched root route `https://app.test` with silent container exec workload
+        //         and a noisy host watcher: host workload cannot mask the stalled container workload.
+        let mut root_health = scripted_health(
+            "https://app.test/health".to_owned(),
+            Duration::from_secs(60),
+            false,
+            Duration::from_secs(300),
+            |_, _| Ok(ProbeOutcome::Unreachable("answered 502".to_owned())),
+        );
+        let liveness_host_noisy = |secs: u64| WorkloadLiveness {
+            workloads: vec![
+                live_workload("backend", true, start),
+                live_workload("watcher", false, start + Duration::from_secs(secs)),
+            ],
+        };
+        assert!(matches!(
+            root_health.poll_at(start, &liveness_host_noisy(0)),
+            Health::Pending
+        ));
+        let Health::Failed(reason) =
+            root_health.poll_at(start + Duration::from_secs(300), &liveness_host_noisy(300))
+        else {
+            panic!("host watcher must not mask stalled container workload");
+        };
+        assert!(
+            reason.contains("workload `backend` produced no output for 300s"),
+            "{reason}"
+        );
+    }
+
+    /// A route that only becomes ready after the explicit or post-listener
+    /// deadline has already elapsed must fail closed rather than accepting late
+    /// readiness on the next backoff probe.
+    #[test]
+    fn late_ready_after_deadline_fails_closed() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        // 1. Explicit 60s hard deadline: 502 at 59s, flips to Ready at 61s, polled at 64s.
+        let ready = Arc::new(AtomicBool::new(false));
+        let probe_ready = ready.clone();
+        let mut explicit = scripted_health(
+            "https://api.acme.test/health".to_owned(),
+            Duration::from_secs(60),
+            true,
+            Duration::from_secs(300),
+            move |_, _| {
+                if probe_ready.load(Ordering::Acquire) {
+                    Ok(ProbeOutcome::Ready)
+                } else {
+                    Ok(ProbeOutcome::Unreachable("answered 502".to_owned()))
+                }
+            },
+        );
+        let start = Instant::now();
+        let active = |secs: u64| WorkloadLiveness {
+            workloads: vec![live_workload(
+                "api",
+                true,
+                start + Duration::from_secs(secs),
+            )],
+        };
+        assert!(matches!(
+            explicit.poll_at(start, &active(0)),
+            Health::Pending
+        ));
+        assert!(matches!(
+            explicit.poll_at(start + Duration::from_secs(59), &active(59)),
+            Health::Pending
+        ));
+        ready.store(true, Ordering::Release);
+        let Health::Failed(reason) = explicit.poll_at(start + Duration::from_secs(64), &active(64))
+        else {
+            panic!("late Ready after explicit 60s deadline must fail closed");
+        };
+        assert!(
+            reason.contains("within 60s of the workloads starting"),
+            "{reason}"
+        );
+
+        // 2. Post-listener 60s budget: opens with 503 at 200s, still 503 at 259s,
+        //    flips to Ready at 261s, polled at 264s.
+        let ready2 = Arc::new(AtomicBool::new(false));
+        let probe_ready2 = ready2.clone();
+        let mut post_open = scripted_health(
+            "https://api.acme.test/health".to_owned(),
+            Duration::from_secs(60),
+            false,
+            Duration::from_secs(300),
+            move |_, _| {
+                if probe_ready2.load(Ordering::Acquire) {
+                    Ok(ProbeOutcome::Ready)
+                } else {
+                    Ok(ProbeOutcome::Unhealthy("answered 503".to_owned()))
+                }
+            },
+        );
+        assert!(matches!(
+            post_open.poll_at(start + Duration::from_secs(200), &active(200)),
+            Health::Pending
+        ));
+        assert!(matches!(
+            post_open.poll_at(start + Duration::from_secs(259), &active(259)),
+            Health::Pending
+        ));
+        ready2.store(true, Ordering::Release);
+        let Health::Failed(reason) =
+            post_open.poll_at(start + Duration::from_secs(264), &active(264))
+        else {
+            panic!("late Ready after post-listener 60s deadline must fail closed");
+        };
+        assert!(
+            reason.contains("within 60s after its listener became reachable"),
+            "{reason}"
+        );
     }
 
     /// The bring-up's journalled receipt names what its `up` transition did:

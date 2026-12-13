@@ -26,14 +26,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(crate) use barge_gateway::RouteEntry;
-use barge_gateway::{elect, Client, Config, Election, Owner, Paths, Route, Status};
+use barge_gateway::{Client, Config, Election, Owner, Paths, Route, Status, elect};
 
 use self::desired::{
-    checkout_is_gone, dead_claim, edit_desired_routes, load_desired_routes, lookup_route,
-    withdraw_desired_routes, AliasBind, DesiredRoute, TARGET_PROBE_TIMEOUT,
+    AliasBind, DesiredRoute, TARGET_PROBE_TIMEOUT, checkout_is_gone, dead_claim,
+    edit_desired_routes, load_desired_routes, lookup_route, withdraw_desired_routes,
 };
 use self::paths::{
-    active_paths, selected_private_root, validate_control_socket, PRIVATE_STATE_ROOT_ENV,
+    PRIVATE_STATE_ROOT_ENV, active_paths, selected_private_root, validate_control_socket,
 };
 
 /// Effigy's route owner tool, the identity a Barge host reports for routes
@@ -187,7 +187,7 @@ pub(crate) async fn reconcile_desired_routes(
                     return Err(GatewayClientError::new(
                         "withdraw a stale machine gateway route",
                         error,
-                    ))
+                    ));
                 }
             }
         }
@@ -225,7 +225,7 @@ pub(crate) async fn reconcile_desired_routes(
                 return Err(GatewayClientError::new(
                     "register a machine gateway route",
                     error,
-                ))
+                ));
             }
         }
     }
@@ -254,7 +254,7 @@ pub(crate) async fn ensure_connected_and_reconcile(
             return Err(GatewayClientError::new(
                 "connect to the machine gateway",
                 error,
-            ))
+            ));
         }
     };
     reconcile_record(client, home, paths_alias_bind(paths, home)).await
@@ -485,6 +485,18 @@ pub(super) fn private_route_probe_listener_at(
     } else {
         status.endpoints.http
     }))
+}
+
+/// Resolves the live upstream `SocketAddr` registered for `domain` on the
+/// active machine (or selected private) gateway, if any.
+pub(crate) fn route_upstream_target(domain: &str) -> Option<std::net::SocketAddr> {
+    let paths = active_paths(selected_private_root().as_deref()).ok()?;
+    let routes = list_routes_sync(&paths).ok()??;
+    let wanted = normalized_name(domain);
+    routes
+        .into_iter()
+        .find(|entry| normalized_name(&entry.route.name) == wanted)
+        .and_then(|entry| entry.route.upstream.as_deref()?.parse().ok())
 }
 
 pub(crate) fn foreign_route(domain: &str, owner: impl fmt::Display) -> GatewayClientError {
