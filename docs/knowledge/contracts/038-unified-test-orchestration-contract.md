@@ -72,8 +72,10 @@ the shared pool instead of an unmanaged `target`:
 5. A routed suite that fails names the escape in the results, and Oxide's own
    diagnostic stays on the suite's stderr.
 
-The route is resolved once per invocation. `effigy test --plan` renders the
-chosen command and the evidence that chose it, in text and in JSON.
+A successful schema proof is cached for five minutes outside the checkout, keyed
+by the resolved binary identity and `OXIDE_POOL`. Changed inputs or an
+unreadable cache cause a fresh probe; failures are never cached. `effigy test
+--plan` renders the chosen command and its evidence, in text and in JSON.
 
 `--plan` is a hard no-execution boundary. Future routing or configuration
 changes may enrich its output but may not delegate to an executable task.

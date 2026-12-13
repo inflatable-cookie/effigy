@@ -7,11 +7,11 @@
 //! unusable fails loudly and names the plain-Cargo escape; Effigy never
 //! falls back on its own.
 
-use std::sync::{Mutex, OnceLock};
-
 use effigy_core::path_probe::command_available_in_path;
 
 use super::{TestRunner, TestRunnerPlan};
+
+mod cache;
 
 /// The plain-Cargo escape Effigy's selectors share.
 pub const ESCAPE_ENV: &str = "EFFIGY_OXIDE_ESCAPE";
@@ -76,29 +76,8 @@ pub fn route_rust_plan(mut plan: TestRunnerPlan) -> Result<TestRunnerPlan, Oxide
     Ok(plan)
 }
 
-/// The route and why, cached for this invocation.
 fn route() -> Result<Route, OxideRouteError> {
-    type RouteMemo = Mutex<Option<(String, Result<Route, OxideRouteError>)>>;
-    static MEMO: OnceLock<RouteMemo> = OnceLock::new();
-    let key = route_key();
-    let memo = MEMO.get_or_init(|| Mutex::new(None));
-    let mut slot = memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((cached_key, cached)) = slot.as_ref() {
-        if *cached_key == key {
-            return cached.clone();
-        }
-    }
-    let route = detect_route();
-    *slot = Some((key, route.clone()));
-    route
-}
-
-/// Everything the answer depends on: the escape knob and the PATH `oxide` is
-/// resolved from.
-fn route_key() -> String {
-    let escape = std::env::var(ESCAPE_ENV).unwrap_or_default();
-    let path = std::env::var("PATH").unwrap_or_default();
-    format!("{escape}\u{0}{path}")
+    detect_route()
 }
 
 fn detect_route() -> Result<Route, OxideRouteError> {
@@ -119,6 +98,11 @@ fn detect_route() -> Result<Route, OxideRouteError> {
         return Ok(Route::Cargo {
             evidence: "no `oxide` on PATH; running plain Cargo".to_owned(),
         });
+    }
+    let path = cache::oxide_path();
+    let key = path.as_deref().and_then(cache::key);
+    if key.as_deref().is_some_and(cache::hit) {
+        return Ok(oxide_route());
     }
     let output = std::process::Command::new("oxide")
         .args(["pool", "describe", "--json"])
@@ -141,11 +125,14 @@ fn detect_route() -> Result<Route, OxideRouteError> {
                 .map(str::to_owned)
         });
     match schema.as_deref() {
-        Some(POOL_SCHEMA) => Ok(Route::Oxide {
-            evidence: format!(
-                "`oxide pool describe --json` reports `{POOL_SCHEMA}`; routed through Oxide so the suite's build output stays in its slot"
-            ),
-        }),
+        Some(POOL_SCHEMA) => {
+            if let (Some(path), Some(key)) = (path.as_deref(), key.as_deref()) {
+                if cache::key(path).as_deref() == Some(key) {
+                    cache::store(key);
+                }
+            }
+            Ok(oxide_route())
+        }
         Some(unknown) => Err(OxideRouteError::new(format!(
             "`oxide pool describe --json` reported unknown schema `{unknown}`; {ESCAPE_COMMAND} runs plain Cargo"
         ))),
@@ -162,6 +149,14 @@ fn detect_route() -> Result<Route, OxideRouteError> {
                 output.status
             )))
         }
+    }
+}
+
+fn oxide_route() -> Route {
+    Route::Oxide {
+        evidence: format!(
+            "`oxide pool describe --json` reports `{POOL_SCHEMA}`; routed through Oxide so the suite's build output stays in its slot"
+        ),
     }
 }
 
