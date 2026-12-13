@@ -23,7 +23,9 @@ use crate::runner::workspace_command::artifact_plan::EFFIGY_WORKSPACE_ARTIFACT_S
 use crate::runner::workspace_command::artifact_receipt::{
     workspace_artifact_receipt_path, workspace_effigy_active_version_file,
 };
-use crate::runner::workspace_command::guest_io::{parse_container_identity, stage_host_bytes};
+use crate::runner::workspace_command::guest_io::{
+    parse_container_identity, stage_host_bytes, ComposeWorkspaceGuest,
+};
 use crate::runner::workspace_command::publication::{
     prepare_workspace_guest, publish_workspace_guest, verify_pinned_guest_binary,
     LiveWorkspaceEntry, PreparedWorkspaceGuest, WorkspacePrepareFacts,
@@ -106,6 +108,103 @@ fn observed_identity(container_id: &str) -> WorkspaceContainerIdentity {
 
 fn container_identity() -> WorkspaceContainerIdentity {
     observed_identity(HOST_CONTAINER_ID)
+}
+
+#[test]
+fn compose_publication_uses_three_cold_and_two_warm_round_trips() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = crate::contract_test_support::lock_test();
+    let repo = fixture("batched-round-trips");
+    let backend = repo.join("colima");
+    std::fs::write(
+        &backend,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = nerdctl ] && [ "$4" = -- ] && [ "$5" = exec ] || exit 10
+shift 5
+case "$*" in
+    *" $PUBLICATION_TARGET sh "*) ;;
+    *) exit 11 ;;
+esac
+case "$*" in
+    *'# inspect workspace publication'*)
+        printf 'inspect\n' >> "$PUBLICATION_TRACE"
+        printf 'boot=%s\nplatform=x86_64\nlibc=gnu\n' "$PUBLICATION_BOOT"
+        if [ -e "$PUBLICATION_STATE" ]; then
+            printf '%s\n' "$*" | sed -n "s@^observe_digest '/run/effigy/[^/]*/\([a-f0-9]*\)/.*@digest=\1@p"
+            printf 'generation=1\noccupied=1\nbody=A\n'
+        else
+            printf 'digest=-\ndigest=-\ngeneration=0\nbody=A\n'
+        fi
+        ;;
+    *'effigy-stage /run/.effigy-publication-'*)
+        [ "$1" = -i ]
+        printf 'copy\n' >> "$PUBLICATION_TRACE"
+        cat > "$PUBLICATION_STATE"
+        ;;
+    *'# commit workspace publication')
+        [ "$1" = -i ]
+        printf 'commit\n' >> "$PUBLICATION_TRACE"
+        script=$(cat)
+        printf '%s\n' "$script" | sh -n
+        case "$script" in *'publish_object '*'/context.json'*) ;; *) exit 12 ;; esac
+        printf 'published\n'
+        ;;
+    *) exit 13 ;;
+esac
+"#,
+    ).unwrap();
+    std::fs::set_permissions(&backend, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let trace = repo.join("calls");
+    let _env = EnvGuard::set_many(&[
+        (
+            "PATH",
+            Some(format!(
+                "{}:{}",
+                repo.display(),
+                std::env::var("PATH").unwrap()
+            )),
+        ),
+        ("EFFIGY_COMPOSE_BACKEND", Some("colima".to_owned())),
+        ("PUBLICATION_TARGET", Some(HOST_CONTAINER_ID.to_owned())),
+        ("PUBLICATION_BOOT", Some(container_identity().vm_boot_id)),
+        ("PUBLICATION_TRACE", Some(trace.display().to_string())),
+        (
+            "PUBLICATION_STATE",
+            Some(repo.join("installed").display().to_string()),
+        ),
+    ]);
+    let policy = policy(&repo, true);
+    let mut guest = ComposeWorkspaceGuest::test_target(&repo, &policy, HOST_CONTAINER_ID);
+    let artifact = artifact(&repo, "pinned fixture executable");
+    let cold = prepare(
+        &repo,
+        &mut guest,
+        &artifact,
+        Some(operator_workspace()),
+        container_identity(),
+    )
+    .unwrap();
+    assert_eq!(cold.context_generation, 1);
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap(),
+        "inspect\ncopy\ncommit\n"
+    );
+    std::fs::write(&trace, "").unwrap();
+    let warm = prepare(
+        &repo,
+        &mut guest,
+        &artifact,
+        Some(operator_workspace()),
+        container_identity(),
+    )
+    .unwrap();
+    assert_eq!(warm.context_generation, 2);
+    assert_eq!(
+        std::fs::read_to_string(&trace).unwrap(),
+        "inspect\ncommit\n"
+    );
+    std::fs::remove_dir_all(&repo).unwrap();
 }
 
 fn assert_guest_unchanged(guest: &FakeGuest, before: &str, reason: &str) {
@@ -312,7 +411,7 @@ fn prepare(
                 runtime: None,
                 vm_type: None,
             },
-            container,
+            container: Some(container),
             environment: local_fence("dev"),
             artifact_install_identity: None,
         },
@@ -337,7 +436,7 @@ fn prepare_refusal(repo: &Path, guest: &mut FakeGuest, artifact: &Path) -> Strin
                 runtime: None,
                 vm_type: None,
             },
-            container: container_identity(),
+            container: Some(container_identity()),
             environment: local_fence("dev"),
             artifact_install_identity: None,
         },
@@ -411,13 +510,6 @@ impl GuestWorkspace for CountingGuest<'_> {
         guest_path: &str,
     ) -> Result<(), crate::runner::error::RunnerError> {
         self.inner.stage_host_file(host_path, guest_path)
-    }
-    fn install_executable(
-        &mut self,
-        staging: &str,
-        path: &str,
-    ) -> Result<(), crate::runner::error::RunnerError> {
-        self.inner.install_executable(staging, path)
     }
     fn replace_pointer(
         &mut self,
@@ -1185,7 +1277,7 @@ fn managed_guest_tabs_verify_after_host_exec_on_fresh_and_borrowed_environments(
                             runtime: None,
                             vm_type: None,
                         },
-                        container: container_identity(),
+                        container: Some(container_identity()),
                         environment: fence.clone(),
                         artifact_install_identity: None,
                     },
@@ -1563,7 +1655,7 @@ fn host_only_operator_workspace_skips_publication_and_entry_beside_a_guest_works
                 runtime: None,
                 vm_type: None,
             },
-            container: container_identity(),
+            container: Some(container_identity()),
             environment: local_fence(&stack.name),
             artifact_install_identity: None,
         },
@@ -1721,7 +1813,7 @@ fn explicitly_selected_non_default_workspaces_prepare_and_verify_the_guest() {
                     runtime: None,
                     vm_type: None,
                 },
-                container: container_identity(),
+                container: Some(container_identity()),
                 environment: local_fence(&policy.name),
                 artifact_install_identity: None,
             },
@@ -2079,7 +2171,7 @@ fn prepare_disk(
                 runtime: None,
                 vm_type: None,
             },
-            container: container_identity(),
+            container: Some(container_identity()),
             environment: local_fence("dev"),
             artifact_install_identity: None,
         },
@@ -2327,7 +2419,7 @@ fn a_musl_only_image_refuses_a_glibc_artifact() {
                 runtime: None,
                 vm_type: None,
             },
-            container: container_identity(),
+            container: Some(container_identity()),
             environment: local_fence("dev"),
             artifact_install_identity: None,
         },
@@ -2487,7 +2579,7 @@ fn concurrent_activation_publications_pin_distinct_immutable_fake_guest_contexts
                                 runtime: None,
                                 vm_type: None,
                             },
-                        container: container_identity(),
+                        container: Some(container_identity()),
                         environment: fence.clone(),
                         artifact_install_identity: None,
                     },
@@ -2609,7 +2701,7 @@ fn production_publication_writes_what_the_legacy_guest_consumes_for_the_same_con
                 runtime: None,
                 vm_type: None,
             },
-            container: container_identity(),
+            container: Some(container_identity()),
             environment: local_fence(&policy.name),
             artifact_install_identity: None,
         },

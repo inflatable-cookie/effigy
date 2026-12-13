@@ -195,8 +195,13 @@ pub(in crate::runner) fn verified_native_exec_invocation(
 pub(in crate::runner) fn verified_target_exec_args(
     plan: &ContainerComposeInvocationPlan,
     target_id: &str,
+    attach_stdin: bool,
 ) -> Result<Vec<OsString>, RunnerError> {
-    verified_target_exec_tail_args(&plan.args, target_id)
+    Ok(native_exec_args(
+        parse_compose_exec_args(&plan.args)?,
+        target_id,
+        attach_stdin,
+    ))
 }
 
 pub(in crate::runner) fn verified_target_exec_tail_args(

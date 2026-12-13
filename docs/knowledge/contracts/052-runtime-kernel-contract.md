@@ -3028,6 +3028,11 @@ workspace is admitted:
   whenever a fact it carries changes on the host, then switches `current`.
   It never edits a published generation. A guest invocation reads one
   generation for its whole run.
+- Prepare inspects the guest identity, pinned objects and current context in
+  one exec. A second exec verifies the immutable objects and rechecks the
+  identity before switching selectors, with the context pointer renamed last.
+  The host transfers executable bytes only when the digest-addressed object is
+  absent. A corrupt immutable object refuses publication.
 - Sources closure: the pins name the root manifest, the source lock, every
   bundle and catalog source the host composed from, each composition fragment,
   and the rendered composed manifest. The rendered document is published once

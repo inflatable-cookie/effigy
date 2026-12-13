@@ -15,6 +15,21 @@ use effigy_core::shell::shell_quote;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[path = "guest_io/batch.rs"]
+mod batch;
+
+const GUEST_IDENTITY_SCRIPT: &str = r#"
+boot=$(cat /proc/sys/kernel/random/boot_id) && platform=$(uname -m) || exit 1
+if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+    libc=musl
+elif [ -n "$(ls /lib/*-linux-gnu*/libc.so.6 /lib/libc.so.6 /lib64/libc.so.6 2>/dev/null | head -n1)" ]; then
+    libc=gnu
+else
+    libc=
+fi
+printf 'boot=%s\nplatform=%s\nlibc=%s\n' "$boot" "$platform" "$libc"
+"#;
 const CONTAINER_WORKSPACE_EFFIGY_STAGING_PATH_PREFIX: &str = "/tmp/effigy-host";
 static WORKSPACE_EFFIGY_STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// One identity probe reads four short `/proc` fields and two `ls` lines.
@@ -38,18 +53,25 @@ fn run_workspace_compose_capture_bounded(
     args: Vec<OsString>,
     budget: &mut BoundedCommandBudget,
 ) -> Result<BoundedCapture, RunnerError> {
-    let plan = guest_exec_plan(repo_root, policy, target_id, args, "workspace preparation")
-        .map_err(|_| {
-            bounded_phase_error(
-                policy,
-                policy.primary_service.as_str(),
-                budget,
-                BoundedCommandPhase::WorkspacePreparation,
-                "workspace_preparation_failed",
-                "bounded container command could not resolve workspace preparation",
-                None,
-            )
-        })?;
+    let plan = guest_exec_plan(
+        repo_root,
+        policy,
+        target_id,
+        args,
+        false,
+        "workspace preparation",
+    )
+    .map_err(|_| {
+        bounded_phase_error(
+            policy,
+            policy.primary_service.as_str(),
+            budget,
+            BoundedCommandPhase::WorkspacePreparation,
+            "workspace_preparation_failed",
+            "bounded container command could not resolve workspace preparation",
+            None,
+        )
+    })?;
     budget
         .run_command(
             &plan.repo_root,
@@ -78,6 +100,7 @@ fn guest_exec_plan(
     policy: &EffectiveContainerPolicy,
     target_id: &str,
     args: Vec<OsString>,
+    attach_stdin: bool,
     label: &str,
 ) -> Result<effigy_containers::ContainerRuntimeInvocationPlan, RunnerError> {
     let compose = effigy_runtime::container_manager::compose_invocation_plan_from_args(
@@ -88,7 +111,8 @@ fn guest_exec_plan(
         label,
     )
     .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
-    let args = crate::runner::exec_command::verified_target_exec_args(&compose, target_id)?;
+    let args =
+        crate::runner::exec_command::verified_target_exec_args(&compose, target_id, attach_stdin)?;
     effigy_runtime::container_manager::runtime_invocation_plan(
         repo_root,
         policy,
@@ -118,6 +142,21 @@ pub(super) struct ComposeWorkspaceGuest<'a> {
 }
 
 impl<'a> ComposeWorkspaceGuest<'a> {
+    #[cfg(test)]
+    pub(super) fn test_target(
+        repo_root: &'a Path,
+        policy: &'a EffectiveContainerPolicy,
+        target_id: &str,
+    ) -> Self {
+        Self {
+            repo_root,
+            policy,
+            command: GuestCommand::Unbounded {
+                target_id: target_id.to_owned(),
+            },
+        }
+    }
+
     pub(super) fn unbounded(
         repo_root: &'a Path,
         policy: &'a EffectiveContainerPolicy,
@@ -162,6 +201,15 @@ impl<'a> ComposeWorkspaceGuest<'a> {
         script: &str,
         as_root: bool,
     ) -> Result<BoundedCapture, RunnerError> {
+        self.run_script_with_input(script, as_root, None)
+    }
+
+    fn run_script_with_input(
+        &mut self,
+        script: &str,
+        as_root: bool,
+        stdin_file: Option<&Path>,
+    ) -> Result<BoundedCapture, RunnerError> {
         let mut compose_args =
             effigy_containers::compose::compose_args(self.policy, ["exec", "-T"]);
         if as_root {
@@ -180,13 +228,14 @@ impl<'a> ComposeWorkspaceGuest<'a> {
                     self.policy,
                     target_id,
                     compose_args,
+                    stdin_file.is_some(),
                     "workspace guest command",
                 )?;
                 let output = run_command_capture_until(
                     &plan.repo_root,
                     plan.program.as_os_str(),
                     &plan.args,
-                    None,
+                    stdin_file,
                     None,
                 )
                 .map_err(|error| {
@@ -202,13 +251,18 @@ impl<'a> ComposeWorkspaceGuest<'a> {
                     stderr: output.stderr,
                 })
             }
-            GuestCommand::Target { target_id, budget } => run_workspace_compose_capture_bounded(
-                self.repo_root,
-                self.policy,
-                target_id,
-                compose_args,
-                budget,
-            ),
+            GuestCommand::Target { target_id, budget } if stdin_file.is_none() => {
+                run_workspace_compose_capture_bounded(
+                    self.repo_root,
+                    self.policy,
+                    target_id,
+                    compose_args,
+                    budget,
+                )
+            }
+            GuestCommand::Target { .. } => Err(RunnerError::task_invocation(
+                "a bounded workspace verification cannot publish a guest",
+            )),
         }
     }
 
@@ -582,6 +636,21 @@ impl GuestReader for ComposeWorkspaceGuest<'_> {
 }
 
 impl GuestWorkspace for ComposeWorkspaceGuest<'_> {
+    fn inspect_publication(
+        &mut self,
+        binary_digest: &str,
+        snapshots: &[(String, Vec<u8>)],
+    ) -> Result<batch::GuestPublicationState, RunnerError> {
+        self.inspect_batch(binary_digest, snapshots)
+    }
+
+    fn commit_publication(
+        &mut self,
+        publication: &batch::GuestPublication<'_>,
+    ) -> Result<(), RunnerError> {
+        self.commit_batch(publication)
+    }
+
     fn read_link(&mut self, path: &str) -> Result<Option<String>, RunnerError> {
         let script = format!(
             "if [ -L {path} ]; then printf 'P\\n'; readlink {path}; else printf 'A\\n'; fi",
@@ -617,6 +686,7 @@ impl GuestWorkspace for ComposeWorkspaceGuest<'_> {
         self.run_root(&script, "make a guest directory")
     }
 
+    #[cfg(test)]
     fn write_file(&mut self, path: &str, bytes: &[u8], mode: u32) -> Result<(), RunnerError> {
         let staging = render_workspace_effigy_staging_path();
         let host_file = stage_host_bytes(bytes)?;
@@ -655,15 +725,6 @@ impl GuestWorkspace for ComposeWorkspaceGuest<'_> {
         self.stage(host_path, guest_path)
     }
 
-    fn install_executable(&mut self, staging: &str, path: &str) -> Result<(), RunnerError> {
-        let script = format!(
-            "install -m 0555 {staging} {path} && rm -f {staging}",
-            staging = shell_quote(staging),
-            path = shell_quote(path),
-        );
-        self.run_root(&script, "install the pinned guest executable")
-    }
-
     fn replace_pointer(&mut self, path: &str, target: &str) -> Result<(), RunnerError> {
         let parent = selector_parent(path)?;
         let script = format!(
@@ -686,13 +747,7 @@ impl GuestWorkspace for ComposeWorkspaceGuest<'_> {
 
     fn probe_container_identity(&mut self) -> Result<WorkspaceContainerIdentity, RunnerError> {
         // Placement uses the verified full backend ID, never guest hostname/cgroup claims.
-        let output = self.run_script(
-            "printf 'boot=%s\\n' \"$(cat /proc/sys/kernel/random/boot_id)\"\n\
-             printf 'platform=%s\\n' \"$(uname -m)\"\n\
-             printf 'libc_musl=%s\\n' \"$(ls /lib/ld-musl-*.so.1 2>/dev/null | head -n1)\"\n\
-             printf 'libc_glibc=%s\\n' \"$(ls /lib/*-linux-gnu*/libc.so.6 /lib/libc.so.6 /lib64/libc.so.6 2>/dev/null | head -n1)\"",
-            false,
-        )?;
+        let output = self.run_script(GUEST_IDENTITY_SCRIPT, false)?;
         if !output.status.success() {
             return Err(guest_failure(
                 "probing the guest identity",
