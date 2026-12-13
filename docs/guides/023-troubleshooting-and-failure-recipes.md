@@ -534,6 +534,9 @@ That shows both:
 
 ### Symptom: container environment is half-up or unresponsive
 
+If the guest reports filesystem or I/O errors, follow the read-only triage
+below before attempting runtime repair or reset.
+
 Diagnosis:
 
 ```sh
@@ -560,6 +563,29 @@ Use `container profile reset-runtime` when:
 - compose state is corrupted or inconsistent
 - multiple services are stuck in a bad state
 - `repair` did not resolve the issue
+
+### Symptom: Colima lists a profile as running but guest I/O fails
+
+`Running` in `colima list` establishes profile liveness, not guest filesystem
+or container runtime health. For example, `colima status` and `nerdctl` reads
+may fail even while the profile is listed as running.
+
+Stop new work on the affected profile. Inspect its status and, if guest access
+still works, its current boot's kernel log without changing the guest:
+
+```sh
+colima list --json
+colima status --profile <profile>
+colima ssh --profile <profile> -- journalctl -k -b --no-pager
+```
+
+An unavailable or incomplete log is unknown, not evidence of a healthy guest.
+Likewise, a failed or incomplete inventory, including an orphan scan, does not
+prove resources are absent or safe to remove. Preserve the errors and log
+evidence. If the guest reports I/O errors, filesystem errors, or a filesystem
+check recommendation, do not repair, reset, restart, delete, or prune the
+profile as a troubleshooting step. Escalate to the host operator for offline
+filesystem maintenance; a runtime failure alone does not establish its cause.
 
 ### Symptom: `colima [profile=effigy] is not running`, or a Colima profile was deleted
 
