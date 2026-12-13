@@ -23,6 +23,7 @@ pub(crate) mod coverage_policy;
 // #482's producer side: the staged guest probe and the guest's own identity
 // observation.
 pub(crate) mod guest_probe;
+pub(crate) mod guest_publication;
 pub(crate) mod identity;
 // The production workspace's legacy v1 context: the ordinary publication path
 // writes it, so the guest has one explicitly named reader for it.

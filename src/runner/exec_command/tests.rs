@@ -397,7 +397,7 @@ fn verified_target_exec_args_replace_service_alias_with_verified_id() {
         .to_vec(),
         label: "workspace catalog preparation".to_owned(),
     };
-    let args = verified_target_exec_args(&plan, &target).expect("runtime exec args");
+    let args = verified_target_exec_args(&plan, &target, false).expect("runtime exec args");
     assert_eq!(
         args,
         [

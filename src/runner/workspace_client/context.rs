@@ -28,6 +28,7 @@ pub(crate) const CHANNEL_PROTOCOL_VERSION: u32 = 1;
 
 /// Guest context root, outside the bind-mounted checkout.
 pub(crate) const CONTEXT_ROOT: &str = "/run/effigy/context";
+pub(crate) const MAX_CONTEXT_BYTES: usize = 1024 * 1024;
 /// File naming the published generation. Replaced atomically, never edited.
 pub(crate) const CONTEXT_CURRENT_PATH: &str = "/run/effigy/context/current";
 /// Guest-private executable store, one immutable directory per artifact digest.
@@ -682,12 +683,30 @@ pub(crate) fn sha256_text(bytes: &[u8]) -> String {
 /// activation (R2). Its intent precedes guest I/O and its receipt precedes active.
 /// Existing immutable objects may be verified, never replaced.
 pub(crate) trait GuestWorkspace: GuestReader {
+    /// Inspect all inputs needed to choose an immutable context generation.
+    fn inspect_publication(
+        &mut self,
+        binary_digest: &str,
+        snapshots: &[(String, Vec<u8>)],
+    ) -> Result<super::guest_publication::GuestPublicationState, RunnerError> {
+        super::guest_publication::inspect(self, binary_digest, snapshots)
+    }
+
+    /// Verify all objects and the observed identity before selecting them.
+    fn commit_publication(
+        &mut self,
+        publication: &super::guest_publication::GuestPublication<'_>,
+    ) -> Result<(), RunnerError> {
+        super::guest_publication::commit(self, publication)
+    }
+
     /// Read a stable entry symlink without following it. A missing path or a
     /// non-symlink is unprepared, even if another file has matching bytes.
     fn read_link(&mut self, path: &str) -> Result<Option<String>, RunnerError>;
     /// Create a generation directory with `mode`.
     fn ensure_dir(&mut self, path: &str, mode: u32) -> Result<(), RunnerError>;
-    /// Publish one immutable file with `mode`.
+    /// Set fixture content, including states publication itself would refuse.
+    #[cfg(test)]
     fn write_file(&mut self, path: &str, bytes: &[u8], mode: u32) -> Result<(), RunnerError>;
     /// Atomically create an immutable object without replacing any inode.
     /// An adapter without this operation refuses reserved publication.
@@ -711,8 +730,6 @@ pub(crate) trait GuestWorkspace: GuestReader {
     fn set_owner(&mut self, path: &str, owner: &str) -> Result<(), RunnerError>;
     /// Copy a host file into a guest staging path before it is installed.
     fn stage_host_file(&mut self, host_path: &Path, guest_path: &str) -> Result<(), RunnerError>;
-    /// Install staged bytes as an immutable executable file at `path`.
-    fn install_executable(&mut self, staging: &str, path: &str) -> Result<(), RunnerError>;
     /// Replace a pointer file atomically so a reader sees one name or the other.
     fn replace_pointer(&mut self, path: &str, target: &str) -> Result<(), RunnerError>;
     /// Replace a stable entry symlink atomically: an active run keeps the inode
@@ -758,7 +775,7 @@ pub(crate) fn read_published_body(
     };
     // One bound for every reader: a document over it is refused before any
     // parser or schema peek spends its budget on it.
-    if bytes.len() > 1024 * 1024 {
+    if bytes.len() > MAX_CONTEXT_BYTES {
         return Err(ContextReadError::refused(ContextRefusal::unavailable(
             format!(
                 "workspace context generation {generation} exceeds its read budget of 1 MiB; run \
@@ -818,7 +835,7 @@ pub(crate) fn read_published_context(
 
 /// Read only the published generation number. Pure.
 pub(crate) fn read_published_generation(
-    guest: &mut dyn GuestReader,
+    guest: &mut (impl GuestReader + ?Sized),
 ) -> Result<Option<u64>, ContextReadError> {
     let Some(body) = guest
         .read_file(CONTEXT_CURRENT_PATH)

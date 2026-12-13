@@ -510,6 +510,7 @@ fn workspace_handoff_terminal_reset_sequence() -> &'static str {
 
 #[cfg(test)]
 pub(super) const PROBE_CONTAINER_DOWN: &str = "container down";
+#[cfg(test)]
 pub(super) const PROBE_CONTAINER_IDENTITY: &str = "container identity probe";
 pub(super) const PROBE_GUEST_PUBLICATION: &str = "workspace guest publication";
 pub(super) const PROBE_PERMISSION_PREP: &str = "workspace path inspect";

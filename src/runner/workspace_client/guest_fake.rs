@@ -216,20 +216,6 @@ impl GuestWorkspace for FakeGuest {
         Ok(())
     }
 
-    fn install_executable(&mut self, staging: &str, path: &str) -> Result<(), RunnerError> {
-        let bytes = self
-            .nodes
-            .remove(staging)
-            .map(|node| node.bytes)
-            .ok_or_else(|| {
-                RunnerError::task_invocation(format!(
-                    "cannot install `{path}`: staging `{staging}` is missing"
-                ))
-            })?;
-        self.put_file(path, bytes, 0o555);
-        Ok(())
-    }
-
     fn replace_link(&mut self, path: &str, target: &str) -> Result<(), RunnerError> {
         self.put_link(path, target);
         Ok(())
@@ -422,18 +408,6 @@ impl GuestWorkspace for DiskGuest {
             ))
         })?;
         self.write_file(guest_path, &bytes, 0o700)
-    }
-
-    fn install_executable(&mut self, staging: &str, path: &str) -> Result<(), RunnerError> {
-        let staged = self.host_path(staging)?;
-        let bytes = std::fs::read(&staged).map_err(|error| {
-            RunnerError::task_invocation(format!(
-                "cannot install `{path}`: staging `{staging}` is unreadable: {error}"
-            ))
-        })?;
-        self.write_file(path, &bytes, 0o555)?;
-        let _ = std::fs::remove_file(&staged);
-        Ok(())
     }
 
     fn replace_pointer(&mut self, path: &str, target: &str) -> Result<(), RunnerError> {

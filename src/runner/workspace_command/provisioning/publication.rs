@@ -5,7 +5,7 @@ use super::artifact_acquisition::{
 };
 use super::artifact_plan::LinuxWorkspaceTarget;
 use super::artifact_receipt::{digest_matches, verify_guest_artifact};
-use super::guest_io::{render_workspace_effigy_staging_path, ComposeWorkspaceGuest};
+use super::guest_io::ComposeWorkspaceGuest;
 use super::permission_prep::ensure_workspace_permissions_ready;
 use super::sources::{
     environment_generation, host_user, operator_workspace_for_policy, workspace_path_map,
@@ -14,16 +14,17 @@ use super::sources::{
 use crate::runner::container_command::bounded_phase_error;
 use crate::runner::exec_command::{BoundedCommandBudget, BoundedCommandPhase};
 use crate::runner::workspace_client::context::{
-    binary_dir, binary_path, context_dir, context_path, read_published_context,
-    read_published_generation, snapshot_dir, snapshot_path, ContextReadError, GuestBinaryIdentity,
-    GuestWorkspace, WorkspaceActivationIdentity, WorkspaceBackendDescriptor,
-    WorkspaceContainerIdentity, WorkspaceContext, WorkspaceContextInput,
-    WorkspaceEnvironmentIdentity, WorkspaceHostIdentity, WorkspacePathMap, BINARY_CURRENT_PATH,
-    BINARY_ROOT, CHANNEL_PROTOCOL_VERSION, CONTEXT_CURRENT_PATH, HOST_REPREPARE_COMMAND,
+    binary_path, context_path, read_published_context, sha256_text, snapshot_path,
+    ContextReadError, GuestBinaryIdentity, GuestWorkspace, WorkspaceActivationIdentity,
+    WorkspaceBackendDescriptor, WorkspaceContainerIdentity, WorkspaceContext,
+    WorkspaceContextInput, WorkspaceEnvironmentIdentity, WorkspaceHostIdentity, WorkspacePathMap,
+    BINARY_CURRENT_PATH, CHANNEL_PROTOCOL_VERSION, CONTEXT_CURRENT_PATH, HOST_REPREPARE_COMMAND,
+    MAX_CONTEXT_BYTES,
 };
-use crate::runner::workspace_command::{
-    WorkspaceOpProgress, PROBE_CONTAINER_IDENTITY, PROBE_GUEST_PUBLICATION,
+use crate::runner::workspace_client::guest_publication::{
+    identity_changed, GuestPublication, PublicationObject, PublicationSelector, PublicationSource,
 };
+use crate::runner::workspace_command::{WorkspaceOpProgress, PROBE_GUEST_PUBLICATION};
 use crate::runner::RunnerError;
 use effigy_containers::EffectiveContainerPolicy;
 use effigy_ui::steps::ProgressFrame;
@@ -51,9 +52,8 @@ pub(in crate::runner) struct WorkspacePrepareFacts<'a> {
     /// `None` in hybrid mode: nothing is provisioned (§8.1).
     pub(in crate::runner) operator_workspace: Option<OperatorWorkspace>,
     pub(in crate::runner) backend: WorkspaceBackendDescriptor,
-    /// The container identity the host verified before publishing: the full
-    /// backend id, plus the boot and platform the guest reported.
-    pub(in crate::runner) container: WorkspaceContainerIdentity,
+    /// Expected identity when the caller already holds an observation.
+    pub(in crate::runner) container: Option<WorkspaceContainerIdentity>,
     /// The activation owner's typed fence (§8.2), supplied while its gate is
     /// held. Its generation is the one the completed activation will publish.
     pub(in crate::runner) environment: effigy_kernel::run::Fence,
@@ -83,6 +83,24 @@ pub(in crate::runner) fn prepare_workspace_guest(
     let result = (|| {
         let binary = verify_guest_artifact(artifact, target)?;
         let paths = workspace_path_map(facts.repo_root, workspace)?;
+        let closure = workspace_source_closure(facts.repo_root, &paths)?;
+        progress.update(|_| ProgressFrame::new("inspecting workspace guest publication"));
+        let state = guest.inspect_publication(&binary.digest, &closure.snapshots)?;
+        if let Some(expected) = facts.container.as_ref() {
+            if !expected.container_matches(&state.container)
+                || !expected.boot_matches(&state.container)
+            {
+                return Err(identity_changed());
+            }
+        }
+        let observed_target =
+            LinuxWorkspaceTarget::from_image(&state.container.platform, &state.container.libc)?;
+        if observed_target != target {
+            return Err(RunnerError::task_invocation(format!(
+                "workspace image changed after its guest artifact was prepared (`{}` now, `{}` prepared); run `{HOST_REPREPARE_COMMAND}` on the host",
+                observed_target.release_triple(), target.release_triple()
+            )));
+        }
         let activation = WorkspaceActivationIdentity {
             host_user: host_user(),
             checkout_id: crate::runner::task_engine::checkout::mint(facts.repo_root)?.text(),
@@ -90,9 +108,8 @@ pub(in crate::runner) fn prepare_workspace_guest(
                 resource_id: format!("env:{}", facts.policy.name),
                 generation: facts.environment.generation.get().to_string(),
             },
-            container: facts.container.clone(),
+            container: state.container,
         };
-        let closure = workspace_source_closure(facts.repo_root, &paths)?;
         let mut context = WorkspaceContext::new(WorkspaceContextInput {
             generation: 1,
             host: WorkspaceHostIdentity {
@@ -108,42 +125,107 @@ pub(in crate::runner) fn prepare_workspace_guest(
             sources: closure.pins,
             routes: workspace_routes(facts.policy),
         });
-        // Publish executable and snapshots before the context that names them.
-        progress.update(|_| {
-            ProgressFrame::new("installing pinned guest binary")
-                .event(Some("guest artifact verified".to_owned()))
+        let (context_body, current_matches) = if let Some(current) = state.current {
+            context.generation = current;
+            let body = context.render()?;
+            let matches = state.current_body.as_deref() == Some(body.as_slice());
+            (body, matches)
+        } else {
+            (Vec::new(), false)
+        };
+        let body = if current_matches {
+            context_body
+        } else {
+            context.generation = state.next_generation.ok_or_else(|| {
+                RunnerError::task_invocation("workspace context generation exhausted")
+            })?;
+            context.render()?
+        };
+        if body.len() > MAX_CONTEXT_BYTES {
+            return Err(RunnerError::task_invocation(
+                "workspace context exceeds its read budget of 1 MiB",
+            ));
+        }
+        let executable = binary_path(&binary.digest);
+        let mut objects = vec![
+            PublicationObject {
+                path: executable.clone(),
+                digest: binary.digest.clone(),
+                mode: 0o555,
+                source: missing_object(
+                    &executable,
+                    "executable",
+                    &binary.digest,
+                    state.binary_digest,
+                )?
+                .then_some(PublicationSource::Artifact(artifact)),
+            },
+            PublicationObject {
+                // The guest resolves its version beside the digest-addressed executable.
+                path: effigy_core::build_info::active_version_file(Path::new(&executable))
+                    .to_string_lossy()
+                    .into_owned(),
+                digest: sha256_text(binary.version.as_bytes()),
+                mode: 0o444,
+                source: Some(PublicationSource::Bytes(binary.version.as_bytes())),
+            },
+        ];
+        if state.snapshot_digests.len() != closure.snapshots.len() {
+            return Err(RunnerError::task_invocation(
+                "workspace guest returned incomplete snapshot observations",
+            ));
+        }
+        for ((digest, bytes), observed) in closure.snapshots.iter().zip(state.snapshot_digests) {
+            let path = snapshot_path(digest);
+            let missing = missing_object(&path, "snapshot", digest, observed)?;
+            objects.push(PublicationObject {
+                path,
+                digest: digest.clone(),
+                mode: 0o444,
+                source: missing.then_some(PublicationSource::Bytes(bytes)),
+            });
+        }
+        let context_generation = context.generation;
+        objects.push(PublicationObject {
+            path: context_path(context_generation),
+            digest: sha256_text(&body),
+            mode: 0o444,
+            source: (!current_matches).then_some(PublicationSource::Bytes(&body)),
         });
-        install_pinned_guest_binary(
-            guest,
-            artifact,
-            &binary,
-            facts.artifact_install_identity.as_deref(),
-        )?;
-        progress.update(|_| {
-            ProgressFrame::new("publishing source snapshots")
-                .event(Some("guest binary installed".to_owned()))
-        });
-        publish_source_snapshots(guest, &closure.snapshots)?;
-        // A restart or replacement outside Effigy's gate may race container I/O.
-        // Never publish a context/receipt for a different identity than we probed.
-        progress.update(|_| {
-            ProgressFrame::new("probing workspace container identity")
-                .waiting_for(PROBE_CONTAINER_IDENTITY)
-        });
-        let observed = guest.probe_container_identity()?;
-        if !activation.container.container_matches(&observed)
-            || !activation.container.boot_matches(&observed)
-        {
-            return Err(RunnerError::task_invocation(format!(
-                "workspace identity changed during publication; run `{HOST_REPREPARE_COMMAND}` on the host"
-            )));
+
+        let generation = context_generation.to_string();
+        let mut selectors = vec![
+            pointer(BINARY_CURRENT_PATH, &binary.digest),
+            PublicationSelector {
+                path: CONTAINER_WORKSPACE_EFFIGY_ENTRY_PATH,
+                value: &executable,
+                symlink: true,
+            },
+            pointer(
+                CONTAINER_WORKSPACE_EFFIGY_ACTIVE_VERSION_PATH,
+                &binary.version,
+            ),
+        ];
+        if let Some(identity) = facts.artifact_install_identity.as_deref() {
+            selectors.push(pointer(
+                CONTAINER_WORKSPACE_EFFIGY_INSTALL_IDENTITY_PATH,
+                identity,
+            ));
+        }
+        if !current_matches {
+            selectors.push(pointer(CONTEXT_CURRENT_PATH, &generation));
         }
         progress.update(|_| {
-            ProgressFrame::new("publishing workspace context")
-                .detail_event(format!("container `{}`", observed.container_id))
+            ProgressFrame::new("publishing workspace guest")
+                .detail_event(format!("container `{}`", activation.container.container_id))
                 .waiting_for(PROBE_GUEST_PUBLICATION)
         });
-        let context_generation = publish_context_generation(guest, &mut context)?;
+        guest.commit_publication(&GuestPublication {
+            container: &activation.container,
+            previous_generation: state.current,
+            objects,
+            selectors,
+        })?;
         Ok(Some(PreparedWorkspaceGuest {
             activation,
             binary,
@@ -241,27 +323,11 @@ fn publish_workspace_guest_effect(
     fence: &effigy_kernel::run::Fence,
 ) -> Result<PreparedWorkspaceGuest, RunnerError> {
     let mut guest = ComposeWorkspaceGuest::unbounded(repo_root, policy)?;
-    // All guest I/O uses the host-verified full backend ID.
-    let progress = WorkspaceOpProgress::start(false, PROBE_CONTAINER_IDENTITY, false);
-    progress.update(|_| ProgressFrame::new("probing workspace container identity"));
-    let bound = match guest.probe_container_identity() {
-        Ok(bound) => bound,
-        Err(error) => {
-            progress.fail_error(&error);
-            return Err(error);
-        }
-    };
-    progress.update(|_| {
-        ProgressFrame::new("probing workspace container identity")
-            .detail_event(format!("container `{}`", bound.container_id))
-    });
-    progress.finish_clear();
-    let target = LinuxWorkspaceTarget::from_image(&bound.platform, &bound.libc)?;
-    check_acquired_artifact(artifact, target)?;
+    check_acquired_artifact(artifact, artifact.target)?;
     prepare_workspace_guest(
         &mut guest,
         &artifact.artifact,
-        target,
+        artifact.target,
         WorkspacePrepareFacts {
             repo_root,
             policy,
@@ -275,7 +341,7 @@ fn publish_workspace_guest_effect(
                 runtime: None,
                 vm_type: None,
             },
-            container: bound,
+            container: None,
             // Use the held owner's publication fence, not a later record read.
             environment: fence.clone(),
             artifact_install_identity: Some(artifact.install_identity.clone()),
@@ -482,179 +548,25 @@ pub(super) fn context_read_error(error: ContextReadError) -> RunnerError {
     }
 }
 
-/// Publish a complete immutable generation, then switch `current`. Identical
-/// content reuses its generation; changed content gets a new directory.
-fn publish_context_generation(
-    guest: &mut dyn GuestWorkspace,
-    context: &mut WorkspaceContext,
-) -> Result<u64, RunnerError> {
-    let current = read_published_generation(guest).map_err(context_read_error)?;
-    if let Some(current) = current {
-        context.generation = current;
-        let existing = guest.read_file(&context_path(current))?;
-        if existing.as_deref() == Some(context.render()?.as_slice()) {
-            return Ok(current);
-        }
+fn pointer<'a>(path: &'static str, value: &'a str) -> PublicationSelector<'a> {
+    PublicationSelector {
+        path,
+        value,
+        symlink: false,
     }
-    let mut generation = current.unwrap_or(0);
-    let body = loop {
-        generation = generation.checked_add(1).ok_or_else(|| {
-            RunnerError::task_invocation("workspace context generation exhausted")
-        })?;
-        context.generation = generation;
-        let body = context.render()?;
-        match guest.read_file(&context_path(generation))? {
-            Some(existing) if existing == body => {
-                guest.replace_pointer(CONTEXT_CURRENT_PATH, &generation.to_string())?;
-                return Ok(generation);
-            }
-            Some(_) => continue, // retained orphan from an interrupted publication
-            None => break body,
-        }
-    };
-    guest.ensure_dir(&context_dir(generation), 0o755)?;
-    guest.write_file(&context_path(generation), &body, 0o444)?;
-    // Seal the generation against workspace-user writes.
-    guest.ensure_dir(&context_dir(generation), 0o555)?;
-    guest.replace_pointer(CONTEXT_CURRENT_PATH, &generation.to_string())?;
-    Ok(generation)
 }
 
-/// Install once into the digest-addressed guest store, then switch entry
-/// pointers. Older runs retain the exact executable bytes they resolved (§8.9).
-fn install_pinned_guest_binary(
-    guest: &mut dyn GuestWorkspace,
-    artifact: &Path,
-    binary: &GuestBinaryIdentity,
-    install_identity: Option<&str>,
-) -> Result<(), RunnerError> {
-    let executable = binary_path(&binary.digest);
-    let installed = guest.file_sha256(&executable)?;
-    if installed
-        .as_deref()
-        .is_some_and(|hex| !digest_matches(&binary.digest, hex))
-    {
-        return Err(RunnerError::task_invocation(format!(
-            "immutable workspace executable `{executable}` has different bytes; run `{HOST_REPREPARE_COMMAND}` with a fresh container"
-        )));
+fn missing_object(
+    path: &str,
+    kind: &str,
+    expected: &str,
+    observed: Option<String>,
+) -> Result<bool, RunnerError> {
+    match observed {
+        Some(hex) if !digest_matches(expected, &hex) => Err(RunnerError::task_invocation(
+            format!("immutable workspace {kind} `{path}` has different bytes; run `{HOST_REPREPARE_COMMAND}` with a fresh container"),
+        )),
+        Some(_) => Ok(false),
+        None => Ok(true),
     }
-    if !installed
-        .as_deref()
-        .is_some_and(|hex| digest_matches(&binary.digest, hex))
-    {
-        let staging = render_workspace_effigy_staging_path();
-        guest.ensure_dir(BINARY_ROOT, 0o755)?;
-        guest.ensure_dir(&binary_dir(&binary.digest), 0o755)?;
-        guest.stage_host_file(artifact, &staging)?;
-        guest.install_executable(&staging, &executable)?;
-        guest.ensure_dir(&binary_dir(&binary.digest), 0o555)?;
-        // The bytes the guest will run must be the bytes the host pinned.
-        let copied = guest.file_sha256(&executable)?;
-        if !copied
-            .as_deref()
-            .is_some_and(|hex| digest_matches(&binary.digest, hex))
-        {
-            return Err(RunnerError::task_invocation(format!(
-                "installed workspace executable `{executable}` does not match the pinned digest \
-                 {}; the container refused the copy",
-                binary.digest
-            )));
-        }
-    }
-    guest.replace_pointer(BINARY_CURRENT_PATH, &binary.digest)?;
-    guest.replace_link(CONTAINER_WORKSPACE_EFFIGY_ENTRY_PATH, &executable)?;
-    // Receipts the existing handoff and status probes read.
-    guest.replace_pointer(
-        CONTAINER_WORKSPACE_EFFIGY_ACTIVE_VERSION_PATH,
-        &binary.version,
-    )?;
-    // The guest resolves its own active version from the file beside the
-    // executable it runs, and that executable is the digest-addressed object,
-    // not the entry link (an executed symlink resolves to its target). Record
-    // the authenticated version there so the client, the context and this host
-    // can agree on it (contract 052 §8.9).
-    publish_guest_active_version(guest, &executable, &binary.version)?;
-    if let Some(install_identity) = install_identity {
-        guest.replace_pointer(
-            CONTAINER_WORKSPACE_EFFIGY_INSTALL_IDENTITY_PATH,
-            install_identity,
-        )?;
-    }
-    Ok(())
-}
-
-/// Publish immutable snapshots before the context that names their digests.
-fn publish_source_snapshots(
-    guest: &mut dyn GuestWorkspace,
-    snapshots: &[(String, Vec<u8>)],
-) -> Result<(), RunnerError> {
-    for (digest, bytes) in snapshots {
-        let directory = snapshot_dir(digest);
-        let path = snapshot_path(digest);
-        guest.ensure_dir(&directory, 0o755)?;
-        match guest.file_sha256(&path)? {
-            Some(hex) if !digest_matches(digest, &hex) => return Err(RunnerError::task_invocation(
-                format!("immutable workspace snapshot `{path}` has different bytes; run `{HOST_REPREPARE_COMMAND}` with a fresh container")
-            )),
-            Some(_) => {},
-            None => guest.write_file(&path, bytes, 0o444)?,
-        }
-        guest.ensure_dir(&directory, 0o555)?;
-    }
-    Ok(())
-}
-
-/// Record the authenticated version beside the guest object a selection names.
-///
-/// A guest Effigy resolves its own active version from the file beside the
-/// executable it runs (`effigy_core::build_info::active_version`), and the
-/// executable it runs is the digest-addressed object, never the entry link: an
-/// executed symlink resolves to its target. Without this file the guest falls
-/// back to the crate's package version, so a locally built artifact whose
-/// recorded version carries a build stamp can never agree with the context that
-/// pins it. The bytes are the version the host already authenticated from the
-/// artifact and compared with its own; the object's digest stays the authority
-/// for *which* bytes run.
-pub(in crate::runner) fn publish_guest_active_version(
-    guest: &mut dyn GuestWorkspace,
-    executable: &str,
-    version: &str,
-) -> Result<(), RunnerError> {
-    let version = version.trim();
-    if version.is_empty() {
-        return Err(RunnerError::task_invocation(
-            "the pinned guest artifact records no active version",
-        ));
-    }
-    let path = effigy_core::build_info::active_version_file(Path::new(executable))
-        .to_string_lossy()
-        .into_owned();
-    let bytes = version.as_bytes();
-    if let Some(existing) = guest.read_file(&path)? {
-        if existing == bytes {
-            return Ok(());
-        }
-        return Err(RunnerError::task_invocation(format!(
-            "the guest records another version beside the executable `{executable}` it runs"
-        )));
-    }
-    // The store directory beside the object is sealed to 0555 after a
-    // publication, and the guest normally writes as root. An adapter that does
-    // not model root (the disk and fake guests, and a fixture running as the
-    // operator) needs the directory writable for this one creation, so open it,
-    // publish the immutable object, and seal it again. The final state is the
-    // same seal; the object itself is never replaced.
-    if let Some(parent) = Path::new(&path).parent().and_then(Path::to_str) {
-        guest.ensure_dir(parent, 0o755)?;
-    }
-    guest.write_no_replace(&path, bytes, 0o444)?;
-    if let Some(parent) = Path::new(&path).parent().and_then(Path::to_str) {
-        guest.ensure_dir(parent, 0o555)?;
-    }
-    if guest.read_file(&path)?.as_deref() != Some(bytes) {
-        return Err(RunnerError::task_invocation(format!(
-            "the guest did not record its pinned version beside `{executable}`"
-        )));
-    }
-    Ok(())
 }
