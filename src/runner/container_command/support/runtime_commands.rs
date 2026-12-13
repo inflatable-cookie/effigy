@@ -162,28 +162,53 @@ pub(in crate::runner::container_command) fn run_runtime_volume_capture(
     profile: &str,
     command: &DockerCommand,
 ) -> Result<Output, RunnerError> {
-    if command.program == "__effigy_volume_usage" {
-        return run_runtime_volume_usage_capture(repo_root, profile, command);
-    }
-    if command.program == "__effigy_volume_usage_batch" {
-        return run_runtime_volume_usage_batch_capture(repo_root, profile, command);
-    }
-    let plan = runtime_volume_plan(repo_root, profile, command)?;
-    capture_runtime(repo_root, &command.description, &plan.program, &plan.args)
+    capture_volume_command(repo_root, profile, command, endpoint_backend(profile))
 }
 
-/// Resolve one exact backend command without executing it, for kernel custody.
-pub(in crate::runner::container_command) fn runtime_volume_plan(
+/// Inventory names an observed provider, independent of the Compose backend
+/// preference used for project commands.
+pub(in crate::runner::container_command) fn run_inventory_volume_capture(
     repo_root: &Path,
     profile: &str,
     command: &DockerCommand,
+) -> Result<Output, RunnerError> {
+    let backend = if profile == effigy_containers::backend::DOCKER_RUNTIME_ENDPOINT {
+        BackendId::docker_compose()
+    } else {
+        BackendId::colima_nerdctl()
+    };
+    capture_volume_command(repo_root, profile, command, backend)
+}
+
+fn capture_volume_command(
+    repo_root: &Path,
+    profile: &str,
+    command: &DockerCommand,
+    backend: BackendId,
+) -> Result<Output, RunnerError> {
+    if command.program == "__effigy_volume_usage" {
+        return run_runtime_volume_usage_capture(repo_root, profile, command, backend);
+    }
+    if command.program == "__effigy_volume_usage_batch" {
+        return run_runtime_volume_usage_batch_capture(repo_root, profile, command, backend);
+    }
+    let plan = runtime_volume_plan(repo_root, profile, command, backend)?;
+    let program =
+        effigy_containers::compose::resolve_host_cli_program(&plan.program.to_string_lossy());
+    capture_runtime(repo_root, &command.description, &program, &plan.args)
+}
+
+fn runtime_volume_plan(
+    repo_root: &Path,
+    profile: &str,
+    command: &DockerCommand,
+    backend: BackendId,
 ) -> Result<effigy_containers::ContainerRuntimeInvocationPlan, RunnerError> {
     let docker_args = runtime_args(&command.args);
     let request =
         ContainerManagerRequest::new(repo_root).interrupt_policy(ContainerInterruptPolicy::Forward);
-    // The endpoint carries the exact backend; see `endpoint_backend`.
     let mut detection = ContainerBackendDetection::from_env_and_path();
-    detection.backend_override = Some(endpoint_backend(profile));
+    detection.backend_override = Some(backend);
     ContainerManager::defaults()
         .runtime_invocation_plan(
             &request,
@@ -203,14 +228,14 @@ fn run_runtime_volume_usage_capture(
     repo_root: &Path,
     profile: &str,
     command: &DockerCommand,
+    backend: BackendId,
 ) -> Result<Output, RunnerError> {
     let Some(mount_point) = command.args.first() else {
         return Err(RunnerError::task_invocation(
             "runtime volume usage command requires one mount-point argument",
         ));
     };
-    let backend_id = endpoint_backend(profile);
-    let (program, args) = if backend_id == BackendId::docker_compose() {
+    let (program, args) = if backend == BackendId::docker_compose() {
         (
             OsString::from("du"),
             vec![OsString::from("-sk"), OsString::from(mount_point)],
@@ -238,14 +263,14 @@ fn run_runtime_volume_usage_batch_capture(
     repo_root: &Path,
     profile: &str,
     command: &DockerCommand,
+    backend: BackendId,
 ) -> Result<Output, RunnerError> {
     if command.args.is_empty() {
         return Err(RunnerError::task_invocation(
             "runtime volume usage batch command requires one or more mount-point arguments",
         ));
     }
-    let backend_id = endpoint_backend(profile);
-    let (program, args) = if backend_id == BackendId::docker_compose() {
+    let (program, args) = if backend == BackendId::docker_compose() {
         let mut args = vec![OsString::from("-sk")];
         args.extend(command.args.iter().map(OsString::from));
         (OsString::from("du"), args)

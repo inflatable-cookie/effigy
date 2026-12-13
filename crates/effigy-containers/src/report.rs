@@ -239,6 +239,24 @@ pub struct ContainerVolumeGlobalEntry {
     pub orphan_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct VolumeDiscoveryFailure {
+    pub backend: &'static str,
+    pub profile: String,
+    pub stage: &'static str,
+    pub error: String,
+}
+
+impl std::fmt::Display for VolumeDiscoveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} profile `{}` ({}): {}",
+            self.backend, self.profile, self.stage, self.error
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerVolumePruneEntry {
     pub name: String,
@@ -1032,7 +1050,9 @@ pub fn volume_list_report(
     scope_label: &str,
     filter_label: Option<&str>,
     volumes: &[ContainerVolumeGlobalEntry],
+    failures: &[VolumeDiscoveryFailure],
 ) -> ContainerCommandReport {
+    let complete = failures.is_empty();
     let matched_count = volumes.iter().filter(|volume| volume.orphaned).count();
     let in_use_count = volumes.iter().filter(|volume| volume.in_use).count();
     let mut json = json!({
@@ -1041,6 +1061,8 @@ pub fn volume_list_report(
         "ok": true,
         "scope": scope_label,
         "filter": filter_label,
+        "complete": complete,
+        "failures": failures,
         "volume_count": volumes.len(),
         "in_use_count": in_use_count,
         "inactive_count": volumes.len().saturating_sub(in_use_count),
@@ -1076,7 +1098,7 @@ pub fn volume_list_report(
         }
     }
 
-    if volumes.is_empty() {
+    if complete && volumes.is_empty() {
         return ContainerCommandReport {
             json,
             success_text: match filter_label {
@@ -1105,7 +1127,8 @@ pub fn volume_list_report(
     }
 
     let mut lines = vec![format!(
-        "[ok] {} Effigy-managed volume{} in {} (in_use={}, inactive={}, {}={})",
+        "{} {} Effigy-managed volume{} in {} (in_use={}, inactive={}, {}={})",
+        if complete { "[ok]" } else { "[partial]" },
         volumes.len(),
         if volumes.len() == 1 { "" } else { "s" },
         scope_label,
@@ -1117,6 +1140,9 @@ pub fn volume_list_report(
         },
         matched_count
     )];
+    for failure in failures {
+        lines.push(format!("[warn] {failure}"));
+    }
     for (index, (heading, entries)) in grouped.into_iter().enumerate() {
         if index > 0 {
             lines.push(String::new());

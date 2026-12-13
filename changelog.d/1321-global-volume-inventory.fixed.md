@@ -1,0 +1,1 @@
+Global volume inventory now reports managed Colima volumes on large profiles, including persistent data from missing checkouts. Incomplete discovery identifies the failed profiles and blocks volume pruning, and persistent data stays out of orphan and dormant cleanup.

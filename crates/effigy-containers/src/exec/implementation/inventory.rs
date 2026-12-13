@@ -59,6 +59,7 @@ fn collect_running_compose_container_inventory(
 ) -> RunningComposeContainerInventory {
     let mut inventory = RunningComposeContainerInventory::default();
     if docker_participation == RuntimeParticipation::Participating {
+        inventory.profiles.push(RuntimeInventoryProfile::Docker);
         match docker_rows() {
             Ok(rows) => {
                 inventory
@@ -88,6 +89,9 @@ fn collect_running_compose_container_inventory(
                     });
                 }
                 for profile in running {
+                    inventory
+                        .profiles
+                        .push(RuntimeInventoryProfile::Colima(profile.clone()));
                     match profile_rows(&profile) {
                         Ok(rows) => inventory.rows.extend(rows.into_iter().map(|row| {
                             RunningComposeContainerProfiled {

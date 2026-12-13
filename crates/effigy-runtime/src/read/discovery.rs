@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use effigy_containers::{
     exec::{
         infer_host_working_dir_for_container, list_running_compose_containers_profiled,
-        RunningComposeContainer,
+        RunningComposeContainer, RunningComposeContainerProfiled,
     },
     load_all_container_policies, EffectiveContainerPolicy,
 };
@@ -36,6 +36,12 @@ pub(crate) fn discover_running_environments(
 ) -> Result<Vec<DiscoveredRunningEnvironment>, EffigyRuntimeError> {
     let rows = list_running_compose_containers_profiled()
         .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
+    Ok(resolve_running_environments(rows))
+}
+
+pub(crate) fn resolve_running_environments(
+    rows: impl IntoIterator<Item = RunningComposeContainerProfiled>,
+) -> Vec<DiscoveredRunningEnvironment> {
     let mut grouped: BTreeMap<(String, String), Vec<_>> = BTreeMap::new();
     for profiled in rows {
         let row = profiled.row;
@@ -87,7 +93,7 @@ pub(crate) fn discover_running_environments(
             .cmp(&right.repo_root)
             .then(left.policy.name.cmp(&right.policy.name))
     });
-    Ok(environments)
+    environments
 }
 
 pub(crate) fn filter_running_environments_for_scope(

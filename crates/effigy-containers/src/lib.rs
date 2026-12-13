@@ -70,7 +70,7 @@ pub use report::{
     ContainerCommandReport, ContainerDataHookResult, ContainerDataTransferAction,
     ContainerDataVolumeEntry, ContainerServiceHealth, ContainerStatsAllEntry,
     ContainerStatsService, ContainerStatusAllEntry, ContainerStatusService,
-    ContainerVolumeGlobalEntry, ContainerVolumePruneEntry,
+    ContainerVolumeGlobalEntry, ContainerVolumePruneEntry, VolumeDiscoveryFailure,
 };
 pub use workspace::resolve_operator_workspace_for_container;
 /// The Effigy state home for this process: `~/.effigy`, or the private

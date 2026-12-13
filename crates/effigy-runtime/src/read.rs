@@ -30,7 +30,8 @@ use crate::signals::{run_runtime_plan_capture, spawn_runtime_plan_inherit};
 use crate::{Capability, EffigyRuntimeError};
 pub(crate) use discovery::{
     discover_effigy_repos_under, discover_running_environments,
-    filter_running_environments_for_scope, DiscoveredRunningEnvironment,
+    filter_running_environments_for_scope, resolve_running_environments,
+    DiscoveredRunningEnvironment,
 };
 pub use discovery::{resolve_effigy_repo_root, working_dir_belongs_to_repo, MAX_REPO_ROOT_WALKUP};
 use report::{annotate_warning_lines, environment_status_entry, render_container_report};

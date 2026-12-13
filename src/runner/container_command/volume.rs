@@ -7,7 +7,14 @@ use crate::runner::command_context::{active_invocation_cwd, resolve_active_comma
 use crate::runner::error::RunnerError;
 
 use super::data::maybe_confirm_destructive_container_action;
-use super::runtime_volume_capture;
+fn runtime_volume_capture(
+    cwd: &std::path::Path,
+    profile: &str,
+    command: &effigy_catalog::volumes::DockerCommand,
+) -> Result<std::process::Output, effigy_runtime::EffigyRuntimeError> {
+    super::support::run_inventory_volume_capture(cwd, profile, command)
+        .map_err(super::runtime_error_from_runner)
+}
 
 pub(super) fn run_container_volume_command(
     repo_override: Option<std::path::PathBuf>,

@@ -1,20 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Output;
 
 use effigy_catalog::volumes::{
-    list_all_volumes_command, parse_listed_volume_names, parse_volume_usage_bytes_map,
-    volume_usage_batch_command, DockerCommand,
+    parse_volume_usage_bytes_map, volume_usage_batch_command, DockerCommand, RuntimeVolumeMetadata,
 };
 use effigy_containers::{
-    exec::running_colima_profiles, load_all_container_policies, ContainerVolumeGlobalEntry,
+    exec::{
+        discover_running_compose_containers, RunningComposeContainerInventory,
+        RuntimeInventoryProfile,
+    },
+    load_all_container_policies, ContainerVolumeGlobalEntry, VolumeDiscoveryFailure,
 };
 
-use super::volume_io::inspect_runtime_volume_metadata_batch;
-use crate::read::discover_running_environments;
+use super::volume_io::{
+    inspect_runtime_volume_metadata_batch_strict, list_runtime_volume_names, VOLUME_BATCH_SIZE,
+};
+use crate::read::{resolve_running_environments, DiscoveredRunningEnvironment};
 use crate::EffigyRuntimeError;
 
-const DOCKER_RUNTIME_PROFILE: &str = "docker";
+use effigy_containers::backend::DOCKER_RUNTIME_ENDPOINT as DOCKER_RUNTIME_PROFILE;
 const LABEL_MANAGED: &str = "com.effigy.managed";
 const LABEL_PROJECT: &str = "com.effigy.project";
 const LABEL_REPO_ROOT: &str = "com.effigy.repo-root";
@@ -30,7 +35,7 @@ struct VolumeOwnershipHint {
     repo_root: String,
     service: String,
     mount_target: Option<String>,
-    persist: bool,
+    persist: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,210 +48,410 @@ struct LegacyVolumeInference {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProjectVolumeState {
     repo_root: String,
-    mounted_names: BTreeSet<String>,
     running_services: BTreeSet<String>,
+    mounted_names: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
 struct RuntimeInspectRecord {
-    #[serde(rename = "Mounts", default)]
-    mounts: Vec<RuntimeInspectMount>,
+    #[serde(
+        rename = "Mounts",
+        deserialize_with = "serde::Deserialize::deserialize"
+    )]
+    mounts: Option<Vec<RuntimeInspectMount>>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
 struct RuntimeInspectMount {
     #[serde(rename = "Type")]
-    mount_type: Option<String>,
+    mount_type: String,
     #[serde(rename = "Name")]
     name: Option<String>,
     #[serde(rename = "Destination")]
     destination: Option<String>,
 }
 
+#[derive(Default)]
+pub(super) struct VolumeInventory {
+    pub(super) entries: Vec<ContainerVolumeGlobalEntry>,
+    pub(super) failures: Vec<VolumeDiscoveryFailure>,
+    running_projects: BTreeSet<String>,
+}
+
+impl VolumeInventory {
+    pub(super) fn into_complete_entries(
+        self,
+    ) -> Result<Vec<ContainerVolumeGlobalEntry>, EffigyRuntimeError> {
+        if self.failures.is_empty() {
+            return Ok(self.entries);
+        }
+        let failures = self
+            .failures
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        Err(EffigyRuntimeError::task_invocation(format!(
+            "volume prune requires complete discovery:\n{}",
+            failures.join("\n")
+        )))
+    }
+}
+
 pub(super) fn collect_global_volume_entries<F>(
     cwd: &Path,
     orphans_only: bool,
     run_runtime_volume_capture: &F,
-) -> Result<Vec<ContainerVolumeGlobalEntry>, EffigyRuntimeError>
+) -> VolumeInventory
 where
     F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
 {
-    let mut entries = Vec::new();
-    let mut ownership_cache = BTreeMap::<String, RepoOwnershipState>::new();
-    let ownership_hints = collect_running_volume_ownership_hints(cwd, run_runtime_volume_capture)?;
-    let project_states = collect_project_volume_states(cwd, run_runtime_volume_capture)?;
-    let mut runtime_profiles = vec![DOCKER_RUNTIME_PROFILE.to_owned()];
-    runtime_profiles.extend(running_colima_profiles(cwd).unwrap_or_default());
+    collect_volume_inventory(
+        cwd,
+        orphans_only,
+        discover_running_compose_containers(),
+        run_runtime_volume_capture,
+    )
+}
 
-    for profile in runtime_profiles {
-        let Ok(listed) = run_runtime_volume_capture(cwd, &profile, &list_all_volumes_command())
-        else {
-            continue;
-        };
-        let names = parse_listed_volume_names(String::from_utf8_lossy(&listed.stdout).as_ref());
-        let metadata = inspect_runtime_volume_metadata_batch(
-            cwd,
-            &profile,
-            &names,
-            run_runtime_volume_capture,
-        )?
-        .into_iter()
-        .filter(volume_has_effigy_ownership_signal)
-        .collect::<Vec<_>>();
-        let missing_mount_points = metadata
-            .iter()
-            .filter(|entry| entry.size_bytes.is_none())
-            .filter_map(|entry| entry.mount_point.clone())
-            .collect::<Vec<_>>();
-        let usage_by_mount_point = if missing_mount_points.is_empty() {
-            BTreeMap::new()
-        } else {
-            run_runtime_volume_capture(
-                cwd,
-                &profile,
-                &volume_usage_batch_command(&missing_mount_points),
+fn collect_volume_inventory<F>(
+    cwd: &Path,
+    orphans_only: bool,
+    running: RunningComposeContainerInventory,
+    capture: &F,
+) -> VolumeInventory
+where
+    F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
+{
+    let mut inventory = VolumeInventory::default();
+    for failure in running.failures {
+        let (backend, profile, stage) = if failure.backend == "docker" {
+            (
+                "docker",
+                DOCKER_RUNTIME_PROFILE.to_owned(),
+                "container-list",
             )
-            .ok()
-            .map(|output| {
-                parse_volume_usage_bytes_map(String::from_utf8_lossy(&output.stdout).as_ref())
-            })
-            .unwrap_or_default()
+        } else if failure.profile == "profile-list" {
+            ("containerd", failure.profile, "profile-list")
+        } else {
+            ("containerd", failure.profile, "container-list")
         };
-
-        for metadata in metadata {
-            let project_name = volume_project_name(&metadata.labels);
-            let legacy_inference = project_name
-                .as_deref()
-                .map(|project_name| infer_legacy_volume_details(project_name, &metadata.name));
-            let project_state = project_name.as_ref().and_then(|project_name| {
-                project_states.get(&(profile.clone(), project_name.clone()))
-            });
-            let ownership_hint = project_name.as_ref().and_then(|project_name| {
-                ownership_hints.get(&(profile.clone(), project_name.clone(), metadata.name.clone()))
-            });
-            let repo_root = metadata
-                .labels
-                .get(LABEL_REPO_ROOT)
-                .cloned()
-                .or_else(|| ownership_hint.map(|hint| hint.repo_root.clone()))
-                .or_else(|| project_state.map(|state| state.repo_root.clone()));
-            let logical_volume_name = metadata
-                .labels
-                .get(LABEL_VOLUME_NAME)
-                .map(String::as_str)
-                .unwrap_or(metadata.name.as_str());
-            let orphan_reason = repo_root.as_deref().and_then(|repo_root| {
-                orphan_reason(repo_root, logical_volume_name, &mut ownership_cache)
-            });
-            let orphaned = orphan_reason.is_some();
-            let in_use = volume_is_in_use(project_state, ownership_hint, &metadata.name);
-            if orphans_only && !orphaned {
-                continue;
-            }
-            let size_bytes = metadata.size_bytes.or_else(|| {
-                metadata
-                    .mount_point
-                    .as_deref()
-                    .and_then(|mount| usage_by_mount_point.get(mount).copied())
-            });
-            let service = metadata
-                .labels
-                .get(LABEL_SERVICE)
-                .cloned()
-                .or_else(|| ownership_hint.map(|hint| hint.service.clone()))
-                .or_else(|| {
-                    legacy_inference
-                        .as_ref()
-                        .and_then(|hint| hint.service.clone())
-                });
-            let mount_target = metadata
-                .labels
-                .get(LABEL_MOUNT_TARGET)
-                .cloned()
-                .or_else(|| ownership_hint.and_then(|hint| hint.mount_target.clone()))
-                .or_else(|| {
-                    legacy_inference
-                        .as_ref()
-                        .and_then(|hint| hint.mount_target.clone())
-                });
-            let persist = metadata
-                .labels
-                .get(LABEL_PERSIST)
-                .map(|value| value.eq_ignore_ascii_case("true"))
-                .or_else(|| ownership_hint.map(|hint| hint.persist))
-                .or_else(|| legacy_inference.as_ref().and_then(|hint| hint.persist));
-            if should_skip_legacy_noise_volume(&metadata.name, service.as_deref(), persist) {
-                continue;
-            }
-            entries.push(ContainerVolumeGlobalEntry {
-                name: metadata.name,
-                backend: if profile == DOCKER_RUNTIME_PROFILE {
-                    "docker".to_owned()
-                } else {
-                    "containerd".to_owned()
-                },
-                profile: profile.clone(),
-                project_name,
-                repo_root,
-                service,
-                mount_target,
-                persist,
-                size_bytes,
-                in_use,
-                orphaned,
-                orphan_reason,
-            });
-        }
+        inventory.failures.push(VolumeDiscoveryFailure {
+            backend,
+            profile,
+            stage,
+            error: failure.error,
+        });
     }
 
-    entries.sort_by(|left, right| {
+    let mut ownership_cache = BTreeMap::new();
+    let mut mounts_by_container = BTreeMap::new();
+    let mut mounted_volumes = BTreeSet::new();
+    let ambiguous_docker_profile = running.profiles.iter().any(
+        |profile| matches!(profile, RuntimeInventoryProfile::Colima(name) if name == DOCKER_RUNTIME_PROFILE)
+    );
+    for row in &running.rows {
+        let profile = &row.profile;
+        if ambiguous_docker_profile && profile == DOCKER_RUNTIME_PROFILE {
+            continue;
+        }
+        let name = &row.row.container_name;
+        match inspect_runtime_volume_mounts(cwd, profile, name, capture) {
+            Ok(mounts) => {
+                mounted_volumes.extend(
+                    mounts
+                        .iter()
+                        .map(|mount| (profile.clone(), mount.name.clone())),
+                );
+                mounts_by_container.insert((profile.clone(), name.clone()), mounts);
+            }
+            Err(error) => inventory.failures.push(discovery_failure(
+                profile,
+                "container-inspect",
+                format!("{name}: {error}"),
+            )),
+        }
+    }
+    let (ownership_hints, project_states) =
+        running_volume_ownership(
+            resolve_running_environments(running.rows.into_iter().filter(|row| {
+                !(ambiguous_docker_profile && row.profile == DOCKER_RUNTIME_PROFILE)
+            })),
+            &mounts_by_container,
+        );
+
+    for endpoint in running.profiles {
+        let profile = match &endpoint {
+            RuntimeInventoryProfile::Docker => DOCKER_RUNTIME_PROFILE,
+            RuntimeInventoryProfile::Colima(profile) if profile == DOCKER_RUNTIME_PROFILE => {
+                inventory.failures.push(VolumeDiscoveryFailure {
+                    backend: "containerd",
+                    profile: profile.clone(),
+                    stage: "profile-list",
+                    error: "profile name conflicts with the Docker endpoint".to_owned(),
+                });
+                continue;
+            }
+            RuntimeInventoryProfile::Colima(profile) => profile,
+        };
+        let names = match list_runtime_volume_names(cwd, profile, capture) {
+            Ok(names) => names,
+            Err(error) => {
+                inventory
+                    .failures
+                    .push(discovery_failure(profile, "volume-list", error));
+                continue;
+            }
+        };
+        let first_entry = inventory.entries.len();
+        let mut missing_sizes = Vec::new();
+        for chunk in names.chunks(VOLUME_BATCH_SIZE) {
+            let metadata =
+                match inspect_runtime_volume_metadata_batch_strict(cwd, profile, chunk, capture) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        inventory.failures.push(discovery_failure(
+                            profile,
+                            "volume-inspect",
+                            format!("batch starting at `{}`: {error}", chunk[0]),
+                        ));
+                        continue;
+                    }
+                };
+
+            for metadata in metadata
+                .into_iter()
+                .filter(volume_has_effigy_ownership_signal)
+            {
+                if let Some(value) = metadata.labels.get(LABEL_PERSIST) {
+                    if !value.eq_ignore_ascii_case("true") && !value.eq_ignore_ascii_case("false") {
+                        inventory.failures.push(discovery_failure(
+                            profile,
+                            "volume-inspect",
+                            format!("`{}` has an invalid {LABEL_PERSIST} label", metadata.name),
+                        ));
+                        continue;
+                    }
+                }
+                let project_name = volume_project_name(&metadata.labels);
+                let project_state = project_name.as_ref().and_then(|project_name| {
+                    project_states.get(&(profile.to_owned(), project_name.clone()))
+                });
+                let ownership_hint = project_name.as_ref().and_then(|project_name| {
+                    ownership_hints.get(&(
+                        profile.to_owned(),
+                        project_name.clone(),
+                        metadata.name.clone(),
+                    ))
+                });
+                let Some(mut entry) =
+                    volume_entry(&metadata, profile, project_state, ownership_hint)
+                else {
+                    continue;
+                };
+                if entry.in_use {
+                    inventory
+                        .running_projects
+                        .extend(entry.project_name.clone());
+                }
+                entry.in_use |= mounted_volumes.contains(&(profile.to_owned(), entry.name.clone()));
+                if entry.persist != Some(true)
+                    && !should_skip_legacy_noise_volume(
+                        &entry.name,
+                        entry.service.as_deref(),
+                        entry.persist,
+                    )
+                {
+                    if let Some(repo_root) = entry.repo_root.as_deref() {
+                        let logical_name = metadata
+                            .labels
+                            .get(LABEL_VOLUME_NAME)
+                            .unwrap_or(&entry.name);
+                        match orphan_reason(repo_root, logical_name, &mut ownership_cache) {
+                            Ok(reason) => {
+                                entry.orphaned = reason.is_some();
+                                entry.orphan_reason = reason;
+                            }
+                            Err(error) => inventory.failures.push(discovery_failure(
+                                profile,
+                                "repo-ownership",
+                                error,
+                            )),
+                        }
+                    }
+                }
+                if orphans_only && !entry.orphaned {
+                    continue;
+                }
+                if entry.size_bytes.is_none() {
+                    if let Some(mount_point) = metadata.mount_point {
+                        missing_sizes.push((inventory.entries.len() - first_entry, mount_point));
+                    }
+                }
+                inventory.entries.push(entry);
+            }
+        }
+        measure_volume_sizes(
+            cwd,
+            profile,
+            &mut inventory.entries[first_entry..],
+            missing_sizes,
+            capture,
+        );
+    }
+
+    inventory.entries.sort_by(|left, right| {
         left.repo_root
             .cmp(&right.repo_root)
             .then_with(|| left.project_name.cmp(&right.project_name))
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.profile.cmp(&right.profile))
     });
-    Ok(entries)
+    inventory.failures.sort();
+    inventory.failures.dedup();
+    inventory
+}
+
+fn backend_label(profile: &str) -> &'static str {
+    if profile == DOCKER_RUNTIME_PROFILE {
+        "docker"
+    } else {
+        "containerd"
+    }
+}
+
+fn discovery_failure(
+    profile: &str,
+    stage: &'static str,
+    error: impl ToString,
+) -> VolumeDiscoveryFailure {
+    VolumeDiscoveryFailure {
+        backend: backend_label(profile),
+        profile: profile.to_owned(),
+        stage,
+        error: error.to_string(),
+    }
+}
+
+fn volume_entry(
+    metadata: &RuntimeVolumeMetadata,
+    profile: &str,
+    project_state: Option<&ProjectVolumeState>,
+    ownership_hint: Option<&VolumeOwnershipHint>,
+) -> Option<ContainerVolumeGlobalEntry> {
+    let project_name = volume_project_name(&metadata.labels);
+    let legacy = project_name
+        .as_deref()
+        .map(|project_name| infer_legacy_volume_details(project_name, &metadata.name));
+    let label = |name| metadata.labels.get(name).cloned();
+    let repo_root = label(LABEL_REPO_ROOT)
+        .or_else(|| ownership_hint.map(|hint| hint.repo_root.clone()))
+        .or_else(|| project_state.map(|state| state.repo_root.clone()));
+    let service = label(LABEL_SERVICE)
+        .or_else(|| ownership_hint.map(|hint| hint.service.clone()))
+        .or_else(|| legacy.as_ref().and_then(|hint| hint.service.clone()));
+    let mount_target = label(LABEL_MOUNT_TARGET)
+        .or_else(|| ownership_hint.and_then(|hint| hint.mount_target.clone()))
+        .or_else(|| legacy.as_ref().and_then(|hint| hint.mount_target.clone()));
+    let hinted_persistence = ownership_hint.and_then(|hint| hint.persist);
+    let persist = if hinted_persistence == Some(true) {
+        Some(true)
+    } else {
+        metadata
+            .labels
+            .get(LABEL_PERSIST)
+            .map(|value| value.eq_ignore_ascii_case("true"))
+            .or(hinted_persistence)
+            .or_else(|| legacy.as_ref().and_then(|hint| hint.persist))
+    };
+    if !volume_is_explicitly_managed(metadata)
+        && should_skip_legacy_noise_volume(&metadata.name, service.as_deref(), persist)
+    {
+        return None;
+    }
+    let in_use = volume_is_in_use(project_state, ownership_hint, &metadata.name);
+    Some(ContainerVolumeGlobalEntry {
+        name: metadata.name.clone(),
+        backend: backend_label(profile).to_owned(),
+        profile: profile.to_owned(),
+        project_name,
+        repo_root,
+        service,
+        mount_target,
+        persist,
+        size_bytes: metadata.size_bytes,
+        in_use,
+        orphaned: false,
+        orphan_reason: None,
+    })
+}
+
+fn measure_volume_sizes<F>(
+    cwd: &Path,
+    profile: &str,
+    entries: &mut [ContainerVolumeGlobalEntry],
+    missing_sizes: Vec<(usize, String)>,
+    capture: &F,
+) where
+    F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
+{
+    let mount_points = missing_sizes
+        .iter()
+        .map(|(_, mount)| mount.clone())
+        .collect::<BTreeSet<_>>();
+    let mount_points = mount_points.into_iter().collect::<Vec<_>>();
+    let mut usage = BTreeMap::new();
+    for chunk in mount_points.chunks(VOLUME_BATCH_SIZE) {
+        // Size is optional. Its absence has no bearing on ownership or use.
+        if let Ok(output) = capture(cwd, profile, &volume_usage_batch_command(chunk)) {
+            usage.extend(parse_volume_usage_bytes_map(&String::from_utf8_lossy(
+                &output.stdout,
+            )));
+        }
+    }
+    for (index, mount) in missing_sizes {
+        entries[index].size_bytes = usage.get(&mount).copied();
+    }
 }
 
 pub(super) fn collect_repo_volume_entries<F>(
     repo_root: &Path,
     orphans_only: bool,
     run_runtime_volume_capture: &F,
-) -> Result<Vec<ContainerVolumeGlobalEntry>, EffigyRuntimeError>
+) -> Result<VolumeInventory, EffigyRuntimeError>
 where
     F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
 {
     let mut declared = DeclaredRepoVolumes::load(repo_root)?;
-    let all_entries = collect_global_volume_entries(repo_root, false, run_runtime_volume_capture)?;
-    declared.running_projects = all_entries
-        .iter()
-        .filter(|entry| entry.in_use)
-        .filter_map(|entry| entry.project_name.clone())
-        .collect();
-    let mut entries = all_entries
+    let mut inventory = collect_global_volume_entries(repo_root, false, run_runtime_volume_capture);
+    declared.running_projects = std::mem::take(&mut inventory.running_projects);
+    inventory.entries = inventory
+        .entries
         .into_iter()
         .filter(|entry| declared.matches_entry(entry))
         .map(|entry| declared.reconcile_entry(entry))
-        .collect::<Vec<_>>();
+        .collect();
     if orphans_only {
-        entries.retain(|entry| entry.orphaned);
+        inventory.entries.retain(|entry| entry.orphaned);
     }
-    entries.sort_by(|left, right| {
+    inventory.entries.sort_by(|left, right| {
         left.project_name
             .cmp(&right.project_name)
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.profile.cmp(&right.profile))
     });
-    Ok(entries)
+    Ok(inventory)
 }
 
 fn volume_has_effigy_ownership_signal(
     metadata: &effigy_catalog::volumes::RuntimeVolumeMetadata,
 ) -> bool {
-    metadata.labels.get(LABEL_MANAGED).map(String::as_str) == Some("true")
+    volume_is_explicitly_managed(metadata)
         || metadata.labels.contains_key(LABEL_COMPOSE_PROJECT)
             && metadata.labels.contains_key(LABEL_COMPOSE_VOLUME)
+}
+
+fn volume_is_explicitly_managed(metadata: &RuntimeVolumeMetadata) -> bool {
+    metadata.labels.get(LABEL_MANAGED).map(String::as_str) == Some("true")
 }
 
 fn volume_project_name(labels: &BTreeMap<String, String>) -> Option<String> {
@@ -256,98 +461,67 @@ fn volume_project_name(labels: &BTreeMap<String, String>) -> Option<String> {
         .or_else(|| labels.get(LABEL_COMPOSE_PROJECT).cloned())
 }
 
-fn collect_running_volume_ownership_hints<F>(
-    cwd: &Path,
-    run_runtime_volume_capture: &F,
-) -> Result<BTreeMap<(String, String, String), VolumeOwnershipHint>, EffigyRuntimeError>
-where
-    F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
-{
+type OwnershipHints = BTreeMap<(String, String, String), VolumeOwnershipHint>;
+type ProjectStates = BTreeMap<(String, String), ProjectVolumeState>;
+type ContainerMounts = BTreeMap<(String, String), Vec<RuntimeVolumeMount>>;
+
+fn running_volume_ownership(
+    environments: Vec<DiscoveredRunningEnvironment>,
+    mounts_by_container: &ContainerMounts,
+) -> (OwnershipHints, ProjectStates) {
     let mut hints = BTreeMap::new();
-    for environment in discover_running_environments()? {
+    let mut states = BTreeMap::new();
+    for environment in environments {
+        let profile = environment.runtime_profile;
+        let project = environment.policy.project_name;
+        let mut running_services = BTreeSet::new();
+        let mut mounted_names = BTreeSet::new();
         for volume in environment.policy.managed_volumes {
             hints.insert(
-                (
-                    environment.runtime_profile.clone(),
-                    environment.policy.project_name.clone(),
-                    volume.name.clone(),
-                ),
+                (profile.clone(), project.clone(), volume.name),
                 VolumeOwnershipHint {
                     repo_root: environment.repo_root.clone(),
                     service: volume.service,
                     mount_target: volume.mount_target,
-                    persist: volume.persist,
+                    persist: Some(volume.persist),
                 },
             );
         }
-        for service in &environment.services {
-            let mounts = inspect_runtime_volume_mounts(
-                cwd,
-                &environment.runtime_profile,
-                &service.container_name,
-                run_runtime_volume_capture,
-            )?;
-            for mount in mounts {
-                let destination = mount.destination;
-                let persist = infer_legacy_persistence("", Some(&destination)).unwrap_or(false);
-                hints
-                    .entry((
-                        environment.runtime_profile.clone(),
-                        environment.policy.project_name.clone(),
-                        mount.name,
-                    ))
-                    .or_insert_with(|| VolumeOwnershipHint {
-                        repo_root: environment.repo_root.clone(),
-                        service: service
-                            .service
-                            .clone()
-                            .unwrap_or_else(|| service.container_name.clone()),
-                        mount_target: Some(destination),
-                        persist,
-                    });
-            }
-        }
-    }
-    Ok(hints)
-}
-
-fn collect_project_volume_states<F>(
-    cwd: &Path,
-    run_runtime_volume_capture: &F,
-) -> Result<BTreeMap<(String, String), ProjectVolumeState>, EffigyRuntimeError>
-where
-    F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
-{
-    let mut states = BTreeMap::new();
-    for environment in discover_running_environments()? {
-        let mut mounted_names = BTreeSet::new();
-        let mut running_services = BTreeSet::new();
-        for service in &environment.services {
-            if let Some(name) = service.service.as_deref() {
-                running_services.insert(name.to_owned());
-            }
+        for service in environment.services {
             running_services.insert(service.container_name.clone());
-            let mounts = inspect_runtime_volume_mounts(
-                cwd,
-                &environment.runtime_profile,
-                &service.container_name,
-                run_runtime_volume_capture,
-            )?;
-            mounted_names.extend(mounts.into_iter().map(|mount| mount.name));
+            let service_name = service
+                .service
+                .unwrap_or_else(|| service.container_name.clone());
+            running_services.insert(service_name.clone());
+            if let Some(mounts) =
+                mounts_by_container.get(&(profile.clone(), service.container_name))
+            {
+                for mount in mounts {
+                    mounted_names.insert(mount.name.clone());
+                    hints
+                        .entry((profile.clone(), project.clone(), mount.name.clone()))
+                        .or_insert_with(|| VolumeOwnershipHint {
+                            repo_root: environment.repo_root.clone(),
+                            service: service_name.clone(),
+                            mount_target: Some(mount.destination.clone()),
+                            persist: infer_legacy_persistence(
+                                &mount.name,
+                                Some(&mount.destination),
+                            ),
+                        });
+                }
+            }
         }
         states.insert(
-            (
-                environment.runtime_profile.clone(),
-                environment.policy.project_name.clone(),
-            ),
+            (profile, project),
             ProjectVolumeState {
                 repo_root: environment.repo_root,
-                mounted_names,
                 running_services,
+                mounted_names,
             },
         );
     }
-    Ok(states)
+    (hints, states)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,10 +538,8 @@ fn volume_is_in_use(
     let Some(state) = project_state else {
         return false;
     };
-    if state.mounted_names.contains(volume_name) {
-        return true;
-    }
-    ownership_hint.is_some_and(|hint| state.running_services.contains(&hint.service))
+    state.mounted_names.contains(volume_name)
+        || ownership_hint.is_some_and(|hint| state.running_services.contains(&hint.service))
 }
 
 fn inspect_runtime_volume_mounts<F>(
@@ -379,14 +551,9 @@ fn inspect_runtime_volume_mounts<F>(
 where
     F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
 {
-    let Ok(output) =
-        run_runtime_volume_capture(cwd, profile, &inspect_container_command(container_name))
-    else {
-        return Ok(Vec::new());
-    };
-    Ok(parse_runtime_volume_mounts(
-        String::from_utf8_lossy(&output.stdout).as_ref(),
-    ))
+    let output =
+        run_runtime_volume_capture(cwd, profile, &inspect_container_command(container_name))?;
+    parse_runtime_volume_mounts(&output.stdout).map_err(EffigyRuntimeError::task_invocation)
 }
 
 fn inspect_container_command(container_name: &str) -> DockerCommand {
@@ -397,21 +564,33 @@ fn inspect_container_command(container_name: &str) -> DockerCommand {
     }
 }
 
-fn parse_runtime_volume_mounts(stdout: &str) -> Vec<RuntimeVolumeMount> {
-    let Ok(records) = serde_json::from_str::<Vec<RuntimeInspectRecord>>(stdout) else {
-        return Vec::new();
-    };
-    let Some(record) = records.first() else {
-        return Vec::new();
+fn parse_runtime_volume_mounts(stdout: &[u8]) -> Result<Vec<RuntimeVolumeMount>, String> {
+    let records: Vec<RuntimeInspectRecord> = serde_json::from_slice(stdout).map_err(|error| {
+        format!("container inspect did not return a usable mount inventory: {error}")
+    })?;
+    let [record] = records.as_slice() else {
+        return Err("container inspect must return exactly one record".to_owned());
     };
     record
         .mounts
+        .as_deref()
+        .unwrap_or_default()
         .iter()
-        .filter(|mount| mount.mount_type.as_deref() == Some("volume"))
-        .filter_map(|mount| {
-            Some(RuntimeVolumeMount {
-                name: mount.name.clone()?,
-                destination: mount.destination.clone()?,
+        .filter(|mount| mount.mount_type == "volume")
+        .map(|mount| {
+            let name = mount.name.as_deref().filter(|name| !name.is_empty());
+            let destination = mount
+                .destination
+                .as_deref()
+                .filter(|destination| !destination.is_empty());
+            let (Some(name), Some(destination)) = (name, destination) else {
+                return Err(
+                    "container inspect omitted a named volume or its destination".to_owned(),
+                );
+            };
+            Ok(RuntimeVolumeMount {
+                name: name.to_owned(),
+                destination: destination.to_owned(),
             })
         })
         .collect()
@@ -576,6 +755,13 @@ impl DeclaredRepoVolumes {
         if entry.repo_root.is_none() {
             entry.repo_root = Some(self.repo_root.clone());
         }
+        if entry.persist == Some(true)
+            || should_skip_legacy_noise_volume(&entry.name, entry.service.as_deref(), entry.persist)
+        {
+            entry.orphaned = false;
+            entry.orphan_reason = None;
+            return entry;
+        }
         if entry.in_use {
             return entry;
         }
@@ -617,61 +803,317 @@ enum RepoOwnershipState {
     RepoMissing,
     ManifestMissing,
     Declared(BTreeSet<String>),
-    Unresolved,
+    Unresolved(String),
 }
 
 fn orphan_reason(
     repo_root: &str,
     volume_name: &str,
     ownership_cache: &mut BTreeMap<String, RepoOwnershipState>,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let state = ownership_cache
         .entry(repo_root.to_owned())
         .or_insert_with(|| load_repo_ownership(repo_root));
-    match state {
+    Ok(match state {
         RepoOwnershipState::RepoMissing => Some("repo-missing".to_owned()),
         RepoOwnershipState::ManifestMissing => Some("manifest-missing".to_owned()),
         RepoOwnershipState::Declared(volumes) => {
-            if volumes.contains(volume_name) {
-                None
-            } else {
-                Some("no-longer-declared".to_owned())
-            }
+            (!volumes.contains(volume_name)).then(|| "no-longer-declared".to_owned())
         }
-        RepoOwnershipState::Unresolved => None,
-    }
+        RepoOwnershipState::Unresolved(error) => return Err(error.clone()),
+    })
 }
 
 fn load_repo_ownership(repo_root: &str) -> RepoOwnershipState {
-    let repo_root_path = PathBuf::from(repo_root);
-    if !repo_root_path.exists() {
-        return RepoOwnershipState::RepoMissing;
+    let root = Path::new(repo_root);
+    let unresolved = |error: &dyn std::fmt::Display| {
+        RepoOwnershipState::Unresolved(format!(
+            "could not determine volume ownership for `{repo_root}`: {error}"
+        ))
+    };
+    match root.try_exists() {
+        Ok(true) => {}
+        Ok(false) => return RepoOwnershipState::RepoMissing,
+        Err(error) => return unresolved(&error),
     }
-    if !effigy_core::repo_markers::has_task_manifest(&repo_root_path) {
-        return RepoOwnershipState::ManifestMissing;
+    match effigy_core::repo_markers::task_manifest_path(root).metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return unresolved(&"the manifest path is not a file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return RepoOwnershipState::ManifestMissing
+        }
+        Err(error) => return unresolved(&error),
     }
-    match load_all_container_policies(&repo_root_path) {
+    match load_all_container_policies(root) {
         Ok(policies) => RepoOwnershipState::Declared(
             policies
                 .into_iter()
                 .flat_map(|policy| policy.managed_volumes.into_iter().map(|volume| volume.name))
                 .collect(),
         ),
-        Err(_) => RepoOwnershipState::Unresolved,
+        Err(error) => unresolved(&error),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        infer_legacy_volume_details, parse_runtime_volume_mounts, should_skip_legacy_noise_volume,
-        volume_has_effigy_ownership_signal, volume_is_in_use, volume_project_name,
-        DeclaredMountKey, DeclaredProjectVolumes, DeclaredRepoVolumes, ProjectVolumeState,
-        VolumeOwnershipHint,
+        collect_volume_inventory, infer_legacy_volume_details, parse_runtime_volume_mounts,
+        should_skip_legacy_noise_volume, volume_has_effigy_ownership_signal, volume_is_in_use,
+        volume_project_name, DeclaredMountKey, DeclaredProjectVolumes, DeclaredRepoVolumes,
+        ProjectVolumeState, VolumeOwnershipHint, VOLUME_BATCH_SIZE,
     };
-    use effigy_catalog::volumes::RuntimeVolumeMetadata;
-    use effigy_containers::ContainerVolumeGlobalEntry;
+    use crate::EffigyRuntimeError;
+    use effigy_catalog::volumes::{DockerCommand, RuntimeVolumeMetadata};
+    use effigy_containers::{
+        exec::{
+            RunningComposeContainerInventory, RuntimeInventoryFailure, RuntimeInventoryProfile,
+        },
+        volume_list_report, ContainerVolumeGlobalEntry,
+    };
+    use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::os::unix::process::ExitStatusExt;
+    use std::path::Path;
+    use std::process::{ExitStatus, Output};
+
+    fn output(stdout: impl Into<Vec<u8>>) -> Output {
+        Output {
+            status: ExitStatus::from_raw(0),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn volume_inventory_batches_large_profiles_and_protects_persistent_data() {
+        let fixture = tempfile::tempdir().expect("inventory fixture");
+        let missing_checkout = fixture.path().join("removed-checkout");
+        let managed = json!({
+            "com.effigy.managed": "true",
+            "com.effigy.project": "myapp-dev",
+            "com.effigy.repo-root": missing_checkout,
+            "com.effigy.persist": "true",
+        });
+        let mut ephemeral = managed.clone();
+        ephemeral["com.effigy.persist"] = json!("false");
+        let legacy = json!({
+            "com.docker.compose.project": "myapp-dev",
+            "com.docker.compose.volume": "myapp-dev-legacy-data",
+        });
+        let names = [
+            "myapp-dev-db-data",
+            "myapp-dev-app-cache",
+            "myapp-dev-legacy-data",
+            "myapp-dev-foreign",
+            "efi-iso-managed",
+        ];
+        let labels = BTreeMap::from([
+            (names[0], managed),
+            (names[1], ephemeral),
+            (names[2], legacy),
+            (
+                names[3],
+                json!({"com.effigy.managed": "false", "com.effigy.project": "myapp-dev"}),
+            ),
+            (names[4], json!({"com.effigy.managed": "true"})),
+        ]);
+        let listed = names
+            .into_iter()
+            .map(str::to_owned)
+            .chain((0..3105).map(|index| format!("unlabelled-{index:04}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let batches = std::cell::Cell::new(0);
+        let capture = |_: &Path, profile: &str, command: &DockerCommand| {
+            assert!(command.args.len() >= 2);
+            match (profile, command.args[1].as_str()) {
+                ("docker", "ls") => Ok(output("")),
+                ("effigy", "ls") => Ok(output(listed.clone())),
+                ("effigy", "inspect") => {
+                    let chunk = &command.args[2..];
+                    assert!(chunk.len() <= VOLUME_BATCH_SIZE);
+                    batches.set(batches.get() + 1);
+                    let records = chunk
+                        .iter()
+                        .map(|name| {
+                            json!({
+                                "Name": name,
+                                "Labels": labels.get(name.as_str()),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    Ok(output(json!(records).to_string()))
+                }
+                _ => panic!(
+                    "unexpected test provider command for {profile}: {}",
+                    command.args.join(" ")
+                ),
+            }
+        };
+        let running = || RunningComposeContainerInventory {
+            profiles: vec![
+                RuntimeInventoryProfile::Docker,
+                RuntimeInventoryProfile::Colima("effigy".to_owned()),
+            ],
+            ..Default::default()
+        };
+
+        let inventory = collect_volume_inventory(fixture.path(), false, running(), &capture);
+        assert!(inventory.failures.is_empty(), "{:?}", inventory.failures);
+        assert_eq!(
+            batches.get(),
+            (3105 + names.len()).div_ceil(VOLUME_BATCH_SIZE)
+        );
+        assert_eq!(inventory.entries.len(), 4);
+        for name in [names[0], names[2]] {
+            let entry = inventory
+                .entries
+                .iter()
+                .find(|entry| entry.name == name)
+                .expect("persistent volume");
+            assert_eq!(entry.persist, Some(true));
+            assert!(!entry.orphaned);
+            assert_eq!(entry.profile, "effigy");
+            assert_eq!(entry.backend, "containerd");
+        }
+        let orphans = collect_volume_inventory(fixture.path(), true, running(), &capture)
+            .into_complete_entries()
+            .expect("complete orphan inventory");
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].name, names[1]);
+        assert_eq!(orphans[0].orphan_reason.as_deref(), Some("repo-missing"));
+    }
+
+    #[test]
+    fn volume_inventory_reports_partial_profiles_and_refuses_prune_evidence() {
+        let fixture = tempfile::tempdir().expect("inventory fixture");
+        let listed = (0..(2 * VOLUME_BATCH_SIZE + 1))
+            .map(|index| format!("vol-{index:04}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let running = RunningComposeContainerInventory {
+            profiles: vec![
+                RuntimeInventoryProfile::Docker,
+                RuntimeInventoryProfile::Colima("effigy".to_owned()),
+            ],
+            failures: vec![RuntimeInventoryFailure {
+                backend: "colima".to_owned(),
+                profile: "effigy".to_owned(),
+                error: "container listing unavailable".to_owned(),
+                stopped_profile: false,
+            }],
+            ..Default::default()
+        };
+        let last_name = format!("vol-{:04}", 2 * VOLUME_BATCH_SIZE);
+        let capture = |_: &Path, profile: &str, command: &DockerCommand| match (
+            profile,
+            command.args[1].as_str(),
+        ) {
+            ("docker", "ls") => Err(EffigyRuntimeError::task_invocation("volume listing failed")),
+            ("effigy", "ls") => Ok(output(listed.clone())),
+            ("effigy", "inspect") if command.args[2] == "vol-0000" => {
+                Err(EffigyRuntimeError::task_invocation("provider disconnected"))
+            }
+            ("effigy", "inspect") if command.args[2] == last_name => {
+                let records = json!([{"Name": last_name, "Labels": {
+                    "com.effigy.managed": "true",
+                    "com.effigy.repo-root": fixture.path().join("missing"),
+                    "com.effigy.persist": "false",
+                }}]);
+                Ok(output(records.to_string()))
+            }
+            ("effigy", "inspect") => Ok(output("[]")),
+            _ => panic!(
+                "unexpected test provider command for {profile}: {}",
+                command.args.join(" ")
+            ),
+        };
+        let inventory = collect_volume_inventory(fixture.path(), true, running, &capture);
+        assert_eq!(inventory.entries.len(), 1, "{:?}", inventory.failures);
+        assert_eq!(inventory.entries[0].name, last_name);
+        let report = volume_list_report(
+            "test inventory",
+            Some("orphans"),
+            &inventory.entries,
+            &inventory.failures,
+        );
+        assert_eq!(report.json["schema"], "effigy.container.volume-list.v1");
+        assert_eq!(report.json["complete"], false);
+        let failures = report.json["failures"]
+            .as_array()
+            .expect("profile failures");
+        assert_eq!(failures.len(), 4);
+        assert!(failures
+            .iter()
+            .any(|failure| failure["profile"] == "docker" && failure["stage"] == "volume-list"));
+        assert!(failures
+            .iter()
+            .any(|failure| failure["profile"] == "effigy" && failure["stage"] == "container-list"));
+        assert_eq!(
+            failures
+                .iter()
+                .filter(|failure| failure["profile"] == "effigy"
+                    && failure["stage"] == "volume-inspect")
+                .count(),
+            2
+        );
+        assert!(report
+            .success_text
+            .contains("[partial] 1 Effigy-managed volume"));
+        let error = inventory
+            .into_complete_entries()
+            .expect_err("prune must refuse");
+        assert!(error
+            .to_string()
+            .contains("volume prune requires complete discovery"));
+    }
+
+    #[test]
+    fn volume_inventory_distinguishes_empty_profiles_from_failed_discovery() {
+        let fixture = tempfile::tempdir().expect("inventory fixture");
+        let capture = |_: &Path, _: &str, command: &DockerCommand| {
+            assert_eq!(command.args, ["volume", "ls", "--format", "{{.Name}}"]);
+            Ok(output(""))
+        };
+        let running = RunningComposeContainerInventory {
+            profiles: vec![RuntimeInventoryProfile::Docker],
+            ..Default::default()
+        };
+        let empty = collect_volume_inventory(fixture.path(), true, running.clone(), &capture);
+        let report = volume_list_report(
+            "test inventory",
+            Some("orphans"),
+            &empty.entries,
+            &empty.failures,
+        );
+        assert_eq!(report.json["complete"], true);
+        assert_eq!(report.json["failures"], json!([]));
+        assert!(report
+            .success_text
+            .contains("no orphaned Effigy-managed volumes"));
+
+        let mut running = running;
+        running.failures.push(RuntimeInventoryFailure {
+            backend: "colima".to_owned(),
+            profile: "profile-list".to_owned(),
+            error: "Colima profile discovery failed".to_owned(),
+            stopped_profile: false,
+        });
+        let failed = collect_volume_inventory(fixture.path(), true, running, &capture);
+        let report = volume_list_report(
+            "test inventory",
+            Some("orphans"),
+            &failed.entries,
+            &failed.failures,
+        );
+        assert_eq!(report.json["complete"], false);
+        assert_eq!(report.json["failures"][0]["stage"], "profile-list");
+        assert!(report
+            .success_text
+            .contains("[partial] 0 Effigy-managed volumes"));
+        assert!(!report.success_text.contains("no orphaned"));
+    }
 
     #[test]
     fn declared_volume_is_in_use_when_its_service_is_running() {
@@ -684,7 +1126,7 @@ mod tests {
             repo_root: "/tmp/contact-patch".to_owned(),
             service: "postgres".to_owned(),
             mount_target: Some("/var/lib/postgresql/data".to_owned()),
-            persist: true,
+            persist: Some(true),
         };
 
         assert!(volume_is_in_use(
@@ -798,14 +1240,15 @@ mod tests {
     #[test]
     fn parse_runtime_volume_mounts_reads_named_volume_destinations() {
         let mounts = parse_runtime_volume_mounts(
-            r#"[{
+            br#"[{
               "Mounts": [
                 { "Type": "bind", "Source": "/tmp/repo", "Destination": "/workspace-root/repo" },
                 { "Type": "volume", "Name": "efv-123", "Destination": "/var/www/cbs/vendor" },
                 { "Type": "volume", "Name": "cbs-dev-db-data", "Destination": "/var/lib/mysql" }
               ]
             }]"#,
-        );
+        )
+        .expect("mount inventory");
 
         assert_eq!(mounts.len(), 2);
         assert_eq!(mounts[0].name, "efv-123");

@@ -787,6 +787,7 @@ fn volume_list_report_renders_filter_contracts() {
                 orphan_reason: None,
             },
         ],
+        &[],
     );
 
     assert_eq!(report.json["schema"], "effigy.container.volume-list.v1");
@@ -820,6 +821,7 @@ fn volume_list_report_renders_filter_contracts() {
             orphaned: true,
             orphan_reason: Some("no-longer-declared".to_owned()),
         }],
+        &[],
     );
 
     assert_eq!(report.json["schema"], "effigy.container.volume-list.v1");
