@@ -178,6 +178,16 @@ inputs = { php_version = "8.5" }
 }
 
 #[test]
+fn config_inspect_omits_git_provenance_for_a_path_bundle() {
+    let fixture = Fixture::new("bundle-path-provenance", "decodelabs");
+    let text = stdout_of(&fixture.run(&["config", "inspect"]));
+    assert!(!text.contains("Bundle Git Source"), "{text}");
+    let json = parse_stdout_json(&fixture.run(&["config", "inspect", "--json"]));
+    assert!(json["result"]["bundle_git"].is_null(), "{json}");
+    assert_eq!(json["result"]["bundle_inputs"]["bundle"], "decodelabs");
+}
+
+#[test]
 fn config_inspect_leaves_bundle_inputs_null_without_a_bundle() {
     let fixture = Fixture::new("bundle-user-inputs-none", "decodelabs");
     fixture.write_manifest("[tasks.php]\nrun = \"echo plain\"\n");
