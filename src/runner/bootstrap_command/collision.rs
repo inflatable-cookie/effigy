@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -287,30 +287,93 @@ fn mark(checkout: &Path) -> Result<(), BootstrapError> {
 }
 
 pub(super) fn prompt(found: &[String]) -> Result<bool, BootstrapError> {
-    eprintln!(
+    // Terminal hand-over: the prompt owns stdin and stderr for its whole
+    // exchange, so no spinner draws over the question (effigy#1113).
+    effigy_ui::steps::prompt_terminal_stderr(|stdin, stderr| prompt_answer(found, stdin, stderr))
+}
+
+/// Ask on `output` and read answers from `input` until one is decided. Enter,
+/// `y` or `yes` accepts; `n` or `no` declines; end of input declines.
+fn prompt_answer(
+    found: &[String],
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<bool, BootstrapError> {
+    let io_error = |error: io::Error| BootstrapError::task_invocation(error.to_string());
+    writeln!(
+        output,
         "bootstrap found existing resources:\n  {}",
         found.join("\n  ")
-    );
+    )
+    .map_err(io_error)?;
     loop {
-        eprint!("Use ephemeral mode for this checkout (`effigy.runtimeScope = ephemeral`) so it gets isolated containers, volumes, and routes? [Y/n] ");
-        io::stderr()
-            .flush()
-            .map_err(|error| BootstrapError::task_invocation(error.to_string()))?;
+        write!(output, "Use ephemeral mode for this checkout (`effigy.runtimeScope = ephemeral`) so it gets isolated containers, volumes, and routes? [Y/n] ")
+            .map_err(io_error)?;
+        output.flush().map_err(io_error)?;
         let mut answer = String::new();
-        if io::stdin()
-            .read_line(&mut answer)
-            .map_err(|error| BootstrapError::task_invocation(error.to_string()))?
-            == 0
-        {
+        if input.read_line(&mut answer).map_err(io_error)? == 0 {
             return Ok(false);
         }
         match answer.trim().to_ascii_lowercase().as_str() {
             "" | "y" | "yes" => {
-                eprintln!("ephemeral scope enabled");
+                writeln!(output, "ephemeral scope enabled").map_err(io_error)?;
                 return Ok(true);
             }
             "n" | "no" => return Ok(false),
-            _ => eprintln!("Please answer y or n."),
+            _ => writeln!(output, "Please answer y or n.").map_err(io_error)?,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::prompt_answer;
+
+    /// Run the prompt over `answers` and return its decision and everything it
+    /// wrote, so the tests pin the question as well as the answer.
+    fn ask(answers: &str) -> (bool, String) {
+        let found = vec!["route 127.0.0.1:8080".to_string()];
+        let mut input = Cursor::new(answers.as_bytes().to_vec());
+        let mut output = Vec::new();
+        let decision = prompt_answer(&found, &mut input, &mut output).expect("prompt answers");
+        (
+            decision,
+            String::from_utf8(output).expect("utf-8 prompt output"),
+        )
+    }
+
+    #[test]
+    fn prompt_answer_lists_found_resources_then_asks() {
+        let (_, output) = ask("n\n");
+        assert!(output.starts_with(
+            "bootstrap found existing resources:\n  route 127.0.0.1:8080\nUse ephemeral mode"
+        ));
+        assert!(output.ends_with("[Y/n] "));
+    }
+
+    #[test]
+    fn prompt_answer_accepts_enter_yes_and_declines_no() {
+        assert!(ask("\n").0);
+        assert!(ask("Y\n").0);
+        assert!(ask("yes\n").0);
+        assert!(!ask("n\n").0);
+        assert!(!ask("NO\n").0);
+    }
+
+    #[test]
+    fn prompt_answer_reprompts_on_unknown_input() {
+        let (decision, output) = ask("maybe\ny\n");
+        assert!(decision);
+        assert!(output.contains("Please answer y or n."));
+        assert!(output.ends_with("ephemeral scope enabled\n"));
+    }
+
+    #[test]
+    fn prompt_answer_declines_when_input_ends() {
+        let (decision, output) = ask("");
+        assert!(!decision);
+        assert!(!output.contains("ephemeral scope enabled"));
     }
 }
