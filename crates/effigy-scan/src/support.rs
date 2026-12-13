@@ -17,6 +17,6 @@ pub use heuristics::{
 #[cfg(test)]
 pub use traversal::normalize_rel_path;
 pub use traversal::{
-    compile_glob_set, rebase_finding_path, should_skip_inventory_path, should_skip_path,
-    walk_scan_files, workspace_scan_roots,
+    collect_scan_candidates, compile_glob_set, rebase_finding_path, should_skip_inventory_path,
+    should_skip_path, walk_scan_files, workspace_scan_roots, ScanCandidate,
 };

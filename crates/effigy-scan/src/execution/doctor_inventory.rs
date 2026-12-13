@@ -131,7 +131,7 @@ fn prepare_options(options: &DoctorScanInventoryOptions) -> Result<PreparedOptio
 fn analyze_file(rel: &Path, rel_str: &str, bytes: &[u8], options: &PreparedOptions) -> Observation {
     // Non-UTF-8 files are binary for the code scanners: they carry no
     // code lines and never match generated-content markers, instead of
-    // silently scanning replacement characters. `walk_text_scan_files`
+    // silently scanning replacement characters. `analyze_text_scan_files`
     // (the text-scan path) still reports unreadable/non-UTF-8 files as a
     // typed `ScanError`; this loss-free branch only applies to the doctor
     // inventory's byte walk, which must observe every file.
@@ -267,10 +267,11 @@ fn evaluate_duplicate_blocks(
         scanned_files += 1;
         let lines = observation.normalized_lines.clone();
         if lines.len() >= options.thresholds.warn {
-            files.push(DuplicateBlockFile {
-                path: observation.rel_str.clone(),
+            files.push(DuplicateBlockFile::new(
+                observation.rel_str.clone(),
                 lines,
-            });
+                options.thresholds.warn,
+            ));
         }
     }
     let candidate_blocks = candidate_block_count(&files, options.thresholds.warn);
