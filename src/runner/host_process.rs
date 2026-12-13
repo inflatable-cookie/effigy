@@ -2240,6 +2240,7 @@ while True:
         assert!(
             diagnostic.contains("secret in argv")
                 && diagnostic.contains("LISTENER_CREDENTIAL")
+                && diagnostic.contains("declared secret: @sensitive in the env schema")
                 && !diagnostic.contains("observation budget expired"),
             "the original classified-key refusal reaches the caller: {diagnostic}"
         );
@@ -4472,6 +4473,7 @@ os.chmod(gateway_root, 0o755)
         expected_key: &str,
         protected_value: &str,
         marker_name: &str,
+        expected_rule: &str,
     ) {
         let _cleanup = StopHostProcesses(checkout, policy);
         let started = Instant::now();
@@ -4494,8 +4496,9 @@ os.chmod(gateway_root, 0o755)
         assert!(
             diagnostic.contains("secret in argv")
                 && diagnostic.contains(expected_key)
+                && diagnostic.contains(expected_rule)
                 && !diagnostic.contains("observation budget expired"),
-            "the classified-key refusal reaches the caller without leaking: {diagnostic}"
+            "the classified-key refusal names its rule and reaches the caller without leaking: {diagnostic}"
         );
         assert!(
             !diagnostic.contains(protected_value),
@@ -4640,6 +4643,7 @@ os.chmod(gateway_root, 0o755)
                 "OXIDE_SCRATCH_ROOT",
                 &scratch_value,
                 "refused-sensitive",
+                "declared secret: @sensitive in the env schema",
             );
         }
 
@@ -4688,6 +4692,7 @@ os.chmod(gateway_root, 0o755)
                 "KNOWN_SECRET",
                 known_secret,
                 "refused-alias",
+                "declared secret: @sensitive in the env schema",
             );
 
             // 2b. Without secret bytes in argv, aliased OXIDE_SCRATCH_ROOT and
@@ -4748,7 +4753,68 @@ os.chmod(gateway_root, 0o755)
                 "UNRELATED_CREDENTIAL",
                 unknown_credential,
                 "refused-unknown",
+                "undeclared ambient value of eight bytes or more",
             );
         }
+    }
+
+    /// An unrelated ambient path in argv is withheld and named by its rule,
+    /// and the same path declared non-sensitive in the env schema starts (effigy#1348).
+    #[test]
+    fn listener_ambient_path_in_argv_names_its_rule_and_declared_path_starts() {
+        let _ambient = crate::contract_test_support::clean_fixture_environment();
+        let scratch_dir = tempfile::tempdir().expect("synthetic ambient path root");
+        let scratch_root = scratch_dir
+            .path()
+            .canonicalize()
+            .expect("canonical ambient path root");
+        let checkout = scratch_root.join("ambient/checkout");
+        init_synthetic_checkout(&checkout);
+        let path_value = scratch_root.to_string_lossy().into_owned();
+        let _env =
+            crate::contract_test_support::EnvGuard::set_many(&[("S", Some(path_value.clone()))]);
+
+        // Undeclared, the path is an ambient value of eight bytes or more, so the
+        // refusal names that rule and never prints the path.
+        let domain = "ambient-path-refused.host.test";
+        let (_gateway_home, mut policy) = listener_policy_running(
+            &checkout,
+            domain,
+            "ambient-path-refused",
+            LISTENER_CHILD,
+            120,
+        );
+        policy.host_processes[0].run = format!(
+            "printf '^' > {}/refused-ambient; exec /bin/sleep 120 # {path_value}",
+            checkout.display()
+        );
+        assert_listener_argv_refused(
+            &checkout,
+            &policy,
+            domain,
+            "S",
+            &path_value,
+            "refused-ambient",
+            "undeclared ambient value of eight bytes or more",
+        );
+
+        // Declared non-sensitive in the env schema, the identical argv starts.
+        fs::write(checkout.join(".env.schema"), "S=\n").expect("non-sensitive S schema");
+        let domain_declared = "ambient-path-declared.host.test";
+        let (_gateway_home, mut declared) = listener_policy_running(
+            &checkout,
+            domain_declared,
+            "ambient-path-declared",
+            LISTENER_CHILD,
+            30,
+        );
+        declared.host_processes[0].run =
+            format!("{} # {path_value}", declared.host_processes[0].run);
+        let _cleanup = StopHostProcesses(&checkout, &declared);
+        let started =
+            super::kernel_run::start_host_processes_for_container(&checkout, &declared, None)
+                .expect("a declared non-sensitive path in argv starts");
+        assert!(started.failures.is_empty(), "{started:?}");
+        assert!(!started.ready.is_empty(), "{started:?}");
     }
 }

@@ -6,11 +6,37 @@ use std::ffi::OsString;
 use effigy_kernel::custody::{EnvValue, SecretValue};
 use std::os::unix::ffi::OsStrExt as _;
 
+/// The rule that made a value secret. An argv refusal names it, so an operator
+/// can see why a key was withheld and which declaration would change that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Provenance {
+    /// Not secret: declared non-sensitive, a transport fact, a literal, or a
+    /// value outside the ambient credential domain.
+    Plain,
+    /// The env schema declares the key `@sensitive`.
+    DeclaredSecret,
+    /// The value contains the bytes of a declared or injected secret.
+    SecretAlias,
+    /// An Effigy-injected secret value, not chosen by this classifier.
+    Injected,
+    /// An undeclared ambient value of eight bytes or more (contract 032, 052 K12).
+    AmbientCandidate,
+}
+
 pub(super) fn classify(
     environment: BTreeMap<OsString, EnvValue>,
     literals: &BTreeMap<String, String>,
     schema: &BTreeMap<String, bool>,
 ) -> std::io::Result<BTreeMap<OsString, EnvValue>> {
+    classify_with_provenance(environment, literals, schema).map(|(values, _)| values)
+}
+
+/// Classifies every value and records the rule behind each key's provenance.
+pub(super) fn classify_with_provenance(
+    environment: BTreeMap<OsString, EnvValue>,
+    literals: &BTreeMap<String, String>,
+    schema: &BTreeMap<String, bool>,
+) -> std::io::Result<(BTreeMap<OsString, EnvValue>, BTreeMap<OsString, Provenance>)> {
     let known = environment
         .iter()
         .filter_map(|(key, value)| match value {
@@ -23,29 +49,73 @@ pub(super) fn classify(
             EnvValue::Plain(_) => None,
         })
         .collect::<Result<Vec<_>, _>>()?;
-    environment
-        .into_iter()
-        .map(|(key, value)| {
-            let EnvValue::Plain(value) = value else {
-                return Ok((key, value));
-            };
-            let name = key.to_str().unwrap_or("");
-            let contains_secret = known
-                .iter()
-                .any(|secret| secret.occurs_in(value.as_bytes()));
-            let plain = schema.get(name).map(|secret| !secret).unwrap_or_else(|| {
-                literals.contains_key(name)
-                    || nonsecret_transport(name)
-                    || !ambient_credential_candidate(value.as_bytes())
-            });
-            let value = if value.is_empty() || (plain && !contains_secret) {
-                EnvValue::Plain(value)
-            } else {
-                EnvValue::Secret(SecretValue::new(value.as_bytes().to_vec())?)
-            };
-            Ok((key, value))
-        })
-        .collect()
+    let mut values = BTreeMap::new();
+    let mut provenance = BTreeMap::new();
+    for (key, value) in environment {
+        let EnvValue::Plain(value) = value else {
+            provenance.insert(key.clone(), Provenance::Injected);
+            values.insert(key, value);
+            continue;
+        };
+        let name = key.to_str().unwrap_or("");
+        let contains_secret = known
+            .iter()
+            .any(|secret| secret.occurs_in(value.as_bytes()));
+        let schema_entry = schema.get(name);
+        let plain = schema_entry.map(|secret| !secret).unwrap_or_else(|| {
+            literals.contains_key(name)
+                || nonsecret_transport(name)
+                || !ambient_credential_candidate(value.as_bytes())
+        });
+        let rule = if value.is_empty() {
+            Provenance::Plain
+        } else if schema_entry == Some(&true) {
+            Provenance::DeclaredSecret
+        } else if contains_secret {
+            Provenance::SecretAlias
+        } else if plain {
+            Provenance::Plain
+        } else {
+            Provenance::AmbientCandidate
+        };
+        let value = if rule == Provenance::Plain {
+            EnvValue::Plain(value)
+        } else {
+            EnvValue::Secret(SecretValue::new(value.as_bytes().to_vec())?)
+        };
+        provenance.insert(key.clone(), rule);
+        values.insert(key, value);
+    }
+    Ok((values, provenance))
+}
+
+/// The spawn argv is `/bin/sh -c <run>`. Names the first secret the run carries
+/// and the rule that classified it. The kernel guard still refuses any secret in
+/// argv; this only adds the reason before spawn, and never includes the value.
+pub(super) fn argv_refusal(
+    values: &BTreeMap<OsString, EnvValue>,
+    provenance: &BTreeMap<OsString, Provenance>,
+    run: &str,
+) -> Option<String> {
+    values.iter().find_map(|(name, value)| {
+        let EnvValue::Secret(secret) = value else {
+            return None;
+        };
+        if !secret.occurs_in(run.as_bytes()) {
+            return None;
+        }
+        let key = effigy_kernel::custody::diagnostic_key(name);
+        let rule = match provenance.get(name).copied().unwrap_or(Provenance::Injected) {
+            Provenance::DeclaredSecret => "declared secret: @sensitive in the env schema".to_owned(),
+            Provenance::SecretAlias => "its value contains a declared secret".to_owned(),
+            Provenance::Injected => "an Effigy-injected secret".to_owned(),
+            Provenance::Plain => "a classified secret".to_owned(),
+            Provenance::AmbientCandidate => "undeclared ambient value of eight bytes or more; declare it non-sensitive in the env schema if it is not a credential".to_owned(),
+        };
+        Some(format!(
+            "secret in argv from classified environment key `{key}` ({rule}); pass the value through environment access"
+        ))
+    })
 }
 
 /// Ambient settings are evidence of a credential only beyond the short-value
@@ -308,5 +378,78 @@ mod tests {
             classified[OsStr::new("OXIDE_SCRATCH_ROOT")],
             EnvValue::Secret(_)
         ));
+    }
+
+    fn plain(value: &str) -> EnvValue {
+        EnvValue::Plain(OsString::from(value))
+    }
+
+    #[test]
+    fn argv_refusal_names_a_declared_secret_without_its_value() {
+        let canary = "declared-canary-value";
+        let values = BTreeMap::from([(OsString::from("DB_PASSWORD"), plain(canary))]);
+        let schema = BTreeMap::from([("DB_PASSWORD".to_owned(), true)]);
+        let (classified, provenance) =
+            classify_with_provenance(values, &BTreeMap::new(), &schema).unwrap();
+        let run = format!("exec tool # {canary}");
+        let refusal = argv_refusal(&classified, &provenance, &run).expect("a declared secret");
+        assert!(
+            refusal.contains("classified environment key `DB_PASSWORD`")
+                && refusal.contains("declared secret: @sensitive in the env schema"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains(canary), "{refusal}");
+    }
+
+    #[test]
+    fn argv_refusal_names_an_undeclared_ambient_path_and_a_declared_one_passes() {
+        let path = "/Volumes/Stash/synthetic-scratch-path";
+        let run = format!("exec tool # {path}");
+
+        // Undeclared, an ambient path of eight bytes or more is still withheld,
+        // and the refusal says which rule classified it.
+        let values = BTreeMap::from([(OsString::from("S"), plain(path))]);
+        let (classified, provenance) =
+            classify_with_provenance(values, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        assert_eq!(provenance[OsStr::new("S")], Provenance::AmbientCandidate);
+        let refusal = argv_refusal(&classified, &provenance, &run).expect("an ambient candidate");
+        assert!(
+            refusal.contains("classified environment key `S`")
+                && refusal.contains("undeclared ambient value")
+                && refusal.contains("declare it non-sensitive in the env schema"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains(path), "{refusal}");
+
+        // Declared non-sensitive in the env schema, the same value is plain
+        // and no longer named as a secret in argv.
+        let values = BTreeMap::from([(OsString::from("S"), plain(path))]);
+        let schema = BTreeMap::from([("S".to_owned(), false)]);
+        let (classified, provenance) =
+            classify_with_provenance(values, &BTreeMap::new(), &schema).unwrap();
+        assert_eq!(provenance[OsStr::new("S")], Provenance::Plain);
+        assert!(argv_refusal(&classified, &provenance, &run).is_none());
+    }
+
+    #[test]
+    fn a_value_containing_a_declared_secret_is_named_as_an_alias() {
+        let secret = "known-secret-value";
+        let values = BTreeMap::from([
+            (OsString::from("KNOWN_SECRET"), plain(secret)),
+            (
+                OsString::from("ALIAS_ROOT"),
+                plain(&format!("/Volumes/Stash/{secret}/scratch")),
+            ),
+        ]);
+        let schema = BTreeMap::from([("KNOWN_SECRET".to_owned(), true)]);
+        let (_, provenance) = classify_with_provenance(values, &BTreeMap::new(), &schema).unwrap();
+        assert_eq!(
+            provenance[OsStr::new("ALIAS_ROOT")],
+            Provenance::SecretAlias
+        );
+        assert_eq!(
+            provenance[OsStr::new("KNOWN_SECRET")],
+            Provenance::DeclaredSecret
+        );
     }
 }
