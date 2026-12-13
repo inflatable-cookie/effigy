@@ -235,7 +235,7 @@ pub fn managed_exec_command(request: ManagedExecRequest<'_>) -> String {
             )
         })
         .unwrap_or_default();
-    format!("cd {cwd} && {setup}exec {attach}")
+    format!("cd {cwd} && {setup}EFFIGY_INTERNAL_MANAGED_STREAM=1 exec {attach}")
 }
 
 /// Wrap a routed exec command so the remote side records the session leader
@@ -473,7 +473,7 @@ mod tests {
             "printf api-ok",
         ));
         assert!(
-            rendered.starts_with("cd /tmp/repo/acme-api && exec "),
+            rendered.starts_with("cd /tmp/repo/acme-api && EFFIGY_INTERNAL_MANAGED_STREAM=1 exec "),
             "{rendered}"
         );
         for retired in [

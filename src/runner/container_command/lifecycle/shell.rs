@@ -9,9 +9,7 @@ use crate::runner::exec_command::probe_container_capabilities;
 use crate::runner::fs_relay::RelayInvocation;
 use effigy_containers::fs_relay::detect::Invocation;
 use effigy_containers::EffectiveContainerPolicy;
-use effigy_runtime::shell::{
-    container_shell_completion, run_container_shell_with_resolved_session,
-};
+use effigy_runtime::shell::{container_shell_completion, run_container_shell_with_streaming};
 use std::path::Path;
 use std::process::Output;
 
@@ -48,12 +46,13 @@ pub(in crate::runner::container_command) fn run_container_shell(
             )
         })
         .flatten();
-    let shell_output = run_container_shell_with_resolved_session(
+    let shell_output = run_container_shell_with_streaming(
         repo_root,
         &policy,
         service.as_str(),
         working_dir.as_deref(),
         command,
+        std::env::var_os("EFFIGY_INTERNAL_MANAGED_STREAM").is_some(),
         probe_runtime_shell_capability,
         run_runtime_shell_exec,
     );
