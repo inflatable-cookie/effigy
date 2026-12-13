@@ -2848,8 +2848,6 @@ while True:
     /// environment with no container rows is not a refusal (effigy#370).
     #[test]
     fn host_process_owned_restart_works_for_a_host_process_only_environment() {
-        use effigy_containers::environment::Operation;
-
         let fixture = fixture();
         let policy = policy(
             &fixture.checkout,
@@ -2860,7 +2858,7 @@ while True:
             )],
         );
         let started = Instant::now();
-        let report = super::super::environment::holding_environment(&policy, Operation::Up, || {
+        let report = super::super::environment::holding_environment(&policy, || {
             super::kernel_run::start_host_processes_for_container(
                 &fixture.checkout,
                 &policy,

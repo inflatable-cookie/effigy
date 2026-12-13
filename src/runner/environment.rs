@@ -16,7 +16,7 @@ use effigy_containers::environment::{
 use effigy_containers::exec::ContainerExecError;
 use effigy_containers::EffectiveContainerPolicy;
 use effigy_kernel::ctx::CancelToken;
-use effigy_kernel::gate::Wait;
+use effigy_kernel::gate::{Gate, Wait};
 use effigy_kernel::id::RunId;
 use effigy_kernel::observe::{Observed, UnknownReason};
 use effigy_kernel::run::AttachMode;
@@ -590,34 +590,33 @@ pub(in crate::runner) fn activate(
     .map_err(error)
 }
 
-/// A command that changes part of a running environment in place - a
-/// host-process restart - holds `Gate(Env)` for the change, exactly like a
-/// bring-up, so `up` and `down` cannot interleave with it (effigy#367).
-///
-/// The change is not a backend transition: it publishes nothing and touches no
-/// render. A run that changed nothing republishes the state it found.
+/// Serialize an in-place host-process change with environment transitions.
+/// The process has its own run; acquiring the gate alone leaves the active
+/// environment generation and its published guest context unchanged.
 pub(in crate::runner) fn holding_environment<T>(
     policy: &EffectiveContainerPolicy,
-    op: Operation,
     change: impl FnOnce() -> Result<T, RunnerError>,
 ) -> Result<T, RunnerError> {
     let env = env_ref(policy)?;
-    // An environment nothing has brought up yet has no record to gate and no
-    // transition to interleave with, so the change runs unheld (effigy#370).
+    // A host-process-only environment has no backend transition to gate;
+    // its process setup may itself enter the environment.
     if record(policy).is_none() {
         return change();
     }
     let ctx = context(&policy.repo_root)?;
-    let run = engine::EnvRun::begin(
-        &ctx,
-        &env,
-        op,
+    let _gate = Gate::acquire(
+        &ctx.cx,
+        ctx.root,
+        std::slice::from_ref(&env.resource),
         Wait::Until(Instant::now() + engine::GATE_WAIT),
     )
-    .map_err(error)?;
-    let result = change();
-    run.finish(result.is_ok()).map_err(error)?;
-    result
+    .map_err(|error| {
+        RunnerError::task_invocation(format!(
+            "cannot hold environment `{}` for host-process change: {error}",
+            env.name
+        ))
+    })?;
+    change()
 }
 
 fn record_mode(ctx: &EnvContext<'_>, env: &EnvRef) -> AttachMode {
