@@ -88,105 +88,62 @@ fn secrets_config_uses_safe_declaration_defaults() {
     let key = secrets.keys.get("optional_token").expect("optional token");
     assert!(!key.required);
     assert!(key.targets.is_empty());
-    assert!(key.container_environments.is_none());
     assert!(key.description.is_none());
 }
 
 #[test]
-fn container_scope_validates_against_composed_environment_names() {
+fn retired_container_scope_reports_the_declaring_source_and_safe_edit() {
     let root = tempfile::tempdir().expect("temporary manifest root");
     let manifest = root.path().join("effigy.toml");
-    std::fs::write(
-        root.path().join("containers.toml"),
-        "[containers.stack]\nproject_name = 'project'\nprimary_service = 'workspace'\n[containers.test-db]\n",
-    )
-    .unwrap();
-    for (targets, scope, issue) in [
-        ("['containers']", "[]", "at least one"),
-        ("['containers']", "[' ']", "invalid environment name"),
-        ("['containers']", "['../stack']", "invalid environment name"),
-        ("['containers']", "['stack*']", "invalid environment name"),
-        ("['containers']", "['stack', 'stack']", "more than once"),
-        (
-            "['containers']",
-            "['project']",
-            "unknown environment `project`",
-        ),
-        (
-            "['containers']",
-            "['workspace']",
-            "unknown environment `workspace`",
-        ),
-        (
-            "['tasks']",
-            "['stack']",
-            "requires `containers` in `targets`",
-        ),
-        ("[]", "['stack']", "requires `containers` in `targets`"),
-        ("['containers']", "[123]", "invalid type"),
-        ("['containers']", "'stack'", "invalid type"),
-    ] {
-        std::fs::write(
-            &manifest,
-            format!("[manifest]\ninclude = ['containers.toml']\n[secrets.keys.jwt]\ntargets = {targets}\ncontainer_environments = {scope}\n"),
-        )
-        .unwrap();
-        let error = effigy_manifest::load_task_manifest(&manifest)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("container_environments"), "{error}");
-        assert!(error.contains(issue), "{scope}: {error}");
-    }
-    std::fs::write(
-        &manifest,
-        "[manifest]\ninclude = ['containers.toml']\n[secrets.keys.jwt]\ntargets = ['containers', 'tasks']\ncontainer_environments = ['stack', 'test-db']\n",
-    )
-    .unwrap();
-    let loaded = effigy_manifest::load_task_manifest(&manifest).expect("composed valid names");
-    let jwt = &loaded.secrets.unwrap().keys["jwt"];
-    assert!(jwt.targets_container(Some("stack")));
-    assert!(jwt.targets_container(Some("test-db")));
-    assert!(!jwt.targets_container(Some("workspace")));
-    assert!(!jwt.targets_container(None));
-}
-
-#[test]
-fn container_scope_survives_templated_bundle_and_consumer_required_override() {
-    let root = tempfile::tempdir().expect("temporary manifest root");
-    let manifest = root.path().join("effigy.toml");
+    let declaration = "[secrets.keys.jwt]
+required = true
+targets = ['containers', 'tasks']
+container_environments = ['stack']
+";
+    let include = root.path().join("secrets.toml");
     let bundle = root.path().join("bundle");
     std::fs::create_dir(&bundle).unwrap();
     std::fs::write(
         bundle.join("bundle.toml"),
-        "[bundle]\nname = 'container-scope-test'\ndefaults = 'export.toml'\n[[inputs]]\nname = 'container_name'\ntype = 'string'\ndefault = 'stack'\n",
+        "[bundle]\nname = 'secret-fixture'\ndefaults = 'export.toml'\n",
     )
     .unwrap();
-    std::fs::write(
-        bundle.join("export.toml"),
-        "[containers.{{ inputs.container_name }}]\n[secrets.keys.jwt]\nrequired = false\ntargets = ['containers', 'tasks', 'rhai']\ncontainer_environments = ['{{ inputs.container_name }}']\n",
-    )
-    .unwrap();
-    let source = "[bundle]\nbase = { type = 'path', dir = 'bundle' }\ncontainer_name = 'custom-stack'\n[containers.hybrid]\n[secrets.keys.jwt]\nrequired = true\n";
-    std::fs::write(&manifest, source).unwrap();
-    let loaded = effigy_manifest::load_task_manifest(&manifest).expect("composed bundle");
-    let jwt = &loaded.secrets.unwrap().keys["jwt"];
-    assert!(jwt.required);
-    assert!(jwt.targets_container(Some("custom-stack")));
-    assert!(!jwt.targets_container(Some("hybrid")));
-    assert!(jwt.targets.contains(&ManifestSecretTarget::Tasks));
-
-    std::fs::write(
-        &manifest,
-        format!(
-            "[manifest]\nextend = ['secrets.keys.jwt.container_environments']\n{source}container_environments = ['hybrid']\n"
+    let export = bundle.join("export.toml");
+    for (source, root_source) in [
+        (&manifest, None),
+        (&include, Some("[manifest]\ninclude = ['secrets.toml']\n")),
+        (
+            &export,
+            Some("[bundle]\nbase = { type = 'path', dir = 'bundle' }\n"),
         ),
-    )
-    .unwrap();
-    let error = effigy_manifest::load_task_manifest(&manifest)
+    ] {
+        if let Some(root_source) = root_source {
+            std::fs::write(&manifest, root_source).unwrap();
+        }
+        std::fs::write(source, declaration).unwrap();
+        let error = effigy_manifest::load_task_manifest(&manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&source.display().to_string()), "{error}");
+        assert!(
+            error.contains("`container_environments` in `[secrets.keys.jwt]` was removed"),
+            "{error}"
+        );
+        assert!(
+            error.contains("remove `containers` from `targets`"),
+            "{error}"
+        );
+        assert!(
+            error.contains("eligible in every container environment"),
+            "{error}"
+        );
+    }
+
+    let error = toml::from_str::<effigy_manifest::TaskManifest>(declaration)
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("cannot append to `secrets.keys.jwt.container_environments`"),
+        error.contains("unknown field `container_environments`"),
         "{error}"
     );
 }

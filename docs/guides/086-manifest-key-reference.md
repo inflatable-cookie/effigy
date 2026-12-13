@@ -564,7 +564,6 @@ At `secrets.keys.<name>`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `container_environments` | list of string | Allowlist of named container environments that receive this key. Omit to allow all environments. |
 | `description` | string |  |
 | `required` | boolean | Default `false`. |
 | `targets` | list of (`"tasks"` or `"containers"` or `"rhai"` or `"deploy"` or `"artifacts"`) |  |

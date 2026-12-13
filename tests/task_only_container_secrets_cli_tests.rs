@@ -1,0 +1,463 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+
+use effigy_secrets::{SecretValue, VaultPlaintextPayload, VaultSecretRecord};
+use effigy_test_support::{process::FixtureCommandExt, Fixture};
+
+const PASSPHRASE: &str = "synthetic-passphrase";
+const JWT: &str = "synthetic-jwt-value";
+
+#[test]
+fn mixed_stack_starts_and_ensures_without_a_missing_or_locked_vault() {
+    for locked in [false, true] {
+        for (args, delivery) in [
+            (&["container", "stack", "up", "--detach"][..], "compose-env"),
+            (&["probe"][..], "runtime-files"),
+        ] {
+            let fixture = StackFixture::new();
+            fixture.manifest("['tasks']", delivery);
+            if locked {
+                fixture.vault(&[("jwt", JWT)]);
+            }
+
+            let message = fixture.success(&fixture.run(args, false));
+            assert!(!message.contains("vault"), "{message}");
+            if args == ["probe"] {
+                assert!(message.contains("task reached"), "{message}");
+            }
+            fixture.assert_secret_free_start();
+        }
+    }
+}
+
+#[test]
+fn managed_apps_refuse_without_the_vault_and_deliver_only_at_exec() {
+    let fixture = StackFixture::new();
+    fixture.manifest("['tasks']", "compose-env");
+    let args = ["apps", "--headless"];
+
+    let missing = fixture.refusal(&fixture.run(&args, false));
+    assert!(missing.contains("interactive TTY"), "{missing}");
+    assert!(!fixture.root.join(".effigy/secrets/local.vault").exists());
+    fixture.vault(&[("jwt", JWT)]);
+    let locked = fixture.refusal(&fixture.run(&args, false));
+    assert!(
+        locked.contains("is locked") && locked.contains("interactive TTY"),
+        "{locked}"
+    );
+    assert_eq!(
+        fixture.compose_ups(),
+        0,
+        "vault refusal preceded Compose up"
+    );
+    assert!(!fixture.calls().contains("managed app saw"));
+
+    fixture.success(&fixture.run(&["secrets", "unlock"], true));
+    let message = fixture.success(&fixture.run(&args, false));
+    fixture.assert_secret_free_start();
+    let receipt = fs::read_to_string(fixture.state.join("managed-exec")).unwrap();
+    assert_eq!(receipt, "JWT reached native exec via -e JWT\n");
+    assert!(message.contains("managed app saw [REDACTED]"), "{message}");
+    let logs = fixture.success(&fixture.run(&["apps", "logs", "api"], false));
+    assert!(logs.contains("managed app saw [REDACTED]"), "{logs}");
+    assert!(!fixture.state.join("running-workspace-project").exists());
+}
+
+#[test]
+fn required_container_key_still_gates_up_and_ensure_and_delivers_runtime_files() {
+    let fixture = StackFixture::new();
+    fixture.manifest("['containers']", "runtime-files");
+    let up = ["container", "stack", "up", "--detach"];
+    for args in [&up[..], &["probe"][..]] {
+        let missing = fixture.refusal(&fixture.run(args, false));
+        assert!(missing.contains("the vault is missing"), "{missing}");
+    }
+    fixture.vault(&[]);
+    for args in [&up[..], &["probe"][..]] {
+        let locked = fixture.refusal(&fixture.run(args, false));
+        assert!(
+            locked.contains("secret input requires an interactive TTY"),
+            "{locked}"
+        );
+    }
+    let no_key = fixture.refusal(&fixture.run(&up, true));
+    assert!(
+        no_key.contains("required container secret(s) missing from the vault: jwt"),
+        "{no_key}"
+    );
+    assert_eq!(
+        fixture.compose_ups(),
+        0,
+        "required failures preceded Compose up"
+    );
+
+    fixture.vault(&[("jwt", JWT)]);
+    fixture.success(&fixture.run(&up, true));
+    assert!(fixture.delivery() == "JWT=unset\n", "JWT reached Compose");
+    let json_path = fixture.runtime_dir().join("runtime.json");
+    let env_path = fixture.runtime_dir().join("runtime.env");
+    let staged_json = fs::read(&json_path).unwrap();
+    let staged_env = fs::read(&env_path).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&staged_json).unwrap();
+    assert!(
+        document == serde_json::json!({"JWT": JWT}),
+        "runtime file did not receive the required JWT"
+    );
+
+    // A target edit and reapply leave the previous files mounted when the
+    // runtime file policy remains. Teardown is what removes the files.
+    fixture.manifest("['tasks']", "runtime-files");
+    fixture.success(&fixture.run(&up, false));
+    assert!(
+        fs::read(&json_path).unwrap() == staged_json && fs::read(&env_path).unwrap() == staged_env,
+        "previous delivery changed"
+    );
+    assert!(
+        fixture.compose().contains("/run/effigy/secrets"),
+        "the old files are still mounted after reapply"
+    );
+
+    fixture.manifest("['containers']", "runtime-files");
+    fixture.success(&fixture.run(&["container", "stack", "down"], false));
+    assert!(!fixture.runtime_dir().join("runtime.env").exists());
+    assert!(!fixture.runtime_dir().join("runtime.json").exists());
+
+    fixture.manifest("['tasks']", "runtime-files");
+    fixture.success(&fixture.run(&up, false));
+    fixture.assert_secret_free_start();
+}
+
+#[test]
+fn explicit_up_rejects_the_retired_field_before_delivery() {
+    let fixture = StackFixture::new();
+    fixture.manifest("['tasks', 'containers']", "compose-env");
+    let path = fixture.root.join("effigy.toml");
+    let manifest = fs::read_to_string(&path).unwrap().replace(
+        "required = true",
+        "required = true\ncontainer_environments = ['stack']",
+    );
+    fs::write(path, manifest).unwrap();
+    let message = fixture.refusal(&fixture.run(&["container", "stack", "up", "--detach"], false));
+    assert!(message.contains("container_environments"), "{message}");
+    assert!(
+        message.contains("remove `containers` from `targets`"),
+        "{message}"
+    );
+    assert_eq!(fixture.compose_ups(), 0);
+}
+
+struct StackFixture {
+    _temp: Fixture,
+    root: PathBuf,
+    home: Fixture,
+    state: PathBuf,
+    bin: PathBuf,
+}
+
+impl StackFixture {
+    fn new() -> Self {
+        let temp = Fixture::workspace("effigy-task-only-secrets-").unwrap();
+        let temp_root = temp.path().canonicalize().unwrap();
+        let root = temp_root.join("repo");
+        let home = Fixture::short_home("e1330.").unwrap();
+        let state = temp_root.join("state");
+        let bin = temp_root.join("bin");
+        for dir in [&root, &state, &bin] {
+            fs::create_dir(dir).unwrap();
+        }
+        let docker = bin.join("docker");
+        fs::write(&docker, FAKE_DOCKER).unwrap();
+        fs::set_permissions(docker, fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, command) in [
+            (
+                "fixture-workspace",
+                "    command: [sh, -c, 'sleep infinity']\n",
+            ),
+            ("fixture-db", ""),
+        ] {
+            let catalog = root.join("infra/dev/catalog").join(name);
+            fs::create_dir_all(&catalog).unwrap();
+            fs::write(
+                catalog.join("service.toml"),
+                format!("[service]\nname = '{name}'\n[capabilities]\nexec_target = true\n"),
+            )
+            .unwrap();
+            fs::write(
+                catalog.join("compose.fragment.yml"),
+                format!("services:\n  {{{{ service_name }}}}:\n    image: example.invalid/{name}:synthetic\n{command}"),
+            )
+            .unwrap();
+        }
+        Self {
+            _temp: temp,
+            root,
+            home,
+            state,
+            bin,
+        }
+    }
+
+    fn manifest(&self, targets: &str, delivery: &str) {
+        fs::write(
+            self.root.join("effigy.toml"),
+            format!(
+                r#"
+[secrets]
+backend = 'effigy-vault'
+[secrets.vault]
+path = '.effigy/secrets/local.vault'
+[secrets.keys.jwt]
+targets = {targets}
+required = true
+
+[containers]
+default = 'stack'
+[containers.stack]
+primary_service = 'workspace'
+project_name = 'workspace-project'
+working_dir = '/workspace'
+[containers.stack.services.workspace]
+catalog = 'fixture-workspace'
+[containers.stack.services.db]
+catalog = 'fixture-db'
+[containers.stack.secrets]
+delivery = '{delivery}'
+runtime_dir = '/run/effigy/secrets'
+
+[systems]
+default = 'fixture'
+[systems.fixture]
+default_workspace = 'stack'
+[systems.fixture.workspaces.stack]
+container = 'stack'
+working_dir = '/workspace'
+
+[tasks.probe]
+run = 'printf "task reached\n"'
+workspace = 'stack'
+
+[tasks.apps]
+mode = 'tui'
+workspace = 'stack'
+container_lifecycle = true
+secrets = 'required'
+concurrent = [
+  {{ role = 'lifecycle', start = 1 }},
+  {{ name = 'api', run = 'printf "managed app saw %s\n" "$JWT"', start = 2, shutdown_on_exit = true }},
+]
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn vault(&self, values: &[(&str, &str)]) {
+        let mut payload = VaultPlaintextPayload::empty();
+        for (name, value) in values {
+            payload.records.insert(
+                (*name).into(),
+                VaultSecretRecord::new(SecretValue::new(*value)),
+            );
+        }
+        let envelope = payload.encrypt_with_passphrase(PASSPHRASE).unwrap();
+        let vault = self.root.join(".effigy/secrets/local.vault");
+        fs::create_dir_all(vault.parent().unwrap()).unwrap();
+        effigy_test_support::write_private_fixture(
+            &vault,
+            envelope.to_json_pretty().unwrap().as_bytes(),
+        )
+        .unwrap();
+    }
+
+    fn run(&self, args: &[&str], unlocked: bool) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+        command
+            .env_clear()
+            .current_dir(&self.root)
+            .args(args)
+            .env("HOME", self.home.path())
+            .env("TMPDIR", self.home.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", self.bin.display()))
+            .env("EFFIGY_COMPOSE_BACKEND", "docker")
+            .env("DOCKER_HOST", "tcp://127.0.0.1:1")
+            .env(
+                "EFFIGY_TEST_CONTAINERS_HOME",
+                self.home.path().join(".effigy"),
+            )
+            .env("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", "1")
+            .env("BARGE_STATE_DIR", self.home.path().join("barge"))
+            .env("CI", "1")
+            .env("EFFIGY_DISABLE_HOST_CONTAINER_LEASE", "1")
+            .env("NO_COLOR", "1")
+            .env("FAKE_REPO", &self.root)
+            .env("FAKE_STATE", &self.state)
+            .env("EFFIGY_SECRETS_REQUIRED", "1")
+            .stdin(Stdio::null());
+        if unlocked {
+            command.env("EFFIGY_SECRET_PASSPHRASE", PASSPHRASE);
+        }
+        command
+            .output_owned()
+            .expect("run Effigy against private fake Docker")
+    }
+
+    fn success(&self, output: &Output) -> String {
+        let message = self.checked_transcript(output);
+        assert!(
+            output.status.success(),
+            "{message}\nDocker calls:\n{}",
+            self.calls()
+        );
+        message
+    }
+
+    fn refusal(&self, output: &Output) -> String {
+        let message = self.checked_transcript(output);
+        assert!(!output.status.success(), "{message}");
+        message
+    }
+
+    fn checked_transcript(&self, output: &Output) -> String {
+        let message = transcript(output);
+        let calls = self.calls();
+        for value in [JWT, PASSPHRASE] {
+            assert!(!message.contains(value), "a secret reached the transcript");
+            assert!(!calls.contains(value), "a secret reached the provider argv");
+        }
+        message
+    }
+
+    fn assert_secret_free_start(&self) {
+        assert!(self.compose_ups() > 0);
+        assert!(self.delivery() == "JWT=unset\n", "JWT reached Compose");
+        let compose = self.compose();
+        assert!(
+            !compose.contains("JWT") && !compose.contains(JWT),
+            "JWT appeared in the rendered Compose file"
+        );
+        assert!(compose.contains("sleep infinity"), "{compose}");
+        assert!(
+            compose.contains("example.invalid/fixture-db:synthetic"),
+            "{compose}"
+        );
+        assert!(!self.runtime_dir().join("runtime.env").exists());
+        assert!(!self.runtime_dir().join("runtime.json").exists());
+    }
+
+    fn runtime_dir(&self) -> PathBuf {
+        self.root.join(".effigy/runtime/secrets/stack")
+    }
+
+    fn compose(&self) -> String {
+        fs::read_to_string(self.state.join("compose")).unwrap()
+    }
+
+    fn delivery(&self) -> String {
+        fs::read_to_string(self.state.join("delivery-workspace-project")).unwrap()
+    }
+
+    fn calls(&self) -> String {
+        fs::read_to_string(self.state.join("calls")).unwrap_or_default()
+    }
+
+    fn compose_ups(&self) -> usize {
+        self.calls()
+            .lines()
+            .filter(|line| line.split_whitespace().any(|arg| arg == "up"))
+            .count()
+    }
+}
+
+fn transcript(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+// All runtime effects end at this script. A file stands in for each running
+// project and the actual launch environment is captured only in fixture state.
+const FAKE_DOCKER: &str = r#"#!/bin/sh
+set -eu
+umask 077
+printf '%s\n' "$*" >> "$FAKE_STATE/calls"
+project='' subcmd='' previous='' last='' jwt_by_name=''
+for arg in "$@"; do
+  case "$previous" in
+    -p|--project-name) project=$arg ;;
+    -e) [ "$arg" != JWT ] || jwt_by_name=1 ;;
+  esac
+  case "$arg" in
+    label=com.docker.compose.project=*) project=${arg#label=com.docker.compose.project=} ;;
+    up|down|ps|inspect|exec) [ -n "$subcmd" ] || subcmd=$arg ;;
+  esac
+  if [ -f "$FAKE_STATE/project-$arg" ]; then
+    read -r project < "$FAKE_STATE/project-$arg"
+  fi
+  previous=$arg
+  last=$arg
+done
+case "$last" in
+  *-project-workspace-1) project=${last%-*-1} ;;
+esac
+case "$project" in
+  workspace-project) service=workspace; id=$(printf '%064d' 0 | tr 0 a) ;;
+  *) service=''; id='' ;;
+esac
+case "$subcmd" in
+  up)
+    [ -n "$project" ]
+    : > "$FAKE_STATE/running-$project"
+    printf '%s\n' "$project" > "$FAKE_STATE/project-$id"
+    printf 'JWT=%s\n' "${JWT-unset}" > "$FAKE_STATE/delivery-$project"
+    previous=''
+    for arg in "$@"; do
+      case "$previous" in
+        -f|--file) cat "$arg"; printf '\n' ;;
+      esac
+      previous=$arg
+    done > "$FAKE_STATE/compose"
+    ;;
+  down) rm -f "$FAKE_STATE/running-$project" ;;
+  ps)
+    if [ -n "$project" ] && [ -f "$FAKE_STATE/running-$project" ]; then
+      case "$*" in
+        *'{{.ID}}'*'{{.Status}}'*) printf '%s\tUp 1 second\tFalse\t%s\t\t\n' "$id" "$FAKE_REPO" ;;
+        *'{{.ID}}'*) printf '%s\t%s\t%s\t\t\n' "$id" "$project" "$FAKE_REPO" ;;
+        *) printf '%s-%s-1\tUp 1 second\t\t%s\t%s\t%s\tFalse\n' "$project" "$service" "$project" "$FAKE_REPO" "$service" ;;
+      esac
+    fi ;;
+  inspect)
+    [ -n "$project" ] || exit 1
+    printf '[{"Id":"%s","Created":"2026-01-01T00:00:00Z","Name":"/%s-%s-1","State":{"Status":"running","Running":true,"ExitCode":0},"Config":{"Labels":{"com.docker.compose.project":"%s","com.docker.compose.service":"%s","com.docker.compose.oneoff":"False","com.docker.compose.project.working_dir":"%s","com.effigy.checkout":"%s"}},"Mounts":[],"NetworkSettings":{"Ports":{}}}]\n' "$id" "$project" "$service" "$project" "$service" "$FAKE_REPO" "$FAKE_REPO"
+    ;;
+  exec)
+    case "$*" in
+      *'managed app saw'*)
+        [ -n "$jwt_by_name" ] && [ "$project" = workspace-project ] || exit 1
+        [ "${JWT-unset}" = 'synthetic-''jwt-value' ] || exit 1
+        [ -z "${EFFIGY_SECRET_PASSPHRASE+x}" ] || exit 1
+        printf '%s\n' 'JWT reached native exec via -e JWT' > "$FAKE_STATE/managed-exec"
+        printf 'managed app saw %s\n' "$JWT"
+        ;;
+      *'effigy-custody boot') printf 'fixture-boot\n' ;;
+      *'effigy-custody snap') printf 'boot fixture-boot\nns pid:[401]\n' ;;
+      *'--env-file /dev/fd/4'*)
+        nonce=$(sed -n 's/^EFFIGY_CUSTODY_NONCE=//p' <&4)
+        [ -n "$nonce" ]
+        printf '\036EFFIGY-CUSTODY v1 %s 42 42 100 fixture-boot 401\n' "$nonce" >&2
+        [ "$last" = 'printf "task reached\n"' ]
+        printf 'task reached\n'
+        ;;
+      *'which sh') printf '/bin/sh\n' ;;
+      *'which '*) exit 1 ;;
+    esac ;;
+  *) case "$*" in *version*) printf 'Docker Compose version v2.30.0\n' ;; esac ;;
+esac
+exit 0
+"#;

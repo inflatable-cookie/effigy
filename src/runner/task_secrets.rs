@@ -318,15 +318,12 @@ fn task_secret_targets(extra_targets: &[String]) -> Result<Vec<ManifestSecretTar
 /// session resolves before any front end renders (032, Q-007).
 pub(in crate::runner) fn managed_session_vault_path(
     repo_root: &Path,
-    needs_vault: impl FnOnce(&effigy_manifest::ManifestSecretsConfig) -> Result<bool, RunnerError>,
 ) -> Result<Option<PathBuf>, RunnerError> {
     let manifest = load_task_manifest(&repo_root.join(TASK_MANIFEST_FILE))?;
     let Some(secrets) = manifest.secrets.as_ref() else {
         return Ok(None);
     };
-    if !matches!(secrets.backend, Some(ManifestSecretsBackend::EffigyVault))
-        || !needs_vault(secrets)?
-    {
+    if !matches!(secrets.backend, Some(ManifestSecretsBackend::EffigyVault)) {
         return Ok(None);
     }
     let vault_path =

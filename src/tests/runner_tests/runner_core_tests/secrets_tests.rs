@@ -1339,7 +1339,7 @@ fn managed_session_refuses_a_locked_vault_without_a_terminal() {
     write_session_vault(&root, "vault-passphrase", false, &[]);
     let _env = clear_session_secret_env();
 
-    let error = resolve_managed_session_secret_access(&root, "dev", "default", |_| Ok(true))
+    let error = resolve_managed_session_secret_access(&root, "dev", "default")
         .expect_err("a locked vault with no terminal must refuse");
     let message = error.to_string();
     assert!(message.contains("managed task `dev`"), "{message}");
@@ -1381,14 +1381,14 @@ fn managed_session_shares_a_caller_supplied_passphrase_with_children() {
     ]);
     crate::runner::secret_session::forget_session_passphrase_for_tests();
 
-    resolve_managed_session_secret_access(&root, "dev", "default", |_| Ok(true))
+    resolve_managed_session_secret_access(&root, "dev", "default")
         .expect("the caller supplied the passphrase");
     assert_eq!(
         session_passphrase().map(|value| value.expose().to_owned()),
         Some("vault-passphrase".to_owned())
     );
     // Resolving again is a cache read: a session asks at most once.
-    resolve_managed_session_secret_access(&root, "dev", "default", |_| Ok(true))
+    resolve_managed_session_secret_access(&root, "dev", "default")
         .expect("a resolved session resolves from what it holds");
 
     // The session's own children receive that access through the one-shot
@@ -1440,7 +1440,7 @@ fn managed_session_uses_a_sealed_credential_without_a_terminal() {
     let vault_path = root.join(".effigy/secrets/local.vault");
     assert!(local_unlock_credential_path(&vault_path).exists());
 
-    resolve_managed_session_secret_access(&root, "dev", "default", |_| Ok(true))
+    resolve_managed_session_secret_access(&root, "dev", "default")
         .expect("the sealed credential answers");
     assert_eq!(
         session_passphrase().map(|value| value.expose().to_owned()),
@@ -1464,7 +1464,7 @@ fn managed_session_with_only_the_local_dev_key_still_asks_once() {
     );
     let _env = clear_session_secret_env();
 
-    let error = resolve_managed_session_secret_access(&root, "serve", "default", |_| Ok(true))
+    let error = resolve_managed_session_secret_access(&root, "serve", "default")
         .expect_err("the local-dev key does not answer a non-dev session");
     let message = error.to_string();
     assert!(message.contains("managed task `serve`"), "{message}");
@@ -1479,7 +1479,7 @@ fn managed_session_without_a_declared_vault_asks_nothing() {
     write_root_manifest(&root, "[tasks.dev]\nrun = \"printf dev\"\n");
     let _env = clear_session_secret_env();
 
-    resolve_managed_session_secret_access(&root, "dev", "default", |_| Ok(true))
+    resolve_managed_session_secret_access(&root, "dev", "default")
         .expect("nothing is declared, so nothing is asked");
     assert!(session_passphrase().is_none());
 }
@@ -1502,7 +1502,7 @@ fn managed_session_child_grant_carries_the_local_dev_marker() {
     crate::runner::secret_session::forget_session_passphrase_for_tests();
     let local_dev = crate::runner::secret_session::activate_local_dev_secret_access(true);
 
-    resolve_managed_session_secret_access(&root, "dev", "default", |_| Ok(true))
+    resolve_managed_session_secret_access(&root, "dev", "default")
         .expect("the caller supplied the passphrase");
     let grant =
         crate::runner::secret_session::take_child_grant().expect("a session with access grants it");

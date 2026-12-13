@@ -1965,14 +1965,6 @@
     "ManifestSecretKeyConfig": {
       "additionalProperties": false,
       "properties": {
-        "container_environments": {
-          "description": "Allowlist of named container environments that receive this key. Omit to allow all environments.",
-          "items": {
-            "type": "string"
-          },
-          "minItems": 1,
-          "type": "array"
-        },
         "description": {
           "type": "string"
         },
