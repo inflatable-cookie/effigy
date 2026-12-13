@@ -155,7 +155,11 @@ pub(in crate::runner) fn activate_container_runtime_for_task(
         )?
     };
     let result = (|| {
-        let prepared = effigy_containers::policy::render::prepare_resolved(policy)?;
+        let prepared = if request.route == RuntimeActivationRoute::Exec {
+            effigy_containers::policy::render::prepare_for_exec(policy)?
+        } else {
+            effigy_containers::policy::render::prepare_resolved(policy)?
+        };
         let policy = &prepared;
         let reconcile_shared_services = request.reconcile_shared_services;
         let plan = runtime_activation_plan_from_request(repo_root, policy, request);

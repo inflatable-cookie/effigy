@@ -53,6 +53,21 @@ pub fn prepare_resolved(
     Ok(prepared)
 }
 
+/// An exec into a running service can reuse its already published Compose
+/// inputs. Publishing the same render would admit a new environment run and
+/// invalidate the guest context without changing the running environment.
+pub fn prepare_for_exec(
+    policy: &EffectiveContainerPolicy,
+) -> Result<EffectiveContainerPolicy, ContainerPolicyError> {
+    let prepared = prepare_inputs(policy)?;
+    // Keep materializing inputs when a stack was started outside Effigy or
+    // the resolved render changed. Some exec preparation probes use Compose.
+    if prepared.render.is_some() && verify(&prepared).is_err() {
+        prepare(&prepared)?;
+    }
+    Ok(prepared)
+}
+
 /// Allocate Prepare inputs without publishing a desired generation.
 /// Retained admission must be checked before calling `prepare`.
 pub fn prepare_inputs(

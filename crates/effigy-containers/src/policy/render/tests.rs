@@ -105,6 +105,24 @@ fn resolution_is_a_pure_complete_closure_and_prepare_seals_it() {
         );
     });
 }
+
+#[test]
+fn exec_prepares_missing_or_changed_environment_render() {
+    let (_fixture, checkout, home) = fixture();
+    crate::with_test_effigy_home(&home, || {
+        let observed = crate::tests::fixture_policy(&checkout, Some("one")).unwrap();
+        assert!(!observed.compose_files[0].exists());
+        let first = prepare_for_exec(&observed).unwrap();
+        verify(&first).unwrap();
+
+        let manifest = checkout.join("effigy.toml");
+        let source = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, source + "\n# changed render input\n").unwrap();
+        let next = prepare_for_exec(&first).unwrap();
+        assert_ne!(first.compose_files, next.compose_files);
+        verify(&next).unwrap();
+    });
+}
 #[test]
 fn a_render_generation_matches_across_state_home_paths() {
     let (fixture, checkout, home) = fixture();

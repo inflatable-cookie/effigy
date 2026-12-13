@@ -1095,6 +1095,157 @@ fn a_workspace_without_an_activated_environment_has_no_fence_to_publish() {
         ));
 }
 
+#[test]
+fn managed_guest_tabs_verify_after_host_exec_on_fresh_and_borrowed_environments() {
+    use effigy_containers::environment::{
+        activate, activate_with, hold, reconcile, Applied, BackendError, BackendKind,
+        BackendReason, BackendSelection, Retention, Session, Up,
+    };
+    use effigy_containers::policy::render;
+    use effigy_kernel::gate::Wait;
+    use effigy_kernel::run::{AttachMode, GuestPublicationReceipt};
+
+    let _lock = crate::contract_test_support::lock_test();
+    let home = Fixture::new("managed-guest-home-").unwrap();
+    let _env = EnvGuard::set_many(&[
+        ("HOME", Some(home.path().display().to_string())),
+        (
+            "EFFIGY_TEST_CONTAINERS_HOME",
+            Some(home.path().join(".effigy").display().to_string()),
+        ),
+    ]);
+    for (retention, mode) in [
+        (
+            Retention::Held,
+            AttachMode::Exclusive {
+                stop_on_release: true,
+            },
+        ),
+        (Retention::Persistent, AttachMode::Borrow),
+    ] {
+        let repo = fixture("managed-guest");
+        container_mode_manifest(&repo);
+        let policy = effigy_containers::load_container_policy(&repo, Some("web")).unwrap();
+        let policy = render::prepare_resolved(&policy).unwrap();
+        let ctx = crate::runner::environment::context(&repo).unwrap();
+        let env = crate::runner::environment::env_ref(&policy).unwrap();
+        let backend = BackendSelection {
+            kind: BackendKind::DockerEngine,
+            engine: effigy_containers::BackendId::docker_compose(),
+            context: "fixture".into(),
+            reason: BackendReason::ManifestDriver("docker".into()),
+        };
+        let up = || Up {
+            render: policy.render.as_ref().map(|render| &render.closure),
+            project: &policy.project_name,
+            backend: &backend,
+            retention,
+            workdir: &repo,
+            primary_service: &policy.primary_service,
+            compose_files: &policy.compose_files,
+        };
+        // The borrowed stack already has a live holder, so the managed up
+        // skips the backend apply and attaches to it during activation.
+        let borrowed = (retention == Retention::Persistent).then(|| {
+            reconcile(&ctx, &env, up(), || Ok(())).unwrap();
+            let existing = Session::begin(&ctx, &env, "existing session").unwrap();
+            activate(&ctx, &env, &[(existing.id(), AttachMode::Borrow)]).unwrap();
+            existing
+        });
+        let managed = Session::begin(&ctx, &env, "dev:container").unwrap();
+        let apply = reconcile(&ctx, &env, up(), || {
+            assert!(borrowed.is_none(), "a live holder prevents backend apply");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            apply.applied,
+            borrowed
+                .as_ref()
+                .map_or(Applied::Reconciled, |existing| Applied::HeldByRuns(vec![
+                    existing.id()
+                ]))
+        );
+
+        let mut guest = guest();
+        let artifact = artifact(&repo, "managed workspace executable");
+        activate_with(&ctx, &env, &[(managed.id(), mode)], |run| {
+            run.publish_guest_with(|fence| {
+                let prepared = prepare_workspace_guest(
+                    &mut guest,
+                    &artifact,
+                    crate::runner::workspace_command::artifact_plan::LinuxWorkspaceTarget::X86_64Gnu,
+                    WorkspacePrepareFacts {
+                        repo_root: &repo,
+                        policy: &policy,
+                        operator_workspace: operator_workspace_for_policy(&repo, &policy).unwrap(),
+                        backend: crate::runner::workspace_client::context::WorkspaceBackendDescriptor {
+                            kind: "fake".into(),
+                            profile: "default".into(),
+                            runtime: None,
+                            vm_type: None,
+                        },
+                        container: container_identity(),
+                        environment: fence.clone(),
+                        artifact_install_identity: None,
+                    },
+                )
+                .map_err(|error| BackendError::Uncertain(error.to_string()))?
+                .unwrap();
+                Ok(GuestPublicationReceipt {
+                    environment: fence.clone(),
+                    container_id: prepared.activation.container.container_id,
+                    vm_boot_id: prepared.activation.container.vm_boot_id,
+                    artifact_digest: prepared.binary.digest,
+                    context_generation: prepared.context_generation,
+                })
+            })
+        })
+        .unwrap();
+        let published = read_published_context(&mut guest).unwrap().unwrap();
+        let expected = published.context.activation.environment;
+
+        // A host exec prepares its render, attaches and closes before the
+        // managed tabs verify their entry against the live journal.
+        let exec_policy = effigy_containers::load_container_policy(&repo, Some("web")).unwrap();
+        let exec_policy = render::prepare_for_exec(&exec_policy).unwrap();
+        let mut exec = Session::begin(&ctx, &env, "exec").unwrap();
+        assert_eq!(
+            hold(exec.run_mut(), &ctx, &env, Wait::FailFast, true)
+                .unwrap()
+                .mode,
+            mode
+        );
+        exec.close();
+        let environment = environment_generation(&exec_policy).unwrap();
+        verify_pinned_guest_binary(&mut guest, &LiveWorkspaceEntry { environment }).unwrap();
+        assert_eq!(environment_generation(&policy).unwrap(), expected);
+
+        // A subsequent bring-up really advances the environment. Without
+        // publication, the old context must refuse even on the same container.
+        managed.close();
+        drop(borrowed);
+        reconcile(&ctx, &env, up(), || Ok(())).unwrap();
+        activate(&ctx, &env, &[]).unwrap();
+        let environment = environment_generation(&policy).unwrap();
+        let error = verify_pinned_guest_binary(
+            &mut guest,
+            &LiveWorkspaceEntry {
+                environment: environment.clone(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            super::task_invocation_detail(error),
+            format!(
+                "workspace context generation {} was prepared for environment `{}` generation `{}`, but `{}` is now at generation `{}`; run `{HOST_REPREPARE_COMMAND}` on the host to re-prepare the workspace",
+                published.generation, expected.resource_id, expected.generation,
+                environment.resource_id, environment.generation
+            )
+        );
+    }
+}
+
 // ------------------------------------------------------- the mode boundary
 
 /// A manifest whose primary service carries a catalog default workspace
