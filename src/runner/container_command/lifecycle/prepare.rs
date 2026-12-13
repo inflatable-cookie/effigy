@@ -141,6 +141,9 @@ fn prepare_container_up_with_loader(
     emit_ssh_agent_socket_warning(&policy, repo_root)?;
     operation.preparation_step = Some("mounts");
     effigy_containers::policy::mounts::prepare_container_mount_sources(&policy)?;
+    if !policy.shared_services.is_empty() {
+        effigy_containers::exec::verify_compose_volume_reuse(repo_root, &policy)?;
+    }
     // A shared service is awaited by its own project, so the frame names the
     // exact services it waits on until the ensure reports one of them.
     let shared_names = policy

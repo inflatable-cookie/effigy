@@ -1300,6 +1300,20 @@ Repo-local cleanup views:
 Use `cache` for disposable build/install artifacts. Use `volume` for named
 volume ownership, dormant repo leftovers, and global orphan discovery.
 
+Before `up` mounts a named volume or `reset` dismantles the project, Effigy
+checks the selected runtime's ownership labels. A volume owned by another checkout
+blocks the operation even if that checkout's directory is gone. The error
+names the volume and both checkouts. To bring up a separate stack, choose a
+distinct `project_name` or set `checkout_scoped_identity = true`. To work with
+the existing data, use the owning checkout if it is available. An inspection
+failure or a volume without usable ownership labels also blocks the operation.
+
+Older Compose volumes can still be used when their project label matches the
+declared project. `data_from` can use the owner's volumes in the same checkout
+and creates them if they are absent. A declared `share_runtime_identity = true`
+allows the shared project's volumes to be mounted across checkouts. Reset
+protects volumes labelled with a different checkout.
+
 ### Runtime inventory participation
 
 Loopback stale reclamation and the cross-project `--global` views read the

@@ -957,12 +957,29 @@ refuse until the backend is named, and Prepare records nothing from a guess.
 Volume actions run on the environment's endpoint: `docker`, or its Colima
 profile. The profile name no longer implies the engine; the exact backend
 chooses the endpoint, `EFFIGY_COMPOSE_BACKEND` never redirects the Docker
-endpoint, and shared services start on the dependent environment's backend. A volume is adopted
+endpoint, and shared services start on the dependent environment's backend.
+
+Before Compose mounts or removes named volumes, Effigy lists the selected
+runtime's volume names and inspects every existing name the operation targets.
+An unreadable listing, incomplete inspection, or unverified owner refuses
+the effect. A volume's `com.effigy.repo-root` or `com.effigy.checkout` label
+must resolve to the current checkout. A missing owner directory still names
+the owning checkout. With no checkout label, the exact Compose project label
+on a declared volume is accepted for compatibility with older Compose-created
+volumes. The existing Effigy project, managed, and volume-name labels also
+identify a legacy managed volume. Equal names alone never authorize reuse.
+`share_runtime_identity = true` allows mounting volumes of the declared shared
+project across checkouts. Reset still requires checkout ownership before
+deleting a checkout-labelled volume. Machine-wide shared services keep their
+own Compose projects and volumes.
+
+A managed volume is adopted for data transfer, cache pruning, or explicit reset cleanup
 only when Effigy's labels prove it: `com.effigy.managed=true`,
 `com.effigy.project` naming the environment's project and
-`com.effigy.volume-name` naming the volume. Reset and cache prune remove only
+`com.effigy.volume-name` naming the volume. Data-preserving reset and cache prune remove only
 such volumes; a same-named lookalike is reported and left alone, and data
-import and export refuse it. A listing or inspection failure is an error,
+import and export refuse it. Transfer into a fresh volume applies Effigy's
+ownership labels before the runtime mounts it. A listing or inspection failure is an error,
 never an absence (contract 052 R3). The profile-wide cache prune has no single
 environment, so each candidate volume's own labels are the ownership evidence:
 the labelled project names the volume's owner and a discovered-running owning
@@ -1574,9 +1591,10 @@ environments with different catalogs is refused rather than silently split.
 Borrowed volumes are declared `external: true` in the borrowing environment's
 generated Compose under the owner's volume names. Compose therefore never
 creates, removes or re-labels them, and `compose down -v` cannot delete them.
-Before Compose up, the borrowing environment ensures each borrowed volume
-exists — creation is idempotent and never touches an existing volume's data —
-so a fresh checkout can bring up the borrowing environment first.
+Before a handover, Effigy checks the borrowed volumes on the selected runtime
+against the current checkout and owner project. It creates genuinely absent
+volumes with the owner's labels, so a fresh checkout can bring up the borrower
+first. Existing volumes keep their data and labels.
 
 The two linked environments must never run their shared data services against
 the same volumes at once. `container up` of either environment first brings

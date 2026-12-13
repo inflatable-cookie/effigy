@@ -758,6 +758,7 @@ fn build_effective_policy(
     super::host_process_env::validate_host_process_env(&policy)?;
     if let Some(render) = &mut policy.render {
         render.request = super::render::Request::Named(workspace.cloned());
+        render.share_runtime_identity = config.share_runtime_identity;
     }
     Ok((policy, workspace_mount_decisions))
 }

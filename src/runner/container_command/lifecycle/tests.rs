@@ -1349,10 +1349,40 @@ catalog = "postgres"
         fs::create_dir_all(&bin).expect("mkdir bin");
         let docker = bin.join("docker");
         fs::write(
-                &docker,
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$EFFIGY_TEST_DOCKER_LOG\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--format\" ]; then\n    printf 'dev-db\\t%s\\t\\t%s\\t%s\\tdb\\tFalse\\n' \"$EFFIGY_TEST_PEER_STATUS\" \"$EFFIGY_TEST_PEER_PROJECT\" \"$EFFIGY_TEST_WORKDIR\"\n    exit 0\n  fi\ndone\ncase \"$*\" in\n  *\" stop \"*|*\" down \"*)\n    if [ \"$EFFIGY_TEST_STOP_FAILS\" = \"1\" ]; then\n      echo teardown refused >&2\n      exit 3\n    fi\n    ;;\nesac\nexit 0\n",
-            )
-            .expect("write fake docker");
+            &docker,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$EFFIGY_TEST_DOCKER_LOG"
+case " $* " in
+  *' volume ls --quiet '*)
+    [ ! -f "$EFFIGY_TEST_VOLUME_JSON" ] || printf '%s\n' acowtancy-dev-db-data
+    exit 0
+    ;;
+  *' volume inspect '*)
+    exec /bin/cat "$EFFIGY_TEST_VOLUME_JSON"
+    ;;
+  *' volume create '*)
+    printf '[{"Name":"acowtancy-dev-db-data","Labels":{"com.effigy.repo-root":"%s","com.effigy.project":"acowtancy-dev"}}]' "$EFFIGY_TEST_WORKDIR" > "$EFFIGY_TEST_VOLUME_JSON"
+    exit 0
+    ;;
+esac
+for arg in "$@"; do
+  if [ "$arg" = "--format" ]; then
+    printf 'dev-db\t%s\t\t%s\t%s\tdb\tFalse\n' "$EFFIGY_TEST_PEER_STATUS" "$EFFIGY_TEST_PEER_PROJECT" "$EFFIGY_TEST_WORKDIR"
+    exit 0
+  fi
+done
+case "$*" in
+  *" stop "*|*" down "*)
+    if [ "$EFFIGY_TEST_STOP_FAILS" = "1" ]; then
+      echo teardown refused >&2
+      exit 3
+    fi
+    ;;
+esac
+exit 0
+"#,
+        )
+        .expect("write fake docker");
         let mut perms = fs::metadata(&docker)
             .expect("stat fake docker")
             .permissions();
@@ -1379,6 +1409,10 @@ catalog = "postgres"
             ),
             ("EFFIGY_TEST_PEER_PROJECT", Some(peer_project.to_owned())),
             ("EFFIGY_TEST_PEER_STATUS", Some(peer_status.to_owned())),
+            (
+                "EFFIGY_TEST_VOLUME_JSON",
+                Some(parent.join("volume.json").display().to_string()),
+            ),
             ("EFFIGY_TEST_STOP_FAILS", Some("0".to_owned())),
             ("EFFIGY_TEST_WORKDIR", Some(repo_root.display().to_string())),
         ]);
@@ -1393,6 +1427,21 @@ catalog = "postgres"
     fn policy(&self, name: &str) -> EffectiveContainerPolicy {
         crate::runner::test_support::load_fixture_policy(&self.repo_root, Some(name))
             .expect("fixture policy")
+    }
+
+    fn set_volume_owner(&self, owner: &Path) {
+        fs::write(
+            self.parent.join("volume.json"),
+            serde_json::to_vec(&serde_json::json!([{
+                "Name": "acowtancy-dev-db-data",
+                "Labels": {
+                    "com.effigy.repo-root": owner,
+                    "com.docker.compose.project": "acowtancy-dev",
+                }
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
     }
 
     fn docker_log(&self) -> String {
@@ -1443,6 +1492,51 @@ fn up_of_borrower_hands_over_whole_owner_environment() {
             .split_whitespace()
             .any(|arg| arg == "-v" || arg == "--volumes"),
         "peer volumes stay: {log}"
+    );
+}
+
+#[test]
+fn data_from_accepts_equivalent_checkout_without_recreating_volume() {
+    let fixture = DataFromFixture::new("acowtancy-dev", "Up 1 minute");
+    let alias = fixture.parent.join("checkout-alias");
+    std::os::unix::fs::symlink(&fixture.repo_root, &alias).unwrap();
+    fixture.set_volume_owner(&alias);
+    let hybrid = fixture.policy("hybrid");
+    let notes = hand_over_conflicting_environments(&fixture.repo_root, &hybrid, |_| Ok(Vec::new()))
+        .expect("canonical owner is the current checkout");
+
+    assert_eq!(notes.len(), 1);
+    let log = fixture.docker_log();
+    assert!(
+        log.contains("volume inspect acowtancy-dev-db-data"),
+        "{log}"
+    );
+    assert!(!log.contains("volume create"), "{log}");
+}
+
+#[test]
+fn data_from_refuses_foreign_volume_before_handover_or_create() {
+    let fixture = DataFromFixture::new("acowtancy-dev", "Up 1 minute");
+    let foreign = fixture.parent.join("missing-checkout");
+    fixture.set_volume_owner(&foreign);
+    let hybrid = fixture.policy("hybrid");
+    let error = hand_over_conflicting_environments(&fixture.repo_root, &hybrid, |_| {
+        panic!("a refused handover must not withdraw routes")
+    })
+    .expect_err("borrow must refuse before a peer is stopped");
+
+    let message = error.to_string();
+    for expected in [
+        "acowtancy-dev-db-data",
+        foreign.to_str().unwrap(),
+        fixture.repo_root.to_str().unwrap(),
+    ] {
+        assert!(message.contains(expected), "{message}");
+    }
+    let log = fixture.docker_log();
+    assert!(
+        !log.contains("volume create") && !log.contains(" down"),
+        "{log}"
     );
 }
 

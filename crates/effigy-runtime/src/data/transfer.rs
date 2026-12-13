@@ -142,8 +142,8 @@ mod tests {
             let output = if rendered.contains("volume ls") {
                 "web-project-demo-data\tdriver\t\n".to_owned()
             } else if rendered.contains("volume inspect") {
-                // Labels name a different project: a lookalike, not ours.
-                "[{\"Name\":\"web-project-demo-data\",\"Mountpoint\":\"/var/lib/demo\",\"Labels\":{\"com.docker.compose.project\":\"someone-else\"}}]"
+                // The project matches, but the labelled checkout owns the data.
+                "[{\"Name\":\"web-project-demo-data\",\"Labels\":{\"com.effigy.managed\":\"true\",\"com.effigy.project\":\"web-project\",\"com.effigy.volume-name\":\"web-project-demo-data\",\"com.effigy.repo-root\":\"/previous/checkout\"}}]"
                     .to_owned()
             } else {
                 String::new()
@@ -156,7 +156,14 @@ mod tests {
         let error = run_volume_transfer(
             Path::new("/tmp/repo"),
             &policy,
-            "web-project-demo-data",
+            &ManagedVolume {
+                name: "web-project-demo-data".to_owned(),
+                service: "demo".to_owned(),
+                persist: true,
+                mount_target: None,
+                size_bytes: None,
+                mount_point: None,
+            },
             Path::new("/tmp/demo.tar.gz"),
             ContainerDataTransferAction::Export,
             &capture,
@@ -164,8 +171,84 @@ mod tests {
         .expect_err("lookalike volume must not transfer");
 
         assert!(error.to_string().contains("refuses to transfer data"));
+        assert!(error.to_string().contains("/previous/checkout"), "{error}");
         let calls = calls.lock().expect("calls lock");
         assert_eq!(calls.len(), 2, "only the listing and inspect may run");
         assert!(calls.iter().all(|call| call.contains("volume")));
+    }
+
+    #[test]
+    fn run_volume_transfer_labels_and_verifies_fresh_volume_before_mounting() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let mut policy = generated_policy("web");
+        policy.repo_root = root.clone();
+        let volume = ManagedVolume {
+            name: "web-project-demo-data".to_owned(),
+            service: "demo".to_owned(),
+            persist: true,
+            mount_target: None,
+            size_bytes: None,
+            mount_point: None,
+        };
+        let stage = std::cell::Cell::new(0);
+        let capture = |_cwd: &Path, _endpoint: &str, command: &DockerCommand| {
+            let step = stage.get();
+            stage.set(step + 1);
+            let prefix = command
+                .args
+                .iter()
+                .take(2)
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let output = match step {
+                0 => {
+                    assert_eq!(prefix, ["volume", "ls"]);
+                    command_output("")
+                }
+                1 => {
+                    assert_eq!(prefix, ["volume", "create"]);
+                    assert!(command
+                        .args
+                        .contains(&format!("com.effigy.repo-root={}", root.display())));
+                    command_output("")
+                }
+                2 => {
+                    assert_eq!(prefix, ["volume", "ls"]);
+                    command_output("web-project-demo-data\tlocal\t\n")
+                }
+                3 => {
+                    assert_eq!(prefix, ["volume", "inspect"]);
+                    command_output(
+                        &serde_json::json!([{
+                            "Name": volume.name,
+                            "Labels": {
+                                "com.effigy.managed": "true",
+                                "com.effigy.project": "web-project",
+                                "com.effigy.volume-name": volume.name,
+                                "com.effigy.repo-root": root
+                            },
+                        }])
+                        .to_string(),
+                    )
+                }
+                4 => {
+                    assert_eq!(prefix, ["run", "--rm"]);
+                    command_output("")
+                }
+                _ => panic!("unexpected command: {}", command.args.join(" ")),
+            };
+            Ok(output)
+        };
+        run_volume_transfer(
+            &root,
+            &policy,
+            &volume,
+            &root.join("import.tar.gz"),
+            ContainerDataTransferAction::Import,
+            &capture,
+        )
+        .unwrap();
+        assert_eq!(stage.get(), 5);
     }
 }

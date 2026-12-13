@@ -317,6 +317,16 @@ where
     if can_reset {
         transition(repo_root, &policy, &|_| {
             if runtime_running {
+                if preserve_persistent_data {
+                    effigy_containers::exec::verify_reset_volumes(
+                        repo_root,
+                        &policy,
+                        volume_actions
+                            .as_ref()
+                            .map_or(&[], |actions| actions.remove.as_slice()),
+                    )
+                    .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
+                }
                 shutdown_container_with_progress(
                     repo_root,
                     &policy,

@@ -27,6 +27,7 @@ use super::implementation::{
 };
 use super::process::{detached_failure, error_is_timeout, DetachedOutputRecord};
 use super::retained::{detached as retained_detached, launch_budget, RetainedComposeOwner};
+use super::volume_ownership::admit_compose_volume_effect;
 use effigy_manifest::ManifestContainerShutdownMode;
 
 use crate::compose::{compose_fileless_for_repo, compose_for_repo, compose_target_for_repo};
@@ -222,6 +223,11 @@ pub fn shutdown_container_with_progress(
     remove_volumes: bool,
     progress: &mut dyn FnMut(ProgressEvent),
 ) -> Result<(), ContainerExecError> {
+    let _volumes = if remove_volumes {
+        admit_compose_volume_effect(repo_root, policy, true, None)?
+    } else {
+        None
+    };
     let compose = build_compose(repo_root, policy, "docker compose down")?;
     if policy.shutdown == ManifestContainerShutdownMode::Immediate && !remove_volumes {
         compose
@@ -338,6 +344,7 @@ pub fn run_compose_up_with_env_owner(
 ) -> Result<Output, ContainerExecError> {
     let _bringup_guard =
         super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
+    let _volumes = admit_compose_volume_effect(repo_root, policy, false, deadline)?;
     let is_colima = matches!(
         compose_target_for_repo(repo_root, policy),
         Ok(ComposeTarget::Nerdctl(_))
@@ -709,6 +716,11 @@ pub(super) fn run_parsed_compose_via_barge(
             remove_orphans,
             grace_secs,
         } => {
+            let _volumes = if remove_volumes {
+                admit_compose_volume_effect(repo_root, policy, true, deadline)?
+            } else {
+                None
+            };
             let compose = build_compose(repo_root, policy, label)?;
             let mut down_options = DownOptions::default();
             down_options.remove_volumes = remove_volumes;
