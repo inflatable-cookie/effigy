@@ -40,6 +40,16 @@ const COLD_BUILD_MAX_BUDGET: Duration = Duration::from_secs(1800);
 /// publishes, so every entry that waits for it names them (effigy#458).
 const ENVIRONMENT_PROGRESS_READ: Duration = Duration::from_millis(250);
 
+/// One `health_wait` route together with any manifest-proven owning workloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::runner) struct RouteCheck {
+    pub(in crate::runner) url: String,
+    /// Workloads reliably linked to this route by manifest metadata (declared
+    /// `PORT`, `[[deploy.model.services]]`, distinct container `service`, or a
+    /// single container workload). Empty when ownership is not statically bound.
+    pub(in crate::runner) owner_workloads: Vec<String>,
+}
+
 /// The environment one managed run brings up, or borrows.
 #[derive(Debug, Clone)]
 pub(in crate::runner) struct EnvironmentPlan {
@@ -54,7 +64,7 @@ pub(in crate::runner) struct EnvironmentPlan {
     /// The service exec workloads attach to.
     pub(in crate::runner) exec_probe: Option<String>,
     /// `health_wait` routes, probed once the workloads have started.
-    pub(in crate::runner) route_urls: Vec<String>,
+    pub(in crate::runner) routes: Vec<RouteCheck>,
     /// Bounds each readiness phase from the moment it starts.
     pub(in crate::runner) readiness_budget: Duration,
     /// `true` when `health_wait_timeout_secs` was explicitly configured in the
@@ -264,10 +274,28 @@ impl WorkloadLiveness {
         })
     }
 
-    /// Selects the workloads relevant to container-owned `health_wait` routes:
-    /// container exec workloads when any exist (excluding host watchers/frontends
-    /// that never serve container routes), or all workloads otherwise.
-    fn relevant_workloads(&self) -> Vec<&WorkloadActivity> {
+    /// Selects the workloads relevant to `route`:
+    /// - When `route.owner_workloads` is populated from reliable manifest
+    ///   metadata, returns only those matching workloads.
+    /// - Otherwise returns container exec workloads when any exist (excluding
+    ///   host watchers/frontends that never serve container routes), or all
+    ///   workloads if none are exec.
+    fn relevant_workloads_for(&self, route: &RouteCheck) -> Vec<&WorkloadActivity> {
+        if !route.owner_workloads.is_empty() {
+            let owners: Vec<&WorkloadActivity> = self
+                .workloads
+                .iter()
+                .filter(|workload| {
+                    route
+                        .owner_workloads
+                        .iter()
+                        .any(|owner| owner == &workload.name)
+                })
+                .collect();
+            if !owners.is_empty() {
+                return owners;
+            }
+        }
         let has_exec = self.workloads.iter().any(|workload| workload.exec);
         self.workloads
             .iter()
@@ -275,24 +303,33 @@ impl WorkloadLiveness {
             .collect()
     }
 
-    /// Returns the most recent activity timestamp among live relevant workloads.
-    ///
-    /// Using the latest activity across live container workloads lets a cold
-    /// build on an unmatched root domain succeed while quiet siblings (e.g.
-    /// `jobs` or `admin`) are idle, without guessing route ownership from DNS
-    /// labels; total cold-build wait is still strictly bounded by
-    /// `cold_build_max_budget`.
-    fn latest_relevant_activity(&self, started: Instant) -> Option<Instant> {
-        self.relevant_workloads()
+    /// Returns the most recent activity timestamp among live relevant workloads
+    /// for `route`.
+    fn latest_relevant_activity(&self, route: &RouteCheck, started: Instant) -> Option<Instant> {
+        self.relevant_workloads_for(route)
             .into_iter()
             .filter(|workload| workload.alive)
             .map(|workload| workload.last_activity.unwrap_or(started))
             .max()
     }
 
-    fn all_relevant_exited(&self) -> bool {
-        let relevant = self.relevant_workloads();
-        !relevant.is_empty() && relevant.iter().all(|workload| !workload.alive)
+    /// Returns a diagnostic detail when all relevant (or all manifest-owned)
+    /// workloads for `route` have exited before it answered.
+    fn exited_owner_detail(&self, route: &RouteCheck) -> Option<String> {
+        let relevant = self.relevant_workloads_for(route);
+        if !relevant.is_empty() && relevant.iter().all(|workload| !workload.alive) {
+            if !route.owner_workloads.is_empty() && relevant.len() == 1 {
+                return Some(format!(
+                    "owning workload `{}` exited before it answered",
+                    relevant[0].name
+                ));
+            }
+            return Some("all managed workloads exited before it answered".to_owned());
+        }
+        if self.total() > 0 && self.alive() == 0 {
+            return Some("all managed workloads exited before it answered".to_owned());
+        }
+        None
     }
 }
 
@@ -329,7 +366,7 @@ enum ProbeOutcome {
 /// only then. The owner loop polls it one probe at a time, so frames, exits
 /// and stops keep flowing while it waits.
 pub(in crate::runner) struct RouteHealth {
-    urls: Vec<String>,
+    routes: Vec<RouteCheck>,
     ready_lines: Vec<String>,
     budget: Duration,
     explicit_budget: bool,
@@ -366,7 +403,7 @@ pub(in crate::runner) enum Health {
 impl RouteHealth {
     pub(in crate::runner) fn new(plan: &EnvironmentPlan) -> Self {
         Self {
-            urls: plan.route_urls.clone(),
+            routes: plan.routes.clone(),
             ready_lines: plan.ready_lines.clone(),
             budget: plan.readiness_budget,
             explicit_budget: plan.readiness_budget_explicit,
@@ -387,10 +424,8 @@ impl RouteHealth {
     /// The request the wait is currently observing, named the way a person
     /// reads it: `GET /api/health`.
     pub(in crate::runner) fn probe_label(&self) -> Option<String> {
-        let url = self.urls.first()?;
-        let path = url
-            .split_once("://")
-            .map_or(url.as_str(), |(_scheme, rest)| rest);
+        let url = self.routes.first()?.url.as_str();
+        let path = url.split_once("://").map_or(url, |(_scheme, rest)| rest);
         let path = path.find('/').map_or("/", |slash| &path[slash..]);
         Some(format!("GET {path}"))
     }
@@ -423,30 +458,27 @@ impl RouteHealth {
         let now = now_fn();
         let started = *self.started.get_or_insert(now);
         let route_started = *self.route_started.get_or_insert(now);
-        if let Some(url) = self.urls.first().cloned() {
+        if let Some(route) = self.routes.first().cloned() {
             if let Some((name, code)) = liveness.failed_exit() {
                 return Health::Failed(format_workload_exit_failure(
-                    &url,
+                    &route.url,
                     &format!("workload `{name}` exited with code {code}"),
                     &self.last,
                 ));
             }
-            if !self.last.is_empty()
-                && (liveness.all_relevant_exited()
-                    || (liveness.total() > 0 && liveness.alive() == 0))
-            {
-                return Health::Failed(format_workload_exit_failure(
-                    &url,
-                    "all managed workloads exited before it answered",
-                    &self.last,
-                ));
+            if !self.last.is_empty() {
+                if let Some(detail) = liveness.exited_owner_detail(&route) {
+                    return Health::Failed(format_workload_exit_failure(
+                        &route.url, &detail, &self.last,
+                    ));
+                }
             }
             // Enforce deadlines before probing or deferring on backoff. Allow a
             // single initial probe when `budget == Duration::ZERO` at
             // `now == started` so the failure names what it observed.
             if !self.last.is_empty() || now > started {
                 if let Some(reason) =
-                    self.check_deadline(&url, started, route_started, now, liveness)
+                    self.check_deadline(&route, started, route_started, now, liveness)
                 {
                     return Health::Failed(reason);
                 }
@@ -456,23 +488,26 @@ impl RouteHealth {
             return Health::Pending;
         }
         let mut probed_any = false;
-        while let Some(url) = self.urls.first().cloned() {
+        while let Some(route) = self.routes.first().cloned() {
             let probe_started = if probed_any { now_fn() } else { now };
             let route_started = *self.route_started.get_or_insert(probe_started);
             if probed_any {
                 if let Some(reason) =
-                    self.check_deadline(&url, started, route_started, probe_started, liveness)
+                    self.check_deadline(&route, started, route_started, probe_started, liveness)
                 {
                     return Health::Failed(reason);
                 }
             }
-            let private = match (self.private_listener)(url.starts_with("https://")) {
+            let private = match (self.private_listener)(route.url.starts_with("https://")) {
                 Ok(private) => private,
                 Err(reason) => {
-                    return Health::Failed(format!("route {url} cannot be probed: {reason}"));
+                    return Health::Failed(format!(
+                        "route {} cannot be probed: {reason}",
+                        route.url
+                    ));
                 }
             };
-            let observed = match (self.probe)(&url, private) {
+            let observed = match (self.probe)(&route.url, private) {
                 Ok(outcome) => outcome,
                 Err(reason) => return Health::Failed(reason),
             };
@@ -485,16 +520,17 @@ impl RouteHealth {
                     // deadline cannot succeed after it has elapsed.
                     if !self.last.is_empty() || completed > started {
                         if let Some(reason) =
-                            self.check_deadline(&url, started, route_started, completed, liveness)
+                            self.check_deadline(&route, started, route_started, completed, liveness)
                         {
                             return Health::Failed(reason);
                         }
                     }
                     println!(
-                        "[environment] ready: route {url} after {}s",
+                        "[environment] ready: route {} after {}s",
+                        route.url,
                         completed.saturating_duration_since(started).as_secs()
                     );
-                    self.urls.remove(0);
+                    self.routes.remove(0);
                     self.route_started = None;
                     self.listener_opened = None;
                     self.next_progress = None;
@@ -503,20 +539,16 @@ impl RouteHealth {
                 }
                 ProbeOutcome::Unreachable(observed) => {
                     if observed != self.last {
-                        println!("[environment] waiting: route {url}: {observed}");
+                        println!("[environment] waiting: route {}: {observed}", route.url);
                         self.last = observed;
                     }
-                    if liveness.all_relevant_exited()
-                        || (liveness.total() > 0 && liveness.alive() == 0)
-                    {
+                    if let Some(detail) = liveness.exited_owner_detail(&route) {
                         return Health::Failed(format_workload_exit_failure(
-                            &url,
-                            "all managed workloads exited before it answered",
-                            &self.last,
+                            &route.url, &detail, &self.last,
                         ));
                     }
                     if let Some(reason) = self.check_unreachable_deadline(
-                        &url,
+                        &route,
                         started,
                         route_started,
                         completed,
@@ -530,20 +562,16 @@ impl RouteHealth {
                 }
                 ProbeOutcome::Unhealthy(observed) => {
                     if observed != self.last {
-                        println!("[environment] waiting: route {url}: {observed}");
+                        println!("[environment] waiting: route {}: {observed}", route.url);
                         self.last = observed;
                     }
-                    if liveness.all_relevant_exited()
-                        || (liveness.total() > 0 && liveness.alive() == 0)
-                    {
+                    if let Some(detail) = liveness.exited_owner_detail(&route) {
                         return Health::Failed(format_workload_exit_failure(
-                            &url,
-                            "all managed workloads exited before it answered",
-                            &self.last,
+                            &route.url, &detail, &self.last,
                         ));
                     }
                     if let Some(reason) =
-                        self.check_unhealthy_deadline(&url, started, completed, liveness)
+                        self.check_unhealthy_deadline(&route.url, started, completed, liveness)
                     {
                         return Health::Failed(reason);
                     }
@@ -561,7 +589,7 @@ impl RouteHealth {
 
     fn check_deadline(
         &self,
-        url: &str,
+        route: &RouteCheck,
         started: Instant,
         route_started: Instant,
         now: Instant,
@@ -569,22 +597,22 @@ impl RouteHealth {
     ) -> Option<String> {
         if self.explicit_budget || liveness.total() == 0 {
             if now.saturating_duration_since(started) >= self.budget {
-                return Some(self.format_start_budget_failure(url));
+                return Some(self.format_start_budget_failure(&route.url));
             }
             return None;
         }
         if let Some(opened) = self.listener_opened {
             if now.saturating_duration_since(opened) >= self.budget {
-                return Some(self.format_post_listener_budget_failure(url));
+                return Some(self.format_post_listener_budget_failure(&route.url));
             }
             return None;
         }
-        self.check_cold_build_bounds(url, started, route_started, now, liveness)
+        self.check_cold_build_bounds(route, started, route_started, now, liveness)
     }
 
     fn check_unreachable_deadline(
         &mut self,
-        url: &str,
+        route: &RouteCheck,
         started: Instant,
         route_started: Instant,
         now: Instant,
@@ -592,18 +620,18 @@ impl RouteHealth {
     ) -> Option<String> {
         if self.explicit_budget || liveness.total() == 0 {
             if now.saturating_duration_since(started) >= self.budget {
-                return Some(self.format_start_budget_failure(url));
+                return Some(self.format_start_budget_failure(&route.url));
             }
             return None;
         }
         if let Some(opened) = self.listener_opened {
             if now.saturating_duration_since(opened) >= self.budget {
-                return Some(self.format_post_listener_budget_failure(url));
+                return Some(self.format_post_listener_budget_failure(&route.url));
             }
             return None;
         }
         if let Some(reason) =
-            self.check_cold_build_bounds(url, started, route_started, now, liveness)
+            self.check_cold_build_bounds(route, started, route_started, now, liveness)
         {
             return Some(reason);
         }
@@ -612,8 +640,9 @@ impl RouteHealth {
             .get_or_insert(started + START_PROGRESS_INTERVAL);
         if now >= next_progress {
             println!(
-                "[environment] waiting: route {url} is still starting after {}s while \
+                "[environment] waiting: route {} is still starting after {}s while \
                  managed workloads are building; last observed: {}",
+                route.url,
                 now.saturating_duration_since(started).as_secs(),
                 self.last
             );
@@ -644,7 +673,7 @@ impl RouteHealth {
 
     fn check_cold_build_bounds(
         &self,
-        url: &str,
+        route: &RouteCheck,
         started: Instant,
         route_started: Instant,
         now: Instant,
@@ -657,17 +686,19 @@ impl RouteHealth {
         };
         if now.saturating_duration_since(route_started) >= self.cold_build_max_budget {
             return Some(format!(
-                "route {url} was not ready within {}s while waiting for its listener to open{suffix}",
+                "route {} was not ready within {}s while waiting for its listener to open{suffix}",
+                route.url,
                 self.cold_build_max_budget.as_secs(),
             ));
         }
         let last_activity = liveness
-            .latest_relevant_activity(started)
+            .latest_relevant_activity(route, started)
             .unwrap_or(started);
         if now.saturating_duration_since(last_activity) >= self.stall_budget {
             return Some(format!(
-                "route {url} was not ready after {}s: managed workloads produced no output \
+                "route {} was not ready after {}s: managed workloads produced no output \
                  for {}s while waiting for the listener to open{suffix}",
+                route.url,
                 now.saturating_duration_since(started).as_secs(),
                 self.stall_budget.as_secs(),
             ));
@@ -949,7 +980,8 @@ fn probe_route(curl: &Path, url: &str, private: Option<SocketAddr>) -> ProbeOutc
                     if code.is_empty() { "nothing" } else { &code }
                 )),
                 "502" => match backend_listener_state(url) {
-                    BackendProbeState::ConfirmedClosed | BackendProbeState::Inconclusive => {
+                    BackendProbeState::ConfirmedClosed
+                    | BackendProbeState::RuntimeForwarderUnopened => {
                         ProbeOutcome::Unreachable("answered 502".to_owned())
                     }
                     BackendProbeState::ConfirmedOpen => {
@@ -970,14 +1002,14 @@ fn probe_route(curl: &Path, url: &str, private: Option<SocketAddr>) -> ProbeOutc
 enum BackendProbeState {
     /// Direct TCP connect returned `ConnectionRefused`: nothing is bound.
     ConfirmedClosed,
-    /// Direct probe received HTTP bytes (including 502) or the peer held the
-    /// TCP connection open, or no gateway upstream target exists to prove the
-    /// listener closed.
+    /// Host port is confirmed to be held by a container runtime port-forwarder
+    /// (`docker-proxy`, `colima`, `limactl`, `gvproxy`, etc.) and immediately
+    /// closed the connection with EOF/reset because the guest port is not open.
+    RuntimeForwarderUnopened,
+    /// Direct probe received HTTP bytes (including 502), or a non-runtime
+    /// application listener accepted TCP and closed/reset/held the connection,
+    /// or no gateway upstream target exists to prove the listener closed.
     ConfirmedOpen,
-    /// Direct TCP connect succeeded, then closed with EOF/reset on the route's
-    /// GET request (typical of a container port-forwarder whose guest port is
-    /// not yet listening).
-    Inconclusive,
 }
 
 /// Resolves the registered gateway upstream for `url` and probes it directly
@@ -1003,32 +1035,48 @@ fn probe_backend_listener(target: SocketAddr, host: &str, path: &str) -> Backend
         Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
             return BackendProbeState::ConfirmedClosed;
         }
-        Err(_) => return BackendProbeState::Inconclusive,
+        Err(_) => return BackendProbeState::ConfirmedOpen,
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
-        return BackendProbeState::Inconclusive;
-    }
-    let mut buf = [0u8; 16];
-    match stream.read(&mut buf) {
-        Ok(0) => BackendProbeState::Inconclusive,
-        Ok(_) => BackendProbeState::ConfirmedOpen,
-        Err(error)
-            if matches!(
-                error.kind(),
-                ErrorKind::ConnectionRefused
-                    | ErrorKind::ConnectionReset
-                    | ErrorKind::ConnectionAborted
-                    | ErrorKind::BrokenPipe
-            ) =>
-        {
-            BackendProbeState::Inconclusive
+    let closed_without_reply = if stream.write_all(request.as_bytes()).is_err() {
+        true
+    } else {
+        let mut buf = [0u8; 16];
+        match stream.read(&mut buf) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::BrokenPipe
+                ) =>
+            {
+                true
+            }
+            // A read timeout after TCP connect means a peer accepted and held
+            // the connection open: fail closed as open.
+            Err(_) => false,
         }
-        // A read timeout after TCP connect means a peer accepted and held the
-        // connection open: fail closed as open.
-        Err(_) => BackendProbeState::ConfirmedOpen,
+    };
+    if !closed_without_reply {
+        return BackendProbeState::ConfirmedOpen;
+    }
+    // An immediate EOF/reset after TCP connect is only evidence of an unopened
+    // guest listener when the host port is confirmed to be held by a container
+    // runtime port-forwarder; an application listener closing GET connections
+    // is already open and broken, so it must fail closed at the 60s budget.
+    if target.ip().is_loopback()
+        && effigy_containers::policy::ports::port_holder(target.port())
+            .is_some_and(|holder| holder.is_runtime_managed())
+    {
+        BackendProbeState::RuntimeForwarderUnopened
+    } else {
+        BackendProbeState::ConfirmedOpen
     }
 }
 
@@ -1195,7 +1243,7 @@ mod tests {
             up_env: Vec::new(),
             borrowed: false,
             exec_probe: None,
-            route_urls: Vec::new(),
+            routes: Vec::new(),
             readiness_budget: Duration::from_secs(60),
             readiness_budget_explicit: false,
             ready_lines: Vec::new(),
@@ -1208,9 +1256,16 @@ mod tests {
         assert_eq!(first_line(""), "");
     }
 
+    fn route_check(url: String, owner_workloads: Vec<String>) -> RouteCheck {
+        RouteCheck {
+            url,
+            owner_workloads,
+        }
+    }
+
     fn health(url: String, budget: Duration) -> RouteHealth {
         RouteHealth {
-            urls: vec![url],
+            routes: vec![route_check(url, Vec::new())],
             ready_lines: vec!["ready: http://app.test".to_owned()],
             budget,
             explicit_budget: false,
@@ -1566,7 +1621,10 @@ mod tests {
         register_routes_sync(&paths, root.path(), &[desired]).expect("publish private HTTP route");
         let seen = recording_route(upstream);
         let mut plan = plan(root.path().to_owned());
-        plan.route_urls = vec!["http://private-route.test".to_owned()];
+        plan.routes = vec![route_check(
+            "http://private-route.test".to_owned(),
+            Vec::new(),
+        )];
         let mut route = RouteHealth::new(&plan);
         let liveness = WorkloadLiveness::default();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1927,17 +1985,20 @@ mod tests {
         };
         use std::io::{Read, Write};
 
-        // 1. Distinguish ConfirmedClosed, ConfirmedOpen, and Inconclusive directly.
+        // 1. Distinguish ConfirmedClosed vs ConfirmedOpen for an application listener
+        //    that accepts TCP and closes GET with EOF (not a runtime port-forwarder).
         let eof_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind eof listener");
         let eof_addr = eof_listener.local_addr().expect("eof addr");
         std::thread::spawn(move || {
-            if let Ok((stream, _)) = eof_listener.accept() {
+            for stream in eof_listener.incoming().take(4) {
+                let Ok(stream) = stream else { return };
                 drop(stream);
             }
         });
         assert_eq!(
             probe_backend_listener(eof_addr, "private-502.test", "/"),
-            BackendProbeState::Inconclusive
+            BackendProbeState::ConfirmedOpen,
+            "an application listener closing GET with EOF is already open, not a runtime forwarder"
         );
         let closed_addr = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp");
@@ -1991,7 +2052,10 @@ mod tests {
         register_routes_sync(&paths, root.path(), &[desired]).expect("publish 502 route");
 
         let mut env_plan = plan(root.path().to_owned());
-        env_plan.route_urls = vec!["http://private-502.test/".to_owned()];
+        env_plan.routes = vec![route_check(
+            "http://private-502.test/".to_owned(),
+            Vec::new(),
+        )];
         let mut route = RouteHealth::new(&env_plan);
         let start = Instant::now();
         let active = |secs: u64| WorkloadLiveness {
@@ -2015,7 +2079,139 @@ mod tests {
             "{reason}"
         );
         assert!(reason.contains("answered 502"), "{reason}");
+
+        // 3. Real private gateway + listening backend that closes EVERY GET connection
+        //    with EOF without replying: gateway returns 502 and direct GET gets EOF,
+        //    yet because the port holder is not a runtime port-forwarder the 60s
+        //    post-listener clock still starts and fails closed even while logging.
+        let eof_desired = DesiredRoute::http(
+            "private-eof.test",
+            &eof_addr.to_string(),
+            "managed-readiness-eof",
+            "task",
+        );
+        register_routes_sync(&paths, root.path(), &[eof_desired]).expect("publish eof route");
+        let mut eof_plan = plan(root.path().to_owned());
+        eof_plan.routes = vec![route_check(
+            "http://private-eof.test/".to_owned(),
+            Vec::new(),
+        )];
+        let mut eof_route = RouteHealth::new(&eof_plan);
+        assert!(matches!(
+            eof_route.poll_at(start, &active(0)),
+            Health::Pending
+        ));
+        assert!(
+            eof_route.listener_opened.is_some(),
+            "registered gateway backend closing GET with EOF must start the 60s readiness clock"
+        );
+        let Health::Failed(reason) =
+            eof_route.poll_at(start + Duration::from_secs(60), &active(60))
+        else {
+            panic!("registered gateway backend closing GET must fail at 60s budget");
+        };
+        assert!(
+            reason.contains("within 60s after its listener became reachable"),
+            "{reason}"
+        );
+        assert!(reason.contains("answered 502"), "{reason}");
         host.finish();
+    }
+
+    /// When a route has manifest-proven owning workloads, the owning workload
+    /// exiting with code 0 before opening its listener fails fast immediately
+    /// even while sibling workloads (`front`, `jobs`) stay alive and logging,
+    /// whereas a legitimate one-shot non-owner sibling (`migrate`) exiting 0 is
+    /// preserved.
+    #[test]
+    fn owning_workload_exiting_zero_fails_fast_while_oneshot_sibling_is_preserved() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let start = Instant::now();
+
+        // 1. Serving workload `api` exits 0 while `front` and `jobs` remain alive and logging:
+        //    must fail fast immediately.
+        let mut owned_fail = scripted_health(
+            "https://api.acme.test/health".to_owned(),
+            Duration::from_secs(60),
+            false,
+            Duration::from_secs(300),
+            |_, _| Ok(ProbeOutcome::Unreachable("answered 502".to_owned())),
+        );
+        owned_fail.routes[0].owner_workloads = vec!["api".to_owned()];
+        let initial = WorkloadLiveness {
+            workloads: vec![
+                live_workload("front", true, start),
+                live_workload("api", true, start),
+                live_workload("jobs", true, start),
+            ],
+        };
+        assert!(matches!(
+            owned_fail.poll_at(start, &initial),
+            Health::Pending
+        ));
+        let api_exited_zero = WorkloadLiveness {
+            workloads: vec![
+                live_workload("front", true, start + Duration::from_secs(2)),
+                exited_workload("api", true, 0, start),
+                live_workload("jobs", true, start + Duration::from_secs(2)),
+            ],
+        };
+        let Health::Failed(reason) =
+            owned_fail.poll_at(start + Duration::from_secs(2), &api_exited_zero)
+        else {
+            panic!("owning workload exiting 0 before listener opens must fail fast");
+        };
+        assert!(
+            reason.contains("owning workload `api` exited before it answered"),
+            "{reason}"
+        );
+        assert!(reason.contains("answered 502"), "{reason}");
+
+        // 2. Legitimate one-shot sibling `migrate` exits 0 while owning workload `api` is still
+        //    compiling: must keep waiting and succeed once `api` opens.
+        let ready = Arc::new(AtomicBool::new(false));
+        let probe_ready = ready.clone();
+        let mut oneshot_ok = scripted_health(
+            "https://api.acme.test/health".to_owned(),
+            Duration::from_secs(60),
+            false,
+            Duration::from_secs(300),
+            move |_, _| {
+                if probe_ready.load(Ordering::Acquire) {
+                    Ok(ProbeOutcome::Ready)
+                } else {
+                    Ok(ProbeOutcome::Unreachable("answered 502".to_owned()))
+                }
+            },
+        );
+        oneshot_ok.routes[0].owner_workloads = vec!["api".to_owned()];
+        let migrate_done = WorkloadLiveness {
+            workloads: vec![
+                exited_workload("migrate", true, 0, start),
+                live_workload("api", true, start + Duration::from_secs(120)),
+                live_workload("front", true, start),
+            ],
+        };
+        assert!(matches!(
+            oneshot_ok.poll_at(start + Duration::from_secs(120), &migrate_done),
+            Health::Pending
+        ));
+        ready.store(true, Ordering::Release);
+        let ready_at = start + Duration::from_secs(126);
+        let migrate_done_ready = WorkloadLiveness {
+            workloads: vec![
+                exited_workload("migrate", true, 0, start),
+                live_workload("api", true, ready_at),
+                live_workload("front", true, start),
+            ],
+        };
+        assert!(matches!(
+            oneshot_ok.poll_at(ready_at, &migrate_done_ready),
+            Health::Ready
+        ));
     }
 
     /// An unmatched root domain (e.g. `https://acme.test/` with `front`, `admin`,

@@ -4,8 +4,8 @@
 //! there is nothing to allocate or release here.
 use std::collections::BTreeSet;
 
-pub use super::host_ports::{listener_command_looks_runtime_managed, PortHolder};
-use super::host_ports::{port_holder, port_is_free};
+use super::host_ports::port_is_free;
+pub use super::host_ports::{PortHolder, listener_command_looks_runtime_managed, port_holder};
 
 /// The host port a `stable_ports` environment derives for a container port.
 /// Re-exported so a caller can hold that port and test the pre-up gate.

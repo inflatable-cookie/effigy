@@ -22,21 +22,21 @@ mod settlement;
 mod tui;
 mod wire;
 
-pub(in crate::runner) use client::{attach_text, detach, start, ClientStart};
+pub(in crate::runner) use client::{ClientStart, attach_text, detach, start};
+pub(in crate::runner) use control::OUTPUT_LOG;
 #[cfg(test)]
 pub(in crate::runner) use control::wait_views;
-pub(in crate::runner) use control::OUTPUT_LOG;
-pub(in crate::runner) use control::{logs, status, stop, stop_run, Addressed};
+pub(in crate::runner) use control::{Addressed, logs, status, stop, stop_run};
 pub(in crate::runner) use engine::{
-    own, record_gateway, take_owner, workload_env, ExecGroupSpec, OwnedRun, OwnerSession,
-    WorkloadSpec, EXEC_NONCE,
+    EXEC_NONCE, ExecGroupSpec, OwnedRun, OwnerSession, WorkloadSpec, own, record_gateway,
+    take_owner, workload_env,
 };
-pub(in crate::runner) use environment::EnvironmentPlan;
+pub(in crate::runner) use environment::{EnvironmentPlan, RouteCheck};
 #[cfg(test)]
 pub(in crate::runner) use host_tabs::HostFollower;
 pub(in crate::runner) use host_tabs::HostProcessTab;
 pub(in crate::runner) use settlement::Binding;
-pub(in crate::runner) use tui::{attach_tui, ManagedTab, TabSource};
+pub(in crate::runner) use tui::{ManagedTab, TabSource, attach_tui};
 pub(in crate::runner) use wire::Front;
 
 use effigy_kernel::ctx::CleanupContext;
