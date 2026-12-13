@@ -1604,6 +1604,18 @@ against the current checkout and owner project. It creates genuinely absent
 volumes with the owner's labels, so a fresh checkout can bring up the borrower
 first. Existing volumes keep their data and labels.
 
+When either environment is bound to a Colima workspace, the offline render
+checks the generated catalog mount in both stacks and keeps the same physical
+volume name on both sides. A Compose override, interpolated mount, or workspace
+mount that replaces or shadows that declaration refuses the render. The
+selected backend must confirm the named volume uses its ordinary local store
+and carries the expected owner project, checkout and scope before reuse.
+Effigy creates missing volumes with those labels and inspects them again
+before Compose starts. In particular, a legacy nerdctl volume carrying only a
+project label cannot prove checkout ownership. If an older workspace render
+left a shortened volume name that may hold the shared data, activation refuses
+to switch identities automatically and preserves that volume.
+
 The two linked environments must never run their shared data services against
 the same volumes at once. `container up` of either environment first brings
 the other live environment down whole (its shared data services stop with it,

@@ -15,11 +15,14 @@ use serde::Deserialize;
 use serde_yaml::Value;
 
 use crate::compose::{compose_target_for_repo, ComposeTarget};
-use crate::policy::data_from::{borrowed_volume_ensure_commands, peer_project_name};
+use crate::policy::data_from::{
+    borrowed_volume_ensure_commands, peer_project_name, workspace_data_volume_create_command,
+};
 use crate::runtime::scope::{
     verify_volume_checkout_labels, COMPOSE_PROJECT_LABEL, MANAGED_LABEL, PROJECT_LABEL,
-    VOLUME_NAME_LABEL,
+    SCOPE_LABEL, VOLUME_NAME_LABEL,
 };
+use crate::workspace::WorkspaceDataVolume;
 use crate::EffectiveContainerPolicy;
 
 use super::{run_backend_invocation_until, ContainerExecError};
@@ -61,8 +64,49 @@ fn check_compose_volumes(
     }
     let runtime = VolumeRuntime::new(repo_root, policy, deadline)?;
     let gate = lock.then(|| runtime.lock(targets.keys())).transpose()?;
-    runtime.inspect(policy, &targets, remove)?;
+    let present = runtime.inspect(policy, &targets, remove)?;
+    if lock && !remove {
+        let mut created = false;
+        for (name, proof) in
+            workspace_data_volumes(policy).filter(|(name, _)| !present.contains_key(*name))
+        {
+            if proof.borrowed {
+                return Err(refusal(format!(
+                    "borrowed volume `{name}` is absent before Compose up"
+                )));
+            }
+            let command = workspace_data_volume_create_command(policy, proof).map_err(refusal)?;
+            runtime.capture(&command.args, &command.description)?;
+            created = true;
+        }
+        if created {
+            let present = runtime.inspect(policy, &targets, false)?;
+            require_workspace_data_volumes(policy, &present)?;
+        }
+    }
     Ok(gate)
+}
+
+fn workspace_data_volumes(
+    policy: &EffectiveContainerPolicy,
+) -> impl Iterator<Item = (&String, &WorkspaceDataVolume)> {
+    policy
+        .render
+        .iter()
+        .flat_map(|render| &render.workspace_data_volumes)
+        .filter(|(_, proof)| proof.mounted)
+}
+
+fn require_workspace_data_volumes(
+    policy: &EffectiveContainerPolicy,
+    present: &BTreeMap<String, VolumeInspection>,
+) -> Result<(), ContainerExecError> {
+    for (name, _) in workspace_data_volumes(policy) {
+        if !present.contains_key(name) {
+            return Err(refusal(format!("workspace data volume `{name}` is absent")));
+        }
+    }
+    Ok(())
 }
 
 /// Check local volumes before a data-preserving reset dismantles the project.
@@ -203,6 +247,13 @@ fn compose_volume_targets(
             .any(|volume| volume.name == name);
         targets.insert(name, borrowed);
     }
+    for (name, proof) in workspace_data_volumes(policy) {
+        if !(remove && proof.borrowed) && targets.get(name) != Some(&proof.borrowed) {
+            return Err(refusal(format!(
+                "missing generated workspace data volume `{name}`"
+            )));
+        }
+    }
     Ok(targets)
 }
 
@@ -218,6 +269,36 @@ struct VolumeRuntime<'a> {
 
 impl<'a> VolumeRuntime<'a> {
     fn new(
+        repo_root: &'a Path,
+        policy: &EffectiveContainerPolicy,
+        deadline: Option<Instant>,
+    ) -> Result<Self, ContainerExecError> {
+        let runtime = Self::selected(repo_root, policy, deadline)?;
+        if let Some((owner, profile)) = policy.data_from.as_ref().zip(
+            policy
+                .render
+                .as_ref()
+                .and_then(|render| render.workspace_data_owner_profile.as_ref()),
+        ) {
+            crate::backend::runtime_endpoint(repo_root, policy).map_err(refusal)?;
+            let mut owner_policy = policy.clone();
+            owner_policy.name.clone_from(owner);
+            owner_policy.profile.clone_from(profile);
+            crate::backend::runtime_endpoint(repo_root, &owner_policy).map_err(refusal)?;
+            let owning_runtime = Self::selected(repo_root, &owner_policy, deadline)?;
+            if (runtime.engine, &runtime.context)
+                != (owning_runtime.engine, &owning_runtime.context)
+            {
+                return Err(refusal(format!(
+                    "container `{}` and its data_from owner `{owner}` resolve to different runtime volume stores",
+                    policy.name
+                )));
+            }
+        }
+        Ok(runtime)
+    }
+
+    fn selected(
         repo_root: &'a Path,
         policy: &EffectiveContainerPolicy,
         deadline: Option<Instant>,
@@ -337,8 +418,20 @@ impl<'a> VolumeRuntime<'a> {
             if !valid_volume_name(name) {
                 return Err(refusal("runtime volume listing contained an invalid name"));
             }
-            if targets.contains_key(name) {
-                names.insert(name.to_owned());
+            if targets.contains_key(name) && !names.insert(name.to_owned()) {
+                return Err(refusal(format!(
+                    "duplicate volume `{name}` in runtime listing"
+                )));
+            }
+            if let Some((catalog_name, _)) =
+                workspace_data_volumes(policy).find(|(catalog_name, proof)| {
+                    targets.contains_key(*catalog_name)
+                        && proof.legacy_compact_name.as_deref() == Some(name)
+                })
+            {
+                return Err(refusal(format!(
+                    "legacy workspace volume `{name}` may contain the data for `{catalog_name}`; cannot switch volume identities automatically"
+                )));
             }
         }
         if names.is_empty() {
@@ -366,7 +459,16 @@ impl<'a> VolumeRuntime<'a> {
             } else {
                 &policy.project_name
             };
-            verify_owner(policy, &volume, project, remove)?;
+            if let Some(proof) = policy
+                .render
+                .as_ref()
+                .and_then(|render| render.workspace_data_volumes.get(&volume.name))
+                .filter(|proof| proof.mounted)
+            {
+                verify_workspace_data_volume(policy, &volume, proof, self.engine)?;
+            } else {
+                verify_owner(policy, &volume, project, remove)?;
+            }
             inspected.insert(volume.name.clone(), volume);
         }
         if let Some(name) = remaining.first() {
@@ -383,6 +485,31 @@ impl<'a> VolumeRuntime<'a> {
 struct VolumeInspection {
     name: String,
     labels: Option<BTreeMap<String, String>>,
+    mountpoint: Option<String>,
+    driver: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_volume_options")]
+    options: VolumeOptions,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum VolumeOptions {
+    #[default]
+    Missing,
+    Empty,
+    Configured,
+}
+
+fn deserialize_volume_options<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<VolumeOptions, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    Ok(
+        if value.is_null() || value.as_object().is_some_and(|options| options.is_empty()) {
+            VolumeOptions::Empty
+        } else {
+            VolumeOptions::Configured
+        },
+    )
 }
 
 impl VolumeInspection {
@@ -395,6 +522,66 @@ impl VolumeInspection {
             && self.label(PROJECT_LABEL) == Some(project)
             && self.label(VOLUME_NAME_LABEL) == Some(self.name.as_str())
     }
+}
+
+fn verify_workspace_data_volume(
+    policy: &EffectiveContainerPolicy,
+    volume: &VolumeInspection,
+    proof: &WorkspaceDataVolume,
+    engine: &str,
+) -> Result<(), ContainerExecError> {
+    let checkout = &policy.repo_root;
+    let Some(labels) = &volume.labels else {
+        return Err(unverified_owner(volume, checkout));
+    };
+    let checkout_matches =
+        verify_volume_checkout_labels(&volume.name, checkout, labels, false).map_err(refusal)?;
+    let scope = crate::policy::hosts::scope_token(checkout, false).map_err(refusal)?;
+    let project = proof.owner_project.as_str();
+    let compose_project = volume.label(COMPOSE_PROJECT_LABEL);
+    let effigy_project = volume.label(PROJECT_LABEL);
+    if !checkout_matches
+        || volume.label(SCOPE_LABEL) != scope.as_deref()
+        || compose_project.is_some_and(|label| label != project)
+        || effigy_project.is_some_and(|label| label != project)
+        || !(compose_project == Some(project) || volume.managed_by(project))
+    {
+        return Err(unverified_owner(volume, checkout));
+    }
+    // Docker reports driver options. Native nerdctl volumes have no configurable
+    // driver or options and inspect reports their path inside its volume store.
+    let mountpoint = volume.mountpoint.as_deref().map(Path::new);
+    let store_path = Path::new(&volume.name).join("_data");
+    let ordinary_mount = mountpoint.is_some_and(|path| {
+        path.is_absolute()
+            && path.ends_with(&store_path)
+            && !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+    });
+    let ordinary_volume = match engine {
+        "docker-compose" => {
+            volume.driver.as_deref() == Some("local")
+                && volume.options == VolumeOptions::Empty
+                && mountpoint
+                    .is_some_and(|path| path.ends_with(Path::new("volumes").join(store_path)))
+        }
+        "colima-nerdctl" => {
+            volume.driver.is_none()
+                && volume.options == VolumeOptions::Missing
+                && mountpoint
+                    .and_then(|path| path.ancestors().nth(3))
+                    .is_some_and(|path| path.ends_with("volumes"))
+        }
+        _ => false,
+    };
+    if !ordinary_mount || !ordinary_volume {
+        return Err(refusal(format!(
+            "cannot prove backend source of workspace data volume `{}`: expected an ordinary local volume without driver options",
+            volume.name
+        )));
+    }
+    Ok(())
 }
 
 fn verify_owner(
@@ -449,5 +636,48 @@ fn refusal(error: impl std::fmt::Display) -> ContainerExecError {
         code: None,
         stdout: String::new(),
         stderr: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_data_volume_nerdctl_source_requires_native_store_path() {
+        let root = tempfile::tempdir().unwrap();
+        let policy = crate::policy::model::test_policy(root.path());
+        let proof = WorkspaceDataVolume {
+            volume: effigy_catalog::volumes::ManagedVolume {
+                name: "owner-db-data".into(),
+                service: "db".into(),
+                persist: true,
+                size_bytes: None,
+                mount_point: None,
+                mount_target: Some("/data".into()),
+            },
+            owner_project: "owner".into(),
+            borrowed: true,
+            mounted: true,
+            legacy_compact_name: None,
+        };
+        let mut json = serde_json::json!({
+            "Name": "owner-db-data",
+            "Mountpoint": "/var/lib/nerdctl/abcd/volumes/default/owner-db-data/_data",
+            "Labels": {
+                "com.effigy.repo-root": root.path(),
+                "com.docker.compose.project": "owner",
+            }
+        });
+        let inspect = |json: &serde_json::Value| {
+            let volume = serde_json::from_value(json.clone()).unwrap();
+            verify_workspace_data_volume(&policy, &volume, &proof, "colima-nerdctl")
+        };
+        inspect(&json).unwrap();
+        json["Options"] = serde_json::json!({});
+        assert!(inspect(&json).is_err(), "ambiguous inspection schema");
+        json.as_object_mut().unwrap().remove("Options");
+        json["Mountpoint"] = serde_json::json!("/somewhere/owner-db-data/_data");
+        assert!(inspect(&json).is_err(), "unexpected volume store");
     }
 }

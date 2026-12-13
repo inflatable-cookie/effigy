@@ -1,0 +1,1 @@
+Workspace-bound environments can plan and start with catalog volumes shared through `data_from`. Plans and host maps resolve the owner's volume names offline, and startup verifies the backend source and checkout ownership before mounting the shared data.

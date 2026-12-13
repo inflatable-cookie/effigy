@@ -30,6 +30,8 @@ pub struct Rendered {
     pub shared: Vec<crate::SharedRender>,
     pub(crate) request: Request,
     pub(crate) share_runtime_identity: bool,
+    pub(crate) workspace_data_volumes: BTreeMap<String, crate::workspace::WorkspaceDataVolume>,
+    pub(crate) workspace_data_owner_profile: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -492,6 +494,8 @@ impl Draft {
             shared,
             request: Request::Named(None),
             share_runtime_identity: false,
+            workspace_data_volumes: BTreeMap::new(),
+            workspace_data_owner_profile: None,
         });
         Ok(())
     }

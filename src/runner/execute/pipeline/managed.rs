@@ -587,7 +587,7 @@ fn displayed_plan(
     context: &ManagedContext<'_, '_, '_>,
     mut plan: effigy_managed::ManagedTaskPlan,
 ) -> Result<effigy_managed::ManagedTaskPlan, RunnerError> {
-    let environment = environment_plan(context, &plan, "<run token>", &BTreeMap::new())?;
+    let environment = environment_plan(context, &plan, "<run token>", &BTreeMap::new(), false)?;
     let container_repo_root = context
         .binding_resolution
         .exec_working_dir(context.repo())?;
@@ -893,7 +893,7 @@ fn own_managed_run(
         // handoff its spawn attaches (effigy#338) — never in the rendered
         // command, never in its environment, and never in the plan `--plan`
         // displays.
-        let environment = environment_plan(context, &plan, &token, &role_schema_env)?;
+        let environment = environment_plan(context, &plan, &token, &role_schema_env, true)?;
         let target = context.target(&plan.profile);
         // The run's own ordering graph, resolved once: the supervisor derives
         // every entry's wait from it (effigy#458).
@@ -1225,17 +1225,28 @@ fn environment_plan(
     plan: &effigy_managed::ManagedTaskPlan,
     token: &str,
     schema_env: &BTreeMap<String, String>,
+    observe_runtime: bool,
 ) -> Result<Option<EnvironmentPlan>, RunnerError> {
-    if !environment_owned(context, plan)? {
+    if !plan.owns_environment || context.container_handoff {
         return Ok(None);
     }
     let repo = context.repo().to_path_buf();
     let inline = inline_policy(context)?;
-    let named = named_policy(context)?;
+    let named = match context.binding_resolution.binding() {
+        ContainerExecutionBinding::Container { name, workspace } if !observe_runtime => Some(
+            effigy_containers::load_workspace_policy_for_inspection(
+                &repo,
+                name.as_deref(),
+                workspace.as_ref(),
+            )
+            .map_err(|error| RunnerError::task_invocation(error.to_string()))?,
+        ),
+        _ => named_policy(context)?,
+    };
     let Some(policy) = inline.as_ref().or(named.as_ref()) else {
         return Ok(None);
     };
-    if inline.is_none() {
+    if observe_runtime && inline.is_none() {
         validate_running_container_runtime_match(&repo, policy)?;
     }
     let (binding, up) = match &inline {
@@ -1293,7 +1304,7 @@ fn environment_plan(
         binding,
         up,
         up_env,
-        borrowed: inline.is_none() && environment_borrowed(&repo, policy),
+        borrowed: observe_runtime && inline.is_none() && environment_borrowed(&repo, policy),
         exec_probe: exec_workloads.then(|| policy.primary_service.clone()),
         route_urls: if plan.readiness.health_wait {
             managed_readiness_probe_urls(Some(policy))

@@ -11,7 +11,9 @@ use effigy_manifest::{
 use crate::{ContainerPolicyError, EffectiveContainerPolicy};
 
 mod compose_rewrite;
-pub(crate) use compose_rewrite::merge_volume_definition;
+pub(crate) use compose_rewrite::{compact_named_volume_name, merge_volume_definition};
+mod data_volumes;
+pub(crate) use data_volumes::{prove_workspace_data_volumes, WorkspaceDataVolume};
 mod host_integration;
 mod isolation;
 mod library_mounts;
@@ -133,6 +135,7 @@ pub(crate) struct WorkspaceComposeRewrite<'a> {
     pub(crate) primary_service: &'a str,
     pub(crate) library_mounts: &'a [LibraryMount],
     pub(crate) managed_volumes: &'a [effigy_catalog::volumes::ManagedVolume],
+    pub(crate) data_volumes: &'a std::collections::BTreeMap<String, WorkspaceDataVolume>,
 }
 
 pub(crate) fn materialize_runtime_workspace_mount_rewrite(
@@ -220,7 +223,7 @@ fn build_workspace_runtime_mounts(
         working_dir,
         primary_service,
         library_mounts,
-        managed_volumes: _,
+        ..
     } = request;
     let workspace_root = working_dir.parent().ok_or_else(|| {
         ContainerPolicyError::TaskInvocation(format!(
@@ -493,6 +496,20 @@ impl ComposeMountContext {
             self.named_binds
                 .entry(name.clone())
                 .or_insert(NamedVolumeSource::Managed);
+        }
+    }
+
+    // The caller has checked the generated declaration and all Compose inputs.
+    // The selected backend still has to prove the source before any mount.
+    fn include_borrowed_data_volumes(
+        &mut self,
+        data_volumes: &std::collections::BTreeMap<String, WorkspaceDataVolume>,
+    ) {
+        for (name, volume) in data_volumes {
+            if volume.borrowed && volume.mounted {
+                self.named_binds
+                    .insert(name.clone(), NamedVolumeSource::Managed);
+            }
         }
     }
 
