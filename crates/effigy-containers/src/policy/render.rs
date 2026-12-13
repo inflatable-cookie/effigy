@@ -394,6 +394,7 @@ impl Draft {
         mut self,
         policy: &mut EffectiveContainerPolicy,
         manifest: &str,
+        require_recorded_backend: bool,
     ) -> Result<(), ContainerPolicyError> {
         // User overrides and direct Compose are inputs too, not mutable files
         // referenced from outside the admitted generation.
@@ -458,17 +459,32 @@ impl Draft {
             files.insert(names[&path].clone(), bytes);
         }
         files.insert("inputs/manifest.toml".into(), manifest.as_bytes().to_vec());
+        // Read-only inspection degrades an unobservable recorded backend to
+        // the declared selection below instead of refusing: inside a
+        // workspace container the host state root is root-masked by design
+        // (contract 052 §7.1), and the manifest-derived metadata inspection
+        // reports does not depend on which backend was recorded. Callers
+        // that render or prepare pass `require_recorded_backend` and keep
+        // the fail-closed `Unknown` refusal.
         let recorded = match recorded_backend(&policy.repo_root, &policy.name) {
             effigy_kernel::observe::Observed::Verified(Some(metadata), _) => {
                 match crate::environment::BackendSelection::from_metadata(&metadata) {
                     effigy_kernel::observe::Observed::Verified(selection, _) => Some(selection),
                     effigy_kernel::observe::Observed::Absent(proof) => return Err(error(proof)),
-                    effigy_kernel::observe::Observed::Unknown(reason) => return Err(error(reason)),
+                    effigy_kernel::observe::Observed::Unknown(reason)
+                        if require_recorded_backend =>
+                    {
+                        return Err(error(reason));
+                    }
+                    effigy_kernel::observe::Observed::Unknown(_) => None,
                 }
             }
             effigy_kernel::observe::Observed::Verified(None, _)
             | effigy_kernel::observe::Observed::Absent(_) => None,
-            effigy_kernel::observe::Observed::Unknown(reason) => return Err(error(reason)),
+            effigy_kernel::observe::Observed::Unknown(reason) if require_recorded_backend => {
+                return Err(error(reason));
+            }
+            effigy_kernel::observe::Observed::Unknown(_) => None,
         };
         let frozen_backend =
             crate::environment::effective_backend(&policy.repo_root, policy, recorded.as_ref());

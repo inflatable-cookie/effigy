@@ -5,6 +5,9 @@ mod command_behavior_tests;
 #[path = "support/compose_migration.rs"]
 mod compose_migration;
 #[cfg(unix)]
+#[path = "cli_output_tests/container_hosts_guest_tests.rs"]
+mod container_hosts_guest_tests;
+#[cfg(unix)]
 #[path = "cli_output_tests/container_migrate_tests.rs"]
 mod container_migrate_tests;
 #[path = "cli_output_tests/core_output_tests.rs"]

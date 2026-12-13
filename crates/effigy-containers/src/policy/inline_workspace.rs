@@ -122,7 +122,7 @@ pub fn load_inline_workspace_container_policy(
     // container has no manifest file to name, so the config itself is the
     // input. No command prints it, which is why the Debug ratchet records it
     // by file rather than asking for a `Display`.
-    draft.finish(&mut policy, &format!("{container:?}"))?;
+    draft.finish(&mut policy, &format!("{container:?}"), true)?;
     if let Some(render) = &mut policy.render {
         render.request = super::render::Request::Inline {
             container: container.clone(),

@@ -44,6 +44,13 @@ pub fn load_container_policy(
 /// maps, status, logs) without probing live Colima staging mounts on disk.
 /// Callers that prepare, render, validate, or start a container must use
 /// [`load_container_policy`] or [`load_container_policy_for_creation`].
+///
+/// Inspection does not require the recorded backend: inside a workspace
+/// container the host `.effigy/state` root is root-masked by design
+/// (contract 052 §7.1), so an unreadable state root degrades the frozen
+/// backend to the declared selection instead of refusing the read. The
+/// manifest-derived fields inspection reports (hosts, services, ports)
+/// are unaffected.
 pub fn load_container_policy_for_inspection(
     repo_root: &Path,
     requested_name: Option<&str>,
@@ -57,7 +64,16 @@ pub fn load_workspace_policy_for_inspection(
     requested_name: Option<&str>,
     workspace: Option<&ManifestWorkspaceConfig>,
 ) -> Result<EffectiveContainerPolicy, ContainerPolicyError> {
-    load_policy(repo_root, requested_name, workspace, false, false, false).map(|(policy, _)| policy)
+    load_policy(
+        repo_root,
+        requested_name,
+        workspace,
+        false,
+        false,
+        false,
+        false,
+    )
+    .map(|(policy, _)| policy)
 }
 
 /// Resolve the pre-migration declaration of one environment whose
@@ -68,7 +84,7 @@ pub fn load_container_policy_for_migration(
     repo_root: &Path,
     requested_name: Option<&str>,
 ) -> Result<EffectiveContainerPolicy, ContainerPolicyError> {
-    load_policy(repo_root, requested_name, None, false, true, true).map(|(policy, _)| policy)
+    load_policy(repo_root, requested_name, None, false, true, true, true).map(|(policy, _)| policy)
 }
 
 /// Resolve user-global library mounts for the manifest's declared bundle.
@@ -269,6 +285,7 @@ fn load_container_policy_with_workspace_decisions(
         record_optional_extra_mount_decisions,
         false,
         true,
+        true,
     )
 }
 
@@ -279,6 +296,7 @@ fn load_policy(
     record_optional_extra_mount_decisions: bool,
     translate_retired_compose_file: bool,
     resolve_staged_workspace_source: bool,
+    require_recorded_backend: bool,
 ) -> Result<(EffectiveContainerPolicy, Vec<WorkspaceExtraMountDecision>), ContainerPolicyError> {
     let canonical_root = repo_root
         .canonicalize()
@@ -327,6 +345,7 @@ fn load_policy(
         record_optional_extra_mount_decisions,
         translate_retired_compose_file,
         resolve_staged_workspace_source,
+        require_recorded_backend,
     })
 }
 
@@ -394,6 +413,7 @@ pub fn load_all_container_policies(
                 record_optional_extra_mount_decisions: false,
                 translate_retired_compose_file: false,
                 resolve_staged_workspace_source: false,
+                require_recorded_backend: false,
             })
             .map(|(policy, _)| policy)
         })
@@ -535,6 +555,14 @@ struct PolicyBuildContext<'a> {
     /// volume inventory) skip live Colima staging-mount probing on disk;
     /// render/prepare/creation/validation callers resolve and enforce it.
     resolve_staged_workspace_source: bool,
+    /// Fail the render finish when the recorded backend cannot be observed.
+    /// Read-only inspection callers pass false: they report manifest-derived
+    /// metadata (host maps, services, ports), and inside a workspace
+    /// container the host state root is root-masked by design, so an
+    /// unreadable recorded backend degrades to the declared selection
+    /// instead of refusing the read. Render/prepare/creation callers pass
+    /// true and keep the fail-closed ownership check.
+    require_recorded_backend: bool,
 }
 
 fn build_effective_policy(
@@ -556,6 +584,7 @@ fn build_effective_policy(
         record_optional_extra_mount_decisions,
         translate_retired_compose_file,
         resolve_staged_workspace_source,
+        require_recorded_backend,
     } = context;
     let translated = if translate_retired_compose_file {
         super::compose_file::translate_for_render(repo_root, name, config)?
@@ -893,7 +922,7 @@ fn build_effective_policy(
             .collect(),
         fs_events,
     };
-    draft.finish(&mut policy, effective_manifest)?;
+    draft.finish(&mut policy, effective_manifest, require_recorded_backend)?;
     // A host-process `env` reference to a resolved environment fact fails here,
     // at policy load, naming the key and the valid names (effigy#321).
     super::host_process_env::validate_host_process_env(&policy)?;
