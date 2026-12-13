@@ -25,8 +25,8 @@ use crate::runner::workspace_command::artifact_receipt::{
 };
 use crate::runner::workspace_command::guest_io::{parse_container_identity, stage_host_bytes};
 use crate::runner::workspace_command::publication::{
-    prepare_workspace_guest, verify_pinned_guest_binary, LiveWorkspaceEntry,
-    PreparedWorkspaceGuest, WorkspacePrepareFacts,
+    prepare_workspace_guest, publish_workspace_guest, verify_pinned_guest_binary,
+    LiveWorkspaceEntry, PreparedWorkspaceGuest, WorkspacePrepareFacts,
 };
 use crate::runner::workspace_command::sources::{
     environment_generation, manifest_fragment_digest, operator_workspace_for_policy,
@@ -1302,6 +1302,194 @@ fn a_declared_custom_workspace_without_identity_refuses_instead_of_becoming_hybr
         !repo.join(".effigy").exists(),
         "an identity refusal writes no host state or rendered output"
     );
+}
+
+fn host_only_workspace_manifest(repo: &Path, identity: &str, catalog: &str, tasks: &str) {
+    let (hybrid_workdir, data_from) = if catalog == "node" {
+        ("/app", "")
+    } else {
+        ("/tmp", "data_from = \"stack\"")
+    };
+    std::fs::write(
+        repo.join("effigy.toml"),
+        format!(
+            r#"
+[systems]
+default = "dev"
+
+[systems.dev]
+default_workspace = "app"
+
+[systems.dev.workspaces.app]
+container = "stack"
+working_dir = "/app"
+user = "dev"
+home = "/home/dev"
+
+[systems.dev.workspaces.hybrid]
+container = "hybrid"
+working_dir = "{hybrid_workdir}"
+{identity}
+
+[containers.stack]
+primary_service = "app"
+
+[containers.stack.services.app]
+catalog = "node"
+
+[containers.stack.services.cache]
+catalog = "redis"
+
+[containers.hybrid]
+{data_from}
+primary_service = "cache"
+
+[containers.hybrid.services.cache]
+catalog = "{catalog}"
+
+{tasks}
+"#
+        ),
+    )
+    .unwrap();
+}
+
+const HOST_ONLY_DEV: &str = r#"
+[tasks.dev]
+mode = "tui"
+workspace = "hybrid"
+container_lifecycle = true
+concurrent = [
+  { role = "lifecycle" },
+  { name = "bootstrap", run = "true", run_in = "host" },
+]
+"#;
+
+#[test]
+fn host_only_operator_workspace_skips_publication_and_entry_beside_a_guest_workspace() {
+    let _env = EnvGuard::set_many(&[("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", None)]);
+    let repo = fixture("host-only-workspace");
+    host_only_workspace_manifest(&repo, "", "redis", HOST_ONLY_DEV);
+    let hybrid = crate::runner::test_support::load_fixture_policy(&repo, Some("hybrid")).unwrap();
+    assert_eq!(hybrid.data_from.as_deref(), Some("stack"));
+    assert_eq!(operator_workspace_for_policy(&repo, &hybrid).unwrap(), None);
+    assert!(publish_workspace_guest(&repo, &hybrid).unwrap().is_none());
+    super::super::ensure_workspace_effigy_available_for_policy(&repo, &hybrid, None).unwrap();
+    let origin = std::time::Instant::now();
+    let mut budget = crate::runner::exec_command::BoundedCommandBudget::new(
+        origin,
+        origin + std::time::Duration::from_secs(60),
+        4096,
+        4096,
+    );
+    super::super::ensure_workspace_effigy_available_for_policy_bounded(
+        &repo,
+        &hybrid,
+        HOST_CONTAINER_ID,
+        &mut budget,
+    )
+    .unwrap();
+    assert!(!repo.join(".effigy/state").exists());
+
+    let stack = crate::runner::test_support::load_fixture_policy(&repo, Some("stack")).unwrap();
+    let workspace = operator_workspace_for_policy(&repo, &stack)
+        .unwrap()
+        .unwrap();
+    assert_eq!((&*workspace.user, &*workspace.home), ("dev", "/home/dev"));
+    let artifact = artifact(&repo, "sibling workspace guest");
+    let mut guest = guest();
+    let prepared = prepare_workspace_guest(
+        &mut guest,
+        &artifact,
+        crate::runner::workspace_command::artifact_plan::LinuxWorkspaceTarget::X86_64Gnu,
+        WorkspacePrepareFacts {
+            repo_root: &repo,
+            policy: &stack,
+            operator_workspace: Some(workspace),
+            backend: crate::runner::workspace_client::context::WorkspaceBackendDescriptor {
+                kind: "fake".to_owned(),
+                profile: "default".to_owned(),
+                runtime: None,
+                vm_type: None,
+            },
+            container: container_identity(),
+            environment: local_fence(&stack.name),
+            artifact_install_identity: None,
+        },
+    )
+    .unwrap()
+    .expect("the sibling publishes its guest");
+    assert_eq!(prepared.paths.guest_checkout, "/app");
+    let mut sibling_entry = entry();
+    sibling_entry.environment.resource_id = format!("env:{}", stack.name);
+    verify_pinned_guest_binary(&mut guest, &sibling_entry).unwrap();
+}
+
+#[test]
+fn identity_free_operator_workspace_requires_host_placement_across_tasks_and_profiles() {
+    let repo = fixture("mixed-workspace");
+    for tasks in [
+        HOST_ONLY_DEV.replace(", run_in = \"host\"", ""),
+        HOST_ONLY_DEV.replace("run_in = \"host\"", "run_in = \"container\""),
+        HOST_ONLY_DEV.replace("run_in = \"host\"", "run_in = \"either\""),
+        HOST_ONLY_DEV.replace("container_lifecycle = true", "container_lifecycle = false"),
+        format!(
+            "{HOST_ONLY_DEV}\n[tasks.dev.profiles.guest]\nconcurrent = [{{ role = 'shell' }}]\n"
+        ),
+        format!("{HOST_ONLY_DEV}\n[tasks.guest]\nworkspace = 'hybrid'\nrun = 'true'\n"),
+        r#"
+[tasks.dev]
+mode = "tui"
+workspace = "hybrid"
+container_lifecycle = true
+run = "true"
+"#
+        .to_owned(),
+    ] {
+        host_only_workspace_manifest(&repo, "", "redis", &tasks);
+        let policy =
+            crate::runner::test_support::load_fixture_policy(&repo, Some("hybrid")).unwrap();
+        let error = operator_workspace_for_policy(&repo, &policy)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no usable workspace identity"),
+            "{tasks}: {error}"
+        );
+        assert!(error.contains(HOST_REPREPARE_COMMAND), "{error}");
+    }
+}
+
+#[test]
+fn host_only_tasks_cannot_hide_malformed_operator_workspace_identity() {
+    let repo = fixture("malformed-host-only-workspace");
+    for (identity, catalog) in [
+        ("user = ''\nhome = ''", "redis"),
+        ("user = 'dev'", "redis"),
+        ("home = '/home/dev'", "redis"),
+        ("user = 'dev'\nhome = 'relative'", "redis"),
+        ("user = ''\nhome = '/home/dev'", "node"),
+        ("user = 'dev'", "node"),
+    ] {
+        host_only_workspace_manifest(&repo, identity, catalog, HOST_ONLY_DEV);
+        let policy =
+            crate::runner::test_support::load_fixture_policy(&repo, Some("hybrid")).unwrap();
+        let error = operator_workspace_for_policy(&repo, &policy)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no usable workspace identity"),
+            "{identity}: {error}"
+        );
+        assert!(error.contains(HOST_REPREPARE_COMMAND), "{error}");
+    }
+
+    host_only_workspace_manifest(&repo, "", "node", HOST_ONLY_DEV);
+    let policy = crate::runner::test_support::load_fixture_policy(&repo, Some("hybrid")).unwrap();
+    let workspace = operator_workspace_for_policy(&repo, &policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!((&*workspace.user, &*workspace.home), ("node", "/home/node"));
 }
 
 #[test]

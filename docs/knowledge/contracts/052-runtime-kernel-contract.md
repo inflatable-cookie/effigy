@@ -2981,11 +2981,22 @@ non-default systems and workspaces; the default binding is not a mode filter.
 Declarations sharing a named container must have identical effective workspace
 configuration (including mounts, checkout path and identity). Conflicting
 declarations refuse by name even when a task supplies a workspace override;
-use distinct container names for distinct workspaces. A declared workspace
-without a non-empty resolved user and absolute home refuses Prepare and entry
-with configuration and host re-prepare guidance; it never becomes hybrid.
-Hybrid mode provisions no guest binary and no
-context. Its service lifecycle uses the same host engines.
+use distinct container names for distinct workspaces.
+
+A declared workspace can bind a hybrid environment for lifecycle ownership when
+it omits both `user` and `home` and the primary-service catalog supplies neither.
+At least one managed task must bind the container through the workspace with
+`container_lifecycle = true`. Across all tasks and profiles bound to that
+container, every workload must declare `run_in = "host"` and no guest shell
+may be declared. Prepare and entry derive this from the manifest, including for
+standalone container commands and environments that borrow volumes via
+`data_from`. Hybrid mode skips guest binary and context publication and guest
+entry verification. Its service lifecycle uses the same host engines.
+
+Other declared workspaces require a non-empty effective user and an absolute
+home. A partial or malformed declaration refuses Prepare and entry with
+configuration and host re-prepare guidance, even when the catalog provides a
+default.
 
 Container heuristics alone never mean guest placement, and no user-exported
 variable confers placement or authority. An unmanaged container, such as a CI
