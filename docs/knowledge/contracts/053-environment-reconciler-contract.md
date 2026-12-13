@@ -109,6 +109,9 @@ runtime's own: Running, Stopped or Absent.
 Every transition is one `EnvRun`: a kernel run owned by the environment, so
 up, down, handover, reset and reap serialise on `Gate(Env)`.
 A transition waits up to 10 minutes for the gate; idle stop does not wait.
+A standalone host-process restart holds the gate for an existing environment
+without advancing its generation: it changes no backend and preserves the
+workspace guest context fence.
 
 - **Permit.** A backend effect needs a `TransitionPermit`. It is refused
   (`HeldBy`) while any holder remains. Before asking, the transition settles

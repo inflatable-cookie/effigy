@@ -1313,6 +1313,26 @@ fn managed_guest_tabs_verify_after_host_exec_on_fresh_and_borrowed_environments(
         verify_pinned_guest_binary(&mut guest, &LiveWorkspaceEntry { environment }).unwrap();
         assert_eq!(environment_generation(&policy).unwrap(), expected);
 
+        // The standalone host-process restart holds the same gate as up and
+        // down, without changing the fence of the still-running container.
+        crate::runner::environment::holding_environment(&policy, || {
+            for op in [
+                effigy_containers::environment::Operation::Up,
+                effigy_containers::environment::Operation::Down,
+            ] {
+                assert!(
+                    effigy_containers::environment::EnvRun::begin(&ctx, &env, op, Wait::FailFast)
+                        .is_err(),
+                    "a transition cannot enter during restart"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+        let environment = environment_generation(&policy).unwrap();
+        assert_eq!(environment, expected);
+        verify_pinned_guest_binary(&mut guest, &LiveWorkspaceEntry { environment }).unwrap();
+
         // A subsequent bring-up really advances the environment. Without
         // publication, the old context must refuse even on the same container.
         managed.close();

@@ -658,11 +658,9 @@ impl host::HostActivation for KernelActivation<'_> {
         };
         let mut client = match self.gate {
             ReplaceGate::Unheld => replace()?,
-            ReplaceGate::HeldForReplace => crate::runner::environment::holding_environment(
-                self.policy,
-                effigy_containers::environment::Operation::Up,
-                replace,
-            )?,
+            ReplaceGate::HeldForReplace => {
+                crate::runner::environment::holding_environment(self.policy, replace)?
+            }
         };
         // A plain workload's launch is decided on the owning client's event
         // pipe; carry its refusal out of the supervisor instead of reporting
