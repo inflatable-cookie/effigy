@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,7 @@ use effigy_env::secret::SecretString;
 use effigy_kernel::root::StateRoot;
 use effigy_manifest::{
     ManifestContainerSecretDelivery, ManifestSecretKeyConfig, ManifestSecretTarget,
-    ManifestSecretsBackend,
+    ManifestSecretsBackend, TaskManifest,
 };
 
 use crate::runner::error::RunnerError;
@@ -354,6 +355,113 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
     Ok(ResolvedContainerSecretRuntime::delivered(
         delivery, injected, warnings,
     ))
+}
+
+/// Check the host files that a generated stack stages and mounts. Either file
+/// can survive on its own if staging is interrupted or cleanup is incomplete.
+pub(in crate::runner) fn check_staged_secret_targets(
+    repo_root: &Path,
+    name: &str,
+    manifest: Option<&TaskManifest>,
+) -> Result<(), RunnerError> {
+    if Path::new(name)
+        .file_name()
+        .is_none_or(|file_name| file_name != name)
+    {
+        return Ok(());
+    }
+    let dir = repo_root.join(".effigy/runtime/secrets").join(name);
+    let json_keys = read_staged_runtime_file(&dir.join("runtime.json"))
+        .and_then(|document| serde_json::from_str::<BTreeMap<String, String>>(&document).ok())
+        .unwrap_or_default();
+    let env = read_staged_runtime_file(&dir.join("runtime.env"));
+    let env_keys = env
+        .as_deref()
+        .and_then(staged_runtime_env_keys)
+        .unwrap_or_default();
+    if json_keys.is_empty() && env_keys.is_empty() {
+        return Ok(());
+    }
+    let loaded;
+    let manifest = match manifest {
+        Some(manifest) => manifest,
+        None => {
+            loaded = load_task_manifest(&repo_root.join(TASK_MANIFEST_FILE))?;
+            &loaded
+        }
+    };
+    let Some(secrets) = &manifest.secrets else {
+        return Ok(());
+    };
+    // Runtime files store environment names. If a container declaration still
+    // maps to that name, the staged value cannot be attributed to the retargeted key.
+    let container_names = secrets
+        .keys
+        .iter()
+        .filter(|(_, key)| key.targets.contains(&ManifestSecretTarget::Containers))
+        .map(|(name, _)| effigy_manifest::secret_env_name(name))
+        .collect::<BTreeSet<_>>();
+    let retargeted = secrets
+        .keys
+        .iter()
+        .filter(|(_, key)| !key.targets.contains(&ManifestSecretTarget::Containers))
+        .filter(|(name, _)| {
+            let env_name = effigy_manifest::secret_env_name(name);
+            !container_names.contains(&env_name)
+                && (json_keys.contains_key(&env_name) || env_keys.contains(env_name.as_str()))
+        })
+        .map(|(name, _)| format!("`{name}`"))
+        .collect::<Vec<_>>();
+    if retargeted.is_empty() {
+        return Ok(());
+    }
+    Err(RunnerError::StagedContainerSecrets {
+        detail: format!(
+            "container `{name}` still has staged runtime secrets whose targets exclude `containers`: {}",
+            retargeted.join(", "),
+        ),
+        remediation: format!(
+            "Finish sessions using the stack, run `effigy container {name} down` using its original declaration, \
+             and confirm the old services are gone. Remove any remaining Effigy `runtime.env` and `runtime.json` \
+             from `.effigy/runtime/secrets/{name}/` and persistent delivery locations before retrying."
+        ),
+    })
+}
+
+fn read_staged_runtime_file(path: &Path) -> Option<String> {
+    std::fs::symlink_metadata(path)
+        .ok()?
+        .is_file()
+        .then_some(())?;
+    std::fs::read_to_string(path).ok()
+}
+
+/// Read only the assignment names from the format written by
+/// `render_runtime_env_file`. A quoted value can contain newlines and `=`.
+fn staged_runtime_env_keys(mut document: &str) -> Option<BTreeSet<&str>> {
+    let mut keys = BTreeSet::new();
+    while !document.is_empty() {
+        let (key, mut value) = document.split_once("='")?;
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            return None;
+        }
+        loop {
+            let (_, tail) = value.split_once('\'')?;
+            // `shell_quote` emits this sequence for an embedded single quote.
+            if let Some(continued) = tail.strip_prefix("\"'\"'") {
+                value = continued;
+            } else {
+                document = tail.strip_prefix('\n')?;
+                break;
+            }
+        }
+        keys.insert(key);
+    }
+    Some(keys)
 }
 
 /// Whether this bring-up has anything to write into the runtime files. An

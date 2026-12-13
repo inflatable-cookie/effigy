@@ -343,11 +343,27 @@ pub(in crate::runner) fn reconcile_owned(
     let ctx = context(&policy.repo_root)?;
     prepare_apply(repo_root, policy)?;
     let backend = backend(repo_root, policy);
+    // The preflight avoids effects for an existing conflict. Check again with
+    // Gate(Env) held in case another apply staged files after that check.
+    let secret_refusal = std::cell::RefCell::new(None);
+    let check_staged_secrets = || {
+        crate::runner::container_command::secret_env::check_staged_secret_targets(
+            repo_root,
+            &policy.name,
+            None,
+        )
+        .map_err(|error| {
+            let message = error.to_string();
+            *secret_refusal.borrow_mut() = Some(error);
+            BackendError::NotStarted(message)
+        })
+    };
     let outcome = engine::reconcile_owned(
         &ctx,
         &env,
         up(repo_root, policy, &backend, retention),
         |run, effect, deadline| {
+            check_staged_secrets()?;
             // Q-011 permits ordinary applies when holders are unreadable, but
             // a workspace with named volumes may need an automatic recreation.
             // Prove its holder set before any Compose up can replace it.
@@ -367,9 +383,19 @@ pub(in crate::runner) fn reconcile_owned(
                 .map_err(|error| BackendError::Failed(error.to_string()))?;
             apply(run, effect, deadline)
         },
-        reuse,
+        || {
+            check_staged_secrets()?;
+            reuse()
+        },
     )
-    .map_err(error)?;
+    .map_err(|failure| {
+        if matches!(failure, EnvError::Backend(BackendError::NotStarted(_))) {
+            if let Some(refusal) = secret_refusal.into_inner() {
+                return refusal;
+            }
+        }
+        error(failure)
+    })?;
     finish_reconcile(policy, &env, outcome)
 }
 

@@ -61,24 +61,28 @@ fn prepare_container_up_with_loader(
     let declared = crate::runner::manifest::load_task_manifest_with_inspection(
         &repo_root.join("effigy.toml"),
     )?;
-    let selected = name.or_else(|| {
-        declared
-            .manifest
-            .containers
-            .as_ref()
-            .and_then(|c| c.default.as_deref())
-    });
+    let selected = declared
+        .manifest
+        .containers
+        .as_ref()
+        .and_then(|containers| {
+            effigy_containers::policy::load::resolve_container_name(
+                &declared.manifest,
+                containers,
+                name,
+            )
+            .ok()
+            .and_then(|name| containers.environments.get_key_value(&name))
+        });
     let declared_detached = detach
         || (!attach
-            && declared
-                .manifest
-                .containers
-                .as_ref()
-                .and_then(|c| selected.and_then(|name| c.environments.get(name)))
-                .is_some_and(|c| {
-                    c.startup == Some(effigy_manifest::ManifestContainerStartup::Detached)
-                }));
+            && selected.is_some_and(|(_, config)| {
+                config.startup == Some(effigy_manifest::ManifestContainerStartup::Detached)
+            }));
     operation.active = declared_detached;
+    if let Some((name, _)) = selected {
+        secret_env::check_staged_secret_targets(repo_root, name, Some(&declared.manifest))?;
+    }
     operation.preparation_step = Some("policy");
     // One render per `up`: the creation load records the checkout identity,
     // resolves the declaration and its ports and loopback, prepares render

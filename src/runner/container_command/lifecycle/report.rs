@@ -141,19 +141,35 @@ pub(super) fn detached_activation_failure(
         return RunnerError::task_invocation(message);
     }
 
-    if let RunnerError::HostDependencyDrift {
-        detail,
-        remediation,
-    } = inner
-    {
-        let detail = if backing_containers_started(operation) {
-            format!("{detail} Backing containers were started and left running.")
-        } else {
-            detail.clone()
-        };
+    let refusal = match inner {
+        RunnerError::HostDependencyDrift {
+            detail,
+            remediation,
+        } => {
+            let detail = if backing_containers_started(operation) {
+                format!("{detail} Backing containers were started and left running.")
+            } else {
+                detail.clone()
+            };
+            Some((
+                "Host JavaScript dependencies have drifted",
+                detail,
+                remediation,
+            ))
+        }
+        RunnerError::StagedContainerSecrets {
+            detail,
+            remediation,
+        } => Some((
+            "Container still has retargeted runtime secrets",
+            detail.clone(),
+            remediation,
+        )),
+        _ => None,
+    };
+    if let Some((headline, detail, remediation)) = refusal {
         let safe_detail = sanitized_failure_text(&detail);
         let safe_remediation = sanitized_failure_text(remediation);
-        let headline = "Host JavaScript dependencies have drifted";
         if output_json {
             let cause =
                 sanitized_failure_text(&format!("{safe_detail} Remediation: {safe_remediation}"));
@@ -186,7 +202,11 @@ pub(super) fn detached_activation_failure(
                 Some(error.workload_outcome()),
             );
         }
-        return RunnerError::host_dependency_drift(detail, remediation.clone());
+        return if matches!(inner, RunnerError::HostDependencyDrift { .. }) {
+            RunnerError::host_dependency_drift(detail, remediation.clone())
+        } else {
+            error
+        };
     }
 
     if let RunnerError::PredecessorUnsettled { run, .. } = inner {

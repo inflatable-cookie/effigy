@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -10,6 +10,7 @@ use effigy_test_support::{process::FixtureCommandExt, Fixture};
 
 const PASSPHRASE: &str = "synthetic-passphrase";
 const JWT: &str = "synthetic-jwt-value";
+const LIVE_KEY: &str = "synthetic-live-key-value";
 
 #[test]
 fn mixed_stack_starts_and_ensures_without_a_missing_or_locked_vault() {
@@ -99,36 +100,78 @@ fn required_container_key_still_gates_up_and_ensure_and_delivers_runtime_files()
     fixture.success(&fixture.run(&up, true));
     assert!(fixture.delivery() == "JWT=unset\n", "JWT reached Compose");
     let json_path = fixture.runtime_dir().join("runtime.json");
-    let env_path = fixture.runtime_dir().join("runtime.env");
     let staged_json = fs::read(&json_path).unwrap();
-    let staged_env = fs::read(&env_path).unwrap();
     let document: serde_json::Value = serde_json::from_slice(&staged_json).unwrap();
     assert!(
         document == serde_json::json!({"JWT": JWT}),
         "runtime file did not receive the required JWT"
     );
 
-    // A target edit and reapply leave the previous files mounted when the
-    // runtime file policy remains. Teardown is what removes the files.
+    assert!(fixture.compose().contains("/run/effigy/secrets"));
     fixture.manifest("['tasks']", "runtime-files");
-    fixture.success(&fixture.run(&up, false));
-    assert!(
-        fs::read(&json_path).unwrap() == staged_json && fs::read(&env_path).unwrap() == staged_env,
-        "previous delivery changed"
-    );
-    assert!(
-        fixture.compose().contains("/run/effigy/secrets"),
-        "the old files are still mounted after reapply"
-    );
+    fixture.assert_retarget_refused(&up, false, ": `jwt`");
+    fixture.assert_retarget_refused(&["probe"], false, ": `jwt`");
 
-    fixture.manifest("['containers']", "runtime-files");
     fixture.success(&fixture.run(&["container", "stack", "down"], false));
+    assert!(!fixture.state.join("running-workspace-project").exists());
     assert!(!fixture.runtime_dir().join("runtime.env").exists());
     assert!(!fixture.runtime_dir().join("runtime.json").exists());
 
-    fixture.manifest("['tasks']", "runtime-files");
     fixture.success(&fixture.run(&up, false));
     fixture.assert_secret_free_start();
+}
+
+#[test]
+fn mixed_retarget_refuses_even_with_another_deliverable_container_key() {
+    let fixture = StackFixture::new();
+    let up = ["container", "stack", "up", "--detach"];
+    let other = "\n[secrets.keys.live-key]\ntargets = ['containers']\nrequired = true\n";
+    fixture.manifest("['containers']", "runtime-files");
+    fixture.append_manifest(other);
+    fixture.vault(&[("jwt", JWT), ("live-key", LIVE_KEY)]);
+    fixture.success(&fixture.run(&up, true));
+    let staged: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture.runtime_dir().join("runtime.json")).unwrap())
+            .unwrap();
+    assert!(staged == serde_json::json!({"JWT": JWT, "LIVE_KEY": LIVE_KEY}));
+
+    fixture.manifest("['tasks']", "runtime-files");
+    fixture.append_manifest(other);
+    fixture.assert_retarget_refused(&up, true, ": `jwt`");
+    fixture.assert_retarget_refused(&["probe"], true, ": `jwt`");
+}
+
+#[test]
+fn unchanged_optional_container_key_keeps_staged_files_while_locked() {
+    let fixture = StackFixture::new();
+    let up = ["container", "stack", "up", "--detach"];
+    fixture.manifest_with_requirement("['containers']", "runtime-files", false);
+    fixture.vault(&[("jwt", JWT)]);
+    fixture.success(&fixture.run(&up, true));
+    let before = fixture.staged_files();
+    assert!(before[1..].iter().all(Option::is_some));
+    for args in [&up[..], &["probe"][..]] {
+        let message = fixture.success(&fixture.run(args, false));
+        assert!(message.contains("container secret `jwt` was not delivered"));
+        assert!(message.contains("the vault is locked"));
+        // The identity marker may be refreshed on a successful apply.
+        assert!(fixture.staged_files()[1..] == before[1..]);
+    }
+}
+
+#[test]
+fn retarget_refuses_when_only_the_staged_env_file_remains() {
+    let fixture = StackFixture::new();
+    let up = ["container", "stack", "up", "--detach"];
+    fixture.manifest("['containers']", "runtime-files");
+    let multiline = format!("{JWT}'\nUNSTAGED='synthetic fragment");
+    fixture.vault(&[("jwt", &multiline)]);
+    fixture.success(&fixture.run(&up, true));
+    fs::remove_file(fixture.runtime_dir().join("runtime.json")).unwrap();
+
+    fixture.manifest("['tasks']", "runtime-files");
+    fixture.append_manifest("\n[secrets.keys.unstaged]\ntargets = ['tasks']\n");
+    fixture.assert_retarget_refused(&up, false, ": `jwt`\n");
 }
 
 #[test]
@@ -202,6 +245,10 @@ impl StackFixture {
     }
 
     fn manifest(&self, targets: &str, delivery: &str) {
+        self.manifest_with_requirement(targets, delivery, true);
+    }
+
+    fn manifest_with_requirement(&self, targets: &str, delivery: &str, required: bool) {
         fs::write(
             self.root.join("effigy.toml"),
             format!(
@@ -212,7 +259,7 @@ backend = 'effigy-vault'
 path = '.effigy/secrets/local.vault'
 [secrets.keys.jwt]
 targets = {targets}
-required = true
+required = {required}
 
 [containers]
 default = 'stack'
@@ -255,6 +302,17 @@ concurrent = [
         .unwrap();
     }
 
+    fn append_manifest(&self, declaration: &str) {
+        use std::io::Write;
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(self.root.join("effigy.toml"))
+            .unwrap()
+            .write_all(declaration.as_bytes())
+            .unwrap();
+    }
+
     fn vault(&self, values: &[(&str, &str)]) {
         let mut payload = VaultPlaintextPayload::empty();
         for (name, value) in values {
@@ -295,7 +353,6 @@ concurrent = [
             .env("NO_COLOR", "1")
             .env("FAKE_REPO", &self.root)
             .env("FAKE_STATE", &self.state)
-            .env("EFFIGY_SECRETS_REQUIRED", "1")
             .stdin(Stdio::null());
         if unlocked {
             command.env("EFFIGY_SECRET_PASSPHRASE", PASSPHRASE);
@@ -324,7 +381,7 @@ concurrent = [
     fn checked_transcript(&self, output: &Output) -> String {
         let message = transcript(output);
         let calls = self.calls();
-        for value in [JWT, PASSPHRASE] {
+        for value in [JWT, LIVE_KEY, PASSPHRASE] {
             assert!(!message.contains(value), "a secret reached the transcript");
             assert!(!calls.contains(value), "a secret reached the provider argv");
         }
@@ -350,6 +407,43 @@ concurrent = [
 
     fn runtime_dir(&self) -> PathBuf {
         self.root.join(".effigy/runtime/secrets/stack")
+    }
+
+    fn staged_files(&self) -> [Option<(u64, Vec<u8>)>; 3] {
+        [".project", "runtime.env", "runtime.json"].map(|name| {
+            let path = self.runtime_dir().join(name);
+            match fs::metadata(&path) {
+                Ok(metadata) => Some((metadata.ino(), fs::read(path).unwrap())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("could not inspect {name}: {error}"),
+            }
+        })
+    }
+
+    fn assert_retarget_refused(&self, args: &[&str], unlocked: bool, key_message: &str) {
+        let previous_files = self.staged_files();
+        let previous_ups = self.compose_ups();
+        let message = self.refusal(&self.run(args, unlocked));
+        assert!(
+            message.contains("still has staged runtime secrets"),
+            "{message}"
+        );
+        assert!(message.contains(key_message), "{message}");
+        assert!(message.contains("effigy container stack down"), "{message}");
+        assert!(
+            message.contains("persistent delivery locations"),
+            "{message}"
+        );
+        assert!(
+            self.staged_files() == previous_files,
+            "staged files changed"
+        );
+        assert_eq!(
+            self.compose_ups(),
+            previous_ups,
+            "Compose up ran on refusal"
+        );
+        assert!(self.state.join("running-workspace-project").exists());
     }
 
     fn compose(&self) -> String {

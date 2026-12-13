@@ -33,6 +33,10 @@ pub(super) fn fmt_runner_error(
         RunnerError::Task(err) => write!(f, "{err}"),
         RunnerError::Ui(msg) => write!(f, "ui render failed: {msg}"),
         RunnerError::TaskInvocation(msg) => write!(f, "{msg}"),
+        RunnerError::StagedContainerSecrets {
+            detail,
+            remediation,
+        } => write!(f, "{detail}\nnext: {remediation}"),
         RunnerError::DetachedNamedVolumes { detail, .. } => f.write_str(detail),
         RunnerError::HostDependencyDrift { detail, .. } => f.write_str(detail),
         // The guest adapter's own sentence, kept for the person standing in the

@@ -132,6 +132,13 @@ pub(in crate::runner) fn activate_container_runtime_for_task(
     policy: &EffectiveContainerPolicy,
     request: ActivationRequest<'_>,
 ) -> Result<ContainerTaskActivation, RunnerError> {
+    if request.route != RuntimeActivationRoute::Exec {
+        crate::runner::container_command::secret_env::check_staged_secret_targets(
+            repo_root,
+            &policy.name,
+            None,
+        )?;
+    }
     // A task's apply starts Compose, so its stack holds a Barge lease before
     // the render that labels it. An exec only keeps an existing one held.
     let reservation = if request.route == RuntimeActivationRoute::Exec {
