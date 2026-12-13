@@ -48,6 +48,8 @@ pub(in crate::runner::container_command) fn run_container_shell(
             )
         })
         .flatten();
+    let stream_command =
+        command.is_some() && std::env::var_os("EFFIGY_INTERNAL_MANAGED_STREAM").is_some();
     let shell_output = run_container_shell_with_streaming(
         repo_root,
         &policy,
@@ -55,10 +57,10 @@ pub(in crate::runner::container_command) fn run_container_shell(
         working_dir.as_deref(),
         ShellCommand {
             command,
-            stream: std::env::var_os("EFFIGY_INTERNAL_MANAGED_STREAM").is_some(),
+            stream: stream_command,
         },
         probe_runtime_shell_capability,
-        run_runtime_shell_exec,
+        |policy, plan, capture| run_runtime_shell_exec(policy, plan, capture, stream_command),
     );
     drop(relay);
     let shell_output = shell_output.map_err(RunnerError::from)?;
@@ -118,9 +120,15 @@ fn run_runtime_shell_exec(
     policy: &EffectiveContainerPolicy,
     plan: &effigy_containers::ContainerComposeInvocationPlan,
     capture: bool,
+    stream_command: bool,
 ) -> Result<Output, effigy_runtime::EffigyRuntimeError> {
-    crate::runner::exec_command::run_managed_compose_exec_plan(policy, plan, capture)
-        .map_err(runtime_error_from_runner)
+    crate::runner::exec_command::run_managed_compose_exec_plan(
+        policy,
+        plan,
+        capture,
+        stream_command,
+    )
+    .map_err(runtime_error_from_runner)
 }
 
 #[cfg(test)]

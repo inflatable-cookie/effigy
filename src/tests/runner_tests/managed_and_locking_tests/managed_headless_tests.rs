@@ -564,7 +564,8 @@ working_dir = "/workspace"
     .unwrap();
     assert!(!plan.command_line().contains(value));
     let result =
-        crate::runner::exec_command::run_managed_compose_exec_plan(&policy, &plan, true).unwrap();
+        crate::runner::exec_command::run_managed_compose_exec_plan(&policy, &plan, true, false)
+            .unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -586,8 +587,9 @@ working_dir = "/workspace"
     proof["Config"]["Labels"]["com.effigy.checkout"] = serde_json::json!(root.join("foreign"));
     fs::write(proof_path, proof.to_string()).unwrap();
     fs::remove_file(root.join("received")).unwrap();
-    assert!(
-        crate::runner::exec_command::run_managed_compose_exec_plan(&policy, &plan, true).is_err()
-    );
+    assert!(crate::runner::exec_command::run_managed_compose_exec_plan(
+        &policy, &plan, true, false
+    )
+    .is_err());
     assert!(!root.join("received").exists());
 }
