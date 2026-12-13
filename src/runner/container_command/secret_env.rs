@@ -230,7 +230,7 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
         secrets,
         "container secret injection",
     )?;
-    if !vault_path.exists() {
+    if !crate::runner::secret_vault::vault_file_exists(&vault_path)? {
         if required_names.is_empty() {
             return Ok(ResolvedContainerSecretRuntime::undelivered(
                 delivery,

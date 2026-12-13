@@ -34,6 +34,19 @@ pub(in crate::runner) fn resolve_effigy_vault_path(
 ///
 /// Only vault *creation* (`secrets init`) uses [`resolve_effigy_vault_path`]
 /// directly, so authoring a new vault stays where the caller asked for it.
+/// Distinguish an absent vault (`NotFound`) from an existing entry or an
+/// inspection failure (`PermissionDenied`, `NotADirectory`, symlink loops).
+pub(in crate::runner) fn vault_file_exists(vault_path: &Path) -> Result<bool, RunnerError> {
+    match fs::symlink_metadata(vault_path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(RunnerError::task_invocation(format!(
+            "could not inspect the vault at {}: {error}",
+            vault_path.display()
+        ))),
+    }
+}
+
 pub(in crate::runner) fn resolve_shared_effigy_vault_path(
     repo_root: &Path,
     secrets: &ManifestSecretsConfig,
@@ -41,18 +54,19 @@ pub(in crate::runner) fn resolve_shared_effigy_vault_path(
 ) -> Result<PathBuf, RunnerError> {
     let declared = declared_vault_path(secrets, purpose)?;
     let resolved = resolve_effigy_vault_path(repo_root, secrets, purpose)?;
-    if resolved.exists() || declared.is_absolute() {
+    if declared.is_absolute() || vault_file_exists(&resolved)? {
         return Ok(resolved);
     }
-    if let Some(shared) = effigy_core::git_worktree::primary_checkout_fallback(repo_root, &declared)
-    {
-        return Ok(shared);
-    }
-    // Still worth saying where a shared vault would have to live: the caller's
-    // own "vault is missing" error only names this worktree.
     if let Some(primary) = effigy_core::git_worktree::detect_linked_worktree(repo_root)
         .and_then(|layout| layout.primary_checkout_root)
+        .filter(|primary| primary != repo_root)
     {
+        let shared = primary.join(&declared);
+        if vault_file_exists(&shared)? {
+            return Ok(shared);
+        }
+        // Still worth saying where a shared vault would have to live: the caller's
+        // own "vault is missing" error only names this worktree.
         eprintln!(
             "[warn] no local vault for {purpose} at {} and none in the primary checkout {}; run `effigy secrets init` there so registered worktrees share one vault",
             resolved.display(),
@@ -256,6 +270,27 @@ mod tests {
             resolve_shared_effigy_vault_path(&worktree, &secrets(), "test").expect("read path");
 
         assert_eq!(resolved, worktree.join(VAULT_RELATIVE));
+    }
+
+    #[test]
+    fn worktree_read_surfaces_primary_vault_io_errors_instead_of_missing() {
+        let (_root, primary, worktree) = worktree_fixture();
+        // Block the primary vault directory with a regular file so inspecting
+        // `primary/.effigy/secrets/local.vault` fails with `NotADirectory`.
+        fs::create_dir_all(primary.join(".effigy")).expect("mkdir primary .effigy");
+        fs::write(primary.join(".effigy/secrets"), b"not-a-directory").expect("write blocker");
+
+        let error = resolve_shared_effigy_vault_path(&worktree, &secrets(), "test")
+            .expect_err("primary vault IO error must not be treated as missing");
+        let message = error.to_string();
+        assert!(
+            message.contains("could not inspect the vault"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains(&primary.join(VAULT_RELATIVE).display().to_string()),
+            "error should name the primary candidate path: {message}"
+        );
     }
 
     #[test]

@@ -42,14 +42,36 @@ fn managed_apps_refuse_without_the_vault_and_deliver_only_at_exec() {
     let args = ["apps", "--headless"];
 
     let missing = fixture.refusal(&fixture.run(&args, false));
-    assert!(missing.contains("interactive TTY"), "{missing}");
+    assert!(
+        missing.contains("the vault is missing") && missing.contains("effigy secrets init"),
+        "{missing}"
+    );
+    assert!(!missing.contains("effigy secrets unlock"), "{missing}");
+    assert!(!missing.contains("interactive TTY"), "{missing}");
     assert!(!fixture.root.join(".effigy/secrets/local.vault").exists());
+    // Even with a caller-supplied passphrase, a missing vault without a
+    // generate hook must not be auto-created.
+    let missing_with_passphrase = fixture.refusal(&fixture.run(&args, true));
+    assert!(
+        missing_with_passphrase.contains("the vault is missing")
+            && missing_with_passphrase.contains("effigy secrets init"),
+        "{missing_with_passphrase}"
+    );
+    assert!(
+        !missing_with_passphrase.contains("effigy secrets unlock"),
+        "{missing_with_passphrase}"
+    );
+    assert!(!fixture.root.join(".effigy/secrets/local.vault").exists());
+
     fixture.vault(&[("jwt", JWT)]);
     let locked = fixture.refusal(&fixture.run(&args, false));
     assert!(
-        locked.contains("is locked") && locked.contains("interactive TTY"),
+        locked.contains("is locked")
+            && locked.contains("interactive TTY")
+            && locked.contains("effigy secrets unlock"),
         "{locked}"
     );
+    assert!(!locked.contains("effigy secrets init"), "{locked}");
     assert_eq!(
         fixture.compose_ups(),
         0,
@@ -191,6 +213,195 @@ fn explicit_up_rejects_the_retired_field_before_delivery() {
         "{message}"
     );
     assert_eq!(fixture.compose_ups(), 0);
+}
+
+#[test]
+fn non_eager_and_optional_tasks_distinguish_missing_locked_and_io_errors() {
+    let fixture = StackFixture::new();
+    fs::write(
+        fixture.root.join("effigy.toml"),
+        r#"
+[secrets]
+backend = 'effigy-vault'
+[secrets.vault]
+path = '.effigy/secrets/local.vault'
+[secrets.keys.jwt]
+targets = ['tasks']
+required = true
+[secrets.keys.opt_token]
+targets = ['tasks']
+required = false
+
+[tasks.check]
+run = 'printf "task saw %s\n" "$JWT"'
+
+[tasks.optional]
+run = 'printf "opt=%s\n" "$OPT_TOKEN"'
+
+[tasks.apps]
+mode = 'tui'
+secrets = 'required'
+concurrent = [
+  { name = 'api', run = 'printf "managed app saw %s\n" "$JWT"', start = 1, shutdown_on_exit = true },
+]
+"#,
+    )
+    .unwrap();
+
+    // Missing vault with required key (non-eager) must guide to init, not unlock.
+    for unlocked in [false, true] {
+        let missing = fixture.refusal(&fixture.run(&["check"], unlocked));
+        assert!(
+            missing.contains("the vault is missing") && missing.contains("effigy secrets init"),
+            "{missing}"
+        );
+        assert!(!missing.contains("effigy secrets unlock"), "{missing}");
+        assert!(!missing.contains("interactive TTY"), "{missing}");
+        assert!(!fixture.root.join(".effigy/secrets/local.vault").exists());
+    }
+
+    // Missing vault with optional-only referenced keys succeeds without creating a vault.
+    for unlocked in [false, true] {
+        let ok = fixture.success(&fixture.run(&["--json", "optional"], unlocked));
+        assert!(ok.contains("opt=\\n"), "{ok}");
+        assert!(!fixture.root.join(".effigy/secrets/local.vault").exists());
+    }
+
+    // Permission error on the vault directory must not be reported as a missing vault.
+    let secrets_dir = fixture.root.join(".effigy/secrets");
+    fs::create_dir_all(&secrets_dir).unwrap();
+    struct DirModeGuard(PathBuf);
+    impl Drop for DirModeGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    fs::set_permissions(&secrets_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let _guard = DirModeGuard(secrets_dir.clone());
+    for args in [
+        &["check"][..],
+        &["optional"][..],
+        &["apps", "--headless"][..],
+    ] {
+        let denied = fixture.refusal(&fixture.run(args, false));
+        assert!(
+            denied.contains("could not inspect the vault"),
+            "{args:?}: {denied}"
+        );
+        assert!(!denied.contains("the vault is missing"), "{denied}");
+        assert!(!denied.contains("effigy secrets init"), "{denied}");
+    }
+    drop(_guard);
+
+    // Existing locked vault: required refuses with unlock guidance; optional succeeds.
+    fixture.vault(&[("jwt", JWT)]);
+    let locked = fixture.refusal(&fixture.run(&["check"], false));
+    assert!(
+        locked.contains("effigy secrets unlock") && locked.contains("interactive TTY"),
+        "{locked}"
+    );
+    assert!(!locked.contains("effigy secrets init"), "{locked}");
+
+    let opt_locked = fixture.success(&fixture.run(&["--json", "optional"], false));
+    assert!(opt_locked.contains("opt=\\n"), "{opt_locked}");
+
+    // Unlocked vault delivers the task secret and redacts it from output.
+    fixture.success(&fixture.run(&["secrets", "unlock"], true));
+    let delivered = fixture.success(&fixture.run(&["--json", "check"], false));
+    assert!(delivered.contains("task saw [REDACTED]"), "{delivered}");
+}
+
+#[test]
+fn linked_worktree_surfaces_primary_vault_io_errors_instead_of_missing() {
+    let temp = Fixture::workspace("effigy-worktree-vault-io-").unwrap();
+    let temp_root = temp.path().canonicalize().unwrap();
+    let primary = temp_root.join("primary");
+    let worktree = temp_root.join("wt/feature");
+    let home = Fixture::short_home("e1334.").unwrap();
+    let worktree_git_dir = primary.join(".git/worktrees/feature");
+    fs::create_dir_all(&worktree_git_dir).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(worktree_git_dir.join("commondir"), "../..\n").unwrap();
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", worktree_git_dir.display()),
+    )
+    .unwrap();
+    // Block the primary vault directory with a regular file so inspecting the
+    // primary fallback candidate fails with `NotADirectory`, not `NotFound`.
+    fs::create_dir_all(primary.join(".effigy")).unwrap();
+    fs::write(primary.join(".effigy/secrets"), b"not-a-directory").unwrap();
+
+    fs::write(
+        worktree.join("effigy.toml"),
+        r#"
+[secrets]
+backend = 'effigy-vault'
+[secrets.vault]
+path = '.effigy/secrets/local.vault'
+generate = { task = 'gen' }
+[secrets.keys.jwt]
+targets = ['tasks']
+required = true
+[secrets.keys.opt_token]
+targets = ['tasks']
+required = false
+
+[tasks.gen]
+run = 'printf "should not run\n"'
+
+[tasks.check]
+run = 'printf "task saw %s\n" "$JWT"'
+
+[tasks.optional]
+run = 'printf "opt=%s\n" "$OPT_TOKEN"'
+
+[tasks.eager]
+secrets = 'required'
+run = 'printf "eager saw %s\n" "$JWT"'
+
+[tasks.apps]
+mode = 'tui'
+secrets = 'required'
+concurrent = [
+  { name = 'api', run = 'printf "managed app saw %s\n" "$JWT"', start = 1, shutdown_on_exit = true },
+]
+"#,
+    )
+    .unwrap();
+
+    for args in [
+        &["check"][..],
+        &["optional"][..],
+        &["eager"][..],
+        &["apps", "--headless"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+            .env_clear()
+            .current_dir(&worktree)
+            .args(args)
+            .env("HOME", home.path())
+            .env("TMPDIR", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("NO_COLOR", "1")
+            .env("EFFIGY_SECRET_PASSPHRASE", PASSPHRASE)
+            .stdin(Stdio::null())
+            .output_owned()
+            .expect("run effigy in linked worktree");
+        let combined = transcript(&output);
+        assert!(!output.status.success(), "{args:?}: {combined}");
+        assert!(
+            combined.contains("could not inspect the vault"),
+            "{args:?}: {combined}"
+        );
+        assert!(
+            !combined.contains("the vault is missing")
+                && !combined.contains("no local vault")
+                && !combined.contains("effigy secrets init"),
+            "{args:?}: {combined}"
+        );
+    }
+    assert!(!worktree.join(".effigy/secrets/local.vault").exists());
 }
 
 struct StackFixture {
