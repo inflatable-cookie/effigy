@@ -871,8 +871,7 @@ fn a_built_in_suite_settles_its_process_tree_before_the_scratch_is_released() {
     crate::runner::scratch::with_test_scratch(Some(config.root.clone()), true, || {
         let mut parent = TaskRun::standalone_scratching(root.path(), "effigy test")
             .expect("the built-in run is admitted");
-        let command =
-            "printf '%s' \"$TMPDIR\" > suite-tmpdir.txt; \
+        let command = "printf '%s' \"$TMPDIR\" > suite-tmpdir.txt; \
              sh -c 'printf \"%s\" \"$$\" > descendant.pid; \
              sleep 30; printf late > descendant.txt' & \
              i=0; while [ ! -s descendant.pid ] && [ \"$i\" -lt 500 ]; do \
