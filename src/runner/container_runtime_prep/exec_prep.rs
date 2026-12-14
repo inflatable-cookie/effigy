@@ -22,6 +22,23 @@ use super::prep::{
 };
 use super::validation::validate_policy_runtime;
 
+/// How exec preparation treats an environment's Compose apply and guest
+/// context publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runner) enum ExecPrepDisposition {
+    /// Reconcile via `reconcile_owned` and activate or republish the guest context.
+    Reconcile,
+    /// This command's own bring-up already applied Compose, staged secrets,
+    /// published guest context, and attached `start.holders`.
+    AttachedByBringUp,
+    /// An already-running environment is held active by another run with an
+    /// unchanged desired render: skip Compose reconciliation and guest context
+    /// republication so `environment.generation` does not bump, while still
+    /// resolving and delivering runtime-file secrets and running readiness and
+    /// alias stages.
+    ReuseHeldActive,
+}
+
 /// Prepare the stack a task runs in, on a fresh or a running environment
 /// alike.
 ///
@@ -46,6 +63,38 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
     start: StartPolicy<'_>,
     attached_by_bring_up: bool,
 ) -> Result<(), RunnerError> {
+    let disposition = if attached_by_bring_up {
+        ExecPrepDisposition::AttachedByBringUp
+    } else {
+        ExecPrepDisposition::Reconcile
+    };
+    prepare_container_exec_runtime_with(repo_root, policy, container_name, start, disposition)
+}
+
+fn refresh_reused_runtime_secret_files(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    applied_secrets: &std::cell::RefCell<Option<ResolvedContainerSecretRuntime>>,
+) -> Result<(), RunnerError> {
+    use crate::runner::container_command::secret_env;
+    if policy.compose_source != effigy_containers::EffectiveComposeSource::Generated
+        || policy.secret_delivery != effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles
+    {
+        return Ok(());
+    }
+    let secrets = secret_env::resolve_secret_runtime_for_apply(repo_root, policy)?;
+    secret_env::stage_container_secret_runtime(repo_root, policy, &secrets)?;
+    *applied_secrets.borrow_mut() = Some(secrets);
+    Ok(())
+}
+
+pub(in crate::runner) fn prepare_container_exec_runtime_with(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    container_name: Option<&str>,
+    start: StartPolicy<'_>,
+    disposition: ExecPrepDisposition,
+) -> Result<(), RunnerError> {
     validate_policy_runtime(repo_root, policy)?;
     let (_runtime_started, _colima_bringup_guard) =
         ensure_runtime_backend_running_for_bringup(policy, repo_root)?;
@@ -58,8 +107,16 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
     run_runtime_prep_steps(
         || Ok(()),
         || {
-            if attached_by_bring_up {
-                return Ok(());
+            match disposition {
+                ExecPrepDisposition::AttachedByBringUp => return Ok(()),
+                ExecPrepDisposition::ReuseHeldActive => {
+                    return refresh_reused_runtime_secret_files(
+                        repo_root,
+                        policy,
+                        &applied_secrets,
+                    );
+                }
+                ExecPrepDisposition::Reconcile => {}
             }
             // Task preparation runs the same apply as `container up`: the
             // shared services are ready before Compose, the same secrets reach the
@@ -136,25 +193,12 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
                     })
                 },
                 || {
-                    use crate::runner::container_command::secret_env;
-                    if policy.compose_source != effigy_containers::EffectiveComposeSource::Generated
-                        || policy.secret_delivery
-                            != effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles
-                    {
-                        return Ok(());
-                    }
-                    let refresh = || {
-                        let secrets =
-                            secret_env::resolve_secret_runtime_for_apply(repo_root, policy)?;
-                        secret_env::stage_container_secret_runtime(repo_root, policy, &secrets)?;
-                        *applied_secrets.borrow_mut() = Some(secrets);
-                        Ok::<_, RunnerError>(())
-                    };
-                    refresh().map_err(|error| {
-                        let message = error.to_string();
-                        *failure.borrow_mut() = Some(error);
-                        effigy_containers::environment::BackendError::NotStarted(message)
-                    })
+                    refresh_reused_runtime_secret_files(repo_root, policy, &applied_secrets)
+                        .map_err(|error| {
+                            let message = error.to_string();
+                            *failure.borrow_mut() = Some(error);
+                            effigy_containers::environment::BackendError::NotStarted(message)
+                        })
                 },
             );
             let applied = result.map_err(|error| failure.into_inner().unwrap_or(error))?;
@@ -192,8 +236,12 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
             crate::runner::environment::activate(&bring_up, policy, start.holders)?;
         }
         // The bring-up's activation already published the guest and attached
-        // these runs, so a second activation would repeat both.
-        None if attached_by_bring_up => {}
+        // these runs, or an active held environment reused its unchanged
+        // desired render without advancing generation.
+        None if matches!(
+            disposition,
+            ExecPrepDisposition::AttachedByBringUp | ExecPrepDisposition::ReuseHeldActive
+        ) => {}
         // Reusing an already-running stack still prepares through Gate(Env).
         None => {
             crate::runner::workspace_command::publish_workspace_guest(repo_root, policy)?;

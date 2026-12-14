@@ -19,7 +19,7 @@ use crate::runner::environment::Held;
 use crate::runner::error::RunnerError;
 use crate::runner::runtime_session_context::{LeaseRefreshPolicy, RuntimeSessionContext};
 
-use super::exec_prep::prepare_container_exec_runtime;
+use super::exec_prep::{prepare_container_exec_runtime_with, ExecPrepDisposition};
 use super::gateway::ensure_runtime_gateway_readiness_stage;
 use super::running::{check_runtime_running_state_stage, ensure_runtime_running_stage};
 use super::validation::validate_policy_runtime;
@@ -114,18 +114,25 @@ pub(in crate::runner) fn ensure_container_runtime_prepared(
     // Likewise, when an active held stack (such as `dev:container`) is already
     // running with the exact same desired render, a non-bring-up route must not
     // open a reconcile run or republish the guest context and advance
-    // `environment.generation` under live guest panes.
-    let skip_held_reconcile = crate::runner::environment::runs_attached(policy, start.holders)
-        || (system_was_running
-            && !route.brings_up_environment()
-            && render_reused
-            && environment_is_held_active(policy));
-    prepare_container_exec_runtime(
+    // `environment.generation` under live guest panes, while still refreshing
+    // reused runtime-file secrets.
+    let disposition = if crate::runner::environment::runs_attached(policy, start.holders) {
+        ExecPrepDisposition::AttachedByBringUp
+    } else if system_was_running
+        && !route.brings_up_environment()
+        && render_reused
+        && environment_is_held_active(policy)
+    {
+        ExecPrepDisposition::ReuseHeldActive
+    } else {
+        ExecPrepDisposition::Reconcile
+    };
+    prepare_container_exec_runtime_with(
         repo_root,
         policy,
         container_name.or(Some(policy.name.as_str())),
         start,
-        skip_held_reconcile,
+        disposition,
     )?;
     Ok(system_was_running)
 }

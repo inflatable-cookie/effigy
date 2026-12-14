@@ -1423,28 +1423,97 @@ working_dir = "/workspace"
 #[test]
 fn managed_guest_tabs_verify_across_non_bringup_routes_on_held_dev_container() {
     use effigy_containers::environment::{
-        activate, activate_with, hold, reconcile, Applied, BackendError, BackendKind,
-        BackendReason, BackendSelection, Retention, Session, Up,
+        activate, activate_with, reconcile, Applied, BackendError, BackendKind, BackendReason,
+        BackendSelection, Retention, Session, Up,
     };
     use effigy_containers::policy::render;
-    use effigy_kernel::gate::Wait;
     use effigy_kernel::run::{AttachMode, GuestPublicationReceipt};
     use effigy_runtime_plan::RuntimeActivationRoute;
+    use std::os::unix::fs::PermissionsExt;
 
     let _lock = crate::contract_test_support::lock_test();
+    let _ambient = crate::contract_test_support::clean_fixture_environment();
     let home = Fixture::new("managed-guest-routes-home-").unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let repo = fixture("managed-guest-routes").canonicalize().unwrap();
+    container_mode_manifest(&repo);
+
+    let docker_log = home.path().join("docker-calls");
+    let docker = bin.join("docker");
+    let initial_policy = effigy_containers::load_container_policy(&repo, Some("web")).unwrap();
+    let stub = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+subcmd=""
+for arg in "$@"; do
+  case "$arg" in
+    up|down|ps|inspect|exec) subcmd="$arg"; break ;;
+  esac
+done
+case "$subcmd" in
+  ps)
+    case " $* " in
+      *' --format '*)
+        printf '{project}-app-1\tUp 10 seconds\t\t{project}\t{repo}\tapp\tFalse\n'
+        ;;
+    esac
+    ;;
+  inspect)
+    printf '[{{"Id":"{id}","Name":"/{project}-app-1","State":{{"Status":"running","Running":true,"ExitCode":0}},"Config":{{"Labels":{{"com.docker.compose.project":"{project}","com.docker.compose.service":"app","com.docker.compose.oneoff":"False","com.docker.compose.project.working_dir":"{repo}","com.effigy.checkout":"{repo}"}}}},"Mounts":[{{"Type":"bind","Source":"{repo}","Destination":"/workspace","RW":true}}],"NetworkSettings":{{"Ports":{{}}}}}}]\n'
+    ;;
+  exec)
+    for arg in "$@"; do
+      case "$arg" in
+        *effigy-workspace-identity*)
+          printf '501\n20\n'
+          exit 0
+          ;;
+        *effigy-named-volume-mounts*)
+          printf '1 0 0:1 / /workspace/.effigy/state rw - ext4 /dev/a rw\n2 0 0:2 / /workspace/.effigy/secrets rw - ext4 /dev/b rw\n3 0 0:3 / /workspace/node_modules rw - ext4 /dev/c rw\n4 0 0:4 / /app/.effigy/state rw - ext4 /dev/d rw\n5 0 0:5 / /app/.effigy/secrets rw - ext4 /dev/e rw\n6 0 0:6 / /app/node_modules rw - ext4 /dev/f rw\n7 0 0:7 / /home/dev/.local/share/pnpm/store rw - ext4 /dev/g rw\n'
+          exit 0
+          ;;
+        *effigy-perm-inspect-batch*|*effigy-perm-find-batch*|*effigy-perm-access-batch*)
+          marker=""
+          for item in "$@"; do
+            case "$item" in
+              effigy-perm-inspect-batch|effigy-perm-find-batch|effigy-perm-access-batch) marker="$item"; continue ;;
+            esac
+            case "$marker:$item" in
+              effigy-perm-inspect-batch:/*) printf 'dir 501 20 755\n' ;;
+              effigy-perm-find-batch:/*) printf 'clean\n' ;;
+              effigy-perm-access-batch:/*) printf 'ready\n' ;;
+            esac
+          done
+          exit 0
+          ;;
+      esac
+    done
+    ;;
+esac
+exit 0
+"#,
+        log = docker_log.display(),
+        project = initial_policy.project_name,
+        repo = repo.display(),
+        id = HOST_CONTAINER_ID,
+    );
+    std::fs::write(&docker, stub).unwrap();
+    let mut perms = std::fs::metadata(&docker).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&docker, perms).unwrap();
+
     let _env = EnvGuard::set_many(&[
+        ("PATH", Some(format!("{}:/bin:/usr/bin", bin.display()))),
         ("HOME", Some(home.path().display().to_string())),
         (
             "EFFIGY_TEST_CONTAINERS_HOME",
             Some(home.path().join(".effigy").display().to_string()),
         ),
+        ("EFFIGY_COMPOSE_BACKEND", Some("docker".to_owned())),
     ]);
 
-    let repo = fixture("managed-guest-routes");
-    container_mode_manifest(&repo);
-    let policy = effigy_containers::load_container_policy(&repo, Some("web")).unwrap();
-    let policy = render::prepare_resolved(&policy).unwrap();
+    let policy = render::prepare_resolved(&initial_policy).unwrap();
     let ctx = crate::runner::environment::context(&repo).unwrap();
     let env = crate::runner::environment::env_ref(&policy).unwrap();
     let backend = BackendSelection {
@@ -1514,10 +1583,11 @@ fn managed_guest_tabs_verify_across_non_bringup_routes_on_held_dev_container() {
     .unwrap();
     let published = read_published_context(&mut guest).unwrap().unwrap();
     let expected = published.context.activation.environment;
+    std::fs::write(&docker_log, "").unwrap();
 
-    // Every non-bring-up route (identity probe tasks, host exec, Rhai, deferral,
-    // data seed) reuses the already published desired render and attaches
-    // without bumping environment generation under live guest app panes.
+    // Every non-bring-up route exercised through `activate_container_runtime_for_task`
+    // must reuse the unchanged render and avoid bumping environment generation under
+    // live guest panes.
     for route in [
         RuntimeActivationRoute::Task,
         RuntimeActivationRoute::Exec,
@@ -1525,19 +1595,61 @@ fn managed_guest_tabs_verify_across_non_bringup_routes_on_held_dev_container() {
         RuntimeActivationRoute::Deferral,
         RuntimeActivationRoute::DataSeed,
     ] {
-        assert!(!route.brings_up_environment());
         let observed = effigy_containers::load_container_policy(&repo, Some("web")).unwrap();
-        let (reused_policy, reused) = render::prepare_for_exec_observed(&observed).unwrap();
-        assert!(reused, "{route:?} should reuse unchanged desired render");
-        assert!(crate::runner::container_runtime_prep::environment_is_held_active(&reused_policy));
-        let mut caller = Session::begin(&ctx, &env, &format!("{route:?}")).unwrap();
-        hold(caller.run_mut(), &ctx, &env, Wait::FailFast, true).unwrap();
-        caller.close();
-        let environment = environment_generation(&reused_policy).unwrap();
-        assert_eq!(environment, expected, "{route:?} bumped fence");
+        let activation =
+            crate::runner::container_runtime_prep::activate_container_runtime_for_task(
+                &repo,
+                &observed,
+                crate::runner::container_runtime_prep::ActivationRequest {
+                    container_name: Some("web"),
+                    repo_override: Some(repo.clone()),
+                    route,
+                    session_context:
+                        crate::runner::runtime_session_context::RuntimeSessionContext::default(),
+                    reconcile_shared_services: true,
+                },
+            )
+            .unwrap_or_else(|error| panic!("{route:?} activation failed: {error}"));
+        let environment = environment_generation(&activation.policy).unwrap();
+        assert_eq!(environment, expected, "{route:?} bumped active fence");
         verify_pinned_guest_binary(&mut guest, &LiveWorkspaceEntry { environment })
-            .expect("guest pane still verifies after non-bringup route");
+            .expect("guest pane still verifies while non-bringup activation holds env");
+        drop(activation);
+        let settled_environment = environment_generation(&policy).unwrap();
+        assert_eq!(
+            settled_environment, expected,
+            "{route:?} closeout changed fence"
+        );
+        verify_pinned_guest_binary(
+            &mut guest,
+            &LiveWorkspaceEntry {
+                environment: settled_environment,
+            },
+        )
+        .expect("guest pane still verifies after non-bringup activation settles");
     }
+
+    let calls = std::fs::read_to_string(&docker_log).unwrap_or_default();
+    assert!(
+        !calls.lines().any(|line| line.contains(" up ")),
+        "reused held non-bring-up activations must not invoke compose up: {calls}"
+    );
+
+    // Genuine container replacement still detects and refuses the older guest context.
+    let mut replaced_guest = guest
+        .clone()
+        .with_container(observed_identity(&"e".repeat(64)));
+    let error = super::task_invocation_detail(
+        verify_pinned_guest_binary(
+            &mut replaced_guest,
+            &LiveWorkspaceEntry {
+                environment: expected.clone(),
+            },
+        )
+        .expect_err("replaced container id must fail verification"),
+    );
+    assert!(error.contains("prepared for container"), "{error}");
+    assert!(error.contains(HOST_REPREPARE_COMMAND), "{error}");
 
     // Genuine out-of-band reactivation still invalidates the older guest fence.
     managed.close();

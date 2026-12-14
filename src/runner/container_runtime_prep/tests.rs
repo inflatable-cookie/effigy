@@ -1454,3 +1454,303 @@ exit 0
     );
     managed.close();
 }
+
+#[cfg(unix)]
+#[test]
+fn reused_held_activation_refreshes_runtime_secret_files_and_rejects_missing_required_secret() {
+    use effigy_containers::environment::{
+        activate_with, reconcile, BackendKind, BackendReason, BackendSelection, Retention, Session,
+        Up,
+    };
+    use effigy_containers::policy::render;
+    use effigy_kernel::run::{AttachMode, GuestPublicationReceipt};
+    use effigy_secrets::{SecretValue, VaultPlaintextPayload, VaultSecretRecord};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_vault(root: &Path, passphrase: &str, records: &[(&str, &str)]) {
+        let mut payload = VaultPlaintextPayload::empty();
+        for (name, value) in records {
+            payload.records.insert(
+                (*name).to_owned(),
+                VaultSecretRecord::new(SecretValue::new(*value)),
+            );
+        }
+        let envelope = payload
+            .encrypt_with_passphrase(passphrase)
+            .expect("encrypt vault");
+        effigy_test_support::write_private_fixture(
+            &root.join(".effigy/secrets/local.vault"),
+            envelope
+                .to_json_pretty()
+                .expect("serialize vault")
+                .as_bytes(),
+        )
+        .expect("write vault");
+    }
+
+    let _lock = crate::contract_test_support::lock_test();
+    let _ambient = crate::contract_test_support::clean_fixture_environment();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonical fixture");
+    let repo = root.join("repo");
+    let bin = root.join("bin");
+    let home = root.join("home/.effigy");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&bin).expect("mkdir bin");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::write(
+        repo.join("effigy.toml"),
+        r#"
+[secrets]
+backend = "effigy-vault"
+
+[secrets.vault]
+path = ".effigy/secrets/local.vault"
+
+[secrets.keys.database_url]
+required = true
+targets = ["containers"]
+
+[containers]
+default = "web"
+
+[containers.web]
+primary_service = "app"
+project_name = "demo-web"
+working_dir = "/workspace"
+
+[containers.web.secrets]
+delivery = "runtime-files"
+runtime_dir = "/run/effigy/secrets"
+
+[containers.web.services.app]
+catalog = "php-fpm"
+"#,
+    )
+    .expect("write manifest");
+    write_vault(
+        &repo,
+        "vault-passphrase",
+        &[("database_url", "postgres://initial")],
+    );
+
+    let docker_log = root.join("docker-calls");
+    let docker = bin.join("docker");
+    let container_id = "a".repeat(64);
+    let stub = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+subcmd=""
+for arg in "$@"; do
+  case "$arg" in
+    up|down|ps|inspect|exec) subcmd="$arg"; break ;;
+  esac
+done
+case "$subcmd" in
+  ps)
+    case " $* " in
+      *' --format '*)
+        printf 'demo-web-app-1\tUp 10 seconds\t\tdemo-web\t{repo}\tapp\tFalse\n'
+        ;;
+    esac
+    ;;
+  inspect)
+    printf '[{{"Id":"{id}","Name":"/demo-web-app-1","State":{{"Status":"running","Running":true,"ExitCode":0}},"Config":{{"Labels":{{"com.docker.compose.project":"demo-web","com.docker.compose.service":"app","com.docker.compose.oneoff":"False","com.docker.compose.project.working_dir":"{repo}","com.effigy.checkout":"{repo}"}}}},"Mounts":[{{"Type":"bind","Source":"{repo}","Destination":"/workspace","RW":true}}],"NetworkSettings":{{"Ports":{{}}}}}}]\n'
+    ;;
+  exec)
+    for arg in "$@"; do
+      case "$arg" in
+        *effigy-workspace-identity*)
+          printf '501\n20\n'
+          exit 0
+          ;;
+        *effigy-named-volume-mounts*)
+          printf '1 0 0:1 / /workspace/.effigy/state rw - ext4 /dev/a rw\n2 0 0:2 / /workspace/.effigy/secrets rw - ext4 /dev/b rw\n3 0 0:3 / /workspace/node_modules rw - ext4 /dev/c rw\n4 0 0:4 / /app/.effigy/state rw - ext4 /dev/d rw\n5 0 0:5 / /app/.effigy/secrets rw - ext4 /dev/e rw\n6 0 0:6 / /app/node_modules rw - ext4 /dev/f rw\n7 0 0:7 / /home/dev/.local/share/pnpm/store rw - ext4 /dev/g rw\n'
+          exit 0
+          ;;
+        *effigy-perm-inspect-batch*|*effigy-perm-find-batch*|*effigy-perm-access-batch*)
+          marker=""
+          for item in "$@"; do
+            case "$item" in
+              effigy-perm-inspect-batch|effigy-perm-find-batch|effigy-perm-access-batch) marker="$item"; continue ;;
+            esac
+            case "$marker:$item" in
+              effigy-perm-inspect-batch:/*) printf 'dir 501 20 755\n' ;;
+              effigy-perm-find-batch:/*) printf 'clean\n' ;;
+              effigy-perm-access-batch:/*) printf 'ready\n' ;;
+            esac
+          done
+          exit 0
+          ;;
+      esac
+    done
+    ;;
+esac
+exit 0
+"#,
+        log = docker_log.display(),
+        repo = repo.display(),
+        id = container_id,
+    );
+    fs::write(&docker, stub).expect("write docker stub");
+    let mut perms = fs::metadata(&docker).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&docker, perms).expect("chmod docker stub");
+
+    let _env = crate::contract_test_support::EnvGuard::set_many(&[
+        ("PATH", Some(format!("{}:/bin:/usr/bin", bin.display()))),
+        ("HOME", Some(root.join("home").display().to_string())),
+        (
+            "EFFIGY_TEST_CONTAINERS_HOME",
+            Some(home.display().to_string()),
+        ),
+        ("EFFIGY_COMPOSE_BACKEND", Some("docker".to_owned())),
+        (
+            "EFFIGY_TEST_SECRETS_PASSPHRASE",
+            Some("vault-passphrase".to_owned()),
+        ),
+    ]);
+
+    let observed = effigy_containers::load_container_policy(&repo, Some("web")).expect("policy");
+    let prepared = render::prepare_resolved(&observed).expect("prepare");
+    assert_eq!(
+        prepared.compose_source,
+        effigy_containers::EffectiveComposeSource::Generated
+    );
+    assert_eq!(
+        prepared.secret_delivery,
+        effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles
+    );
+    let initial_secrets =
+        crate::runner::container_command::secret_env::resolve_secret_runtime_for_apply(
+            &repo, &prepared,
+        )
+        .expect("initial secrets");
+    crate::runner::container_command::secret_env::stage_container_secret_runtime(
+        &repo,
+        &prepared,
+        &initial_secrets,
+    )
+    .expect("stage initial secrets");
+
+    let ctx = crate::runner::environment::context(&repo).expect("env context");
+    let env = crate::runner::environment::env_ref(&prepared).expect("env ref");
+    let backend = BackendSelection {
+        kind: BackendKind::DockerEngine,
+        engine: effigy_containers::BackendId::docker_compose(),
+        context: "fixture".into(),
+        reason: BackendReason::ManifestDriver("docker".into()),
+    };
+    let up = Up {
+        render: prepared.render.as_ref().map(|r| &r.closure),
+        project: &prepared.project_name,
+        backend: &backend,
+        retention: Retention::Held,
+        workdir: &repo,
+        primary_service: &prepared.primary_service,
+        compose_files: &prepared.compose_files,
+    };
+    let managed = Session::begin(&ctx, &env, "dev:container").expect("managed session");
+    reconcile(&ctx, &env, up, || Ok(())).expect("reconcile");
+    activate_with(
+        &ctx,
+        &env,
+        &[(
+            managed.id(),
+            AttachMode::Exclusive {
+                stop_on_release: true,
+            },
+        )],
+        |run| {
+            run.publish_guest_with(|fence| {
+                Ok(GuestPublicationReceipt {
+                    environment: fence.clone(),
+                    container_id: container_id.clone(),
+                    vm_boot_id: "boot-1".to_owned(),
+                    artifact_digest: format!("sha256:{}", "b".repeat(64)),
+                    context_generation: 1,
+                })
+            })
+        },
+    )
+    .expect("activate");
+
+    let baseline_gen = crate::runner::environment::record(&prepared)
+        .expect("record")
+        .generation;
+    let secret_env_file = repo.join(".effigy/runtime/secrets/web/runtime.env");
+    let secret_json_file = repo.join(".effigy/runtime/secrets/web/runtime.json");
+    assert!(fs::read_to_string(&secret_env_file)
+        .expect("initial runtime.env")
+        .contains("postgres://initial"));
+
+    // Rotating a secret while dev:container is held must stage the new value on
+    // subsequent routed activation without advancing environment generation.
+    write_vault(
+        &repo,
+        "vault-passphrase",
+        &[("database_url", "postgres://rotated")],
+    );
+    fs::write(&docker_log, "").expect("reset docker log");
+
+    let activation = super::activate_container_runtime_for_task(
+        &repo,
+        &observed,
+        ActivationRequest {
+            container_name: Some("web"),
+            repo_override: Some(repo.clone()),
+            route: RuntimeActivationRoute::Task,
+            session_context: RuntimeSessionContext::default(),
+            reconcile_shared_services: true,
+        },
+    )
+    .expect("held task activation refreshes secrets");
+    drop(activation);
+
+    assert_eq!(
+        crate::runner::environment::record(&prepared)
+            .expect("record")
+            .generation,
+        baseline_gen,
+        "secret refresh on held reuse must not advance environment generation"
+    );
+    assert!(fs::read_to_string(&secret_env_file)
+        .expect("rotated runtime.env")
+        .contains("postgres://rotated"));
+    assert!(fs::read_to_string(&secret_json_file)
+        .expect("rotated runtime.json")
+        .contains("postgres://rotated"));
+    let calls = fs::read_to_string(&docker_log).unwrap_or_default();
+    assert!(
+        !calls.lines().any(|line| line.contains(" up ")),
+        "held reuse must not run compose up: {calls}"
+    );
+
+    // Removing a required secret from the vault must still fail closed on held reuse.
+    write_vault(&repo, "vault-passphrase", &[]);
+    let error = super::activate_container_runtime_for_task(
+        &repo,
+        &observed,
+        ActivationRequest {
+            container_name: Some("web"),
+            repo_override: Some(repo.clone()),
+            route: RuntimeActivationRoute::Task,
+            session_context: RuntimeSessionContext::default(),
+            reconcile_shared_services: true,
+        },
+    )
+    .expect_err("missing required secret must refuse on held reuse");
+    assert!(
+        error.to_string().contains("DATABASE_URL") || error.to_string().contains("database_url"),
+        "{error}"
+    );
+    assert_eq!(
+        crate::runner::environment::record(&prepared)
+            .expect("record")
+            .generation,
+        baseline_gen,
+        "refused secret check must not advance environment generation"
+    );
+
+    managed.close();
+}
