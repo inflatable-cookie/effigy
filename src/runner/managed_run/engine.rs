@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use effigy_containers::fs_relay::detect::Invocation;
 use effigy_containers::fs_relay::host::FsRelaySession;
 use effigy_core::managed_waits::{
-    EntryPhase, EntryState, EntryWaits, SessionOrder, WaitOn, should_publish,
+    should_publish, EntryPhase, EntryState, EntryWaits, SessionOrder, WaitOn,
 };
 use effigy_kernel::ctx::{OpenReason, StopCause};
 use effigy_kernel::custody::{
@@ -37,7 +37,7 @@ use super::settlement::{self, Binding, ExecGroupEffect};
 use super::wire::{self, ClientFrame, EngineEvent, Payload};
 use crate::runner::error::RunnerError;
 use crate::runner::fs_relay::RelayInvocation;
-use crate::runner::host_process::{HostWaitGraph, attributed_environment_failure};
+use crate::runner::host_process::{attributed_environment_failure, HostWaitGraph};
 use crate::runner::managed_wait::{WaitLedger, WaitPublisher};
 use crate::runner::task_engine::{self, EnvOverride, TaskRun, TaskRunRequest, TaskTarget};
 
@@ -1444,7 +1444,7 @@ fn bounded_plain_tail(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{End, SpawnError, start_failure_end, workload_start_command};
+    use super::{start_failure_end, workload_start_command, End, SpawnError};
     use effigy_kernel::ctx::StopCause;
 
     /// A malformed mailbox must stop a blocked phase, while preserving the

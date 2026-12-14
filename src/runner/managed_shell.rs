@@ -7,6 +7,7 @@ use effigy_containers::session::container_exec_command;
 use effigy_containers::EffectiveContainerPolicy;
 use effigy_core::shell::shell_quote;
 
+#[cfg(test)]
 pub(crate) fn managed_readiness_probe_urls(
     policy: Option<&EffectiveContainerPolicy>,
 ) -> Vec<String> {

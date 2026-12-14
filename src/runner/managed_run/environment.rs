@@ -464,6 +464,7 @@ impl RouteHealth {
         self.poll_with_clock(Instant::now, liveness)
     }
 
+    #[cfg(test)]
     pub(in crate::runner) fn poll_at(
         &mut self,
         now: Instant,
@@ -769,6 +770,7 @@ fn format_workload_exit_failure(url: &str, detail: &str, last: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn default_route_probe(
     route: &RouteCheck,
     private: Option<SocketAddr>,
@@ -1805,9 +1807,9 @@ mod tests {
     fn managed_readiness_reaches_a_verified_selected_private_gateway() {
         use crate::runner::gateway_client::{
             desired::DesiredRoute,
-            paths::{PRIVATE_STATE_ROOT_ENV, private_paths},
+            paths::{private_paths, PRIVATE_STATE_ROOT_ENV},
             register_routes_sync,
-            tests::{RunningHost, gateway_state},
+            tests::{gateway_state, RunningHost},
         };
         let root = gateway_state("mr");
         let paths = private_paths(root.path());
@@ -1896,8 +1898,8 @@ mod tests {
     #[test]
     fn cold_build_past_default_budget_succeeds_once_listener_opens() {
         use std::sync::{
-            Arc,
             atomic::{AtomicBool, Ordering},
+            Arc,
         };
         let ready = Arc::new(AtomicBool::new(false));
         let probe_ready = ready.clone();
@@ -2016,8 +2018,8 @@ mod tests {
     #[test]
     fn unhealthy_route_after_listener_opens_fails_at_budget() {
         use std::sync::{
-            Arc,
             atomic::{AtomicBool, Ordering},
+            Arc,
         };
         let opened = Arc::new(AtomicBool::new(false));
         let probe_opened = opened.clone();
@@ -2134,8 +2136,8 @@ mod tests {
     #[test]
     fn flapping_listener_keeps_readiness_clock_after_opening() {
         use std::sync::{
-            Arc,
             atomic::{AtomicBool, Ordering},
+            Arc,
         };
         let unhealthy = Arc::new(AtomicBool::new(true));
         let probe_unhealthy = unhealthy.clone();
@@ -2188,9 +2190,9 @@ mod tests {
     fn gateway_registered_502_backend_closing_synthetic_head_fails_at_budget() {
         use crate::runner::gateway_client::{
             desired::DesiredRoute,
-            paths::{PRIVATE_STATE_ROOT_ENV, private_paths},
+            paths::{private_paths, PRIVATE_STATE_ROOT_ENV},
             register_routes_sync,
-            tests::{RunningHost, gateway_state},
+            tests::{gateway_state, RunningHost},
         };
         use std::io::{Read, Write};
 
@@ -2334,8 +2336,8 @@ mod tests {
     #[test]
     fn owning_workload_exiting_zero_fails_fast_while_oneshot_sibling_is_preserved() {
         use std::sync::{
-            Arc,
             atomic::{AtomicBool, Ordering},
+            Arc,
         };
         let start = Instant::now();
 
@@ -2431,8 +2433,8 @@ mod tests {
     #[test]
     fn unmatched_root_domain_cold_build_succeeds_with_quiet_siblings_and_caps_stalled_route() {
         use std::sync::{
-            Arc,
             atomic::{AtomicBool, Ordering},
+            Arc,
         };
         let start = Instant::now();
 
@@ -2766,8 +2768,8 @@ mod tests {
     #[test]
     fn late_ready_after_deadline_fails_closed() {
         use std::sync::{
-            Arc, Mutex,
             atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
         };
 
         // 1. Explicit 60s hard deadline: 502 at 59s, flips to Ready at 61s, polled at 64s.

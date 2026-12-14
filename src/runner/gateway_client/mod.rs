@@ -26,14 +26,14 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(crate) use barge_gateway::RouteEntry;
-use barge_gateway::{Client, Config, Election, Owner, Paths, Route, Status, elect};
+use barge_gateway::{elect, Client, Config, Election, Owner, Paths, Route, Status};
 
 use self::desired::{
-    AliasBind, DesiredRoute, TARGET_PROBE_TIMEOUT, checkout_is_gone, dead_claim,
-    edit_desired_routes, load_desired_routes, lookup_route, withdraw_desired_routes,
+    checkout_is_gone, dead_claim, edit_desired_routes, load_desired_routes, lookup_route,
+    withdraw_desired_routes, AliasBind, DesiredRoute, TARGET_PROBE_TIMEOUT,
 };
 use self::paths::{
-    PRIVATE_STATE_ROOT_ENV, active_paths, selected_private_root, validate_control_socket,
+    active_paths, selected_private_root, validate_control_socket, PRIVATE_STATE_ROOT_ENV,
 };
 
 /// Effigy's route owner tool, the identity a Barge host reports for routes

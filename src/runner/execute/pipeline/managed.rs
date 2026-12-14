@@ -1,14 +1,14 @@
 use super::super::super::container_command::support::validate_running_container_runtime_match;
 use super::super::super::gateway_command::gateway_up_for_managed_task;
 use super::super::super::managed_shell::{
-    InlineManagedExecRequest, render_inline_compose_command, render_inline_managed_exec_command,
-    render_inline_managed_shell_command,
+    render_inline_compose_command, render_inline_managed_exec_command,
+    render_inline_managed_shell_command, InlineManagedExecRequest,
 };
 use super::super::super::runtime_session_context::current_runtime_session_context;
 use super::super::super::workspace_command::run_workspace_with_repo_root_and_cleanup_override;
 use super::super::binding::{
-    ContainerExecutionBinding, InlineWorkspaceCapabilitySurface, ensure_inline_workspace_supported,
-    resolve_execution_binding_resolution,
+    ensure_inline_workspace_supported, resolve_execution_binding_resolution,
+    ContainerExecutionBinding, InlineWorkspaceCapabilitySurface,
 };
 use super::super::planning::ExecutionPreflight;
 use crate::runner::error::RunnerError;
@@ -19,20 +19,20 @@ use crate::runner::managed_run::{
     ManagedTab, OwnedRun, RouteCheck, TabSource, WorkloadSpec,
 };
 use crate::runner::task_engine::{
-    RunKey, TaskRun, TaskRunRequest, TaskTarget, resolve_lock_wait_ms,
+    resolve_lock_wait_ms, RunKey, TaskRun, TaskRunRequest, TaskTarget,
 };
-use effigy_containers::EffectiveContainerPolicy;
 use effigy_containers::compose::compose_args;
 use effigy_containers::session::{
-    ManagedExecRequest, managed_exec_command, managed_shell_command,
-    resolve_effigy_invocation_prefix,
+    managed_exec_command, managed_shell_command, resolve_effigy_invocation_prefix,
+    ManagedExecRequest,
 };
+use effigy_containers::EffectiveContainerPolicy;
 use effigy_env::secret::SecretString;
-use effigy_managed::ManagedProcessRole;
 use effigy_managed::command::resolve_managed_task_plan;
+use effigy_managed::ManagedProcessRole;
 use effigy_managed::{
-    ManagedExecutionMode, ManagedInvocation, managed_execution_mode, parse_managed_invocation,
-    render_managed_plan,
+    managed_execution_mode, parse_managed_invocation, render_managed_plan, ManagedExecutionMode,
+    ManagedInvocation,
 };
 use effigy_manifest::ManifestTaskSecretsMode;
 use effigy_manifest::TaskSelection;
@@ -1952,10 +1952,10 @@ fn default_handoff_managed_shell_run() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ContainerExecutionBinding, HostProcessTab, ManagedProcessRole, TabSource,
         default_handoff_managed_shell_run, managed_dns_route_lines, managed_role_schema_env,
         managed_task_scratch, render_handoff_managed_standard_command, session_tabs,
-        should_open_workspace_shell_for_non_managed_task,
+        should_open_workspace_shell_for_non_managed_task, ContainerExecutionBinding,
+        HostProcessTab, ManagedProcessRole, TabSource,
     };
     use crate::runner::managed_shell::managed_readiness_probe_urls;
     use effigy_containers::HostProcessRestart;
@@ -2081,21 +2081,17 @@ working_dir = "/workspace"
             assert_eq!(workloads.len(), 1);
             let workload = &workloads[0];
             assert!(!workload.command.contains(secret));
-            assert!(
-                !workload
-                    .setup
-                    .as_deref()
-                    .unwrap_or_default()
-                    .contains(secret)
-            );
+            assert!(!workload
+                .setup
+                .as_deref()
+                .unwrap_or_default()
+                .contains(secret));
             assert!(workload.env.iter().any(|(key, value)| key == "DATABASE_URL" && matches!(value, crate::runner::task_engine::EnvOverride::Secret(value) if value == secret)));
             if placement != "host" {
-                assert!(
-                    workload
-                        .env
-                        .iter()
-                        .any(|(key, _)| key == crate::runner::managed_secrets::NAMES)
-                );
+                assert!(workload
+                    .env
+                    .iter()
+                    .any(|(key, _)| key == crate::runner::managed_secrets::NAMES));
                 assert!(
                     workload.exec_group.is_some(),
                     "remote process custody must remain registered"
