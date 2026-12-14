@@ -70,8 +70,8 @@ pub(super) fn run_deploy_history(
             if path.extension().and_then(|value| value.to_str()) != Some("json") {
                 continue;
             }
-            match read_optional_json(&path)? {
-                Some(value) => entries.push(DeployHistoryItem {
+            match read_optional_json(&path) {
+                Ok(Some(value)) => entries.push(DeployHistoryItem {
                     path: path_display(&path, repo_root),
                     deployment_id: value
                         .get("deployment_id")
@@ -89,10 +89,12 @@ pub(super) fn run_deploy_history(
                         .unwrap_or("unknown")
                         .to_owned(),
                 }),
-                None => warnings.push(format!(
-                    "ignored unreadable history file {}",
-                    path.display()
-                )),
+                Ok(None) => {
+                    warnings.push(format!("ignored missing history file {}", path.display()))
+                }
+                Err(error) => {
+                    warnings.push(format!("ignored history file {}: {error}", path.display()))
+                }
             }
         }
     }
@@ -131,17 +133,30 @@ fn deploy_status_provider_report(
     // Status observes a live provider, so it may refresh the cached checkout.
     match deploy_execution_inputs(repo_root, env, DeployProviderFetch::Online) {
         Ok((env_config, model, Some(provider_package))) => {
-            let report = run_provider_status(
-                repo_root,
-                env_config.provider.adapter(),
-                &provider_package,
-                deploy_provider_context("status", env, &env_config, &model, &provider_package)?,
-                script_runner,
-            )?;
+            let result =
+                deploy_provider_context("status", env, &env_config, &model, &provider_package)
+                    .and_then(|context| {
+                        run_provider_status(
+                            repo_root,
+                            env_config.provider.adapter(),
+                            &provider_package,
+                            context,
+                            script_runner,
+                        )
+                    })
+                    .and_then(|report| report.map(|report| json_value(&report)).transpose());
+            let mut warnings = provider_package.warnings.clone();
+            let provider_status = match result {
+                Ok(report) => report,
+                Err(error) => {
+                    warnings.push(format!("provider status skipped: {error}"));
+                    None
+                }
+            };
             Ok(DeployStatusProviderObservation {
-                provider_status: report.map(|report| json_value(&report)).transpose()?,
+                provider_status,
                 provider_provenance: Some(provider_package.provenance.clone()),
-                warnings: provider_package.warnings.clone(),
+                warnings,
             })
         }
         Ok((env_config, _model, None)) => Ok(DeployStatusProviderObservation {
@@ -167,7 +182,7 @@ mod tests {
     use effigy_rhai::RhaiSecretPolicy;
     use serde_json::Value;
 
-    use super::{run_deploy_status, DeployScriptRunner};
+    use super::{run_deploy_history, run_deploy_status, DeployScriptRunner};
     use crate::DeployError;
 
     struct NoopScriptRunner;
@@ -224,5 +239,65 @@ mod tests {
             warning.starts_with("provider status skipped: failed to parse "),
             "got: {warning}"
         );
+    }
+    #[test]
+    fn corrupt_history_is_reported_in_json_and_text() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = super::deploy_history_dir(root.path(), "uat");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bad.json"), "{").unwrap();
+        std::fs::write(
+            dir.join("good.json"),
+            r#"{"deployment_id":"good","status":"planned"}"#,
+        )
+        .unwrap();
+        let json: Value =
+            serde_json::from_str(&run_deploy_history(root.path(), "uat", None, true).unwrap())
+                .unwrap();
+        assert_eq!(json["entries"].as_array().unwrap().len(), 1);
+        assert!(json["warnings"][0].as_str().unwrap().contains("bad.json"));
+        let text = run_deploy_history(root.path(), "uat", None, false).unwrap();
+        assert!(text.contains("Warnings (1)"));
+        assert!(text.contains("bad.json"));
+    }
+    struct FailingScriptRunner;
+
+    impl DeployScriptRunner for FailingScriptRunner {
+        fn run_script(
+            &self,
+            _repo_root: &Path,
+            _task_name: &str,
+            _file: &Path,
+            _args: &[String],
+            _policy: RhaiSecretPolicy<'_>,
+        ) -> Result<(), DeployError> {
+            Err(DeployError::task_invocation(
+                "deliberate provider failure".to_owned(),
+            ))
+        }
+    }
+
+    #[test]
+    fn provider_status_failure_is_a_warning() {
+        let root = tempfile::tempdir().unwrap();
+        let provider = root.path().join("provider");
+        std::fs::create_dir(&provider).unwrap();
+        std::fs::write(provider.join("provider.toml"), "[provider]\nschema = \"effigy.deploy-provider.v1\"\nname = \"acme\"\ndisplay_name = \"Acme\"\nversion = \"1.0.0\"\n[capabilities]\nstatus = \"status.rhai\"\n").unwrap();
+        std::fs::write(provider.join("status.rhai"), "").unwrap();
+        std::fs::write(root.path().join("effigy.toml"), "[deploy.providers.acme]\nsource = { type = \"path\", dir = \"provider\" }\n[deploy.uat]\nprovider = \"acme\"\n[deploy.model.app]\nproject_name = \"example\"\n").unwrap();
+        let json: Value = serde_json::from_str(
+            &run_deploy_status(root.path(), "uat", true, &FailingScriptRunner).unwrap(),
+        )
+        .unwrap();
+        assert!(json["provider_provenance"].is_object(), "{json}");
+        assert!(
+            json["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("deliberate provider failure"),
+            "{json}"
+        );
+        let text = run_deploy_status(root.path(), "uat", false, &FailingScriptRunner).unwrap();
+        assert!(text.contains("deliberate provider failure"));
     }
 }

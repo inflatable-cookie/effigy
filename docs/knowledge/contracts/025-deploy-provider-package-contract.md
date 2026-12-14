@@ -252,7 +252,9 @@ design is in Queue's deploy lane (Q-003); see the
 
 `deploy status` runs provider-package `status.rhai` when the deploy environment
 and provider package can be resolved, and includes the returned provider report
-as `provider_status` in `effigy.deploy.status.v1`.
+as `provider_status` in `effigy.deploy.status.v1`. Provider resolution or
+status failures are warnings, as are unreadable or corrupt deploy history files;
+both JSON and text reports show those warnings.
 
 ## Safety Rules
 

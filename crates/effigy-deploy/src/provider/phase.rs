@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -184,6 +185,7 @@ impl Drop for ProviderPhaseWorkspace {
 /// `<millis>-<phase>` directories, never anything else under the provider root.
 const PROVIDER_PHASE_RETENTION: std::time::Duration = std::time::Duration::from_secs(3600);
 const PROVIDER_PHASE_SWEEP_LIMIT: usize = 32;
+static WORKSPACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn provider_phase_workspace(
     repo_root: &Path,
@@ -198,8 +200,15 @@ fn provider_phase_workspace(
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
-    let path = provider_dir.join(format!("{millis}-{phase}"));
-    std::fs::create_dir_all(&path).map_err(|error| {
+    std::fs::create_dir_all(&provider_dir).map_err(|error| {
+        DeployError::task_invocation(format!("failed to create provider directory: {error}"))
+    })?;
+    let path = provider_dir.join(format!(
+        "{millis}-{}-{}-{phase}",
+        std::process::id(),
+        WORKSPACE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&path).map_err(|error| {
         DeployError::task_invocation(format!(
             "failed to create deploy provider `{provider_name}` {phase} workspace {}: {error}",
             path.display()
@@ -242,7 +251,23 @@ fn sweep_stale_provider_phases(provider_dir: &Path) {
 
 fn is_provider_phase_workspace_name(name: &str) -> bool {
     match name.split_once('-') {
-        Some((millis, phase)) => {
+        Some((millis, suffix)) => {
+            let phase = if let Some((pid, rest)) = suffix.split_once('-') {
+                if let Some((sequence, phase)) = rest.split_once('-') {
+                    if pid.is_empty()
+                        || sequence.is_empty()
+                        || !pid.bytes().all(|b| b.is_ascii_digit())
+                        || !sequence.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return false;
+                    }
+                    phase
+                } else {
+                    return false;
+                }
+            } else {
+                suffix
+            };
             !millis.is_empty()
                 && millis.bytes().all(|byte| byte.is_ascii_digit())
                 && matches!(
@@ -308,10 +333,23 @@ mod tests {
     use super::{is_provider_phase_workspace_name, PROVIDER_PHASE_SWEEP_LIMIT};
 
     #[test]
+    fn simultaneous_workspaces_are_distinct() {
+        let root = tempfile::tempdir().unwrap();
+        let first = super::provider_phase_workspace(root.path(), "provider", "status").unwrap();
+        let second = super::provider_phase_workspace(root.path(), "provider", "status").unwrap();
+        assert_ne!(first.path, second.path);
+        drop(first);
+        assert!(second.path.is_dir());
+    }
+
+    #[test]
     fn the_sweep_only_removes_effigys_own_phase_workspaces() {
         assert!(is_provider_phase_workspace_name("1700000000000-export"));
         assert!(is_provider_phase_workspace_name("1-preflight"));
         assert!(is_provider_phase_workspace_name("1700000000000-status"));
+        assert!(is_provider_phase_workspace_name(
+            "1700000000000-123-4-status"
+        ));
         // An operator's own directory, a phase name Effigy never writes, and a
         // non-numeric prefix all stay untouched.
         assert!(!is_provider_phase_workspace_name("notes"));

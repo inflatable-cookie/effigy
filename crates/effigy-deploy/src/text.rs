@@ -44,6 +44,7 @@ pub(super) fn render_deploy_status_text(report: &DeployStatusReport) -> String {
     if let Some(provider) = &report.provider_provenance {
         text.push_str(&format!("\nprovider: {}", provider.describe()));
     }
+    append_warnings(&mut text, &report.warnings);
     text
 }
 
@@ -59,7 +60,18 @@ pub(super) fn render_deploy_history_text(report: &DeployHistoryReport) -> String
             entry.deployment_id, entry.status, entry.path
         )
     }));
-    lines.join("\n")
+    let mut text = lines.join("\n");
+    append_warnings(&mut text, &report.warnings);
+    text
+}
+
+fn append_warnings(text: &mut String, warnings: &[String]) {
+    if !warnings.is_empty() {
+        text.push_str(&format!("\n\nWarnings ({})", warnings.len()));
+        for warning in warnings {
+            text.push_str(&format!("\n- {warning}"));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -102,12 +114,12 @@ mod tests {
             latest: None,
             provider_status: None,
             provider_provenance: None,
-            warnings: Vec::new(),
+            warnings: vec!["provider failed".to_owned()],
         };
 
         assert_eq!(
             render_deploy_status_text(&report),
-            "[deploy] status production\nactive: present\nlatest: missing"
+            "[deploy] status production\nactive: present\nlatest: missing\n\nWarnings (1)\n- provider failed"
         );
     }
 }

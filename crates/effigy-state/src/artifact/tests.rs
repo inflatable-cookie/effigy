@@ -553,3 +553,61 @@ fn oci_failure_keeps_the_class_a_caller_decides_on() {
         .to_string()
         .starts_with("failed to pull OCI artifact `ghcr.io/acme/private:latest`: dial tcp"));
 }
+
+#[test]
+fn restaging_removes_obsolete_files_and_rejects_links() {
+    let repo = temp_dir();
+    let source_dir = repo.join("input");
+    fs::create_dir(&source_dir).unwrap();
+    fs::write(source_dir.join("old"), b"old").unwrap();
+    let request = LocalArtifactStagingRequest::new(
+        super::LocalArtifactRef::new("input".into()),
+        repo.clone(),
+        default_local_artifact_root(&repo),
+    );
+    let first = stage_local_artifact(&request).unwrap();
+    fs::rename(source_dir.join("old"), source_dir.join("new")).unwrap();
+    let second = stage_local_artifact(&request).unwrap();
+    assert_eq!(first.staged_root(), second.staged_root());
+    assert!(!second.staged_root().join("old").exists());
+    assert!(second.staged_root().join("new").exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&source_dir, source_dir.join("cycle")).unwrap();
+        assert!(stage_local_artifact(&request)
+            .unwrap_err()
+            .to_string()
+            .contains("symlink"));
+    }
+}
+
+#[test]
+fn oci_names_are_distinct_and_flags_are_rejected() {
+    assert!(OciArtifactRef::parse("-malicious").is_err());
+    assert_ne!(
+        super::util::safe_oci_pull_dir_name("ghcr.io/a/b:1"),
+        super::util::safe_oci_pull_dir_name("ghcr.io/a-b:1")
+    );
+}
+
+#[test]
+fn oci_restaging_removes_obsolete_files() {
+    let repo = temp_dir();
+    let pull = repo.join("pull");
+    fs::create_dir(&pull).unwrap();
+    fs::write(pull.join("old"), b"old").unwrap();
+    let mut request = OciArtifactStagingRequest::new(
+        OciArtifactRef::parse("example.test/a:1").unwrap(),
+        pull.clone(),
+        repo.join("staged"),
+        vec!["old".into()],
+        ArtifactKind::AppSpecific,
+    );
+    let first = stage_oci_artifact(&request).unwrap();
+    fs::rename(pull.join("old"), pull.join("new")).unwrap();
+    request.primary_files = vec!["new".into()];
+    let second = stage_oci_artifact(&request).unwrap();
+    assert_eq!(first.staged_root(), second.staged_root());
+    assert!(!second.staged_root().join("old").exists());
+    assert!(second.staged_root().join("new").exists());
+}

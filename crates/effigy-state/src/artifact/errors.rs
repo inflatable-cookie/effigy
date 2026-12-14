@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub enum ArtifactRefError {
     Empty,
     MissingOciReference,
+    InvalidOciReference { value: String },
     UnsupportedScheme { value: String },
     AmbiguousOciReference { value: String },
 }
@@ -15,6 +16,7 @@ impl fmt::Display for ArtifactRefError {
         match self {
             Self::Empty => write!(f, "artifact reference is empty"),
             Self::MissingOciReference => write!(f, "OCI artifact reference is missing"),
+            Self::InvalidOciReference { value } => write!(f, "invalid OCI artifact reference `{value}`: cannot start with a hyphen"),
             Self::UnsupportedScheme { value } => {
                 write!(f, "unsupported artifact reference scheme in `{value}`")
             }
@@ -39,6 +41,9 @@ pub enum ArtifactStagingError {
     /// A pulled file path that is absolute, climbs with `..`, or resolves
     /// outside the pull directory.
     UnsafePulledPath {
+        path: PathBuf,
+    },
+    Symlink {
         path: PathBuf,
     },
     NoPrimaryFiles,
@@ -84,6 +89,9 @@ impl fmt::Display for ArtifactStagingError {
                 "pulled artifact path escapes its pull directory: {}",
                 path.display()
             ),
+            Self::Symlink { path } => {
+                write!(f, "artifact source contains a symlink: {}", path.display())
+            }
             Self::NoPrimaryFiles => write!(f, "artifact has no primary files to stage"),
             Self::DigestMismatch { pinned, observed } => write!(
                 f,

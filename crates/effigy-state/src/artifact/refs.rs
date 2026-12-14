@@ -80,6 +80,11 @@ impl OciArtifactRef {
         if reference.is_empty() {
             return Err(ArtifactRefError::MissingOciReference);
         }
+        if reference.starts_with('-') {
+            return Err(ArtifactRefError::InvalidOciReference {
+                value: reference.to_owned(),
+            });
+        }
         if reference.contains("://") {
             return Err(ArtifactRefError::UnsupportedScheme {
                 value: reference.to_owned(),
