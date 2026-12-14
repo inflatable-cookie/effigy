@@ -231,8 +231,10 @@ separate from persisted `CheckoutId`s, so a reboot, a renumbering or a replaced
 Git directory cannot rename a checkout's gates and locks (effigy#337). First
 durable initialization serializes on this local identity gate. Foreground
 admission uses lock files and best-effort gate diagnostics for transient
-exclusion. Task outputs and explicit user-requested exports are outside
-runtime-state accounting.
+exclusion. Lock-free diagnostic readers retry empty or invalid bodies briefly
+to absorb an in-place concurrent rewrite; oversized bodies and read errors
+remain immediate uncertainty. Task outputs and explicit user-requested
+exports are outside runtime-state accounting.
 
 Admission nesting is one advisory environment fact. `EFFIGY_ADMITTED=<admitting
 run id>` is set on everything an admitted heavy run spawns; a heavy invocation

@@ -32,6 +32,8 @@ pub const DIAG_MAX: u64 = 4096;
 pub const FOREGROUND_GATES_MAX: usize = 4;
 const POLL_MIN: Duration = Duration::from_millis(2);
 const POLL_MAX: Duration = Duration::from_millis(25);
+const BODY_READ_ATTEMPTS: usize = 4;
+const BODY_READ_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 /// Every gate wait is bounded (K8): `Until` takes a finite instant, and the
 /// context's own deadline still wins when earlier.
@@ -856,6 +858,38 @@ fn write_body(file: &File, value: &Body) {
         let _ = fs::rewrite(file, &bytes);
     }
 }
+
+#[derive(Debug)]
+enum BodyReadError {
+    Empty,
+    Oversized,
+    Torn,
+    Io(String),
+}
+
+/// Reads a diagnostic body without taking the gate lock. Writers update the
+/// flocked inode in place, so an empty or partial JSON observation can be a
+/// transient view of a concurrent rewrite. Retry only those parse failures;
+/// size violations and I/O errors remain immediate.
+fn read_body(file: &File) -> Result<Body, BodyReadError> {
+    for attempt in 0..BODY_READ_ATTEMPTS {
+        let body = match fs::read_bounded(file, DIAG_MAX) {
+            Ok(Some(bytes)) if bytes.is_empty() => Err(BodyReadError::Empty),
+            Ok(Some(bytes)) => match serde_json::from_slice::<Body>(&bytes) {
+                Ok(body) if body.v == 1 => return Ok(body),
+                _ => Err(BodyReadError::Torn),
+            },
+            Ok(None) => return Err(BodyReadError::Oversized),
+            Err(error) => return Err(BodyReadError::Io(error.to_string())),
+        };
+        if attempt + 1 == BODY_READ_ATTEMPTS {
+            return body;
+        }
+        std::thread::sleep(BODY_READ_RETRY_DELAY);
+    }
+    unreachable!("the retry loop always returns on its final attempt")
+}
+
 fn current_body(run: Option<String>) -> Body {
     let pid = std::process::id();
     let start = ident::process_identity(pid)
@@ -883,26 +917,25 @@ fn current_body(run: Option<String>) -> Body {
 /// checkout its dead owner named. Evidence only, never authority — nothing
 /// here can be signalled or admitted.
 pub(crate) fn foreground_diag(file: &File) -> Option<ForegroundDiag> {
-    let bytes = fs::read_bounded(file, DIAG_MAX).ok()??;
-    let body = serde_json::from_slice::<Body>(&bytes).ok()?;
-    (body.v == 1).then_some(body.foreground).flatten()
+    read_body(file).ok()?.foreground
 }
 
 /// Reads the diagnostic body. Torn, missing or mismatched: `Unknown`.
 fn holder(file: &File) -> Observed<HolderDiag> {
-    let bytes = match fs::read_bounded(file, DIAG_MAX) {
-        Ok(Some(bytes)) if !bytes.is_empty() => bytes,
-        Ok(Some(_)) => {
+    let body = match read_body(file) {
+        Ok(body) => body,
+        Err(BodyReadError::Empty) => {
             return Observed::Unknown(UnknownReason::Unparsable("empty gate body".into()))
         }
-        Ok(None) => {
+        Err(BodyReadError::Oversized) => {
             return Observed::Unknown(UnknownReason::Unparsable("oversized gate body".into()))
         }
-        Err(error) => return Observed::Unknown(UnknownReason::Inconsistent(error.to_string())),
-    };
-    let body = match serde_json::from_slice::<Body>(&bytes) {
-        Ok(body) if body.v == 1 => body,
-        _ => return Observed::Unknown(UnknownReason::Unparsable("torn gate body".into())),
+        Err(BodyReadError::Torn) => {
+            return Observed::Unknown(UnknownReason::Unparsable("torn gate body".into()))
+        }
+        Err(BodyReadError::Io(error)) => {
+            return Observed::Unknown(UnknownReason::Inconsistent(error))
+        }
     };
     let state = match ident::process_identity(body.pid) {
         Observed::Verified(identity, _)
@@ -938,6 +971,38 @@ fn holder(file: &File) -> Observed<HolderDiag> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id::{CheckoutId, CheckoutKind, Surface, TaskId};
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    fn gate_file(bytes: &[u8]) -> (tempfile::TempDir, File) {
+        let dir = tempfile::tempdir().expect("fresh gate fixture");
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.path().join("gate"))
+            .expect("create gate file");
+        file.write_all(bytes).expect("write gate fixture");
+        (dir, file)
+    }
+
+    fn foreground_body(argv0: &str) -> Body {
+        let checkout = CheckoutId::new(CheckoutKind::EphemeralClone, [7; 16]);
+        let task = TaskId::new(checkout, "", Surface::Published, "task", None).unwrap();
+        Body {
+            foreground: Some(ForegroundDiag {
+                root: true,
+                owner: task.resource(),
+                gate: task.resource(),
+                task,
+            }),
+            argv0: Some(argv0.to_owned()),
+            ..current_body(None)
+        }
+    }
 
     /// A body stays inside the bound whatever the holder's `argv0` looks like
     /// (effigy#977): the descriptive parts yield, the identity stays, and the
@@ -968,5 +1033,57 @@ mod tests {
         let bytes = bounded_body(&small).expect("fits");
         let parsed: Body = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed.argv0.as_deref(), Some("effigy"));
+    }
+
+    #[test]
+    fn invalid_gate_bodies_keep_their_existing_diagnostics() {
+        let oversized = vec![b'x'; DIAG_MAX as usize + 1];
+        for (bytes, expected) in [
+            (&b""[..], "empty gate body"),
+            (&b"{"[..], "torn gate body"),
+            (oversized.as_slice(), "oversized gate body"),
+        ] {
+            let (_dir, file) = gate_file(bytes);
+            assert!(matches!(
+                holder(&file),
+                Observed::Unknown(UnknownReason::Unparsable(reason)) if reason == expected
+            ));
+            assert_eq!(foreground_diag(&file), None);
+        }
+    }
+
+    #[test]
+    fn diagnostic_readers_tolerate_concurrent_gate_body_rewrites() {
+        let short = foreground_body("effigy");
+        let long = foreground_body(&"x".repeat(2048));
+        let short_bytes = bounded_body(&short).expect("short body fits");
+        let long_bytes = bounded_body(&long).expect("long body fits");
+        assert!(long_bytes.len() > short_bytes.len());
+        let (_dir, file) = gate_file(&short_bytes);
+        let file = Arc::new(file);
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+
+        let writer_file = Arc::clone(&file);
+        let writer_done = Arc::clone(&done);
+        let writer_start = Arc::clone(&start);
+        let writer = std::thread::spawn(move || {
+            writer_start.wait();
+            for index in 0..2_000 {
+                write_body(&writer_file, if index % 2 == 0 { &long } else { &short });
+                std::thread::yield_now();
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        start.wait();
+        let mut reads = 0;
+        while !done.load(Ordering::Acquire) {
+            assert!(matches!(holder(&file), Observed::Verified(..)));
+            assert!(foreground_diag(&file).is_some());
+            reads += 1;
+        }
+        writer.join().expect("rewrite thread completes");
+        assert!(reads > 0, "reader did not overlap the rewrite thread");
     }
 }
