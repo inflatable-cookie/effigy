@@ -1744,6 +1744,12 @@ mod capture_deadline_tests {
     /// the shell records its background writer's PID, parks on it, and the
     /// writer would leak the marker after a real 2s if the tree outlived the
     /// deadline. Returns (record path, marker path, script).
+    ///
+    /// The park must *complete* for the write to run (`&&`), because
+    /// termination reaches a tree one member at a time: signalling the park's
+    /// `sleep` while the parking shell is still live makes a `;` run the write
+    /// in the window before the shell itself is signalled. That window is not a
+    /// survivor; only a park that ran its full 2s against the deadline is.
     #[cfg(unix)]
     fn health_workload_fixture(
         root: &std::path::Path,
@@ -1751,7 +1757,7 @@ mod capture_deadline_tests {
         let record = root.join("health-child-pid");
         let marker = root.join("leaked-health-child");
         let script = format!(
-            "(/bin/sleep 2; printf leaked > '{}') & printf %s $! > '{}'; wait",
+            "(/bin/sleep 2 && printf leaked > '{}') & printf %s $! > '{}'; wait",
             marker.display(),
             record.display()
         );

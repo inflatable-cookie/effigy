@@ -1074,22 +1074,204 @@ fn wait_for_recorded_generation_exit(
     deadline: Duration,
     label: &str,
 ) {
+    wait_for_generation_exit(
+        pid,
+        identity,
+        effigy_process::process_start_identity,
+        effigy_process::process_is_running,
+        deadline,
+        label,
+    );
+}
+
+/// The wait itself, with both observations supplied so the transient-read path
+/// is provable without making a real host refuse `ps`.
+///
+/// Closure is a readable different generation or confirmed PID absence. An
+/// unreadable start identity is neither: `ps` can refuse on a loaded host, and
+/// a refusal says nothing about the process it could not read, so the wait
+/// keeps polling while the PID is live instead of ending the proof.
+#[cfg(unix)]
+fn wait_for_generation_exit(
+    pid: u32,
+    identity: Option<&str>,
+    read_identity: impl Fn(u32) -> Option<String>,
+    pid_is_running: impl Fn(u32) -> bool,
+    deadline: Duration,
+    label: &str,
+) {
     let started = Instant::now();
-    while let Some(identity) = identity {
-        if !effigy_process::process_start_identity_matches(pid, identity) {
+    // A generation the caller could not sample is adopted from the first
+    // readable round, so an unreadable first sample is not closure either.
+    let mut recorded = identity.map(str::to_owned);
+    loop {
+        if let Some(observed) = read_identity(pid) {
+            match recorded.as_deref() {
+                // A different generation owns the PID: the recorded one is gone.
+                Some(recorded) if observed != recorded => return,
+                Some(_) => {}
+                None => recorded = Some(observed),
+            }
+        } else if !pid_is_running(pid) {
             return;
         }
         if started.elapsed() >= deadline {
+            // The PID is this fixture's own record, so the owned stop runs even
+            // when the identity read never succeeded.
             if let Ok(raw) = i32::try_from(pid) {
                 let _ = nix::sys::signal::kill(
                     nix::unistd::Pid::from_raw(raw),
                     nix::sys::signal::Signal::SIGKILL,
                 );
             }
-            panic!("{label} PID {pid} generation {identity} survived {deadline:?}");
+            match recorded.as_deref() {
+                Some(recorded) => {
+                    panic!("{label} PID {pid} generation {recorded} survived {deadline:?}")
+                }
+                None => panic!("{label} PID {pid} survived {deadline:?}"),
+            }
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A refused identity read says nothing about the process it could not read, so
+/// the wait must poll through it while the PID is live and end only on a
+/// confirmed closure.
+#[cfg(unix)]
+#[test]
+fn generation_wait_polls_through_an_unreadable_live_generation() {
+    let rounds = std::cell::Cell::new(0_u32);
+    // Round 1 readable and matching, round 2 refused while live, round 3
+    // readable again, round 4 refused with the PID finally absent.
+    wait_for_generation_exit(
+        42_424,
+        Some("generation-a"),
+        |_| {
+            rounds.set(rounds.get() + 1);
+            match rounds.get() {
+                1 | 3 => Some("generation-a".to_owned()),
+                _ => None,
+            }
+        },
+        |_| rounds.get() < 4,
+        Duration::from_secs(5),
+        "unreadable-generation fixture",
+    );
+    assert_eq!(
+        rounds.get(),
+        4,
+        "a refused identity read must not end the wait while the PID is live"
+    );
+}
+
+/// The two observations that do close the wait: a readable different
+/// generation, and an absent PID.
+#[cfg(unix)]
+#[test]
+fn generation_wait_closes_on_a_different_generation_or_an_absent_pid() {
+    let rounds = std::cell::Cell::new(0_u32);
+    wait_for_generation_exit(
+        42_425,
+        Some("generation-a"),
+        |_| {
+            rounds.set(rounds.get() + 1);
+            Some("generation-b".to_owned())
+        },
+        |_| true,
+        Duration::from_secs(5),
+        "replaced-generation fixture",
+    );
+    assert_eq!(
+        rounds.get(),
+        1,
+        "a readable different generation is closure"
+    );
+
+    let rounds = std::cell::Cell::new(0_u32);
+    wait_for_generation_exit(
+        42_426,
+        Some("generation-a"),
+        |_| {
+            rounds.set(rounds.get() + 1);
+            None
+        },
+        |_| false,
+        Duration::from_secs(5),
+        "absent-pid fixture",
+    );
+    assert_eq!(rounds.get(), 1, "an absent PID is closure");
+}
+
+/// The deep doctor's health workload, as the task `run` string the manifest
+/// carries: the shell records its background writer's PID, parks, then writes
+/// the leaked marker only when the park *completes*. Teardown reaches a tree
+/// one member at a time, so a `;` here would let a park that was signalled
+/// write the marker from the parking shell before that shell is signalled too.
+#[cfg(unix)]
+fn doctor_health_workload_run(
+    park: &str,
+    marker: &std::path::Path,
+    child_record: &std::path::Path,
+) -> String {
+    format!(
+        "sh -lc '({park} && printf leaked > {}) & printf %s $! > {}; wait'",
+        marker.display(),
+        child_record.display()
+    )
+}
+
+/// The leak marker is a survivor oracle, not a stop oracle: the workload writes
+/// it only when its park completes, so a park that a teardown ended (a non-zero
+/// status, which `false` reports as a signalled park does) cannot write it.
+#[cfg(unix)]
+#[test]
+fn doctor_health_workload_writes_its_marker_only_after_a_completed_park() {
+    // A completed park writes the marker: a survivor is what the doctor proof
+    // must catch, so the oracle has to fire for one.
+    let root = temp_execution_workspace("cli-doctor-health-marker-complete");
+    let marker = root.join("leaked-health-child");
+    let child_record = root.join("health-child-pid");
+    let run = doctor_health_workload_run("sleep 0.2", &marker, &child_record);
+    let completed = Command::new("sh")
+        .arg("-c")
+        .arg(&run)
+        .output_owned()
+        .expect("run the health workload to completion");
+    assert!(completed.status.success(), "{completed:?}");
+    assert_eq!(
+        fs::read_to_string(&marker).ok().as_deref(),
+        Some("leaked"),
+        "a completed park must write the marker"
+    );
+    let recorded = fs::read_to_string(&child_record)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+    assert!(
+        recorded.is_some_and(|pid| pid > 0),
+        "the workload must record its writer PID"
+    );
+
+    // A park that was ended writes nothing, even though the parking shell is
+    // still live to run its next command.
+    let root = temp_execution_workspace("cli-doctor-health-marker-unfinished");
+    let marker = root.join("leaked-health-child");
+    let child_record = root.join("health-child-pid");
+    let run = doctor_health_workload_run("false", &marker, &child_record);
+    let unfinished = Command::new("sh")
+        .arg("-c")
+        .arg(&run)
+        .output_owned()
+        .expect("run the interrupted health workload");
+    assert!(unfinished.status.success(), "{unfinished:?}");
+    assert!(
+        child_record.exists(),
+        "the writer must have started and recorded its PID"
+    );
+    assert!(
+        !marker.exists(),
+        "a park that did not complete must not write the marker"
+    );
 }
 
 #[cfg(unix)]
@@ -1100,14 +1282,18 @@ fn cli_deep_doctor_timeout_terminates_health_process_tree() {
     let child_record = root.join("health-child-pid");
     // The background child records its own PID, parks, then writes the leaked
     // marker. The marker is the negative control: a tree that outlived doctor's
-    // budget would write it.
+    // budget would write it. The park must *complete* for the write to run
+    // (`&&`), because teardown reaches a tree one member at a time: signalling
+    // the park's `sleep` while the parking shell is still live makes a `;` run
+    // the write in the window before the shell itself is signalled. That window
+    // is not a survivor, and only a park that ran its full 2s against doctor's
+    // 1s budget is. The committed control
+    // (`doctor_health_workload_writes_its_marker_only_after_a_completed_park`)
+    // pins both sides of that oracle on this same builder.
+    let run = doctor_health_workload_run("sleep 2", &marker, &child_record);
     fs::write(
         root.join("effigy.toml"),
-        format!(
-            "[tasks.health]\nrun = \"sh -lc '(sleep 2; printf leaked > {}) & printf %s $! > {}; wait'\"\n",
-            marker.display(),
-            child_record.display()
-        ),
+        format!("[tasks.health]\nrun = \"{run}\"\n"),
     )
     .expect("write manifest");
 
@@ -1149,12 +1335,13 @@ fn cli_deep_doctor_timeout_terminates_health_process_tree() {
     assert!(rendered.contains("health_task"), "{rendered}");
 
     // Branch on evidence only. A record means the workload really started and
-    // doctor must have stopped it: wait the recorded generation out (with an
+    // doctor must have stopped it: poll the recorded generation out (with an
     // identity-matched force stop as the owned backstop) and require no leak.
-    // The workload parks 2s against the 1s budget, so at doctor's exit the
-    // recorded generation is normally still samplable; if it is already gone,
-    // absence of identity is not proof of closure and only the leak oracle is
-    // claimed. No record is a correct pre-spawn refusal: a never-started child
+    // The workload parks 2s against the 1s budget, so a survivor is still
+    // running at doctor's exit and writes its marker when the park completes.
+    // Only that completed park can write (see the manifest above), so the
+    // marker names a real survivor, never a member signalled after its park
+    // child. No record is a correct pre-spawn refusal: a never-started child
     // proves nothing about tree termination, so no termination claim is made.
     //
     // The record file is created by shell redirection before its content is
@@ -1186,6 +1373,8 @@ fn cli_deep_doctor_timeout_terminates_health_process_tree() {
             Duration::from_secs(60),
             "timed-out health child",
         );
+        // The recorded writer is the only process that can create the marker,
+        // so once its generation is gone no marker can appear behind the wait.
         assert!(!marker.exists(), "timed-out health child survived doctor");
     } else {
         assert!(
