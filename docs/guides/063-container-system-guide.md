@@ -1278,6 +1278,12 @@ started. A Compose teardown can also emit progress events when the backend
 reports which service it is stopping or removing. With `--verbose --json`,
 stdout still carries the command result envelope.
 
+For managed tasks, put `--verbose` before the selector, as in
+`effigy --verbose dev:container --detach`. A detached launch relays startup
+diagnostics to stderr. The run keeps supervisor diagnostics, including
+teardown, in `effigy dev:container logs lifecycle`. With `--headless`, the
+client follows diagnostics until the run settles.
+
 `effigy container down` is intentionally narrow:
 
 - it tears down the compose environment

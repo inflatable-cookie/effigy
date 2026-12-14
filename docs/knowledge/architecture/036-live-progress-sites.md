@@ -255,6 +255,12 @@ alongside the last event, so a published progress line never replaces the wait
 for the rest of the phase. A glyph that only animates is not evidence, and no
 test reads the wall clock.
 
+Managed supervisors restore the client's verbose setting before resolving the
+run. A named activation passes `--verbose` to its own Effigy child. Lifecycle
+phase lines enter the supervisor's merged log and reach client stderr. The
+detached client reports startup timings and the headless client follows them
+through settlement.
+
 | Plane | Fake-clock proof |
 | --- | --- |
 | Cache and volumes (`effigy-runtime`) | `data::progress::tests::cleanup_frames_name_the_volume_count_elapsed_and_last_event` |

@@ -52,6 +52,9 @@ These must work from the backend/runtime itself for Effigy to function:
 - `compose exec` against the selected service
 - published-port reporting good enough for runtime inspection
 - bind-mounted repo workspace visibility inside the execution target
+- Compose `init: true` support for the generated Rust and Bun workspace.
+  The init process forwards the stop signal to its idle child and reaps
+  orphaned processes.
 
 If these fail, Effigy should stop rather than layering more repair logic on
 top.

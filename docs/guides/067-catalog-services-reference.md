@@ -146,6 +146,8 @@ Long-running Rust + Bun workspace container. Used by `[bundle].base =
 "workspace-app"` as the default workspace service and by managed tasks that open
 `role = "shell" service = "workspace"`.
 
+- The idle workspace runs under Compose's init process so it exits on
+  the stop signal without using up the grace period.
 - Image: custom Dockerfile (Rust + Bun base).
 - Parameters:
   - `rust_version` (default `"1.91"`) — Rust base image tag.

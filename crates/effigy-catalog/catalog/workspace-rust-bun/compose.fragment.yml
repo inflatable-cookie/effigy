@@ -10,6 +10,8 @@ services:
         WORKSPACE_UID: "{{ host_uid }}"
         WORKSPACE_GID: "{{ host_gid }}"
         WORKSPACE_MOUNT: "{{ workspace_mount }}"
+    # Give sleep a signal-forwarding PID 1 so TERM ends the idle workspace.
+    init: true
     command: ["sleep", "infinity"]
 {% if working_subdir %}
     working_dir: {{ workspace_mount }}/{{ working_subdir }}

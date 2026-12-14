@@ -387,6 +387,14 @@ impl ManagedContext<'_, '_, '_> {
         &self.selection.catalog.catalog_root
     }
 
+    fn verbose(&self) -> bool {
+        self.preflight
+            .invocation
+            .options
+            .as_ref()
+            .is_some_and(|options| options.verbose)
+    }
+
     fn secrets_required(&self) -> bool {
         matches!(
             self.selection.task.secrets,
@@ -517,8 +525,19 @@ fn start_managed_run(
         resolved_env: &resolved_inherited_env,
     })?;
     match front {
-        Front::Detached => managed_run::detach(started, &addressed),
-        Front::Text => managed_run::attach_text(started, &addressed, text_hosts),
+        Front::Detached => managed_run::detach(
+            started,
+            &addressed,
+            context.verbose(),
+            context.preflight.output_json,
+        ),
+        Front::Text => managed_run::attach_text(
+            started,
+            &addressed,
+            text_hosts,
+            context.verbose(),
+            context.preflight.output_json,
+        ),
         Front::Tui => {
             let ManagedTabs {
                 tabs,
@@ -1267,7 +1286,12 @@ fn environment_plan(
                 Binding::Named {
                     selector: selector.clone(),
                 },
-                managed_environment_up_command(&repo, selector.as_deref(), &executable),
+                managed_environment_up_command(
+                    &repo,
+                    selector.as_deref(),
+                    &executable,
+                    observe_runtime && context.verbose(),
+                ),
             )
         }
     };
@@ -1299,6 +1323,7 @@ fn environment_plan(
     }
     Ok(Some(EnvironmentPlan {
         name: policy.name.clone(),
+        project_name: policy.project_name.clone(),
         repo: repo.clone(),
         binding,
         up,
@@ -1539,8 +1564,13 @@ fn managed_environment_up_command(
     repo: &std::path::Path,
     selector: Option<&str>,
     executable: &str,
+    verbose: bool,
 ) -> String {
-    let mut command = format!("{executable} container");
+    let mut command = executable.to_owned();
+    if verbose {
+        command.push_str(" --verbose");
+    }
+    command.push_str(" container");
     if let Some(selector) = selector {
         command.push(' ');
         command.push_str(&effigy_core::shell::shell_quote(selector));
@@ -1970,6 +2000,19 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::path::PathBuf;
+
+    #[test]
+    fn managed_run_forwards_verbose_to_the_named_environment_up() {
+        let repo = Path::new("/checkout with spaces");
+        assert_eq!(
+            super::managed_environment_up_command(repo, Some("dev"), "'/bin/effigy'", true),
+            "'/bin/effigy' --verbose container 'dev' up --detach --repo '/checkout with spaces'"
+        );
+        assert_eq!(
+            super::managed_environment_up_command(repo, None, "'/bin/effigy'", false),
+            "'/bin/effigy' container up --detach --repo '/checkout with spaces'"
+        );
+    }
 
     #[test]
     fn managed_placements_keep_task_values_out_of_commands_and_public_plans() {

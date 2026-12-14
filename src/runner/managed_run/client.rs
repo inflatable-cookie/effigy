@@ -130,43 +130,68 @@ fn refusal(addressed: &Addressed<'_>, error: RunError) -> RunnerError {
 
 /// The run's own output, followed by byte offset (complete, unlike the
 /// best-effort event pipe).
-pub(in crate::runner) struct OutputFollower {
+struct OutputFollower {
     root: effigy_kernel::root::StateRoot,
     run: RunId,
-    cursors: [Cursor; 2],
+    cursor: Cursor,
+    verbose: bool,
 }
 
 impl OutputFollower {
-    pub(in crate::runner) fn new(root: effigy_kernel::root::StateRoot, run: RunId) -> Self {
+    fn new(root: effigy_kernel::root::StateRoot, run: RunId, verbose: bool) -> Self {
         Self {
             root,
             run,
-            cursors: Default::default(),
+            cursor: Cursor::default(),
+            verbose,
         }
     }
 
-    /// New output since the last read, stdout then stderr.
-    pub(in crate::runner) fn read(&mut self) -> (Vec<u8>, Vec<u8>) {
-        let mut out = (Vec::new(), Vec::new());
-        for (slot, stream) in [Stream::Stdout, Stream::Stderr].into_iter().enumerate() {
-            if let Observed::Verified(read, _) = read_run_log(
+    fn relay(&mut self, text_stream: Option<Stream>, finish: bool) {
+        loop {
+            // Sequence zero keeps one merged, redacted lifecycle log under
+            // the stdout key. Route complete phase records back to stderr.
+            let offset = self.cursor.offset;
+            let read = read_run_log(
                 &self.root,
                 self.run,
                 OUTPUT_SEQUENCE,
-                stream,
-                self.cursors[slot].offset,
+                Stream::Stdout,
+                offset,
                 READ_MAX,
-            ) {
-                let output = self.cursors[slot].consume(&read, false);
-                let bytes = render_output(&output).into_bytes();
-                if slot == 0 {
-                    out.0 = bytes;
-                } else {
-                    out.1 = bytes;
+            );
+            let Some(read) = read.verified() else {
+                return;
+            };
+            let mut output = self.cursor.consume(read, false);
+            if self.verbose && text_stream != Some(Stream::Stderr) {
+                let complete = finish && output.caught_up;
+                let lines = self.cursor.lines(&mut output, complete);
+                output.text.clear();
+                for line in lines {
+                    if let Some(stream) = phase_stream(&line, text_stream) {
+                        write_stream(stream, &format!("{line}\n"));
+                    }
                 }
             }
+            if let Some(stream) = text_stream {
+                write_stream(stream, &render_output(&output));
+            }
+            if !finish || output.caught_up || self.cursor.offset <= offset {
+                return;
+            }
         }
-        out
+    }
+}
+
+fn phase_stream(line: &str, text_stream: Option<Stream>) -> Option<Stream> {
+    if line.starts_with('{')
+        && serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|value| value["kind"] == "container_phase")
+    {
+        Some(Stream::Stderr)
+    } else {
+        text_stream
     }
 }
 
@@ -175,6 +200,7 @@ impl OutputFollower {
 /// Lines are emitted whole; a final relay flushes what is left.
 struct TextFollower {
     output: OutputFollower,
+    text_stream: Stream,
     root: effigy_kernel::root::StateRoot,
     run: RunId,
     workloads: Vec<FollowedWorkload>,
@@ -248,9 +274,12 @@ impl TextFollower {
         run: RunId,
         hosts: Vec<HostProcessTab>,
         repo: &std::path::Path,
+        verbose: bool,
+        text_stream: Stream,
     ) -> Self {
         Self {
-            output: OutputFollower::new(root.clone(), run),
+            output: OutputFollower::new(root.clone(), run, verbose),
+            text_stream,
             root,
             run,
             workloads: Vec::new(),
@@ -282,18 +311,14 @@ impl TextFollower {
             lines.push_str(&line);
             lines.push('\n');
         }
-        if !lines.is_empty() {
-            let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(lines.as_bytes());
-            let _ = stdout.flush();
-        }
+        write_stream(self.text_stream, &lines);
     }
 
     fn relay(&mut self, finish: bool) {
         if let Some(waits) = self.wait_ledger.read_all() {
             self.relay_waits(waits);
         }
-        relay(&mut self.output);
+        self.output.relay(Some(self.text_stream), finish);
         let mut host_lines = String::new();
         for host in &mut self.hosts {
             let name = host.tab.name.clone();
@@ -305,11 +330,7 @@ impl TextFollower {
                 host_lines.push_str(&format!("[{name}] {line}\n"));
             }
         }
-        if !host_lines.is_empty() {
-            let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(host_lines.as_bytes());
-            let _ = stdout.flush();
-        }
+        write_stream(self.text_stream, &host_lines);
         // A restart is a new effect: its output follows under the same name.
         if let Observed::Verified(effects, _) = task_engine::run_effects(&self.root, self.run) {
             for view in control::processes(&effects, false) {
@@ -345,16 +366,8 @@ impl TextFollower {
                 ));
             }
         }
-        if !rendered[0].is_empty() {
-            let mut stdout = std::io::stdout().lock();
-            let _ = stdout.write_all(rendered[0].as_bytes());
-            let _ = stdout.flush();
-        }
-        if !rendered[1].is_empty() {
-            let mut stderr = std::io::stderr().lock();
-            let _ = stderr.write_all(rendered[1].as_bytes());
-            let _ = stderr.flush();
-        }
+        write_stream(self.text_stream, &rendered[0]);
+        write_stream(Stream::Stderr, &rendered[1]);
     }
 }
 
@@ -416,6 +429,8 @@ pub(in crate::runner) fn attach_text(
     started: Started,
     addressed: &Addressed<'_>,
     hosts: Vec<HostProcessTab>,
+    verbose: bool,
+    output_json: bool,
 ) -> Result<Option<String>, RunnerError> {
     task_engine::install_client_router()?;
     let Started {
@@ -423,15 +438,24 @@ pub(in crate::runner) fn attach_text(
         run,
         root,
     } = started;
-    let _ = writeln!(
-        std::io::stdout(),
-        "[managed] `{}` (profile `{}`): run {run}; stop with `{}`, or interrupt this client",
-        addressed.task,
-        addressed.profile,
-        stop_command(addressed)
+    let text_stream = text_stream(output_json);
+    write_stream(
+        text_stream,
+        &format!(
+            "[managed] `{}` (profile `{}`): run {run}; stop with `{}`, or interrupt this client\n",
+            addressed.task,
+            addressed.profile,
+            stop_command(addressed)
+        ),
     );
-    flush();
-    let mut output = TextFollower::new(root, run, hosts, &addressed.target.root);
+    let mut output = TextFollower::new(
+        root,
+        run,
+        hosts,
+        &addressed.target.root,
+        verbose,
+        text_stream,
+    );
     let mut stop = StopSender::new();
     let closed = loop {
         if !task_engine::routed_signals().is_empty() {
@@ -470,6 +494,8 @@ pub(in crate::runner) fn attach_text(
 pub(in crate::runner) fn detach(
     started: Started,
     addressed: &Addressed<'_>,
+    verbose: bool,
+    output_json: bool,
 ) -> Result<Option<String>, RunnerError> {
     task_engine::install_client_router()?;
     let Started {
@@ -477,7 +503,8 @@ pub(in crate::runner) fn detach(
         run,
         root,
     } = started;
-    let mut output = OutputFollower::new(root, run);
+    let mut output = OutputFollower::new(root, run, verbose);
+    let text_stream = text_stream(output_json);
     let mut stop = StopSender::new();
     loop {
         if !task_engine::routed_signals().is_empty() {
@@ -489,12 +516,12 @@ pub(in crate::runner) fn detach(
             Ok(Some(Event::Engine(bytes))) => {
                 if let Some(EngineEvent::Outcome { error, code }) = wire::decode(&bytes) {
                     wait_closed(&mut client);
-                    relay(&mut output);
+                    output.relay(Some(text_stream), true);
                     return finish(addressed, Closed { error, code });
                 }
             }
             Ok(Some(Event::Closed { .. })) => {
-                relay(&mut output);
+                output.relay(Some(text_stream), true);
                 return finish(
                     addressed,
                     Closed {
@@ -505,7 +532,7 @@ pub(in crate::runner) fn detach(
             }
             Ok(_) => {}
             Err(lost) => {
-                relay(&mut output);
+                output.relay(Some(text_stream), true);
                 return finish(addressed, supervisor_lost(run, addressed, &lost));
             }
         }
@@ -520,6 +547,9 @@ pub(in crate::runner) fn detach(
         ))
     })?;
     let status = control::status_view(addressed);
+    if verbose {
+        output.relay(None, true);
+    }
     let mut lines = vec![format!(
         "managed task `{}` (profile `{}`) is running detached: run {run}",
         addressed.task, addressed.profile
@@ -565,22 +595,27 @@ fn wait_closed(client: &mut SupervisorClient) {
     }
 }
 
-fn relay(output: &mut OutputFollower) {
-    let (out, err) = output.read();
-    if !out.is_empty() {
-        let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(&out);
-        let _ = stdout.flush();
-    }
-    if !err.is_empty() {
-        let mut stderr = std::io::stderr().lock();
-        let _ = stderr.write_all(&err);
-        let _ = stderr.flush();
+fn text_stream(output_json: bool) -> Stream {
+    if output_json {
+        Stream::Stderr
+    } else {
+        Stream::Stdout
     }
 }
 
-fn flush() {
-    let _ = std::io::stdout().flush();
+fn write_stream(stream: Stream, text: &str) {
+    fn write(mut output: impl Write, text: &str) {
+        let _ = output.write_all(text.as_bytes());
+        let _ = output.flush();
+    }
+
+    if text.is_empty() {
+        return;
+    }
+    match stream {
+        Stream::Stdout => write(std::io::stdout().lock(), text),
+        Stream::Stderr => write(std::io::stderr().lock(), text),
+    }
 }
 
 /// The supervisor's pipe closed without its outcome: it died. Its sentinel
@@ -650,6 +685,20 @@ mod tests {
             truncated: false,
         }
     }
+
+    #[test]
+    fn phase_records_go_to_stderr_in_both_front_ends() {
+        let phase = r#"{"kind":"container_phase","phase":"compose_up","event":"finished"}"#;
+        for text_stream in [None, Some(Stream::Stdout)] {
+            assert_eq!(phase_stream(phase, text_stream), Some(Stream::Stderr));
+            assert_eq!(
+                phase_stream(r#"{"kind":"other"}"#, text_stream),
+                text_stream
+            );
+            assert_eq!(phase_stream("[environment] up", text_stream), text_stream);
+        }
+    }
+
     #[test]
     fn text_adapters_preserve_prefixes_and_diagnostics() {
         let mut lines = Cursor::default();
