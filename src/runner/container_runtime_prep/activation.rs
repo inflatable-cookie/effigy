@@ -51,6 +51,23 @@ pub(in crate::runner) struct ActivationRequest<'a> {
     pub(in crate::runner) reconcile_shared_services: bool,
 }
 
+pub(in crate::runner) fn environment_is_held_active(policy: &EffectiveContainerPolicy) -> bool {
+    let Some(record) = crate::runner::environment::record(policy) else {
+        return false;
+    };
+    if record.state != effigy_containers::environment::EnvState::Active {
+        return false;
+    }
+    matches!(
+        record.holders,
+        effigy_kernel::observe::Observed::Verified(ref holders, _)
+            if holders.iter().any(|holder| matches!(
+                holder.liveness,
+                effigy_kernel::observe::Observed::Verified(effigy_kernel::run::Liveness::Live, _)
+            ))
+    )
+}
+
 pub(in crate::runner) fn ensure_container_runtime_prepared(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
@@ -58,6 +75,7 @@ pub(in crate::runner) fn ensure_container_runtime_prepared(
     container_name: Option<&str>,
     repo_override: Option<PathBuf>,
     start: StartPolicy<'_>,
+    render_reused: bool,
 ) -> Result<bool, RunnerError> {
     validate_policy_runtime(repo_root, policy)?;
     if route == RuntimeActivationRoute::Exec {
@@ -93,13 +111,21 @@ pub(in crate::runner) fn ensure_container_runtime_prepared(
     // A stack this command just brought up has already been applied and
     // attached to these runs by that bring-up: the proof is the attachment,
     // not the start, because an interrupted bring-up attaches nothing.
-    let attached_by_bring_up = crate::runner::environment::runs_attached(policy, start.holders);
+    // Likewise, when an active held stack (such as `dev:container`) is already
+    // running with the exact same desired render, a non-bring-up route must not
+    // open a reconcile run or republish the guest context and advance
+    // `environment.generation` under live guest panes.
+    let skip_held_reconcile = crate::runner::environment::runs_attached(policy, start.holders)
+        || (system_was_running
+            && !route.brings_up_environment()
+            && render_reused
+            && environment_is_held_active(policy));
     prepare_container_exec_runtime(
         repo_root,
         policy,
         container_name.or(Some(policy.name.as_str())),
         start,
-        attached_by_bring_up,
+        skip_held_reconcile,
     )?;
     Ok(system_was_running)
 }
@@ -155,10 +181,13 @@ pub(in crate::runner) fn activate_container_runtime_for_task(
         )?
     };
     let result = (|| {
-        let prepared = if request.route == RuntimeActivationRoute::Exec {
-            effigy_containers::policy::render::prepare_for_exec(policy)?
+        let (prepared, render_reused) = if !request.route.brings_up_environment() {
+            effigy_containers::policy::render::prepare_for_exec_observed(policy)?
         } else {
-            effigy_containers::policy::render::prepare_resolved(policy)?
+            (
+                effigy_containers::policy::render::prepare_resolved(policy)?,
+                false,
+            )
         };
         let policy = &prepared;
         let reconcile_shared_services = request.reconcile_shared_services;
@@ -167,7 +196,17 @@ pub(in crate::runner) fn activate_container_runtime_for_task(
             &plan,
             policy,
             reconcile_shared_services,
-            ensure_container_runtime_prepared,
+            |repo_root, policy, route, container_name, repo_override, start| {
+                ensure_container_runtime_prepared(
+                    repo_root,
+                    policy,
+                    route,
+                    container_name,
+                    repo_override,
+                    start,
+                    render_reused,
+                )
+            },
             crate::runner::workspace_command::ensure_workspace_permissions_ready,
             ensure_runtime_gateway_readiness_stage,
         )

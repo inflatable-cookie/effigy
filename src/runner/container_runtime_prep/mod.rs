@@ -25,29 +25,29 @@ mod prep;
 mod running;
 mod validation;
 
-#[cfg(test)]
-pub(in crate::runner) use activation::activate_routed_container_runtime_with;
 pub(in crate::runner) use activation::{
     activate_container_runtime_for_task, activate_routed_container_runtime,
     build_runtime_activation_plan, reconcile_shared_services_for, ActivationRequest,
     ContainerTaskActivation,
 };
-pub(in crate::runner) use binding::{
-    ensure_primary_service_binding, verify_service_binding, OWNED_EXEC_VERIFICATION_TIMEOUT,
-};
-pub(in crate::runner) use gateway::container_policy_uses_gateway_surface;
-
-#[cfg(test)]
-pub(in crate::runner) use activation::StartPolicy;
 #[cfg(test)]
 use activation::{
     activate_container_runtime_plan_for_task_using, ensure_exec_container_running_with,
     runtime_activation_plan_from_request, runtime_activation_report_for_result,
 };
 #[cfg(test)]
+pub(in crate::runner) use activation::{
+    activate_routed_container_runtime_with, ensure_container_runtime_prepared,
+    environment_is_held_active, StartPolicy,
+};
+pub(in crate::runner) use binding::{
+    ensure_primary_service_binding, verify_service_binding, OWNED_EXEC_VERIFICATION_TIMEOUT,
+};
+#[cfg(test)]
 pub(in crate::runner) use exec_prep::prepare_container_exec_runtime;
 #[cfg(test)]
 use exec_prep::{deliver_applied_runtime_secret_files_with, run_task_apply};
+pub(in crate::runner) use gateway::container_policy_uses_gateway_surface;
 #[cfg(test)]
 use gateway::ensure_runtime_gateway_readiness_stage_using;
 #[cfg(test)]

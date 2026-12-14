@@ -1281,3 +1281,176 @@ fn reused_stack_mount_preparation_does_not_touch_named_volume_host_paths() {
         "host directory beneath a named submount must remain absent"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn non_bringup_routes_reuse_render_and_skip_held_reconcile_on_running_stack() {
+    use effigy_containers::environment::{
+        activate_with, reconcile, BackendKind, BackendReason, BackendSelection, Retention, Session,
+        Up,
+    };
+    use effigy_containers::policy::render;
+    use effigy_kernel::run::{AttachMode, GuestPublicationReceipt};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = crate::contract_test_support::lock_test();
+    let _ambient = crate::contract_test_support::clean_fixture_environment();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonical fixture");
+    let repo = root.join("repo");
+    let bin = root.join("bin");
+    let home = root.join("home/.effigy");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    fs::create_dir_all(&bin).expect("mkdir bin");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::write(
+        repo.join("compose.yml"),
+        "services:\n  app:\n    image: busybox\n",
+    )
+    .expect("write compose");
+    fs::write(
+        repo.join("effigy.toml"),
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nproject_name = \"demo-web\"\nworking_dir = \"/workspace\"\n",
+    )
+    .expect("write manifest");
+    crate::runner::test_support::migrate_declared_compose_files(&repo);
+
+    let docker_log = root.join("docker-calls");
+    let docker = bin.join("docker");
+    let container_id = "a".repeat(64);
+    let stub = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+subcmd=""
+for arg in "$@"; do
+  case "$arg" in
+    up|down|ps|inspect) subcmd="$arg"; break ;;
+  esac
+done
+case "$subcmd" in
+  ps)
+    case " $* " in
+      *' --format '*)
+        printf 'demo-web-app-1\tUp 10 seconds\t\tdemo-web\t{repo}\tapp\tFalse\n'
+        ;;
+    esac
+    ;;
+  inspect)
+    printf '[{{"Id":"{id}","Name":"/demo-web-app-1","State":{{"Status":"running","Running":true,"ExitCode":0}},"Config":{{"Labels":{{"com.docker.compose.project":"demo-web","com.docker.compose.service":"app","com.docker.compose.oneoff":"False","com.docker.compose.project.working_dir":"{repo}","com.effigy.checkout":"{repo}"}}}},"Mounts":[{{"Type":"bind","Source":"{repo}","Destination":"/workspace","RW":true}}],"NetworkSettings":{{"Ports":{{}}}}}}]\n'
+    ;;
+esac
+exit 0
+"#,
+        log = docker_log.display(),
+        repo = repo.display(),
+        id = container_id,
+    );
+    fs::write(&docker, stub).expect("write docker stub");
+    let mut perms = fs::metadata(&docker).expect("metadata").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&docker, perms).expect("chmod docker stub");
+
+    let _env = crate::contract_test_support::EnvGuard::set_many(&[
+        ("PATH", Some(bin.display().to_string())),
+        ("HOME", Some(root.join("home").display().to_string())),
+        (
+            "EFFIGY_TEST_CONTAINERS_HOME",
+            Some(home.display().to_string()),
+        ),
+        ("EFFIGY_COMPOSE_BACKEND", Some("docker".to_owned())),
+    ]);
+
+    let observed = effigy_containers::load_container_policy(&repo, Some("web")).expect("policy");
+    let prepared = render::prepare_resolved(&observed).expect("prepare");
+    let ctx = crate::runner::environment::context(&repo).expect("env context");
+    let env = crate::runner::environment::env_ref(&prepared).expect("env ref");
+    let backend = BackendSelection {
+        kind: BackendKind::DockerEngine,
+        engine: effigy_containers::BackendId::docker_compose(),
+        context: "fixture".into(),
+        reason: BackendReason::ManifestDriver("docker".into()),
+    };
+    let up = Up {
+        render: prepared.render.as_ref().map(|r| &r.closure),
+        project: &prepared.project_name,
+        backend: &backend,
+        retention: Retention::Held,
+        workdir: &repo,
+        primary_service: &prepared.primary_service,
+        compose_files: &prepared.compose_files,
+    };
+    let managed = Session::begin(&ctx, &env, "dev:container").expect("managed session");
+    reconcile(&ctx, &env, up, || Ok(())).expect("reconcile");
+    activate_with(
+        &ctx,
+        &env,
+        &[(
+            managed.id(),
+            AttachMode::Exclusive {
+                stop_on_release: true,
+            },
+        )],
+        |run| {
+            run.publish_guest_with(|fence| {
+                Ok(GuestPublicationReceipt {
+                    environment: fence.clone(),
+                    container_id: container_id.clone(),
+                    vm_boot_id: "boot-1".to_owned(),
+                    artifact_digest: format!("sha256:{}", "b".repeat(64)),
+                    context_generation: 1,
+                })
+            })
+        },
+    )
+    .expect("activate");
+
+    let baseline_gen = crate::runner::environment::record(&prepared)
+        .expect("record")
+        .generation;
+    assert!(super::environment_is_held_active(&prepared));
+    fs::write(&docker_log, "").expect("reset docker log");
+
+    for route in [
+        RuntimeActivationRoute::Task,
+        RuntimeActivationRoute::Exec,
+        RuntimeActivationRoute::Rhai,
+        RuntimeActivationRoute::Deferral,
+        RuntimeActivationRoute::DataSeed,
+    ] {
+        assert!(!route.brings_up_environment());
+        let (reused_policy, render_reused) =
+            render::prepare_for_exec_observed(&observed).expect("reuse render");
+        assert!(render_reused, "{route:?} should reuse unchanged render");
+        let caller = Session::begin(&ctx, &env, "probe").expect("caller session");
+        let was_running = super::ensure_container_runtime_prepared(
+            &repo,
+            &reused_policy,
+            route,
+            Some("web"),
+            Some(repo.clone()),
+            super::StartPolicy {
+                retention: Retention::Held,
+                holders: &[caller.id()],
+                reconcile_shared_services: true,
+            },
+            render_reused,
+        )
+        .expect("prepare non-bringup route");
+        assert!(was_running, "{route:?} must see running stack");
+        caller.close();
+        assert_eq!(
+            crate::runner::environment::record(&prepared)
+                .expect("record")
+                .generation,
+            baseline_gen,
+            "{route:?} must not bump environment generation while dev:container holds it"
+        );
+    }
+
+    let calls = fs::read_to_string(&docker_log).unwrap_or_default();
+    assert!(
+        !calls.lines().any(|line| line.contains(" up ")),
+        "reused held non-bringup routes must not run compose up: {calls}"
+    );
+    managed.close();
+}

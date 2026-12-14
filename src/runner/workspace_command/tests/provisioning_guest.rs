@@ -1421,6 +1421,150 @@ working_dir = "/workspace"
 }
 
 #[test]
+fn managed_guest_tabs_verify_across_non_bringup_routes_on_held_dev_container() {
+    use effigy_containers::environment::{
+        activate, activate_with, hold, reconcile, Applied, BackendError, BackendKind,
+        BackendReason, BackendSelection, Retention, Session, Up,
+    };
+    use effigy_containers::policy::render;
+    use effigy_kernel::gate::Wait;
+    use effigy_kernel::run::{AttachMode, GuestPublicationReceipt};
+    use effigy_runtime_plan::RuntimeActivationRoute;
+
+    let _lock = crate::contract_test_support::lock_test();
+    let home = Fixture::new("managed-guest-routes-home-").unwrap();
+    let _env = EnvGuard::set_many(&[
+        ("HOME", Some(home.path().display().to_string())),
+        (
+            "EFFIGY_TEST_CONTAINERS_HOME",
+            Some(home.path().join(".effigy").display().to_string()),
+        ),
+    ]);
+
+    let repo = fixture("managed-guest-routes");
+    container_mode_manifest(&repo);
+    let policy = effigy_containers::load_container_policy(&repo, Some("web")).unwrap();
+    let policy = render::prepare_resolved(&policy).unwrap();
+    let ctx = crate::runner::environment::context(&repo).unwrap();
+    let env = crate::runner::environment::env_ref(&policy).unwrap();
+    let backend = BackendSelection {
+        kind: BackendKind::DockerEngine,
+        engine: effigy_containers::BackendId::docker_compose(),
+        context: "fixture".into(),
+        reason: BackendReason::ManifestDriver("docker".into()),
+    };
+    let up = || Up {
+        render: policy.render.as_ref().map(|render| &render.closure),
+        project: &policy.project_name,
+        backend: &backend,
+        retention: Retention::Held,
+        workdir: &repo,
+        primary_service: &policy.primary_service,
+        compose_files: &policy.compose_files,
+    };
+
+    let managed = Session::begin(&ctx, &env, "dev:container").unwrap();
+    let apply = reconcile(&ctx, &env, up(), || Ok(())).unwrap();
+    assert_eq!(apply.applied, Applied::Reconciled);
+
+    let mut guest = guest();
+    let artifact = artifact(&repo, "managed workspace executable");
+    activate_with(
+        &ctx,
+        &env,
+        &[(
+            managed.id(),
+            AttachMode::Exclusive {
+                stop_on_release: true,
+            },
+        )],
+        |run| {
+            run.publish_guest_with(|fence| {
+                let prepared = prepare_workspace_guest(
+                    &mut guest,
+                    &artifact,
+                    crate::runner::workspace_command::artifact_plan::LinuxWorkspaceTarget::X86_64Gnu,
+                    WorkspacePrepareFacts {
+                        repo_root: &repo,
+                        policy: &policy,
+                        operator_workspace: operator_workspace_for_policy(&repo, &policy).unwrap(),
+                        backend: crate::runner::workspace_client::context::WorkspaceBackendDescriptor {
+                            kind: "fake".into(),
+                            profile: "default".into(),
+                            runtime: None,
+                            vm_type: None,
+                        },
+                        container: Some(container_identity()),
+                        environment: fence.clone(),
+                        artifact_install_identity: None,
+                    },
+                )
+                .map_err(|error| BackendError::Uncertain(error.to_string()))?
+                .unwrap();
+                Ok(GuestPublicationReceipt {
+                    environment: fence.clone(),
+                    container_id: prepared.activation.container.container_id,
+                    vm_boot_id: prepared.activation.container.vm_boot_id,
+                    artifact_digest: prepared.binary.digest,
+                    context_generation: prepared.context_generation,
+                })
+            })
+        },
+    )
+    .unwrap();
+    let published = read_published_context(&mut guest).unwrap().unwrap();
+    let expected = published.context.activation.environment;
+
+    // Every non-bring-up route (identity probe tasks, host exec, Rhai, deferral,
+    // data seed) reuses the already published desired render and attaches
+    // without bumping environment generation under live guest app panes.
+    for route in [
+        RuntimeActivationRoute::Task,
+        RuntimeActivationRoute::Exec,
+        RuntimeActivationRoute::Rhai,
+        RuntimeActivationRoute::Deferral,
+        RuntimeActivationRoute::DataSeed,
+    ] {
+        assert!(!route.brings_up_environment());
+        let observed = effigy_containers::load_container_policy(&repo, Some("web")).unwrap();
+        let (reused_policy, reused) = render::prepare_for_exec_observed(&observed).unwrap();
+        assert!(reused, "{route:?} should reuse unchanged desired render");
+        assert!(crate::runner::container_runtime_prep::environment_is_held_active(&reused_policy));
+        let mut caller = Session::begin(&ctx, &env, &format!("{route:?}")).unwrap();
+        hold(caller.run_mut(), &ctx, &env, Wait::FailFast, true).unwrap();
+        caller.close();
+        let environment = environment_generation(&reused_policy).unwrap();
+        assert_eq!(environment, expected, "{route:?} bumped fence");
+        verify_pinned_guest_binary(&mut guest, &LiveWorkspaceEntry { environment })
+            .expect("guest pane still verifies after non-bringup route");
+    }
+
+    // Genuine out-of-band reactivation still invalidates the older guest fence.
+    managed.close();
+    reconcile(&ctx, &env, up(), || Ok(())).unwrap();
+    activate(&ctx, &env, &[]).unwrap();
+    let environment = environment_generation(&policy).unwrap();
+    let error = verify_pinned_guest_binary(
+        &mut guest,
+        &LiveWorkspaceEntry {
+            environment: environment.clone(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        super::task_invocation_detail(error),
+        format!(
+            "workspace context generation {} was prepared for environment `{}` generation `{}`, but `{}` is now at generation `{}`; run `{HOST_REPREPARE_COMMAND}` on the host to re-prepare the workspace",
+            published.generation,
+            expected.resource_id,
+            expected.generation,
+            environment.resource_id,
+            environment.generation
+        )
+    );
+}
+
+#[test]
 fn a_declared_workspace_is_the_container_mode_boundary() {
     let repo = fixture("container-boundary");
     container_mode_manifest(&repo);

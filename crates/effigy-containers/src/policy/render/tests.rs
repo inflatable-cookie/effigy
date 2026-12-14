@@ -123,6 +123,38 @@ fn exec_prepares_missing_or_changed_environment_render() {
         verify(&next).unwrap();
     });
 }
+
+#[test]
+fn prepare_for_exec_observed_reports_whether_render_was_reused() {
+    let (_fixture, checkout, home) = fixture();
+    crate::with_test_effigy_home(&home, || {
+        let observed = crate::tests::fixture_policy(&checkout, Some("one")).unwrap();
+        let (first, reused) = prepare_for_exec_observed(&observed).unwrap();
+        assert!(
+            !reused,
+            "cold render preparation must publish desired render"
+        );
+        verify(&first).unwrap();
+
+        let (second, reused) = prepare_for_exec_observed(&observed).unwrap();
+        assert!(
+            reused,
+            "unchanged render must be reused without republishing"
+        );
+        assert_eq!(
+            first.render.as_ref().unwrap().closure.digest(),
+            second.render.as_ref().unwrap().closure.digest()
+        );
+
+        let manifest = checkout.join("effigy.toml");
+        let source = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, source + "\n# changed render input\n").unwrap();
+        let (next, reused) = prepare_for_exec_observed(&second).unwrap();
+        assert!(!reused, "changed render must not report reuse");
+        assert_ne!(second.compose_files, next.compose_files);
+        verify(&next).unwrap();
+    });
+}
 #[test]
 fn a_render_generation_matches_across_state_home_paths() {
     let (fixture, checkout, home) = fixture();
