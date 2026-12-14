@@ -50,6 +50,32 @@ pub struct CatalogFragment {
     pub source: FragmentSource,
 }
 
+impl CatalogFragment {
+    /// Resolve a config variant selector, preserving compatibility with the
+    /// prior directory-loader `file_stem` key for non-`.conf` files.
+    ///
+    /// Exact key matches (such as `"default"` or `"my.cnf"`) win first. When no
+    /// exact key matches, a stem selector (such as `"my"` for `my.cnf`)
+    /// resolves only when exactly one `config_variants` entry shares that
+    /// `file_stem`.
+    pub fn resolve_config_variant(&self, variant: &str) -> Option<&str> {
+        if let Some(content) = self.config_variants.get(variant) {
+            return Some(content.as_str());
+        }
+        let mut matches = self.config_variants.iter().filter(|(key, _)| {
+            Path::new(key.as_str())
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                == Some(variant)
+        });
+        let (_, content) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(content.as_str())
+    }
+}
+
 /// Where a fragment was loaded from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FragmentSource {
@@ -802,6 +828,45 @@ mod tests {
             .resolve("project/mariadb")
             .expect("disk mariadb");
         assert_eq!(reloaded.config_variants, embedded.config_variants);
+        assert_eq!(
+            reloaded.resolve_config_variant("my"),
+            reloaded.resolve_config_variant("my.cnf")
+        );
+        assert_eq!(
+            embedded.resolve_config_variant("my"),
+            embedded.resolve_config_variant("my.cnf")
+        );
+    }
+
+    #[test]
+    fn resolve_config_variant_requires_unambiguous_stem_alias_and_prefers_exact_match() {
+        let mut fragment = CatalogResolver::new(None)
+            .resolve("mariadb")
+            .expect("embedded mariadb");
+        fragment.config_variants.clear();
+        fragment
+            .config_variants
+            .insert("my.cnf".to_owned(), "cnf-body".to_owned());
+        fragment
+            .config_variants
+            .insert("my.ini".to_owned(), "ini-body".to_owned());
+
+        assert_eq!(fragment.resolve_config_variant("my.cnf"), Some("cnf-body"));
+        assert_eq!(fragment.resolve_config_variant("my.ini"), Some("ini-body"));
+        assert_eq!(
+            fragment.resolve_config_variant("my"),
+            None,
+            "ambiguous stem selector across my.cnf and my.ini must be rejected"
+        );
+
+        fragment
+            .config_variants
+            .insert("my".to_owned(), "conf-body".to_owned());
+        assert_eq!(
+            fragment.resolve_config_variant("my"),
+            Some("conf-body"),
+            "exact match from my.conf must take precedence over stem aliases"
+        );
     }
 
     #[test]

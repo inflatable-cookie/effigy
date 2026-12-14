@@ -462,7 +462,7 @@ impl ComposeAssembler {
 
         // Named variant.
         if let Some(ref variant) = decl.variant {
-            let config_content = fragment.config_variants.get(variant).cloned();
+            let config_content = fragment.resolve_config_variant(variant).map(str::to_owned);
             if config_content.is_some() || fragment.param_variants.contains_key(variant) {
                 return Ok(config_content);
             }
@@ -482,8 +482,8 @@ impl ComposeAssembler {
         }
 
         // Fall back to "default" variant if it exists.
-        if let Some(content) = fragment.config_variants.get("default") {
-            return Ok(Some(content.clone()));
+        if let Some(content) = fragment.resolve_config_variant("default") {
+            return Ok(Some(content.to_owned()));
         }
 
         Ok(None)

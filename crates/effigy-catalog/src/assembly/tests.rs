@@ -300,3 +300,92 @@ fn qualified_catalog_names_resolve_siblings_and_normalize_database_params() {
         assembled.compose_yaml
     );
 }
+
+#[test]
+fn directory_backed_non_conf_variant_preserves_stem_and_extension_selectors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_dir = dir.path().join("db");
+    let configs_dir = custom_dir.join("configs");
+    std::fs::create_dir_all(&configs_dir).expect("create configs dir");
+    std::fs::write(
+        custom_dir.join("service.toml"),
+        "[service]\nname = \"db\"\ndescription = \"Custom DB\"\n",
+    )
+    .expect("write service.toml");
+    std::fs::write(
+        custom_dir.join("compose.fragment.yml"),
+        "services:\n  {{ service_name }}:\n    image: mariadb:10.11\n",
+    )
+    .expect("write compose.fragment.yml");
+    std::fs::write(configs_dir.join("my.cnf"), "[mysqld]\nport = 3306\n").expect("write my.cnf");
+    std::fs::write(configs_dir.join("custom.ini"), "setting = true\n").expect("write custom.ini");
+
+    for selector in ["my", "my.cnf"] {
+        let assembler = ComposeAssembler::new(CatalogResolver::new(Some(dir.path().to_path_buf())));
+        let assembled = assembler
+            .assemble(
+                &[ServiceDeclaration {
+                    name: "db".to_string(),
+                    catalog: "project/db".to_string(),
+                    params: HashMap::new(),
+                    variant: Some(selector.to_string()),
+                    config: None,
+                }],
+                "test",
+                ".",
+                ".effigy-catalog",
+                1000,
+                1000,
+            )
+            .unwrap_or_else(|err| panic!("selector `{selector}` must assemble: {err}"));
+        assert_eq!(
+            assembled.config_files.get("db.conf").map(String::as_str),
+            Some("[mysqld]\nport = 3306"),
+            "selector `{selector}` rendered wrong config"
+        );
+    }
+
+    let assembler = ComposeAssembler::new(CatalogResolver::new(Some(dir.path().to_path_buf())));
+    let assembled = assembler
+        .assemble(
+            &[ServiceDeclaration {
+                name: "db".to_string(),
+                catalog: "project/db".to_string(),
+                params: HashMap::new(),
+                variant: Some("custom".to_string()),
+                config: None,
+            }],
+            "test",
+            ".",
+            ".effigy-catalog",
+            1000,
+            1000,
+        )
+        .expect("legacy stem selector `custom` for `custom.ini` must assemble");
+    assert_eq!(
+        assembled.config_files.get("db.conf").map(String::as_str),
+        Some("setting = true")
+    );
+
+    // Adding a second `my.*` file makes the bare stem `my` ambiguous and must
+    // fail closed with VariantNotFound rather than guessing.
+    std::fs::write(configs_dir.join("my.ini"), "[mysqld]\nport = 3307\n").expect("write my.ini");
+    let assembler = ComposeAssembler::new(CatalogResolver::new(Some(dir.path().to_path_buf())));
+    let err = assembler
+        .assemble(
+            &[ServiceDeclaration {
+                name: "db".to_string(),
+                catalog: "project/db".to_string(),
+                params: HashMap::new(),
+                variant: Some("my".to_string()),
+                config: None,
+            }],
+            "test",
+            ".",
+            ".effigy-catalog",
+            1000,
+            1000,
+        )
+        .expect_err("ambiguous stem selector `my` must fail");
+    assert!(matches!(err, CatalogError::VariantNotFound { .. }), "{err}");
+}
