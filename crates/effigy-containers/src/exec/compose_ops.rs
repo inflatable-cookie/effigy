@@ -781,4 +781,4 @@ pub(super) fn run_parsed_compose_via_barge(
 
 #[cfg(test)]
 #[path = "compose_ops_tests.rs"]
-mod tests;
+pub(super) mod tests;

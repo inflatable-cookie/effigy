@@ -14,7 +14,23 @@ use super::RenderedWorkspaceMount;
 
 const PHP_FPM_COMPOSER_HOME_TARGET: &str = "/home/dev/.config/composer";
 const PHP_FPM_COMPOSER_CACHE_TARGET: &str = "/home/dev/.cache/composer";
-const SHARED_COMPOSER_HOME_VOLUME_SOURCE: &str = "effigy-shared-composer-home";
+/// The one Composer home named volume Effigy shares across every PHP
+/// workspace on this host. It holds Composer auth and global state, so its
+/// lifetime belongs to the machine rather than to any single checkout.
+pub(crate) const SHARED_COMPOSER_HOME_VOLUME_SOURCE: &str = "effigy-shared-composer-home";
+
+/// Every built-in named volume Effigy mounts host-wide instead of per
+/// checkout. A checkout never owns, verifies or removes one: it mounts the
+/// machine's copy beside its own volumes.
+pub(crate) const HOST_SHARED_VOLUME_SOURCES: [&str; 1] = [SHARED_COMPOSER_HOME_VOLUME_SOURCE];
+
+/// Whether `name` is a built-in host-shared volume, either as declared here or
+/// as the compact name the workspace mount rewrite publishes to Compose.
+pub(crate) fn is_host_shared_volume(name: &str) -> bool {
+    HOST_SHARED_VOLUME_SOURCES
+        .iter()
+        .any(|source| *source == name || super::compact_named_volume_name(source) == name)
+}
 
 /// Container target for the host `~/.gitconfig` mount.
 const HOST_GIT_CONFIG_TARGET: &str = "/home/dev/.gitconfig";

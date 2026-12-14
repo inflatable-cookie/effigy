@@ -1740,6 +1740,16 @@ working_dir = "/var/www/html"
                         shared.starts_with("efv-"),
                         "the shared home is a managed volume: {shared}"
                     );
+                    // The Composer home is shared with every other PHP
+                    // workspace, so it enters Compose as an external volume:
+                    // Compose then never creates, relabels or deletes it, and
+                    // one checkout's reset keeps the machine's copy.
+                    let source = shared.split(':').next().expect("mount source");
+                    assert_eq!(
+                        document["volumes"][source]["external"].as_bool(),
+                        Some(true),
+                        "the shared Composer home must be external: {document:?}"
+                    );
                     assert_eq!(with_target(":/home/dev/.cache/composer").len(), 1, "{name}");
                 }
                 ComposerMount::Disabled => {

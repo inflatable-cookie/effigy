@@ -553,6 +553,16 @@ fn inject_workspace_named_volumes(
                 serde_yaml::Value::String("name".to_owned()),
                 serde_yaml::Value::String(name.to_owned()),
             );
+            if super::is_host_shared_volume(name) {
+                // A host-shared volume is the machine's, not this checkout's:
+                // `external` keeps Compose from creating, relabelling or
+                // deleting it, so one checkout's reset or retirement cannot
+                // take the Composer home every other workspace mounts.
+                entry.insert(
+                    serde_yaml::Value::String("external".to_owned()),
+                    serde_yaml::Value::Bool(true),
+                );
+            }
             if mask_names.contains(name) {
                 entry.insert(
                     "labels".into(),

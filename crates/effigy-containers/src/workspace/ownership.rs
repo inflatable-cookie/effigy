@@ -150,7 +150,12 @@ pub fn load_workspace_ownership_plan(
             };
             if classified.mount_kind == WorkspaceMountKind::NamedVolume {
                 if let Some(source) = classified.source.as_deref() {
-                    if external_volumes.contains(source) {
+                    // A built-in host-shared volume is external so Compose never
+                    // creates or deletes it, but it is still Effigy's to align:
+                    // every workspace writes its Composer state there as the
+                    // resolved workspace user. A borrowed `data_from` volume is
+                    // the owner's data and stays untouched.
+                    if external_volumes.contains(source) && !super::is_host_shared_volume(source) {
                         classified.repair_authority = WorkspaceRepairAuthority::Forbidden;
                     }
                 }
@@ -566,6 +571,59 @@ mod tests {
             host_processes: Vec::new(),
             fs_events: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_host_shared_composer_home_stays_repairable_beside_a_borrowed_volume() {
+        let root = temp_root("host-shared-composer");
+        let shared = super::super::compact_named_volume_name(
+            super::super::SHARED_COMPOSER_HOME_VOLUME_SOURCE,
+        );
+        let policy = policy_with_compose(
+            &root,
+            &format!(
+                r#"
+services:
+  workspace:
+    volumes:
+      - {shared}:/home/dev/.config/composer
+      - owner-data:/data
+volumes:
+  {shared}:
+    name: {shared}
+    external: true
+  owner-data:
+    external: true
+"#
+            ),
+        );
+
+        let plan = load_workspace_ownership_plan(&policy).expect("plan");
+        // External keeps Compose from creating or deleting the machine's
+        // Composer home, but the workspace still writes there: Effigy keeps
+        // aligning that volume's ownership for the resolved workspace user.
+        let composer = plan
+            .targets
+            .iter()
+            .find(|target| target.path == "/home/dev/.config/composer")
+            .expect("composer home");
+        assert_eq!(
+            composer.repair_authority,
+            WorkspaceRepairAuthority::OwnedDisposable,
+            "the shared Composer home stays writable"
+        );
+
+        // A borrowed `data_from` volume is the owner's data: never repaired.
+        let borrowed = plan
+            .targets
+            .iter()
+            .find(|target| target.path == "/data")
+            .expect("borrowed data volume");
+        assert_eq!(
+            borrowed.repair_authority,
+            WorkspaceRepairAuthority::Forbidden
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

@@ -22,11 +22,13 @@ mod ownership;
 use compose_rewrite::inject_workspace_service_environment;
 use compose_rewrite::rewrite_workspace_mounts_for_direct_compose;
 pub(crate) use compose_rewrite::{map_compose_paths, normalize_runtime_rewrite_paths};
+#[cfg(test)]
+pub(crate) use host_integration::SHARED_COMPOSER_HOME_VOLUME_SOURCE;
 pub(crate) use host_integration::{
     build_host_composer_home_mount, build_host_git_config_mount, build_host_root_ca_mounts,
     build_host_ssh_agent_mount, build_host_ssh_config_mount, build_host_ssh_dir_mount,
     build_host_ssh_known_hosts_mount, build_shared_composer_cache_mount,
-    build_shared_composer_home_mount, build_workspace_runtime_environment,
+    build_shared_composer_home_mount, build_workspace_runtime_environment, is_host_shared_volume,
     load_workspace_catalog_capabilities,
 };
 #[cfg(test)]

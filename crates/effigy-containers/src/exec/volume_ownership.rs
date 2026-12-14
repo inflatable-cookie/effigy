@@ -48,6 +48,17 @@ pub(super) fn admit_compose_volume_effect(
     check_compose_volumes(repo_root, policy, remove, true, deadline)
 }
 
+/// The volumes Compose declares for this environment, split by who owns them.
+#[derive(Default)]
+struct ComposeVolumes {
+    /// This checkout's own and borrowed volumes: verified before reuse and
+    /// before a reset.
+    checked: BTreeMap<String, bool>,
+    /// Built-in host-shared volumes. They are mounted, never owned, verified or
+    /// removed by a single checkout.
+    shared: BTreeSet<String>,
+}
+
 fn check_compose_volumes(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
@@ -55,34 +66,44 @@ fn check_compose_volumes(
     lock: bool,
     deadline: Option<Instant>,
 ) -> Result<Option<GateGuard>, ContainerExecError> {
-    let targets = compose_volume_targets(policy, remove)?;
-    if targets.is_empty() {
+    let volumes = compose_volumes(policy, remove)?;
+    if volumes.checked.is_empty() && volumes.shared.is_empty() {
         return Ok(None);
     }
     if remove {
         crate::backend::runtime_endpoint(repo_root, policy).map_err(refusal)?;
     }
     let runtime = VolumeRuntime::new(repo_root, policy, deadline)?;
-    let gate = lock.then(|| runtime.lock(targets.keys())).transpose()?;
-    let present = runtime.inspect(policy, &targets, remove)?;
-    if lock && !remove {
-        let mut created = false;
-        for (name, proof) in
-            workspace_data_volumes(policy).filter(|(name, _)| !present.contains_key(*name))
-        {
-            if proof.borrowed {
-                return Err(refusal(format!(
-                    "borrowed volume `{name}` is absent before Compose up"
-                )));
+    // A shared volume's create races another activation's, so it holds the
+    // same gate as this checkout's own volumes.
+    let gate = lock
+        .then(|| runtime.lock(volumes.checked.keys().chain(volumes.shared.iter())))
+        .transpose()?;
+    if !volumes.checked.is_empty() {
+        let present = runtime.inspect(policy, &volumes.checked, remove)?;
+        if lock && !remove {
+            let mut created = false;
+            for (name, proof) in
+                workspace_data_volumes(policy).filter(|(name, _)| !present.contains_key(*name))
+            {
+                if proof.borrowed {
+                    return Err(refusal(format!(
+                        "borrowed volume `{name}` is absent before Compose up"
+                    )));
+                }
+                let command =
+                    workspace_data_volume_create_command(policy, proof).map_err(refusal)?;
+                runtime.capture(&command.args, &command.description)?;
+                created = true;
             }
-            let command = workspace_data_volume_create_command(policy, proof).map_err(refusal)?;
-            runtime.capture(&command.args, &command.description)?;
-            created = true;
+            if created {
+                let present = runtime.inspect(policy, &volumes.checked, false)?;
+                require_workspace_data_volumes(policy, &present)?;
+            }
         }
-        if created {
-            let present = runtime.inspect(policy, &targets, false)?;
-            require_workspace_data_volumes(policy, &present)?;
-        }
+    }
+    if lock && !remove {
+        runtime.ensure_host_shared_volumes(&volumes.shared)?;
     }
     Ok(gate)
 }
@@ -111,13 +132,20 @@ fn require_workspace_data_volumes(
 
 /// Check local volumes before a data-preserving reset dismantles the project.
 /// Include individual cleanup names if the workspace render renamed them.
+/// A built-in host-shared volume is never one of them: it belongs to the
+/// machine, so a reset neither verifies nor removes it.
 pub fn verify_reset_volumes(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     cleanup_names: &[String],
 ) -> Result<(), ContainerExecError> {
-    let mut targets = compose_volume_targets(policy, true)?;
-    targets.extend(cleanup_names.iter().map(|name| (name.clone(), false)));
+    let mut targets = compose_volumes(policy, true)?.checked;
+    targets.extend(
+        cleanup_names
+            .iter()
+            .filter(|name| !crate::workspace::is_host_shared_volume(name))
+            .map(|name| (name.clone(), false)),
+    );
     if targets.is_empty() {
         return Ok(());
     }
@@ -139,8 +167,12 @@ pub fn remove_managed_reset_volumes(
     crate::backend::runtime_endpoint(repo_root, policy).map_err(refusal)?;
     let targets = names
         .iter()
+        .filter(|name| !crate::workspace::is_host_shared_volume(name))
         .map(|name| (name.clone(), false))
         .collect::<BTreeMap<_, _>>();
+    if targets.is_empty() {
+        return Ok(());
+    }
     let runtime = VolumeRuntime::new(repo_root, policy, None)?;
     let _gate = runtime.lock(targets.keys())?;
     for volume in runtime.inspect(policy, &targets, true)?.values() {
@@ -198,10 +230,10 @@ pub fn ensure_borrowed_data_volumes(
 
 /// The rendered definitions are the names Compose actually uses. Workspace
 /// rewriting can change a catalog volume's name or add named workspace mounts.
-fn compose_volume_targets(
+fn compose_volumes(
     policy: &EffectiveContainerPolicy,
     remove: bool,
-) -> Result<BTreeMap<String, bool>, ContainerExecError> {
+) -> Result<ComposeVolumes, ContainerExecError> {
     let mut definitions = serde_yaml::Mapping::new();
     for path in &policy.compose_files {
         let content = policy.read_compose(path).map_err(refusal)?;
@@ -219,7 +251,7 @@ fn compose_volume_targets(
             );
         }
     }
-    let mut targets = BTreeMap::new();
+    let mut volumes = ComposeVolumes::default();
     for (key, definition) in definitions {
         let key = key
             .as_str()
@@ -241,20 +273,29 @@ fn compose_volume_targets(
                 "volume `{key}` has an unresolved Compose name `{name}`"
             )));
         }
+        // A built-in host-shared volume belongs to the machine: this checkout
+        // mounts it, so a second environment must not be asked to prove it owns
+        // a volume the first one created, and a reset must never remove it.
+        if crate::workspace::is_host_shared_volume(&name) {
+            if !remove {
+                volumes.shared.insert(name);
+            }
+            continue;
+        }
         let borrowed = policy
             .borrowed_volumes
             .iter()
             .any(|volume| volume.name == name);
-        targets.insert(name, borrowed);
+        volumes.checked.insert(name, borrowed);
     }
     for (name, proof) in workspace_data_volumes(policy) {
-        if !(remove && proof.borrowed) && targets.get(name) != Some(&proof.borrowed) {
+        if !(remove && proof.borrowed) && volumes.checked.get(name) != Some(&proof.borrowed) {
             return Err(refusal(format!(
                 "missing generated workspace data volume `{name}`"
             )));
         }
     }
-    Ok(targets)
+    Ok(volumes)
 }
 
 struct VolumeRuntime<'a> {
@@ -403,6 +444,58 @@ impl<'a> VolumeRuntime<'a> {
         )
     }
 
+    /// Every volume name the runtime store reports. A duplicate name is a
+    /// broken listing, not evidence about any one volume, so it refuses.
+    fn listed_names(&self) -> Result<BTreeSet<String>, ContainerExecError> {
+        let output = self.capture(&["volume", "ls", "--quiet"], "list runtime volume names")?;
+        let listing = std::str::from_utf8(&output.stdout).map_err(refusal)?;
+        let mut names = BTreeSet::new();
+        for name in listing.lines().filter(|line| !line.is_empty()) {
+            if !valid_volume_name(name) {
+                return Err(refusal("runtime volume listing contained an invalid name"));
+            }
+            if !names.insert(name.to_owned()) {
+                return Err(refusal(format!(
+                    "duplicate volume `{name}` in runtime listing"
+                )));
+            }
+        }
+        Ok(names)
+    }
+
+    /// Create the declared host-shared volumes Compose cannot create itself.
+    /// They are external to every checkout, so Compose neither creates nor
+    /// deletes them and their maps only need to exist before `up`.
+    fn ensure_host_shared_volumes(
+        &self,
+        names: &BTreeSet<String>,
+    ) -> Result<(), ContainerExecError> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let listed = self.listed_names()?;
+        let missing = names
+            .iter()
+            .filter(|name| !listed.contains(*name))
+            .collect::<Vec<_>>();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        for name in &missing {
+            self.capture(
+                &["volume", "create", name.as_str()],
+                &format!("create shared volume `{name}`"),
+            )?;
+        }
+        let listed = self.listed_names()?;
+        if let Some(name) = names.iter().find(|name| !listed.contains(*name)) {
+            return Err(refusal(format!(
+                "shared volume `{name}` is absent after creation"
+            )));
+        }
+        Ok(())
+    }
+
     fn inspect(
         &self,
         policy: &EffectiveContainerPolicy,
@@ -411,22 +504,12 @@ impl<'a> VolumeRuntime<'a> {
     ) -> Result<BTreeMap<String, VolumeInspection>, ContainerExecError> {
         // A successful exact-name comparison against the unfiltered listing
         // proves absence. Filtered project listings hide same-name lookalikes.
-        let output = self.capture(&["volume", "ls", "--quiet"], "list runtime volume names")?;
-        let listing = std::str::from_utf8(&output.stdout).map_err(refusal)?;
-        let mut names = BTreeSet::new();
-        for name in listing.lines().filter(|line| !line.is_empty()) {
-            if !valid_volume_name(name) {
-                return Err(refusal("runtime volume listing contained an invalid name"));
-            }
-            if targets.contains_key(name) && !names.insert(name.to_owned()) {
-                return Err(refusal(format!(
-                    "duplicate volume `{name}` in runtime listing"
-                )));
-            }
+        let listed = self.listed_names()?;
+        for name in &listed {
             if let Some((catalog_name, _)) =
                 workspace_data_volumes(policy).find(|(catalog_name, proof)| {
                     targets.contains_key(*catalog_name)
-                        && proof.legacy_compact_name.as_deref() == Some(name)
+                        && proof.legacy_compact_name.as_deref() == Some(name.as_str())
                 })
             {
                 return Err(refusal(format!(
@@ -434,6 +517,10 @@ impl<'a> VolumeRuntime<'a> {
                 )));
             }
         }
+        let names = listed
+            .into_iter()
+            .filter(|name| targets.contains_key(name))
+            .collect::<BTreeSet<_>>();
         if names.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -717,7 +804,11 @@ fn refusal(error: impl std::fmt::Display) -> ContainerExecError {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::exec::compose_ops::tests::{write_fake_docker, PathGuard};
+    use crate::workspace::{compact_named_volume_name, SHARED_COMPOSER_HOME_VOLUME_SOURCE};
 
     fn workspace_policy(
         root: &Path,
@@ -945,5 +1036,222 @@ mod tests {
         json.as_object_mut().unwrap().remove("Options");
         json["Mountpoint"] = serde_json::json!("/somewhere/owner-db-data/_data");
         assert!(inspect(&json).is_err(), "unexpected volume store");
+    }
+
+    /// A rendered stack shaped like a PHP workspace: the machine's shared
+    /// Composer home beside this checkout's own data volume.
+    fn workspace_stack(root: &Path, shared: &str, external: bool) -> EffectiveContainerPolicy {
+        let compose = root.join("compose.yml");
+        let external = if external { "\n    external: true" } else { "" };
+        std::fs::write(
+            &compose,
+            format!(
+                "services:\n  app:\n    image: alpine\n    volumes:\n      - '{shared}:/home/dev/.config/composer'\n      - 'app-data:/data'\nvolumes:\n  '{shared}':\n    name: {shared}{external}\n  app-data:\n    name: app-data\n"
+            ),
+        )
+        .expect("write compose fixture");
+        let mut policy = crate::policy::model::test_policy(root);
+        policy.compose_files = vec![compose];
+        policy
+    }
+
+    fn shared_volume_names() -> [String; 2] {
+        [
+            SHARED_COMPOSER_HOME_VOLUME_SOURCE.to_owned(),
+            compact_named_volume_name(SHARED_COMPOSER_HOME_VOLUME_SOURCE),
+        ]
+    }
+
+    fn fake_runtime(root: &Path, calls: &Path, case_body: &str) -> PathBuf {
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \" $* \" in\n{case_body}esac\n",
+            calls.display()
+        );
+        write_fake_docker(root, &script)
+    }
+
+    /// The shared Composer home is the machine's, in whatever name the render
+    /// publishes and however it is declared. A checkout never verifies it for
+    /// reuse and a reset never targets it, beside a data volume that stays
+    /// this checkout's own.
+    #[test]
+    fn host_shared_composer_home_is_never_a_checkout_volume() {
+        for shared in shared_volume_names() {
+            for external in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let policy = workspace_stack(root.path(), &shared, external);
+                let reuse = compose_volumes(&policy, false).expect("reuse targets");
+                assert!(
+                    reuse.shared.contains(&shared),
+                    "reuse mounts the shared volume {shared} (external={external})"
+                );
+                assert!(
+                    !reuse.checked.contains_key(&shared),
+                    "reuse never verifies the shared volume {shared} (external={external})"
+                );
+                assert_eq!(
+                    reuse.checked.keys().map(String::as_str).collect::<Vec<_>>(),
+                    ["app-data"],
+                    "the checkout's own volume stays verified (external={external})"
+                );
+
+                let reset = compose_volumes(&policy, true).expect("reset targets");
+                assert!(
+                    reset.shared.is_empty(),
+                    "a reset mounts nothing from the host-shared set (external={external})"
+                );
+                assert!(
+                    !reset.checked.contains_key(&shared),
+                    "a reset never targets the shared volume {shared} (external={external})"
+                );
+                assert_eq!(
+                    reset.checked.keys().map(String::as_str).collect::<Vec<_>>(),
+                    ["app-data"],
+                    "a reset still checks the checkout's own volume (external={external})"
+                );
+            }
+        }
+    }
+
+    /// The reported failure: a second PHP project reusing the Composer home a
+    /// first project created must not be asked to prove it owns that volume.
+    #[test]
+    fn reuse_admits_a_shared_composer_home_another_project_created() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let shared = compact_named_volume_name(SHARED_COMPOSER_HOME_VOLUME_SOURCE);
+        let policy = workspace_stack(&root, &shared, true);
+        let calls = root.join("calls");
+        let inspect = root.join("inspect.json");
+        std::fs::write(
+            &inspect,
+            serde_json::to_vec(&serde_json::json!([{
+                "Name": "app-data",
+                "Labels": {"com.docker.compose.project": policy.project_name}
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let script = format!(
+            "  *' volume ls --quiet '*) printf '%s\\n%s\\n' '{shared}' app-data ;;\n  *' volume inspect '*) /bin/cat '{}' ;;\n",
+            inspect.display()
+        );
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+
+        verify_compose_volume_reuse(&root, &policy)
+            .expect("a host-shared volume is not checkout-owned data");
+
+        let calls = std::fs::read_to_string(&calls).expect("read calls");
+        assert!(
+            !calls.contains(&shared),
+            "the shared volume is never inspected as this checkout's: {calls}"
+        );
+        assert!(calls.contains("volume inspect app-data"), "{calls}");
+    }
+
+    /// A reset verifies the volumes it may remove, so it must skip the shared
+    /// home even when a caller names it among cleanup volumes.
+    #[test]
+    fn reset_never_targets_the_shared_composer_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let shared = compact_named_volume_name(SHARED_COMPOSER_HOME_VOLUME_SOURCE);
+        let policy = workspace_stack(&root, &shared, false);
+        let calls = root.join("calls");
+        let inspect = root.join("inspect.json");
+        std::fs::write(
+            &inspect,
+            serde_json::to_vec(&serde_json::json!([{
+                "Name": "app-data",
+                "Labels": {"com.docker.compose.project": policy.project_name}
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let script = format!(
+            "  *' volume ls --quiet '*) printf '%s\\n%s\\n' '{shared}' app-data ;;\n  *' volume inspect '*) /bin/cat '{}' ;;\n",
+            inspect.display()
+        );
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+
+        let cleanup = vec![shared.clone(), "stale-cache".to_owned()];
+        verify_reset_volumes(&root, &policy, &cleanup).expect("reset admits its own volumes");
+
+        let calls = std::fs::read_to_string(&calls).expect("read calls");
+        assert!(
+            !calls.contains(&shared),
+            "a reset never inspects the shared host volume: {calls}"
+        );
+        assert!(calls.contains("volume inspect app-data"), "{calls}");
+    }
+
+    /// Excluding the shared home is not a relaxation: an ordinary or
+    /// `data_from` volume in the same stack keeps its ownership proof.
+    #[test]
+    fn a_checkout_volume_beside_the_shared_home_stays_strict() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let shared = compact_named_volume_name(SHARED_COMPOSER_HOME_VOLUME_SOURCE);
+        let policy = workspace_stack(&root, &shared, true);
+        let calls = root.join("calls");
+        let inspect = root.join("inspect.json");
+        std::fs::write(
+            &inspect,
+            serde_json::to_vec(&serde_json::json!([{
+                "Name": "app-data",
+                "Labels": {"com.docker.compose.project": "cbs-decodelabs"}
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+        let script = format!(
+            "  *' volume ls --quiet '*) printf '%s\\n%s\\n' '{shared}' app-data ;;\n  *' volume inspect '*) /bin/cat '{}' ;;\n",
+            inspect.display()
+        );
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+
+        let text = refusal_text(verify_compose_volume_reuse(&root, &policy));
+        assert!(
+            text.contains("cannot verify ownership of volume `app-data`"),
+            "{text}"
+        );
+        assert!(
+            text.contains("label names `cbs-decodelabs`"),
+            "the refusal still names the foreign project: {text}"
+        );
+    }
+
+    /// Compose does not create an `external` volume, so the activation path
+    /// creates the shared home itself before `up`. It lands unlabelled, which
+    /// is what keeps any single project's `down --volumes` off it.
+    #[test]
+    fn up_admission_creates_the_shared_composer_home() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let shared = compact_named_volume_name(SHARED_COMPOSER_HOME_VOLUME_SOURCE);
+        let policy = workspace_stack(&root, &shared, true);
+        let calls = root.join("calls");
+        let exists = root.join("shared-exists");
+        let script = format!(
+            "  *' volume ls --quiet '*) [ ! -f '{exists}' ] || printf '%s\\n' '{shared}' ;;\n  *' volume create '*) : > '{exists}' ;;\n",
+            exists = exists.display()
+        );
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+        let home = tempfile::tempdir().unwrap();
+
+        crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_effect(&root, &policy, false, None)
+                .expect("admission creates the shared volume")
+        });
+
+        let calls = std::fs::read_to_string(&calls).expect("read calls");
+        assert!(
+            calls.contains(&format!("volume create {shared}")),
+            "the shared home is created before up: {calls}"
+        );
     }
 }

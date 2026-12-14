@@ -609,7 +609,10 @@ fn classify_named_volume_definition(
         return Err("unmodelled top-level options");
     };
     if options.contains_key(serde_yaml::Value::String("external".to_owned())) {
-        if !borrowed {
+        // Effigy declares two kinds of external volume: the borrowed volume of
+        // a `data_from` owner, and a built-in volume the whole host shares.
+        // Both are resolved by name and neither belongs to this environment.
+        if !borrowed && !crate::workspace::is_host_shared_volume(name) {
             return Err("an `external` volume that is not a `data_from` borrowed volume");
         }
         for (field, value) in options {
@@ -1159,6 +1162,29 @@ mod tests {
                 }),
                 "{supported}"
             );
+        }
+
+        // Effigy also declares its built-in host-shared volumes `external`:
+        // the machine's Composer home is not this checkout's, so Compose must
+        // never create, relabel or delete it.
+        for shared in [
+            crate::workspace::SHARED_COMPOSER_HOME_VOLUME_SOURCE.to_owned(),
+            crate::workspace::compact_named_volume_name(
+                crate::workspace::SHARED_COMPOSER_HOME_VOLUME_SOURCE,
+            ),
+        ] {
+            for supported in [
+                "{external: true}".to_owned(),
+                format!("{{external: true, name: {shared}}}"),
+            ] {
+                assert_eq!(
+                    classify_named_volume_definition(&shared, &definition(&supported), false),
+                    Ok(ModelledNamedVolume::External {
+                        platform_name: shared.clone()
+                    }),
+                    "{shared} {supported}"
+                );
+            }
         }
 
         // Unknown external names, aliases, a false or malformed `external`,
