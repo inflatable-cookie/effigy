@@ -436,13 +436,19 @@ instead of failing them, and workloads need no `start_after_ms` to wait for
 the environment. With `health_wait = true`, the task's routes are probed once
 every workload has started, since the workloads serve them; the ready
 message prints when they answer. Under the default 60-second budget (when
-`health_wait_timeout_secs` is not explicitly configured), while live managed
+`health_wait_timeout_secs` is not explicitly configured), while live container
 workloads are still compiling or starting and the backend listener has not
-opened yet (`000`/`502`), the readiness clock waits until the listener becomes
-reachable (bounded by a 300-second workload-silence stall window). A workload
-exit during `health_wait` fails fast immediately, a route that stays unhealthy
-once its listener opens fails at the 60-second budget, and an explicit
-`health_wait_timeout_secs` enforces a hard deadline from workload start.
+opened yet, the readiness clock waits until the listener becomes reachable,
+bounded by a 300-second workload-silence stall window and an 1800-second
+per-route cold-build ceiling. During `health_wait`, any non-zero workload
+exit, a manifest-proven route owner (`PORT`, `[[deploy.model.services]]`,
+distinct container `service`, or a single container workload) exiting `0`, or
+all relevant workloads exiting before the route answers fails fast immediately;
+when route ownership is unknown, a clean `exit 0` sibling is preserved while
+another relevant workload remains alive (within the 300-second silence window
+and 1800-second ceiling). Once a listener opens, a route that stays unhealthy
+fails at the 60-second budget, and an explicit `health_wait_timeout_secs`
+always enforces a hard deadline from workload start.
 
 The environment's host processes belong to the run's environment, so the same
 close applies to them in both placements: a run that started the environment
