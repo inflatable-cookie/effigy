@@ -41,7 +41,13 @@ cleanup_probe() {
     rm -f "$probe_file"
   fi
 }
-trap 'cleanup_roots; cleanup_probe' EXIT HUP INT TERM
+boundary_ambient_root=
+cleanup_boundary_ambient_root() {
+  if [ -n "$boundary_ambient_root" ]; then
+    rm -rf "$boundary_ambient_root"
+  fi
+}
+trap 'cleanup_roots; cleanup_probe; cleanup_boundary_ambient_root' EXIT HUP INT TERM
 
 # Set made_root to a managed root of at most `target_len` bytes: the ambient
 # root itself when it is already within one byte of the target (a padding
@@ -146,7 +152,11 @@ check_wrapper() {
 main_len=0
 if [ "$fails" -eq 0 ]; then
   if make_root "$target"; then
-    check_wrapper "$made_root" "padded root"
+    if [ "${#made_root}" -eq "$boundary" ]; then
+      check_wrapper "$made_root" "74-byte ambient root"
+    else
+      check_wrapper "$made_root" "padded root"
+    fi
     main_len=${#made_root}
   elif [ "${#run_tmpdir}" -gt "$target" ]; then
     fail "managed TMPDIR $run_tmpdir is ${#run_tmpdir} bytes; even a minimal validation root exceeds the 84-byte budget"
@@ -155,6 +165,68 @@ if [ "$fails" -eq 0 ]; then
     fail "could not create a padded managed root under $run_tmpdir"
     main_len=0
   fi
+fi
+
+# Re-run this fixture builder with a private, exact 74-byte ambient TMPDIR.
+# The child enters make_root's zero-padding branch for the 75-byte target.
+# VAULT_VALIDATION_TEST_REENTRY prevents it from spawning another child.
+check_exact_74_byte_ambient_tmpdir() {
+  if [ "${VAULT_VALIDATION_TEST_REENTRY:-}" = "1" ]; then
+    return 0
+  fi
+
+  local ambient_len=${#run_tmpdir}
+  local filler_len=$((boundary - ambient_len - 1))
+  if [ "$filler_len" -lt 1 ]; then
+    fail "cannot create a private 74-byte ambient TMPDIR inside $run_tmpdir"
+    return
+  fi
+
+  local attempt=0
+  local filler candidate
+  while [ "$attempt" -lt 100 ]; do
+    attempt=$((attempt + 1))
+    filler="a$$_${attempt}_${RANDOM}"
+    while [ "${#filler}" -lt "$filler_len" ]; do
+      filler="${filler}a"
+    done
+    filler=$(printf '%s' "$filler" | cut -c1-"$filler_len")
+    candidate="$run_tmpdir/$filler"
+    if mkdir "$candidate" 2>/dev/null; then
+      boundary_ambient_root=$candidate
+      break
+    fi
+  done
+
+  if [ -z "$boundary_ambient_root" ]; then
+    fail "could not create a private 74-byte ambient TMPDIR inside $run_tmpdir"
+    return
+  fi
+  if [ "${#boundary_ambient_root}" -ne "$boundary" ]; then
+    fail "private ambient TMPDIR is ${#boundary_ambient_root} bytes, expected $boundary"
+    return
+  fi
+
+  local out status
+  out=$(TMPDIR="$boundary_ambient_root" VAULT_VALIDATION_TEST_REENTRY=1 bash "$0" 2>&1)
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    fail "fixture builder with a 74-byte ambient TMPDIR exited $status: $out"
+  elif [[ "$out" != *"74-byte ambient root"* ]]; then
+    fail "fixture builder did not use its exact 74-byte ambient root: $out"
+  else
+    ok "fixture builder ran with an exact 74-byte ambient TMPDIR (zero-padding branch)"
+  fi
+
+  if [ -n "$(find "$boundary_ambient_root" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+    fail "fixture builder left files in its private 74-byte ambient TMPDIR"
+  else
+    ok "fixture builder cleaned its private 74-byte ambient TMPDIR"
+  fi
+}
+
+if [ "$fails" -eq 0 ]; then
+  check_exact_74_byte_ambient_tmpdir
 fi
 
 # The 74-byte boundary: the managed root is already one byte short of the
