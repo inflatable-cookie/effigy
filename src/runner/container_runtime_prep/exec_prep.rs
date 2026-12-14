@@ -56,6 +56,7 @@ pub(in crate::runner) enum ExecPrepDisposition {
 /// (see `environment::runs_attached`). The apply and the second activation are
 /// then redundant and are skipped; readiness, permission and alias steps still
 /// run. Every other caller passes `false`.
+#[cfg(test)]
 pub(in crate::runner) fn prepare_container_exec_runtime(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
