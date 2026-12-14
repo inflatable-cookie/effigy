@@ -67,9 +67,9 @@ pub(in crate::runner::container_command) fn annotate_source_update_notes(
 
 pub(in crate::runner::container_command) fn annotate_tcp_alias_host_notes(
     report: &mut effigy_containers::ContainerCommandReport,
-    notes: &[String],
+    notes: &super::gateway_aliases::TcpAliasHostResults,
 ) {
-    if notes.is_empty() {
+    if notes.written.is_empty() && notes.unresolved.is_empty() {
         return;
     }
     if let Some(json_object) = report.json.as_object_mut() {
@@ -77,15 +77,22 @@ pub(in crate::runner::container_command) fn annotate_tcp_alias_host_notes(
             "tcp_alias_hosts".to_owned(),
             json!({
                 "action": "installed",
-                "aliases": notes,
+                "aliases": &notes.written,
+                "unresolved": &notes.unresolved,
             }),
         );
     }
-    for note in notes {
+    for note in &notes.written {
         report.success_text.push('\n');
         report
             .success_text
             .push_str(&format!("[gateway] installed container TCP alias {note}"));
+    }
+    for note in &notes.unresolved {
+        report.success_text.push('\n');
+        report.success_text.push_str(&format!(
+            "[warn] skipped unresolved container TCP alias {note}: service hostname did not resolve inside the guest"
+        ));
     }
 }
 

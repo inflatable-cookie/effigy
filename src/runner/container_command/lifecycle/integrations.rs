@@ -20,7 +20,7 @@ pub(super) struct ContainerUpRuntimeIntegrations {
     /// route stays published, so this list is what exposure reports (effigy#455).
     pub(super) managed_host_listener_failures:
         Vec<crate::runner::host_process::ManagedHostListenerFailure>,
-    pub(super) tcp_alias_host_notes: Vec<String>,
+    pub(super) tcp_alias_host_notes: support::TcpAliasHostResults,
     pub(super) warnings: Vec<String>,
 }
 

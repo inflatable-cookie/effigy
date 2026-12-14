@@ -11,7 +11,7 @@ use super::{
     declared_health_refusal, declared_health_refusal_with_evidence, declared_health_tail,
     declared_health_tail_progress, ensure_shared_services_running,
     ensure_shared_services_with_renders, ensure_shared_services_with_renders_observed,
-    exec_error_means_runtime_not_running, primary_container_progress,
+    exec_error_means_runtime_not_running, parse_tcp_alias_host_results, primary_container_progress,
     primary_service_container_observed, remove_reset_volumes, render_tcp_alias_hosts_script,
     run_shared_compose_bounded, run_shared_compose_capture, running_container_runtime_mismatch,
     shared_service_subject, tcp_alias_host_pairs, wait_for_container_ready,
@@ -899,28 +899,34 @@ fn tcp_alias_host_pairs_rewrite_shared_service_targets_to_shared_host() {
     );
 }
 
-#[test]
-fn tcp_alias_hosts_script_rewrites_existing_alias_entries() {
+struct TcpAliasScriptResult {
+    output: std::process::Output,
+    hosts: String,
+}
+
+fn run_tcp_alias_hosts_script(
+    pairs: &[(String, String)],
+    resolvable: &[(&str, &str)],
+    initial_hosts: &str,
+) -> TcpAliasScriptResult {
     use std::os::unix::fs::PermissionsExt;
     let _lock = crate::contract_test_support::lock_test();
     let fixture = tempfile::tempdir().expect("private hosts fixture");
     let hosts = fixture.path().join("hosts");
     let getent = fixture.path().join("getent");
-    std::fs::write(
-        &getent,
-        "#!/bin/sh\n[ \"$2\" != postgres ] || printf '192.0.2.7 postgres\n'\n",
-    )
-    .unwrap();
+    let mut getent_script = String::from("#!/bin/sh\n");
+    for (service, ip) in resolvable {
+        getent_script.push_str(&format!(
+            "if [ \"$2\" = {} ]; then printf '%s %s\\n' {} {}; fi\n",
+            shell_quote(service),
+            shell_quote(ip),
+            shell_quote(service),
+        ));
+    }
+    std::fs::write(&getent, getent_script).unwrap();
     std::fs::set_permissions(&getent, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(
-        &hosts,
-        "127.0.0.1 localhost\n192.0.2.1 db.demo.test\n192.0.2.2 db.demo.test\n",
-    )
-    .unwrap();
-    let script = render_tcp_alias_hosts_script(&[
-        ("db.demo.test".into(), "postgres".into()),
-        ("missing.demo.test".into(), "missing".into()),
-    ]);
+    std::fs::write(&hosts, initial_hosts).unwrap();
+    let script = render_tcp_alias_hosts_script(pairs);
     let output = std::process::Command::new("sh")
         .arg("-c")
         .arg(script.replace("/etc/hosts", &shell_quote(&hosts.display().to_string())))
@@ -937,14 +943,143 @@ fn tcp_alias_hosts_script_rewrites_existing_alias_entries() {
         )
         .output()
         .expect("run private hosts script");
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        std::fs::read_to_string(&hosts).unwrap(),
-        "127.0.0.1 localhost\n192.0.2.7 db.demo.test\n"
+    TcpAliasScriptResult {
+        output,
+        hosts: std::fs::read_to_string(hosts).unwrap(),
+    }
+}
+
+#[test]
+fn tcp_alias_hosts_report_all_resolved_aliases_as_written() {
+    let pairs = vec![
+        ("db.demo.test".to_owned(), "postgres".to_owned()),
+        ("cache.demo.test".to_owned(), "redis".to_owned()),
+    ];
+    let run = run_tcp_alias_hosts_script(
+        &pairs,
+        &[("postgres", "192.0.2.7"), ("redis", "192.0.2.8")],
+        "127.0.0.1 localhost\n192.0.2.1 db.demo.test\n192.0.2.2 db.demo.test\n",
     );
-    assert!(String::from_utf8(output.stderr)
-        .unwrap()
-        .contains("could not resolve service `missing`"));
+    assert!(run.output.status.success(), "{:?}", run.output);
+    let results = parse_tcp_alias_host_results(&run.output.stdout, &pairs).unwrap();
+    assert_eq!(
+        results,
+        super::gateway_aliases::TcpAliasHostResults {
+            written: vec![
+                "db.demo.test -> postgres".to_owned(),
+                "cache.demo.test -> redis".to_owned(),
+            ],
+            unresolved: vec![],
+        }
+    );
+    assert_eq!(
+        run.hosts,
+        "127.0.0.1 localhost\n192.0.2.7 db.demo.test\n192.0.2.8 cache.demo.test\n"
+    );
+
+    let mut report = effigy_containers::up_detached_report(&test_policy(), false, None);
+    super::annotate_tcp_alias_host_notes(&mut report, &results);
+    assert_eq!(
+        report.json["tcp_alias_hosts"]["aliases"],
+        serde_json::json!(["db.demo.test -> postgres", "cache.demo.test -> redis"])
+    );
+    assert_eq!(
+        report.json["tcp_alias_hosts"]["unresolved"],
+        serde_json::json!([])
+    );
+    assert!(report
+        .success_text
+        .contains("installed container TCP alias db.demo.test -> postgres"));
+    assert!(!report.success_text.contains("skipped unresolved"));
+}
+
+#[test]
+fn tcp_alias_hosts_report_partial_resolution_as_written_and_unresolved() {
+    let pairs = vec![
+        ("db.demo.test".to_owned(), "postgres".to_owned()),
+        ("cache.demo.test".to_owned(), "redis".to_owned()),
+    ];
+    let run = run_tcp_alias_hosts_script(
+        &pairs,
+        &[("postgres", "192.0.2.7")],
+        "127.0.0.1 localhost\n",
+    );
+    assert!(run.output.status.success(), "{:?}", run.output);
+    let results = parse_tcp_alias_host_results(&run.output.stdout, &pairs).unwrap();
+    assert_eq!(
+        results,
+        super::gateway_aliases::TcpAliasHostResults {
+            written: vec!["db.demo.test -> postgres".to_owned()],
+            unresolved: vec!["cache.demo.test -> redis".to_owned()],
+        }
+    );
+    assert_eq!(run.hosts, "127.0.0.1 localhost\n192.0.2.7 db.demo.test\n");
+    assert!(
+        String::from_utf8_lossy(&run.output.stderr).contains("could not resolve service `redis`")
+    );
+
+    let mut report = effigy_containers::up_detached_report(&test_policy(), false, None);
+    super::annotate_tcp_alias_host_notes(&mut report, &results);
+    assert_eq!(
+        report.json["tcp_alias_hosts"]["aliases"],
+        serde_json::json!(["db.demo.test -> postgres"])
+    );
+    assert_eq!(
+        report.json["tcp_alias_hosts"]["unresolved"],
+        serde_json::json!(["cache.demo.test -> redis"])
+    );
+    assert!(report
+        .success_text
+        .contains("installed container TCP alias db.demo.test -> postgres"));
+    assert!(report
+        .success_text
+        .contains("skipped unresolved container TCP alias cache.demo.test -> redis"));
+    assert!(report
+        .success_text
+        .contains("did not resolve inside the guest"));
+}
+
+#[test]
+fn tcp_alias_hosts_report_zero_resolved_aliases_as_unresolved() {
+    let pairs = vec![
+        ("db.demo.test".to_owned(), "postgres".to_owned()),
+        ("cache.demo.test".to_owned(), "redis".to_owned()),
+    ];
+    let run = run_tcp_alias_hosts_script(&pairs, &[], "127.0.0.1 localhost\n");
+    assert!(run.output.status.success(), "{:?}", run.output);
+    let results = parse_tcp_alias_host_results(&run.output.stdout, &pairs).unwrap();
+    assert_eq!(
+        results,
+        super::gateway_aliases::TcpAliasHostResults {
+            written: vec![],
+            unresolved: vec![
+                "db.demo.test -> postgres".to_owned(),
+                "cache.demo.test -> redis".to_owned(),
+            ],
+        }
+    );
+    assert_eq!(run.hosts, "127.0.0.1 localhost\n");
+
+    let mut report = effigy_containers::up_detached_report(&test_policy(), false, None);
+    super::annotate_tcp_alias_host_notes(&mut report, &results);
+    assert_eq!(
+        report.json["tcp_alias_hosts"]["aliases"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        report.json["tcp_alias_hosts"]["unresolved"],
+        serde_json::json!(["db.demo.test -> postgres", "cache.demo.test -> redis"])
+    );
+    assert!(!report
+        .success_text
+        .contains("installed container TCP alias"));
+    assert_eq!(
+        report
+            .success_text
+            .matches("skipped unresolved container TCP alias")
+            .count(),
+        2
+    );
 }
 
 #[test]
