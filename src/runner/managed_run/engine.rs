@@ -926,6 +926,15 @@ impl Owner {
                         exit.code
                     )));
                 }
+                if let Some(file) = &pending_secret {
+                    if file.try_exists().map_err(|_| {
+                        SpawnError::Failed("cannot observe managed secret acknowledgement".into())
+                    })? {
+                        return Err(SpawnError::Failed(
+                            "managed setup exited before reading its environment".into(),
+                        ));
+                    }
+                }
                 return Ok(());
             }
             // A filed stop, a signal or the owning client's death ends the
