@@ -271,7 +271,7 @@ pub(crate) fn inspect_bundle_dir_compatibility(
         }
     }
 
-    let defaults_path = bundle_dir.join(&defaults_rel);
+    let defaults_path = super::bundle_defaults_path(bundle_dir, manifest_path, &defaults_rel)?;
     if defaults_path.is_file() {
         if let Ok(source) = std::fs::read_to_string(&defaults_path) {
             let defaults_compat = extract_manifest_section_bounds(&defaults_path, &source)?;

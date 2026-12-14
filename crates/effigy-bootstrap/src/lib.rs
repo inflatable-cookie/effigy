@@ -702,11 +702,7 @@ pub fn derive_repo_name(repo_url: &str) -> Option<String> {
         return None;
     }
 
-    let tail = trimmed
-        .rsplit('/')
-        .next()
-        .or_else(|| trimmed.rsplit(':').next())
-        .unwrap_or(trimmed);
+    let tail = trimmed.rsplit(['/', ':']).next().unwrap_or(trimmed);
     let stripped = tail.strip_suffix(".git").unwrap_or(tail).trim();
     if stripped.is_empty() {
         None
@@ -716,7 +712,8 @@ pub fn derive_repo_name(repo_url: &str) -> Option<String> {
 }
 
 pub fn normalize_bootstrap_repo_url(repo_url: &str) -> String {
-    let trimmed = repo_url.trim();
+    let trimmed = repo_url.trim().trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
     if trimmed.is_empty()
         || trimmed.contains("://")
         || trimmed.starts_with('/')
@@ -729,7 +726,6 @@ pub fn normalize_bootstrap_repo_url(repo_url: &str) -> String {
 
     if let Some((host_part, path_part)) = trimmed.split_once(':') {
         if !path_part.is_empty()
-            && path_part.contains('/')
             && !path_part.starts_with('/')
             && (host_part.contains('@') || host_part.contains('.'))
         {
@@ -769,6 +765,7 @@ fn sync_root_checkout(
             args.push("--branch".to_owned());
             args.push(branch.to_owned());
         }
+        args.push("--".to_owned());
         args.push(repo_url.to_owned());
         args.push(destination.display().to_string());
         run_git_inherit(None, &args)?;
@@ -796,7 +793,7 @@ fn sync_root_checkout(
         )));
     }
 
-    run_git(destination, &["fetch", "origin"])?;
+    run_git(destination, &["fetch", "--", "origin"])?;
     if let Some(branch) = branch {
         run_git(destination, &["checkout", branch])?;
         run_git(destination, &["pull", "--ff-only", "origin", branch])?;
@@ -812,6 +809,19 @@ fn is_empty_directory(path: &Path) -> Result<bool, BootstrapError> {
         error,
     })?;
     Ok(entries.next().is_none())
+}
+
+fn parse_submodule_status(line: &str) -> Option<(char, &str)> {
+    let mut chars = line.chars();
+    let marker = chars.next()?;
+    let (_, path) = chars.as_str().trim_start().split_once(' ')?;
+    let path = path.trim_start();
+    let path = if marker != '-' && path.ends_with(')') {
+        path.rsplit_once(" (").map_or(path, |(path, _)| path)
+    } else {
+        path
+    };
+    (!path.is_empty()).then_some((marker, path))
 }
 
 /// `submodules = true` initialises submodules recursively at the commits
@@ -843,10 +853,9 @@ fn prepare_submodules(
         if line.is_empty() {
             continue;
         }
-        let mut chars = line.chars();
-        let marker = chars.next().unwrap_or(' ');
-        let rest = chars.as_str().trim();
-        let path = rest.split_whitespace().nth(1).unwrap_or(rest).to_owned();
+        let Some((marker, path)) = parse_submodule_status(line) else {
+            continue;
+        };
         match marker {
             '-' => missing = true,
             '+' => report.drift.push(format!(
@@ -866,8 +875,7 @@ fn prepare_submodules(
         if line.is_empty() || line.starts_with('-') {
             continue;
         }
-        let rest = line[1..].trim();
-        let Some(path) = rest.split_whitespace().nth(1) else {
+        let Some((_, path)) = parse_submodule_status(line) else {
             continue;
         };
         let submodule = repo_root.join(path);

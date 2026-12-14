@@ -317,6 +317,12 @@ automatic compatibility-fallback tag. `bundle sync` retains its v1 result fields
 and adds a `sources` map covering the bundle and catalog pins (and `notes` when
 update or fallback notes were emitted). A catalog-only declaration can sync too.
 Local path sources now report `applicable = true` because sync snapshots them.
+When a declaration changes while its old pin is kept, inspection reports the
+pinned source and marks it stale until sync selects the new declaration.
+
+Bundle descriptor input names must not be dotted prefixes of one another. The
+`bundle.defaults` path must be relative and stay within the bundle directory,
+including when it resolves through a symlink.
 
 ## Bundle Effigy version compatibility and tag fallback
 

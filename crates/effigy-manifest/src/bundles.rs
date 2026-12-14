@@ -294,7 +294,8 @@ fn resolve_local_bundle_defaults(
     validate_local_bundle_descriptor(manifest_path, &descriptor)?;
     let resolved = resolve_local_bundle_inputs(manifest_path, &descriptor, inputs, source)?;
 
-    let defaults_path = bundle_dir.join(&descriptor.bundle.defaults);
+    let defaults_path =
+        bundle_defaults_path(bundle_dir, manifest_path, &descriptor.bundle.defaults)?;
     let defaults_template =
         std::fs::read_to_string(&defaults_path).map_err(|error| ManifestError::Read {
             path: defaults_path.clone(),
@@ -321,7 +322,7 @@ fn resolve_local_bundle_defaults(
     )?;
     Ok(LocalBundleDefaults {
         defaults,
-        source_path: bundle_dir.join(&descriptor.bundle.defaults),
+        source_path: defaults_path,
         name: descriptor.bundle.name.trim().to_owned(),
         inputs: resolved.inputs,
     })
@@ -370,6 +371,33 @@ fn reject_retired_bundle_vault_keys(
     })
 }
 
+fn bundle_defaults_path(
+    bundle_dir: &Path,
+    manifest_path: &Path,
+    defaults: &str,
+) -> Result<PathBuf, ManifestError> {
+    let relative = Path::new(defaults);
+    let invalid = relative.as_os_str().is_empty()
+        || relative.components().any(|part| {
+            !matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        });
+    let path = bundle_dir.join(relative);
+    let escapes = match (bundle_dir.canonicalize(), path.canonicalize()) {
+        (Ok(root), Ok(target)) => !target.starts_with(root),
+        _ => false,
+    };
+    if invalid || escapes {
+        return Err(ManifestError::Compose {
+            path: manifest_path.to_path_buf(),
+            detail: format!("`bundle.defaults` must stay within the bundle directory: {defaults}"),
+        });
+    }
+    Ok(path)
+}
+
 fn validate_local_bundle_descriptor(
     manifest_path: &Path,
     descriptor: &LocalBundleDescriptor,
@@ -385,6 +413,20 @@ fn validate_local_bundle_descriptor(
         return Err(ManifestError::Compose {
             path: manifest_path.to_path_buf(),
             detail: format!("local bundle `{name}` `bundle.defaults` must not be empty"),
+        });
+    }
+    if Path::new(&descriptor.bundle.defaults)
+        .components()
+        .any(|part| {
+            !matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+    {
+        return Err(ManifestError::Compose {
+            path: manifest_path.to_path_buf(),
+            detail: "`bundle.defaults` must stay within the bundle directory".to_owned(),
         });
     }
     compatibility::BundleCompatibility::parse_bounds(
@@ -408,6 +450,21 @@ fn validate_local_bundle_descriptor(
                 path: manifest_path.to_path_buf(),
                 detail: format!(
                     "local bundle `{name}` input `{input_name}` collides with a reserved `[bundle]` selector key"
+                ),
+            });
+        }
+        if seen.iter().any(|other: &String| {
+            input_name
+                .strip_prefix(other.as_str())
+                .is_some_and(|suffix| suffix.starts_with('.'))
+                || other
+                    .strip_prefix(input_name)
+                    .is_some_and(|suffix| suffix.starts_with('.'))
+        }) {
+            return Err(ManifestError::Compose {
+                path: manifest_path.to_path_buf(),
+                detail: format!(
+                    "local bundle `{name}` input `{input_name}` collides with another input path"
                 ),
             });
         }
@@ -724,9 +781,7 @@ fn normalize_database_bundle_inputs(
         return Ok(());
     };
 
-    if !inputs.contains_key("databases") {
-        inputs.insert("databases".to_owned(), Value::Array(databases.clone()));
-    }
+    inputs.insert("databases".to_owned(), Value::Array(databases.clone()));
     let Some(primary) = databases.first().and_then(|value| value.as_str()) else {
         return Err(ManifestError::Compose {
             path: manifest_path.to_path_buf(),
@@ -1311,4 +1366,56 @@ pub(super) fn lookup_value_at_path_mut<'a>(
         current = current.as_table_mut()?.get_mut(segment)?;
     }
     Some(current)
+}
+
+#[cfg(test)]
+mod correctness_tests {
+    use super::*;
+
+    #[test]
+    fn descriptor_rejects_input_prefixes_and_escaping_defaults() {
+        for names in [["foo", "foo.bar"], ["foo.bar", "foo"]] {
+            let source = format!("[bundle]\nname = 'test'\n[[inputs]]\nname = '{}'\ntype = 'string'\n[[inputs]]\nname = '{}'\ntype = 'string'\n", names[0], names[1]);
+            let descriptor =
+                parse_bundle_descriptor_source(Path::new("bundle.toml"), &source).unwrap();
+            assert!(
+                validate_local_bundle_descriptor(Path::new("bundle.toml"), &descriptor).is_err()
+            );
+        }
+        for path in ["../outside.toml", "/outside.toml", "nested/../../outside"] {
+            let source = format!("[bundle]\nname = 'test'\ndefaults = '{path}'\n");
+            let descriptor =
+                parse_bundle_descriptor_source(Path::new("bundle.toml"), &source).unwrap();
+            assert!(
+                validate_local_bundle_descriptor(Path::new("bundle.toml"), &descriptor).is_err()
+            );
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("bundle.toml"), source).unwrap();
+            assert!(compatibility::inspect_bundle_dir_compatibility(
+                root.path(),
+                Path::new("effigy.toml")
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn database_inputs_are_written_back_trimmed() {
+        let mut inputs = BTreeMap::from([(
+            "databases".to_owned(),
+            Value::Array(vec![
+                Value::String(" app ".into()),
+                Value::String(" logs ".into()),
+            ]),
+        )]);
+        normalize_database_bundle_inputs(Path::new("effigy.toml"), "test", &mut inputs).unwrap();
+        assert_eq!(
+            inputs["databases"],
+            Value::Array(vec![
+                Value::String("app".into()),
+                Value::String("logs".into())
+            ])
+        );
+        assert_eq!(inputs["database"], Value::String("app".into()));
+    }
 }
