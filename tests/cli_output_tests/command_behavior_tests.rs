@@ -1203,6 +1203,77 @@ fn generation_wait_closes_on_a_different_generation_or_an_absent_pid() {
     assert_eq!(rounds.get(), 1, "an absent PID is closure");
 }
 
+/// The deep doctor's health workload, as the task `run` string the manifest
+/// carries: the shell records its background writer's PID, parks, then writes
+/// the leaked marker only when the park *completes*. Teardown reaches a tree
+/// one member at a time, so a `;` here would let a park that was signalled
+/// write the marker from the parking shell before that shell is signalled too.
+#[cfg(unix)]
+fn doctor_health_workload_run(
+    park: &str,
+    marker: &std::path::Path,
+    child_record: &std::path::Path,
+) -> String {
+    format!(
+        "sh -lc '({park} && printf leaked > {}) & printf %s $! > {}; wait'",
+        marker.display(),
+        child_record.display()
+    )
+}
+
+/// The leak marker is a survivor oracle, not a stop oracle: the workload writes
+/// it only when its park completes, so a park that a teardown ended (a non-zero
+/// status, which `false` reports as a signalled park does) cannot write it.
+#[cfg(unix)]
+#[test]
+fn doctor_health_workload_writes_its_marker_only_after_a_completed_park() {
+    // A completed park writes the marker: a survivor is what the doctor proof
+    // must catch, so the oracle has to fire for one.
+    let root = temp_execution_workspace("cli-doctor-health-marker-complete");
+    let marker = root.join("leaked-health-child");
+    let child_record = root.join("health-child-pid");
+    let run = doctor_health_workload_run("sleep 0.2", &marker, &child_record);
+    let completed = Command::new("sh")
+        .arg("-c")
+        .arg(&run)
+        .output_owned()
+        .expect("run the health workload to completion");
+    assert!(completed.status.success(), "{completed:?}");
+    assert_eq!(
+        fs::read_to_string(&marker).ok().as_deref(),
+        Some("leaked"),
+        "a completed park must write the marker"
+    );
+    let recorded = fs::read_to_string(&child_record)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok());
+    assert!(
+        recorded.is_some_and(|pid| pid > 0),
+        "the workload must record its writer PID"
+    );
+
+    // A park that was ended writes nothing, even though the parking shell is
+    // still live to run its next command.
+    let root = temp_execution_workspace("cli-doctor-health-marker-unfinished");
+    let marker = root.join("leaked-health-child");
+    let child_record = root.join("health-child-pid");
+    let run = doctor_health_workload_run("false", &marker, &child_record);
+    let unfinished = Command::new("sh")
+        .arg("-c")
+        .arg(&run)
+        .output_owned()
+        .expect("run the interrupted health workload");
+    assert!(unfinished.status.success(), "{unfinished:?}");
+    assert!(
+        child_record.exists(),
+        "the writer must have started and recorded its PID"
+    );
+    assert!(
+        !marker.exists(),
+        "a park that did not complete must not write the marker"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn cli_deep_doctor_timeout_terminates_health_process_tree() {
@@ -1216,14 +1287,13 @@ fn cli_deep_doctor_timeout_terminates_health_process_tree() {
     // the park's `sleep` while the parking shell is still live makes a `;` run
     // the write in the window before the shell itself is signalled. That window
     // is not a survivor, and only a park that ran its full 2s against doctor's
-    // 1s budget is.
+    // 1s budget is. The committed control
+    // (`doctor_health_workload_writes_its_marker_only_after_a_completed_park`)
+    // pins both sides of that oracle on this same builder.
+    let run = doctor_health_workload_run("sleep 2", &marker, &child_record);
     fs::write(
         root.join("effigy.toml"),
-        format!(
-            "[tasks.health]\nrun = \"sh -lc '(sleep 2 && printf leaked > {}) & printf %s $! > {}; wait'\"\n",
-            marker.display(),
-            child_record.display()
-        ),
+        format!("[tasks.health]\nrun = \"{run}\"\n"),
     )
     .expect("write manifest");
 
