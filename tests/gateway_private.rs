@@ -218,6 +218,39 @@ fn private_gateway_shutdown_handles_owned_term_int_and_inherited_ignore() {
 }
 
 #[test]
+fn private_gateway_down_returns_only_after_its_control_socket_is_gone() {
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let root = private_root(fixture.path(), "down-ack");
+    let mut child = spawn_private_gateway_daemon(&root, &effects, false);
+    let status = wait_for_gateway_status(&root, &mut child);
+    assert_eq!(status.pid, child.id());
+
+    // `down` returns success only after the stopping host's socket path is
+    // observed gone, so the path must already be absent when it returns.
+    let down = run_gateway(&root, "down", &effects, None, &[]);
+    assert_success(down.clone());
+    assert!(
+        !root.join("control.sock").exists(),
+        "down returned while the control socket was still present"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let exit = loop {
+        if let Some(exit) = child.try_wait().expect("poll the private gateway") {
+            break exit;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "private gateway {} outlived its down",
+            status.pid
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    assert!(exit.success(), "private gateway exited with {exit:?}");
+}
+
+#[test]
 #[ignore = "needs EFFIGY_PINNED_READER_EFC1478 naming that build's binary; run `effigy proof:gateway:pinned-reader`"]
 fn pinned_reader_reads_a_store_this_build_wrote() {
     let pinned = std::env::var_os("EFFIGY_PINNED_READER_EFC1478")

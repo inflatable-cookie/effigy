@@ -1032,3 +1032,34 @@ fn setup_needed_classifies_receipts_and_never_private_roots() {
     .unwrap();
     assert_eq!(setup_needed(&location), None);
 }
+
+#[test]
+fn a_refused_control_path_is_not_a_settled_stop_while_the_host_runs() {
+    // The host closes its listener before it unlinks the path. Between those
+    // two steps the path exists and refuses connections, which must keep the
+    // stop open until the stopping process is gone.
+    assert!(!stop_settled(ControlProbe::Refused, 7, "effigy", true));
+    assert!(stop_settled(ControlProbe::Refused, 7, "effigy", false));
+}
+
+#[test]
+fn a_stop_settles_only_when_the_path_is_gone_or_another_host_answers() {
+    assert!(stop_settled(ControlProbe::Absent, 7, "effigy", true));
+    let same_host = ControlProbe::Answered {
+        pid: 7,
+        identity: "effigy".to_owned(),
+    };
+    assert!(!stop_settled(same_host, 7, "effigy", true));
+    let replacement = ControlProbe::Answered {
+        pid: 8,
+        identity: "effigy".to_owned(),
+    };
+    assert!(stop_settled(replacement, 7, "effigy", true));
+    let other_identity = ControlProbe::Answered {
+        pid: 7,
+        identity: "barge".to_owned(),
+    };
+    assert!(stop_settled(other_identity, 7, "effigy", true));
+    assert!(!stop_settled(ControlProbe::Failed, 7, "effigy", true));
+    assert!(stop_settled(ControlProbe::Failed, 7, "effigy", false));
+}

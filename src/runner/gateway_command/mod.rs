@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::Duration;
 
-use barge_gateway::{Owner, Paths, RouteEntry, Stats, Status};
+use barge_gateway::{Client, Owner, Paths, RouteEntry, Stats, Status};
 use effigy_cli::{GatewayArgs, GatewayPrivateArgs, GatewaySubcommand};
 use serde::Serialize;
 use tokio::time::{sleep, timeout};
@@ -522,19 +522,11 @@ async fn stop_effigy_host(paths: &Paths) -> Result<Option<u32>, GatewayClientErr
         .map_err(|error| GatewayClientError::new("stop the machine gateway", error))?;
     drop(client);
     timeout(STOP_TIMEOUT, async {
-        // Wait for the stopping host to remove the socket. A new host may
-        // bind the same pathname, so a different host also settles this stop.
         loop {
-            match connect_optional(paths).await {
-                Ok(None) => break,
-                Ok(Some(mut client)) => {
-                    if read_status(&mut client).await.is_ok_and(|live| {
-                        live.pid != status.pid || live.identity != status.identity
-                    }) {
-                        break;
-                    }
-                }
-                Err(_) => {}
+            let probe = probe_after_stop(paths).await;
+            let running = effigy_process::process_is_running(status.pid);
+            if stop_settled(probe, status.pid, &status.identity, running) {
+                break;
             }
             sleep(CONTROL_POLL).await;
         }
@@ -550,6 +542,54 @@ async fn stop_effigy_host(paths: &Paths) -> Result<Option<u32>, GatewayClientErr
         )
     })?;
     Ok(Some(status.pid))
+}
+
+/// What one look at the control path found after Stop was acknowledged.
+#[derive(Debug, PartialEq, Eq)]
+enum ControlProbe {
+    /// The path is gone.
+    Absent,
+    /// The path exists, but nothing is listening on it.
+    Refused,
+    /// A host answered, with this pid and identity.
+    Answered { pid: u32, identity: String },
+    /// Any other failure during the probe.
+    Failed,
+}
+
+async fn probe_after_stop(paths: &Paths) -> ControlProbe {
+    match Client::connect(&paths.control).await {
+        Ok(mut client) => match read_status(&mut client).await {
+            Ok(live) => ControlProbe::Answered {
+                pid: live.pid,
+                identity: live.identity,
+            },
+            Err(_) => ControlProbe::Failed,
+        },
+        Err(barge_gateway::Error::Io(error)) => match error.kind() {
+            std::io::ErrorKind::NotFound => ControlProbe::Absent,
+            std::io::ErrorKind::ConnectionRefused => ControlProbe::Refused,
+            _ => ControlProbe::Failed,
+        },
+        Err(_) => ControlProbe::Failed,
+    }
+}
+
+/// Whether an acknowledged stop has settled.
+///
+/// The host closes its control listener before it unlinks the path, so a
+/// refused connection can mean the path is about to go. That is not settled
+/// while the stopping process still runs. A different host answering settles
+/// the stop, because it may bind the same pathname.
+fn stop_settled(probe: ControlProbe, pid: u32, identity: &str, process_running: bool) -> bool {
+    match probe {
+        ControlProbe::Absent => true,
+        ControlProbe::Answered {
+            pid: live_pid,
+            identity: live_identity,
+        } => live_pid != pid || live_identity != identity,
+        ControlProbe::Refused | ControlProbe::Failed => !process_running,
+    }
 }
 
 /// Every `effigy gateway` command result names this schema. These payloads
