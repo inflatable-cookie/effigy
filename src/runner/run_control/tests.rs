@@ -2530,17 +2530,9 @@ fn pid_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
-/// A real foreground owner is SIGKILLed while its TERM-ignoring workload
-/// survives: the sentinel still holds the gate, no parked snapshot has
-/// been published yet, and `run stop` surfaces the qualified retained
-/// custody. Killing the recorded workload pid afterwards (the conditional
-/// recovery the diagnostic names) lets the sentinel settle and release.
-#[test]
-fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
-    use std::os::unix::process::ExitStatusExt;
-
-    let directory = tempfile::tempdir().expect("checkout");
-    let root = directory.path().to_path_buf();
+/// Starts the ignored owner-child entry in `root` and returns its guard
+/// plus the run id and workload pid it published.
+fn spawn_retained_owner(root: &Path) -> (RetainedFixtureGuard, RunId, u32) {
     let mut guard = RetainedFixtureGuard {
         owner: Some(
             std::process::Command::new(std::env::current_exe().expect("locate the test binary"))
@@ -2550,16 +2542,15 @@ fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
                     "runner::run_control::tests::retained_custody_owner_child",
                     "--nocapture",
                 ])
-                .env(RETAINED_FIXTURE_ENV, &root)
+                .env(RETAINED_FIXTURE_ENV, root)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("start the real foreground owner"),
         ),
-        root: root.clone(),
+        root: root.to_path_buf(),
     };
-    let owner_pid = guard.owner.as_ref().expect("owner child").id();
     wait_for("the owner's run id and workload pid", || {
         root.join("retained-run-id").exists() && root.join("retained-workload-pid").exists()
     });
@@ -2571,7 +2562,7 @@ fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
             .try_wait()
             .expect("observe the owner")
             .is_none(),
-        "the owner exited before the fixture killed it"
+        "the owner exited before the fixture used it"
     );
     let id: RunId = std::fs::read_to_string(root.join("retained-run-id"))
         .expect("run id")
@@ -2583,6 +2574,22 @@ fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
         .trim()
         .parse()
         .expect("workload pid parses");
+    (guard, id, workload_pid)
+}
+
+/// A real foreground owner is SIGKILLed while its TERM-ignoring workload
+/// survives: the sentinel still holds the gate, no parked snapshot has
+/// been published yet, and `run stop` surfaces the qualified retained
+/// custody. Killing the recorded workload pid afterwards (the conditional
+/// recovery the diagnostic names) lets the sentinel settle and release.
+#[test]
+fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let directory = tempfile::tempdir().expect("checkout");
+    let root = directory.path().to_path_buf();
+    let (mut guard, id, workload_pid) = spawn_retained_owner(&root);
+    let owner_pid = guard.owner.as_ref().expect("owner child").id();
     assert!(pid_alive(workload_pid), "the workload leader is running");
 
     let mut owner = guard.owner.take().expect("owner child");
@@ -2668,6 +2675,212 @@ fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
     // The conditional recovery the diagnostic names: stop the surviving
     // workload through its recorded pid, and the sentinel settles and
     // releases the gate instead of holding it forever.
+    guard.kill_workload();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the sentinel did not release custody after the workload stopped"
+        );
+        match found(&root, id) {
+            Some(record) if record.foreground() => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        !pid_alive(workload_pid),
+        "the recorded workload pid is gone"
+    );
+}
+
+/// A record retained across signalling and waiting must not lend its
+/// lookup-time owner state to the diagnostic: when the owner is gone by
+/// the time the error is built, both unknown paths report the refreshed
+/// gone owner, never the stale live one (effigy#1361).
+#[test]
+fn stale_record_owner_state_is_refreshed_in_the_diagnostic() {
+    let directory = tempfile::tempdir().expect("checkout");
+    let target = target(directory.path(), "retained-stale");
+    let memory = TaskRun::begin_foreground(TaskRunRequest {
+        target: &target,
+        lock_wait_ms: 0,
+        custody: false,
+        scratch: false,
+        managed_run_token: None,
+        args: &[],
+        key: None,
+        admission: None,
+        cwd: None,
+    })
+    .expect("foreground admitted");
+    let id = memory.id();
+    let record = found(directory.path(), id).expect("the held run is readable");
+    assert_eq!(
+        record.retained_custody().expect("retained custody").owner,
+        "live"
+    );
+    // The owner exits after this record was taken; the record itself is
+    // the stale observation `stop_foreground` retains across its wait.
+    rewrite_holder_as_gone(directory.path(), id);
+    assert_eq!(
+        record.retained_custody().expect("retained custody").owner,
+        "live",
+        "the retained record still carries the lookup-time observation"
+    );
+
+    for error in [
+        parked_or_unknown(
+            &record,
+            "foreground owner is no longer verified; no signal was sent",
+        ),
+        signalled_pending_custody(
+            &record,
+            Duration::from_millis(50),
+            "the verified foreground owner was signalled but custody has not released its gate",
+        ),
+    ] {
+        let RunnerError::RunControl {
+            detail,
+            details_json,
+            ..
+        } = error
+        else {
+            panic!("expected run-control unknown, got {error:?}");
+        };
+        assert!(detail.contains("owner gone"), "{detail}");
+        assert!(!detail.contains("owner live"), "{detail}");
+        assert!(
+            detail.contains("may still be holding custody while it settles"),
+            "{detail}"
+        );
+        let envelope: serde_json::Value = serde_json::from_str(&details_json).expect("envelope");
+        assert_eq!(envelope["retained_custody"]["owner"], "gone", "{envelope}");
+    }
+    let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// When the diagnostic's refresh cannot answer, the stale owner verdict
+/// is dropped to an explicit unverified instead of being presented as
+/// current (effigy#1361).
+#[test]
+fn unrefreshable_record_is_reported_with_owner_unverified() {
+    let directory = tempfile::tempdir().expect("checkout");
+    let target = target(directory.path(), "retained-unrefreshable");
+    let memory = TaskRun::begin_foreground(TaskRunRequest {
+        target: &target,
+        lock_wait_ms: 0,
+        custody: false,
+        scratch: false,
+        managed_run_token: None,
+        args: &[],
+        key: None,
+        admission: None,
+        cwd: None,
+    })
+    .expect("foreground admitted");
+    let id = memory.id();
+    let record = found(directory.path(), id).expect("the held run is readable");
+    assert_eq!(
+        record.retained_custody().expect("retained custody").owner,
+        "live"
+    );
+    // Retire the gates directory so a refresh lookup can no longer find
+    // the foreground holder; the retained record is all that remains.
+    let state = directory.path().join(".effigy/state");
+    std::fs::rename(state.join("gates"), state.join("retired-gates"))
+        .expect("replace fixture gates");
+
+    let error = parked_or_unknown(
+        &record,
+        "foreground owner is no longer verified; no signal was sent",
+    );
+    let RunnerError::RunControl {
+        detail,
+        details_json,
+        ..
+    } = error
+    else {
+        panic!("expected run-control unknown, got {error:?}");
+    };
+    assert!(detail.contains("owner unverified"), "{detail}");
+    assert!(!detail.contains("owner live"), "{detail}");
+    assert!(!detail.contains("owner gone"), "{detail}");
+    let envelope: serde_json::Value = serde_json::from_str(&details_json).expect("envelope");
+    assert_eq!(
+        envelope["retained_custody"]["owner"], "unverified",
+        "{envelope}"
+    );
+
+    std::fs::rename(state.join("retired-gates"), state.join("gates")).expect("restore gates");
+    let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// The owner exits because `run stop` signalled it, while the sentinel
+/// retains custody settling the surviving workload: the timed-out
+/// diagnostic reports the refreshed gone owner and its recovery guidance,
+/// not the lookup-time live owner (effigy#1361).
+#[test]
+fn owner_exiting_during_stop_reports_gone_owner_while_custody_is_held() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let directory = tempfile::tempdir().expect("checkout");
+    let root = directory.path().to_path_buf();
+    let (mut guard, id, workload_pid) = spawn_retained_owner(&root);
+    let owner_pid = guard.owner.as_ref().expect("owner child").id();
+    assert!(pid_alive(workload_pid), "the workload leader is running");
+
+    let stop_root = root.clone();
+    let selector = id.to_string();
+    let stopping =
+        std::thread::spawn(move || stop(&stop_root, &selector, Duration::from_millis(1500), false));
+    let error = stopping
+        .join()
+        .expect("stop thread")
+        .expect_err("custody has not released within the stop wait");
+
+    // The verified owner's exit is stop's own TERM, delivered during the wait.
+    let mut owner = guard.owner.take().expect("owner child");
+    let status = owner.wait().expect("reap the owner");
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+    let RunnerError::RunControl {
+        detail,
+        details_json,
+        ..
+    } = error
+    else {
+        panic!("expected run-control unknown, got {error:?}");
+    };
+    assert!(
+        detail.contains("stop signal was delivered to the verified foreground owner"),
+        "{detail}"
+    );
+    assert!(detail.contains("owner gone"), "{detail}");
+    assert!(!detail.contains("owner live"), "{detail}");
+    assert!(
+        detail.contains("may still be holding custody while it settles"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("stopping them through their own owner may let the sentinel settle"),
+        "{detail}"
+    );
+    let envelope: serde_json::Value = serde_json::from_str(&details_json).expect("envelope");
+    assert_eq!(envelope["retained_custody"]["owner"], "gone", "{envelope}");
+    assert_eq!(
+        envelope["retained_custody"]["holder_pid"].as_u64(),
+        Some(u64::from(owner_pid)),
+        "{envelope}"
+    );
+    assert_eq!(
+        envelope["retained_custody"]["parked_snapshot"], "absent",
+        "{envelope}"
+    );
+
     guard.kill_workload();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {

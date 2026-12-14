@@ -992,6 +992,22 @@ fn parked_holder(
         .flatten()
 }
 
+/// Custody as observed now, not as the caller's retained record observed
+/// it at lookup (effigy#1361): `stop_foreground` keeps its record across
+/// signalling and waiting, so an owner that exits in between must not be
+/// reported from the stale observation. A refresh that cannot answer
+/// keeps the recorded gate and holder but states the owner unverified,
+/// never the stale live/gone verdict.
+fn fresh_retained_custody(record: &RunRecord) -> Option<RetainedCustody> {
+    match record.refresh() {
+        Lookup::Found(now) if now.foreground() => now.retained_custody(),
+        _ => record.retained_custody().map(|mut custody| {
+            custody.owner = "unverified";
+            custody
+        }),
+    }
+}
+
 /// The retained-custody sentence for a held foreground gate with no
 /// readable parked snapshot (effigy#1361): what still holds the gate, what
 /// the snapshot read proved (absent or unreadable), and the supported next
@@ -1003,7 +1019,7 @@ fn retained_custody_note(
     record: &RunRecord,
     snapshot: &ParkedSnapshot,
 ) -> Option<(String, RetainedCustody, &'static str)> {
-    let custody = record.retained_custody()?;
+    let custody = fresh_retained_custody(record)?;
     let run = &record.view.run_id;
     let (snapshot_state, snapshot_clause) = match snapshot {
         ParkedSnapshot::Present(_) => return None,
