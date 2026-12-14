@@ -105,6 +105,10 @@ fn builtin_test_plan_and_execution_lease_nextest_through_oxide() {
     let fixture = Fixture::new("builtin-test-oxide-nextest", POOL_SCHEMA_OK, true);
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_with(true))),
+        (
+            "XDG_CACHE_HOME",
+            Some(fixture.root.join("cache").display().to_string()),
+        ),
         ("EFFIGY_OXIDE_ESCAPE", None),
     ]);
 
@@ -136,6 +140,10 @@ fn builtin_test_routes_the_cargo_test_fallback_as_oxide_test() {
     let fixture = Fixture::new("builtin-test-oxide-cargo-test", POOL_SCHEMA_OK, false);
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_with(false))),
+        (
+            "XDG_CACHE_HOME",
+            Some(fixture.root.join("cache").display().to_string()),
+        ),
         ("EFFIGY_OXIDE_ESCAPE", None),
     ]);
 
@@ -158,6 +166,10 @@ fn builtin_test_escape_keeps_the_plain_cargo_route() {
     // The oxide stub records any call, so an empty log proves it was not used.
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_with(true))),
+        (
+            "XDG_CACHE_HOME",
+            Some(fixture.root.join("cache").display().to_string()),
+        ),
         ("EFFIGY_OXIDE_ESCAPE", Some("cargo".to_owned())),
     ]);
 
@@ -192,6 +204,10 @@ fn builtin_test_refuses_an_oxide_that_cannot_report_its_pool() {
     );
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_with(true))),
+        (
+            "XDG_CACHE_HOME",
+            Some(fixture.root.join("cache").display().to_string()),
+        ),
         ("EFFIGY_OXIDE_ESCAPE", None),
     ]);
 
@@ -216,6 +232,10 @@ fn builtin_test_reports_an_oxide_refused_suite_and_names_the_escape() {
     );
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_with(true))),
+        (
+            "XDG_CACHE_HOME",
+            Some(fixture.root.join("cache").display().to_string()),
+        ),
         ("EFFIGY_OXIDE_ESCAPE", None),
     ]);
 
@@ -243,6 +263,10 @@ fn builtin_test_plain_route_is_unchanged_when_oxide_is_absent() {
     // A PATH that reaches Cargo but never the host's own `oxide`.
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_without_oxide())),
+        (
+            "XDG_CACHE_HOME",
+            Some(fixture.root.join("cache").display().to_string()),
+        ),
         ("EFFIGY_OXIDE_ESCAPE", None),
     ]);
     fs::remove_file(fixture.bin.join("oxide")).expect("remove oxide stub");
