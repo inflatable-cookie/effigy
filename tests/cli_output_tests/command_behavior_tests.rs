@@ -1067,11 +1067,6 @@ fn bounded_doctor_output(
 /// Wait for the recorded process generation to be gone, with a deadline far
 /// beyond any admitted runner's teardown. A generation that still matches when
 /// the deadline passes is killed by its recorded PID before the proof fails.
-///
-/// An unreadable start identity is not closure: `ps` can refuse on a loaded
-/// host, and a refusal says nothing about the process it could not read. The
-/// wait therefore re-reads the identity on every round and falls back to plain
-/// liveness, so only an absent PID ends it without evidence.
 #[cfg(unix)]
 fn wait_for_recorded_generation_exit(
     pid: u32,
@@ -1079,21 +1074,46 @@ fn wait_for_recorded_generation_exit(
     deadline: Duration,
     label: &str,
 ) {
+    wait_for_generation_exit(
+        pid,
+        identity,
+        effigy_process::process_start_identity,
+        effigy_process::process_is_running,
+        deadline,
+        label,
+    );
+}
+
+/// The wait itself, with both observations supplied so the transient-read path
+/// is provable without making a real host refuse `ps`.
+///
+/// Closure is a readable different generation or confirmed PID absence. An
+/// unreadable start identity is neither: `ps` can refuse on a loaded host, and
+/// a refusal says nothing about the process it could not read, so the wait
+/// keeps polling while the PID is live instead of ending the proof.
+#[cfg(unix)]
+fn wait_for_generation_exit(
+    pid: u32,
+    identity: Option<&str>,
+    read_identity: impl Fn(u32) -> Option<String>,
+    pid_is_running: impl Fn(u32) -> bool,
+    deadline: Duration,
+    label: &str,
+) {
     let started = Instant::now();
-    let mut identity = identity.map(str::to_owned);
+    // A generation the caller could not sample is adopted from the first
+    // readable round, so an unreadable first sample is not closure either.
+    let mut recorded = identity.map(str::to_owned);
     loop {
-        match identity.as_deref() {
-            Some(recorded) => {
-                if !effigy_process::process_start_identity_matches(pid, recorded) {
-                    return;
-                }
+        if let Some(observed) = read_identity(pid) {
+            match recorded.as_deref() {
+                // A different generation owns the PID: the recorded one is gone.
+                Some(recorded) if observed != recorded => return,
+                Some(_) => {}
+                None => recorded = Some(observed),
             }
-            None => match effigy_process::process_start_identity(pid) {
-                // The generation became readable again: hold the wait to it.
-                Some(observed) => identity = Some(observed),
-                None if !effigy_process::process_is_running(pid) => return,
-                None => {}
-            },
+        } else if !pid_is_running(pid) {
+            return;
         }
         if started.elapsed() >= deadline {
             // The PID is this fixture's own record, so the owned stop runs even
@@ -1104,7 +1124,7 @@ fn wait_for_recorded_generation_exit(
                     nix::sys::signal::Signal::SIGKILL,
                 );
             }
-            match identity.as_deref() {
+            match recorded.as_deref() {
                 Some(recorded) => {
                     panic!("{label} PID {pid} generation {recorded} survived {deadline:?}")
                 }
@@ -1113,6 +1133,74 @@ fn wait_for_recorded_generation_exit(
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A refused identity read says nothing about the process it could not read, so
+/// the wait must poll through it while the PID is live and end only on a
+/// confirmed closure.
+#[cfg(unix)]
+#[test]
+fn generation_wait_polls_through_an_unreadable_live_generation() {
+    let rounds = std::cell::Cell::new(0_u32);
+    // Round 1 readable and matching, round 2 refused while live, round 3
+    // readable again, round 4 refused with the PID finally absent.
+    wait_for_generation_exit(
+        42_424,
+        Some("generation-a"),
+        |_| {
+            rounds.set(rounds.get() + 1);
+            match rounds.get() {
+                1 | 3 => Some("generation-a".to_owned()),
+                _ => None,
+            }
+        },
+        |_| rounds.get() < 4,
+        Duration::from_secs(5),
+        "unreadable-generation fixture",
+    );
+    assert_eq!(
+        rounds.get(),
+        4,
+        "a refused identity read must not end the wait while the PID is live"
+    );
+}
+
+/// The two observations that do close the wait: a readable different
+/// generation, and an absent PID.
+#[cfg(unix)]
+#[test]
+fn generation_wait_closes_on_a_different_generation_or_an_absent_pid() {
+    let rounds = std::cell::Cell::new(0_u32);
+    wait_for_generation_exit(
+        42_425,
+        Some("generation-a"),
+        |_| {
+            rounds.set(rounds.get() + 1);
+            Some("generation-b".to_owned())
+        },
+        |_| true,
+        Duration::from_secs(5),
+        "replaced-generation fixture",
+    );
+    assert_eq!(
+        rounds.get(),
+        1,
+        "a readable different generation is closure"
+    );
+
+    let rounds = std::cell::Cell::new(0_u32);
+    wait_for_generation_exit(
+        42_426,
+        Some("generation-a"),
+        |_| {
+            rounds.set(rounds.get() + 1);
+            None
+        },
+        |_| false,
+        Duration::from_secs(5),
+        "absent-pid fixture",
+    );
+    assert_eq!(rounds.get(), 1, "an absent PID is closure");
 }
 
 #[cfg(unix)]
