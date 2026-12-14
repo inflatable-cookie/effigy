@@ -809,6 +809,8 @@ At `systems.<name>.mounts[]`, `systems.<name>.workspaces.<name>.mounts[]`.
 | `catalog` | boolean |  |
 | `member` | string |  |
 | `options` | list of string |  |
+| `shared_cache` | string |  |
+| `shared_volume` | string |  |
 | `source` | string |  |
 | `target` | string |  |
 

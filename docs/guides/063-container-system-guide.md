@@ -798,6 +798,28 @@ mounts = [
 ]
 ```
 
+Two structured forms declare machine-shared state instead of a sibling path.
+Each table sets exactly one of `member`, `source`, `shared_volume` or
+`shared_cache`, and the two shared forms also need a `target`:
+
+```toml
+[systems.dev.workspaces.app]
+container = "web"
+mounts = [
+  { shared_volume = "effigy-shared-composer-home", target = "/home/dev/.config/composer" },
+  { shared_cache = "composer-cache", target = "/home/dev/.cache/composer" },
+]
+```
+
+`shared_volume` mounts a named volume every checkout on this machine shares.
+Compose sees it as external, and ownership never verifies, adopts or removes it
+as checkout data. `shared_cache` binds `<effigy_home>/shared/<name>`, which
+Effigy creates before Compose runs. The name must be a Docker volume name, or a
+single path segment, so it cannot leave its root. Neither form can declare
+`catalog = true`. A declared mount takes its guest target over the legacy
+php-fpm Composer defaults, so a bundle can declare its own Composer mounts;
+those defaults stay until they are retired.
+
 `container up` resolves these optional sources after runtime and shared
 service preparation, just before it submits the primary Compose up. A source
 that is absent then is skipped; a required catalog member still fails if it

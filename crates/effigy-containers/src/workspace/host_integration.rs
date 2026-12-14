@@ -12,8 +12,8 @@ use crate::{
 
 use super::{NamedVolumeOwner, RenderedWorkspaceMount};
 
-const PHP_FPM_COMPOSER_HOME_TARGET: &str = "/home/dev/.config/composer";
-const PHP_FPM_COMPOSER_CACHE_TARGET: &str = "/home/dev/.cache/composer";
+pub(super) const PHP_FPM_COMPOSER_HOME_TARGET: &str = "/home/dev/.config/composer";
+pub(super) const PHP_FPM_COMPOSER_CACHE_TARGET: &str = "/home/dev/.cache/composer";
 /// The one Composer home named volume Effigy shares across every PHP
 /// workspace on this host. It holds Composer auth and global state, so its
 /// lifetime belongs to the machine rather than to any single checkout. The
@@ -124,6 +124,7 @@ pub(crate) fn build_host_git_config_mount(
         source: None,
         named_volume: None,
         named_volume_owner: NamedVolumeOwner::Checkout,
+        shared_cache_dir: None,
     })
 }
 
@@ -154,6 +155,7 @@ pub(crate) fn build_host_ssh_known_hosts_mount(
         source: None,
         named_volume: None,
         named_volume_owner: NamedVolumeOwner::Checkout,
+        shared_cache_dir: None,
     })
 }
 
@@ -206,6 +208,7 @@ pub(crate) fn build_host_ssh_config_mount(
         source: None,
         named_volume: None,
         named_volume_owner: NamedVolumeOwner::Checkout,
+        shared_cache_dir: None,
     })
 }
 
@@ -235,6 +238,7 @@ pub(crate) fn build_host_ssh_dir_mount(
         source: None,
         named_volume: None,
         named_volume_owner: NamedVolumeOwner::Checkout,
+        shared_cache_dir: None,
     })
 }
 
@@ -256,6 +260,7 @@ pub(crate) fn build_host_ssh_agent_mount(
         source: None,
         named_volume: None,
         named_volume_owner: NamedVolumeOwner::Checkout,
+        shared_cache_dir: None,
     })
 }
 
@@ -311,6 +316,7 @@ pub(super) fn host_root_ca_mounts(cas: &HostRootCas) -> Vec<RenderedWorkspaceMou
             source: None,
             named_volume: None,
             named_volume_owner: NamedVolumeOwner::Checkout,
+            shared_cache_dir: None,
         })
     })
     .collect()
@@ -341,6 +347,7 @@ pub(crate) fn build_host_composer_home_mount(
         source: None,
         named_volume: None,
         named_volume_owner: NamedVolumeOwner::Checkout,
+        shared_cache_dir: None,
     }))
 }
 
@@ -365,6 +372,7 @@ pub(crate) fn build_shared_composer_home_mount(
         // no single checkout owns it: the machine's copy outlives and outranks
         // any one checkout's data.
         named_volume_owner: NamedVolumeOwner::HostShared,
+        shared_cache_dir: None,
     }))
 }
 
@@ -390,6 +398,8 @@ pub(crate) fn build_shared_composer_cache_mount(
         source: None,
         named_volume: None,
         named_volume_owner: NamedVolumeOwner::Checkout,
+        // The render binds this directory, so Prepare creates it from the render.
+        shared_cache_dir: Some(source),
     }))
 }
 

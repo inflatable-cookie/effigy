@@ -2113,6 +2113,12 @@
           },
           "type": "array"
         },
+        "shared_cache": {
+          "type": "string"
+        },
+        "shared_volume": {
+          "type": "string"
+        },
         "source": {
           "type": "string"
         },
