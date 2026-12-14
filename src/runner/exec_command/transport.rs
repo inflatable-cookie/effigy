@@ -288,7 +288,9 @@ pub(in crate::runner) fn run_managed_compose_exec_plan(
     policy: &EffectiveContainerPolicy,
     plan: &ContainerComposeInvocationPlan,
     capture: bool,
+    stream_command: bool,
 ) -> Result<Output, RunnerError> {
+    let attach_stdin = managed_attach_stdin(capture, stream_command);
     let parsed = parse_compose_exec_args(&plan.args)?;
     let binding = crate::runner::container_runtime_prep::verify_service_binding(
         &plan.repo_root,
@@ -309,7 +311,7 @@ pub(in crate::runner) fn run_managed_compose_exec_plan(
         // The managed engine supplied this private bootstrap. Keep all the
         // existing binding/reverification, user, cwd and command selection.
         let (program, mut args) =
-            verified_native_exec_invocation(policy, plan, &binding, !capture, None)?;
+            verified_native_exec_invocation(policy, plan, &binding, attach_stdin, None)?;
         let exec = args
             .iter()
             .position(|a| a == "exec")
@@ -327,9 +329,21 @@ pub(in crate::runner) fn run_managed_compose_exec_plan(
             label: "managed container exec".into(),
             ..plan.clone()
         };
-        return run_exec_process_plan(&relay, capture, None, None);
+        return run_exec_process_plan(&relay, capture, None, None, attach_stdin);
     }
-    run_verified_compose_exec_plan(policy, plan, &binding, capture, None, None)
+    run_verified_compose_exec_plan_with_stdin(
+        policy,
+        plan,
+        &binding,
+        capture,
+        None,
+        None,
+        attach_stdin,
+    )
+}
+
+fn managed_attach_stdin(capture: bool, stream_command: bool) -> bool {
+    !capture && !stream_command
 }
 
 fn run_owned_compose_exec_plan_with_deadline(
@@ -359,6 +373,26 @@ pub(in crate::runner) fn run_verified_compose_exec_plan(
     stdin_file: Option<&Path>,
     deadline: Option<Instant>,
 ) -> Result<Output, RunnerError> {
+    run_verified_compose_exec_plan_with_stdin(
+        policy,
+        plan,
+        binding,
+        capture,
+        stdin_file,
+        deadline,
+        stdin_file.is_some() || !capture,
+    )
+}
+
+fn run_verified_compose_exec_plan_with_stdin(
+    policy: &EffectiveContainerPolicy,
+    plan: &ContainerComposeInvocationPlan,
+    binding: &effigy_containers::exec::VerifiedComposeContainer,
+    capture: bool,
+    stdin_file: Option<&Path>,
+    deadline: Option<Instant>,
+    attach_stdin: bool,
+) -> Result<Output, RunnerError> {
     let parsed = parse_compose_exec_args(&plan.args)?;
     if binding.service() != Some(parsed.service.as_str()) {
         return Err(RunnerError::task_invocation(
@@ -381,6 +415,7 @@ pub(in crate::runner) fn run_verified_compose_exec_plan(
                 capture,
                 label: &plan.label,
                 stdin_file,
+                attach_stdin,
             },
             OsStr::new(binding.id()),
             colima::ColimaExecAdapters {
@@ -392,20 +427,15 @@ pub(in crate::runner) fn run_verified_compose_exec_plan(
             },
         );
     }
-    let (program, args) = verified_native_exec_invocation(
-        policy,
-        plan,
-        binding,
-        stdin_file.is_some() || !capture,
-        deadline,
-    )?;
+    let (program, args) =
+        verified_native_exec_invocation(policy, plan, binding, attach_stdin, deadline)?;
     let plan = ContainerComposeInvocationPlan {
         program,
         args,
         ..plan.clone()
     };
 
-    run_exec_process_plan(&plan, capture, stdin_file, deadline)
+    run_exec_process_plan(&plan, capture, stdin_file, deadline, attach_stdin)
 }
 
 /// Existing deadline-aware diagnosis/permission transport. It does not acquire
@@ -438,6 +468,7 @@ pub(in crate::runner) fn run_compose_exec_plan_with_deadline(
                 capture,
                 label: &plan.label,
                 stdin_file,
+                attach_stdin: stdin_file.is_some() || !capture,
             },
             &container_id,
             colima::ColimaExecAdapters {
@@ -449,7 +480,13 @@ pub(in crate::runner) fn run_compose_exec_plan_with_deadline(
             },
         );
     }
-    run_exec_process_plan(plan, capture, stdin_file, deadline)
+    run_exec_process_plan(
+        plan,
+        capture,
+        stdin_file,
+        deadline,
+        stdin_file.is_some() || !capture,
+    )
 }
 
 fn run_exec_process_plan(
@@ -457,6 +494,7 @@ fn run_exec_process_plan(
     capture: bool,
     stdin_file: Option<&Path>,
     deadline: Option<Instant>,
+    attach_stdin: bool,
 ) -> Result<Output, RunnerError> {
     if capture {
         return run_command_capture_until(
@@ -475,7 +513,11 @@ fn run_exec_process_plan(
     let mut child = command
         .current_dir(&plan.repo_root)
         .args(&plan.args)
-        .stdin(_terminal.inherit_stdio())
+        .stdin(if attach_stdin {
+            _terminal.inherit_stdio()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(_terminal.inherit_stdio())
         .stderr(_terminal.inherit_stdio())
         .spawn()
@@ -927,5 +969,43 @@ mod credential_bootstrap_tests {
             "{error}"
         );
         assert!(!error.to_string().contains(PASSWORD), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod managed_stream_tests {
+    use super::*;
+
+    #[test]
+    fn managed_noninteractive_stream_closes_stdin_and_omits_native_interactive_flag() {
+        let attach_stdin = managed_attach_stdin(false, true);
+        assert!(!attach_stdin);
+        assert!(managed_attach_stdin(false, false));
+        assert!(!managed_attach_stdin(true, false));
+
+        let mut plan = ContainerComposeInvocationPlan {
+            backend_id: BackendId::docker_compose(),
+            repo_root: std::env::temp_dir(),
+            profile: "fixture".into(),
+            action: ContainerAction::Exec,
+            program: "docker".into(),
+            args: ["compose", "exec", "-T", "app", "sh", "-c", "echo live"]
+                .map(OsString::from)
+                .to_vec(),
+            label: "managed stream".into(),
+        };
+        let args = verified_target_exec_args(&plan, "verified-container", attach_stdin).unwrap();
+        assert_eq!(args[0], "exec");
+        assert!(!args.iter().any(|arg| arg == "-i"));
+        let interactive = verified_target_exec_args(&plan, "verified-container", true).unwrap();
+        assert!(interactive.iter().any(|arg| arg == "-i"));
+
+        // Exercise the streamed process's actual stdin, not just the runtime argv.
+        plan.program = "/bin/sh".into();
+        plan.args = ["-c", "if read line; then exit 1; else exit 0; fi"]
+            .map(OsString::from)
+            .to_vec();
+        let output = run_exec_process_plan(&plan, false, None, None, attach_stdin).unwrap();
+        assert!(output.status.success());
     }
 }

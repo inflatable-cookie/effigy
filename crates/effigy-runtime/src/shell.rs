@@ -133,6 +133,72 @@ where
         bool,
     ) -> Result<Output, EffigyRuntimeError>,
 {
+    run_container_shell_with_streaming(
+        repo_root,
+        policy,
+        service,
+        working_dir,
+        ShellCommand {
+            command,
+            stream: false,
+        },
+        probe_shell,
+        run_exec,
+    )
+}
+
+/// Command-mode options for a resolved container shell.
+pub struct ShellCommand<'a> {
+    pub command: Option<&'a str>,
+    pub stream: bool,
+}
+
+/// Stream a managed command through its parent's pane capture.
+pub fn run_container_shell_with_streaming<FProbeShell, FRunExec>(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    service: &str,
+    working_dir: Option<&Path>,
+    options: ShellCommand<'_>,
+    probe_shell: FProbeShell,
+    run_exec: FRunExec,
+) -> Result<String, EffigyRuntimeError>
+where
+    FProbeShell: Fn(&Path, &EffectiveContainerPolicy, &str) -> Result<String, EffigyRuntimeError>,
+    FRunExec: Fn(
+        &EffectiveContainerPolicy,
+        &ContainerComposeInvocationPlan,
+        bool,
+    ) -> Result<Output, EffigyRuntimeError>,
+{
+    let ShellCommand { command, stream } = options;
+    if stream {
+        if let Some(command) = command {
+            let identity = resolve_workspace_exec_identity(repo_root, policy, service, &run_exec)?;
+            let args = build_container_shell_args(
+                service,
+                Some(command),
+                working_dir,
+                "/bin/sh",
+                identity.as_ref(),
+            );
+            let plan = crate::container_manager::compose_invocation_plan_from_args(
+                repo_root,
+                policy,
+                args,
+                ContainerAction::Shell,
+                "docker compose exec",
+            )?;
+            let output = run_exec(policy, &plan, false)?;
+            if !output.status.success() {
+                return Err(EffigyRuntimeError::task_invocation(format!(
+                    "docker compose exec exited with status {}",
+                    output.status
+                )));
+            }
+            return Ok(container_shell_completion(&policy.name, service));
+        }
+    }
     let shell = if command.is_none() {
         probe_shell(repo_root, policy, service)?
     } else {
@@ -450,6 +516,36 @@ mod tests {
         assert!(!should_fail_container_shell_exit(false, true));
         assert!(should_fail_container_shell_exit(true, false));
         assert!(!should_fail_container_shell_exit(true, true));
+    }
+
+    #[test]
+    fn managed_command_streams_without_capturing_until_exit() {
+        let policy = test_policy();
+        let calls = Mutex::new(Vec::new());
+        super::run_container_shell_with_streaming(
+            Path::new("/tmp/repo"),
+            &policy,
+            "app",
+            None,
+            super::ShellCommand {
+                command: Some("printf live"),
+                stream: true,
+            },
+            |_, _, _| unreachable!(),
+            |_, plan, capture| {
+                calls.lock().unwrap().push((plan.args.clone(), capture));
+                Ok(command_output(0, "", ""))
+            },
+        )
+        .unwrap();
+        let calls = calls.into_inner().unwrap();
+        assert!(!calls.last().unwrap().1, "workload must stream live");
+        assert!(calls
+            .last()
+            .unwrap()
+            .0
+            .iter()
+            .any(|arg| arg.to_string_lossy().contains("printf live")));
     }
 
     /// A command-mode run reports the one shared completion line, whatever

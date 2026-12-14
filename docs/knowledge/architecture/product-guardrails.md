@@ -89,7 +89,9 @@ when the real cause was two named services failing their health checks.
   keeps the pane bounded rather than a staircase of stale frames (effigy#729).
   The first spelling, `EFFIGY_INTERNAL_MANAGED_PANE=1`, is still honoured. The
   pane fact is presentation only: it never carries session, vault or listener
-  authority.
+  authority. Named-container managed workloads stream stdout and stderr into
+  that same host capture while they run, and the retained logs remain readable
+  after stop.
 - **Managed producer colour belongs behind custody.** Tom reversed the v0.16
   colour deferral on 2026-10-30: Cargo/Oxide colour in ANSI-capable managed
   panes is a v0.15 requirement. The canonical host log must contain only

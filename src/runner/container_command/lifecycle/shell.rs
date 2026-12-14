@@ -10,7 +10,7 @@ use crate::runner::fs_relay::RelayInvocation;
 use effigy_containers::fs_relay::detect::Invocation;
 use effigy_containers::EffectiveContainerPolicy;
 use effigy_runtime::shell::{
-    container_shell_completion, run_container_shell_with_resolved_session,
+    container_shell_completion, run_container_shell_with_streaming, ShellCommand,
 };
 use std::path::Path;
 use std::process::Output;
@@ -48,14 +48,19 @@ pub(in crate::runner::container_command) fn run_container_shell(
             )
         })
         .flatten();
-    let shell_output = run_container_shell_with_resolved_session(
+    let stream_command =
+        command.is_some() && std::env::var_os("EFFIGY_INTERNAL_MANAGED_STREAM").is_some();
+    let shell_output = run_container_shell_with_streaming(
         repo_root,
         &policy,
         service.as_str(),
         working_dir.as_deref(),
-        command,
+        ShellCommand {
+            command,
+            stream: stream_command,
+        },
         probe_runtime_shell_capability,
-        run_runtime_shell_exec,
+        |policy, plan, capture| run_runtime_shell_exec(policy, plan, capture, stream_command),
     );
     drop(relay);
     let shell_output = shell_output.map_err(RunnerError::from)?;
@@ -115,9 +120,15 @@ fn run_runtime_shell_exec(
     policy: &EffectiveContainerPolicy,
     plan: &effigy_containers::ContainerComposeInvocationPlan,
     capture: bool,
+    stream_command: bool,
 ) -> Result<Output, effigy_runtime::EffigyRuntimeError> {
-    crate::runner::exec_command::run_managed_compose_exec_plan(policy, plan, capture)
-        .map_err(runtime_error_from_runner)
+    crate::runner::exec_command::run_managed_compose_exec_plan(
+        policy,
+        plan,
+        capture,
+        stream_command,
+    )
+    .map_err(runtime_error_from_runner)
 }
 
 #[cfg(test)]

@@ -49,6 +49,7 @@ pub(super) struct ColimaDirectExecRequest<'a> {
     pub(super) capture: bool,
     pub(super) label: &'a str,
     pub(super) stdin_file: Option<&'a Path>,
+    pub(super) attach_stdin: bool,
 }
 
 pub(super) fn run_colima_direct_exec(
@@ -63,6 +64,7 @@ pub(super) fn run_colima_direct_exec(
         capture,
         label,
         stdin_file,
+        attach_stdin,
     } = request;
     let ColimaExecAdapters {
         parse_compose_exec_args,
@@ -70,12 +72,8 @@ pub(super) fn run_colima_direct_exec(
         format_args,
     } = adapters;
     let parsed = parse_compose_exec_args(compose_exec_args)?;
-    let resolved = colima_direct_exec_args(
-        policy,
-        &parsed,
-        stdin_file.is_some() || !capture,
-        container_id.to_os_string(),
-    );
+    let resolved =
+        colima_direct_exec_args(policy, &parsed, attach_stdin, container_id.to_os_string());
 
     if capture {
         return run_command_capture_allow_failure_with_stdin(
@@ -93,7 +91,11 @@ pub(super) fn run_colima_direct_exec(
     command
         .current_dir(repo_root)
         .args(&resolved)
-        .stdin(_terminal.inherit_stdio())
+        .stdin(if attach_stdin {
+            _terminal.inherit_stdio()
+        } else {
+            Stdio::null()
+        })
         .stdout(_terminal.inherit_stdio())
         .stderr(if suppress_exit_noise {
             Stdio::piped()

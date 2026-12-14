@@ -91,6 +91,72 @@ fn managed_apps_refuse_without_the_vault_and_deliver_only_at_exec() {
 }
 
 #[test]
+fn managed_container_pane_logs_stream_live_and_survive_stop() {
+    let fixture = StackFixture::new();
+    fixture.manifest("['tasks']", "compose-env");
+    let manifest = fs::read_to_string(fixture.root.join("effigy.toml"))
+        .unwrap()
+        .replace("secrets = 'required'", "")
+        .replace(
+            "printf \"managed app saw %s\\n\" \"$JWT\"",
+            "printf pane-log-fixture",
+        )
+        .replace("shutdown_on_exit = true", "shutdown_on_exit = false");
+    fs::write(fixture.root.join("effigy.toml"), manifest).unwrap();
+    let mut command = fixture.command(&["apps", "--headless"], false);
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = command.spawn_owned().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        let logs = fixture.run(&["apps", "logs", "api"], false);
+        let text = String::from_utf8_lossy(&logs.stdout);
+        if text.contains("pane stdout") && text.contains("pane stderr") {
+            break;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "managed run exited: {text}\n{}",
+            fixture.calls()
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing live output: {text}\n{}",
+            fixture.calls()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let followed = fixture.root.join("followed.log");
+    let mut follow_command = fixture.command(&["apps", "logs", "api", "--follow"], false);
+    follow_command
+        .stdout(fs::File::create(&followed).unwrap())
+        .stderr(Stdio::null());
+    let mut follower = follow_command.spawn_owned().unwrap();
+    loop {
+        let text = fs::read_to_string(&followed).unwrap_or_default();
+        if text.contains("pane stdout") && text.contains("pane stderr") {
+            break;
+        }
+        assert!(
+            follower.try_wait().unwrap().is_none(),
+            "follower exited: {text}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "follower missed output: {text}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    fixture.success(&fixture.run(&["apps", "stop"], false));
+    child.wait().unwrap();
+    assert!(follower.wait().unwrap().success());
+    let logs = fixture.success(&fixture.run(&["apps", "logs", "api"], false));
+    assert!(
+        logs.contains("pane stdout") && logs.contains("pane stderr"),
+        "{logs}"
+    );
+}
+
+#[test]
 fn required_container_key_still_gates_up_and_ensure_and_delivers_runtime_files() {
     let fixture = StackFixture::new();
     fixture.manifest("['containers']", "runtime-files");
@@ -542,7 +608,7 @@ concurrent = [
         .unwrap();
     }
 
-    fn run(&self, args: &[&str], unlocked: bool) -> Output {
+    fn command(&self, args: &[&str], unlocked: bool) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
         command
             .env_clear()
@@ -569,6 +635,10 @@ concurrent = [
             command.env("EFFIGY_SECRET_PASSPHRASE", PASSPHRASE);
         }
         command
+    }
+
+    fn run(&self, args: &[&str], unlocked: bool) -> Output {
+        self.command(args, unlocked)
             .output_owned()
             .expect("run Effigy against private fake Docker")
     }
@@ -743,6 +813,11 @@ case "$subcmd" in
     ;;
   exec)
     case "$*" in
+      *'pane-log-fixture'*)
+        printf 'pane stdout\n'
+        printf 'pane stderr\n' >&2
+        while :; do sleep 1; done
+        ;;
       *'managed app saw'*)
         [ -n "$jwt_by_name" ] && [ "$project" = workspace-project ] || exit 1
         [ "${JWT-unset}" = 'synthetic-''jwt-value' ] || exit 1
