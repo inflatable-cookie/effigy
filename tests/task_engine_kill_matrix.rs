@@ -40,27 +40,21 @@ durable = true
 run = "echo start >> runs.log; if [ \"${EFFIGY_FIXTURE_HOLD_SERIAL:-0}\" = 1 ]; then echo ready > holder.ready; while :; do sleep 1; done; fi; sleep 1; echo end >> runs.log"
 "#;
 
-/// Cargo doc/check invocations can relink the shared target while this matrix
-/// is running. Hold the exact candidate bytes in a private, immutable fixture
-/// image so ordinary cases exercise custody, not repeated image replacement.
-/// The explicit replacement test below still replaces its own executable.
-fn matrix_binary() -> &'static Path {
-    static IMAGE: OnceLock<PathBuf> = OnceLock::new();
-    IMAGE.get_or_init(|| {
-        let dir = effigy_test_support::Fixture::process_lifetime("effigy-kill-matrix-image-")
-            .expect("private candidate image");
-        let path = dir.as_path().join("effigy");
-        copy_binary(Path::new(env!("CARGO_BIN_EXE_effigy")), &path);
-        // Let the platform load this fresh image before starting a workload's
-        // readiness deadline. No task or state mutation happens here.
-        let version = Command::new(&path)
+/// Let the platform load the candidate before starting a workload's readiness
+/// deadline, then use Cargo's binary directly for the read-only matrix cases.
+/// The explicit replacement test below makes its own scoped writable copy.
+fn matrix_binary(home: &Path) -> &'static Path {
+    static WARMED: OnceLock<()> = OnceLock::new();
+    let path = Path::new(env!("CARGO_BIN_EXE_effigy"));
+    WARMED.get_or_init(|| {
+        let version = Command::new(path)
             .arg("--version")
-            .env("HOME", dir.as_path())
+            .env("HOME", home)
             .output_owned()
-            .expect("load candidate image");
+            .expect("load candidate binary");
         assert!(version.status.success(), "candidate load: {version:?}");
-        path
-    })
+    });
+    path
 }
 
 // Isolate the writable image descriptor from concurrent libtest forks. A child
@@ -95,7 +89,7 @@ impl Fixture {
     }
 
     fn effigy(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(matrix_binary());
+        let mut command = Command::new(matrix_binary(&self.home));
         command
             .args(args)
             .current_dir(&self.repo)
@@ -612,7 +606,7 @@ fn task_engine_runs_after_the_running_binary_is_replaced_on_disk() {
     let bin = fixture.home.join("bin");
     fs::create_dir_all(&bin).expect("bin dir");
     let copy = bin.join("effigy");
-    copy_binary(matrix_binary(), &copy);
+    copy_binary(matrix_binary(&fixture.home), &copy);
     fs::write(
         fixture.repo.join("effigy.toml"),
         r#"[tasks.rebuild]
