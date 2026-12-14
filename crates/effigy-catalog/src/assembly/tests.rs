@@ -27,6 +27,7 @@ default = [3306]
         compose_template: String::new(),
         dockerfile: None,
         config_variants: HashMap::new(),
+        config_variant_filenames: HashMap::new(),
         param_variants: HashMap::new(),
         source: FragmentSource::Baseline,
     };
@@ -388,4 +389,117 @@ fn directory_backed_non_conf_variant_preserves_stem_and_extension_selectors() {
         )
         .expect_err("ambiguous stem selector `my` must fail");
     assert!(matches!(err, CatalogError::VariantNotFound { .. }), "{err}");
+}
+
+#[test]
+fn dotted_conf_filenames_do_not_alias_default_or_prefix_selectors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let custom_dir = dir.path().join("db");
+    let configs_dir = custom_dir.join("configs");
+    std::fs::create_dir_all(&configs_dir).expect("create configs dir");
+    std::fs::write(
+        custom_dir.join("service.toml"),
+        "[service]\nname = \"db\"\ndescription = \"Custom DB\"\n",
+    )
+    .expect("write service.toml");
+    std::fs::write(
+        custom_dir.join("compose.fragment.yml"),
+        "services:\n  {{ service_name }}:\n    image: mariadb:10.11\n",
+    )
+    .expect("write compose.fragment.yml");
+    std::fs::write(configs_dir.join("default.staging.conf"), "staging = true\n")
+        .expect("write default.staging.conf");
+    std::fs::write(configs_dir.join("production.v1.conf"), "prod_v1 = true\n")
+        .expect("write production.v1.conf");
+
+    let assembler = ComposeAssembler::new(CatalogResolver::new(Some(dir.path().to_path_buf())));
+
+    // With no variant selected, `default.staging.conf` must NOT silently render
+    // as the default configuration.
+    let no_variant = assembler
+        .assemble(
+            &[ServiceDeclaration {
+                name: "db".to_string(),
+                catalog: "project/db".to_string(),
+                params: HashMap::new(),
+                variant: None,
+                config: None,
+            }],
+            "test",
+            ".",
+            ".effigy-catalog",
+            1000,
+            1000,
+        )
+        .expect("assemble without variant");
+    assert!(
+        !no_variant.config_files.contains_key("db.conf"),
+        "default.staging.conf must not render as implicit default: {:?}",
+        no_variant.config_files
+    );
+
+    // Explicit `default.staging` and `production.v1` must still resolve.
+    let staging = assembler
+        .assemble(
+            &[ServiceDeclaration {
+                name: "db".to_string(),
+                catalog: "project/db".to_string(),
+                params: HashMap::new(),
+                variant: Some("default.staging".to_string()),
+                config: None,
+            }],
+            "test",
+            ".",
+            ".effigy-catalog",
+            1000,
+            1000,
+        )
+        .expect("explicit `default.staging` must resolve");
+    assert_eq!(
+        staging.config_files.get("db.conf").map(String::as_str),
+        Some("staging = true")
+    );
+
+    let prod_v1 = assembler
+        .assemble(
+            &[ServiceDeclaration {
+                name: "db".to_string(),
+                catalog: "project/db".to_string(),
+                params: HashMap::new(),
+                variant: Some("production.v1".to_string()),
+                config: None,
+            }],
+            "test",
+            ".",
+            ".effigy-catalog",
+            1000,
+            1000,
+        )
+        .expect("explicit `production.v1` must resolve");
+    assert_eq!(
+        prod_v1.config_files.get("db.conf").map(String::as_str),
+        Some("prod_v1 = true")
+    );
+
+    // Selecting `production` must fail rather than aliasing `production.v1.conf`.
+    let prod_err = assembler
+        .assemble(
+            &[ServiceDeclaration {
+                name: "db".to_string(),
+                catalog: "project/db".to_string(),
+                params: HashMap::new(),
+                variant: Some("production".to_string()),
+                config: None,
+            }],
+            "test",
+            ".",
+            ".effigy-catalog",
+            1000,
+            1000,
+        )
+        .expect_err("`production` must not alias `production.v1.conf`");
+    assert!(
+        matches!(prod_err, CatalogError::VariantNotFound { .. }),
+        "{prod_err}"
+    );
 }
