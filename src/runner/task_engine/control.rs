@@ -90,7 +90,10 @@ impl RunRecord {
                 | effigy_kernel::ident::ProcessState::Stopped,
                 _,
             ) => "live",
-            Observed::Absent(_) => "gone",
+            // A zombie has exited and cannot act; only its parent's reap
+            // is outstanding, so it is gone, not unverified (contract 018).
+            Observed::Absent(_)
+            | Observed::Verified(effigy_kernel::ident::ProcessState::Zombie, _) => "gone",
             _ => "unverified",
         };
         Some(RetainedCustody {

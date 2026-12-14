@@ -1076,7 +1076,7 @@ fn parked_or_unknown(record: &RunRecord, reason: &str) -> RunnerError {
                 selector: &run,
                 state: "unknown",
                 reason,
-                holder: HolderView::of(&holder),
+                holder: HolderView::of(holder),
                 release_command: holder.release_command(),
             }),
         };
@@ -1128,7 +1128,7 @@ fn signalled_pending_custody(record: &RunRecord, wait: Duration, reason: &str) -
                 selector: &run,
                 state: "unknown",
                 reason,
-                holder: HolderView::of(&holder),
+                holder: HolderView::of(holder),
                 release_command: holder.release_command(),
             }),
         };
