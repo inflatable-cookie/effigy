@@ -885,19 +885,36 @@ impl Owner {
         index: usize,
         setup: &str,
     ) -> Result<(), SpawnError> {
-        let name = self.workloads[index].spec.name.clone();
-        let mut env =
-            workload_environment(&self.workloads[index].spec).map_err(SpawnError::Failed)?;
-        let pending_secret = crate::runner::managed_secrets::prepare(
+        let Owner {
+            workloads,
+            watch,
+            lost_while_blocked,
+            ..
+        } = self;
+        Self::run_setup_process(
             run,
-            &self.workloads[index].spec.env,
-            &mut env,
-            true,
+            &workloads[index].spec,
+            setup,
+            watch.as_ref(),
+            lost_while_blocked,
         )
-        .map_err(SpawnError::Failed)?;
+    }
+
+    fn run_setup_process(
+        run: &mut TaskRun,
+        workload: &WorkloadSpec,
+        setup: &str,
+        watch: Option<&OwnerWatch>,
+        lost_while_blocked: &mut bool,
+    ) -> Result<(), SpawnError> {
+        let name = workload.name.clone();
+        let mut env = workload_environment(workload).map_err(SpawnError::Failed)?;
+        let pending_secret =
+            crate::runner::managed_secrets::prepare(run, &workload.env, &mut env, true)
+                .map_err(SpawnError::Failed)?;
         let spec = ProcessSpec {
             argv: vec!["/bin/sh".into(), "-c".into(), setup.into()],
-            cwd: self.workloads[index].spec.cwd.clone(),
+            cwd: workload.cwd.clone(),
             env,
             grace: GRACE,
             lifetime: Lifetime::Finite(SETUP_BUDGET),
@@ -940,11 +957,9 @@ impl Owner {
             // A filed stop, a signal or the owning client's death ends the
             // setup as that stop: the run reports a cancelled outcome, not a
             // failed start.
-            if let Some(cause) =
-                pending_stop(run, self.watch.as_ref()).map_err(SpawnError::Failed)?
-            {
+            if let Some(cause) = pending_stop(run, watch).map_err(SpawnError::Failed)? {
                 if matches!(cause, StopCause::OwnerLost) {
-                    self.lost_while_blocked = true;
+                    *lost_while_blocked = true;
                 }
                 return Err(SpawnError::Stopped(cause));
             }
@@ -1602,5 +1617,107 @@ mod tests {
             End::Stopped(cause) => panic!("a failed setup is not a stop: {cause:?}"),
             _ => panic!("a failed setup is a failed start"),
         }
+    }
+
+    /// A setup that exits successfully without consuming its private delivery
+    /// file is an unacknowledged delivery, never a successful setup that lets
+    /// the workload start.
+    #[test]
+    fn owner_run_setup_rejects_an_unread_secret_delivery_before_workload_start() {
+        use crate::runner::task_engine::{EnvOverride, TaskRun, TaskRunRequest, TaskTarget};
+        use effigy_kernel::outcome::WorkloadOutcome;
+        use effigy_manifest::LoadedCatalog;
+
+        let repo = tempfile::tempdir().expect("checkout");
+        let catalog = LoadedCatalog::for_test(
+            "",
+            repo.path().to_owned(),
+            toml::from_str("").expect("empty manifest"),
+            0,
+        );
+        let target = TaskTarget::for_catalog(repo.path(), "delivery", &catalog);
+        let _home = crate::contract_test_support::EnvGuard::set_many(&[(
+            "HOME",
+            Some(repo.path().display().to_string()),
+        )]);
+        let mut run = TaskRun::begin_detached(TaskRunRequest {
+            target: &target,
+            lock_wait_ms: 0,
+            custody: false,
+            scratch: false,
+            managed_run_token: None,
+            args: &[],
+            key: None,
+            admission: None,
+            cwd: Some(repo.path()),
+        })
+        .expect("managed journal run");
+        let workload = super::WorkloadSpec {
+            name: "api".into(),
+            command: "touch workload-started".into(),
+            setup: Some("exit 0".into()),
+            cwd: repo.path().to_owned(),
+            env: vec![
+                (
+                    "DATABASE_URL".into(),
+                    EnvOverride::Secret("secret-value".into()),
+                ),
+                (
+                    crate::runner::managed_secrets::NAMES.into(),
+                    EnvOverride::Plain("DATABASE_URL".into()),
+                ),
+            ],
+            pty: true,
+            start_after_ms: 0,
+            shutdown_on_exit: false,
+            exec_group: None,
+        };
+        let mut lost_while_blocked = false;
+        let error = super::workload_start_command(Some("exit 0"), &workload.command, |setup| {
+            super::Owner::run_setup_process(
+                &mut run,
+                &workload,
+                setup,
+                None,
+                &mut lost_while_blocked,
+            )
+        })
+        .expect_err("the unread setup delivery must fail the setup");
+        assert!(
+            matches!(
+                error,
+                SpawnError::Failed(ref reason)
+                    if reason == "managed setup exited before reading its environment"
+            ),
+            "{error}"
+        );
+        assert!(!lost_while_blocked);
+        let delivery_root = repo.path().join(".effigy/managed-secrets");
+        let deliveries = std::fs::read_dir(&delivery_root)
+            .expect("delivery root")
+            .filter_map(Result::ok)
+            .flat_map(|entry| {
+                std::fs::read_dir(entry.path())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+            })
+            .filter(|entry| entry.file_name() == "env.delivery")
+            .count();
+        assert_eq!(deliveries, 1, "the unread delivery file remains");
+        assert!(
+            !repo.path().join("workload-started").exists(),
+            "the workload must not start"
+        );
+        let warnings = run.close(WorkloadOutcome::NotStarted);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            !delivery_root.exists()
+                || std::fs::read_dir(&delivery_root)
+                    .expect("delivery root")
+                    .next()
+                    .is_none(),
+            "settlement removes the unread delivery directory"
+        );
     }
 }
