@@ -239,12 +239,17 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
             &mask_names,
             data_volumes,
         );
-        rendered_host_shared_volumes.extend(host_shared_sources.iter().map(|source| {
-            renamed
-                .get(source)
-                .cloned()
-                .unwrap_or_else(|| source.clone())
-        }));
+        for source in &host_shared_sources {
+            // Compaction renames the mount to the compact platform name and
+            // keeps the input's own definition beside it, so one shared volume
+            // can be declared under both keys. Both are the machine's: record
+            // each name Compose will resolve, or the retained source definition
+            // re-enters checkout ownership as an ordinary volume.
+            rendered_host_shared_volumes.insert(source.clone());
+            if let Some(rendered) = renamed.get(source) {
+                rendered_host_shared_volumes.insert(rendered.clone());
+            }
+        }
         normalize_runtime_rewrite_paths(&mut parsed, &compose_dir, index == 0);
 
         let rewrite_path = if index == 0 {

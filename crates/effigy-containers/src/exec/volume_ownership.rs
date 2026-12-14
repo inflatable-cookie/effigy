@@ -1263,6 +1263,94 @@ mod tests {
         );
     }
 
+    /// The composer home reaches a rendered stack under two names: the source
+    /// it was injected with, which the rewrite keeps as an external definition,
+    /// and the compact name Compose mounts. A legacy raw-name volume another
+    /// project created must be admitted, not inspected as this checkout's.
+    #[test]
+    fn reuse_admits_a_legacy_raw_name_composer_home() {
+        crate::tests::with_temp_effigy_home("shared-composer-raw-name", |_home| {
+            let root = crate::tests::temp_repo("shared-composer-raw-name");
+            std::fs::write(
+                root.join("effigy.toml"),
+                r#"
+[containers]
+default = "web"
+
+[containers.web]
+primary_service = "app"
+
+[containers.web.services.app]
+catalog = "php-fpm"
+version = "8.3"
+
+[systems.dev]
+default_workspace = "app"
+
+[systems.dev.workspaces.app]
+container = "web"
+working_dir = "/var/www/html"
+"#,
+            )
+            .expect("write manifest");
+            // A raw-name volume an earlier project created, with that project's
+            // Compose label and no Effigy checkout labels.
+            let calls = root.join("calls");
+            let inspect = root.join("inspect.json");
+            std::fs::write(
+                &inspect,
+                serde_json::to_vec(&serde_json::json!([{
+                    "Name": SHARED_COMPOSER_HOME_VOLUME_SOURCE,
+                    "Labels": {"com.docker.compose.project": "cbs-decodelabs"}
+                }]))
+                .unwrap(),
+            )
+            .unwrap();
+            let script = format!(
+                "  *' volume ls --quiet '*) printf '%s\\n' '{}' ;;\n  *' volume inspect '*) /bin/cat '{}' ;;\n",
+                SHARED_COMPOSER_HOME_VOLUME_SOURCE,
+                inspect.display()
+            );
+            let bin = fake_runtime(&root, &calls, &script);
+            let _guard = PathGuard::with_docker_bin(&bin);
+
+            let policy = crate::tests::fixture_policy(&root, Some("web")).expect("policy");
+            let source = SHARED_COMPOSER_HOME_VOLUME_SOURCE.to_owned();
+            let compact = compact_named_volume_name(&source);
+
+            // The render keeps the source definition beside the compact one and
+            // reports both as the machine's.
+            let document: serde_yaml::Value =
+                serde_yaml::from_str(&policy.read_compose(&policy.compose_files[0]).expect("read"))
+                    .expect("parse rendered compose");
+            for name in [&source, &compact] {
+                assert_eq!(
+                    document["volumes"][name.as_str()]["external"].as_bool(),
+                    Some(true),
+                    "rendered `{name}` is external: {document:?}"
+                );
+            }
+            let render = policy.render.as_ref().expect("rendered policy");
+            for name in [&source, &compact] {
+                assert!(
+                    render.shared_named_volumes.contains(name),
+                    "the render reports `{name}` as host state: {:?}",
+                    render.shared_named_volumes
+                );
+            }
+
+            verify_compose_volume_reuse(&root, &policy)
+                .expect("a legacy raw-name shared volume is not checkout data");
+
+            let calls = std::fs::read_to_string(&calls).expect("read calls");
+            assert!(
+                !calls.contains("volume inspect"),
+                "neither shared name is inspected as checkout data: {calls}"
+            );
+            let _ = std::fs::remove_dir_all(root);
+        });
+    }
+
     /// Compose does not create an `external` volume, so the activation path
     /// creates a host-shared volume itself before `up`. It lands unlabelled,
     /// which is what keeps any single project's `down --volumes` off it.

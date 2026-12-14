@@ -33,8 +33,9 @@ pub struct Rendered {
     pub(crate) workspace_data_volumes: BTreeMap<String, crate::workspace::WorkspaceDataVolume>,
     pub(crate) workspace_data_owner_profile: Option<String>,
     /// Named volumes this render mounts from the host machine rather than from
-    /// this checkout, under the names Compose uses. Volume ownership never
-    /// verifies, adopts or removes one.
+    /// this checkout, under every name Compose will resolve for them — the
+    /// compact platform name it mounts and the source definition it keeps
+    /// beside it. Volume ownership never verifies, adopts or removes one.
     pub(crate) shared_named_volumes: std::collections::BTreeSet<String>,
 }
 
