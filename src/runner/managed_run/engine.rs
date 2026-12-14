@@ -70,6 +70,12 @@ pub(in crate::runner) fn supervise(session: EngineSession) -> Result<(), RunErro
         return Err(RunError::refused("the managed run payload is unreadable"));
     };
     task_engine::adopt_state_home(payload.state_home.clone());
+    // The internal supervisor entry bypasses the CLI's output setup.
+    let options = payload.options.as_ref();
+    effigy_ui::steps::configure_from_terminal(
+        options.is_some_and(|options| options.json_mode),
+        options.is_some_and(|options| options.verbose),
+    );
     let command = effigy_cli::Command::Task(effigy_cli::TaskInvocation {
         options: payload.options.clone(),
         name: payload.task.clone(),

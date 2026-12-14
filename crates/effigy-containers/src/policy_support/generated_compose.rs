@@ -2205,6 +2205,38 @@ services:
     }
 
     #[test]
+    fn generated_compose_enables_init_for_the_idle_workspace_only() {
+        let _lock = crate::test_env_lock();
+        let repo = tempfile::tempdir().expect("private checkout");
+        let root = repo.path().canonicalize().expect("canonical checkout");
+        std::fs::write(
+            root.join("effigy.toml"),
+            r#"
+[containers.web]
+primary_service = "app"
+working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "workspace-rust-bun"
+
+[containers.web.services.db]
+catalog = "postgres"
+version = "16"
+"#,
+        )
+        .expect("manifest");
+        let policy = crate::load_container_policy(&root, Some("web")).expect("policy");
+        let yaml = policy
+            .read_compose(&policy.compose_files[0])
+            .expect("compose");
+        let document = GeneratedComposeDocument::parse("web", "test", &yaml).expect("compose YAML");
+        assert_eq!(document.services["app"].extra["init"].as_bool(), Some(true));
+        for key in ["init", "stop_signal", "stop_grace_period"] {
+            assert!(!document.services["db"].extra.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
     fn generated_compose_mounts_runtime_secrets_read_only() {
         let _lock = crate::test_env_lock();
         let repo = tempfile::tempdir().expect("private checkout");
