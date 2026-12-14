@@ -187,7 +187,7 @@ pub(crate) async fn reconcile_desired_routes(
                     return Err(GatewayClientError::new(
                         "withdraw a stale machine gateway route",
                         error,
-                    ))
+                    ));
                 }
             }
         }
@@ -225,7 +225,7 @@ pub(crate) async fn reconcile_desired_routes(
                 return Err(GatewayClientError::new(
                     "register a machine gateway route",
                     error,
-                ))
+                ));
             }
         }
     }
@@ -254,7 +254,7 @@ pub(crate) async fn ensure_connected_and_reconcile(
             return Err(GatewayClientError::new(
                 "connect to the machine gateway",
                 error,
-            ))
+            ));
         }
     };
     reconcile_record(client, home, paths_alias_bind(paths, home)).await
@@ -485,6 +485,18 @@ pub(super) fn private_route_probe_listener_at(
     } else {
         status.endpoints.http
     }))
+}
+
+/// Resolves the live upstream `SocketAddr` registered for `domain` on the
+/// active machine (or selected private) gateway, if any.
+pub(crate) fn route_upstream_target(domain: &str) -> Option<std::net::SocketAddr> {
+    let paths = active_paths(selected_private_root().as_deref()).ok()?;
+    let routes = list_routes_sync(&paths).ok()??;
+    let wanted = normalized_name(domain);
+    routes
+        .into_iter()
+        .find(|entry| normalized_name(&entry.route.name) == wanted)
+        .and_then(|entry| entry.route.upstream.as_deref()?.parse().ok())
 }
 
 pub(crate) fn foreign_route(domain: &str, owner: impl fmt::Display) -> GatewayClientError {

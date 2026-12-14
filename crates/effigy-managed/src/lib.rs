@@ -108,6 +108,10 @@ pub struct ManagedTaskPlan {
 pub struct ManagedTaskReadiness {
     pub health_wait: bool,
     pub timeout_secs: u64,
+    /// `true` when the manifest explicitly set `health_wait_timeout_secs`,
+    /// keeping a hard deadline from workload start rather than waiting on
+    /// cold-build liveness before the backend listener opens.
+    pub timeout_explicit: bool,
     pub ready_message: Option<String>,
 }
 
@@ -118,6 +122,7 @@ impl Default for ManagedTaskReadiness {
         Self {
             health_wait: false,
             timeout_secs: DEFAULT_MANAGED_HEALTH_WAIT_TIMEOUT_SECS,
+            timeout_explicit: false,
             ready_message: None,
         }
     }

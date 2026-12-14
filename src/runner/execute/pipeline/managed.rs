@@ -1,9 +1,8 @@
 use super::super::super::container_command::support::validate_running_container_runtime_match;
 use super::super::super::gateway_command::gateway_up_for_managed_task;
 use super::super::super::managed_shell::{
-    managed_readiness_probe_urls, render_inline_compose_command,
-    render_inline_managed_exec_command, render_inline_managed_shell_command,
-    InlineManagedExecRequest,
+    render_inline_compose_command, render_inline_managed_exec_command,
+    render_inline_managed_shell_command, InlineManagedExecRequest,
 };
 use super::super::super::runtime_session_context::current_runtime_session_context;
 use super::super::super::workspace_command::run_workspace_with_repo_root_and_cleanup_override;
@@ -17,7 +16,7 @@ use crate::runner::execute::sequence_run::run_in_process_sequence_steps;
 use crate::runner::execute::workspace_seeded::inside_container_handoff;
 use crate::runner::managed_run::{
     self, Addressed, Binding, ClientStart, EnvironmentPlan, ExecGroupSpec, Front, HostProcessTab,
-    ManagedTab, OwnedRun, TabSource, WorkloadSpec,
+    ManagedTab, OwnedRun, RouteCheck, TabSource, WorkloadSpec,
 };
 use crate::runner::task_engine::{
     resolve_lock_wait_ms, RunKey, TaskRun, TaskRunRequest, TaskTarget,
@@ -1306,12 +1305,18 @@ fn environment_plan(
         up_env,
         borrowed: observe_runtime && inline.is_none() && environment_borrowed(&repo, policy),
         exec_probe: exec_workloads.then(|| policy.primary_service.clone()),
-        route_urls: if plan.readiness.health_wait {
-            managed_readiness_probe_urls(Some(policy))
+        routes: if plan.readiness.health_wait {
+            managed_readiness_route_checks(
+                &repo,
+                policy,
+                plan,
+                context.selection.catalog.manifest.deploy.as_ref(),
+            )
         } else {
             Vec::new()
         },
         readiness_budget: Duration::from_secs(plan.readiness.timeout_secs),
+        readiness_budget_explicit: plan.readiness.timeout_explicit,
         ready_lines,
     }))
 }
@@ -1335,6 +1340,199 @@ fn environment_borrowed(repo: &std::path::Path, policy: &EffectiveContainerPolic
             crate::runner::environment::running(repo, policy),
             Ok(Observed::Verified(false, _))
         )
+}
+
+/// Builds `health_wait` route checks with reliable manifest-derived workload
+/// ownership (never inferred from DNS labels):
+/// 1. Distinct container `service` matching a workload's `process.service`.
+/// 2. Declared route `port` matching a container workload's `delivered_env["PORT"]`.
+/// 3. `[[deploy.model.services]]` declaring the route domain and matching a
+///    container workload by service name or `source_root` cwd.
+/// 4. Unambiguous single container workload on the primary service.
+fn managed_readiness_route_checks(
+    repo: &std::path::Path,
+    policy: &EffectiveContainerPolicy,
+    plan: &effigy_managed::ManagedTaskPlan,
+    deploy: Option<&toml::Value>,
+) -> Vec<RouteCheck> {
+    let container_workloads: Vec<&effigy_managed::ManagedProcessSpec> = plan
+        .processes
+        .iter()
+        .filter(|process| process.role == ManagedProcessRole::Standard && !process.run_on_host)
+        .collect();
+    let deploy_services = deploy_service_domain_owners(deploy);
+    let mut seen = std::collections::HashSet::new();
+    policy
+        .dns_routes
+        .iter()
+        .filter(|route| route.target_host.is_none())
+        .filter_map(|route| {
+            let domain = route.domain.trim();
+            if domain.is_empty() {
+                return None;
+            }
+            let scheme = if route.tls { "https" } else { "http" };
+            let url = format!("{scheme}://{domain}");
+            if !seen.insert(url.clone()) {
+                return None;
+            }
+            let owner_workloads = resolve_route_owner_workloads(
+                repo,
+                policy,
+                route,
+                &container_workloads,
+                &deploy_services,
+            );
+            let container_service = route
+                .service
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(policy.primary_service.as_str())
+                .to_owned();
+            Some(RouteCheck {
+                url,
+                owner_workloads,
+                container_service: Some(container_service),
+                container_port: route.port,
+            })
+        })
+        .collect()
+}
+
+struct DeployServiceDomainOwner {
+    name: String,
+    source_root: Option<String>,
+    domains: Vec<String>,
+}
+
+fn deploy_service_domain_owners(deploy: Option<&toml::Value>) -> Vec<DeployServiceDomainOwner> {
+    let Some(services) = deploy
+        .and_then(|value| value.get("model"))
+        .and_then(|model| model.get("services"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    services
+        .iter()
+        .filter_map(|service| {
+            let name = service.get("name")?.as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let source_root = service
+                .get("source_root")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let domains = service
+                .get("domains")
+                .and_then(toml::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(toml::Value::as_str)
+                        .map(|domain| domain.trim().to_ascii_lowercase())
+                        .filter(|domain| !domain.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            Some(DeployServiceDomainOwner {
+                name: name.to_owned(),
+                source_root,
+                domains,
+            })
+        })
+        .collect()
+}
+
+fn resolve_route_owner_workloads(
+    repo: &std::path::Path,
+    policy: &EffectiveContainerPolicy,
+    route: &effigy_containers::EffectiveDnsRoute,
+    container_workloads: &[&effigy_managed::ManagedProcessSpec],
+    deploy_services: &[DeployServiceDomainOwner],
+) -> Vec<String> {
+    if container_workloads.is_empty() {
+        return Vec::new();
+    }
+    let route_service = route
+        .service
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let is_primary_service = route_service.is_none_or(|svc| svc == policy.primary_service);
+    if !is_primary_service {
+        // Non-primary container service (e.g. silo, mailpit, dbgate): only owned by
+        // workloads that explicitly target that service.
+        return container_workloads
+            .iter()
+            .filter(|process| process.service.as_deref() == route_service)
+            .map(|process| process.name.clone())
+            .collect();
+    }
+    // 1. Exact `PORT` match in a workload's declared `delivered_env`.
+    if let Some(port) = route.port {
+        let port_text = port.to_string();
+        let port_owners: Vec<String> = container_workloads
+            .iter()
+            .filter(|process| {
+                process
+                    .delivered_env
+                    .get("PORT")
+                    .is_some_and(|value| value.trim() == port_text)
+            })
+            .map(|process| process.name.clone())
+            .collect();
+        if !port_owners.is_empty() {
+            return port_owners;
+        }
+    }
+    // 2. Explicit `[[deploy.model.services]]` domain ownership.
+    let domain_lower = route.domain.trim().to_ascii_lowercase();
+    let declared_lower = route.declared().trim().to_ascii_lowercase();
+    let mut deploy_owners = Vec::new();
+    for service in deploy_services {
+        if !service
+            .domains
+            .iter()
+            .any(|domain| *domain == domain_lower || *domain == declared_lower)
+        {
+            continue;
+        }
+        let by_name: Vec<String> = container_workloads
+            .iter()
+            .filter(|process| process.name.eq_ignore_ascii_case(&service.name))
+            .map(|process| process.name.clone())
+            .collect();
+        if !by_name.is_empty() {
+            deploy_owners.extend(by_name);
+            continue;
+        }
+        if let Some(source_root) = &service.source_root {
+            let service_cwd = repo.join(source_root);
+            let by_cwd: Vec<String> = container_workloads
+                .iter()
+                .filter(|process| process.cwd == service_cwd)
+                .map(|process| process.name.clone())
+                .collect();
+            if by_cwd.len() == 1 {
+                deploy_owners.extend(by_cwd);
+            }
+        }
+    }
+    if !deploy_owners.is_empty() {
+        deploy_owners.sort();
+        deploy_owners.dedup();
+        return deploy_owners;
+    }
+    // 3. Single container workload unambiguously owns primary-service routes.
+    if container_workloads.len() == 1 {
+        return vec![container_workloads[0].name.clone()];
+    }
+    Vec::new()
 }
 
 fn managed_environment_up_command(
@@ -2271,5 +2469,91 @@ working_dir = "/workspace"
         assert_eq!(order, vec!["api".to_owned()]);
         assert_eq!(tabs.len(), 1);
         assert!(matches!(tabs[0].source, TabSource::Workload));
+    }
+
+    #[test]
+    fn managed_readiness_route_checks_derives_reliable_owners_from_manifest() {
+        use effigy_containers::EffectiveDnsRoute;
+
+        let repo = PathBuf::from("/repo");
+        let mut policy = test_policy();
+        policy.primary_service = "workspace".to_owned();
+        policy.dns_routes = vec![
+            EffectiveDnsRoute {
+                domain: "acme.test".to_owned(),
+                declared_domain: "acme.test".to_owned(),
+                tls: true,
+                port: Some(5173),
+                service: Some("workspace".to_owned()),
+                target_host: None,
+            },
+            EffectiveDnsRoute {
+                domain: "api.acme.test".to_owned(),
+                declared_domain: "api.acme.test".to_owned(),
+                tls: true,
+                port: Some(3000),
+                service: Some("workspace".to_owned()),
+                target_host: None,
+            },
+            EffectiveDnsRoute {
+                domain: "mailpit.acme.test".to_owned(),
+                declared_domain: "mailpit.acme.test".to_owned(),
+                tls: true,
+                port: Some(8025),
+                service: Some("mailpit".to_owned()),
+                target_host: None,
+            },
+        ];
+
+        let mut front = process("front", ManagedProcessRole::Standard);
+        front.cwd = repo.join("app-front");
+        let mut api = process("api", ManagedProcessRole::Standard);
+        api.cwd = repo.join("app-api");
+        api.delivered_env
+            .insert("PORT".to_owned(), "3000".to_owned());
+        let jobs = process("jobs", ManagedProcessRole::Standard);
+        let migrate = process("migrate", ManagedProcessRole::Standard);
+
+        let plan = effigy_managed::ManagedTaskPlan {
+            mode: "tui".to_owned(),
+            profile: "default".to_owned(),
+            processes: vec![front, api, jobs, migrate],
+            owns_environment: true,
+            tab_order: Vec::new(),
+            fail_on_non_zero: true,
+            passthrough: Vec::new(),
+            gateway_auto_start: true,
+            readiness: effigy_managed::ManagedTaskReadiness {
+                health_wait: true,
+                ..Default::default()
+            },
+        };
+        let deploy: toml::Value = toml::from_str(
+            r#"
+[model]
+[[model.services]]
+name = "front"
+source_root = "app-front"
+domains = ["acme.test"]
+
+[[model.services]]
+name = "api"
+source_root = "app-api"
+domains = ["api.acme.test"]
+"#,
+        )
+        .expect("deploy model");
+
+        let checks = super::managed_readiness_route_checks(&repo, &policy, &plan, Some(&deploy));
+        assert_eq!(checks.len(), 3);
+        assert_eq!(checks[0].url, "https://acme.test");
+        assert_eq!(checks[0].owner_workloads, vec!["front".to_owned()]);
+        assert_eq!(checks[1].url, "https://api.acme.test");
+        assert_eq!(checks[1].owner_workloads, vec!["api".to_owned()]);
+        assert_eq!(checks[2].url, "https://mailpit.acme.test");
+        assert!(
+            checks[2].owner_workloads.is_empty(),
+            "compose infrastructure service route has no managed exec owner"
+        );
     }
 }

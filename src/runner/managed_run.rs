@@ -31,7 +31,7 @@ pub(in crate::runner) use engine::{
     own, record_gateway, take_owner, workload_env, ExecGroupSpec, OwnedRun, OwnerSession,
     WorkloadSpec, EXEC_NONCE,
 };
-pub(in crate::runner) use environment::EnvironmentPlan;
+pub(in crate::runner) use environment::{EnvironmentPlan, RouteCheck};
 #[cfg(test)]
 pub(in crate::runner) use host_tabs::HostFollower;
 pub(in crate::runner) use host_tabs::HostProcessTab;
