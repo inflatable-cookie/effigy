@@ -46,6 +46,16 @@ pub(in crate::runner) struct RetainedCustody {
     pub(in crate::runner) task: String,
 }
 
+/// What a parked-snapshot read proved for one run.
+#[derive(Debug, Clone)]
+pub(in crate::runner) enum ParkedSnapshot {
+    Present(effigy_kernel::supervise::park::ParkedHolder),
+    /// No snapshot file was found.
+    Absent,
+    /// A snapshot read failed; its holder can neither be named nor ruled out.
+    Unreadable(String),
+}
+
 #[derive(Debug, Clone)]
 enum RunSource {
     Journal(RunSummary),
@@ -91,14 +101,15 @@ impl RunRecord {
         })
     }
 
-    /// The parked-sentinel snapshot this run wrote, if the memory guard is
-    /// still holding the checkout gates (effigy#1034).
-    pub(in crate::runner) fn parked_snapshot(
-        &self,
-    ) -> Option<effigy_kernel::supervise::park::ParkedHolder> {
-        effigy_kernel::supervise::park::read_snapshot(&self.root, &self.view.run_id)
-            .ok()
-            .flatten()
+    /// What a read of the parked snapshot proved. A read error is unreadable
+    /// evidence, never absence: the sentinel may already be parked while
+    /// snapshot publication or reading fails (effigy#1361).
+    pub(in crate::runner) fn parked_snapshot_observed(&self) -> ParkedSnapshot {
+        match effigy_kernel::supervise::park::read_snapshot(&self.root, &self.view.run_id) {
+            Ok(Some(holder)) => ParkedSnapshot::Present(holder),
+            Ok(None) => ParkedSnapshot::Absent,
+            Err(error) => ParkedSnapshot::Unreadable(error.to_string()),
+        }
     }
     /// A terminal-record run: settled, with no live owner and no recoverable
     /// process identity.

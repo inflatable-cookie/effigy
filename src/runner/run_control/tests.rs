@@ -2058,8 +2058,12 @@ fn signalled_foreground_pending_custody_names_the_signal_and_the_status_recheck(
     // No parked snapshot either: the retained live custody is surfaced
     // instead of the bare unknown (effigy#1361).
     assert!(detail.contains("Retained custody"), "{detail}");
-    assert!(detail.contains("no parked snapshot exists yet"), "{detail}");
+    assert!(detail.contains("no parked snapshot was found"), "{detail}");
     assert!(detail.contains("owner live"), "{detail}");
+    assert_eq!(
+        envelope["retained_custody"]["parked_snapshot"], "absent",
+        "{envelope}"
+    );
     assert_eq!(envelope["retained_custody"]["owner"], "live", "{envelope}");
     assert_eq!(
         envelope["retained_custody"]["holder_pid"].as_u64(),
@@ -2205,11 +2209,13 @@ fn unsignalled_unknown_paths_keep_their_existing_wording() {
 }
 
 /// An interrupted foreground run whose gate is still held, with no parked
-/// snapshot yet, surfaces the retained custody in `run stop` instead of the
-/// bare unknown: what holds the gate, why `run release` does not apply
-/// while the sentinel waits on surviving child processes, and the supported
-/// next step (effigy#1361). No signal is sent and no sentinel pid is
-/// fabricated from the gone owner's recorded holder pid.
+/// snapshot found, surfaces the retained custody in `run stop` instead of
+/// the bare unknown: what holds the gate, that `run release` applies only
+/// once the sentinel parks and publishes a snapshot, and a qualified
+/// possible cause with its conditional recovery (effigy#1361). No signal
+/// is sent and no sentinel pid is fabricated from the gone owner's
+/// recorded holder pid. The real owner-death fixture below proves the
+/// same surface against a process that actually died.
 #[test]
 fn interrupted_foreground_stop_without_a_parked_snapshot_surfaces_retained_custody() {
     let directory = tempfile::tempdir().expect("checkout");
@@ -2233,7 +2239,10 @@ fn interrupted_foreground_stop_without_a_parked_snapshot_surfaces_retained_custo
 
     let record = found(directory.path(), id).expect("the held run is readable");
     assert_eq!(record.view.state, "interrupted");
-    assert!(record.parked_snapshot().is_none());
+    assert!(matches!(
+        record.parked_snapshot_observed(),
+        ParkedSnapshot::Absent
+    ));
     let custody = record.retained_custody().expect("retained custody");
     assert_eq!(custody.owner, "gone");
     assert_eq!(custody.holder_pid, i32::MAX as u32 - 1);
@@ -2263,19 +2272,37 @@ fn interrupted_foreground_stop_without_a_parked_snapshot_surfaces_retained_custo
         detail.contains(&format!("recorded holder pid {}", i32::MAX - 1)),
         "{detail}"
     );
-    assert!(detail.contains("no parked snapshot exists yet"), "{detail}");
+    assert!(detail.contains("no parked snapshot was found"), "{detail}");
     assert!(
         detail.contains(&format!("effigy run release {id}")),
         "{detail}"
     );
-    assert!(detail.contains("does not apply"), "{detail}");
+    assert!(
+        detail.contains("applies only once the sentinel has parked"),
+        "{detail}"
+    );
+    // The cause is qualified, never asserted: a held gate and a gone owner
+    // do not prove which processes, if any, still delay the sentinel.
+    assert!(
+        detail.contains("may still be holding custody while it settles"),
+        "{detail}"
+    );
+    assert!(detail.contains("for example"), "{detail}");
     assert!(detail.contains("watch-pipe peer"), "{detail}");
+    assert!(
+        !detail.contains("is still waiting on surviving child processes"),
+        "{detail}"
+    );
     assert!(
         detail.contains(&format!("effigy run status {id}")),
         "{detail}"
     );
     assert!(
-        detail.contains("stop the surviving child process group"),
+        detail.contains("stopping them through their own owner may let the sentinel settle"),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains("stop the surviving child process group"),
         "{detail}"
     );
     assert!(!detail.contains("The run itself is unaffected"), "{detail}");
@@ -2295,6 +2322,10 @@ fn interrupted_foreground_stop_without_a_parked_snapshot_surfaces_retained_custo
     );
     assert_eq!(envelope["retained_custody"]["owner"], "gone", "{envelope}");
     assert_eq!(
+        envelope["retained_custody"]["parked_snapshot"], "absent",
+        "{envelope}"
+    );
+    assert_eq!(
         envelope["retained_custody"]["holder_pid"].as_u64(),
         Some(u64::from(i32::MAX as u32 - 1)),
         "{envelope}"
@@ -2313,4 +2344,346 @@ fn interrupted_foreground_stop_without_a_parked_snapshot_surfaces_retained_custo
     assert!(envelope.get("release_command").is_none(), "{envelope}");
     let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
     assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// Overwrite the snapshot `write_parked_snapshot` published with bytes that
+/// cannot decode, so the read fails instead of proving absence.
+fn corrupt_parked_snapshot(checkout: &Path, run: &str) {
+    fn find_named(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+        if depth == 0 {
+            return None;
+        }
+        for entry in std::fs::read_dir(dir).ok()? {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find_named(&path, name, depth - 1) {
+                    return Some(found);
+                }
+            } else if path.file_name().and_then(|name| name.to_str()) == Some(name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    let snapshot =
+        find_named(checkout, &format!("{run}.json"), 6).expect("the published snapshot file");
+    std::fs::write(&snapshot, b"not a parked snapshot").expect("corrupt snapshot");
+}
+
+/// An unreadable parked snapshot is qualified evidence, not absence: the
+/// sentinel may already be parked while publication or reading fails, so
+/// the diagnostic must not claim release cannot apply (effigy#1361).
+#[test]
+fn unreadable_parked_snapshot_is_not_reported_as_absent() {
+    let directory = tempfile::tempdir().expect("checkout");
+    let target = target(directory.path(), "retained-unreadable");
+    let memory = TaskRun::begin_foreground(TaskRunRequest {
+        target: &target,
+        lock_wait_ms: 0,
+        custody: false,
+        scratch: false,
+        managed_run_token: None,
+        args: &[],
+        key: None,
+        admission: None,
+        cwd: None,
+    })
+    .expect("foreground admitted");
+    let id = memory.id();
+    rewrite_holder_as_gone(directory.path(), id);
+    write_parked_snapshot(
+        directory.path(),
+        &id.to_string(),
+        "retained-unreadable",
+        Vec::new(),
+    );
+    corrupt_parked_snapshot(directory.path(), &id.to_string());
+
+    let record = found(directory.path(), id).expect("the held run is readable");
+    assert_eq!(record.view.state, "interrupted");
+    assert!(matches!(
+        record.parked_snapshot_observed(),
+        ParkedSnapshot::Unreadable(_)
+    ));
+
+    let error = parked_or_unknown(
+        &record,
+        "the run's owner is gone and its sentinel has not released custody; no signal was sent",
+    );
+    let RunnerError::RunControl {
+        detail,
+        details_json,
+        ..
+    } = error
+    else {
+        panic!("expected run-control unknown, got {error:?}");
+    };
+    assert!(
+        detail.contains("parked snapshot could not be read"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("may apply if the sentinel has parked"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("may still be holding custody while it settles"),
+        "{detail}"
+    );
+    assert!(!detail.contains("no parked snapshot was found"), "{detail}");
+    assert!(!detail.contains("applies only once"), "{detail}");
+
+    let envelope: serde_json::Value = serde_json::from_str(&details_json).expect("envelope");
+    assert_eq!(envelope["state"], "unknown");
+    assert_eq!(
+        envelope["retained_custody"]["parked_snapshot"], "unreadable",
+        "{envelope}"
+    );
+    assert_eq!(envelope["retained_custody"]["owner"], "gone", "{envelope}");
+    assert!(envelope.get("holder").is_none(), "{envelope}");
+    let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// Fixture directory passed to the owner child: it publishes its run id
+/// and the surviving workload's pid there before blocking in the workload.
+const RETAINED_FIXTURE_ENV: &str = "EFFIGY_RETAINED_CUSTODY_FIXTURE";
+
+/// The real owner for `real_owner_death_with_surviving_child...`: admits a
+/// foreground run whose workload traps TERM and loops, then blocks in it
+/// until the parent SIGKILLs this process. The sentinel (a separate
+/// process this owner spawned) keeps the gate; the workload leader keeps
+/// its process group unproved until the sentinel's grace escalation.
+#[test]
+#[ignore = "child entry for the retained-custody owner-death fixture"]
+fn retained_custody_owner_child() {
+    let root = PathBuf::from(
+        std::env::var_os(RETAINED_FIXTURE_ENV).expect("parent provides the fixture checkout"),
+    );
+    let target = target(&root, "retained-real-owner");
+    let mut run = TaskRun::begin_foreground(TaskRunRequest {
+        target: &target,
+        lock_wait_ms: 0,
+        custody: false,
+        scratch: false,
+        managed_run_token: None,
+        args: &[],
+        key: None,
+        admission: None,
+        cwd: None,
+    })
+    .expect("foreground admitted");
+    std::fs::write(root.join("retained-run-id"), run.id().to_string()).expect("publish the run id");
+    let _ = run_plain(
+        &mut run,
+        PlainCommand {
+            remote_command: None,
+            command: "trap \"\" TERM; printf '%s' \"$$\" > retained-workload-pid; \
+                      while :; do sleep 1; done",
+            cwd: &root,
+            env: Vec::new(),
+            capture: true,
+            timeout_ms: None,
+        },
+    );
+}
+
+/// Cleanup for the owner-death fixture: the owner child by its recorded
+/// `Child` handle, and the surviving workload by the exact pid its leader
+/// published (its process group, which custody made it lead).
+struct RetainedFixtureGuard {
+    owner: Option<std::process::Child>,
+    root: PathBuf,
+}
+
+impl RetainedFixtureGuard {
+    fn kill_workload(&self) {
+        if let Ok(raw) = std::fs::read_to_string(self.root.join("retained-workload-pid")) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                if pid > 1 {
+                    // SAFETY: pid is the fixture workload leader's own pid,
+                    // recorded by that leader before the assertions ran.
+                    unsafe {
+                        libc::killpg(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RetainedFixtureGuard {
+    fn drop(&mut self) {
+        if let Some(mut owner) = self.owner.take() {
+            if owner.try_wait().ok().flatten().is_none() {
+                let _ = owner.kill();
+                let _ = owner.wait();
+            }
+        }
+        self.kill_workload();
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only probes existence of the fixture's recorded pid.
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+/// A real foreground owner is SIGKILLed while its TERM-ignoring workload
+/// survives: the sentinel still holds the gate, no parked snapshot has
+/// been published yet, and `run stop` surfaces the qualified retained
+/// custody. Killing the recorded workload pid afterwards (the conditional
+/// recovery the diagnostic names) lets the sentinel settle and release.
+#[test]
+fn real_owner_death_with_surviving_child_surfaces_retained_custody() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let directory = tempfile::tempdir().expect("checkout");
+    let root = directory.path().to_path_buf();
+    let mut guard = RetainedFixtureGuard {
+        owner: Some(
+            std::process::Command::new(std::env::current_exe().expect("locate the test binary"))
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "runner::run_control::tests::retained_custody_owner_child",
+                    "--nocapture",
+                ])
+                .env(RETAINED_FIXTURE_ENV, &root)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("start the real foreground owner"),
+        ),
+        root: root.clone(),
+    };
+    let owner_pid = guard.owner.as_ref().expect("owner child").id();
+    wait_for("the owner's run id and workload pid", || {
+        root.join("retained-run-id").exists() && root.join("retained-workload-pid").exists()
+    });
+    assert!(
+        guard
+            .owner
+            .as_mut()
+            .expect("owner child")
+            .try_wait()
+            .expect("observe the owner")
+            .is_none(),
+        "the owner exited before the fixture killed it"
+    );
+    let id: RunId = std::fs::read_to_string(root.join("retained-run-id"))
+        .expect("run id")
+        .trim()
+        .parse()
+        .expect("run id parses");
+    let workload_pid: u32 = std::fs::read_to_string(root.join("retained-workload-pid"))
+        .expect("workload pid")
+        .trim()
+        .parse()
+        .expect("workload pid parses");
+    assert!(pid_alive(workload_pid), "the workload leader is running");
+
+    let mut owner = guard.owner.take().expect("owner child");
+    owner.kill().expect("SIGKILL the exact owner");
+    let status = owner.wait().expect("reap the owner");
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+    // The sentinel outlives the owner: gate held, owner gone, and no
+    // parked snapshot while it is still settling the workload group
+    // (its grace escalation cannot publish a park snapshot before then).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let record = loop {
+        assert!(
+            Instant::now() < deadline,
+            "the sentinel did not retain custody after owner death"
+        );
+        if let Some(record) = found(&root, id) {
+            if record.foreground()
+                && record.view.state == "interrupted"
+                && matches!(record.parked_snapshot_observed(), ParkedSnapshot::Absent)
+            {
+                break record;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let custody = record.retained_custody().expect("retained custody");
+    assert_eq!(custody.owner, "gone");
+    assert_eq!(custody.holder_pid, owner_pid);
+    assert!(
+        pid_alive(workload_pid),
+        "the TERM-ignoring workload survived the owner"
+    );
+
+    let error = stop(&root, &id.to_string(), Duration::from_millis(1), false)
+        .expect_err("custody has not released; stop cannot settle the run");
+    let RunnerError::RunControl {
+        detail,
+        details_json,
+        ..
+    } = error
+    else {
+        panic!("expected run-control unknown, got {error:?}");
+    };
+    assert!(detail.contains("no signal was sent"), "{detail}");
+    assert!(detail.contains("Retained custody"), "{detail}");
+    assert!(detail.contains(&custody.gate), "{detail}");
+    assert!(
+        detail.contains(&format!("recorded holder pid {owner_pid}")),
+        "{detail}"
+    );
+    assert!(detail.contains("owner gone"), "{detail}");
+    assert!(detail.contains("no parked snapshot was found"), "{detail}");
+    assert!(
+        detail.contains("applies only once the sentinel has parked"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("may still be holding custody while it settles"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("stopping them through their own owner may let the sentinel settle"),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains("stop the surviving child process group"),
+        "{detail}"
+    );
+    assert!(!detail.contains("sentinel pid"), "{detail}");
+    let envelope: serde_json::Value = serde_json::from_str(&details_json).expect("envelope");
+    assert_eq!(envelope["retained_custody"]["owner"], "gone", "{envelope}");
+    assert_eq!(
+        envelope["retained_custody"]["parked_snapshot"], "absent",
+        "{envelope}"
+    );
+    assert_eq!(
+        envelope["retained_custody"]["holder_pid"].as_u64(),
+        Some(u64::from(owner_pid)),
+        "{envelope}"
+    );
+
+    // The conditional recovery the diagnostic names: stop the surviving
+    // workload through its recorded pid, and the sentinel settles and
+    // releases the gate instead of holding it forever.
+    guard.kill_workload();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "the sentinel did not release custody after the workload stopped"
+        );
+        match found(&root, id) {
+            Some(record) if record.foreground() => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
+    assert!(
+        !pid_alive(workload_pid),
+        "the recorded workload pid is gone"
+    );
 }
