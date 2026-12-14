@@ -46,7 +46,10 @@ pub(in crate::runner) use binding::{
 #[cfg(test)]
 pub(in crate::runner) use exec_prep::prepare_container_exec_runtime;
 #[cfg(test)]
-use exec_prep::{deliver_applied_runtime_secret_files_with, run_task_apply};
+use exec_prep::{
+    deliver_applied_runtime_secret_files_with, prepare_container_exec_runtime_with, run_task_apply,
+    ExecPrepDisposition,
+};
 pub(in crate::runner) use gateway::container_policy_uses_gateway_surface;
 #[cfg(test)]
 use gateway::ensure_runtime_gateway_readiness_stage_using;

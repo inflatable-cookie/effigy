@@ -110,10 +110,17 @@ pub(in crate::runner) fn prepare_container_exec_runtime_with(
             match disposition {
                 ExecPrepDisposition::AttachedByBringUp => return Ok(()),
                 ExecPrepDisposition::ReuseHeldActive => {
-                    return refresh_reused_runtime_secret_files(
-                        repo_root,
+                    return crate::runner::environment::holding_environment_for(
                         policy,
-                        &applied_secrets,
+                        "runtime secret refresh",
+                        || {
+                            crate::runner::container_command::secret_env::check_staged_secret_targets(
+                                repo_root,
+                                &policy.name,
+                                None,
+                            )?;
+                            refresh_reused_runtime_secret_files(repo_root, policy, &applied_secrets)
+                        },
                     );
                 }
                 ExecPrepDisposition::Reconcile => {}
