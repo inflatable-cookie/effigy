@@ -609,7 +609,7 @@ fn partial_exposure_fixture() -> (EffectiveContainerPolicy, ContainerUpRuntimeIn
                     log: "/checkout/.effigy/runtime/front.log".to_owned(),
                 },
             ],
-            tcp_alias_host_notes: Vec::new(),
+            tcp_alias_host_notes: Default::default(),
             warnings: Vec::new(),
         };
     (policy, integrations)

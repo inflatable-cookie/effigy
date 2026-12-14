@@ -15,6 +15,12 @@ use crate::runner::container_command::gateway_registration::{
 };
 use crate::runner::container_command::RunnerError;
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::runner) struct TcpAliasHostResults {
+    pub(in crate::runner::container_command) written: Vec<String>,
+    pub(in crate::runner::container_command) unresolved: Vec<String>,
+}
+
 pub(in crate::runner::container_command) fn annotate_registered_gateway_routes(
     report: &mut effigy_containers::ContainerCommandReport,
     routes: &[RegisteredGatewayRoute],
@@ -108,10 +114,10 @@ pub(in crate::runner::container_command) fn install_primary_service_tcp_alias_ho
     policy: &EffectiveContainerPolicy,
     routes: &[RegisteredGatewayRoute],
     binding: &effigy_containers::exec::VerifiedComposeContainer,
-) -> Result<Vec<String>, RunnerError> {
+) -> Result<TcpAliasHostResults, RunnerError> {
     let pairs = tcp_alias_host_pairs(policy, routes);
     if pairs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(TcpAliasHostResults::default());
     }
 
     let script = render_tcp_alias_hosts_script(&pairs);
@@ -142,10 +148,7 @@ pub(in crate::runner::container_command) fn install_primary_service_tcp_alias_ho
         ));
     }
 
-    Ok(pairs
-        .into_iter()
-        .map(|(domain, host)| format!("{domain} -> {host}"))
-        .collect())
+    parse_tcp_alias_host_results(&output.stdout, &pairs)
 }
 
 pub(in crate::runner) fn reconcile_primary_service_tcp_alias_hosts(
@@ -153,7 +156,7 @@ pub(in crate::runner) fn reconcile_primary_service_tcp_alias_hosts(
     policy: &EffectiveContainerPolicy,
     binding: &effigy_containers::exec::VerifiedComposeContainer,
     deadline: Option<std::time::Instant>,
-) -> Result<Vec<String>, RunnerError> {
+) -> Result<TcpAliasHostResults, RunnerError> {
     let routes = resolve_gateway_tcp_alias_routes_for_container(repo_root, policy, deadline)?;
     install_primary_service_tcp_alias_hosts(repo_root, policy, &routes, binding)
 }
@@ -192,6 +195,7 @@ patch_alias() {
   ip="$(getent hosts "$service" | awk 'NR == 1 { print $1 }')"
   if [ -z "$ip" ]; then
     printf '[effigy] could not resolve service `%s` for alias `%s`\n' "$service" "$alias" >&2
+    printf 'unresolved\t%s\t%s\n' "$alias" "$service"
     return 0
   fi
   tmp="$(mktemp)"
@@ -209,6 +213,7 @@ patch_alias() {
   cat "$tmp" > /etc/hosts
   rm -f "$tmp"
   printf '%s %s\n' "$ip" "$alias" >> /etc/hosts
+  printf 'written\t%s\t%s\n' "$alias" "$service"
 }
 "#,
     );
@@ -220,4 +225,53 @@ patch_alias() {
         script.push('\n');
     }
     script
+}
+
+pub(super) fn parse_tcp_alias_host_results(
+    stdout: &[u8],
+    requested: &[(String, String)],
+) -> Result<TcpAliasHostResults, RunnerError> {
+    let stdout = std::str::from_utf8(stdout).map_err(|_| {
+        RunnerError::task_invocation("verified TCP alias installation returned invalid output")
+    })?;
+    let mut pending = requested
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut results = TcpAliasHostResults::default();
+
+    for line in stdout.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(action), Some(alias), Some(service)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(RunnerError::task_invocation(
+                "verified TCP alias installation returned invalid output",
+            ));
+        };
+        let pair = (alias.to_owned(), service.to_owned());
+        if !pending.remove(&pair) {
+            return Err(RunnerError::task_invocation(
+                "verified TCP alias installation returned an unexpected alias",
+            ));
+        }
+        let note = format!("{alias} -> {service}");
+        match action {
+            "written" => results.written.push(note),
+            "unresolved" => results.unresolved.push(note),
+            _ => {
+                return Err(RunnerError::task_invocation(
+                    "verified TCP alias installation returned an unknown status",
+                ));
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        return Err(RunnerError::task_invocation(
+            "verified TCP alias installation did not report every requested alias",
+        ));
+    }
+
+    Ok(results)
 }

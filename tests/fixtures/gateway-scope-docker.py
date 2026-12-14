@@ -49,6 +49,12 @@ elif args and args[0] == 'inspect':
         labels['com.effigy.scope'] = r['scope']
     ports = {'3306/tcp': [{'HostIp': '127.0.0.1', 'HostPort': (root / 'fake-db-port').read_text().strip()}]} if r['service'] in ('db', 'client') else {}
     print(json.dumps([{'Id': r['id'], 'Name': '/' + r['name'], 'State': {'Status': 'running', 'Running': True}, 'Config': {'Labels': labels}, 'NetworkSettings': {'Ports': ports}}]))
+elif args and args[0] == 'exec':
+    script = next((arg for arg in args if 'patch_alias() {' in arg), None)
+    if script is not None:
+        import re
+        for alias, service in re.findall(r"(?m)^patch_alias '([^']+)' '([^']+)'$", script):
+            print(f'written\t{alias}\t{service}')
 elif args and args[0] == 'compose':
     if '-p' in args:
         project = args[args.index('-p') + 1]

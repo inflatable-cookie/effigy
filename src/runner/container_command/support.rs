@@ -36,6 +36,7 @@ pub(super) use container_readiness::wait_for_container_ready;
 pub(super) use gateway_aliases::annotate_registered_gateway_routes;
 pub(in crate::runner::container_command) use gateway_aliases::install_primary_service_tcp_alias_hosts;
 pub(in crate::runner) use gateway_aliases::reconcile_primary_service_tcp_alias_hosts;
+pub(in crate::runner) use gateway_aliases::TcpAliasHostResults;
 pub(super) use host_ports::ensure_pinned_host_ports_available;
 #[cfg(test)]
 pub(super) use repo_scope::repo_root_has_effigy_manifest;
@@ -65,7 +66,9 @@ use self::container_readiness::{
     declared_health_tail_progress, primary_container_progress, primary_service_container_observed,
 };
 #[cfg(test)]
-use self::gateway_aliases::{render_tcp_alias_hosts_script, tcp_alias_host_pairs};
+use self::gateway_aliases::{
+    parse_tcp_alias_host_results, render_tcp_alias_hosts_script, tcp_alias_host_pairs,
+};
 #[cfg(test)]
 use self::shared_compose::{run_shared_compose_bounded, run_shared_compose_capture};
 #[cfg(test)]
