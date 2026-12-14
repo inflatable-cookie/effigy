@@ -17,8 +17,9 @@ struct Entry {
     schema: String,
 }
 
-/// Cache only when every PATH candidate resolves to the same file. `execvp`
-/// can skip an inaccessible candidate, so an ambiguous PATH must probe live.
+/// Cache when the first PATH candidate is clearly executable, or when every
+/// candidate resolves to the same file. `execvp` can skip an inaccessible
+/// candidate, so an ambiguous PATH must probe live.
 pub(super) fn oxide_path() -> Option<PathBuf> {
     let mut resolved = None;
     for candidate in std::env::split_paths(&std::env::var_os("PATH")?)
@@ -26,15 +27,30 @@ pub(super) fn oxide_path() -> Option<PathBuf> {
         .filter(|candidate| candidate.is_file())
     {
         let canonical = candidate.canonicalize().ok()?;
-        if resolved
-            .as_ref()
-            .is_some_and(|previous| previous != &canonical)
-        {
-            return None;
+        match resolved.as_ref() {
+            Some(previous) if previous != &canonical => return None,
+            Some(_) => {}
+            None => {
+                if is_clearly_executable(&candidate) {
+                    return Some(canonical);
+                }
+                resolved = Some(canonical);
+            }
         }
-        resolved = Some(canonical);
     }
     resolved
+}
+
+#[cfg(unix)]
+fn is_clearly_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 == 0o111)
+}
+
+#[cfg(not(unix))]
+fn is_clearly_executable(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(unix)]

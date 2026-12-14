@@ -276,3 +276,78 @@ fn oxide_probe_cache_tracks_binary_pool_escape_and_bad_entries() {
     );
     assert!(!cache_file.exists());
 }
+
+#[test]
+fn oxide_probe_cache_uses_executable_first_match_with_multiple_oxide_candidates() {
+    use super::{detect_route, Route};
+
+    let workspace = fixture("multi-oxide-executable-first");
+    let first_calls = workspace.path().join("first-calls");
+    let second_calls = workspace.path().join("second-calls");
+    let first_bin = fake_oxide(
+        workspace.path(),
+        &format!("  echo x >> '{}';\n{SCHEMA_OK}", first_calls.display()),
+    );
+    let second_root = workspace.path().join("second");
+    fs::create_dir_all(&second_root).unwrap();
+    let second_bin = fake_oxide(
+        &second_root,
+        &format!("  echo x >> '{}';\n{SCHEMA_OK}", second_calls.display()),
+    );
+    let cache_home = workspace.path().join("cache");
+    let _env = EnvGuard::set_many(&[
+        (
+            "PATH",
+            Some(format!("{}:{}", first_bin.display(), second_bin.display())),
+        ),
+        ("XDG_CACHE_HOME", Some(cache_home.display().to_string())),
+        ("OXIDE_POOL", Some("multi-oxide".into())),
+        (ESCAPE_ENV, None),
+    ]);
+
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert_eq!(fs::read_to_string(first_calls).unwrap().lines().count(), 1);
+    assert!(!second_calls.exists(), "the first PATH candidate runs");
+}
+
+#[test]
+fn oxide_probe_cache_does_not_cache_non_executable_first_match() {
+    use super::{detect_route, Route};
+
+    let workspace = fixture("multi-oxide-non-executable-first");
+    let first_bin = workspace.path().join("first-bin");
+    fs::create_dir_all(&first_bin).unwrap();
+    let first_oxide = first_bin.join("oxide");
+    fs::write(&first_oxide, "#!/bin/sh\nexit 99\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&first_oxide, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let second_calls = workspace.path().join("second-calls");
+    let second_root = workspace.path().join("second");
+    fs::create_dir_all(&second_root).unwrap();
+    let second_bin = fake_oxide(
+        &second_root,
+        &format!("  echo x >> '{}';\n{SCHEMA_OK}", second_calls.display()),
+    );
+    let cache_home = workspace.path().join("cache");
+    let _env = EnvGuard::set_many(&[
+        (
+            "PATH",
+            Some(format!("{}:{}", first_bin.display(), second_bin.display())),
+        ),
+        ("XDG_CACHE_HOME", Some(cache_home.display().to_string())),
+        ("OXIDE_POOL", Some("multi-oxide".into())),
+        (ESCAPE_ENV, None),
+    ]);
+
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert!(matches!(detect_route(), Ok(Route::Oxide { .. })));
+    assert_eq!(fs::read_to_string(second_calls).unwrap().lines().count(), 2);
+    assert!(
+        !cache_home.join("effigy/oxide-pool-probe-v1.json").exists(),
+        "ambiguous PATH candidates must not leave a cached proof"
+    );
+}
