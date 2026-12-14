@@ -1898,7 +1898,7 @@ mod tests {
         let cases: &[BuiltinCase] = &[
             (
                 "secrets init",
-                |command| matches!(command, Command::Secrets(args) if matches!(args.subcommand, effigy_cli::SecretsSubcommand::Init)),
+                |command| matches!(command, Command::Secrets(args) if matches!(args.subcommand, effigy_cli::SecretsSubcommand::Init { .. })),
             ),
             (
                 "secrets set API_KEY",

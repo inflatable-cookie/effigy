@@ -102,6 +102,7 @@ A secret can target multiple consumers: `targets = ["tasks", "containers", "rhai
 
 ```sh
 effigy secrets init
+effigy secrets init --if-missing
 ```
 
 Creates the vault file if it does not exist and prints guidance. If
@@ -109,6 +110,14 @@ Creates the vault file if it does not exist and prints guidance. If
 local vault and then runs that configured inline hook instead of stopping at
 an empty vault. Initialization also creates an ignored, mode-`0600` local-dev
 key beside the vault.
+
+Bare `effigy secrets init` refuses when a vault already exists, so it stays a
+fail-closed one-shot. `--if-missing` makes the step rerunnable: when a valid
+vault is already present it answers `vault already initialized`, exits `0` and
+writes nothing (the JSON result keeps the mutation fields with
+`changed: false`). It still fails closed when the path exists but is corrupt,
+unreadable or not an Effigy vault, so a broken vault is never mistaken for a
+finished bootstrap. This is the shape a `[bootstrap].setup` step uses.
 
 ### Local dev unlock
 

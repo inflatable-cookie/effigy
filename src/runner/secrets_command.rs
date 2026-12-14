@@ -111,9 +111,12 @@ pub(super) fn run_secrets(args: SecretsArgs) -> Result<String, RunnerError> {
         SecretsSubcommand::Doctor => {
             run_secrets_doctor(&repo_root, manifest.secrets.as_ref(), args.output_json)
         }
-        SecretsSubcommand::Init => {
-            run_secrets_init(&repo_root, manifest.secrets.as_ref(), args.output_json)
-        }
+        SecretsSubcommand::Init { if_missing } => run_secrets_init(
+            &repo_root,
+            manifest.secrets.as_ref(),
+            args.output_json,
+            if_missing,
+        ),
         SecretsSubcommand::Unlock => {
             run_secrets_unlock(&repo_root, manifest.secrets.as_ref(), args.output_json)
         }
@@ -194,9 +197,30 @@ fn run_secrets_init(
     repo_root: &Path,
     secrets: Option<&ManifestSecretsConfig>,
     output_json: bool,
+    if_missing: bool,
 ) -> Result<String, RunnerError> {
     let vault_path = resolve_vault_path(repo_root, secrets)?;
     if vault_path.exists() {
+        // `--if-missing` answers first, so a generate hook that reruns
+        // `secrets init --if-missing` gets the same no-op contract as any
+        // other caller and a broken vault still fails instead of reading as
+        // initialized. The generation shortcut below stays for bare init,
+        // where the hook is re-entering the init that just wrote the vault.
+        if if_missing {
+            // A rerunnable bootstrap step is a no-op only when what it found
+            // is a vault Effigy can read. A corrupt, unreadable or invalid
+            // path must fail closed here rather than pass as initialized.
+            verify_existing_vault(&vault_path)?;
+            return render_mutation_noop(
+                repo_root,
+                secrets,
+                "init",
+                None,
+                &vault_path,
+                output_json,
+                "vault already initialized",
+            );
+        }
         if std::env::var_os(TASK_SECRET_GENERATION_ACTIVE_ENV).is_some() {
             return render_mutation_result(
                 repo_root,
@@ -1333,6 +1357,19 @@ fn secrets_payload(
     }
 }
 
+/// Read, without decrypting, the vault `secrets init --if-missing` found. The
+/// envelope check is what separates a vault a later command can open from a
+/// leftover, truncated or foreign file that only looks present.
+fn verify_existing_vault(vault_path: &Path) -> Result<(), RunnerError> {
+    effigy_secrets::storage::read_envelope(vault_path).map_err(|error| {
+        RunnerError::task_invocation(format!(
+            "the existing secrets vault at {} is not valid: {error}\nnext: inspect it with `effigy secrets doctor`, then repair or remove it before rerunning `effigy secrets init --if-missing`",
+            vault_path.display()
+        ))
+    })?;
+    Ok(())
+}
+
 fn render_mutation_result(
     repo_root: &Path,
     secrets: Option<&ManifestSecretsConfig>,
@@ -1342,13 +1379,59 @@ fn render_mutation_result(
     output_json: bool,
     summary: &str,
 ) -> Result<String, RunnerError> {
+    render_mutation_outcome(
+        repo_root,
+        secrets,
+        action,
+        name,
+        vault_path,
+        output_json,
+        true,
+        summary,
+    )
+}
+
+/// A mutation that found its goal already met: reported like any other
+/// mutation, with `changed: false` and nothing written.
+fn render_mutation_noop(
+    repo_root: &Path,
+    secrets: Option<&ManifestSecretsConfig>,
+    action: &str,
+    name: Option<&str>,
+    vault_path: &Path,
+    output_json: bool,
+    summary: &str,
+) -> Result<String, RunnerError> {
+    render_mutation_outcome(
+        repo_root,
+        secrets,
+        action,
+        name,
+        vault_path,
+        output_json,
+        false,
+        summary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mutation_outcome(
+    repo_root: &Path,
+    secrets: Option<&ManifestSecretsConfig>,
+    action: &str,
+    name: Option<&str>,
+    vault_path: &Path,
+    output_json: bool,
+    changed: bool,
+    summary: &str,
+) -> Result<String, RunnerError> {
     let payload = secrets_result(
         secrets_payload(repo_root, secrets, Vec::new(), Vec::new()),
         MutationFields {
             action: action.to_owned(),
             name: name.map(str::to_owned),
             vault_path: vault_path.display().to_string(),
-            changed: true,
+            changed,
             summary: summary.to_owned(),
         },
     );

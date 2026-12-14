@@ -2138,7 +2138,9 @@ Mutation commands add safe operation metadata:
 
 `secrets get` intentionally returns one decrypted value. `secrets
 change-passphrase` preserves stored values while re-encrypting the vault with a
-new passphrase.
+new passphrase. A rerunnable `secrets init --if-missing` that found a valid
+vault reports the mutation fields with `changed: false` and
+`summary: "vault already initialized"`, and writes nothing.
 
 `secrets export` is an explicit plaintext compatibility bridge. It requires
 `--yes`, writes only to a file, refuses repo-root `.env`, and never includes

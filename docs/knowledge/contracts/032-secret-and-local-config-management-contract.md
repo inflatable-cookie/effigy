@@ -378,7 +378,7 @@ Injection rules:
 Target command family:
 
 ```sh
-effigy secrets init
+effigy secrets init [--if-missing]
 effigy secrets list [--json]
 effigy secrets get <name>
 effigy secrets set <name>
@@ -394,6 +394,12 @@ path.
 If `[secrets.vault].generate` is configured, `effigy secrets init` should
 create the local vault and then run that hook instead of stopping at an empty
 vault.
+
+Bare `effigy secrets init` is fail-closed when a vault already exists.
+`--if-missing` makes the bootstrap step rerunnable: a valid existing vault is a
+successful no-op (`changed: false`, `vault already initialized`) that neither
+re-keys nor unlocks it, while a corrupt, unreadable or invalid vault at the
+configured path still fails.
 
 ## `.env.schema` Relationship
 

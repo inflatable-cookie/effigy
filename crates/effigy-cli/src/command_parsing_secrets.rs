@@ -20,7 +20,7 @@ where
         "--help" | "-h" => Ok(Command::Help(HelpTopic::Secrets)),
         "list" => parse_secrets_read_command(args, SecretsSubcommand::List),
         "doctor" => parse_secrets_read_command(args, SecretsSubcommand::Doctor),
-        "init" => parse_secrets_read_command(args, SecretsSubcommand::Init),
+        "init" => parse_secrets_init_command(args),
         "unlock" => parse_secrets_read_command(args, SecretsSubcommand::Unlock),
         "lock" => parse_secrets_read_command(args, SecretsSubcommand::Lock),
         "import" => parse_secrets_import_command(args),
@@ -33,6 +33,30 @@ where
         "export" => parse_secrets_export_command(args),
         other => Err(unknown_argument(other)),
     }
+}
+
+/// `secrets init` takes one local flag, `--if-missing`, beside the shared
+/// `--repo`/`--json` arms.
+fn parse_secrets_init_command<I>(args: I) -> Result<Command, CliParseError>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = args.into_iter();
+    let mut common = CommonArgs::default();
+    let mut if_missing = false;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--if-missing" => if_missing = true,
+            other => shared_flag_arm!(other, &mut args, common, HelpTopic::Secrets),
+        }
+    }
+
+    Ok(Command::Secrets(SecretsArgs {
+        subcommand: SecretsSubcommand::Init { if_missing },
+        repo_override: common.repo_override,
+        output_json: common.output_json,
+    }))
 }
 
 fn parse_secrets_import_command<I>(args: I) -> Result<Command, CliParseError>

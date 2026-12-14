@@ -199,7 +199,7 @@ pub(in crate::runner) fn resolve_task_secret_env(
         }
         if eager_load && has_configured_vault_generate_hook(secrets) {
             crate::runner::run_command(effigy_cli::Command::Secrets(SecretsArgs {
-                subcommand: SecretsSubcommand::Init,
+                subcommand: SecretsSubcommand::Init { if_missing: false },
                 repo_override: Some(repo_root.to_path_buf()),
                 output_json: false,
             }))?;
