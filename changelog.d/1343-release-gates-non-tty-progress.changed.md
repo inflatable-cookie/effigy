@@ -1,1 +1,0 @@
-`effigy release gates` with piped (non-TTY) text output now emits plain, flushed per-gate start and finish lines on stderr (gate index/total, gate name, pass/fail status and elapsed duration) while stdout keeps the final report. `--json` stdout is unchanged and TTY progress rendering is unchanged.

@@ -1,1 +1,0 @@
-The vault-validation wrapper now creates its HOME and TMPDIR root with a minimal template name, so its path stays within the control-socket budget under long managed temp roots and the secrets caller tests run there instead of every short-home fixture being refused at creation.

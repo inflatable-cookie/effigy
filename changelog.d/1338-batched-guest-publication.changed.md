@@ -1,1 +1,0 @@
-Container-mode workspace preparation now publishes the pinned Effigy binary, source snapshots and context in two guest execs, with one additional transfer when the binary is absent. Publication verifies the guest identity and pinned digests before switching the workspace pointers.

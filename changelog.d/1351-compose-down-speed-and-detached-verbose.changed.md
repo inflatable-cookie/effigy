@@ -1,1 +1,0 @@
-Generated Rust and Bun workspaces stop promptly under Compose's init process. Managed tasks started with `--verbose` now publish container lifecycle timings to stderr and the supervisor log in both detached and headless mode.

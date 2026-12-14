@@ -1,1 +1,0 @@
-Container up and down avoid redundant runtime probes, and warm shared services skip restart policy updates when the running container already has the desired policy. Run either command with `--verbose` for timestamped lifecycle events on stderr, including Compose teardown progress when the runtime reports it.

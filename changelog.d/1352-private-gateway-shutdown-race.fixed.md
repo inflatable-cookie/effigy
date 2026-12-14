@@ -1,1 +1,0 @@
-`effigy gateway down` now waits until the private gateway's control socket is gone before it reports success. A stop that raced the host closing its listener could previously return while the socket path still existed; the wait now continues through a refused connection while the stopping process is still running.

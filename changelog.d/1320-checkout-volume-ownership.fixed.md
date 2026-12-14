@@ -1,1 +1,0 @@
-Container startup and reset now check runtime volume ownership before mounting or deleting named data. A matching name owned by another checkout is refused even when that checkout is gone, and `data_from` checks its volumes before handing over the running stack.
