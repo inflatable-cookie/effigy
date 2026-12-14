@@ -1185,20 +1185,20 @@ fn probe_guest_port_in_container(
         return GuestPortState::Unavailable;
     };
     let script = guest_proc_net_tcp_filter_script(port, "/proc/net/tcp", "/proc/net/tcp6");
-    let args = effigy_containers::compose::compose_args(
+    let Ok(plan) = effigy_runtime::container_manager::compose_invocation_plan(
+        repo,
         &policy,
         ["exec", "-T", service, "sh", "-c", script.as_str()],
-    );
-    let (program, resolved_args) =
-        effigy_containers::compose::compose_invocation_for_repo(repo, &policy, &args);
-    let resolved_program = if program.contains('/') {
-        OsString::from(program)
-    } else {
-        effigy_containers::compose::resolve_host_cli_program(program)
+        effigy_containers::ContainerAction::Exec,
+        "managed run guest tcp probe",
+    ) else {
+        return GuestPortState::Unavailable;
     };
-    let mut argv = Vec::with_capacity(resolved_args.len() + 1);
+    let resolved_program =
+        effigy_containers::compose::resolve_host_cli_program(&plan.program.to_string_lossy());
+    let mut argv = Vec::with_capacity(plan.args.len() + 1);
     argv.push(resolved_program);
-    argv.extend(resolved_args);
+    argv.extend(plan.args);
     let observe = task_engine::observe_context(Duration::from_secs(3));
     let output = observe.probe_process(ProbeCommand {
         argv,
