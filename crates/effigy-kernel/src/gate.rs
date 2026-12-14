@@ -1070,10 +1070,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             writer_start.wait();
             for index in 0..2_000 {
-                write_body(
-                    &writer_file,
-                    if index % 2 == 0 { &long } else { &short },
-                );
+                write_body(&writer_file, if index % 2 == 0 { &long } else { &short });
                 std::thread::yield_now();
             }
             writer_done.store(true, Ordering::Release);
