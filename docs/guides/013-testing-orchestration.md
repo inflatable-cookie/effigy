@@ -304,6 +304,32 @@ because the wrapper cannot tell which members it matches. Filters made only of
 `test()` terms or name words run unchanged. The wrapper is
 `scripts/focused-package-scope.sh`.
 
+## Kernel Focused Runs
+
+`effigy-kernel` compiles its fault-injection proofs and its custody-dependent
+cases behind `--features fault-injection`, and several of them re-exec
+`kernel-custody-fixture` from `EFFIGY_KERNEL_CUSTODY_FIXTURE`. Plain
+`test:focused -p effigy-kernel` supplies neither: a remote or fault filter
+matches no test without the feature, and a custody-dependent case fails late
+with a missing helper executable, even when the feature is passed by hand.
+
+`test:kernel:focused` owns that wiring. It builds the fixture once through the
+Oxide selector route, exports `EFFIGY_KERNEL_CUSTODY_FIXTURE`, and runs nextest
+for `effigy-kernel` with `--features fault-injection` and the forwarded scope and
+filter:
+
+```sh
+effigy test:kernel:focused --lib -E 'test(/^remote::tests::/)'
+effigy test:kernel:focused --lib -E 'test(/^supervise::tests::/)'
+```
+
+Forwarded arguments reach nextest after the selector's own package and feature,
+and the run keeps `test:focused`'s guarantees: `--locked`, the gateway suite
+budget, `--no-tests fail`, and the unscoped-`package()` refusal. Selectors that
+own a fixed selection keep their own names (`test:kernel:custody`,
+`test:kernel:gate`, `test:kernel:runtime-routing`); use this one when the filter
+is yours.
+
 ## Selector truth
 
 A selector that runs a test runner must fail when it runs nothing. Every

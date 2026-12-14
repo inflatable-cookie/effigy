@@ -215,6 +215,17 @@
 "test:kernel:runtime-routing" = { durable = true, visibility = "internal", group = "Maintenance", description = "Prove runtime routing, in-place checkout binding, old migration records and one local journal per checkout.", run = [{ run = "sh scripts/oxide-selector.sh build -p effigy-kernel --features fault-injection --bin kernel-custody-fixture", timeout_ms = 600000 }, { run = "EFFIGY_KERNEL_CUSTODY_FIXTURE=$PWD/target/debug/kernel-custody-fixture sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-kernel --features fault-injection --test runtime_routing --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 }] }
 "test:kernel:gate" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh build -p effigy-kernel --features fault-injection --bin kernel-custody-fixture", timeout_ms = 600000 }, { run = "EFFIGY_KERNEL_CUSTODY_FIXTURE=$PWD/target/debug/kernel-custody-fixture sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-kernel --features fault-injection --lib --test gate -E 'test(gate_)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 }] }
 "test:kernel:run" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-kernel --features fault-injection --lib -E 'test(/^run::tests::run_/) | test(/^run::tests::faults::run_/)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 }] }
+# Focused kernel selections that need the fault-injection proofs compiled and the
+# custody fixture built (#1365). `test:focused -p effigy-kernel` supplies neither:
+# without the feature a remote or fault filter matches no test, and without the
+# fixture `EFFIGY_KERNEL_CUSTODY_FIXTURE` a custody-dependent case fails late with
+# a missing helper executable. The forwarded scope and filter reach nextest after
+# the selector's own package and feature, for example
+# `effigy test:kernel:focused --lib -E 'test(/^remote::tests::/)'`.
+"test:kernel:focused" = { durable = true, visibility = "internal", group = "Maintenance", description = "Run a focused effigy-kernel selection with fault-injection compiled and the custody fixture built and exported.", run = [
+  { run = "sh scripts/oxide-selector.sh build -p effigy-kernel --features fault-injection --bin kernel-custody-fixture", timeout_ms = 600000 },
+  { run = "EFFIGY_KERNEL_CUSTODY_FIXTURE=$PWD/target/debug/kernel-custody-fixture sh scripts/focused-package-scope.sh sh scripts/oxide-selector.sh nextest run --locked --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-kernel --features fault-injection {args} --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1800000 },
+] }
 "check:kernel" = { visibility = "internal", group = "Maintenance", run = [{ task = "check:kernel:compile" }, { task = "check:kernel:compile:default" }, { task = "check:kernel:clippy" }, { task = "check:kernel:clippy:default" }] }
 "check:kernel:compile" = { visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh check -p effigy-kernel --all-targets --features fault-injection", timeout_ms = 600000 }] }
 # Default features (no fault-injection) must compile tests too: fault-only items stay behind their cfg.
