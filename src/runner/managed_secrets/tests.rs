@@ -284,6 +284,29 @@ fn managed_delivery_fake_runtime_matrix_keeps_host_guest_and_wrapper_argv_clean(
 }
 
 #[test]
+fn relay_revalidates_environment_names_itself() {
+    let wrapper = relay(
+        OsStr::new("colima"),
+        &[
+            "nerdctl".into(),
+            "--profile".into(),
+            "fixture".into(),
+            "--".into(),
+            "exec".into(),
+            "fixture".into(),
+        ],
+        &[
+            "DATABASE_URL".into(),
+            "BAD-NAME".into(),
+            "EVIL=$(id)".into(),
+        ],
+    );
+    assert!(wrapper.contains("DATABASE_URL"), "{wrapper}");
+    assert!(!wrapper.contains("BAD-NAME"), "{wrapper}");
+    assert!(!wrapper.contains("EVIL"), "{wrapper}");
+}
+
+#[test]
 fn managed_delivery_failed_launch_removes_only_its_file_and_settles_directory() {
     let fixture = effigy_test_support::Fixture::workspace("managed-delivery-failure-").unwrap();
     let root = fixture.path().canonicalize().unwrap();

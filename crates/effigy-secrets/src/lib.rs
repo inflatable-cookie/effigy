@@ -341,21 +341,59 @@ pub fn seal_local_unlock_passphrase(
     .map_err(VaultFileError::Json)
 }
 
+#[cfg(unix)]
+fn read_local_unlock_credential(path: &Path) -> Result<Option<Vec<u8>>, VaultFileError> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(VaultFileError::UnsafeLocalUnlockPermissions);
+        }
+        Err(error) => return Err(VaultFileError::LocalUnlockIo(error)),
+    };
+    let metadata = file.metadata().map_err(VaultFileError::LocalUnlockIo)?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let owner = unsafe { libc::geteuid() };
+    let mode = metadata.permissions().mode() & 0o777;
+    if !metadata.is_file() || metadata.uid() != owner || mode & !DEFAULT_MAX_UNIX_MODE != 0 {
+        return Err(VaultFileError::UnsafeLocalUnlockPermissions);
+    }
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .map_err(VaultFileError::LocalUnlockIo)?;
+    Ok(Some(raw))
+}
+
+#[cfg(not(unix))]
+fn read_local_unlock_credential(path: &Path) -> Result<Option<Vec<u8>>, VaultFileError> {
+    match fs::read(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(VaultFileError::LocalUnlockIo(error)),
+    }
+}
+
 pub fn read_local_unlock_passphrase(
     vault_path: &Path,
 ) -> Result<Option<SecretValue>, VaultFileError> {
     let credential_path = local_unlock_credential_path(vault_path);
-    let raw = match fs::read(&credential_path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(VaultFileError::LocalUnlockIo(error)),
+    let raw = match read_local_unlock_credential(&credential_path)? {
+        Some(raw) => raw,
+        None => return Ok(None),
     };
-    for path in [&credential_path, &local_dev_unlock_key_path(vault_path)] {
-        match inspect_vault_permissions(path).map_err(VaultFileError::LocalUnlockIo)? {
-            VaultPermissionStatus::Safe | VaultPermissionStatus::UnsupportedPlatform => {}
-            VaultPermissionStatus::Unsafe { .. } => {
-                return Err(VaultFileError::UnsafeLocalUnlockPermissions);
-            }
+    match inspect_vault_permissions(&local_dev_unlock_key_path(vault_path))
+        .map_err(VaultFileError::LocalUnlockIo)?
+    {
+        VaultPermissionStatus::Safe | VaultPermissionStatus::UnsupportedPlatform => {}
+        VaultPermissionStatus::Unsafe { .. } => {
+            return Err(VaultFileError::UnsafeLocalUnlockPermissions);
         }
     }
     let key = LocalDevUnlockKey::from_bytes(
@@ -495,12 +533,13 @@ impl VaultPlaintextPayload {
         let kdf = VaultKdf::argon2id_default(salt);
         let cipher = VaultCipher::xchacha20poly1305(nonce);
         let key = derive_vault_key(passphrase, &kdf)?;
-        let plaintext = serde_json::to_vec(self).map_err(VaultFileError::PayloadJson)?;
+        let plaintext =
+            Zeroizing::new(serde_json::to_vec(self).map_err(VaultFileError::PayloadJson)?);
         let nonce = xnonce_from_cipher(&cipher)?;
-        let key = Key::from(key);
+        let key = Key::from(*key);
         let aead = XChaCha20Poly1305::new(&key);
         let ciphertext = aead
-            .encrypt(nonce, plaintext.as_ref())
+            .encrypt(nonce, plaintext.as_slice())
             .map_err(|_| VaultFileError::Encrypt)?;
         Ok(VaultEnvelope::new(
             VaultAlgorithms::new(DEFAULT_KDF, DEFAULT_CIPHER),
@@ -519,8 +558,9 @@ impl VaultPlaintextPayload {
         let mut nonce = vec![0; XCHACHA20POLY1305_NONCE_LEN];
         getrandom::fill(&mut nonce).map_err(|_| VaultFileError::Randomness)?;
         let cipher = VaultCipher::xchacha20poly1305(nonce);
-        let plaintext = serde_json::to_vec(self).map_err(VaultFileError::PayloadJson)?;
-        let encrypted = encrypt_with_local_dev_key(&plaintext, &cipher, local_dev_key)?;
+        let plaintext =
+            Zeroizing::new(serde_json::to_vec(self).map_err(VaultFileError::PayloadJson)?);
+        let encrypted = encrypt_with_local_dev_key(plaintext.as_slice(), &cipher, local_dev_key)?;
         envelope.local_dev = Some(VaultLocalDevPayload {
             cipher,
             payload: EncryptedVaultPayload::new(encrypted),
@@ -537,12 +577,13 @@ impl VaultEnvelope {
         self.validate()?;
         let key = derive_vault_key(passphrase, &self.kdf)?;
         let nonce = xnonce_from_cipher(&self.cipher)?;
-        let key = Key::from(key);
+        let key = Key::from(*key);
         let aead = XChaCha20Poly1305::new(&key);
-        let plaintext = aead
-            .decrypt(nonce, self.payload.ciphertext.as_ref())
-            .map_err(|_| VaultFileError::Decrypt)?;
-        serde_json::from_slice(&plaintext).map_err(VaultFileError::PayloadJson)
+        let plaintext = Zeroizing::new(
+            aead.decrypt(nonce, self.payload.ciphertext.as_ref())
+                .map_err(|_| VaultFileError::Decrypt)?,
+        );
+        serde_json::from_slice(plaintext.as_slice()).map_err(VaultFileError::PayloadJson)
     }
 
     pub fn decrypt_with_local_dev_key(
@@ -557,10 +598,11 @@ impl VaultEnvelope {
         let nonce = xnonce_from_cipher(&local_dev.cipher)?;
         let key = local_dev_aead_key(local_dev_key)?;
         let aead = XChaCha20Poly1305::new(&key);
-        let plaintext = aead
-            .decrypt(nonce, local_dev.payload.ciphertext.as_ref())
-            .map_err(|_| VaultFileError::Decrypt)?;
-        serde_json::from_slice(&plaintext).map_err(VaultFileError::PayloadJson)
+        let plaintext = Zeroizing::new(
+            aead.decrypt(nonce, local_dev.payload.ciphertext.as_ref())
+                .map_err(|_| VaultFileError::Decrypt)?,
+        );
+        serde_json::from_slice(plaintext.as_slice()).map_err(VaultFileError::PayloadJson)
     }
 }
 
@@ -589,7 +631,7 @@ fn local_dev_aead_key(local_dev_key: &LocalDevUnlockKey) -> Result<Key, VaultFil
 fn derive_vault_key(
     passphrase: &str,
     kdf: &VaultKdf,
-) -> Result<[u8; VAULT_KEY_LEN], VaultFileError> {
+) -> Result<Zeroizing<[u8; VAULT_KEY_LEN]>, VaultFileError> {
     if kdf.name != DEFAULT_KDF {
         return Err(VaultFileError::UnsupportedKdf {
             expected: DEFAULT_KDF,
@@ -607,9 +649,9 @@ fn derive_vault_key(
     )
     .map_err(|_| VaultFileError::KeyDerivation)?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = [0_u8; VAULT_KEY_LEN];
+    let mut key = Zeroizing::new([0_u8; VAULT_KEY_LEN]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), &kdf.salt, &mut key)
+        .hash_password_into(passphrase.as_bytes(), &kdf.salt, &mut key[..])
         .map_err(|_| VaultFileError::KeyDerivation)?;
     Ok(key)
 }
@@ -865,7 +907,7 @@ mod tests {
         // Fixed v0.13.0 / argon2 0.5.3 vector. Reuse its ciphertext to
         // check that a vault written before the upgrade still opens.
         assert_eq!(
-            derive_vault_key("correct horse battery staple", &envelope.kdf).expect("derive"),
+            *derive_vault_key("correct horse battery staple", &envelope.kdf).expect("derive"),
             [
                 0x9a, 0xe3, 0x66, 0xcc, 0x91, 0xb4, 0x7b, 0xa2, 0x59, 0x8b, 0x19, 0x14, 0x00, 0x35,
                 0xcd, 0xe0, 0xe8, 0x6a, 0x49, 0xdc, 0x71, 0x98, 0x11, 0x96, 0x59, 0x43, 0xb1, 0x6e,
@@ -1027,6 +1069,39 @@ mod tests {
             .validate()
             .expect_err("local-dev ciphertext should fail");
         assert_eq!(error.to_string(), "vault ciphertext is empty");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_unlock_credential_rejects_symlink_and_broad_mode_before_reading() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let vault_path = root.path().join("local.vault");
+        let key = LocalDevUnlockKey::generate().expect("key");
+        let key_path = local_dev_unlock_key_path(&vault_path);
+        let credential_path = local_unlock_credential_path(&vault_path);
+        fs::write(&key_path, key.expose()).expect("key file");
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("key mode");
+
+        let sealed = seal_local_unlock_passphrase(&key, "vault-passphrase").expect("seal");
+        let target = root.path().join("real-unlock");
+        fs::write(&target, &sealed).expect("target");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("target mode");
+        symlink(&target, &credential_path).expect("symlink");
+        assert!(matches!(
+            read_local_unlock_passphrase(&vault_path),
+            Err(VaultFileError::UnsafeLocalUnlockPermissions)
+        ));
+
+        fs::remove_file(&credential_path).expect("remove symlink");
+        fs::write(&credential_path, &sealed).expect("credential");
+        fs::set_permissions(&credential_path, fs::Permissions::from_mode(0o640))
+            .expect("broad mode");
+        assert!(matches!(
+            read_local_unlock_passphrase(&vault_path),
+            Err(VaultFileError::UnsafeLocalUnlockPermissions)
+        ));
     }
 
     #[test]

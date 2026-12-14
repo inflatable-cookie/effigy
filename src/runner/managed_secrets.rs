@@ -338,6 +338,14 @@ pub(super) fn relay(program: &OsStr, args: &[OsString], names: &[String]) -> Str
             .collect::<Vec<_>>()
             .join(" ")
     };
+    // Re-validate here so the helper never emits an unvalidated environment
+    // name, even if a caller bypasses `prepare`.
+    let names = names
+        .iter()
+        .filter(|name| valid_name(name))
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(",");
     let colima = args.first().is_some_and(|a| a == "nerdctl")
         && program.to_string_lossy().ends_with("colima");
     let (launcher, command) = if colima {
@@ -351,7 +359,7 @@ pub(super) fn relay(program: &OsStr, args: &[OsString], names: &[String]) -> Str
             ),
             format!(
                 "exec sudo --preserve-env={} nerdctl {}",
-                shell_quote(&names.join(",")),
+                shell_quote(&names),
                 quote_args(&args[4..])
             ),
         )
