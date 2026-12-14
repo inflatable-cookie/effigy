@@ -1115,6 +1115,12 @@ if args and args[0]=='exec':
   else: break
  if i>=len(args) or args[i]!=state['id']: sys.exit(23)
  if mode=='exec-fail': sys.exit(18)
+ script=next((arg for arg in args if 'patch_alias() {' in arg),None)
+ if script is not None:
+  import re
+  for alias,service in re.findall(r"(?m)^patch_alias '([^']+)' '([^']+)'$",script):
+   print(f'written\t{alias}\t{service}')
+  sys.exit(0)
  with socket.create_connection(('127.0.0.1',state['port']),timeout=1) as c:
   c.sendall(b'production-exec\n');assert c.makefile('rb').readline()==(state['identity']+':production-exec\n').encode()
  sys.exit(0)

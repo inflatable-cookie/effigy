@@ -3241,6 +3241,13 @@ elif [ "${1-}" = exec ]; then
     esac
   done
   [ "${1-}" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ] || exit 96
+  for arg in "$@"; do
+    case "$arg" in
+      *patch_alias*)
+        printf '%s\n' "$arg" | awk -F"'" '/^[[:space:]]*patch_alias / { printf "written\t%s\t%s\n", $2, $4 }'
+        ;;
+    esac
+  done
 elif [ "${1-}" = compose ]; then
   shift
   # The detached bring-up pins the project directory to the rendered Compose
@@ -7850,6 +7857,13 @@ elif [ "${1-}" = exec ]; then
     esac
   done
   [ "${1-}" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ] || exit 96
+  for arg in "$@"; do
+    case "$arg" in
+      *patch_alias*)
+        printf '%s\n' "$arg" | awk -F"'" '/^[[:space:]]*patch_alias / { printf "written\t%s\t%s\n", $2, $4 }'
+        ;;
+    esac
+  done
 elif [ "${1-}" = compose ]; then
   shift
   # The detached bring-up pins the project directory to the rendered Compose
@@ -8142,6 +8156,18 @@ elif [ "${1-}" = exec ]; then
   done
   if [ -n "${MATRIX_EXEC:-}" ]; then perl "$MATRIX_ADAPTER" exec "$@"; exit $?; fi
   [ "${1-}" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ] || exit 96
+  case "$*" in
+    *patch_alias*)
+      for arg in "$@"; do
+        case "$arg" in
+          *patch_alias*)
+            printf '%s\n' "$arg" | awk -F"'" '/^[[:space:]]*patch_alias / { printf "written\t%s\t%s\n", $2, $4 }'
+            ;;
+        esac
+      done
+      exit 0
+      ;;
+  esac
   if [ -n "${FAKE_GUEST_ADAPTER:-}" ]; then exec python3 "$FAKE_GUEST_ADAPTER" exec ${interactive:+"$interactive"} "$@"; fi
   exit 0
 elif [ "${1-}" = cp ] && [ -n "${FAKE_GUEST_ADAPTER:-}" ]; then
