@@ -201,9 +201,7 @@ pub(super) fn run_bundle(args: BundleArgs) -> Result<String, RunnerError> {
         BundleSubcommand::Inspect => {
             run_active_bundle_inspect(args.repo_override.as_deref(), args.output_json)
         }
-        BundleSubcommand::Sync => {
-            run_bundle_sync(args.repo_override.as_deref(), args.output_json)
-        }
+        BundleSubcommand::Sync => run_bundle_sync(args.repo_override.as_deref(), args.output_json),
     }
 }
 
@@ -310,10 +308,7 @@ fn active_bundle_manifest_path(repo_override: Option<&Path>) -> Result<PathBuf, 
     }
 }
 
-fn run_bundle_sync(
-    repo_override: Option<&Path>,
-    output_json: bool,
-) -> Result<String, RunnerError> {
+fn run_bundle_sync(repo_override: Option<&Path>, output_json: bool) -> Result<String, RunnerError> {
     let manifest_path = active_bundle_manifest_path(repo_override)?;
     let Some(report) =
         sync_bundle_source(&manifest_path, &source_preparation()?).map_err(RunnerError::from)?
