@@ -150,12 +150,12 @@ pub fn load_workspace_ownership_plan(
             };
             if classified.mount_kind == WorkspaceMountKind::NamedVolume {
                 if let Some(source) = classified.source.as_deref() {
-                    // A built-in host-shared volume is external so Compose never
+                    // A host-shared volume is external so Compose never
                     // creates or deletes it, but it is still Effigy's to align:
-                    // every workspace writes its Composer state there as the
-                    // resolved workspace user. A borrowed `data_from` volume is
-                    // the owner's data and stays untouched.
-                    if external_volumes.contains(source) && !super::is_host_shared_volume(source) {
+                    // every workspace writes there as the resolved workspace
+                    // user. A borrowed `data_from` volume is the owner's data
+                    // and stays untouched.
+                    if external_volumes.contains(source) && !policy.is_host_shared_volume(source) {
                         classified.repair_authority = WorkspaceRepairAuthority::Forbidden;
                     }
                 }
@@ -576,10 +576,10 @@ mod tests {
     #[test]
     fn the_host_shared_composer_home_stays_repairable_beside_a_borrowed_volume() {
         let root = temp_root("host-shared-composer");
-        let shared = super::super::compact_named_volume_name(
-            super::super::SHARED_COMPOSER_HOME_VOLUME_SOURCE,
+        let shared = crate::workspace::compact_named_volume_name(
+            crate::workspace::SHARED_COMPOSER_HOME_VOLUME_SOURCE,
         );
-        let policy = policy_with_compose(
+        let mut policy = policy_with_compose(
             &root,
             &format!(
                 r#"
@@ -597,6 +597,10 @@ volumes:
 "#
             ),
         );
+        // The render, not the name, is what marks a mount host-shared.
+        policy.render = Some(crate::policy::render::test_render(
+            [shared.clone()].into_iter().collect(),
+        ));
 
         let plan = load_workspace_ownership_plan(&policy).expect("plan");
         // External keeps Compose from creating or deleting the machine's

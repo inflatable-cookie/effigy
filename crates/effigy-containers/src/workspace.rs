@@ -28,7 +28,7 @@ pub(crate) use host_integration::{
     build_host_composer_home_mount, build_host_git_config_mount, build_host_root_ca_mounts,
     build_host_ssh_agent_mount, build_host_ssh_config_mount, build_host_ssh_dir_mount,
     build_host_ssh_known_hosts_mount, build_shared_composer_cache_mount,
-    build_shared_composer_home_mount, build_workspace_runtime_environment, is_host_shared_volume,
+    build_shared_composer_home_mount, build_workspace_runtime_environment,
     load_workspace_catalog_capabilities,
 };
 #[cfg(test)]
@@ -140,23 +140,32 @@ pub(crate) struct WorkspaceComposeRewrite<'a> {
     pub(crate) data_volumes: &'a std::collections::BTreeMap<String, WorkspaceDataVolume>,
 }
 
+/// The honored mount decisions, and the names Compose ends up using for the
+/// host-shared volumes the render mounts.
 pub(crate) fn materialize_runtime_workspace_mount_rewrite(
     request: WorkspaceComposeRewrite<'_>,
     compose_files: &mut [PathBuf],
     record_optional_extra_mount_decisions: bool,
     draft: &mut crate::policy::render::Draft,
-) -> Result<Vec<WorkspaceExtraMountDecision>, ContainerPolicyError> {
+) -> Result<
+    (
+        Vec<WorkspaceExtraMountDecision>,
+        std::collections::BTreeSet<String>,
+    ),
+    ContainerPolicyError,
+> {
     if compose_files.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), std::collections::BTreeSet::new()));
     }
     // Every file Compose is handed is rewritten and validated, not only the
     // first: a later overlay replaces entries at the same guest target.
-    let (rewritten, decisions) = rewrite_workspace_mounts_for_direct_compose(
+    let rewrite = rewrite_workspace_mounts_for_direct_compose(
         request,
         compose_files,
         record_optional_extra_mount_decisions,
         draft,
     )?;
+    let rewritten = rewrite.paths;
     if rewritten.len() != compose_files.len() {
         return Err(ContainerPolicyError::TaskInvocation(format!(
             "workspace mount rewrite produced {} file(s) for {} Compose input(s); \
@@ -166,7 +175,7 @@ pub(crate) fn materialize_runtime_workspace_mount_rewrite(
         )));
     }
     compose_files.clone_from_slice(&rewritten);
-    Ok(decisions)
+    Ok((rewrite.decisions, rewrite.host_shared_volumes))
 }
 
 pub use ownership::{
@@ -186,6 +195,21 @@ pub(crate) struct RenderedWorkspaceMount {
     rendered: String,
     source: Option<PathBuf>,
     named_volume: Option<String>,
+    named_volume_owner: NamedVolumeOwner,
+}
+
+/// Who owns a named volume a workspace mount introduces.
+///
+/// A rendered mount carries this classification into the policy's render
+/// metadata, so volume ownership never has to re-derive it from a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamedVolumeOwner {
+    /// This checkout created it: ownership is verified before reuse, and a
+    /// reset may repair or remove it.
+    Checkout,
+    /// The host machine shares one copy with every checkout. Effigy mounts it
+    /// and never verifies, adopts, relabels or removes it as checkout data.
+    HostShared,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -249,6 +273,7 @@ fn build_workspace_runtime_mounts(
         ),
         source: Some(canonical_repo_root.clone()),
         named_volume: None,
+        named_volume_owner: NamedVolumeOwner::Checkout,
     }];
     mounts.extend(build_worktree_git_mounts(&canonical_repo_root));
     let catalog_capabilities =
@@ -361,6 +386,7 @@ fn build_guest_mask_mounts(
                 rendered: format!("{volume_name}:{target}:ro"),
                 source: None,
                 named_volume: Some(volume_name),
+                named_volume_owner: NamedVolumeOwner::Checkout,
             }
         })
         .collect()
@@ -1208,6 +1234,7 @@ fn build_worktree_git_mounts(canonical_repo_root: &Path) -> Vec<RenderedWorkspac
             rendered: format!("{rendered_path}:{rendered_path}"),
             source: None,
             named_volume: None,
+            named_volume_owner: NamedVolumeOwner::Checkout,
         });
     };
     push(&layout.common_git_dir);
@@ -1306,6 +1333,7 @@ fn parse_legacy_workspace_extra_mount(
             rendered,
             source: Some(canonical_source.clone()),
             named_volume: None,
+            named_volume_owner: NamedVolumeOwner::Checkout,
         }),
         decision: Some(WorkspaceExtraMountDecision {
             source: canonical_source.display().to_string(),
@@ -1385,6 +1413,7 @@ fn parse_structured_workspace_extra_mount(
             rendered,
             source: Some(canonical_source.clone()),
             named_volume: None,
+            named_volume_owner: NamedVolumeOwner::Checkout,
         }),
         decision: (!catalog_member).then(|| WorkspaceExtraMountDecision {
             source: canonical_source.display().to_string(),

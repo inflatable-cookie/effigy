@@ -10,27 +10,16 @@ use crate::{
     ContainerPolicyError,
 };
 
-use super::RenderedWorkspaceMount;
+use super::{NamedVolumeOwner, RenderedWorkspaceMount};
 
 const PHP_FPM_COMPOSER_HOME_TARGET: &str = "/home/dev/.config/composer";
 const PHP_FPM_COMPOSER_CACHE_TARGET: &str = "/home/dev/.cache/composer";
 /// The one Composer home named volume Effigy shares across every PHP
 /// workspace on this host. It holds Composer auth and global state, so its
-/// lifetime belongs to the machine rather than to any single checkout.
+/// lifetime belongs to the machine rather than to any single checkout. The
+/// mount declares that ownership, and the render carries the resulting name
+/// into the policy's host-shared volume set.
 pub(crate) const SHARED_COMPOSER_HOME_VOLUME_SOURCE: &str = "effigy-shared-composer-home";
-
-/// Every built-in named volume Effigy mounts host-wide instead of per
-/// checkout. A checkout never owns, verifies or removes one: it mounts the
-/// machine's copy beside its own volumes.
-pub(crate) const HOST_SHARED_VOLUME_SOURCES: [&str; 1] = [SHARED_COMPOSER_HOME_VOLUME_SOURCE];
-
-/// Whether `name` is a built-in host-shared volume, either as declared here or
-/// as the compact name the workspace mount rewrite publishes to Compose.
-pub(crate) fn is_host_shared_volume(name: &str) -> bool {
-    HOST_SHARED_VOLUME_SOURCES
-        .iter()
-        .any(|source| *source == name || super::compact_named_volume_name(source) == name)
-}
 
 /// Container target for the host `~/.gitconfig` mount.
 const HOST_GIT_CONFIG_TARGET: &str = "/home/dev/.gitconfig";
@@ -134,6 +123,7 @@ pub(crate) fn build_host_git_config_mount(
         rendered: format!("{}:{HOST_GIT_CONFIG_TARGET}:ro", host_path.display()),
         source: None,
         named_volume: None,
+        named_volume_owner: NamedVolumeOwner::Checkout,
     })
 }
 
@@ -163,6 +153,7 @@ pub(crate) fn build_host_ssh_known_hosts_mount(
         rendered: format!("{}:{HOST_SSH_KNOWN_HOSTS_TARGET}:ro", host_path.display()),
         source: None,
         named_volume: None,
+        named_volume_owner: NamedVolumeOwner::Checkout,
     })
 }
 
@@ -214,6 +205,7 @@ pub(crate) fn build_host_ssh_config_mount(
         rendered: format!("{}:{HOST_SSH_CONFIG_TARGET}:ro", host_path.display()),
         source: None,
         named_volume: None,
+        named_volume_owner: NamedVolumeOwner::Checkout,
     })
 }
 
@@ -242,6 +234,7 @@ pub(crate) fn build_host_ssh_dir_mount(
         rendered: format!("{}:{HOST_SSH_DIR_TARGET}:ro", host_path.display()),
         source: None,
         named_volume: None,
+        named_volume_owner: NamedVolumeOwner::Checkout,
     })
 }
 
@@ -262,6 +255,7 @@ pub(crate) fn build_host_ssh_agent_mount(
         rendered: format!("{}:{HOST_SSH_AGENT_SOCKET_TARGET}", host_path.display()),
         source: None,
         named_volume: None,
+        named_volume_owner: NamedVolumeOwner::Checkout,
     })
 }
 
@@ -316,6 +310,7 @@ pub(super) fn host_root_ca_mounts(cas: &HostRootCas) -> Vec<RenderedWorkspaceMou
             rendered: format!("{}:{target}:ro", host_path.display()),
             source: None,
             named_volume: None,
+            named_volume_owner: NamedVolumeOwner::Checkout,
         })
     })
     .collect()
@@ -345,6 +340,7 @@ pub(crate) fn build_host_composer_home_mount(
         ),
         source: None,
         named_volume: None,
+        named_volume_owner: NamedVolumeOwner::Checkout,
     }))
 }
 
@@ -365,6 +361,10 @@ pub(crate) fn build_shared_composer_home_mount(
         rendered: format!("{SHARED_COMPOSER_HOME_VOLUME_SOURCE}:{PHP_FPM_COMPOSER_HOME_TARGET}"),
         source: None,
         named_volume: Some(SHARED_COMPOSER_HOME_VOLUME_SOURCE.to_owned()),
+        // Every PHP workspace on this host mounts the same Composer home, so
+        // no single checkout owns it: the machine's copy outlives and outranks
+        // any one checkout's data.
+        named_volume_owner: NamedVolumeOwner::HostShared,
     }))
 }
 
@@ -389,6 +389,7 @@ pub(crate) fn build_shared_composer_cache_mount(
         rendered: format!("{}:{}", source.display(), PHP_FPM_COMPOSER_CACHE_TARGET),
         source: None,
         named_volume: None,
+        named_volume_owner: NamedVolumeOwner::Checkout,
     }))
 }
 

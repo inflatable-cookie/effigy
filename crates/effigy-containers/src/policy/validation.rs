@@ -338,9 +338,9 @@ fn estimate_primary_service_mount_label_size(
     // tmpfs target collides with a volume target the estimate counts both:
     // the budget is an over-count-safe preflight, not a runtime oracle.
     let mut tmpfs_mounts = Vec::new();
-    // Borrowed `data_from` volume names are the only external volumes Effigy
-    // itself declares, so they are the only ones this estimate can resolve a
-    // backend source for.
+    // Effigy declares two kinds of external volume: a borrowed `data_from`
+    // volume and a named volume the host machine shares. Both are resolved by
+    // name, and only those are external volumes this estimate can model.
     let borrowed_volume_names = policy
         .borrowed_volumes
         .iter()
@@ -388,6 +388,7 @@ fn estimate_primary_service_mount_label_size(
                     name,
                     definition,
                     borrowed_volume_names.contains(name),
+                    policy.is_host_shared_volume(name),
                 ) {
                     Ok(modelled) => {
                         // Compose merges top-level volume definitions by key,
@@ -601,6 +602,7 @@ fn classify_named_volume_definition(
     name: &str,
     definition: &serde_yaml::Value,
     borrowed: bool,
+    host_shared: bool,
 ) -> Result<ModelledNamedVolume, &'static str> {
     if definition.is_null() {
         return Ok(ModelledNamedVolume::Composed);
@@ -610,9 +612,9 @@ fn classify_named_volume_definition(
     };
     if options.contains_key(serde_yaml::Value::String("external".to_owned())) {
         // Effigy declares two kinds of external volume: the borrowed volume of
-        // a `data_from` owner, and a built-in volume the whole host shares.
+        // a `data_from` owner, and a volume the render marks host-shared.
         // Both are resolved by name and neither belongs to this environment.
-        if !borrowed && !crate::workspace::is_host_shared_volume(name) {
+        if !borrowed && !host_shared {
             return Err("an `external` volume that is not a `data_from` borrowed volume");
         }
         for (field, value) in options {
@@ -1130,7 +1132,7 @@ mod tests {
         // the project and key.
         for composed in ["null", "{}", "{driver: local}"] {
             assert_eq!(
-                classify_named_volume_definition("cache", &definition(composed), false),
+                classify_named_volume_definition("cache", &definition(composed), false, false),
                 Ok(ModelledNamedVolume::Composed),
                 "{composed}"
             );
@@ -1143,7 +1145,7 @@ mod tests {
             "{driver: local, name: cache, labels: {com.effigy.managed: \"true\"}}",
         ] {
             assert_eq!(
-                classify_named_volume_definition("cache", &definition(aliased), false),
+                classify_named_volume_definition("cache", &definition(aliased), false, false),
                 Ok(ModelledNamedVolume::Aliased),
                 "{aliased}"
             );
@@ -1156,7 +1158,12 @@ mod tests {
             "{external: true, name: acow-dev-db-data}",
         ] {
             assert_eq!(
-                classify_named_volume_definition("acow-dev-db-data", &definition(supported), true),
+                classify_named_volume_definition(
+                    "acow-dev-db-data",
+                    &definition(supported),
+                    true,
+                    false
+                ),
                 Ok(ModelledNamedVolume::External {
                     platform_name: "acow-dev-db-data".to_owned()
                 }),
@@ -1164,25 +1171,25 @@ mod tests {
             );
         }
 
-        // Effigy also declares its built-in host-shared volumes `external`:
-        // the machine's Composer home is not this checkout's, so Compose must
-        // never create, relabel or delete it.
-        for shared in [
-            crate::workspace::SHARED_COMPOSER_HOME_VOLUME_SOURCE.to_owned(),
-            crate::workspace::compact_named_volume_name(
-                crate::workspace::SHARED_COMPOSER_HOME_VOLUME_SOURCE,
-            ),
-        ] {
+        // A volume the render marks host-shared is modelled in the same
+        // external form, whatever name the policy carries: Compose must never
+        // create, relabel or delete the machine's copy.
+        for shared in ["effigy-shared-composer-home", "fixture-shared-cache"] {
             for supported in [
                 "{external: true}".to_owned(),
                 format!("{{external: true, name: {shared}}}"),
             ] {
                 assert_eq!(
-                    classify_named_volume_definition(&shared, &definition(&supported), false),
+                    classify_named_volume_definition(shared, &definition(&supported), false, true),
                     Ok(ModelledNamedVolume::External {
-                        platform_name: shared.clone()
+                        platform_name: shared.to_owned()
                     }),
                     "{shared} {supported}"
+                );
+                assert!(
+                    classify_named_volume_definition(shared, &definition(&supported), false, false)
+                        .is_err(),
+                    "{shared} {supported} is only external because the render says so"
                 );
             }
         }
@@ -1236,7 +1243,7 @@ mod tests {
         ];
         for (key, borrowed, text) in unsupported {
             assert!(
-                classify_named_volume_definition(key, &definition(text), borrowed).is_err(),
+                classify_named_volume_definition(key, &definition(text), borrowed, false).is_err(),
                 "`{text}` must stay unmodelled"
             );
         }

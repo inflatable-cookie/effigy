@@ -143,7 +143,7 @@ pub fn verify_reset_volumes(
     targets.extend(
         cleanup_names
             .iter()
-            .filter(|name| !crate::workspace::is_host_shared_volume(name))
+            .filter(|name| !policy.is_host_shared_volume(name))
             .map(|name| (name.clone(), false)),
     );
     if targets.is_empty() {
@@ -167,7 +167,7 @@ pub fn remove_managed_reset_volumes(
     crate::backend::runtime_endpoint(repo_root, policy).map_err(refusal)?;
     let targets = names
         .iter()
-        .filter(|name| !crate::workspace::is_host_shared_volume(name))
+        .filter(|name| !policy.is_host_shared_volume(name))
         .map(|name| (name.clone(), false))
         .collect::<BTreeMap<_, _>>();
     if targets.is_empty() {
@@ -273,10 +273,10 @@ fn compose_volumes(
                 "volume `{key}` has an unresolved Compose name `{name}`"
             )));
         }
-        // A built-in host-shared volume belongs to the machine: this checkout
-        // mounts it, so a second environment must not be asked to prove it owns
-        // a volume the first one created, and a reset must never remove it.
-        if crate::workspace::is_host_shared_volume(&name) {
+        // A host-shared volume belongs to the machine: this checkout mounts it,
+        // so a second environment must not be asked to prove it owns a volume
+        // the first one created, and a reset must never remove it.
+        if policy.is_host_shared_volume(&name) {
             if !remove {
                 volumes.shared.insert(name);
             }
@@ -1038,9 +1038,15 @@ mod tests {
         assert!(inspect(&json).is_err(), "unexpected volume store");
     }
 
-    /// A rendered stack shaped like a PHP workspace: the machine's shared
-    /// Composer home beside this checkout's own data volume.
-    fn workspace_stack(root: &Path, shared: &str, external: bool) -> EffectiveContainerPolicy {
+    /// A rendered stack shaped like a PHP workspace: a named volume beside this
+    /// checkout's own data volume. `render_marks_shared` is what makes the
+    /// mount a host-shared one; the Compose bytes only say how it declares it.
+    fn workspace_stack(
+        root: &Path,
+        shared: &str,
+        external: bool,
+        render_marks_shared: bool,
+    ) -> EffectiveContainerPolicy {
         let compose = root.join("compose.yml");
         let external = if external { "\n    external: true" } else { "" };
         std::fs::write(
@@ -1052,13 +1058,21 @@ mod tests {
         .expect("write compose fixture");
         let mut policy = crate::policy::model::test_policy(root);
         policy.compose_files = vec![compose];
+        policy.render = Some(crate::policy::render::test_render(
+            render_marks_shared
+                .then(|| shared.to_owned())
+                .into_iter()
+                .collect(),
+        ));
         policy
     }
 
-    fn shared_volume_names() -> [String; 2] {
+    /// The names a real render publishes: the compact Composer home plus a
+    /// generic host-shared volume, so nothing here depends on one fixed name.
+    fn host_shared_volume_names() -> [String; 2] {
         [
-            SHARED_COMPOSER_HOME_VOLUME_SOURCE.to_owned(),
             compact_named_volume_name(SHARED_COMPOSER_HOME_VOLUME_SOURCE),
+            "fixture-shared-cache".to_owned(),
         ]
     }
 
@@ -1070,16 +1084,15 @@ mod tests {
         write_fake_docker(root, &script)
     }
 
-    /// The shared Composer home is the machine's, in whatever name the render
-    /// publishes and however it is declared. A checkout never verifies it for
-    /// reuse and a reset never targets it, beside a data volume that stays
-    /// this checkout's own.
+    /// A host-shared volume is the machine's: a checkout never verifies it for
+    /// reuse and a reset never targets it, whichever name the render reports
+    /// and however the Compose input declares it.
     #[test]
-    fn host_shared_composer_home_is_never_a_checkout_volume() {
-        for shared in shared_volume_names() {
+    fn host_shared_volumes_are_never_checkout_volumes() {
+        for shared in host_shared_volume_names() {
             for external in [true, false] {
                 let root = tempfile::tempdir().unwrap();
-                let policy = workspace_stack(root.path(), &shared, external);
+                let policy = workspace_stack(root.path(), &shared, external, true);
                 let reuse = compose_volumes(&policy, false).expect("reuse targets");
                 assert!(
                     reuse.shared.contains(&shared),
@@ -1113,6 +1126,32 @@ mod tests {
         }
     }
 
+    /// The classification comes from the render, not from a volume name: a
+    /// volume an ordinary Compose input declares is still this checkout's own
+    /// when the policy does not mark it host-shared.
+    #[test]
+    fn an_unmarked_volume_stays_checkout_owned_whatever_its_name() {
+        for shared in host_shared_volume_names() {
+            let root = tempfile::tempdir().unwrap();
+            let policy = workspace_stack(root.path(), &shared, false, false);
+
+            let reuse = compose_volumes(&policy, false).expect("reuse targets");
+            assert!(
+                reuse.shared.is_empty(),
+                "{shared} is nobody's shared volume"
+            );
+            assert!(
+                reuse.checked.contains_key(&shared),
+                "an unmarked volume {shared} stays checkout-verified"
+            );
+            let reset = compose_volumes(&policy, true).expect("reset targets");
+            assert!(
+                reset.checked.contains_key(&shared),
+                "a reset still checks the unmarked volume {shared}"
+            );
+        }
+    }
+
     /// The reported failure: a second PHP project reusing the Composer home a
     /// first project created must not be asked to prove it owns that volume.
     #[test]
@@ -1120,7 +1159,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let shared = compact_named_volume_name(SHARED_COMPOSER_HOME_VOLUME_SOURCE);
-        let policy = workspace_stack(&root, &shared, true);
+        let policy = workspace_stack(&root, &shared, true, true);
         let calls = root.join("calls");
         let inspect = root.join("inspect.json");
         std::fs::write(
@@ -1133,7 +1172,7 @@ mod tests {
         )
         .unwrap();
         let script = format!(
-            "  *' volume ls --quiet '*) printf '%s\\n%s\\n' '{shared}' app-data ;;\n  *' volume inspect '*) /bin/cat '{}' ;;\n",
+            "  *' volume ls --quiet '*) printf '%s\n%s\n' '{shared}' app-data ;;\n  *' volume inspect '*) /bin/cat '{}' ;;\n",
             inspect.display()
         );
         let bin = fake_runtime(&root, &calls, &script);
@@ -1150,14 +1189,14 @@ mod tests {
         assert!(calls.contains("volume inspect app-data"), "{calls}");
     }
 
-    /// A reset verifies the volumes it may remove, so it must skip the shared
-    /// home even when a caller names it among cleanup volumes.
+    /// A reset verifies the volumes it may remove, so it must skip a host-shared
+    /// volume even when a caller names it among cleanup volumes.
     #[test]
-    fn reset_never_targets_the_shared_composer_home() {
+    fn reset_never_targets_a_host_shared_volume() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let shared = compact_named_volume_name(SHARED_COMPOSER_HOME_VOLUME_SOURCE);
-        let policy = workspace_stack(&root, &shared, false);
+        let policy = workspace_stack(&root, &shared, false, true);
         let calls = root.join("calls");
         let inspect = root.join("inspect.json");
         std::fs::write(
@@ -1170,7 +1209,7 @@ mod tests {
         )
         .unwrap();
         let script = format!(
-            "  *' volume ls --quiet '*) printf '%s\\n%s\\n' '{shared}' app-data ;;\n  *' volume inspect '*) /bin/cat '{}' ;;\n",
+            "  *' volume ls --quiet '*) printf '%s\n%s\n' '{shared}' app-data ;;\n  *' volume inspect '*) /bin/cat '{}' ;;\n",
             inspect.display()
         );
         let bin = fake_runtime(&root, &calls, &script);
@@ -1187,14 +1226,14 @@ mod tests {
         assert!(calls.contains("volume inspect app-data"), "{calls}");
     }
 
-    /// Excluding the shared home is not a relaxation: an ordinary or
+    /// Excluding host-shared volumes is not a relaxation: an ordinary or
     /// `data_from` volume in the same stack keeps its ownership proof.
     #[test]
-    fn a_checkout_volume_beside_the_shared_home_stays_strict() {
+    fn a_checkout_volume_beside_a_host_shared_volume_stays_strict() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let shared = compact_named_volume_name(SHARED_COMPOSER_HOME_VOLUME_SOURCE);
-        let policy = workspace_stack(&root, &shared, true);
+        let policy = workspace_stack(&root, &shared, true, true);
         let calls = root.join("calls");
         let inspect = root.join("inspect.json");
         std::fs::write(
@@ -1207,7 +1246,7 @@ mod tests {
         )
         .unwrap();
         let script = format!(
-            "  *' volume ls --quiet '*) printf '%s\\n%s\\n' '{shared}' app-data ;;\n  *' volume inspect '*) /bin/cat '{}' ;;\n",
+            "  *' volume ls --quiet '*) printf '%s\n%s\n' '{shared}' app-data ;;\n  *' volume inspect '*) /bin/cat '{}' ;;\n",
             inspect.display()
         );
         let bin = fake_runtime(&root, &calls, &script);
@@ -1225,18 +1264,18 @@ mod tests {
     }
 
     /// Compose does not create an `external` volume, so the activation path
-    /// creates the shared home itself before `up`. It lands unlabelled, which
-    /// is what keeps any single project's `down --volumes` off it.
+    /// creates a host-shared volume itself before `up`. It lands unlabelled,
+    /// which is what keeps any single project's `down --volumes` off it.
     #[test]
-    fn up_admission_creates_the_shared_composer_home() {
+    fn up_admission_creates_a_host_shared_volume() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
-        let shared = compact_named_volume_name(SHARED_COMPOSER_HOME_VOLUME_SOURCE);
-        let policy = workspace_stack(&root, &shared, true);
+        let shared = "fixture-shared-cache".to_owned();
+        let policy = workspace_stack(&root, &shared, true, true);
         let calls = root.join("calls");
         let exists = root.join("shared-exists");
         let script = format!(
-            "  *' volume ls --quiet '*) [ ! -f '{exists}' ] || printf '%s\\n' '{shared}' ;;\n  *' volume create '*) : > '{exists}' ;;\n",
+            "  *' volume ls --quiet '*) [ ! -f '{exists}' ] || printf '%s\n' '{shared}' ;;\n  *' volume create '*) : > '{exists}' ;;\n",
             exists = exists.display()
         );
         let bin = fake_runtime(&root, &calls, &script);
@@ -1251,7 +1290,7 @@ mod tests {
         let calls = std::fs::read_to_string(&calls).expect("read calls");
         assert!(
             calls.contains(&format!("volume create {shared}")),
-            "the shared home is created before up: {calls}"
+            "the shared volume is created before up: {calls}"
         );
     }
 }

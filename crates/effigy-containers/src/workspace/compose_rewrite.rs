@@ -6,9 +6,22 @@ use crate::{looks_like_bind_mount_source, parse_mount_parts, ContainerPolicyErro
 
 use super::{
     build_workspace_runtime_environment, build_workspace_runtime_mounts, is_guest_mask_target,
-    RenderedWorkspaceMount, WorkspaceComposeRewrite, WorkspaceDataVolume,
+    NamedVolumeOwner, RenderedWorkspaceMount, WorkspaceComposeRewrite, WorkspaceDataVolume,
     WorkspaceExtraMountDecision,
 };
+
+/// The rewritten Compose inputs and what the render learned while producing
+/// them.
+#[derive(Debug, Default)]
+pub(super) struct WorkspaceMountRewrite {
+    /// Every input Compose file, rewritten in place order.
+    pub(super) paths: Vec<PathBuf>,
+    /// The extra mounts the render included or skipped.
+    pub(super) decisions: Vec<WorkspaceExtraMountDecision>,
+    /// The names Compose ends up using for the host-shared named volumes this
+    /// render mounts. Ownership reads them from the policy's render metadata.
+    pub(super) host_shared_volumes: std::collections::BTreeSet<String>,
+}
 
 /// Rewrite and validate every Compose file the workspace container will be
 /// started with.
@@ -24,7 +37,7 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
     compose_files: &[PathBuf],
     record_optional_extra_mount_decisions: bool,
     draft: &mut crate::policy::render::Draft,
-) -> Result<(Vec<PathBuf>, Vec<WorkspaceExtraMountDecision>), ContainerPolicyError> {
+) -> Result<WorkspaceMountRewrite, ContainerPolicyError> {
     let WorkspaceComposeRewrite {
         repo_root,
         container_name,
@@ -36,7 +49,7 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
         ..
     } = request;
     if compose_files.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(WorkspaceMountRewrite::default());
     }
     let workspace_root = working_dir.parent().ok_or_else(|| {
         ContainerPolicyError::TaskInvocation(format!(
@@ -56,6 +69,13 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
     let injected_targets = injected_mounts
         .iter()
         .map(|mount| mount.target.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    // Named volumes the machine shares across every checkout. Their rendered
+    // names travel into the policy so volume ownership never re-derives them.
+    let host_shared_sources = injected_mounts
+        .iter()
+        .filter(|mount| mount.named_volume_owner == NamedVolumeOwner::HostShared)
+        .filter_map(|mount| mount.named_volume.clone())
         .collect::<std::collections::BTreeSet<_>>();
     let (mask_mounts, ordinary_mounts): (Vec<_>, Vec<_>) = injected_mounts
         .iter()
@@ -157,6 +177,7 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
         .rposition(|(_, _, document)| defines_primary_service(document))
         .expect("a defining file exists");
     let rewrite_dir = repo_root.join(".effigy").join("runtime").join("compose");
+    let mut rendered_host_shared_volumes = std::collections::BTreeSet::new();
     let mut rewritten = Vec::with_capacity(documents.len());
 
     for (index, (source_compose, compose_dir, mut parsed)) in documents.into_iter().enumerate() {
@@ -174,6 +195,7 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
                 &injected_mounts,
                 &mask_names,
                 &mask_labels,
+                &host_shared_sources,
             );
             let services = parsed
                 .get_mut("services")
@@ -211,12 +233,18 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
                 inject_workspace_service_environment(service, &injected_env);
             }
         }
-        compact_workspace_named_volume_mounts(
+        let renamed = compact_workspace_named_volume_mounts(
             &mut parsed,
             primary_service,
             &mask_names,
             data_volumes,
         );
+        rendered_host_shared_volumes.extend(host_shared_sources.iter().map(|source| {
+            renamed
+                .get(source)
+                .cloned()
+                .unwrap_or_else(|| source.clone())
+        }));
         normalize_runtime_rewrite_paths(&mut parsed, &compose_dir, index == 0);
 
         let rewrite_path = if index == 0 {
@@ -265,7 +293,11 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
         draft.insert(path.clone(), rendered.into_bytes());
         rewrite_paths.push(path);
     }
-    Ok((rewrite_paths, extra_mount_decisions))
+    Ok(WorkspaceMountRewrite {
+        paths: rewrite_paths,
+        decisions: extra_mount_decisions,
+        host_shared_volumes: rendered_host_shared_volumes,
+    })
 }
 
 /// The `volumes:` mappings of every Compose file, merged in order so a later
@@ -527,6 +559,7 @@ fn inject_workspace_named_volumes(
     mounts: &[RenderedWorkspaceMount],
     mask_names: &std::collections::BTreeSet<String>,
     mask_labels: &serde_yaml::Mapping,
+    host_shared_names: &std::collections::BTreeSet<String>,
 ) {
     let names = mounts
         .iter()
@@ -547,22 +580,22 @@ fn inject_workspace_named_volumes(
     };
     for name in names {
         let entry_key = serde_yaml::Value::String(name.to_owned());
+        if host_shared_names.contains(name) {
+            // A host-shared volume's store belongs to the machine, not to this
+            // checkout: Compose ignores every attribute of an external volume
+            // except its name, and only the external form keeps Compose from
+            // creating, relabelling or deleting it. Normalize even a Compose
+            // input that already declares the same source, so a checkout's own
+            // declaration cannot leave the shared store deletable.
+            mapping.insert(entry_key, external_named_volume_entry(name));
+            continue;
+        }
         mapping.entry(entry_key).or_insert_with(|| {
             let mut entry = serde_yaml::Mapping::new();
             entry.insert(
                 serde_yaml::Value::String("name".to_owned()),
                 serde_yaml::Value::String(name.to_owned()),
             );
-            if super::is_host_shared_volume(name) {
-                // A host-shared volume is the machine's, not this checkout's:
-                // `external` keeps Compose from creating, relabelling or
-                // deleting it, so one checkout's reset or retirement cannot
-                // take the Composer home every other workspace mounts.
-                entry.insert(
-                    serde_yaml::Value::String("external".to_owned()),
-                    serde_yaml::Value::Bool(true),
-                );
-            }
             if mask_names.contains(name) {
                 entry.insert(
                     "labels".into(),
@@ -574,14 +607,31 @@ fn inject_workspace_named_volumes(
     }
 }
 
+/// The only Compose form of a host-shared volume: the machine's named volume,
+/// declared external so Compose never creates, relabels or deletes it.
+fn external_named_volume_entry(name: &str) -> serde_yaml::Value {
+    let mut entry = serde_yaml::Mapping::new();
+    entry.insert(
+        serde_yaml::Value::String("name".to_owned()),
+        serde_yaml::Value::String(name.to_owned()),
+    );
+    entry.insert(
+        serde_yaml::Value::String("external".to_owned()),
+        serde_yaml::Value::Bool(true),
+    );
+    serde_yaml::Value::Mapping(entry)
+}
+
+/// Collapse long named-volume sources into their compact platform names, and
+/// report the original-to-rendered name for every volume renamed here.
 fn compact_workspace_named_volume_mounts(
     parsed: &mut serde_yaml::Value,
     primary_service: &str,
     mask_names: &std::collections::BTreeSet<String>,
     data_volumes: &BTreeMap<String, WorkspaceDataVolume>,
-) {
+) -> std::collections::BTreeMap<String, String> {
     let Some(root) = parsed.as_mapping_mut() else {
-        return;
+        return std::collections::BTreeMap::new();
     };
     let services_key = serde_yaml::Value::String("services".to_owned());
     let service_key = serde_yaml::Value::String(primary_service.to_owned());
@@ -593,13 +643,13 @@ fn compact_workspace_named_volume_mounts(
             .and_then(|services| services.get_mut(&service_key))
             .and_then(serde_yaml::Value::as_mapping_mut)
         else {
-            return;
+            return std::collections::BTreeMap::new();
         };
         let Some(volumes) = service
             .get_mut(serde_yaml::Value::String("volumes".to_owned()))
             .and_then(serde_yaml::Value::as_sequence_mut)
         else {
-            return;
+            return std::collections::BTreeMap::new();
         };
         for entry in volumes.iter_mut() {
             let Some(raw) = entry.as_str() else {
@@ -623,7 +673,7 @@ fn compact_workspace_named_volume_mounts(
         }
     }
     if renamed.is_empty() {
-        return;
+        return renamed;
     }
     if let Some(services) = root
         .get_mut(&services_key)
@@ -666,11 +716,11 @@ fn compact_workspace_named_volume_mounts(
         .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()))
         .as_mapping_mut()
     else {
-        return;
+        return std::collections::BTreeMap::new();
     };
-    for (original, short) in renamed {
-        let is_mask = mask_names.contains(&original);
-        let original_key = serde_yaml::Value::String(original);
+    for (original, short) in &renamed {
+        let is_mask = mask_names.contains(original);
+        let original_key = serde_yaml::Value::String(original.clone());
         let short_key = serde_yaml::Value::String(short.clone());
         let mut entry = volumes_root
             .get(&original_key)
@@ -690,6 +740,7 @@ fn compact_workspace_named_volume_mounts(
         }
         volumes_root.insert(short_key, serde_yaml::Value::Mapping(entry));
     }
+    renamed
 }
 
 pub(crate) fn compact_named_volume_name(source: &str) -> String {
@@ -974,6 +1025,51 @@ mod overlay_tests {
         serde_yaml::from_str(&body).expect("rewritten compose")
     }
 
+    /// A Compose input may already declare the host-shared source the render
+    /// injects. It must still reach Compose as an external volume, or that
+    /// checkout's own `down --volumes` could delete the machine's copy.
+    #[test]
+    fn a_predeclared_host_shared_volume_is_normalized_to_external() {
+        let shared = "effigy-shared-composer-home";
+        let mut document: serde_yaml::Value = serde_yaml::from_str(&format!(
+            "services:\n  app:\n    image: app\n    volumes:\n      - {shared}:/home/dev/.config/composer\nvolumes:\n  {shared}: {{}}\n"
+        ))
+        .expect("compose fixture");
+        let mount = RenderedWorkspaceMount {
+            target: "/home/dev/.config/composer".to_owned(),
+            rendered: format!("{shared}:/home/dev/.config/composer"),
+            source: None,
+            named_volume: Some(shared.to_owned()),
+            named_volume_owner: NamedVolumeOwner::HostShared,
+        };
+        let host_shared = std::collections::BTreeSet::from([shared.to_owned()]);
+        inject_workspace_named_volumes(
+            &mut document,
+            &[mount],
+            &Default::default(),
+            &serde_yaml::Mapping::new(),
+            &host_shared,
+        );
+        let renamed = compact_workspace_named_volume_mounts(
+            &mut document,
+            "app",
+            &Default::default(),
+            &BTreeMap::new(),
+        );
+
+        let rendered_name = renamed.get(shared).expect("the shared volume is compacted");
+        assert_eq!(
+            document["volumes"][rendered_name.as_str()]["external"].as_bool(),
+            Some(true),
+            "the rendered shared volume is external: {document:?}"
+        );
+        assert_eq!(
+            document["volumes"][shared]["external"].as_bool(),
+            Some(true),
+            "a checkout's own declaration of the shared source is normalized too: {document:?}"
+        );
+    }
+
     #[test]
     fn guest_mount_secrets_requires_runtime_files_delivery_in_workspace_rewrite() {
         let repo = fixture("secrets-delivery");
@@ -1255,13 +1351,14 @@ mod overlay_tests {
         let workspace = effigy_manifest::ManifestWorkspaceConfig::default();
         let mut draft = crate::policy::render::Draft::default();
 
-        let (paths, _) = rewrite_workspace_mounts_for_direct_compose(
+        let paths = rewrite_workspace_mounts_for_direct_compose(
             request(&canonical, Path::new("/workspace"), &config, &workspace),
             &[base, overlay],
             false,
             &mut draft,
         )
-        .expect("the overlay entry is stripped rather than honoured");
+        .expect("the overlay entry is stripped rather than honoured")
+        .paths;
 
         assert_eq!(paths.len(), 2, "every input file is rewritten");
         let overlay_document = rewritten(&mut draft, &paths[1]);
@@ -1380,13 +1477,14 @@ mod overlay_tests {
         let workspace = effigy_manifest::ManifestWorkspaceConfig::default();
         let mut draft = crate::policy::render::Draft::default();
 
-        let (paths, _) = rewrite_workspace_mounts_for_direct_compose(
+        let paths = rewrite_workspace_mounts_for_direct_compose(
             request(&canonical, Path::new("/workspace"), &config, &workspace),
             &[base, middle, last],
             false,
             &mut draft,
         )
-        .expect("the intermediate overlay is rewritten, not honoured");
+        .expect("the intermediate overlay is rewritten, not honoured")
+        .paths;
 
         assert_eq!(paths.len(), 3, "every input file is rewritten");
         let middle_document = rewritten(&mut draft, &paths[1]);

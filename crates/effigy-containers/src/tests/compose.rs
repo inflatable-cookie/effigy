@@ -1750,6 +1750,14 @@ working_dir = "/var/www/html"
                         Some(true),
                         "the shared Composer home must be external: {document:?}"
                     );
+                    // The render carries that classification into the policy,
+                    // which is what volume ownership reads.
+                    let render = policy.render.as_ref().expect("rendered policy");
+                    assert!(
+                        render.shared_named_volumes.contains(source),
+                        "the render reports the shared Composer home: {:?}",
+                        render.shared_named_volumes
+                    );
                     assert_eq!(with_target(":/home/dev/.cache/composer").len(), 1, "{name}");
                 }
                 ComposerMount::Disabled => {
