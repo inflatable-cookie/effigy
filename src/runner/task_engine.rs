@@ -30,8 +30,8 @@ mod tail;
 
 pub(in crate::runner) use control::{
     acknowledge_run, effects_in as run_effects, list as list_runs, lookup_checkout,
-    read_log as read_run_log, request_stop, resolve_in, signal_owner, Lookup, RunRecord,
-    StopStarted, POLL as RUN_POLL,
+    read_log as read_run_log, request_stop, resolve_in, signal_owner, Lookup, ParkedSnapshot,
+    RetainedCustody, RunRecord, StopStarted, POLL as RUN_POLL,
 };
 pub(in crate::runner) use holders::{live_holders, HolderKind};
 pub(in crate::runner) use identity::{TaskTarget, ARGUMENT_SCOPED_TASK};

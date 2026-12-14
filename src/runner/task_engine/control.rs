@@ -34,6 +34,28 @@ pub(in crate::runner) struct RunRecord {
     pub(in crate::runner) task: String,
 }
 
+/// Foreground custody a held gate still proves: which gate, for which task,
+/// naming which recorded holder pid, and whether that holder is live, gone
+/// or unverified. Diagnostics only; it grants no signal authority.
+#[derive(Debug, Clone)]
+pub(in crate::runner) struct RetainedCustody {
+    pub(in crate::runner) holder_pid: u32,
+    /// `live`, `gone`, or `unverified`, as the holder observation proved.
+    pub(in crate::runner) owner: &'static str,
+    pub(in crate::runner) gate: String,
+    pub(in crate::runner) task: String,
+}
+
+/// What a parked-snapshot read proved for one run.
+#[derive(Debug, Clone)]
+pub(in crate::runner) enum ParkedSnapshot {
+    Present(effigy_kernel::supervise::park::ParkedHolder),
+    /// No snapshot file was found.
+    Absent,
+    /// A snapshot read failed; its holder can neither be named nor ruled out.
+    Unreadable(String),
+}
+
 #[derive(Debug, Clone)]
 enum RunSource {
     Journal(RunSummary),
@@ -53,14 +75,44 @@ impl RunRecord {
         matches!(self.source, RunSource::Foreground(_))
     }
 
-    /// The parked-sentinel snapshot this run wrote, if the memory guard is
-    /// still holding the checkout gates (effigy#1034).
-    pub(in crate::runner) fn parked_snapshot(
-        &self,
-    ) -> Option<effigy_kernel::supervise::park::ParkedHolder> {
-        effigy_kernel::supervise::park::read_snapshot(&self.root, &self.view.run_id)
-            .ok()
-            .flatten()
+    /// Live foreground custody this record still carries, when its gate is
+    /// held and no parked snapshot names the holder (effigy#1361). The
+    /// recorded holder pid is the gate body's writer, verified afresh by the
+    /// holder observation; it is never presented as a sentinel pid or a
+    /// signal target.
+    pub(in crate::runner) fn retained_custody(&self) -> Option<RetainedCustody> {
+        let RunSource::Foreground(holder) = &self.source else {
+            return None;
+        };
+        let owner = match &holder.holder.state {
+            Observed::Verified(
+                effigy_kernel::ident::ProcessState::Active
+                | effigy_kernel::ident::ProcessState::Stopped,
+                _,
+            ) => "live",
+            // A zombie has exited and cannot act; only its parent's reap
+            // is outstanding, so it is gone, not unverified (contract 018).
+            Observed::Absent(_)
+            | Observed::Verified(effigy_kernel::ident::ProcessState::Zombie, _) => "gone",
+            _ => "unverified",
+        };
+        Some(RetainedCustody {
+            holder_pid: holder.holder.pid,
+            owner,
+            gate: holder.coordinates.gate.label(),
+            task: holder.coordinates.task.task().to_owned(),
+        })
+    }
+
+    /// What a read of the parked snapshot proved. A read error is unreadable
+    /// evidence, never absence: the sentinel may already be parked while
+    /// snapshot publication or reading fails (effigy#1361).
+    pub(in crate::runner) fn parked_snapshot_observed(&self) -> ParkedSnapshot {
+        match effigy_kernel::supervise::park::read_snapshot(&self.root, &self.view.run_id) {
+            Ok(Some(holder)) => ParkedSnapshot::Present(holder),
+            Ok(None) => ParkedSnapshot::Absent,
+            Err(error) => ParkedSnapshot::Unreadable(error.to_string()),
+        }
     }
     /// A terminal-record run: settled, with no live owner and no recoverable
     /// process identity.

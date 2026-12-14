@@ -27,7 +27,8 @@ use super::error::RunnerError;
 use super::render::json_text;
 use super::task_engine::{
     acknowledge_run, checkout_effects_root, list_runs, lookup_checkout, request_stop, resolve_in,
-    signal_owner, Lookup, RunRecord, RunView, StopStarted, RUN_POLL,
+    signal_owner, Lookup, ParkedSnapshot, RetainedCustody, RunRecord, RunView, StopStarted,
+    RUN_POLL,
 };
 
 const RUN_SCHEMA: &str = "effigy.run.v1";
@@ -991,9 +992,76 @@ fn parked_holder(
         .flatten()
 }
 
+/// Custody as observed now, not as the caller's retained record observed
+/// it at lookup (effigy#1361): `stop_foreground` keeps its record across
+/// signalling and waiting, so an owner that exits in between must not be
+/// reported from the stale observation. A refresh that cannot answer
+/// keeps the recorded gate and holder but states the owner unverified,
+/// never the stale live/gone verdict.
+fn fresh_retained_custody(record: &RunRecord) -> Option<RetainedCustody> {
+    match record.refresh() {
+        Lookup::Found(now) if now.foreground() => now.retained_custody(),
+        _ => record.retained_custody().map(|mut custody| {
+            custody.owner = "unverified";
+            custody
+        }),
+    }
+}
+
+/// The retained-custody sentence for a held foreground gate with no
+/// readable parked snapshot (effigy#1361): what still holds the gate, what
+/// the snapshot read proved (absent or unreadable), and the supported next
+/// step. The cause is qualified: a held gate and a gone owner do not prove
+/// which processes, if any, still delay the sentinel, so the child-process
+/// recovery is offered conditionally and never as a signal target. Names
+/// only custody the record observed; it fabricates no sentinel pid.
+fn retained_custody_note(
+    record: &RunRecord,
+    snapshot: &ParkedSnapshot,
+) -> Option<(String, RetainedCustody, &'static str)> {
+    let custody = fresh_retained_custody(record)?;
+    let run = &record.view.run_id;
+    let (snapshot_state, snapshot_clause) = match snapshot {
+        ParkedSnapshot::Present(_) => return None,
+        ParkedSnapshot::Absent => (
+            "absent",
+            format!(
+                "no parked snapshot was found, so `effigy run release {run}` applies only \
+                 once the sentinel has parked and published one"
+            ),
+        ),
+        ParkedSnapshot::Unreadable(error) => (
+            "unreadable",
+            format!(
+                "the parked snapshot could not be read ({error}), so `effigy run release \
+                 {run}` may apply if the sentinel has parked"
+            ),
+        ),
+    };
+    let cause = if custody.owner == "gone" {
+        ". The sentinel may still be holding custody while it settles the run, for example \
+         waiting for surviving child processes that still hold its watch-pipe peer. If such \
+         processes remain, stopping them through their own owner may let the sentinel settle \
+         and release custody cleanly"
+    } else {
+        ""
+    };
+    Some((
+        format!(
+            "Retained custody: foreground gate `{}` for task `{}` is still held (recorded \
+             holder pid {}, owner {}); {snapshot_clause}{cause}. Inspect live custody with \
+             `effigy run status {run}`",
+            custody.gate, custody.task, custody.holder_pid, custody.owner,
+        ),
+        custody,
+        snapshot_state,
+    ))
+}
+
 fn parked_or_unknown(record: &RunRecord, reason: &str) -> RunnerError {
     let run = record.view.run_id.clone();
-    if let Some(holder) = record.parked_snapshot() {
+    let snapshot = record.parked_snapshot_observed();
+    if let ParkedSnapshot::Present(holder) = &snapshot {
         return RunnerError::RunControl {
             code: 1,
             detail: format!(
@@ -1008,8 +1076,25 @@ fn parked_or_unknown(record: &RunRecord, reason: &str) -> RunnerError {
                 selector: &run,
                 state: "unknown",
                 reason,
-                holder: HolderView::of(&holder),
+                holder: HolderView::of(holder),
                 release_command: holder.release_command(),
+            }),
+        };
+    }
+    if let Some((note, custody, snapshot_state)) = retained_custody_note(record, &snapshot) {
+        return RunnerError::RunControl {
+            code: 1,
+            detail: format!(
+                "run `{run}`: outcome unknown, because runtime evidence cannot be verified \
+                 ({reason}). {note}"
+            ),
+            details_json: json_text(&UnknownCustodyPayload {
+                schema: RUN_SCHEMA,
+                schema_version: 1,
+                selector: &run,
+                state: "unknown",
+                reason,
+                retained_custody: CustodyView::of(&custody, snapshot_state),
             }),
         };
     }
@@ -1024,7 +1109,8 @@ fn parked_or_unknown(record: &RunRecord, reason: &str) -> RunnerError {
 /// (effigy#1259)
 fn signalled_pending_custody(record: &RunRecord, wait: Duration, reason: &str) -> RunnerError {
     let run = record.view.run_id.clone();
-    if let Some(holder) = record.parked_snapshot() {
+    let snapshot = record.parked_snapshot_observed();
+    if let ParkedSnapshot::Present(holder) = &snapshot {
         return RunnerError::RunControl {
             code: 1,
             detail: format!(
@@ -1042,8 +1128,28 @@ fn signalled_pending_custody(record: &RunRecord, wait: Duration, reason: &str) -
                 selector: &run,
                 state: "unknown",
                 reason,
-                holder: HolderView::of(&holder),
+                holder: HolderView::of(holder),
                 release_command: holder.release_command(),
+            }),
+        };
+    }
+    if let Some((note, custody, snapshot_state)) = retained_custody_note(record, &snapshot) {
+        return RunnerError::RunControl {
+            code: 1,
+            detail: format!(
+                "run `{run}`: outcome unknown, because runtime evidence cannot be verified \
+                 ({reason}). The stop signal was delivered to the verified foreground owner, \
+                 but custody has not released its gate within {} ms; recheck cancellation \
+                 with `effigy run status {run}`. {note}",
+                wait.as_millis(),
+            ),
+            details_json: json_text(&UnknownCustodyPayload {
+                schema: RUN_SCHEMA,
+                schema_version: 1,
+                selector: &run,
+                state: "unknown",
+                reason,
+                retained_custody: CustodyView::of(&custody, snapshot_state),
             }),
         };
     }
@@ -1315,6 +1421,43 @@ struct AcknowledgedPayload<'a> {
 struct SkippedCleanupView {
     path: Option<String>,
     reason: String,
+}
+
+/// Retained foreground custody for an unknown outcome with no readable
+/// parked snapshot (effigy#1361). Additive over the unknown envelope:
+/// `selector`, `state` and `reason` keep their existing meanings.
+#[derive(Serialize)]
+struct UnknownCustodyPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    selector: &'a str,
+    state: &'static str,
+    reason: &'a str,
+    retained_custody: CustodyView<'a>,
+}
+
+/// The still-held foreground gate and its recorded holder. Diagnostics
+/// only: no pid here is a signal target. `parked_snapshot` is what the
+/// snapshot read proved: `absent` or `unreadable` on this branch.
+#[derive(Serialize)]
+struct CustodyView<'a> {
+    holder_pid: u32,
+    owner: &'a str,
+    gate: &'a str,
+    task: &'a str,
+    parked_snapshot: &'a str,
+}
+
+impl<'a> CustodyView<'a> {
+    fn of(custody: &'a RetainedCustody, parked_snapshot: &'a str) -> Self {
+        Self {
+            holder_pid: custody.holder_pid,
+            owner: custody.owner,
+            gate: &custody.gate,
+            task: &custody.task,
+            parked_snapshot,
+        }
+    }
 }
 
 #[derive(Serialize)]
