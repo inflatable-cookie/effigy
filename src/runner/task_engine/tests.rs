@@ -894,7 +894,7 @@ fn a_built_in_suite_settles_its_process_tree_before_the_scratch_is_released() {
                 .expect("custody available")
                 .expect("a held run owns its suites");
             let outcome = custody
-                .run(&command, work.path(), &suite_env, false)
+                .run(command, work.path(), &suite_env, false)
                 .expect("the suite ran");
             assert_eq!(outcome.code, Some(0));
             let descendant_pid: i32 = std::fs::read_to_string(&descendant_pid_file)
