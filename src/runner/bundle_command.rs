@@ -201,7 +201,7 @@ pub(super) fn run_bundle(args: BundleArgs) -> Result<String, RunnerError> {
         BundleSubcommand::Inspect => {
             run_active_bundle_inspect(args.repo_override.as_deref(), args.output_json)
         }
-        BundleSubcommand::Sync => run_bundle_sync(args.output_json),
+        BundleSubcommand::Sync => run_bundle_sync(args.repo_override.as_deref(), args.output_json),
     }
 }
 
@@ -251,13 +251,7 @@ fn run_active_bundle_inspect(
     repo_override: Option<&Path>,
     output_json: bool,
 ) -> Result<String, RunnerError> {
-    let manifest_path = match repo_override {
-        Some(repo_root) => discover_bundle_manifest_path(repo_root)?,
-        None => {
-            let cwd = crate::runner::command_context::active_invocation_cwd()?;
-            discover_bundle_manifest_path(&cwd)?
-        }
-    };
+    let manifest_path = active_bundle_manifest_path(repo_override)?;
     let Some(report) = inspect_bundle_source(&manifest_path).map_err(RunnerError::from)? else {
         return Err(RunnerError::task_invocation(
             "current repo does not declare a `[bundle]` source".to_owned(),
@@ -304,9 +298,18 @@ fn run_active_bundle_inspect(
     Ok(lines.join("\n"))
 }
 
-fn run_bundle_sync(output_json: bool) -> Result<String, RunnerError> {
-    let cwd = crate::runner::command_context::active_invocation_cwd()?;
-    let manifest_path = discover_bundle_manifest_path(&cwd)?;
+fn active_bundle_manifest_path(repo_override: Option<&Path>) -> Result<PathBuf, RunnerError> {
+    match repo_override {
+        Some(repo_root) => discover_bundle_manifest_path(repo_root),
+        None => {
+            let cwd = crate::runner::command_context::active_invocation_cwd()?;
+            discover_bundle_manifest_path(&cwd)
+        }
+    }
+}
+
+fn run_bundle_sync(repo_override: Option<&Path>, output_json: bool) -> Result<String, RunnerError> {
+    let manifest_path = active_bundle_manifest_path(repo_override)?;
     let Some(report) =
         sync_bundle_source(&manifest_path, &source_preparation()?).map_err(RunnerError::from)?
     else {
@@ -984,7 +987,7 @@ mod tests {
             .capture_lossy()
             .expect("capture context");
         let error = crate::runner::command_context::with_runtime_context(&context, || {
-            run_bundle_sync(false)
+            run_bundle_sync(None, false)
         })
         .expect_err("reject missing bundle");
         assert!(error
@@ -1021,13 +1024,65 @@ mod tests {
             .capture_lossy()
             .expect("capture context");
         let rendered = crate::runner::command_context::with_runtime_context(&context, || {
-            run_bundle_sync(true)
+            run_bundle_sync(None, true)
         })
         .expect("bundle sync");
         assert!(rendered.contains("\"schema\":\"effigy.bundle.sync.v1\""));
         assert!(rendered.contains("\"source_type\":\"path\""));
         assert!(rendered.contains("\"applicable\":true"));
         let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn bundle_sync_json_honors_repo_override_outside_repo() {
+        let outside = tempfile::tempdir().expect("outside fixture directory");
+        std::fs::write(
+            outside.path().join("effigy.toml"),
+            "[tasks.dev]\nrun = \"echo hi\"\n",
+        )
+        .expect("write outside manifest");
+
+        let target = tempfile::tempdir().expect("target fixture directory");
+        std::fs::write(
+            target.path().join("effigy.toml"),
+            "[bundle]\nbase = { type = \"path\", dir = \"bundles/acme\" }\n",
+        )
+        .expect("write target manifest");
+        let bundle = target.path().join("bundles/acme");
+        std::fs::create_dir_all(&bundle).expect("bundle directory");
+        std::fs::write(bundle.join("bundle.toml"), "[bundle]\nname = \"test\"\n")
+            .expect("descriptor");
+        std::fs::write(
+            bundle.join("effigy.toml"),
+            "[tasks.hello]\nrun = \"echo hello\"\n",
+        )
+        .expect("defaults");
+
+        let context = EffigyRuntimeContext::builder()
+            .cwd_override(Some(outside.path().to_path_buf()))
+            .captured_env(CapturedEnv {
+                home: Some(outside.path().as_os_str().into()),
+                ..CapturedEnv::default()
+            })
+            .capture_lossy()
+            .expect("capture context");
+        let rendered = crate::runner::command_context::with_runtime_context(&context, || {
+            run_bundle(BundleArgs {
+                subcommand: BundleSubcommand::Sync,
+                repo_override: Some(target.path().to_path_buf()),
+                output_json: true,
+            })
+        })
+        .expect("bundle sync using repo override");
+        let payload: serde_json::Value =
+            serde_json::from_str(&rendered).expect("sync JSON payload");
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["source_type"], "path");
+        assert_eq!(payload["applicable"], true);
+        assert_eq!(
+            payload["manifest_path"],
+            target.path().join("effigy.toml").to_string_lossy().as_ref()
+        );
     }
 
     #[test]
