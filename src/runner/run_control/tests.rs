@@ -2055,6 +2055,27 @@ fn signalled_foreground_pending_custody_names_the_signal_and_the_status_recheck(
         "{envelope}"
     );
     assert!(envelope.get("holder").is_none(), "{envelope}");
+    // No parked snapshot either: the retained live custody is surfaced
+    // instead of the bare unknown (effigy#1361).
+    assert!(detail.contains("Retained custody"), "{detail}");
+    assert!(detail.contains("no parked snapshot exists yet"), "{detail}");
+    assert!(detail.contains("owner live"), "{detail}");
+    assert_eq!(envelope["retained_custody"]["owner"], "live", "{envelope}");
+    assert_eq!(
+        envelope["retained_custody"]["holder_pid"].as_u64(),
+        Some(u64::from(std::process::id())),
+        "{envelope}"
+    );
+    assert!(
+        envelope["retained_custody"]["gate"]
+            .as_str()
+            .is_some_and(|gate| !gate.is_empty()),
+        "{envelope}"
+    );
+    assert_eq!(
+        envelope["retained_custody"]["task"], "signalled-pending",
+        "{envelope}"
+    );
     let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
     assert!(warnings.is_empty(), "{warnings:?}");
 }
@@ -2179,6 +2200,117 @@ fn unsignalled_unknown_paths_keep_their_existing_wording() {
         panic!("expected run-control unknown");
     };
     assert!(detail.contains("No signal was sent"), "{detail}");
+    let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// An interrupted foreground run whose gate is still held, with no parked
+/// snapshot yet, surfaces the retained custody in `run stop` instead of the
+/// bare unknown: what holds the gate, why `run release` does not apply
+/// while the sentinel waits on surviving child processes, and the supported
+/// next step (effigy#1361). No signal is sent and no sentinel pid is
+/// fabricated from the gone owner's recorded holder pid.
+#[test]
+fn interrupted_foreground_stop_without_a_parked_snapshot_surfaces_retained_custody() {
+    let directory = tempfile::tempdir().expect("checkout");
+    let target = target(directory.path(), "retained-custody");
+    let memory = TaskRun::begin_foreground(TaskRunRequest {
+        target: &target,
+        lock_wait_ms: 0,
+        custody: false,
+        scratch: false,
+        managed_run_token: None,
+        args: &[],
+        key: None,
+        admission: None,
+        cwd: None,
+    })
+    .expect("foreground admitted");
+    let id = memory.id();
+    // The recorded owner is gone while this fixture's sentinel still holds
+    // the gate; no parked snapshot has been written.
+    rewrite_holder_as_gone(directory.path(), id);
+
+    let record = found(directory.path(), id).expect("the held run is readable");
+    assert_eq!(record.view.state, "interrupted");
+    assert!(record.parked_snapshot().is_none());
+    let custody = record.retained_custody().expect("retained custody");
+    assert_eq!(custody.owner, "gone");
+    assert_eq!(custody.holder_pid, i32::MAX as u32 - 1);
+
+    let error = stop(
+        directory.path(),
+        &id.to_string(),
+        Duration::from_millis(50),
+        false,
+    )
+    .expect_err("custody has not released; stop cannot settle the run");
+    let RunnerError::RunControl {
+        code,
+        detail,
+        details_json,
+    } = error
+    else {
+        panic!("expected run-control unknown, got {error:?}");
+    };
+    assert_eq!(code, 1);
+    assert!(detail.contains("outcome unknown"), "{detail}");
+    assert!(detail.contains("no signal was sent"), "{detail}");
+    assert!(detail.contains("Retained custody"), "{detail}");
+    assert!(detail.contains("foreground gate"), "{detail}");
+    assert!(detail.contains("owner gone"), "{detail}");
+    assert!(
+        detail.contains(&format!("recorded holder pid {}", i32::MAX - 1)),
+        "{detail}"
+    );
+    assert!(detail.contains("no parked snapshot exists yet"), "{detail}");
+    assert!(
+        detail.contains(&format!("effigy run release {id}")),
+        "{detail}"
+    );
+    assert!(detail.contains("does not apply"), "{detail}");
+    assert!(detail.contains("watch-pipe peer"), "{detail}");
+    assert!(
+        detail.contains(&format!("effigy run status {id}")),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("stop the surviving child process group"),
+        "{detail}"
+    );
+    assert!(!detail.contains("The run itself is unaffected"), "{detail}");
+    assert!(!detail.contains("sentinel pid"), "{detail}");
+    assert!(!detail.contains("Release with"), "{detail}");
+
+    let envelope: serde_json::Value = serde_json::from_str(&details_json).expect("envelope");
+    assert_eq!(envelope["schema"], "effigy.run.v1");
+    assert_eq!(envelope["schema_version"], 1);
+    assert_eq!(envelope["selector"], id.to_string());
+    assert_eq!(envelope["state"], "unknown");
+    assert!(
+        envelope["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("owner is gone")),
+        "{envelope}"
+    );
+    assert_eq!(envelope["retained_custody"]["owner"], "gone", "{envelope}");
+    assert_eq!(
+        envelope["retained_custody"]["holder_pid"].as_u64(),
+        Some(u64::from(i32::MAX as u32 - 1)),
+        "{envelope}"
+    );
+    assert_eq!(
+        envelope["retained_custody"]["task"], "retained-custody",
+        "{envelope}"
+    );
+    assert!(
+        envelope["retained_custody"]["gate"]
+            .as_str()
+            .is_some_and(|gate| !gate.is_empty()),
+        "{envelope}"
+    );
+    assert!(envelope.get("holder").is_none(), "{envelope}");
+    assert!(envelope.get("release_command").is_none(), "{envelope}");
     let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
     assert!(warnings.is_empty(), "{warnings:?}");
 }
