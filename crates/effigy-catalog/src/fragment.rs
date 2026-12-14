@@ -456,10 +456,10 @@ impl CatalogResolver {
             .filter(|path| path.starts_with(&config_prefix))
             .filter_map(|path| {
                 let filename = path.strip_prefix(&config_prefix)?;
-                let stem = filename.strip_suffix(".conf").unwrap_or(filename);
+                let key = config_variant_key(filename);
                 let data = BundledCatalog::get(&path)?;
                 let content = std::str::from_utf8(data.data.as_ref()).ok()?;
-                Some((stem.to_string(), content.to_string()))
+                Some((key.to_string(), content.to_string()))
             })
             .collect();
         let variants_prefix = format!("{name}/variants/");
@@ -500,9 +500,10 @@ impl CatalogResolver {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Some(filename) = path.file_name().and_then(|s| s.to_str()) {
+                        let key = config_variant_key(filename);
                         if let Ok(content) = std::fs::read_to_string(&path) {
-                            variants.insert(stem.to_string(), content);
+                            variants.insert(key.to_string(), content);
                         }
                     }
                 }
@@ -604,7 +605,10 @@ impl CatalogResolver {
             let configs_dir = fragment_dir.join("configs");
             std::fs::create_dir_all(&configs_dir)?;
             for (variant_name, content) in &fragment.config_variants {
-                std::fs::write(configs_dir.join(format!("{variant_name}.conf")), content)?;
+                std::fs::write(
+                    configs_dir.join(config_variant_filename(variant_name)),
+                    content,
+                )?;
             }
         }
 
@@ -662,7 +666,7 @@ pub fn service_name(catalog: &str) -> &str {
 /// Whether a declared source handle is usable in qualified names.
 pub fn validate_source_handle(name: &str) -> Result<(), String> {
     if name.trim().is_empty() || name != name.trim() {
-        return Err("source names must be non-empty and untrimmed".to_owned());
+        return Err("source names must be non-empty and trimmed".to_owned());
     }
     if name.contains('/') || name.contains(':') {
         return Err("source names must not contain '/' or ':'".to_owned());
@@ -704,6 +708,24 @@ fn fragment_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
     dirs
 }
 
+/// Derive the variant key from a `configs/` filename.
+///
+/// `.conf` is stripped as the default extension; non-`.conf` filenames such as
+/// `my.cnf` keep their extension so embedded loading, directory loading, and
+/// extraction round-trip consistently.
+fn config_variant_key(filename: &str) -> &str {
+    filename.strip_suffix(".conf").unwrap_or(filename)
+}
+
+/// Reconstruct the `configs/` filename for an extracted config variant key.
+fn config_variant_filename(variant_name: &str) -> String {
+    if Path::new(variant_name).extension().is_some() {
+        variant_name.to_owned()
+    } else {
+        format!("{variant_name}.conf")
+    }
+}
+
 /// Return the fragment name when `path` is a first-level bundled service
 /// manifest (`<name>/service.toml`).
 fn bundled_fragment_name_from_asset_path(path: &str) -> Option<&str> {
@@ -716,7 +738,10 @@ fn bundled_fragment_name_from_asset_path(path: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::bundled_fragment_name_from_asset_path;
+    use super::{
+        bundled_fragment_name_from_asset_path, config_variant_filename, config_variant_key,
+        validate_source_handle, CatalogResolver,
+    };
 
     #[test]
     fn non_fragment_asset_paths_are_rejected() {
@@ -749,6 +774,41 @@ mod tests {
         assert_eq!(
             bundled_fragment_name_from_asset_path("php-fpm/service.toml"),
             Some("php-fpm")
+        );
+    }
+
+    #[test]
+    fn non_conf_config_variants_round_trip_across_embedded_extract_and_dir_load() {
+        assert_eq!(config_variant_key("default.conf"), "default");
+        assert_eq!(config_variant_key("my.cnf"), "my.cnf");
+        assert_eq!(config_variant_filename("default"), "default.conf");
+        assert_eq!(config_variant_filename("my.cnf"), "my.cnf");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolver = CatalogResolver::new(None);
+        let embedded = resolver.resolve("mariadb").expect("embedded mariadb");
+        assert!(embedded.config_variants.contains_key("default"));
+        assert!(embedded.config_variants.contains_key("my.cnf"));
+
+        let extracted_dir = resolver
+            .extract("mariadb", dir.path())
+            .expect("extract mariadb");
+        assert!(extracted_dir.join("configs/default.conf").is_file());
+        assert!(extracted_dir.join("configs/my.cnf").is_file());
+        assert!(!extracted_dir.join("configs/my.cnf.conf").exists());
+
+        let disk_resolver = CatalogResolver::new(Some(dir.path().to_path_buf()));
+        let reloaded = disk_resolver
+            .resolve("project/mariadb")
+            .expect("disk mariadb");
+        assert_eq!(reloaded.config_variants, embedded.config_variants);
+    }
+
+    #[test]
+    fn validate_source_handle_error_wording_is_accurate() {
+        assert_eq!(
+            validate_source_handle(" acme").unwrap_err(),
+            "source names must be non-empty and trimmed"
         );
     }
 }

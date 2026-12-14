@@ -16,7 +16,7 @@ use indexmap::IndexMap;
 use serde_yaml::Value as YamlValue;
 
 use crate::error::CatalogError;
-use crate::fragment::{CatalogFragment, CatalogResolver};
+use crate::fragment::{service_name, CatalogFragment, CatalogResolver};
 use crate::template::{toml_to_minijinja, SiblingService, SystemContext, TemplateRenderer};
 
 /// A service declaration from the manifest.
@@ -434,7 +434,7 @@ impl ComposeAssembler {
 
             // Register under the catalog name so fragments can reference
             // by type (e.g., `services.mariadb`).
-            siblings.insert(decl.catalog.clone(), sibling.clone());
+            siblings.insert(service_name(&decl.catalog).to_owned(), sibling.clone());
 
             // Also register under the service name for direct references
             // (e.g., `services.db`).
@@ -519,7 +519,7 @@ impl ComposeAssembler {
             }
         }
         params.extend(decl.params.clone());
-        Self::normalize_database_params(&decl.catalog, &mut params);
+        Self::normalize_database_params(service_name(&decl.catalog), &mut params);
         for (name, schema) in &fragment.schema.params {
             if params.contains_key(name) {
                 continue;
@@ -532,7 +532,7 @@ impl ComposeAssembler {
     }
 
     fn normalize_database_params(catalog: &str, params: &mut HashMap<String, toml::Value>) {
-        if !matches!(catalog, "mariadb" | "postgres") {
+        if !matches!(service_name(catalog), "mariadb" | "postgres") {
             return;
         }
 

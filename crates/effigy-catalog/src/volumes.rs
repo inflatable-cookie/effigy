@@ -207,15 +207,18 @@ pub fn volume_usage_batch_command(mount_points: &[String]) -> DockerCommand {
     }
 }
 
+fn parent_dir_or_dot(path: &Path) -> String {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_string_lossy().into_owned(),
+        _ => ".".to_owned(),
+    }
+}
+
 /// Build the command to export a Docker volume to a tar file.
 ///
 /// Uses a temporary Alpine container to tar the volume contents.
 pub fn export_volume_command(volume_name: &str, output_path: &Path) -> DockerCommand {
-    let output_dir = output_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .to_string_lossy()
-        .to_string();
+    let output_dir = parent_dir_or_dot(output_path);
     let output_filename = output_path
         .file_name()
         .unwrap_or_default()
@@ -246,11 +249,7 @@ pub fn export_volume_command(volume_name: &str, output_path: &Path) -> DockerCom
 ///
 /// Uses a temporary Alpine container to extract the tar into the volume.
 pub fn import_volume_command(volume_name: &str, input_path: &Path) -> DockerCommand {
-    let input_dir = input_path
-        .parent()
-        .unwrap_or(Path::new("."))
-        .to_string_lossy()
-        .to_string();
+    let input_dir = parent_dir_or_dot(input_path);
     let input_filename = input_path
         .file_name()
         .unwrap_or_default()

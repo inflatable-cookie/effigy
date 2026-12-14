@@ -358,3 +358,24 @@ fn volume_identity_adopts_only_labelled_owners_and_refuses_lookalikes() {
         VolumeIdentity::Lookalike(reason) if reason.contains("`web`")
     ));
 }
+
+#[test]
+fn export_and_import_volume_commands_treat_bare_filename_parent_as_dot() {
+    let export = export_volume_command("my-project-db-data", Path::new("backup.tar.gz"));
+    assert!(
+        export.args.contains(&".:/output".to_string()),
+        "bare filename must mount '.' instead of empty path: {:?}",
+        export.args
+    );
+    assert!(!export.args.contains(&":/output".to_string()));
+    assert!(export.args.contains(&"/output/backup.tar.gz".to_string()));
+
+    let import = import_volume_command("my-project-db-data", Path::new("backup.tar.gz"));
+    assert!(
+        import.args.contains(&".:/input:ro".to_string()),
+        "bare filename must mount '.' instead of empty path: {:?}",
+        import.args
+    );
+    assert!(!import.args.contains(&":/input:ro".to_string()));
+    assert!(import.args.contains(&"/input/backup.tar.gz".to_string()));
+}
