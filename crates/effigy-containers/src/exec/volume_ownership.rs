@@ -473,25 +473,15 @@ impl<'a> VolumeRuntime<'a> {
         if names.is_empty() {
             return Ok(());
         }
+        // `volume create` is idempotent and its exit status is the whole proof
+        // needed here: the volume is external, so Compose itself refuses `up`
+        // when it is still missing, naming the volume.
         let listed = self.listed_names()?;
-        let missing = names
-            .iter()
-            .filter(|name| !listed.contains(*name))
-            .collect::<Vec<_>>();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        for name in &missing {
+        for name in names.iter().filter(|name| !listed.contains(*name)) {
             self.capture(
                 &["volume", "create", name.as_str()],
                 &format!("create shared volume `{name}`"),
             )?;
-        }
-        let listed = self.listed_names()?;
-        if let Some(name) = names.iter().find(|name| !listed.contains(*name)) {
-            return Err(refusal(format!(
-                "shared volume `{name}` is absent after creation"
-            )));
         }
         Ok(())
     }
