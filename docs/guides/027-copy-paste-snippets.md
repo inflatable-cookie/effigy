@@ -135,7 +135,7 @@ default_workspace = "app"
 
 [systems.dev.workspaces.app]
 container = "web"
-workdir = "."
+working_dir = "."
 
 [tasks.dev]
 mode = "tui"
