@@ -84,6 +84,15 @@ impl EffectiveContainerPolicy {
             .as_ref()
             .is_some_and(|render| matches!(render.request, super::render::Request::Inline { .. }))
     }
+
+    /// Whether `name` is a named volume this render mounts from the host
+    /// machine. Such a volume is shared by every checkout that mounts it, so
+    /// checkout-scoped ownership never verifies, adopts or removes it.
+    pub fn is_host_shared_volume(&self, name: &str) -> bool {
+        self.render
+            .as_ref()
+            .is_some_and(|render| render.shared_named_volumes.contains(name))
+    }
 }
 
 /// Coalescing window, in milliseconds, applied when `debounce_ms` is omitted.

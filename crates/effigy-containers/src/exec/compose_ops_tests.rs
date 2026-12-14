@@ -7,14 +7,14 @@ use std::path::PathBuf;
 use super::*;
 use crate::exec::process::error_is_timeout;
 
-struct PathGuard {
+pub(crate) struct PathGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous_path: Option<OsString>,
     previous_backend: Option<OsString>,
 }
 
 impl PathGuard {
-    fn with_docker_bin(bin_dir: &Path) -> Self {
+    pub(crate) fn with_docker_bin(bin_dir: &Path) -> Self {
         let lock = crate::test_env_lock();
         let previous_path = std::env::var_os("PATH");
         let previous_backend = std::env::var_os("EFFIGY_COMPOSE_BACKEND");
@@ -49,7 +49,7 @@ impl Drop for PathGuard {
     }
 }
 
-fn write_fake_docker(root: &Path, body: &str) -> PathBuf {
+pub(crate) fn write_fake_docker(root: &Path, body: &str) -> PathBuf {
     let bin_dir = root.join("bin");
     fs::create_dir_all(&bin_dir).expect("mkdir bin");
     let docker = bin_dir.join("docker");

@@ -5,7 +5,7 @@ use effigy_manifest::{load_task_manifest, ManifestWorkspaceConfig, TASK_MANIFEST
 
 use crate::ContainerPolicyError;
 
-use super::RenderedWorkspaceMount;
+use super::{NamedVolumeOwner, RenderedWorkspaceMount};
 
 pub(crate) fn build_isolation_mounts(
     repo_root: &Path,
@@ -86,6 +86,7 @@ pub(crate) fn build_isolation_mounts(
                 rendered: format!("{volume_name}:{target}"),
                 source: None,
                 named_volume: Some(volume_name),
+                named_volume_owner: NamedVolumeOwner::Checkout,
             });
         }
     }

@@ -430,7 +430,10 @@ Composer state knobs:
 - `mount_shared_composer_auth = true` mounts one Effigy-managed shared
   Composer-home volume at `/home/dev/.config/composer` so PHP workspaces can
   reuse the same auth, config, and Composer global state without binding the
-  host Composer directory.
+  host Composer directory. That volume belongs to the machine, not to a
+  checkout: every PHP workspace mounts the same one, a second environment is
+  never asked to prove it created it, and no checkout's reset or retirement
+  removes it. Effigy creates it host-wide the first time a workspace needs it.
 - `mount_shared_composer_cache = true` mounts an Effigy-managed shared Composer
   download cache for faster repeated installs.
 

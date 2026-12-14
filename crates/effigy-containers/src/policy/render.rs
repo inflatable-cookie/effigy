@@ -32,6 +32,11 @@ pub struct Rendered {
     pub(crate) share_runtime_identity: bool,
     pub(crate) workspace_data_volumes: BTreeMap<String, crate::workspace::WorkspaceDataVolume>,
     pub(crate) workspace_data_owner_profile: Option<String>,
+    /// Named volumes this render mounts from the host machine rather than from
+    /// this checkout, under every name Compose will resolve for them — the
+    /// compact platform name it mounts and the source definition it keeps
+    /// beside it. Volume ownership never verifies, adopts or removes one.
+    pub(crate) shared_named_volumes: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -537,6 +542,7 @@ impl Draft {
             share_runtime_identity: false,
             workspace_data_volumes: BTreeMap::new(),
             workspace_data_owner_profile: None,
+            shared_named_volumes: std::collections::BTreeSet::new(),
         });
         Ok(())
     }
@@ -735,6 +741,27 @@ fn relative_name(directory: &Path, name: &Path) -> String {
         relative
     } else {
         format!("./{relative}")
+    }
+}
+
+/// Render metadata for a fixture that only needs the policy-visible render
+/// facts, such as the host-shared volume set an ownership check reads.
+#[cfg(test)]
+pub(crate) fn test_render(shared_named_volumes: std::collections::BTreeSet<String>) -> Rendered {
+    let closure = Closure::new(BTreeMap::from([(
+        "checkout/effigy.test.compose.yml".to_owned(),
+        b"services: {}\n".to_vec(),
+    )]))
+    .expect("fixture render closure");
+    Rendered {
+        closure,
+        path: PathBuf::from("/effigy-test-render"),
+        shared: Vec::new(),
+        request: Request::Named(None),
+        share_runtime_identity: false,
+        workspace_data_volumes: BTreeMap::new(),
+        workspace_data_owner_profile: None,
+        shared_named_volumes,
     }
 }
 

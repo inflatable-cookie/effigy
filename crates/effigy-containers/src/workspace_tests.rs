@@ -1272,6 +1272,7 @@ mod guest_isolation_tests {
             rendered: format!("{}:{target}", source.display()),
             source: Some(source.to_path_buf()),
             named_volume: None,
+            named_volume_owner: NamedVolumeOwner::Checkout,
         }
     }
 

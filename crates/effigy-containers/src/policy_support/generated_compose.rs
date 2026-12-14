@@ -2174,6 +2174,7 @@ services:
             share_runtime_identity: false,
             workspace_data_volumes: Default::default(),
             workspace_data_owner_profile: None,
+            shared_named_volumes: Default::default(),
         });
 
         let staged = crate::artifact_source::stage_compose_render(&mut policy)

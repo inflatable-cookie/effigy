@@ -978,6 +978,22 @@ project across checkouts. Reset still requires checkout ownership before
 deleting a checkout-labelled volume. Machine-wide shared services keep their
 own Compose projects and volumes.
 
+Host-shared named volumes are outside checkout ownership. A workspace mount
+declares its named volume's owner, and the render carries the resulting names
+into the policy (`Rendered::shared_named_volumes`), so ownership never infers
+the classification from a volume name. The built-in shared Composer home
+(`effigy-shared-composer-home`) is the first such volume: every PHP workspace
+on the machine mounts the same one. A host-shared volume enters the rendered
+workspace Compose as an external volume, whether or not the input already
+declares that source: the mount uses the compact platform name and the rewrite
+keeps the injected source definition beside it, so both names are the
+machine's. Compose therefore never creates, relabels or deletes it, and an
+activation creates it host-wide when it is missing. The ownership check skips
+every name the render reports for it, for reuse and for reset alike: no
+checkout labels, verifies, prunes or removes it — including a raw-source-name
+volume an earlier release created — and a reset's `down --volumes` cannot take
+state every other workspace uses (effigy#1368).
+
 A workspace data volume is stricter than a declared Compose volume: the same
 volume is shared across a checkout's worktrees and borrowed by a `data_from`
 peer, so it must resolve a checkout label even when its Compose project label

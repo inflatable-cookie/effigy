@@ -4,7 +4,7 @@ use effigy_manifest::LibraryMount;
 
 use crate::ContainerPolicyError;
 
-use super::RenderedWorkspaceMount;
+use super::{NamedVolumeOwner, RenderedWorkspaceMount};
 
 /// Container path under which user-global library mounts are exposed.
 ///
@@ -66,6 +66,7 @@ pub(crate) fn build_library_mounts(
             rendered: rendered_entry,
             source: Some(canonical_source),
             named_volume: None,
+            named_volume_owner: NamedVolumeOwner::Checkout,
         });
     }
     Ok(rendered)

@@ -703,26 +703,28 @@ fn build_effective_policy(
         )));
     }
     let mut workspace_mount_decisions = Vec::new();
+    let mut shared_named_volumes = std::collections::BTreeSet::new();
     if driver == ManifestContainerDriver::Colima {
         if let Some(workspace) = workspace {
             let working_dir =
                 resolve_container_exec_working_dir(repo_root, name, config, Some(workspace))?;
-            workspace_mount_decisions = materialize_runtime_workspace_mount_rewrite(
-                WorkspaceComposeRewrite {
-                    repo_root,
-                    container_name: name,
-                    config,
-                    workspace,
-                    working_dir: &working_dir,
-                    primary_service: &primary_service,
-                    library_mounts,
-                    managed_volumes: &managed_volumes,
-                    data_volumes: &workspace_data_volumes,
-                },
-                &mut compose_files,
-                record_optional_extra_mount_decisions,
-                &mut draft,
-            )?;
+            (workspace_mount_decisions, shared_named_volumes) =
+                materialize_runtime_workspace_mount_rewrite(
+                    WorkspaceComposeRewrite {
+                        repo_root,
+                        container_name: name,
+                        config,
+                        workspace,
+                        working_dir: &working_dir,
+                        primary_service: &primary_service,
+                        library_mounts,
+                        managed_volumes: &managed_volumes,
+                        data_volumes: &workspace_data_volumes,
+                    },
+                    &mut compose_files,
+                    record_optional_extra_mount_decisions,
+                    &mut draft,
+                )?;
             let workspace_mounts = crate::workspace::prove_workspace_data_volumes(
                 name,
                 &compose_files,
@@ -931,6 +933,7 @@ fn build_effective_policy(
         render.share_runtime_identity = config.share_runtime_identity;
         render.workspace_data_volumes = workspace_data_volumes;
         render.workspace_data_owner_profile = workspace_data_owner_profile;
+        render.shared_named_volumes = shared_named_volumes;
     }
     Ok((policy, workspace_mount_decisions))
 }
