@@ -18,6 +18,13 @@ pub trait SettlementAdapter {
     /// Policy can retain a borrowed resource. Returning Verified(Retained) does
     /// not grant authority to stop an environment; that requires its own run.
     fn reconcile(&mut self, effect: &Effect, cx: &CleanupContext) -> Observed<Reconciled>;
+    /// Whether an unresolved effect of this engine should be re-verified if a
+    /// later adapter effect in the same settle pass releases (for example, a
+    /// remote exec-group whose backing environment was stopped later in the
+    /// pass).
+    fn reverify_after_later_release(&self, _effect: &Effect) -> bool {
+        false
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reconciled {
@@ -190,116 +197,160 @@ impl Run<'_> {
             })?;
         }
         crate::fault_point!(SettleStopping)?;
-        let effects = self.effects()?;
+        let mut effects = self.effects()?;
         // Reverse effect order (K4), attachments last: an attachment is
         // released only once nothing else of the run is open, so a holder's
         // own effects, including those it intended before attaching, settle
         // first ("then release attachments", §10).
-        let open = |attachment: bool| {
-            effects.iter().rev().filter(move |effect| {
-                !effect.state.terminal() && (effect.spec.kind == attachments::KIND) == attachment
-            })
-        };
+        //
+        // If an earlier-settled effect (such as a remote exec-group running a
+        // heavy compile inside a container) fails to end while the container is
+        // still up, and a later effect in the same settle pass releases the
+        // backing environment, re-settle the still-unresolved non-attachment
+        // effects before evaluating attachments so a stopped environment's
+        // remote group is verified absent instead of leaving false residue.
         let mut unresolved: Vec<String> = Vec::new();
-        for effect in open(false).chain(open(true)) {
-            // A settle that runs out of budget names the effect it could not
-            // finish, and any effect that already recorded why it is residue,
-            // so the operator acts on that effect instead of only the clock
-            // (effigy#476).
-            let pending = unresolved_effect(effect);
-            let phase = if unresolved.is_empty() {
-                format!("settle {pending}")
-            } else {
-                format!("settle {pending}, after {}", unresolved.join("; "))
-            };
-            cleanup.operation().check(&phase)?;
-            crate::fault_point!(SettleEffectBefore)?;
-            if effect.spec.kind == children::KIND {
-                self.settle_child(effect, cleanup, adapter)?;
-            } else if effect.spec.kind == crate::objects::KIND {
-                self.settle_staging(effect, &cx)?;
-            } else if effect.spec.kind == socket::KIND {
-                if batch {
-                    dispositions.insert(effect.sequence, self.socket_disposition(effect));
-                } else {
-                    self.settle_socket(effect, &cx)?;
-                }
-            } else if effect.spec.kind == crate::custody::KIND {
-                if effect.spec.payload.get("interpolation_prelaunch_v1") == Some(&Value::Bool(true))
+        let mut reverify_pass = false;
+        loop {
+            unresolved.clear();
+            let mut saw_reverify_candidate = false;
+            let mut released_after_candidate = false;
+            for effect in effects
+                .iter()
+                .rev()
+                .filter(|effect| !effect.state.terminal() && effect.spec.kind != attachments::KIND)
+            {
+                if reverify_pass
+                    && effect.spec.kind != crate::remote::KIND
+                    && !adapter.reverify_after_later_release(effect)
                 {
-                    let complete = self.prelaunch_interpolations.iter().any(|slot| {
-                        let slot = slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        slot.sequence == Some(effect.sequence) && slot.file.is_none()
-                    });
-                    if !complete {
-                        return Err(RunError::unavailable(
-                            "prelaunch interpolation requires its exact live owner",
-                        ));
-                    }
-                    self.store.transaction_within(
-                        &cx,
-                        BusyWait::AtLeast(SETTLE_BUSY_WAIT),
-                        |txn| {
-                            journal::write_effect(
-                                txn,
-                                self.id,
-                                effect.sequence,
-                                EffectState::Released,
-                                None,
-                                None,
-                            )
-                        },
-                    )?;
                     continue;
                 }
-                // The same core must survive an Unknown or a lost settlement
-                // response while a recoverable Run is returned to its caller.
-                // The Run owns it until the Run itself is released.
-                let live = self.processes.get(&effect.sequence).cloned();
-                let diagnostic = live.clone();
-                let has_interpolation = live.as_ref().is_some_and(|core| {
-                    core.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .interpolation
-                        .is_some()
-                });
-                // Stop can be inside its grace wait when a front end sends its
-                // second interrupt. Read the fenced durable mailbox here too;
-                // no transaction or new writer spans process I/O (K4/K14).
-                let (mut state, mut reason) =
-                    crate::custody::settle_effect(effect, live, cleanup, || {
-                        if let Some((run, generation)) = successor {
-                            return self.recovery_escalated(run, generation).unwrap_or(false);
-                        }
-                        self.requests().is_ok_and(|requests| {
-                            requests
-                                .iter()
-                                .any(|r| matches!(r.action, RequestAction::Escalate))
-                        })
-                    });
-                if state == EffectState::Released
-                    && (has_interpolation
-                        || effect
-                            .receipt
-                            .as_ref()
-                            .is_some_and(|receipt| receipt.get("interpolation_v1").is_some()))
-                {
-                    if let Err(error) = self.finish_interpolation_custody(cleanup) {
-                        state = EffectState::Residue;
-                        reason = Some(error.to_string());
-                    }
-                }
-                if let Some(core) = diagnostic {
-                    stderr_tail = crate::custody::diagnostic_tail(&core);
-                }
-                if let Some(reason) = reason.as_deref().filter(|_| !state.terminal()) {
-                    unresolved.push(format!("{pending}: {reason}"));
-                }
-                if batch {
-                    dispositions.insert(effect.sequence, (state, reason));
+                // A settle that runs out of budget names the effect it could not
+                // finish, and any effect that already recorded why it is residue,
+                // so the operator acts on that effect instead of only the clock
+                // (effigy#476).
+                let pending = unresolved_effect(effect);
+                let phase = if unresolved.is_empty() {
+                    format!("settle {pending}")
                 } else {
+                    format!("settle {pending}, after {}", unresolved.join("; "))
+                };
+                cleanup.operation().check(&phase)?;
+                crate::fault_point!(SettleEffectBefore)?;
+                let settled_state = if effect.spec.kind == children::KIND {
+                    self.settle_child(effect, cleanup, adapter)?
+                } else if effect.spec.kind == crate::objects::KIND {
+                    self.settle_staging(effect, &cx)?;
+                    EffectState::Released
+                } else if effect.spec.kind == socket::KIND {
+                    if batch {
+                        let (state, reason) = self.socket_disposition(effect);
+                        dispositions.insert(effect.sequence, (state, reason));
+                        state
+                    } else {
+                        self.settle_socket(effect, &cx)?;
+                        EffectState::Released
+                    }
+                } else if effect.spec.kind == crate::custody::KIND {
+                    if effect.spec.payload.get("interpolation_prelaunch_v1")
+                        == Some(&Value::Bool(true))
+                    {
+                        let complete = self.prelaunch_interpolations.iter().any(|slot| {
+                            let slot = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            slot.sequence == Some(effect.sequence) && slot.file.is_none()
+                        });
+                        if !complete {
+                            return Err(RunError::unavailable(
+                                "prelaunch interpolation requires its exact live owner",
+                            ));
+                        }
+                        self.store.transaction_within(
+                            &cx,
+                            BusyWait::AtLeast(SETTLE_BUSY_WAIT),
+                            |txn| {
+                                journal::write_effect(
+                                    txn,
+                                    self.id,
+                                    effect.sequence,
+                                    EffectState::Released,
+                                    None,
+                                    None,
+                                )
+                            },
+                        )?;
+                        continue;
+                    }
+                    // The same core must survive an Unknown or a lost settlement
+                    // response while a recoverable Run is returned to its caller.
+                    // The Run owns it until the Run itself is released.
+                    let live = self.processes.get(&effect.sequence).cloned();
+                    let diagnostic = live.clone();
+                    let has_interpolation = live.as_ref().is_some_and(|core| {
+                        core.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .interpolation
+                            .is_some()
+                    });
+                    // Stop can be inside its grace wait when a front end sends its
+                    // second interrupt. Read the fenced durable mailbox here too;
+                    // no transaction or new writer spans process I/O (K4/K14).
+                    let (mut state, mut reason) =
+                        crate::custody::settle_effect(effect, live, cleanup, || {
+                            if let Some((run, generation)) = successor {
+                                return self.recovery_escalated(run, generation).unwrap_or(false);
+                            }
+                            self.requests().is_ok_and(|requests| {
+                                requests
+                                    .iter()
+                                    .any(|r| matches!(r.action, RequestAction::Escalate))
+                            })
+                        });
+                    if state == EffectState::Released
+                        && (has_interpolation
+                            || effect
+                                .receipt
+                                .as_ref()
+                                .is_some_and(|receipt| receipt.get("interpolation_v1").is_some()))
+                    {
+                        if let Err(error) = self.finish_interpolation_custody(cleanup) {
+                            state = EffectState::Residue;
+                            reason = Some(error.to_string());
+                        }
+                    }
+                    if let Some(core) = diagnostic {
+                        stderr_tail = crate::custody::diagnostic_tail(&core);
+                    }
+                    if let Some(reason) = reason.as_deref().filter(|_| !state.terminal()) {
+                        unresolved.push(format!("{pending}: {reason}"));
+                    }
+                    if batch {
+                        dispositions.insert(effect.sequence, (state, reason));
+                    } else {
+                        self.store.transaction_within(
+                            &cx,
+                            BusyWait::AtLeast(SETTLE_BUSY_WAIT),
+                            |txn| {
+                                journal::write_effect(
+                                    txn,
+                                    self.id,
+                                    effect.sequence,
+                                    state,
+                                    None,
+                                    reason.as_deref(),
+                                )
+                            },
+                        )?;
+                    }
+                    state
+                } else if effect.spec.kind == crate::remote::KIND {
+                    let (state, reason) =
+                        crate::remote::settle_effect(effect, cleanup, adapter.remote());
+                    if let Some(reason) = reason.as_deref().filter(|_| !state.terminal()) {
+                        unresolved.push(format!("{pending}: {reason}"));
+                    }
                     self.store.transaction_within(
                         &cx,
                         BusyWait::AtLeast(SETTLE_BUSY_WAIT),
@@ -314,67 +365,92 @@ impl Run<'_> {
                             )
                         },
                     )?;
-                }
-            } else if effect.spec.kind == crate::remote::KIND {
-                let (state, reason) =
-                    crate::remote::settle_effect(effect, cleanup, adapter.remote());
-                if let Some(reason) = reason.as_deref().filter(|_| !state.terminal()) {
-                    unresolved.push(format!("{pending}: {reason}"));
-                }
-                self.store
-                    .transaction_within(&cx, BusyWait::AtLeast(SETTLE_BUSY_WAIT), |txn| {
-                        journal::write_effect(
-                            txn,
-                            self.id,
-                            effect.sequence,
-                            state,
-                            None,
-                            reason.as_deref(),
-                        )
-                    })?;
-            } else if effect.spec.kind == attachments::KIND {
-                self.settle_attachment(effect, &cx)?;
-            } else {
-                // Recording a retained or irreversible disposition calls no
-                // adapter, so holder protection (R4) has nothing to guard.
-                let records_only = matches!(
-                    effect.spec.settlement,
-                    Settlement::Retain | Settlement::Irreversible
-                );
-                let (state, reason) = if effect.spec.target.resource.kind()
-                    == crate::id::ResourceKind::Env
-                    && !records_only
-                {
-                    match attachments::ensure_no_holders(
-                        self.store.conn(),
-                        &effect.spec.target.resource,
-                    ) {
-                        Ok(()) if self.guard.covers(&effect.spec.target.resource) => {
-                            resolve(adapter, effect, cleanup)
-                        }
-                        _ => (
-                            EffectState::Residue,
-                            Some("environment holders or missing environment gate".into()),
-                        ),
-                    }
+                    state
                 } else {
-                    resolve(adapter, effect, cleanup)
+                    // Recording a retained or irreversible disposition calls no
+                    // adapter, so holder protection (R4) has nothing to guard.
+                    let records_only = matches!(
+                        effect.spec.settlement,
+                        Settlement::Retain | Settlement::Irreversible
+                    );
+                    let (state, reason) = if effect.spec.target.resource.kind()
+                        == crate::id::ResourceKind::Env
+                        && !records_only
+                    {
+                        match attachments::ensure_no_holders(
+                            self.store.conn(),
+                            &effect.spec.target.resource,
+                        ) {
+                            Ok(()) if self.guard.covers(&effect.spec.target.resource) => {
+                                resolve(adapter, effect, cleanup)
+                            }
+                            _ => (
+                                EffectState::Residue,
+                                Some("environment holders or missing environment gate".into()),
+                            ),
+                        }
+                    } else {
+                        resolve(adapter, effect, cleanup)
+                    };
+                    if let Some(reason) = reason.as_deref().filter(|_| !state.terminal()) {
+                        unresolved.push(format!("{pending}: {reason}"));
+                    }
+                    self.store.transaction_within(
+                        &cx,
+                        BusyWait::AtLeast(SETTLE_BUSY_WAIT),
+                        |txn| {
+                            journal::write_effect(
+                                txn,
+                                self.id,
+                                effect.sequence,
+                                state,
+                                None,
+                                reason.as_deref(),
+                            )
+                        },
+                    )?;
+                    state
                 };
-                if let Some(reason) = reason.as_deref().filter(|_| !state.terminal()) {
-                    unresolved.push(format!("{pending}: {reason}"));
+                let is_adapter_effect = effect.spec.kind != children::KIND
+                    && effect.spec.kind != crate::objects::KIND
+                    && effect.spec.kind != socket::KIND
+                    && effect.spec.kind != crate::custody::KIND
+                    && effect.spec.kind != crate::remote::KIND;
+                let is_reverify_candidate = effect.spec.kind == crate::remote::KIND
+                    || adapter.reverify_after_later_release(effect);
+                if !settled_state.terminal() && is_reverify_candidate {
+                    saw_reverify_candidate = true;
+                } else if saw_reverify_candidate
+                    && is_adapter_effect
+                    && settled_state == EffectState::Released
+                {
+                    released_after_candidate = true;
                 }
-                self.store
-                    .transaction_within(&cx, BusyWait::AtLeast(SETTLE_BUSY_WAIT), |txn| {
-                        journal::write_effect(
-                            txn,
-                            self.id,
-                            effect.sequence,
-                            state,
-                            None,
-                            reason.as_deref(),
-                        )
-                    })?;
+                crate::fault_point!(SettleEffectAfter)?;
             }
+            // Machine/gateway runs (`batch`) defer effect writes to the close
+            // transaction and do not host container exec-groups, so they
+            // deliberately settle in a single pass.
+            if reverify_pass || batch || !saw_reverify_candidate || !released_after_candidate {
+                break;
+            }
+            reverify_pass = true;
+            effects = self.effects()?;
+        }
+        for effect in effects
+            .iter()
+            .rev()
+            .filter(|effect| !effect.state.terminal() && effect.spec.kind == attachments::KIND)
+        {
+            let pending = unresolved_effect(effect);
+            let phase = if unresolved.is_empty() {
+                format!("settle {pending}")
+            } else {
+                format!("settle {pending}, after {}", unresolved.join("; "))
+            };
+            cleanup.operation().check(&phase)?;
+            crate::fault_point!(SettleEffectBefore)?;
+            self.settle_attachment(effect, &cx)?;
             crate::fault_point!(SettleEffectAfter)?;
         }
         let mut effects = self.effects()?;

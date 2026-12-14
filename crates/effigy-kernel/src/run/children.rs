@@ -98,7 +98,7 @@ impl<'a> Run<'a> {
         effect: &Effect,
         cleanup: &CleanupContext,
         adapter: &mut impl SettlementAdapter,
-    ) -> Result<(), RunError> {
+    ) -> Result<EffectState, RunError> {
         let child: Child = serde_json::from_value(effect.spec.payload.clone())?;
         let parent = self
             .store
@@ -149,6 +149,7 @@ impl<'a> Run<'a> {
                     reason.as_deref(),
                 )
             },
-        )
+        )?;
+        Ok(state)
     }
 }
