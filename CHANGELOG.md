@@ -6,6 +6,16 @@ During v0.x, MINOR bumps may include breaking changes.
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-14
+
+### Fixed
+- Gate status diagnostics now retry briefly when a concurrent in-place update exposes an empty or partial body, avoiding transient unknown-state warnings.
+- `effigy run stop` on an interrupted foreground run whose sentinel still holds the gate now names the retained custody instead of a bare unknown: the held gate and recorded holder, what the parked-snapshot read proved (absent, or unreadable so release may still apply), and `effigy run status` as the next step, with the surviving-child recovery offered only conditionally. The JSON envelope gains an additive `retained_custody` object; no signal is sent and settlement is never claimed from unverified evidence.
+- Non-bring-up container activations (routed tasks, `exec`, Rhai container steps, deferrals, and data seeds) now reuse an unchanged published Compose render and skip redundant reconciliation when attaching to an active, live-held environment such as `dev:container`, preventing spurious environment generation bumps and keeping managed guest app panes' workspace context fences valid.
+- Container startup now reports TCP host aliases that resolve inside the guest as written and names unresolved aliases as skipped in text and JSON output.
+- `effigy --repo <PATH> bundle sync` now resolves the bundle source from the selected repo.
+- Host-shared named volumes are modeled as host state rather than checkout state: a workspace mount declares that its named volume belongs to the machine, and the render carries every name Compose resolves for it into the policy, so the built-in shared Composer home (`effigy-shared-composer-home`) and any future host-shared volume are no longer rejected by checkout volume ownership checks across projects — including the raw-source-name volume an earlier release created beside the compact name a workspace mounts. A second PHP environment reusing the volume another Compose project created now starts, a single checkout's reset never verifies, prunes or removes it, and the volume enters the rendered workspace Compose as an external volume, even when the input already declares that source, so Compose neither creates, relabels nor deletes it. An activation creates it host-wide when it is missing.
+
 ## [0.19.0] - 2026-12-14
 
 ### Added
