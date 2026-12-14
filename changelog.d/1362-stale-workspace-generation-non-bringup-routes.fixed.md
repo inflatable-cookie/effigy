@@ -1,0 +1,1 @@
+Non-bring-up container activations (routed tasks, `exec`, Rhai container steps, deferrals, and data seeds) now reuse an unchanged published Compose render and skip redundant reconciliation when attaching to an active, live-held environment such as `dev:container`, preventing spurious environment generation bumps and keeping managed guest app panes' workspace context fences valid.

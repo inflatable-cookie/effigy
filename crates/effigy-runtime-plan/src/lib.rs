@@ -60,12 +60,7 @@ pub struct RuntimeActivationPlan {
 impl RuntimeActivationPlan {
     pub fn from_request(request: RuntimeActivationRequest) -> Self {
         let route = request.route;
-        let register_gateway_routes = matches!(
-            route,
-            RuntimeActivationRoute::Managed
-                | RuntimeActivationRoute::Workspace
-                | RuntimeActivationRoute::Bootstrap
-        );
+        let register_gateway_routes = route.brings_up_environment();
         let lease = RuntimeLeasePlan {
             policy: request.lease_policy,
         };
@@ -126,6 +121,14 @@ pub enum RuntimeActivationRoute {
     Rhai,
     Deferral,
     DataSeed,
+}
+
+impl RuntimeActivationRoute {
+    /// Whether this route owns container lifecycle bring-up and gateway registration
+    /// rather than attaching to or running against an already-prepared environment.
+    pub const fn brings_up_environment(self) -> bool {
+        matches!(self, Self::Managed | Self::Workspace | Self::Bootstrap)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -597,6 +597,17 @@ pub(in crate::runner) fn holding_environment<T>(
     policy: &EffectiveContainerPolicy,
     change: impl FnOnce() -> Result<T, RunnerError>,
 ) -> Result<T, RunnerError> {
+    holding_environment_for(policy, "host-process change", change)
+}
+
+/// Serialize an in-place change with environment transitions under `Gate(Env)`
+/// for `purpose` without beginning an `EnvRun` or changing the active
+/// environment generation or published guest context.
+pub(in crate::runner) fn holding_environment_for<T>(
+    policy: &EffectiveContainerPolicy,
+    purpose: &str,
+    change: impl FnOnce() -> Result<T, RunnerError>,
+) -> Result<T, RunnerError> {
     let env = env_ref(policy)?;
     // A host-process-only environment has no backend transition to gate;
     // its process setup may itself enter the environment.
@@ -612,7 +623,7 @@ pub(in crate::runner) fn holding_environment<T>(
     )
     .map_err(|error| {
         RunnerError::task_invocation(format!(
-            "cannot hold environment `{}` for host-process change: {error}",
+            "cannot hold environment `{}` for {purpose}: {error}",
             env.name
         ))
     })?;
