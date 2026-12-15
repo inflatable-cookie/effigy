@@ -91,7 +91,7 @@ acknowledgements. The launcher-facing contract (the three environment names,
 the request schema and fields, the decision grammar and the timeout) is pinned
 by `the_hook_contract_is_pinned` in `src/runner/task_engine/admission.rs`, and
 the request bytes by `admission_protocol_v1_stays_byte_identical_without_the_opt_in`
-in `tests/run_control_cli.rs`.
+in `tests/cli_integration/run_control_cli.rs`.
 
 Every failure fails closed: `deny`, a timeout, an exit before answering, a
 malformed answer, a spawn failure or a signal. The run closes `NotStarted`,

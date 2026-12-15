@@ -74,7 +74,7 @@ docker run --rm --init --cpus 2 --memory 2g "$@" \
             # so no container backend is exercised.
             export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_BUILD_JOBS=2
             export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
-            cargo nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test task_engine_kill_matrix --test-threads 2 --no-fail-fast --retries 0 --no-tests fail
+            cargo nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration -E 'test(task_engine_kill_matrix::)' --test-threads 2 --no-fail-fast --retries 0 --no-tests fail
             exit
         fi
         if [ "$KERNEL_PROOF_MODE" = qualification ] || [ "$KERNEL_PROOF_MODE" = final-runtime ]; then

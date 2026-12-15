@@ -2,8 +2,8 @@
 //! the vault yet, while every other Rhai secret read keeps refusing missing
 //! required keys.
 
+use crate::support;
 use effigy_test_support::process::FixtureCommandExt;
-mod support;
 
 use std::fs;
 use std::process::{Command, Output, Stdio};
