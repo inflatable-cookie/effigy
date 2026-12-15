@@ -204,7 +204,12 @@ impl CollisionProbe for LiveProbe<'_> {
     }
 
     fn volumes(&mut self) -> Result<Vec<VolumeEvidence>, BootstrapError> {
-        Ok(list_volumes(self.checkout, &self.policy.profile)
+        // The policy's actual runtime endpoint, not its Colima profile name:
+        // a Docker-backed policy must list Docker volumes even when no
+        // environment override is set.
+        let endpoint = effigy_containers::backend::runtime_endpoint(self.checkout, self.policy)
+            .map_err(|error| probe_error("resolve the runtime endpoint", error))?;
+        Ok(list_volumes(self.checkout, &endpoint)
             .map_err(|error| probe_error("list volumes", error))?
             .into_iter()
             .map(|row| VolumeEvidence {
@@ -360,7 +365,7 @@ mod tests {
 
     use effigy_bootstrap::BootstrapError;
 
-    use super::{probe_environment, prompt_answer, CollisionProbe, ProbeScope};
+    use super::{probe_environment, prompt_answer, CollisionProbe, LiveProbe, ProbeScope};
 
     struct FailingProbe {
         fail_running: bool,
@@ -431,6 +436,89 @@ mod tests {
             decision,
             String::from_utf8(output).expect("utf-8 prompt output"),
         )
+    }
+
+    /// The real `LiveProbe` against a stub `docker`: a permission failure is
+    /// a probe error, while the daemon-not-running answer is a stopped
+    /// runtime that skips the container and volume reads.
+    #[cfg(unix)]
+    #[test]
+    fn live_probe_distinguishes_a_stopped_engine_from_a_failing_one() {
+        use crate::runner::test_support::DockerBackendFixture;
+
+        let fixture = DockerBackendFixture::new();
+        let policy = fixture.policy("demo", "workspace");
+
+        fixture.state_engine_permission_denied();
+        let error = probe_environment(
+            fixture.root(),
+            "demo",
+            &[],
+            &[],
+            ProbeScope::default(),
+            &mut LiveProbe {
+                checkout: fixture.root(),
+                policy: &policy,
+                routes: &[],
+            },
+        )
+        .expect_err("a permission failure surfaces instead of reading as stopped");
+        assert!(error.to_string().contains("permission denied"), "{error}");
+
+        let stopped = DockerBackendFixture::new();
+        let stopped_policy = stopped.policy("demo", "workspace");
+        stopped.state_engine_stopped();
+        let found = probe_environment(
+            stopped.root(),
+            "demo",
+            &[],
+            &[],
+            ProbeScope::default(),
+            &mut LiveProbe {
+                checkout: stopped.root(),
+                policy: &stopped_policy,
+                routes: &[],
+            },
+        )
+        .expect("a stopped engine is a clean skip");
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// A Docker-backed policy (selected by user preference, with no
+    /// environment override) lists volumes through the Docker endpoint, not
+    /// through its Colima profile name.
+    #[cfg(unix)]
+    #[test]
+    fn live_probe_volumes_use_the_policy_runtime_endpoint() {
+        use crate::runner::test_support::DockerBackendFixture;
+
+        let fixture = DockerBackendFixture::new();
+        let _no_override =
+            crate::contract_test_support::EnvGuard::set_many(&[("EFFIGY_COMPOSE_BACKEND", None)]);
+        let config_dir = fixture.root().join("home").join(".effigy");
+        std::fs::create_dir_all(&config_dir).expect("user config dir");
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "[containers]\nbackend = \"docker\"\n",
+        )
+        .expect("user backend preference");
+        let policy = fixture.policy("demo", "workspace");
+
+        let mut probe = LiveProbe {
+            checkout: fixture.root(),
+            policy: &policy,
+            routes: &[],
+        };
+        let volumes = probe.volumes().expect("docker volume listing");
+        assert!(volumes.is_empty(), "{volumes:?}");
+        assert!(
+            fixture
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("volume ls")),
+            "volumes were listed through docker: {:?}",
+            fixture.calls()
+        );
     }
 
     #[test]

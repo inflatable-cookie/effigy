@@ -207,6 +207,12 @@ impl DockerBackendFixture {
         std::fs::write(self.root.join("ps-fails"), "").expect("fixture state");
     }
 
+    /// Fail every `docker` invocation with a permission error: a probe
+    /// failure, not a stopped engine.
+    pub(in crate::runner) fn state_engine_permission_denied(&self) {
+        std::fs::write(self.root.join("ps-fails-permission"), "").expect("fixture state");
+    }
+
     /// Answer the Compose `ps` probe with one running row for this project and
     /// service, in the exact `--format` the production parser reads.
     pub(in crate::runner) fn state_running_row(&self, project_name: &str, service: &str) {
@@ -232,13 +238,19 @@ const COMPOSE_DECLARATION: &str =
     "services:\n  app:\n    image: busybox\n  workspace:\n    image: busybox\n";
 
 /// Private Docker CLI double. It records its arguments, then answers from the
-/// fixture's markers: `ps-fails` fails every call, and `compose-ps-row` is the
+/// fixture's markers: `ps-fails` fails every call as a stopped engine,
+/// `ps-fails-permission` fails every call with a permission error, and
+/// `compose-ps-row` is the
 /// inventory row printed for the project-filtered `ps` every inventory probe
 /// asks for (the bare liveness `ps` stays empty). Only shell builtins are
 /// used, because the fixture's `PATH` deliberately holds nothing else.
 #[cfg(unix)]
 const DOCKER_BACKEND_STUB: &str = "#!/bin/sh
 printf '%s\\n' \"$*\" >> '__FIXTURE__/docker-calls'
+if [ -f '__FIXTURE__/ps-fails-permission' ]; then
+    echo 'permission denied while trying to connect to the Docker API at unix:///var/run/docker.sock' >&2
+    exit 1
+fi
 if [ -f '__FIXTURE__/ps-fails' ]; then
     echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2
     exit 1

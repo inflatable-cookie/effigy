@@ -58,9 +58,10 @@ fn declared_task_mode(manifest_path: &Path, task_name: &str) -> Option<String> {
     let overlay = catalog_root.join(effigy_core::repo_markers::LOCAL_OVERLAY_FILE);
     // The overlay's own `[manifest].include` graph counts too: composition
     // reads included fragments of `effigy.local.toml` before the manifest's.
-    // A malformed include in that graph fails closed rather than falling
-    // through to the manifest's mode.
-    if overlay.is_file() && read_toml_value(&overlay).is_some() {
+    // An overlay that exists but does not parse, or whose include graph is
+    // malformed, fails the whole peek closed: never fall through to the
+    // manifest's mode behind an unreadable overlay.
+    if overlay.is_file() {
         match walk_task_mode_graph(&overlay, leaf, &mut BTreeSet::new()) {
             Some(Some(mode)) => return Some(mode),
             Some(None) => {}
@@ -71,58 +72,58 @@ fn declared_task_mode(manifest_path: &Path, task_name: &str) -> Option<String> {
 }
 
 /// Membership is the committed `[catalog.members]` table, not an overlay: the
-/// root manifest first, then each `[manifest].include` in order. A handle
-/// that is missing, whose directory is not here, or behind a malformed or
-/// cyclic include graph fails closed.
+/// root manifest first, then each `[manifest].include` in order. The whole
+/// reachable graph is validated before a member is accepted — a malformed
+/// include anywhere (including in the file that declares the member, or in a
+/// later sibling), a non-string member value, a missing required include, or
+/// a cycle fails closed. A handle whose directory is not here also fails
+/// closed.
 fn catalog_member_dir(root: &Path, manifest_path: &Path, alias: &str) -> Option<PathBuf> {
+    /// Walk one file and its include subtree, recording the first member
+    /// declaration in parent-first order. `None` is a failed peek.
     fn search(
         path: &Path,
         alias: &str,
         visiting: &mut BTreeSet<PathBuf>,
-    ) -> Option<Option<String>> {
+        found: &mut Option<String>,
+    ) -> Option<()> {
         let identity = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if !visiting.insert(identity.clone()) {
             return None;
         }
-        let value = read_toml_value(path)?;
-        if let Some(relative) = value
-            .get("catalog")
-            .and_then(|catalog| catalog.get("members"))
-            .and_then(|members| members.get(alias))
-            .and_then(toml::Value::as_str)
-        {
-            visiting.remove(&identity);
-            return Some(Some(relative.to_owned()));
-        }
-        for include in include_entries(&value)? {
-            if include.path.trim().is_empty() {
-                visiting.remove(&identity);
-                return None;
-            }
-            let resolved = resolve_include_path(path, &include.path)?;
-            if !resolved.is_file() {
-                if include.optional {
-                    continue;
+        let result = (|| {
+            let value = read_toml_value(path)?;
+            if let Some(raw) = value
+                .get("catalog")
+                .and_then(|catalog| catalog.get("members"))
+                .and_then(|members| members.get(alias))
+            {
+                let relative = raw.as_str()?;
+                if found.is_none() {
+                    *found = Some(relative.to_owned());
                 }
-                visiting.remove(&identity);
-                return None;
             }
-            match search(&resolved, alias, visiting) {
-                None => {
-                    visiting.remove(&identity);
+            for include in include_entries(&value)? {
+                if include.path.trim().is_empty() {
                     return None;
                 }
-                Some(Some(relative)) => {
-                    visiting.remove(&identity);
-                    return Some(Some(relative));
+                let resolved = resolve_include_path(path, &include.path)?;
+                if !resolved.is_file() {
+                    if include.optional {
+                        continue;
+                    }
+                    return None;
                 }
-                Some(None) => {}
+                search(&resolved, alias, visiting, found)?;
             }
-        }
+            Some(())
+        })();
         visiting.remove(&identity);
-        Some(None)
+        result
     }
-    let relative = search(manifest_path, alias, &mut BTreeSet::new())??;
+    let mut found = None;
+    search(manifest_path, alias, &mut BTreeSet::new(), &mut found)?;
+    let relative = found?;
     if relative.trim().is_empty() {
         return None;
     }
@@ -1046,6 +1047,77 @@ mod tests {
             !is_managed_tui_session_invocation(&root_status, &manifest),
             "a malformed include entry fails the peek closed"
         );
+    }
+
+    #[test]
+    fn a_member_behind_a_malformed_include_graph_never_classifies_as_tui() {
+        use effigy_cli::TaskInvocation;
+
+        // The whole reachable graph must validate before a member (or its
+        // mode) is accepted: a malformed include in the file declaring the
+        // member, in a later sibling, or a non-string member value all fail
+        // the peek closed, as does an unreadable local overlay.
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let root = directory.path();
+        let api = root.join("api");
+        std::fs::create_dir(&api).expect("api catalog");
+        std::fs::write(
+            api.join("effigy.toml"),
+            "[catalog]\nalias = \"api\"\n\n[tasks.dev]\nmode = \"tui\"\nrun = \"echo api\"\n",
+        )
+        .expect("write member catalog");
+        let manifest = root.join("effigy.toml");
+        let status = TaskInvocation {
+            options: None,
+            name: "api/dev".to_owned(),
+            args: vec!["status".to_owned()],
+        };
+        let assert_not_tui = |label: &str| {
+            assert!(
+                !is_managed_tui_session_invocation(&status, &manifest),
+                "{label}"
+            );
+        };
+
+        std::fs::write(
+            root.join("members.toml"),
+            "[catalog.members]\napi = \"api\"\n",
+        )
+        .expect("write members fragment");
+        std::fs::write(
+            &manifest,
+            "[manifest]\ninclude = [42]\n\n[catalog.members]\napi = \"api\"\n",
+        )
+        .expect("write root declaring member beside malformed include");
+        assert_not_tui("malformed include in the declaring file fails closed");
+
+        std::fs::write(&manifest, "[manifest]\ninclude = [\"members.toml\", 42]\n")
+            .expect("write root with malformed later sibling");
+        assert_not_tui("malformed later sibling include fails closed");
+
+        std::fs::write(
+            &manifest,
+            "[manifest]\ninclude = [\"members.toml\", \"missing.toml\"]\n",
+        )
+        .expect("write root with missing required include");
+        assert_not_tui("missing required include fails closed");
+
+        std::fs::write(&manifest, "[catalog.members]\napi = 42\n")
+            .expect("write root with non-string member");
+        assert_not_tui("non-string member value fails closed");
+
+        std::fs::write(&manifest, "[catalog.members]\napi = \"api\"\n").expect("write clean root");
+        assert!(
+            is_managed_tui_session_invocation(&status, &manifest),
+            "the same member classifies as tui once the graph is clean"
+        );
+
+        std::fs::write(
+            api.join(effigy_core::repo_markers::LOCAL_OVERLAY_FILE),
+            "this is not = valid = toml\n",
+        )
+        .expect("write invalid overlay");
+        assert_not_tui("an unreadable overlay fails closed instead of falling through");
     }
 
     #[test]
