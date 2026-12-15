@@ -54,10 +54,10 @@ thread_local! {
     static ACTIVE_RHAI_SECRETS: RefCell<Option<RhaiSecretStore>> = const { RefCell::new(None) };
 }
 
-#[cfg(test)]
 thread_local! {
     /// In-process overrides for host env keys normally supplied by a parent
-    /// process (deploy provider hooks and task-run context).
+    /// process (deploy provider hooks and task-run context). Thread-local so
+    /// one script run's overrides are never visible to another run or thread.
     static ACTIVE_HOST_ENV_OVERRIDES: RefCell<BTreeMap<String, String>> =
         const { RefCell::new(BTreeMap::new()) };
 }
@@ -332,6 +332,36 @@ pub fn execute_rhai_script_with_runtime_context_and_secret_policy(
     })
 }
 
+/// Execute one script under an explicit secret policy with additional
+/// host-env overrides visible only to this run's host callbacks.
+///
+/// Overrides live in thread-local storage scoped to the call: the process
+/// environment is never mutated, so concurrent runs on other threads cannot
+/// observe (or be poisoned by) another run's values.
+pub fn execute_rhai_script_with_runtime_context_and_secret_policy_and_host_env(
+    context: &ScriptContext,
+    runtime_context: Option<&EffigyRuntimeContext>,
+    script: &str,
+    script_args: &[String],
+    callbacks: &HostCallbacks,
+    policy: RhaiSecretPolicy<'_>,
+    host_env: &[(String, String)],
+) -> Result<(), RhaiHostError> {
+    let owned: Vec<(&str, String)> = host_env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.clone()))
+        .collect();
+    let _overrides = ScopedHostEnvOverrides::set_many(&owned);
+    execute_rhai_script_with_runtime_context_and_secret_policy(
+        context,
+        runtime_context,
+        script,
+        script_args,
+        callbacks,
+        policy,
+    )
+}
+
 /// Build the shared Rhai engine with Effigy-owned, profile-independent parser
 /// limits. Every production script execution path must use this seam.
 pub(crate) fn configured_rhai_engine() -> Engine {
@@ -499,28 +529,23 @@ fn with_rhai_runtime_context<T>(
 }
 
 pub(crate) fn lookup_host_env(name: &str) -> Result<String, std::env::VarError> {
-    #[cfg(test)]
+    if let Some(value) =
+        ACTIVE_HOST_ENV_OVERRIDES.with(|overrides| overrides.borrow().get(name).cloned())
     {
-        if let Some(value) =
-            ACTIVE_HOST_ENV_OVERRIDES.with(|overrides| overrides.borrow().get(name).cloned())
-        {
-            return Ok(value);
-        }
+        return Ok(value);
     }
     std::env::var(name)
 }
 
-/// Thread-local host-env inject seam for in-process tests.
+/// Thread-local host-env overrides scoped to one script execution.
 ///
-/// Production capture/apply/deploy hooks keep reading the real process
-/// environment set by the parent Effigy process.
-#[cfg(test)]
+/// Deploy provider phases pass their context/report paths this way instead
+/// of mutating the process environment, which other threads could observe.
 #[derive(Debug)]
 pub(crate) struct ScopedHostEnvOverrides {
     previous: BTreeMap<String, String>,
 }
 
-#[cfg(test)]
 impl ScopedHostEnvOverrides {
     pub(crate) fn set_many(values: &[(&str, String)]) -> Self {
         ACTIVE_HOST_ENV_OVERRIDES.with(|overrides| {
@@ -536,7 +561,6 @@ impl ScopedHostEnvOverrides {
     }
 }
 
-#[cfg(test)]
 impl Drop for ScopedHostEnvOverrides {
     fn drop(&mut self) {
         ACTIVE_HOST_ENV_OVERRIDES.with(|overrides| {

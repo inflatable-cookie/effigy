@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::config::{load_deploy_config, ManifestDeployEnvConfig};
-use super::model::derive::derive_deploy_model;
+use super::model::derive::derive_deploy_model_from_config;
 use super::provider::{resolve_provider_package, DeployProviderFetch, DeployProviderPackage};
 use crate::DeployError;
 
@@ -24,7 +24,9 @@ pub(super) fn deploy_execution_inputs(
             config.envs.keys().cloned().collect::<Vec<_>>().join(", ")
         ))
     })?;
-    let model = derive_deploy_model(repo_root, Some(env))?;
+    // The config above already loaded the composed manifest once; derive
+    // the model from it instead of loading the manifest a second time.
+    let model = derive_deploy_model_from_config(repo_root, &config, Some(env))?;
     let provider_package = resolve_provider_package(
         repo_root,
         env_config.provider.adapter(),

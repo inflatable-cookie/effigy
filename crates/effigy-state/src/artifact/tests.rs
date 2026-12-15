@@ -398,6 +398,75 @@ fn stage_oci_refuses_digest_that_does_not_match_the_pin() {
 }
 
 #[test]
+fn a_failed_restage_never_wipes_the_previously_staged_artifact() {
+    let repo = temp_dir();
+    let pulled_root = repo.join("pulled");
+    fs::create_dir_all(&pulled_root).expect("create pulled root");
+    fs::write(pulled_root.join("legacy.sql"), b"create table legacy;")
+        .expect("write pulled payload");
+
+    let parsed = ArtifactSourceRef::parse("oci://ghcr.io/acowtancy/legacy@sha256:abc123")
+        .expect("parse ref");
+    let ArtifactSourceRef::Oci(oci) = parsed else {
+        panic!("expected oci source");
+    };
+    let valid = OciArtifactStagingRequest::new(
+        oci.clone(),
+        pulled_root.clone(),
+        default_local_artifact_root(&repo),
+        vec![PathBuf::from("legacy.sql")],
+        ArtifactKind::LegacySourceSnapshot,
+    );
+    let staged = stage_oci_artifact(&valid).expect("stage the valid artifact");
+    let staged_payload = staged.metadata.primary_files[0].clone();
+    assert_eq!(
+        fs::read(&staged_payload).expect("read staged payload"),
+        b"create table legacy;"
+    );
+
+    // A digest mismatch is rejected before the staged directory is wiped.
+    let mismatched = OciArtifactStagingRequest::new(
+        oci.clone(),
+        pulled_root.clone(),
+        default_local_artifact_root(&repo),
+        vec![PathBuf::from("legacy.sql")],
+        ArtifactKind::LegacySourceSnapshot,
+    )
+    .with_digest("sha256:ffffff");
+    let error = stage_oci_artifact(&mismatched).expect_err("mismatched digest is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("does not match digest-pinned source"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(&staged_payload).expect("staged payload survives a refused re-stage"),
+        b"create table legacy;"
+    );
+    assert!(staged.metadata_path.is_file(), "staged metadata survives");
+
+    // An escaping primary path is likewise rejected before any wipe.
+    let escaping = OciArtifactStagingRequest::new(
+        oci,
+        pulled_root,
+        default_local_artifact_root(&repo),
+        vec![PathBuf::from("../outside.sql")],
+        ArtifactKind::LegacySourceSnapshot,
+    );
+    let error = stage_oci_artifact(&escaping).expect_err("escaping path is refused");
+    assert!(
+        error.to_string().contains("escapes its pull directory"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(&staged_payload).expect("staged payload survives a refused re-stage"),
+        b"create table legacy;"
+    );
+    assert!(staged.metadata_path.is_file(), "staged metadata survives");
+}
+
+#[test]
 fn rejects_oci_stage_without_primary_files() {
     let repo = temp_dir();
     let parsed =

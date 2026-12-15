@@ -194,6 +194,7 @@ mod tests {
             _task_name: &str,
             _file: &Path,
             _args: &[String],
+            _env: &[(String, String)],
             _policy: RhaiSecretPolicy<'_>,
         ) -> Result<(), DeployError> {
             Ok(())
@@ -269,6 +270,7 @@ mod tests {
             _task_name: &str,
             _file: &Path,
             _args: &[String],
+            _env: &[(String, String)],
             _policy: RhaiSecretPolicy<'_>,
         ) -> Result<(), DeployError> {
             Err(DeployError::task_invocation(

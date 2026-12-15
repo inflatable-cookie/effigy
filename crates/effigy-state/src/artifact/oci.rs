@@ -159,7 +159,7 @@ impl OciArtifactAdapter for OrasCliArtifactAdapter {
     ) -> Result<OciArtifactPullReport, OciArtifactError> {
         let pulled_root = request
             .destination_root
-            .join(safe_oci_pull_dir_name(request.reference.reference()));
+            .join(safe_oci_pull_dir_name(&request.reference.redacted()));
         match fs::symlink_metadata(&pulled_root) {
             Ok(metadata) => {
                 let result = if metadata.is_dir() {
@@ -285,8 +285,17 @@ impl OciArtifactAdapter for OrasCliArtifactAdapter {
             });
         }
 
-        let mut descriptor = parse_oras_descriptor(&request.reference, &output.stdout)
-            .unwrap_or_else(|_| OciArtifactDescriptor::new(&request.reference));
+        // A digest mismatch against a pinned reference must fail the push:
+        // swallowing the parse error here would report a pushed digest that
+        // the registry never confirmed.
+        let mut descriptor =
+            parse_oras_descriptor(&request.reference, &output.stdout).map_err(|message| {
+                OciArtifactError::PushFailed {
+                    reference: request.reference.redacted(),
+                    message,
+                    class: OciFailureClass::Unclassified,
+                }
+            })?;
         if descriptor.digest.is_none() {
             descriptor = self.inspect(&OciArtifactInspectRequest {
                 reference: request.reference.clone(),
@@ -496,11 +505,134 @@ fn collect_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> std::io::
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
+        // Decide from the entry's own file type, never by following the
+        // path: `is_dir`/`is_file` traverse symlinks, so a pulled link could
+        // cycle forever or pull files from outside the pull directory.
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "pulled artifact contains a symlink: {}",
+                path.display()
+            )));
+        }
+        if file_type.is_dir() {
             collect_files(root, &path, files)?;
-        } else if path.is_file() {
+        } else if file_type.is_file() {
             files.push(path_relative_to_root(root, &path));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::util::safe_oci_pull_dir_name;
+    use super::{
+        discover_pulled_files, OciArtifactAdapter, OciArtifactError, OciArtifactPushRequest,
+        OciArtifactRef, OrasCliArtifactAdapter,
+    };
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn pull_dir_name_never_contains_registry_credentials() {
+        let name = safe_oci_pull_dir_name("token:secret@ghcr.io/acowtancy/private:latest");
+        assert!(!name.contains("token"), "{name}");
+        assert!(!name.contains("secret"), "{name}");
+        assert!(name.contains("ghcr-io-acowtancy-private"), "{name}");
+        // The redacted form and the raw form with userinfo name the same
+        // directory, so a caller passing either spelling agrees.
+        assert_eq!(
+            name,
+            safe_oci_pull_dir_name("***@ghcr.io/acowtancy/private:latest")
+        );
+    }
+
+    #[test]
+    fn discover_pulled_files_rejects_a_symlink() {
+        let root = effigy_test_support::Fixture::process_lifetime("effigy-state-discover-")
+            .expect("fixture directory");
+        fs::write(root.join("inside.txt"), b"inside").expect("write inside file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("inside.txt"), root.join("link.txt"))
+            .expect("symlink inside file");
+        #[cfg(unix)]
+        {
+            let error = discover_pulled_files(&root)
+                .expect_err("a pulled symlink must be rejected, not followed or skipped");
+            assert!(error.to_string().contains("symlink"), "got: {error}");
+        }
+        #[cfg(not(unix))]
+        {
+            let files = discover_pulled_files(&root).expect("plain files are discovered");
+            assert_eq!(files, vec![PathBuf::from("inside.txt")]);
+        }
+    }
+
+    #[cfg(unix)]
+    fn fake_oras_adapter(dir: &std::path::Path, stdout_json: &str) -> OrasCliArtifactAdapter {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("fake-oras");
+        fs::write(&script, format!("#!/bin/sh\nprintf '%s' '{stdout_json}'\n"))
+            .expect("write fake oras");
+        let mut permissions = fs::metadata(&script)
+            .expect("fake oras metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script, permissions).expect("chmod fake oras");
+        OrasCliArtifactAdapter { executable: script }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_propagates_a_digest_mismatch_instead_of_swallowing_it() {
+        let root = effigy_test_support::Fixture::process_lifetime("effigy-state-push-")
+            .expect("fixture directory");
+        let adapter = fake_oras_adapter(
+            &root,
+            r#"{"digest":"sha256:ffffff","mediaType":"application/vnd.oci.image.manifest.v1+json","size":3}"#,
+        );
+        let reference =
+            OciArtifactRef::parse("ghcr.io/acowtancy/private@sha256:abc123").expect("parse ref");
+        let request = OciArtifactPushRequest {
+            reference,
+            staged_root: root.clone(),
+            metadata_path: root.join("effigy-artifact.json"),
+            primary_files: vec![root.join("payload.sql")],
+        };
+        let error = adapter
+            .push(&request)
+            .expect_err("mismatched digest must fail the push");
+        assert!(
+            matches!(error, OciArtifactError::PushFailed { .. }),
+            "got: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("does not match digest-pinned reference `sha256:abc123`"),
+            "got: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_reports_the_digest_oras_confirms() {
+        let root = effigy_test_support::Fixture::process_lifetime("effigy-state-push-ok-")
+            .expect("fixture directory");
+        let adapter = fake_oras_adapter(
+            &root,
+            r#"{"digest":"sha256:abc123","mediaType":"application/vnd.oci.image.manifest.v1+json","size":3}"#,
+        );
+        let reference =
+            OciArtifactRef::parse("ghcr.io/acowtancy/private@sha256:abc123").expect("parse ref");
+        let request = OciArtifactPushRequest {
+            reference,
+            staged_root: root.clone(),
+            metadata_path: root.join("effigy-artifact.json"),
+            primary_files: vec![root.join("payload.sql")],
+        };
+        let report = adapter.push(&request).expect("matching digest pushes");
+        assert_eq!(report.digest.as_deref(), Some("sha256:abc123"));
+    }
 }

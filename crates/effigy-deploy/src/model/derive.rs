@@ -3,7 +3,7 @@ use std::path::Path;
 use effigy_manifest::task_runtime::{ManifestManagedRun, ManifestTask};
 use effigy_manifest::{load_task_manifest, load_task_manifest_with_inspection};
 
-use super::super::config::parse_deploy_config;
+use super::super::config::{parse_deploy_config, ManifestDeployConfig};
 use super::manifest::*;
 use super::merge::resolve_effective_model;
 use super::production::{
@@ -29,6 +29,20 @@ pub(crate) fn derive_deploy_model(
             DeployError::task_invocation("`deploy model` requires `[deploy.model]`".to_owned())
         })?;
     let config = parse_deploy_config(&deploy_value)?;
+    derive_deploy_model_from_config(repo_root, &config, requested_env)
+}
+
+/// Derive the model from an already-loaded deploy config.
+///
+/// Callers that loaded the composed manifest to read `[deploy]` pass that
+/// config here so one invocation loads the manifest once, not twice. A
+/// config that cannot come from the manifest on disk is useless to those
+/// callers, so the split stays crate-private.
+pub(crate) fn derive_deploy_model_from_config(
+    repo_root: &Path,
+    config: &ManifestDeployConfig,
+    requested_env: Option<&str>,
+) -> Result<DeployModel, DeployError> {
     let resolved_env = config.resolve_environment(requested_env)?;
 
     let model_value = config.model.clone().ok_or_else(|| {

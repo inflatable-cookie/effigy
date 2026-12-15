@@ -171,7 +171,10 @@ fn provider_preflight_report(
     provider_package: Option<&DeployProviderPackage>,
     script_runner: &dyn DeployScriptRunner,
 ) -> Result<DeployProviderPreflightReport, DeployError> {
-    let provider = env_config.provider.adapter().trim().to_ascii_lowercase();
+    // Keep the provider id exactly as configured: provider reports name the
+    // provider by this id, and every other surface (`inputs`, `descriptor`,
+    // `export`, `status`) passes it through unchanged.
+    let provider = env_config.provider.adapter().to_owned();
     let Some(package) = provider_package else {
         return Ok(DeployProviderPreflightReport {
             status: "blocked".to_owned(),
@@ -323,8 +326,30 @@ pub(super) fn deploy_provider_context(
 
 #[cfg(test)]
 mod tests {
-    use super::deployment_id;
+    use super::{deployment_id, provider_preflight_report};
+    use crate::config::ManifestDeployEnvConfig;
+    use crate::provider::phase::DeployScriptRunner;
+    use crate::DeployError;
+    use effigy_rhai::RhaiSecretPolicy;
+    use std::collections::BTreeMap;
+    use std::path::Path;
     use std::time::{Duration, UNIX_EPOCH};
+
+    struct NoopScriptRunner;
+
+    impl DeployScriptRunner for NoopScriptRunner {
+        fn run_script(
+            &self,
+            _repo_root: &Path,
+            _task_name: &str,
+            _file: &Path,
+            _args: &[String],
+            _env: &[(String, String)],
+            _policy: RhaiSecretPolicy<'_>,
+        ) -> Result<(), DeployError> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn a_deployment_id_names_the_attempts_second_environment_and_commit() {
@@ -337,6 +362,55 @@ mod tests {
             deployment_id("uat", None, started),
             "1700000000-uat-unresolved",
             "an unpinned deploy says so instead of inventing a commit"
+        );
+    }
+
+    #[test]
+    fn a_mixed_case_provider_id_reaches_the_preflight_unchanged() {
+        // Lowercasing here made `validate_provider_phase_report` refuse a
+        // provider that names itself `AcmeCDN`, while every other surface
+        // passed the id through untouched.
+        let env_config: ManifestDeployEnvConfig =
+            toml::from_str("provider = \"AcmeCDN\"\n").expect("decode environment config");
+        let model = super::super::model::DeployModel {
+            schema: "effigy.deploy.model.v1".to_owned(),
+            schema_version: 1,
+            environment: Some("uat".to_owned()),
+            environment_state: None,
+            app: super::super::model::DeployApp {
+                name: "app".to_owned(),
+                bundle: None,
+                project_name: "app".to_owned(),
+                source_root: None,
+                notes: None,
+            },
+            services: Vec::new(),
+            backing_services: Vec::new(),
+            domains: Vec::new(),
+            secrets: Vec::new(),
+            provenance: BTreeMap::new(),
+            missing: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let report = provider_preflight_report(
+            Path::new("."),
+            "uat",
+            &env_config,
+            &model,
+            None,
+            &NoopScriptRunner,
+        )
+        .expect("an unconfigured provider is a blocked plan, not an error");
+        assert_eq!(report.status, "blocked");
+        assert_eq!(
+            report.checks[0].target.as_deref(),
+            Some("AcmeCDN"),
+            "the provider id keeps its configured case"
+        );
+        assert!(
+            report.blockers[0].contains("`AcmeCDN`"),
+            "got: {}",
+            report.blockers[0]
         );
     }
 }

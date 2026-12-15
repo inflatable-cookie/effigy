@@ -7,7 +7,7 @@ use effigy_rhai::RhaiSecretPolicy;
 use super::command_context::resolve_active_repo_root;
 use super::error::RunnerError;
 use super::manifest::map_manifest_error_with_stale;
-use super::script_command::execute_repo_rhai_script_with_secret_policy;
+use super::script_command::execute_repo_rhai_script_with_secret_policy_and_env;
 
 struct RunnerDeployScriptRunner;
 
@@ -18,10 +18,13 @@ impl DeployScriptRunner for RunnerDeployScriptRunner {
         task_name: &str,
         file: &Path,
         args: &[String],
+        env: &[(String, String)],
         policy: RhaiSecretPolicy<'_>,
     ) -> Result<(), DeployError> {
-        execute_repo_rhai_script_with_secret_policy(repo_root, task_name, file, args, policy)
-            .map_err(|error| DeployError::task_invocation(error.to_string()))
+        execute_repo_rhai_script_with_secret_policy_and_env(
+            repo_root, task_name, file, args, policy, env,
+        )
+        .map_err(|error| DeployError::task_invocation(error.to_string()))
     }
 }
 
