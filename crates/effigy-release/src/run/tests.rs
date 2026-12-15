@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use super::kernel::read_release_observation;
 use super::*;
@@ -142,9 +143,12 @@ fn commit_all(root: &Path, message: &str) {
 
 fn init_repo(root: &Path) {
     git(root, &["init", "-b", "main"]);
-    git(root, &["config", "user.email", "release-tests@example.com"]);
-    git(root, &["config", "user.name", "Release Tests"]);
-    git(root, &["config", "commit.gpgsign", "false"]);
+    let config_path = root.join(".git/config");
+    let mut config = std::fs::read_to_string(&config_path).expect("read .git/config");
+    config.push_str(
+        "[user]\n\temail = release-tests@example.com\n\tname = Release Tests\n[commit]\n\tgpgsign = false\n",
+    );
+    std::fs::write(&config_path, config).expect("write .git/config");
 }
 
 /// A whole project root, its bare remote and its private HOME.
@@ -891,94 +895,123 @@ fn a_missing_release_record_is_unknown_and_status_recreates_no_directory() {
     assert!(!fixture.home.join(".effigy").exists());
 }
 
-#[test]
-fn every_checkpoint_resumes_with_the_same_candidate() {
-    let baseline = {
+fn baseline_release_expectations() -> &'static (Vec<record::RecordIdentity>, Vec<(String, String)>)
+{
+    static BASELINE: OnceLock<(Vec<record::RecordIdentity>, Vec<(String, String)>)> =
+        OnceLock::new();
+    BASELINE.get_or_init(|| {
         let fixture = fixture("baseline");
         single_identity_project(&fixture);
         let mut effects = TestEffects::new(&fixture.root);
         effects.artifact_path = Some("dist/app-0.2.5.tgz".to_owned());
         let outcome = run(&fixture, &mut effects, ReleaseAction::Run, None);
         assert!(outcome.succeeded(), "{:?}", outcome.record.errors);
-        outcome
-    };
+        (
+            outcome.record.identities.clone(),
+            artifact_digests(&outcome),
+        )
+    })
+}
 
-    for stop in [
-        ReleaseStage::Validate,
-        ReleaseStage::PreGates,
-        ReleaseStage::Prepare,
-        ReleaseStage::Certify,
-        ReleaseStage::Publish,
-        ReleaseStage::Verify,
-    ] {
-        let fixture = fixture(&format!("checkpoint-{}", stop.label()));
-        single_identity_project(&fixture);
-        let mut effects = TestEffects::new(&fixture.root);
-        effects.artifact_path = Some("dist/app-0.2.5.tgz".to_owned());
+fn assert_checkpoint_resumes_with_the_same_candidate(stop: ReleaseStage) {
+    let (baseline_identities, baseline_digests) = baseline_release_expectations();
+    let fixture = fixture(&format!("checkpoint-{}", stop.label()));
+    single_identity_project(&fixture);
+    let mut effects = TestEffects::new(&fixture.root);
+    effects.artifact_path = Some("dist/app-0.2.5.tgz".to_owned());
 
-        let stopped = run(&fixture, &mut effects, ReleaseAction::Run, Some(stop));
+    let stopped = run(&fixture, &mut effects, ReleaseAction::Run, Some(stop));
+    assert_eq!(
+        stopped.record.status,
+        ReleaseRunStatus::Paused,
+        "stop at {}: {:?}",
+        stop.label(),
+        stopped.record.errors
+    );
+    assert_eq!(stopped.record.stage, stop.label());
+    let prepared_at_stop = stopped.record.candidate_commit.clone();
+    let versions_at_stop = stopped.record.identities.clone();
+    let digests_at_stop = artifact_digests(&stopped);
+
+    let outcome = resume(&fixture, &mut effects);
+    assert!(
+        outcome.succeeded(),
+        "resume after {}: {:?}",
+        stop.label(),
+        outcome.record.errors
+    );
+    assert_eq!(outcome.record.status, ReleaseRunStatus::Complete);
+
+    // The same candidate, versions and artifacts: a resume never
+    // re-derives a version or rebuilds an artifact.
+    if prepared_at_stop.is_some() {
         assert_eq!(
-            stopped.record.status,
-            ReleaseRunStatus::Paused,
-            "stop at {}: {:?}",
-            stop.label(),
-            stopped.record.errors
-        );
-        assert_eq!(stopped.record.stage, stop.label());
-        let prepared_at_stop = stopped.record.candidate_commit.clone();
-        let versions_at_stop = stopped.record.identities.clone();
-        let digests_at_stop = artifact_digests(&stopped);
-
-        let outcome = resume(&fixture, &mut effects);
-        assert!(
-            outcome.succeeded(),
-            "resume after {}: {:?}",
-            stop.label(),
-            outcome.record.errors
-        );
-        assert_eq!(outcome.record.status, ReleaseRunStatus::Complete);
-
-        // The same candidate, versions and artifacts: a resume never
-        // re-derives a version or rebuilds an artifact.
-        if prepared_at_stop.is_some() {
-            assert_eq!(
-                outcome.record.candidate_commit,
-                prepared_at_stop,
-                "candidate changed after resuming from {}",
-                stop.label()
-            );
-        }
-        assert_eq!(
-            outcome.record.identities,
-            versions_at_stop,
-            "versions changed after resuming from {}",
+            outcome.record.candidate_commit,
+            prepared_at_stop,
+            "candidate changed after resuming from {}",
             stop.label()
         );
-        if !digests_at_stop.is_empty() {
-            assert_eq!(
-                artifact_digests(&outcome),
-                digests_at_stop,
-                "artifact digests changed after resuming from {}",
-                stop.label()
-            );
-        }
-        // And the release is equal to the uninterrupted one.
-        assert_eq!(
-            outcome.record.identities,
-            baseline.record.identities,
-            "versions differ from the uninterrupted run after {}",
-            stop.label()
-        );
+    }
+    assert_eq!(
+        outcome.record.identities,
+        versions_at_stop,
+        "versions changed after resuming from {}",
+        stop.label()
+    );
+    if !digests_at_stop.is_empty() {
         assert_eq!(
             artifact_digests(&outcome),
-            artifact_digests(&baseline),
-            "artifact digests differ from the uninterrupted run after {}",
+            digests_at_stop,
+            "artifact digests changed after resuming from {}",
             stop.label()
         );
-        let tags = remote_tags(&fixture);
-        let tag = outcome.record.identities[0].tag.clone().expect("tag");
-        assert_eq!(tags.get(&tag), outcome.record.candidate_commit.as_ref());
     }
+    // And the release is equal to the uninterrupted one.
+    assert_eq!(
+        &outcome.record.identities,
+        baseline_identities,
+        "versions differ from the uninterrupted run after {}",
+        stop.label()
+    );
+    assert_eq!(
+        &artifact_digests(&outcome),
+        baseline_digests,
+        "artifact digests differ from the uninterrupted run after {}",
+        stop.label()
+    );
+    let tags = remote_tags(&fixture);
+    let tag = outcome.record.identities[0].tag.clone().expect("tag");
+    assert_eq!(tags.get(&tag), outcome.record.candidate_commit.as_ref());
+}
+
+#[test]
+fn checkpoint_validate_resumes_with_the_same_candidate() {
+    assert_checkpoint_resumes_with_the_same_candidate(ReleaseStage::Validate);
+}
+
+#[test]
+fn checkpoint_pre_gates_resumes_with_the_same_candidate() {
+    assert_checkpoint_resumes_with_the_same_candidate(ReleaseStage::PreGates);
+}
+
+#[test]
+fn checkpoint_prepare_resumes_with_the_same_candidate() {
+    assert_checkpoint_resumes_with_the_same_candidate(ReleaseStage::Prepare);
+}
+
+#[test]
+fn checkpoint_certify_resumes_with_the_same_candidate() {
+    assert_checkpoint_resumes_with_the_same_candidate(ReleaseStage::Certify);
+}
+
+#[test]
+fn checkpoint_publish_resumes_with_the_same_candidate() {
+    assert_checkpoint_resumes_with_the_same_candidate(ReleaseStage::Publish);
+}
+
+#[test]
+fn checkpoint_verify_resumes_with_the_same_candidate() {
+    assert_checkpoint_resumes_with_the_same_candidate(ReleaseStage::Verify);
 }
 
 #[test]

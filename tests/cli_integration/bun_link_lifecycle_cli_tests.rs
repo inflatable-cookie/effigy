@@ -236,7 +236,7 @@ case "$*" in
       export registration
       (
         echo "$$" > "$home/register-tree-descendant.pid"
-        sleep 2
+        sleep 0.3
         mkdir -p "$(dirname "$registration")"
         ln -sfn "$PWD" "$registration"
         echo wrote > "$home/register-tree-descendant-wrote"
@@ -246,7 +246,7 @@ case "$*" in
     fi
     if [ -f "$home/hold-register" ]; then
       echo "$$" > "$home/register-child.pid"
-      sleep 2
+      sleep 0.3
     fi
     mkdir -p "$(dirname "$registration_root/$package")"
     ln -sfn "$PWD" "$registration_root/$package"
@@ -470,7 +470,7 @@ fn interrupt_stops_an_in_flight_registration_before_it_leaves_residue() {
     );
     // The stopped `bun link` would otherwise create the registration a moment
     // after its owner retired it.
-    std::thread::sleep(Duration::from_millis(2_500));
+    std::thread::sleep(Duration::from_millis(600));
     assert_eq!(
         fs::symlink_metadata(machine.registration())
             .map(|_| ())
@@ -506,9 +506,9 @@ fn interrupt_stops_a_wrapper_and_its_descendant_before_they_can_register() {
         !status.success(),
         "interrupted owner must not report success: {status:?}"
     );
-    // The descendant sleeps two seconds and then registers: nothing of the
+    // The descendant sleeps 0.3 seconds and then registers: nothing of the
     // wrapper's tree may be left to do that.
-    std::thread::sleep(Duration::from_millis(2_500));
+    std::thread::sleep(Duration::from_millis(600));
     assert_eq!(
         fs::symlink_metadata(machine.registration())
             .map(|_| ())

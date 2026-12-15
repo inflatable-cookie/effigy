@@ -3341,7 +3341,7 @@ case "$*" in
           *"--follow"*)
             : > "$EFFIGY_TEST_LOG_FOLLOW_FILE"
             if [ -n "${EFFIGY_TEST_ORPHAN_FILE:-}" ]; then
-              sh -c 'trap "" TERM INT; sleep 3; printf orphaned > "$EFFIGY_TEST_ORPHAN_FILE"' &
+              sh -c 'trap "" TERM INT; sleep 1.5; printf orphaned > "$EFFIGY_TEST_ORPHAN_FILE"' &
             fi
             if [ -n "${EFFIGY_TEST_LOG_SETTLED_FILE:-}" ]; then
               sleep 3600 &
@@ -7135,7 +7135,7 @@ fn cli_container_attached_session_terminates_log_process_group() {
     println!(
         "owned group settlement {receipt}; independent writer acknowledged before/after and reaped"
     );
-    std::thread::sleep(Duration::from_secs(4));
+    std::thread::sleep(Duration::from_secs(2));
     assert!(
         !orphan_file.exists(),
         "expected orphan background process to be terminated"

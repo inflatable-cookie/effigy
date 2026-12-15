@@ -413,7 +413,8 @@ mod tests {
                 "15432:5432",
             ),
         ] {
-            let root = temp_repo("container-shell-prep", "non-primary-service-exec-no-cwd");
+            let root_dir = temp_repo("container-shell-prep", "non-primary-service-exec-no-cwd");
+            let root = root_dir.path();
             fs::write(
                 root.join("effigy.toml"),
                 format!(
@@ -450,7 +451,8 @@ catalog = "{catalog}"
 
     #[test]
     fn primary_service_exec_keeps_primary_working_dir() {
-        let root = temp_repo("container-shell-prep", "primary-service-exec-cwd");
+        let root_dir = temp_repo("container-shell-prep", "primary-service-exec-cwd");
+        let root = root_dir.path();
         fs::write(
             root.join("effigy.toml"),
             r#"
@@ -478,7 +480,8 @@ catalog = "php-fpm"
 
     #[test]
     fn explicit_exec_working_dir_overrides_service_default() {
-        let root = temp_repo("container-shell-prep", "explicit-exec-working-dir");
+        let root_dir = temp_repo("container-shell-prep", "explicit-exec-working-dir");
+        let root = root_dir.path();
         fs::write(
             root.join("docker-compose.yml"),
             "services:\n  app:\n    image: example\n",

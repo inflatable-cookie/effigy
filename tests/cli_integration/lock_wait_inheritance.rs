@@ -20,7 +20,7 @@ const MANIFEST: &str = r#"[tasks.setup]
 run = "echo ready > ready.marker; while [ ! -f release.marker ]; do sleep 0.1; done"
 
 [tasks.outer]
-run = "\"$EFFIGY_TEST_BIN\" setup && touch nested.ok"
+run = "touch outer.started && \"$EFFIGY_TEST_BIN\" setup && touch nested.ok"
 "#;
 
 struct Fixture {
@@ -110,9 +110,12 @@ fn flag_reaches_a_nested_selector_that_waits_on_a_held_lock() {
         .effigy(&["--lock-wait-ms", "600000", "outer"])
         .spawn_owned()
         .expect("outer spawns");
-    // Long enough for the nested call to reach the held gate. Without the
-    // inherited wait it exits 75 here and `outer` finishes.
-    std::thread::sleep(Duration::from_secs(2));
+    wait_until("outer to invoke nested setup", || {
+        fixture.repo.join("outer.started").exists()
+    });
+    // Long enough after `outer.started` for the nested call to reach the held
+    // gate. Without the inherited wait it exits 75 here and `outer` finishes.
+    std::thread::sleep(Duration::from_millis(400));
     assert!(
         outer.try_wait().expect("try_wait").is_none(),
         "the nested call did not wait on the held lock"

@@ -627,8 +627,10 @@ mod tests {
 
     #[test]
     fn inspect_local_file_reports_farmyard_handoff_shape() {
-        let repo = temp_dir("repo");
-        let cwd = temp_dir("cwd");
+        let repo_dir = temp_dir("repo");
+        let cwd_dir = temp_dir("cwd");
+        let repo = repo_dir.path();
+        let cwd = cwd_dir.path();
         let seed = cwd.join("seed.sql");
         fs::write(&seed, "select 1;").expect("write seed");
 
@@ -645,8 +647,10 @@ mod tests {
 
     #[test]
     fn stage_local_file_reports_metadata_and_handoff() {
-        let repo = temp_dir("repo-stage");
-        let cwd = temp_dir("cwd-stage");
+        let repo_dir = temp_dir("repo-stage");
+        let cwd_dir = temp_dir("cwd-stage");
+        let repo = repo_dir.path();
+        let cwd = cwd_dir.path();
         fs::write(cwd.join("seed.sql"), "select 1;").expect("write seed");
 
         let output = run_artifact_stage("seed.sql", &repo, &cwd, true, true).expect("stage");
@@ -665,8 +669,10 @@ mod tests {
 
     #[test]
     fn stage_local_file_text_mentions_handoff_when_requested() {
-        let repo = temp_dir("repo-stage-text");
-        let cwd = temp_dir("cwd-stage-text");
+        let repo_dir = temp_dir("repo-stage-text");
+        let cwd_dir = temp_dir("cwd-stage-text");
+        let repo = repo_dir.path();
+        let cwd = cwd_dir.path();
         fs::write(cwd.join("seed.sql"), "select 1;").expect("write seed");
 
         let output = run_artifact_stage("seed.sql", &repo, &cwd, true, false).expect("stage");
@@ -678,8 +684,10 @@ mod tests {
 
     #[test]
     fn inspect_oci_uses_adapter_and_redacted_descriptor() {
-        let repo = temp_dir("repo-oci-inspect");
-        let cwd = temp_dir("cwd-oci-inspect");
+        let repo_dir = temp_dir("repo-oci-inspect");
+        let cwd_dir = temp_dir("cwd-oci-inspect");
+        let repo = repo_dir.path();
+        let cwd = cwd_dir.path();
         let parsed = ArtifactSourceRef::parse("oci://token:secret@ghcr.io/acowtancy/private:uat")
             .expect("parse");
         let adapter = FakeOciArtifactAdapter;
@@ -696,8 +704,10 @@ mod tests {
 
     #[test]
     fn stage_oci_uses_adapter_pull_files_and_stages_metadata() {
-        let repo = temp_dir("repo-oci-stage");
-        let cwd = temp_dir("cwd-oci-stage");
+        let repo_dir = temp_dir("repo-oci-stage");
+        let cwd_dir = temp_dir("cwd-oci-stage");
+        let repo = repo_dir.path();
+        let cwd = cwd_dir.path();
         let adapter = FakeOciArtifactAdapter;
 
         let report = stage_artifact_report(
@@ -723,8 +733,10 @@ mod tests {
 
     #[test]
     fn capture_local_file_reports_planned_oci_destination() {
-        let repo = temp_dir("repo-capture");
-        let cwd = temp_dir("cwd-capture");
+        let repo_dir = temp_dir("repo-capture");
+        let cwd_dir = temp_dir("cwd-capture");
+        let repo = repo_dir.path();
+        let cwd = cwd_dir.path();
         fs::write(cwd.join("uat.sql.gz"), "select 1;").expect("write source");
 
         let report = capture_artifact_report(ArtifactCaptureRequest {
@@ -756,8 +768,10 @@ mod tests {
 
     #[test]
     fn capture_local_directory_reports_all_staged_payloads() {
-        let repo = temp_dir("repo-capture-dir");
-        let cwd = temp_dir("cwd-capture-dir");
+        let repo_dir = temp_dir("repo-capture-dir");
+        let cwd_dir = temp_dir("cwd-capture-dir");
+        let repo = repo_dir.path();
+        let cwd = cwd_dir.path();
         fs::create_dir_all(cwd.join("media/nested")).expect("create media tree");
         fs::write(cwd.join("media/root.txt"), "root").expect("write root");
         fs::write(cwd.join("media/nested/file.txt"), "nested").expect("write nested");
@@ -799,8 +813,10 @@ mod tests {
 
     #[test]
     fn capture_rejects_digest_pinned_destination() {
-        let repo = temp_dir("repo-capture-digest");
-        let cwd = temp_dir("cwd-capture-digest");
+        let repo_dir = temp_dir("repo-capture-digest");
+        let cwd_dir = temp_dir("cwd-capture-digest");
+        let repo = repo_dir.path();
+        let cwd = cwd_dir.path();
         fs::write(cwd.join("uat.sql.gz"), "select 1;").expect("write source");
 
         let error = capture_artifact_report(ArtifactCaptureRequest {
@@ -820,8 +836,10 @@ mod tests {
 
     #[test]
     fn capture_push_uses_adapter_and_reports_digest() {
-        let repo = temp_dir("repo-capture-push");
-        let cwd = temp_dir("cwd-capture-push");
+        let repo_dir = temp_dir("repo-capture-push");
+        let cwd_dir = temp_dir("cwd-capture-push");
+        let repo = repo_dir.path();
+        let cwd = cwd_dir.path();
         fs::write(cwd.join("uat.sql.gz"), "select 1;").expect("write source");
         let adapter = FakeOciArtifactAdapter;
 
@@ -851,8 +869,10 @@ mod tests {
 
     #[test]
     fn capture_push_surfaces_auth_remediation_from_adapter_failures() {
-        let repo = temp_dir("repo-capture-push-auth-fail");
-        let cwd = temp_dir("cwd-capture-push-auth-fail");
+        let repo_dir = temp_dir("repo-capture-push-auth-fail");
+        let cwd_dir = temp_dir("cwd-capture-push-auth-fail");
+        let repo = repo_dir.path();
+        let cwd = cwd_dir.path();
         fs::write(cwd.join("uat.sql.gz"), "select 1;").expect("write source");
 
         let error = capture_artifact_report_with_adapter(
@@ -951,16 +971,10 @@ mod tests {
         }
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "effigy-artifact-command-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("mkdir temp dir");
-        dir
+    fn temp_dir(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("effigy-artifact-command-{name}-"))
+            .tempdir()
+            .expect("mkdir temp dir")
     }
 }

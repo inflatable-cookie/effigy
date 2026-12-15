@@ -792,7 +792,8 @@ fn container_up_preparation_renders_once_and_runs_no_apply() {
     crate::contract_test_support::assert_waits_for_path_mutator(|boundary| {
         boundary();
         let _environment = crate::contract_test_support::clean_fixture_environment();
-        let root = temp_repo("container-up-one-render", "one-render");
+        let root_dir = temp_repo("container-up-one-render", "one-render");
+        let root = root_dir.path();
         let home = root.join("home");
         let bin = root.join("bin");
         fs::create_dir_all(&home).expect("mkdir home");
@@ -869,7 +870,8 @@ primary_service = "app"
 #[test]
 fn the_creation_load_captures_a_mount_created_during_preparation() {
     let _environment = crate::contract_test_support::clean_fixture_environment();
-    let root = temp_repo("workspace-mount-creation-plan", "direct");
+    let root_dir = temp_repo("workspace-mount-creation-plan", "direct");
+    let root = root_dir.path();
     fs::write(
         root.join("effigy.toml"),
         r#"
@@ -983,7 +985,8 @@ fn annotate_left_running_shared_services_adds_text_and_json() {
 
 #[test]
 fn run_container_reset_rejects_keep_data_with_wipe_data() {
-    let root = temp_repo("container-eject", "reset-conflicting-data-flags");
+    let root_dir = temp_repo("container-eject", "reset-conflicting-data-flags");
+    let root = root_dir.path();
     fs::write(
         root.join("effigy.toml"),
         r#"
