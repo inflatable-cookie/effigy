@@ -176,7 +176,13 @@ pub(crate) fn apply_bundle_defaults_for_version(
         combined_bundle_extend_paths(&input.extend_paths, &bundle_extend_paths);
     let existing_bundle_values = existing_extend_paths
         .iter()
-        .map(|path| (path.clone(), lookup_value_at_path(current, path).is_some()))
+        .map(|path| {
+            let trimmed = path.trim().to_owned();
+            (
+                trimmed.clone(),
+                lookup_value_at_path(current, &trimmed).is_some(),
+            )
+        })
         .collect::<BTreeMap<_, _>>();
     merge_missing_values(current, &defaults.value);
     apply_bundle_extend_paths(
@@ -514,7 +520,7 @@ fn resolve_local_bundle_inputs(
     let declared = descriptor
         .inputs
         .iter()
-        .map(|input| (input.name.as_str(), input))
+        .map(|input| (input.name.trim(), input))
         .collect::<BTreeMap<_, _>>();
     for key in bundle_input_paths(provided) {
         if !declared.contains_key(key.as_str()) {
@@ -529,7 +535,7 @@ fn resolve_local_bundle_inputs(
     let mut resolved = BTreeMap::new();
     let mut inputs = Vec::new();
     for input in &descriptor.inputs {
-        let key = input.name.as_str();
+        let key = input.name.trim();
         let (value, source) = if let Some(value) = bundle_input_value(provided, key) {
             (Some(value.clone()), BundleInputSource::Manifest)
         } else if let Some(value) = bundle_input_value(&user_inputs, key) {
@@ -631,7 +637,7 @@ fn user_bundle_inputs(
     let declared = descriptor
         .inputs
         .iter()
-        .map(|input| (input.name.as_str(), input))
+        .map(|input| (input.name.trim(), input))
         .collect::<BTreeMap<_, _>>();
 
     let mut accepted = BTreeMap::new();
@@ -1287,7 +1293,7 @@ pub(super) fn apply_bundle_extend_paths(
 fn combined_bundle_extend_paths(base: &[String], incoming: &[String]) -> Vec<String> {
     let mut combined = base.to_vec();
     for path in incoming {
-        if !combined.contains(path) {
+        if !combined.iter().any(|seen| seen.trim() == path.trim()) {
             combined.push(path.clone());
         }
     }
@@ -1397,6 +1403,69 @@ mod correctness_tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn extend_paths_dedupe_and_apply_on_their_trimmed_form() {
+        let combined = combined_bundle_extend_paths(
+            &[" tasks.x ".to_owned()],
+            &["tasks.x".to_owned(), " tasks.y ".to_owned()],
+        );
+        assert_eq!(
+            combined,
+            vec![" tasks.x ".to_owned(), " tasks.y ".to_owned()]
+        );
+
+        // `apply_bundle_extend_paths` trims each path before the
+        // existing-values lookup, so a padded extend entry still applies.
+        let current: Value = toml::from_str("[tasks.x]\nvalues = ['mine']\n").unwrap();
+        let defaults: Value = toml::from_str("[tasks.x]\nvalues = ['base']\n").unwrap();
+        let existing = BTreeMap::from([("tasks.x.values".to_owned(), true)]);
+        let mut merged = current.clone();
+        apply_bundle_extend_paths(
+            Path::new("effigy.toml"),
+            &mut merged,
+            &defaults,
+            &[" tasks.x.values ".to_owned()],
+            &existing,
+        )
+        .unwrap();
+        assert_eq!(
+            lookup_value_at_path(&merged, "tasks.x.values"),
+            Some(&toml::Value::Array(vec![
+                toml::Value::String("base".to_owned()),
+                toml::Value::String("mine".to_owned()),
+            ]))
+        );
+    }
+
+    #[test]
+    fn declared_inputs_are_keyed_by_their_trimmed_names() {
+        // A padded declared name resolves under its trimmed key, the same
+        // key the manifest and the user config provide values under.
+        let descriptor: LocalBundleDescriptor = toml::from_str(
+            "[bundle]\nname = 'test'\n[[inputs]]\nname = ' padded '\ntype = 'string'\ndefault = 'fallback'\n",
+        )
+        .unwrap();
+        let provided = BTreeMap::from([("padded".to_owned(), Value::String("mine".to_owned()))]);
+        let source = ResolvedBundleSource {
+            source_type: BundleSourceType::Path,
+            source_path: PathBuf::from("."),
+            local_path: PathBuf::from("."),
+            version_hint: None,
+            stale: false,
+            fallback: None,
+            git_provenance: None,
+        };
+        let resolved =
+            resolve_local_bundle_inputs(Path::new("effigy.toml"), &descriptor, &provided, &source)
+                .unwrap();
+        assert_eq!(
+            resolved.values.get("padded"),
+            Some(&Value::String("mine".to_owned()))
+        );
+        assert_eq!(resolved.inputs.len(), 1);
+        assert_eq!(resolved.inputs[0].name, "padded");
     }
 
     #[test]

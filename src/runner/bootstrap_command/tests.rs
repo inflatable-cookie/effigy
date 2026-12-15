@@ -4,7 +4,7 @@ use super::{
     BootstrapProgressReporter,
 };
 use crate::runner::runtime_session_context::{LeaseRefreshPolicy, PublicWorkspaceCleanupOverride};
-use effigy_bootstrap::BootstrapProgressEvent;
+use effigy_bootstrap::{BootstrapPhase, BootstrapProgressEvent};
 use effigy_cli::BootstrapArgs;
 use effigy_test_support::Fixture;
 use std::path::{Path, PathBuf};
@@ -220,14 +220,14 @@ run = "exit 7"
 
 #[test]
 fn bootstrap_start_context_forces_workspace_cleanup_and_skips_lease_refresh() {
-    let setup = bootstrap_runtime_session_context("bootstrap setup");
+    let setup = bootstrap_runtime_session_context(BootstrapPhase::Setup);
     assert_eq!(setup.lease_refresh_policy, LeaseRefreshPolicy::SkipRefresh);
     assert_eq!(
         setup.public_workspace_cleanup,
         PublicWorkspaceCleanupOverride::Default
     );
 
-    let start = bootstrap_runtime_session_context("bootstrap start");
+    let start = bootstrap_runtime_session_context(BootstrapPhase::Start);
     assert_eq!(start.lease_refresh_policy, LeaseRefreshPolicy::SkipRefresh);
     assert_eq!(
         start.public_workspace_cleanup,
@@ -615,19 +615,25 @@ struct FakeCollisionProbe {
 }
 
 impl super::collision::CollisionProbe for FakeCollisionProbe {
-    fn routes(&mut self) -> Vec<super::collision::RouteEvidence> {
-        self.routes.clone()
+    fn routes(
+        &mut self,
+    ) -> Result<Vec<super::collision::RouteEvidence>, effigy_bootstrap::BootstrapError> {
+        Ok(self.routes.clone())
     }
-    fn running(&mut self) -> bool {
-        self.running
+    fn running(&mut self) -> Result<bool, effigy_bootstrap::BootstrapError> {
+        Ok(self.running)
     }
-    fn containers(&mut self) -> Vec<super::collision::ContainerEvidence> {
+    fn containers(
+        &mut self,
+    ) -> Result<Vec<super::collision::ContainerEvidence>, effigy_bootstrap::BootstrapError> {
         self.container_reads += 1;
-        self.containers.clone()
+        Ok(self.containers.clone())
     }
-    fn volumes(&mut self) -> Vec<super::collision::VolumeEvidence> {
+    fn volumes(
+        &mut self,
+    ) -> Result<Vec<super::collision::VolumeEvidence>, effigy_bootstrap::BootstrapError> {
         self.volume_reads += 1;
-        self.volumes.clone()
+        Ok(self.volumes.clone())
     }
 }
 
@@ -655,6 +661,7 @@ fn probe_fixture_with_scope(
         scope,
         probe,
     )
+    .expect("probe reads succeed")
 }
 
 #[test]

@@ -4,12 +4,17 @@
 //! names when it starts. Pruning keeps every generation a live holder names, so
 //! a refresh by another invocation never removes bytes a running command uses.
 //!
-//! A hold is a symlink in `.effigy/cache/source-holds/` named `<pid>.<n>` whose
-//! target is the held object, relative to `.effigy`. The holder removes its own
-//! links when it exits. A link whose pid is gone is stale and the next prune
-//! removes it. A reused pid only keeps bytes longer, never fewer.
+//! A hold is a symlink in `.effigy/cache/source-holds/` named
+//! `<pid>.<seq>.<n>` whose target is the held object, relative to `.effigy`.
+//! The per-process sequence keeps concurrent holds in one process from
+//! overwriting each other's links. The holder removes its own links when it
+//! exits. A link whose pid is gone is stale and the next prune removes it. A
+//! reused pid only keeps bytes longer, never fewer.
 use super::*;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static HOLD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const HOLDS_DIR: &str = "cache/source-holds";
 /// The lock is read again after the holds are written; a selection that moved
@@ -77,9 +82,10 @@ impl SourceHold {
         let dir = holds_dir(manifest);
         std::fs::create_dir_all(&dir).map_err(|err| io_error(&dir, err))?;
         let pid = std::process::id();
+        let seq = HOLD_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut hold = Self { links: Vec::new() };
         for (index, object) in objects.iter().enumerate() {
-            let link = dir.join(format!("{pid}.{index}"));
+            let link = dir.join(format!("{pid}.{seq}.{index}"));
             // A link left by an earlier process that reused this pid is replaced.
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(Path::new("../..").join(object), &link)
@@ -122,6 +128,41 @@ pub(super) fn held_generations(manifest: &Path) -> BTreeSet<String> {
 
 fn holds_dir(manifest: &Path) -> PathBuf {
     parent(manifest).join(".effigy").join(HOLDS_DIR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_holds_in_one_process_do_not_overwrite_each_other() {
+        let fixture = tempfile::tempdir().expect("fixture directory");
+        let manifest = fixture.path().join("effigy.toml");
+        let objects: BTreeSet<PathBuf> =
+            [PathBuf::from("cache/sources/generation-a/bundle-object")]
+                .into_iter()
+                .collect();
+        let first = SourceHold::write(&manifest, &objects).expect("first hold");
+        let second = SourceHold::write(&manifest, &objects).expect("second hold");
+        assert_eq!(first.links.len(), 1);
+        assert_eq!(second.links.len(), 1);
+        assert_ne!(first.links, second.links, "each hold owns distinct links");
+        for link in first.links.iter().chain(&second.links) {
+            assert!(link.is_symlink(), "{} is a symlink", link.display());
+            let name = link.file_name().expect("link name").to_string_lossy();
+            assert_eq!(
+                name.split('.').count(),
+                3,
+                "hold names carry pid, sequence and index: {name}"
+            );
+        }
+        drop(first);
+        assert!(
+            second.links[0].is_symlink(),
+            "dropping one hold leaves the other's links in place"
+        );
+        assert!(held_generations(&manifest).contains("generation-a"));
+    }
 }
 
 /// Signal 0 probes existence. EPERM still means the process exists.

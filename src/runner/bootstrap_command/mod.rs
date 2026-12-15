@@ -8,7 +8,8 @@ use effigy_bootstrap::{
     plan_bootstrap_request as crate_plan_bootstrap,
     render_bootstrap_plan as crate_render_bootstrap_plan,
     render_bootstrap_result as crate_render_bootstrap_result,
-    resolve_bootstrap_request as crate_resolve_bootstrap, BootstrapError, BootstrapProgressEvent,
+    resolve_bootstrap_request as crate_resolve_bootstrap, BootstrapError, BootstrapPhase,
+    BootstrapProgressEvent,
 };
 use effigy_cli::{BootstrapArgs, Command, GlobalCliOptions, TaskInvocation};
 use effigy_context::EffigyRuntimeContext;
@@ -98,13 +99,8 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
         |repo_root, selector, phase| {
             run_bootstrap_selector(repo_root, selector, phase).map_err(|error| {
                 let mut message = error.to_string();
-                if matches!(phase, "bootstrap setup" | "bootstrap seed") {
-                    let label = if phase == "bootstrap seed" {
-                        "seed"
-                    } else {
-                        "setup"
-                    };
-                    for status in seed_container_status(repo_root, label) {
+                if matches!(phase, BootstrapPhase::Setup | BootstrapPhase::Seed) {
+                    for status in seed_container_status(repo_root, phase) {
                         message.push('\n');
                         message.push_str(&status);
                     }
@@ -135,9 +131,9 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
 
     if !result.start_ran && (!result.seed_ran.is_empty() || !result.setup_ran.is_empty()) {
         let phase = if result.seed_ran.is_empty() {
-            "setup"
+            BootstrapPhase::Setup
         } else {
-            "seed"
+            BootstrapPhase::Seed
         };
         result
             .warnings
@@ -168,7 +164,7 @@ fn scope_label(checkout: &Path, requested: bool) -> Result<String, RunnerError> 
 
 /// Inventory the checkout's declared environments rather than stopping a
 /// stack that may also be in use by another session.
-fn seed_container_status(repo_root: &Path, phase: &str) -> Vec<String> {
+fn seed_container_status(repo_root: &Path, phase: BootstrapPhase) -> Vec<String> {
     use effigy_containers::exec::list_compose_containers_for_policy_including_stopped_with_timeout;
     use std::time::Duration;
 
@@ -222,7 +218,8 @@ fn seed_container_status(repo_root: &Path, phase: &str) -> Vec<String> {
                 Err(error) => format!("inventory unknown: {error}"),
             };
             format!(
-                "bootstrap environment `{name}` after {phase}: {detail}; data contents were not verified"
+                "bootstrap environment `{name}` after {}: {detail}; data contents were not verified",
+                phase.label()
             )
         })
         .collect()
@@ -326,7 +323,7 @@ fn dispatch_bootstrap_entry(repo_root: &Path, selector: &str) -> Result<(), Runn
 pub(in crate::runner) fn run_bootstrap_selector(
     repo_root: &Path,
     selector: &str,
-    phase: &str,
+    phase: BootstrapPhase,
 ) -> Result<(), RunnerError> {
     with_runtime_session_context(bootstrap_runtime_session_context(phase), || {
         dispatch_bootstrap_entry(repo_root, selector).map_err(|err| {
@@ -335,7 +332,7 @@ pub(in crate::runner) fn run_bootstrap_selector(
             // what to run next. A person should not have to guess which of
             // several setup selectors failed or why.
             let text = crate::runner::error::child_failure_text(
-                &format!("{phase} task `{selector}` failed"),
+                &format!("{} task `{selector}` failed", phase.as_str()),
                 &err.human_error(),
                 &format!("run `effigy {selector}` on its own to see it fail"),
             );
@@ -344,14 +341,16 @@ pub(in crate::runner) fn run_bootstrap_selector(
     })
 }
 
-pub(in crate::runner) fn bootstrap_runtime_session_context(phase: &str) -> RuntimeSessionContext {
+pub(in crate::runner) fn bootstrap_runtime_session_context(
+    phase: BootstrapPhase,
+) -> RuntimeSessionContext {
     RuntimeSessionContext {
-        lease_refresh_policy: if phase == "bootstrap seed" {
+        lease_refresh_policy: if phase == BootstrapPhase::Seed {
             LeaseRefreshPolicy::RefreshOnActivation
         } else {
             LeaseRefreshPolicy::SkipRefresh
         },
-        public_workspace_cleanup: if phase == "bootstrap start" {
+        public_workspace_cleanup: if phase == BootstrapPhase::Start {
             PublicWorkspaceCleanupOverride::ForceStopOnExit
         } else {
             PublicWorkspaceCleanupOverride::Default

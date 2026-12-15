@@ -273,10 +273,13 @@ pub(crate) fn inspect_bundle_dir_compatibility(
 
     let defaults_path = super::bundle_defaults_path(bundle_dir, manifest_path, &defaults_rel)?;
     if defaults_path.is_file() {
-        if let Ok(source) = std::fs::read_to_string(&defaults_path) {
-            let defaults_compat = extract_manifest_section_bounds(&defaults_path, &source)?;
-            compat.merge(&defaults_compat, manifest_path)?;
-        }
+        let source =
+            std::fs::read_to_string(&defaults_path).map_err(|error| ManifestError::Read {
+                path: defaults_path.clone(),
+                error,
+            })?;
+        let defaults_compat = extract_manifest_section_bounds(&defaults_path, &source)?;
+        compat.merge(&defaults_compat, manifest_path)?;
     }
 
     Ok(compat)
@@ -341,9 +344,13 @@ fn extract_manifest_section_bounds(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            in_manifest = trimmed == "[manifest]";
-            continue;
+        if trimmed.starts_with('[') {
+            // A trailing comment (`[manifest] # comment`) does not change the
+            // header; anything past the closing bracket is not part of it.
+            if let Some(end) = trimmed.find(']') {
+                in_manifest = &trimmed[..=end] == "[manifest]";
+                continue;
+            }
         }
         if !in_manifest {
             continue;
@@ -351,14 +358,23 @@ fn extract_manifest_section_bounds(
         if let Some((key, value)) = trimmed.split_once('=') {
             let key = key.trim();
             if matches!(key, "minimum_effigy_version" | "maximum_effigy_version") {
-                if let Ok(parsed) = toml::from_str::<toml::Value>(&format!("v = {value}")) {
-                    if let Some(s) = parsed.get("v").and_then(toml::Value::as_str) {
-                        if key == "minimum_effigy_version" {
-                            min_raw = Some(s.to_owned());
-                        } else {
-                            max_raw = Some(s.to_owned());
+                let parsed =
+                    toml::from_str::<toml::Value>(&format!("v = {value}")).map_err(|_| {
+                        ManifestError::Compose {
+                            path: defaults_path.to_path_buf(),
+                            detail: format!("`[manifest].{key}` must be a string"),
                         }
-                    }
+                    })?;
+                let Some(s) = parsed.get("v").and_then(toml::Value::as_str) else {
+                    return Err(ManifestError::Compose {
+                        path: defaults_path.to_path_buf(),
+                        detail: format!("`[manifest].{key}` must be a string"),
+                    });
+                };
+                if key == "minimum_effigy_version" {
+                    min_raw = Some(s.to_owned());
+                } else {
+                    max_raw = Some(s.to_owned());
                 }
             }
         }
@@ -421,6 +437,26 @@ mod tests {
             compat.check_active_version(path, "0.16.0"),
             Err(CompatibilityCheckError::Incompatible(_))
         ));
+    }
+
+    #[test]
+    fn manifest_header_with_trailing_comment_still_bounds_in_fallback_scan() {
+        // The non-TOML line forces the line-scan fallback; the commented
+        // `[manifest]` header must still open the section.
+        let source =
+            "[manifest] # bundle defaults\nminimum_effigy_version = \"0.16.0\"\n<<template>>\n";
+        let compat = extract_manifest_section_bounds(Path::new("effigy.toml"), source).unwrap();
+        assert_eq!(
+            compat.minimum_effigy_version.map(|v| v.to_string()),
+            Some("0.16.0".to_owned())
+        );
+    }
+
+    #[test]
+    fn manifest_fallback_scan_rejects_non_string_bounds() {
+        let source = "[manifest]\nminimum_effigy_version = 0.16\n<<template>>\n";
+        let err = extract_manifest_section_bounds(Path::new("effigy.toml"), source).unwrap_err();
+        assert!(err.to_string().contains("must be a string"), "{err}");
     }
 
     #[test]

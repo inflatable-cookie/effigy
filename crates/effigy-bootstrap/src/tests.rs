@@ -58,6 +58,25 @@ fn resolve_bootstrap_request_refuses_a_branch_without_a_url() {
 }
 
 #[test]
+fn resolve_bootstrap_request_rejects_a_branch_that_looks_like_an_option() {
+    let fixture = tempfile::tempdir().expect("temp dir");
+    for branch in ["--upload-pack=touch-pwned", "-f"] {
+        let error = resolve_bootstrap_request(
+            fixture.path(),
+            Some("git@github.com:acme/app.git"),
+            None,
+            Some(branch),
+            true,
+        )
+        .expect_err("option-like branch");
+        assert!(
+            error.to_string().contains("must not start with `-`"),
+            "{branch}: {error}"
+        );
+    }
+}
+
+#[test]
 fn resolve_bootstrap_request_requires_an_existing_directory_without_a_url() {
     let fixture = tempfile::tempdir().expect("temp dir");
     let error =
