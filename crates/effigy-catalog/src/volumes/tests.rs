@@ -295,6 +295,26 @@ fn parse_volume_usage_bytes_map_reads_multiple_lines() {
 }
 
 #[test]
+fn parse_volume_usage_bytes_map_keeps_spaced_mount_points_intact() {
+    let parsed = parse_volume_usage_bytes_map(
+        "2048\t/var/lib/docker/volumes/my project/_data\n1024  /var/lib/docker/volumes/two words/_data\n512\t/var/lib/docker/volumes/plain/_data\n",
+    );
+    assert_eq!(
+        parsed.get("/var/lib/docker/volumes/my project/_data"),
+        Some(&2_097_152)
+    );
+    assert_eq!(
+        parsed.get("/var/lib/docker/volumes/two words/_data"),
+        Some(&1_048_576)
+    );
+    assert_eq!(
+        parsed.get("/var/lib/docker/volumes/plain/_data"),
+        Some(&524_288)
+    );
+    assert_eq!(parsed.len(), 3, "spaced paths must not truncate or split");
+}
+
+#[test]
 fn merge_runtime_volume_metadata_updates_matching_entries_only() {
     let merged = merge_runtime_volume_metadata(
         &test_volumes(),

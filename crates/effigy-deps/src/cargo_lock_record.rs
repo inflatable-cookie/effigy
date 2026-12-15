@@ -95,16 +95,13 @@ impl CargoLockBaselineStore {
         if record.schema != CARGO_LOCK_BASELINES_SCHEMA
             || record.schema_version != CARGO_LOCK_BASELINES_SCHEMA_VERSION
         {
-            return Err(DepsError::invalid(
-                &self.path,
-                format!(
-                    "unsupported Cargo lockfile baseline record schema `{}` version {}; expected `{}` version {}",
-                    record.schema,
-                    record.schema_version,
-                    CARGO_LOCK_BASELINES_SCHEMA,
-                    CARGO_LOCK_BASELINES_SCHEMA_VERSION
-                ),
-            ));
+            return Err(DepsError::UnsupportedSchema {
+                path: self.path.clone(),
+                expected_schema: CARGO_LOCK_BASELINES_SCHEMA,
+                expected_version: CARGO_LOCK_BASELINES_SCHEMA_VERSION,
+                actual_schema: record.schema.clone(),
+                actual_version: record.schema_version,
+            });
         }
         record.normalize();
         Ok(record)
@@ -205,7 +202,9 @@ fn repo_relative_to_git_root(
         .map(|relative| relative.display().to_string()))
 }
 
-fn canonicalize_lossy(path: &Path) -> PathBuf {
+/// Canonicalize `path`, resolving symlinks in the longest existing prefix
+/// when the full path does not exist yet. Falls back to the path unchanged.
+pub(crate) fn canonicalize_lossy(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
@@ -263,6 +262,33 @@ mod tests {
                 Err(other) => panic!("unexpected stub error: {other}"),
             }
         }
+    }
+
+    #[test]
+    fn schema_mismatch_is_an_unsupported_schema_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cargo-lock-baselines.json");
+        std::fs::write(
+            &path,
+            r#"{"schema":"effigy.other.v9","schema_version":9,"entries":[]}"#,
+        )
+        .expect("write mismatched record");
+
+        let error = CargoLockBaselineStore::at(&path)
+            .read()
+            .expect_err("schema mismatch must fail");
+        assert!(
+            matches!(
+                error,
+                DepsError::UnsupportedSchema {
+                    expected_schema: CARGO_LOCK_BASELINES_SCHEMA,
+                    expected_version: CARGO_LOCK_BASELINES_SCHEMA_VERSION,
+                    actual_version: 9,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
     }
 
     #[test]

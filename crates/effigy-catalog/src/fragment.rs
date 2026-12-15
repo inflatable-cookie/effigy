@@ -304,7 +304,9 @@ impl CatalogResolver {
     fn resolve_project(&self, service: &str) -> Result<Option<CatalogFragment>, CatalogError> {
         if let Some(ref dir) = self.project_local {
             let fragment_dir = dir.join(service);
-            if fragment_dir.is_dir() {
+            // A directory without `service.toml` is not a fragment (stray
+            // dirs like `docs/`): it must not shadow a lower layer.
+            if fragment_dir.join("service.toml").is_file() {
                 return self
                     .load_from_dir(
                         service,
@@ -323,7 +325,7 @@ impl CatalogResolver {
         service: &str,
     ) -> Result<Option<CatalogFragment>, CatalogError> {
         let fragment_dir = source.root.join(service);
-        if !fragment_dir.is_dir() {
+        if !fragment_dir.join("service.toml").is_file() {
             return Ok(None);
         }
         self.load_from_dir(service, &fragment_dir, source.source(fragment_dir.clone()))
@@ -390,6 +392,11 @@ impl CatalogResolver {
         compose_template: &str,
         source: FragmentSource,
     ) -> Result<CatalogFragment, CatalogError> {
+        FragmentRequirements::parse(service_toml, name)?.check(
+            name,
+            source.handle(),
+            &current_effigy_version(),
+        )?;
         Ok(CatalogFragment {
             name: name.to_string(),
             schema: ServiceSchema::parse(service_toml, name)?,
@@ -431,13 +438,18 @@ impl CatalogResolver {
             }
         })?;
 
-        // Dockerfile (optional)
+        // Dockerfile (optional, but an unreadable or non-UTF-8 one is an
+        // error: silently dropping it would render a different service).
         let dockerfile_path = dir.join("Dockerfile");
-        let dockerfile = std::fs::read_to_string(&dockerfile_path).ok();
+        let dockerfile = match std::fs::read_to_string(&dockerfile_path) {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(CatalogError::Io(error)),
+        };
 
         // Config variants (optional)
         let (config_variants, config_variant_filenames) =
-            Self::load_config_variants_from_dir(&dir.join("configs"));
+            Self::load_config_variants_from_dir(&dir.join("configs"))?;
         let param_variants = Self::load_param_variants_from_dir(&dir.join("variants"), name)?;
 
         Ok(CatalogFragment {
@@ -486,9 +498,19 @@ impl CatalogResolver {
             })?
             .to_string();
 
-        // Dockerfile (optional)
-        let dockerfile = BundledCatalog::get(&dockerfile_key)
-            .and_then(|d| std::str::from_utf8(d.data.as_ref()).ok().map(String::from));
+        // Dockerfile (optional, but a non-UTF-8 one is an error rather than
+        // a silently dropped Dockerfile).
+        let dockerfile = match BundledCatalog::get(&dockerfile_key) {
+            Some(data) => Some(
+                std::str::from_utf8(data.data.as_ref())
+                    .map_err(|_| CatalogError::TemplateRenderError {
+                        name: name.to_string(),
+                        reason: "invalid UTF-8 in Dockerfile".to_string(),
+                    })?
+                    .to_string(),
+            ),
+            None => None,
+        };
 
         // Config variants (optional) — scan embedded assets for configs/<name>/*
         let config_prefix = format!("{name}/configs/");
@@ -501,9 +523,12 @@ impl CatalogResolver {
             let Some(data) = BundledCatalog::get(&path) else {
                 continue;
             };
-            let Ok(content) = std::str::from_utf8(data.data.as_ref()) else {
-                continue;
-            };
+            let content = std::str::from_utf8(data.data.as_ref()).map_err(|_| {
+                CatalogError::InvalidServiceToml {
+                    name: name.to_string(),
+                    reason: format!("invalid UTF-8 in config variant `{filename}`"),
+                }
+            })?;
             let key = config_variant_key(filename).to_string();
             config_variant_filenames.insert(key.clone(), filename.to_string());
             config_variants.insert(key, content.to_string());
@@ -514,7 +539,14 @@ impl CatalogResolver {
             let Some(filename) = path.strip_prefix(&variants_prefix) else {
                 continue;
             };
-            let stem = filename.strip_suffix(".toml").unwrap_or(filename);
+            // Only `.toml` presets are variants; anything else under
+            // `variants/` (README, .DS_Store, …) is ignored.
+            let Some(stem) = filename
+                .strip_suffix(".toml")
+                .filter(|stem| !stem.is_empty())
+            else {
+                continue;
+            };
             let Some(data) = BundledCatalog::get(&path) else {
                 continue;
             };
@@ -540,27 +572,34 @@ impl CatalogResolver {
         })
     }
 
-    /// Load config variants from a `configs/` directory.
+    /// Load config variants from a `configs/` directory. A missing
+    /// directory is simply no variants; a present-but-unreadable or
+    /// non-UTF-8 variant file is an error, never a silently dropped variant.
     fn load_config_variants_from_dir(
         configs_dir: &Path,
-    ) -> (HashMap<String, String>, HashMap<String, String>) {
+    ) -> Result<(HashMap<String, String>, HashMap<String, String>), CatalogError> {
         let mut variants = HashMap::new();
         let mut filenames = HashMap::new();
-        if let Ok(entries) = std::fs::read_dir(configs_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Some(filename) = path.file_name().and_then(|s| s.to_str()) {
-                        let key = config_variant_key(filename).to_string();
-                        if let Ok(content) = std::fs::read_to_string(&path) {
-                            filenames.insert(key.clone(), filename.to_string());
-                            variants.insert(key, content);
-                        }
-                    }
+        let entries = match std::fs::read_dir(configs_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((variants, filenames));
+            }
+            Err(error) => return Err(CatalogError::Io(error)),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(filename) = path.file_name().and_then(|s| s.to_str()) {
+                    let key = config_variant_key(filename).to_string();
+                    let content = std::fs::read_to_string(&path)?;
+                    filenames.insert(key.clone(), filename.to_string());
+                    variants.insert(key, content);
                 }
             }
         }
-        (variants, filenames)
+        Ok((variants, filenames))
     }
 
     fn load_param_variants_from_dir(
@@ -572,6 +611,11 @@ impl CatalogResolver {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if !path.is_file() {
+                    continue;
+                }
+                // Only `.toml` presets are variants; anything else under
+                // `variants/` (README.md, .DS_Store, …) is ignored.
+                if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
                     continue;
                 }
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -742,7 +786,9 @@ fn is_fragment_segment(name: &str) -> bool {
         )
 }
 
-/// First-level directories of a source, sorted by name.
+/// First-level directories of a source that hold a `service.toml`, sorted
+/// by name. Stray directories (`docs/`, `scripts/`, …) are not fragments,
+/// matching the embedded baseline, which lists only `<name>/service.toml`.
 fn fragment_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut dirs = std::fs::read_dir(dir)
         .into_iter()
@@ -750,7 +796,7 @@ fn fragment_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if !path.is_dir() {
+            if !path.join("service.toml").is_file() {
                 return None;
             }
             let name = path.file_name()?.to_str()?.to_owned();
@@ -793,8 +839,25 @@ fn bundled_fragment_name_from_asset_path(path: &str) -> Option<&str> {
 mod tests {
     use super::{
         bundled_fragment_name_from_asset_path, config_variant_filename, config_variant_key,
-        validate_source_handle, CatalogResolver,
+        fragment_dirs, validate_source_handle, CatalogResolver, FragmentSource,
     };
+    use crate::error::CatalogError;
+    use std::path::Path;
+
+    const MINIMAL_SERVICE_TOML: &str = "[service]\nname = \"svc\"\n";
+
+    fn write_fragment(root: &Path, name: &str) -> std::path::PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("fragment dir");
+        std::fs::write(
+            dir.join("service.toml"),
+            MINIMAL_SERVICE_TOML.replace("svc", name),
+        )
+        .expect("service.toml");
+        std::fs::write(dir.join("compose.fragment.yml"), "services: {}\n")
+            .expect("compose fragment");
+        dir
+    }
 
     #[test]
     fn non_fragment_asset_paths_are_rejected() {
@@ -924,6 +987,120 @@ mod tests {
             Some("conf-body"),
             "exact match from my.conf must take precedence over stem aliases"
         );
+    }
+
+    #[test]
+    fn stray_directories_without_service_toml_are_not_fragments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for stray in ["docs", "scripts"] {
+            std::fs::create_dir_all(root.join(stray)).expect("stray dir");
+        }
+        write_fragment(root, "real");
+
+        let names: Vec<_> = fragment_dirs(root)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["real"], "only dirs holding service.toml list");
+
+        let resolver = CatalogResolver::new(Some(root.to_path_buf()));
+        let listed: Vec<_> = resolver
+            .list()
+            .into_iter()
+            .map(|info| info.name)
+            .collect::<Vec<_>>();
+        assert!(!listed.contains(&"docs".to_owned()), "{listed:?}");
+        assert!(!listed.contains(&"scripts".to_owned()), "{listed:?}");
+        assert!(listed.contains(&"real".to_owned()), "{listed:?}");
+    }
+
+    #[test]
+    fn stray_project_directory_does_not_shadow_the_baseline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A manifest-less `postgres/` directory in the project catalog is
+        // not a fragment, so resolution falls through to the baseline
+        // instead of failing on the missing service.toml.
+        std::fs::create_dir_all(dir.path().join("postgres")).expect("stray dir");
+
+        let resolver = CatalogResolver::new(Some(dir.path().to_path_buf()));
+        let fragment = resolver.resolve("postgres").expect("baseline postgres");
+        assert!(
+            matches!(fragment.source, FragmentSource::Baseline),
+            "{:?}",
+            fragment.source
+        );
+    }
+
+    #[test]
+    fn non_toml_files_in_variants_are_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fragment_dir = write_fragment(dir.path(), "svc");
+        let variants = fragment_dir.join("variants");
+        std::fs::create_dir_all(&variants).expect("variants dir");
+        std::fs::write(variants.join("good.toml"), "key = \"value\"\n").expect("preset");
+        // Each of these would fail a TOML parse if it were read as a preset.
+        std::fs::write(variants.join("README.md"), "# not {{ toml\n").expect("readme");
+        std::fs::write(variants.join(".DS_Store"), [0xff, 0xfe]).expect("ds store");
+        std::fs::write(variants.join("notes.txt"), "not = [toml\n").expect("notes");
+
+        let resolver = CatalogResolver::new(Some(dir.path().to_path_buf()));
+        let fragment = resolver.resolve("project/svc").expect("project svc");
+        assert_eq!(
+            fragment.param_variants.keys().collect::<Vec<_>>(),
+            ["good"],
+            "only .toml presets load"
+        );
+    }
+
+    #[test]
+    fn unreadable_dockerfile_and_config_variant_are_errors_not_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let with_dockerfile = write_fragment(dir.path(), "svc-a");
+        std::fs::write(with_dockerfile.join("Dockerfile"), [0xff, 0xfe])
+            .expect("invalid utf-8 dockerfile");
+        let with_config = write_fragment(dir.path(), "svc-b");
+        let configs = with_config.join("configs");
+        std::fs::create_dir_all(&configs).expect("configs dir");
+        std::fs::write(configs.join("default.conf"), [0xff, 0xfe])
+            .expect("invalid utf-8 config variant");
+
+        let resolver = CatalogResolver::new(Some(dir.path().to_path_buf()));
+        let dockerfile_error = resolver.resolve("project/svc-a").unwrap_err();
+        assert!(
+            matches!(dockerfile_error, CatalogError::Io(_)),
+            "{dockerfile_error:?}"
+        );
+        let config_error = resolver.resolve("project/svc-b").unwrap_err();
+        assert!(
+            matches!(config_error, CatalogError::Io(_)),
+            "{config_error:?}"
+        );
+    }
+
+    #[test]
+    fn fragment_from_sources_enforces_requirements() {
+        let unmet = "[service]\nname = \"svc\"\n\n[requires]\neffigy = \">=999\"\nschema = 2\n";
+        let error = CatalogResolver::fragment_from_sources(
+            "svc",
+            unmet,
+            "services: {}\n",
+            FragmentSource::Baseline,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, CatalogError::UnsupportedFragment { .. }),
+            "{error:?}"
+        );
+
+        let met = "[service]\nname = \"svc\"\n\n[requires]\neffigy = \">=0.1\"\nschema = 1\ncapabilities = [\"loopback-alias\"]\n";
+        assert!(CatalogResolver::fragment_from_sources(
+            "svc",
+            met,
+            "services: {}\n",
+            FragmentSource::Baseline,
+        )
+        .is_ok());
     }
 
     #[test]

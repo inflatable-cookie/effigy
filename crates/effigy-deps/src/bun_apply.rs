@@ -746,7 +746,11 @@ fn apply_bun_link_plan_inner(
             verification,
             peer_diagnostics,
             rollback,
-            registration_retirement: BunRegistrationRetirement::default(),
+            // Preserve the retirement that ran inside the transaction —
+            // including its failures — when the commit fails: the rollback
+            // already restored registrations, and the report must still
+            // show what retirement attempted and where it failed.
+            registration_retirement,
             errors,
         });
     }

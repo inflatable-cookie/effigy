@@ -529,14 +529,22 @@ pub(crate) fn git_head_file(
         cwd: repo_root.to_path_buf(),
     })?;
     let git_root = PathBuf::from(toplevel.stdout.trim());
-    let relative = path.strip_prefix(&git_root).map_err(|_| {
-        DepsError::invalid(path, "tracked Cargo.lock is outside the Git repository")
-    })?;
+    // Canonicalize both sides, as `head_blob` does: on macOS the toplevel
+    // and the consumer path can differ only by a symlink (`/var` vs
+    // `/private/var`), and a lexical `strip_prefix` would then refuse a
+    // lockfile that is inside the repository.
+    let canonical_git_root = crate::cargo_lock_record::canonicalize_lossy(&git_root);
+    let canonical_path = crate::cargo_lock_record::canonicalize_lossy(path);
+    let relative = canonical_path
+        .strip_prefix(&canonical_git_root)
+        .map_err(|_| {
+            DepsError::invalid(path, "tracked Cargo.lock is outside the Git repository")
+        })?;
     process
         .run(&ProcessRequest {
             program: "git".to_owned(),
             args: vec!["show".to_owned(), format!("HEAD:{}", relative.display())],
-            cwd: git_root,
+            cwd: canonical_git_root,
         })
         .map(|output| output.stdout)
 }
@@ -728,8 +736,22 @@ fn restore_recorded_lockfile_baselines(
             retained.push(entry);
             continue;
         }
-        let current = fs::read_to_string(&entry.lockfile)
-            .map_err(|error| DepsError::io("read Cargo lockfile", &entry.lockfile, error))?;
+        // A lockfile deleted from disk must not abort the whole unlink:
+        // report it, keep its record for review, and process the rest.
+        let current = match fs::read_to_string(&entry.lockfile) {
+            Ok(current) => current,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                errors.push(format!(
+                    "recorded Cargo lockfile `{}` is missing on disk; its baseline record is kept for review",
+                    entry.lockfile.display()
+                ));
+                retained.push(entry);
+                continue;
+            }
+            Err(error) => {
+                return Err(DepsError::io("read Cargo lockfile", &entry.lockfile, error));
+            }
+        };
         let head = head_blob(repo_root, &entry.lockfile, process)?;
         if head.as_deref() != Some(entry.blob.as_str()) {
             // The commit moved since the link, so the record no longer names
@@ -1057,6 +1079,127 @@ version = "0.1.0"
         assert_eq!(
             classify_lockfile(path, baseline, current, &["signal-core".to_owned()]).unwrap(),
             CargoLockfileState::UnexpectedDrift
+        );
+    }
+
+    use crate::cargo_lock_record::{CargoLockBaseline, CargoLockBaselines};
+    use crate::{DependencyLinkKey, DependencyLinkPlan, PackageManager, PlanAction, ProcessOutput};
+
+    struct GitShowProcess {
+        toplevel: String,
+        show_args: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl ReadOnlyProcess for GitShowProcess {
+        fn run(&self, request: &ProcessRequest) -> Result<ProcessOutput, DepsError> {
+            if request.args.iter().any(|arg| arg == "--show-toplevel") {
+                return Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: format!("{}\n", self.toplevel),
+                    stderr: String::new(),
+                });
+            }
+            self.show_args
+                .borrow_mut()
+                .extend(request.args.iter().cloned());
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: "lock-contents\n".to_owned(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_head_file_resolves_symlinked_git_roots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_repo = dir.path().join("real-repo");
+        let link_repo = dir.path().join("link-repo");
+        fs::create_dir_all(&real_repo).expect("create real repo");
+        std::os::unix::fs::symlink(&real_repo, &link_repo).expect("create symlink");
+        let lockfile = real_repo.join("Cargo.lock");
+        fs::write(&lockfile, "").expect("touch lockfile");
+
+        // Git reports the symlinked toplevel; the lockfile path is real.
+        let process = GitShowProcess {
+            toplevel: link_repo.display().to_string(),
+            show_args: std::cell::RefCell::new(Vec::new()),
+        };
+        let contents = git_head_file(&link_repo, &lockfile, &process)
+            .expect("symlinked root must not refuse an in-repo lockfile");
+        assert_eq!(contents, "lock-contents\n");
+        assert!(
+            process
+                .show_args
+                .borrow()
+                .iter()
+                .any(|arg| arg == "HEAD:Cargo.lock"),
+            "{:?}",
+            process.show_args.borrow()
+        );
+
+        // And the mirror image: real toplevel, symlinked lockfile path.
+        let process = GitShowProcess {
+            toplevel: real_repo.display().to_string(),
+            show_args: std::cell::RefCell::new(Vec::new()),
+        };
+        let contents = git_head_file(&real_repo, &link_repo.join("Cargo.lock"), &process)
+            .expect("real root must accept a symlinked lockfile path");
+        assert_eq!(contents, "lock-contents\n");
+    }
+
+    #[test]
+    fn a_missing_recorded_lockfile_does_not_abort_restore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = fs::canonicalize(dir.path()).expect("canonical repo");
+        let lockfile = repo.join("Cargo.lock");
+        // Deliberately not created on disk.
+        let store = CargoLockBaselineStore::for_checkout(&repo);
+        if let Some(parent) = store.path().parent() {
+            fs::create_dir_all(parent).expect("state dir");
+        }
+        let mut record = CargoLockBaselines::empty();
+        record.entries.push(CargoLockBaseline {
+            lockfile: lockfile.clone(),
+            blob: "abc123".to_owned(),
+        });
+        store.save(&record).expect("save baseline record");
+
+        let plan = CargoDependencyPlan {
+            desired: None,
+            operation: DependencyLinkPlan {
+                action: PlanAction::Unlink,
+                dry_run: false,
+                key: DependencyLinkKey {
+                    manager: PackageManager::Cargo,
+                    consumer_repo: repo.clone(),
+                    library_path: repo.clone(),
+                },
+                changes: Vec::new(),
+                warnings: Vec::new(),
+            },
+            expected_resolutions: Vec::new(),
+            version_transitions: Vec::new(),
+            affected_lockfiles: vec![lockfile],
+            lockfile_guard_packages: Vec::new(),
+            remaining_linked_packages: Vec::new(),
+            remove_empty_directories: Vec::new(),
+        };
+        let process = GitShowProcess {
+            toplevel: repo.display().to_string(),
+            show_args: std::cell::RefCell::new(Vec::new()),
+        };
+
+        let (restored, errors) = restore_recorded_lockfile_baselines(&plan, &process)
+            .expect("a missing lockfile is reported, not fatal to the restore");
+        assert!(restored.is_empty(), "{restored:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("missing on disk"), "{errors:?}");
+        assert_eq!(
+            store.read().expect("record survives").entries.len(),
+            1,
+            "the baseline record is kept for review"
         );
     }
 }

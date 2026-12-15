@@ -1191,7 +1191,10 @@ fn an_index_commit_failure_restores_a_pre_existing_registration() {
     fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o755)).unwrap();
 
     assert_eq!(report.outcome, BunLinkOutcome::ApplyFailed);
-    assert!(report.registration_retirement.is_empty());
+    // The retirement that ran inside the transaction is preserved in the
+    // report even though the failed commit rolled it back: the rollback
+    // restored the registration, and the report still shows retirement ran.
+    assert_eq!(report.registration_retirement.unregistered, ["underlay"]);
     // Nothing committed: the claim the index still holds has its registration.
     assert_eq!(
         fs::read(BunRegistrationIndexStore::for_home(&fixture.home).path()).unwrap(),
@@ -1215,5 +1218,49 @@ fn an_index_commit_failure_restores_a_pre_existing_registration() {
         report.rollback.failures.is_empty(),
         "{:?}",
         report.rollback.failures
+    );
+}
+
+#[test]
+fn an_index_commit_failure_preserves_retirement_failures() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = fixture(&[
+        ("underlay", DependencyDepth::Direct),
+        ("other-pkg", DependencyDepth::Direct),
+    ]);
+    let process = FixtureProcess::new(&fixture.home);
+    // Claimed state for both packages, so this attempt only has to retire
+    // inside its transaction and commit: `other-pkg` retires cleanly (which
+    // changes the planned index and forces the commit), while `underlay`'s
+    // unregister fails and must survive in the report.
+    link(&fixture, &process);
+    let planned = plan(&fixture, false);
+    let index_dir = fixture.home.join(".effigy/deps");
+    fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let failing = FixtureProcess::failing(&fixture.home, "underlay");
+
+    let report = super::apply_bun_link_plan_owned(
+        planned,
+        &fixture.home,
+        &failing,
+        &FsBunPlanObserver,
+        None,
+    )
+    .unwrap();
+    fs::set_permissions(&index_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(report.outcome, BunLinkOutcome::ApplyFailed);
+    assert_eq!(report.registration_retirement.unregistered, ["other-pkg"]);
+    assert_eq!(
+        report.registration_retirement.failures.len(),
+        1,
+        "{:?}",
+        report.registration_retirement
+    );
+    assert!(
+        report.registration_retirement.failures[0].contains("underlay"),
+        "{:?}",
+        report.registration_retirement.failures
     );
 }
