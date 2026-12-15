@@ -1330,10 +1330,11 @@ fn apply_bundle_extend_path(
     {
         let mut combined = Value::Table(current_table.clone());
         let step_candidate = step_candidate_at_path(path);
+        let depth = path.split('.').count();
         merge_missing_table(
             &mut combined,
             &Value::Table(default_table.clone()),
-            0,
+            depth,
             step_candidate,
         );
         *current_value = combined;
@@ -1483,6 +1484,28 @@ mod correctness_tests {
             lookup_value_at_path(&deploy, "deploy.model.services.build.rhai"),
             None
         );
+
+        // Starting at `tasks` must preserve the full root depth so a child
+        // task also named `tasks` remains a step candidate.
+        let mut nested_tasks: Value =
+            toml::from_str("[tasks.tasks]\ntask = 'custom-generator'\n").unwrap();
+        let nested_task_defaults: Value =
+            toml::from_str("[tasks.tasks]\nrhai = 'default-generator'\n").unwrap();
+        apply_bundle_extend_path(
+            Path::new("effigy.toml"),
+            &mut nested_tasks,
+            &nested_task_defaults,
+            "tasks",
+        )
+        .unwrap();
+        assert_eq!(
+            lookup_value_at_path(&nested_tasks, "tasks.tasks.task"),
+            Some(&Value::String("custom-generator".to_owned()))
+        );
+        assert_eq!(
+            lookup_value_at_path(&nested_tasks, "tasks.tasks.rhai"),
+            None
+        );
     }
 
     #[test]
@@ -1512,7 +1535,7 @@ mod correctness_tests {
                 Ok(_) => panic!("expected missing bundle directory error"),
             };
             let ManifestError::Compose { detail, .. } = error else {
-                panic!("expected compose error, got {error:?}");
+                panic!("expected compose error");
             };
             assert!(
                 detail.contains(&format!("source type = \"{label}\"")),
