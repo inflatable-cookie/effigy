@@ -1384,7 +1384,7 @@ mod tests {
         // A writer that survives cancellation would create this marker, then
         // close its pipes. No guessed PID is used for cleanup or the assertion.
         let script = format!(
-            "(/bin/sleep 2; printf survived > '{}') & exit 0",
+            "(/bin/sleep 0.6; printf survived > '{}') & exit 0",
             marker.display()
         );
         let (_script_owner, program, args) = test_command(&script);
@@ -1399,7 +1399,7 @@ mod tests {
         )
         .expect_err("inherited pipe must expire");
         assert!(matches!(error.failure, BoundedCaptureFailure::Deadline));
-        thread::sleep(Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(600));
         assert!(!marker.exists(), "writer survived owned group cancellation");
     }
 
@@ -1963,7 +1963,7 @@ mod capture_deadline_tests {
         let temp = tempfile::tempdir().expect("owned legacy drain fixture");
         let marker = temp.path().join("writer-survived");
         let script = format!(
-            "(/bin/sleep 2; printf survived > '{}') & exit 0",
+            "(/bin/sleep 0.6; printf survived > '{}') & exit 0",
             marker.display()
         );
         let started = Instant::now();
@@ -1977,7 +1977,7 @@ mod capture_deadline_tests {
         .expect_err("deadline covers final drain after leader exit");
         assert_command_deadline_refusal(error, "/bin/sh");
         assert!(started.elapsed() < Duration::from_secs(2));
-        thread::sleep(Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(600));
         assert!(!marker.exists(), "legacy writer survived cancellation");
     }
 }

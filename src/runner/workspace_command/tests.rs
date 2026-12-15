@@ -32,19 +32,13 @@ use crate::runner::workspace_command::permission_prep::{
     plan_workspace_permission_prep, WorkspacePermissionMode,
 };
 use crate::runner::workspace_command::session::classify_workspace_session_ownership;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-fn temp_repo(manifest: &str) -> std::path::PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
-        "effigy-workspace-system-tests-{}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos(),
-        COUNTER.fetch_add(1, Ordering::Relaxed),
-    ));
+fn temp_repo(manifest: &str) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("effigy-workspace-system-tests-")
+        .tempdir()
+        .expect("mkdir repo");
+    let root = dir.path();
     std::fs::create_dir_all(root.join("infra/dev")).expect("mkdir repo");
     std::fs::write(root.join("effigy.toml"), manifest).expect("write manifest");
     std::fs::write(
@@ -55,8 +49,8 @@ fn temp_repo(manifest: &str) -> std::path::PathBuf {
     // A manifest that still declares the retired `compose_file` gets the same
     // migration a consumer runs once; a manifest without `[containers]` is
     // left alone.
-    crate::runner::test_support::migrate_declared_compose_files(&root);
-    root
+    crate::runner::test_support::migrate_declared_compose_files(root);
+    dir
 }
 
 #[test]
@@ -114,7 +108,7 @@ fn test_policy() -> effigy_containers::EffectiveContainerPolicy {
 
 #[test]
 fn resolve_public_workspace_container_uses_implied_default_workspace() {
-    let root = temp_repo(
+    let root_dir = temp_repo(
         r#"
 [catalog]
 alias = "probe"
@@ -130,7 +124,7 @@ primary_service = "workspace"
 "#,
     );
 
-    let container = resolve_public_workspace_container(&root, None, None, "workspace")
+    let container = resolve_public_workspace_container(root_dir.path(), None, None, "workspace")
         .expect("resolve workspace container");
 
     assert_eq!(container.as_deref(), Some("app"));
@@ -138,7 +132,7 @@ primary_service = "workspace"
 
 #[test]
 fn resolve_public_workspace_container_rejects_inline_workspace_binding() {
-    let root = temp_repo(
+    let root_dir = temp_repo(
         r#"
 [catalog]
 alias = "probe"
@@ -154,7 +148,7 @@ container = { image = "node:22", mount = "./:/workspace" }
 "#,
     );
 
-    let error = resolve_public_workspace_container(&root, None, None, "workspace")
+    let error = resolve_public_workspace_container(root_dir.path(), None, None, "workspace")
         .expect_err("inline workspace container should be rejected");
 
     assert_eq!(
@@ -292,23 +286,16 @@ fn workspace_artifact_source_accepts_download_aliases() {
 
 #[test]
 fn workspace_artifact_source_download_uses_cached_release_artifact() {
-    let temp_home = std::env::temp_dir().join(format!(
-        "effigy-workspace-artifact-source-home-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&temp_home).expect("mkdir temp home");
-    let _home = EnvGuard::set_many(&[("HOME", Some(temp_home.display().to_string()))]);
+    let temp_home = tempfile::Builder::new()
+        .prefix("effigy-workspace-artifact-source-home-")
+        .tempdir()
+        .expect("mkdir temp home");
+    let _home = EnvGuard::set_many(&[("HOME", Some(temp_home.path().display().to_string()))]);
 
-    let root = std::env::temp_dir().join(format!(
-        "effigy-workspace-artifact-source-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
+    let root = tempfile::Builder::new()
+        .prefix("effigy-workspace-artifact-source-")
+        .tempdir()
+        .expect("mkdir root");
     let cache_path =
         linux_workspace_effigy_cache_path(LinuxWorkspaceTarget::X86_64Gnu).expect("cache path");
     std::fs::create_dir_all(cache_path.parent().expect("cache parent"))
@@ -339,7 +326,7 @@ fn workspace_artifact_source_download_uses_cached_release_artifact() {
         Some("download".to_owned()),
     )]);
     let host = ArtifactHost {
-        binary: root.join("bin").join("effigy"),
+        binary: root.path().join("bin").join("effigy"),
         source: LinuxWorkspaceArtifactSource::Download,
         guest_override: None,
     };
@@ -365,15 +352,11 @@ fn workspace_artifact_source_download_uses_cached_release_artifact() {
 
 #[test]
 fn workspace_linux_cache_path_is_versioned() {
-    let temp_home = std::env::temp_dir().join(format!(
-        "effigy-workspace-cache-home-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&temp_home).expect("mkdir temp home");
-    let _home = EnvGuard::set_many(&[("HOME", Some(temp_home.display().to_string()))]);
+    let temp_home = tempfile::Builder::new()
+        .prefix("effigy-workspace-cache-home-")
+        .tempdir()
+        .expect("mkdir temp home");
+    let _home = EnvGuard::set_many(&[("HOME", Some(temp_home.path().display().to_string()))]);
 
     let cache_path =
         linux_workspace_effigy_cache_path(LinuxWorkspaceTarget::X86_64Gnu).expect("cache path");
@@ -381,6 +364,7 @@ fn workspace_linux_cache_path_is_versioned() {
     assert_eq!(
         cache_path,
         temp_home
+            .path()
             .join(".effigy/workspace-bin/linux/x86_64-unknown-linux-gnu")
             .join(format!("v{}", env!("CARGO_PKG_VERSION")))
             .join("effigy-x86_64-unknown-linux-gnu")
@@ -658,14 +642,11 @@ fn workspace_effigy_staging_path_is_unique() {
 
 #[test]
 fn workspace_effigy_active_version_reader_trims_and_ignores_missing_files() {
-    let root = std::env::temp_dir().join(format!(
-        "effigy-workspace-active-version-reader-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&root).expect("mkdir root");
+    let root_dir = tempfile::Builder::new()
+        .prefix("effigy-workspace-active-version-reader-")
+        .tempdir()
+        .expect("mkdir root");
+    let root = root_dir.path();
     let missing = root.join("missing.active-version");
     assert_eq!(
         read_trimmed_workspace_effigy_active_version(&missing).expect("missing version"),
@@ -685,14 +666,11 @@ fn workspace_effigy_active_version_reader_trims_and_ignores_missing_files() {
 /// bytes are not (contract 052 §8.2, §8.9).
 #[test]
 fn a_produced_local_artifact_is_current_only_for_this_host_version() {
-    let root = std::env::temp_dir().join(format!(
-        "effigy-workspace-produced-artifact-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&root).expect("mkdir artifact root");
+    let root_dir = tempfile::Builder::new()
+        .prefix("effigy-workspace-produced-artifact-")
+        .tempdir()
+        .expect("mkdir artifact root");
+    let root = root_dir.path();
     let artifact = root.join("effigy-x86_64-unknown-linux-gnu");
     std::fs::write(&artifact, "produced bytes").expect("write artifact");
     std::fs::write(
@@ -727,7 +705,6 @@ fn a_produced_local_artifact_is_current_only_for_this_host_version() {
         ),
         "another version's bytes are not this host's artifact"
     );
-    let _ = std::fs::remove_dir_all(root);
 }
 
 // A failed stop returns the transition's error unchanged: it already names

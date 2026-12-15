@@ -1022,7 +1022,8 @@ mod tests {
 
     #[test]
     fn compose_delivery_tracks_changes_without_recording_values() {
-        let root = temp_repo("compose-delivery");
+        let root_dir = temp_repo("compose-delivery");
+        let root = root_dir.path();
         let mut policy = test_runtime_files_policy();
         policy.secret_delivery = ManifestContainerSecretDelivery::ComposeEnv;
         let runtime = |value: Option<&str>| ResolvedContainerSecretRuntime {
@@ -1032,13 +1033,13 @@ mod tests {
                 .unwrap_or_default(),
             warnings: Vec::new(),
         };
-        let empty = super::ComposeDelivery::prepare(&root, &policy, &runtime(None))
+        let empty = super::ComposeDelivery::prepare(root, &policy, &runtime(None))
             .unwrap()
             .unwrap();
         assert!(!empty.recreate);
         empty.record().unwrap();
         let first =
-            super::ComposeDelivery::prepare(&root, &policy, &runtime(Some("sentinel-secret")))
+            super::ComposeDelivery::prepare(root, &policy, &runtime(Some("sentinel-secret")))
                 .unwrap()
                 .unwrap();
         assert!(first.recreate);
@@ -1048,17 +1049,17 @@ mod tests {
             .unwrap()
             .contains("sentinel-secret"));
         let unchanged =
-            super::ComposeDelivery::prepare(&root, &policy, &runtime(Some("sentinel-secret")))
+            super::ComposeDelivery::prepare(root, &policy, &runtime(Some("sentinel-secret")))
                 .unwrap()
                 .unwrap();
         assert!(!unchanged.recreate);
-        let changed = super::ComposeDelivery::prepare(&root, &policy, &runtime(Some("new-secret")))
+        let changed = super::ComposeDelivery::prepare(root, &policy, &runtime(Some("new-secret")))
             .unwrap()
             .unwrap();
         assert!(changed.recreate);
         changed.record().unwrap();
         assert!(
-            super::ComposeDelivery::prepare(&root, &policy, &runtime(None))
+            super::ComposeDelivery::prepare(root, &policy, &runtime(None))
                 .unwrap()
                 .unwrap()
                 .recreate
@@ -1068,14 +1069,15 @@ mod tests {
     #[test]
     fn generated_runtime_files_are_private_refreshed_and_removed() {
         use std::os::unix::fs::PermissionsExt;
-        let root = temp_repo("staged-runtime");
+        let root_dir = temp_repo("staged-runtime");
+        let root = root_dir.path();
         let policy = test_runtime_files_policy();
         let runtime = |value: &str| ResolvedContainerSecretRuntime {
             delivery: ManifestContainerSecretDelivery::RuntimeFiles,
             env: vec![("TOKEN".to_owned(), SecretString::new(value.to_owned()))],
             warnings: Vec::new(),
         };
-        super::stage_container_secret_runtime(&root, &policy, &runtime("first")).expect("stage");
+        super::stage_container_secret_runtime(root, &policy, &runtime("first")).expect("stage");
         let dir = root.join(".effigy/runtime/secrets/web");
         assert_eq!(
             fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
@@ -1090,21 +1092,20 @@ mod tests {
                 .unwrap()
                 .contains("first"));
         }
-        super::stage_container_secret_runtime(&root, &policy, &runtime("second")).expect("refresh");
+        super::stage_container_secret_runtime(root, &policy, &runtime("second")).expect("refresh");
         assert!(fs::read_to_string(dir.join("runtime.json"))
             .unwrap()
             .contains("second"));
         fs::remove_file(dir.join("runtime.json")).expect("remove json");
         fs::create_dir(dir.join("runtime.json")).expect("block json replacement");
-        super::stage_container_secret_runtime(&root, &policy, &runtime("third"))
+        super::stage_container_secret_runtime(root, &policy, &runtime("third"))
             .expect_err("a blocked destination refuses the refresh");
         assert!(fs::read_to_string(dir.join("runtime.env"))
             .unwrap()
             .contains("second"));
         assert!(dir.exists());
-        super::cleanup_container_secret_runtime(&root, "web").expect("cleanup is idempotent");
+        super::cleanup_container_secret_runtime(root, "web").expect("cleanup is idempotent");
         assert!(!dir.exists());
-        fs::remove_dir_all(root).expect("fixture cleanup");
     }
 
     /// Fails the nth crossing of each named kernel fault point, once per stage.
@@ -1134,7 +1135,8 @@ mod tests {
     #[cfg(feature = "fault-injection")]
     #[test]
     fn a_failed_runtime_pair_publish_leaves_one_generation_on_disk() {
-        let root = temp_repo("staged-runtime-pair");
+        let root_dir = temp_repo("staged-runtime-pair");
+        let root = root_dir.path();
         let policy = test_runtime_files_policy();
         let runtime = |value: &str| ResolvedContainerSecretRuntime {
             delivery: ManifestContainerSecretDelivery::RuntimeFiles,
@@ -1143,12 +1145,12 @@ mod tests {
         };
         let dir = root.join(".effigy/runtime/secrets/web");
         let read = |name: &str| fs::read_to_string(dir.join(name)).expect("runtime file");
-        super::stage_container_secret_runtime(&root, &policy, &runtime("first")).expect("first");
+        super::stage_container_secret_runtime(root, &policy, &runtime("first")).expect("first");
 
         // Env lands but its directory sync fails: the env is the new generation,
         // json then lands too, so the pair is whole and the stage reports the error.
         let failed = fs_fault_injection(failing_at(vec![("ReplaceDirFsync", 2)]), || {
-            super::stage_container_secret_runtime(&root, &policy, &runtime("second"))
+            super::stage_container_secret_runtime(root, &policy, &runtime("second"))
         });
         let error = failed.expect_err("a reported env publish error fails the stage");
         assert!(
@@ -1160,7 +1162,7 @@ mod tests {
 
         // Json lands but its directory sync fails: both are the new generation.
         let failed = fs_fault_injection(failing_at(vec![("ReplaceDirFsync", 3)]), || {
-            super::stage_container_secret_runtime(&root, &policy, &runtime("third"))
+            super::stage_container_secret_runtime(root, &policy, &runtime("third"))
         });
         let error = failed.expect_err("a reported json publish error fails the stage");
         assert!(
@@ -1173,7 +1175,7 @@ mod tests {
         // Json is refused before its rename: the env goes back to the previous
         // generation, so no file mixes the two.
         let failed = fs_fault_injection(failing_at(vec![("ReplaceRename", 3)]), || {
-            super::stage_container_secret_runtime(&root, &policy, &runtime("fourth"))
+            super::stage_container_secret_runtime(root, &policy, &runtime("fourth"))
         });
         let error = failed.expect_err("a refused json publish fails the stage");
         assert!(
@@ -1186,22 +1188,21 @@ mod tests {
         // Env lands and its sync fails, then json is refused: the env still goes back.
         let failed = fs_fault_injection(
             failing_at(vec![("ReplaceDirFsync", 2), ("ReplaceRename", 3)]),
-            || super::stage_container_secret_runtime(&root, &policy, &runtime("fifth")),
+            || super::stage_container_secret_runtime(root, &policy, &runtime("fifth")),
         );
         failed.expect_err("a refused json publish fails the stage");
         assert!(read("runtime.env").contains("third"));
         assert!(read("runtime.json").contains("third"));
 
         // No previous env: a refused json removes the env it published.
-        let fresh = temp_repo("staged-runtime-pair-fresh");
+        let fresh_dir_owner = temp_repo("staged-runtime-pair-fresh");
+        let fresh = fresh_dir_owner.path();
         let fresh_dir = fresh.join(".effigy/runtime/secrets/web");
         let failed = fs_fault_injection(failing_at(vec![("ReplaceRename", 3)]), || {
-            super::stage_container_secret_runtime(&fresh, &policy, &runtime("first"))
+            super::stage_container_secret_runtime(fresh, &policy, &runtime("first"))
         });
         failed.expect_err("a refused json publish fails the stage");
         assert!(!fresh_dir.join("runtime.env").exists());
-        fs::remove_dir_all(root).expect("fixture cleanup");
-        fs::remove_dir_all(fresh).expect("fixture cleanup");
     }
 
     /// A pair whose state cannot be read back is never left mixed. When the json's
@@ -1213,7 +1214,8 @@ mod tests {
     #[test]
     fn a_runtime_pair_whose_state_cannot_be_read_back_is_restored() {
         use std::os::unix::fs::PermissionsExt;
-        let root = temp_repo("staged-runtime-unreadable");
+        let root_dir = temp_repo("staged-runtime-unreadable");
+        let root = root_dir.path();
         let policy = test_runtime_files_policy();
         let runtime = |value: &str| ResolvedContainerSecretRuntime {
             delivery: ManifestContainerSecretDelivery::RuntimeFiles,
@@ -1224,7 +1226,7 @@ mod tests {
         let env = dir.join("runtime.env");
         let json = dir.join("runtime.json");
         let read = |path: &Path| fs::read_to_string(path).expect("runtime file");
-        super::stage_container_secret_runtime(&root, &policy, &runtime("first")).expect("first");
+        super::stage_container_secret_runtime(root, &policy, &runtime("first")).expect("first");
 
         // The json lands and its sync fails; its readback is unreadable. The env is
         // new, so the stage restores both files to the first generation.
@@ -1244,7 +1246,7 @@ mod tests {
             Ok(())
         };
         let failed = effigy_kernel::fault_injection::with_hook(hook, || {
-            super::stage_container_secret_runtime(&root, &policy, &runtime("second"))
+            super::stage_container_secret_runtime(root, &policy, &runtime("second"))
         });
         fs::set_permissions(&json, fs::Permissions::from_mode(0o600)).expect("readable again");
         let error = failed.expect_err("an unverifiable json fails the stage");
@@ -1285,7 +1287,7 @@ mod tests {
             Ok(())
         };
         let failed = effigy_kernel::fault_injection::with_hook(hook, || {
-            super::stage_container_secret_runtime(&root, &policy, &runtime("third"))
+            super::stage_container_secret_runtime(root, &policy, &runtime("third"))
         });
         fs::set_permissions(&env, fs::Permissions::from_mode(0o600)).expect("readable again");
         let error = failed.expect_err("an unverifiable env fails the stage");
@@ -1301,7 +1303,6 @@ mod tests {
             "the env went back to its previous bytes"
         );
         assert!(read(&json).contains("first"), "the json was never written");
-        fs::remove_dir_all(root).expect("fixture cleanup");
     }
 
     #[cfg(feature = "fault-injection")]
@@ -1314,7 +1315,8 @@ mod tests {
 
     #[test]
     fn container_secret_env_resolves_declared_container_target_values() {
-        let root = temp_repo("container-secret-env");
+        let root_dir = temp_repo("container-secret-env");
+        let root = root_dir.path();
         fs::write(
             root.join("effigy.toml"),
             r#"
@@ -1340,13 +1342,13 @@ catalog = "php-fpm"
         )
         .expect("write manifest");
         write_test_vault(
-            &root,
+            root,
             "vault-passphrase",
             &[("database_url", "postgres://secret-value")],
         );
         let _env = ScopedEnvVar::set("EFFIGY_TEST_SECRETS_PASSPHRASE", "vault-passphrase");
 
-        let runtime = resolve_container_secret_runtime(&root, &test_runtime_files_policy(), false)
+        let runtime = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
             .expect("resolve secrets");
 
         assert_eq!(
@@ -1362,7 +1364,8 @@ catalog = "php-fpm"
 
     #[test]
     fn container_secret_env_blocks_missing_required_before_startup() {
-        let root = temp_repo("container-secret-missing");
+        let root_dir = temp_repo("container-secret-missing");
+        let root = root_dir.path();
         fs::write(
             root.join("effigy.toml"),
             r#"
@@ -1387,10 +1390,10 @@ catalog = "php-fpm"
 "#,
         )
         .expect("write manifest");
-        write_test_vault(&root, "vault-passphrase", &[]);
+        write_test_vault(root, "vault-passphrase", &[]);
         let _env = ScopedEnvVar::set("EFFIGY_TEST_SECRETS_PASSPHRASE", "vault-passphrase");
 
-        let error = resolve_container_secret_runtime(&root, &test_runtime_files_policy(), false)
+        let error = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
             .expect_err("missing should fail");
 
         assert!(error
@@ -1401,7 +1404,8 @@ catalog = "php-fpm"
     #[test]
     fn container_secret_env_forced_unlock_loads_optional_container_values() {
         for present in [false, true] {
-            let root = temp_repo("container-secret-force-required");
+            let root_dir = temp_repo("container-secret-force-required");
+            let root = root_dir.path();
             fs::write(
                 root.join("effigy.toml"),
                 r#"
@@ -1427,7 +1431,7 @@ catalog = "php-fpm"
             )
             .expect("write manifest");
             write_test_vault(
-                &root,
+                root,
                 "vault-passphrase",
                 if present {
                     &[("api_token", "tok_secret")]
@@ -1438,7 +1442,7 @@ catalog = "php-fpm"
             let _env = ScopedEnvVar::set("EFFIGY_TEST_SECRETS_PASSPHRASE", "vault-passphrase");
 
             let runtime =
-                resolve_container_secret_runtime(&root, &test_runtime_files_policy(), true)
+                resolve_container_secret_runtime(root, &test_runtime_files_policy(), true)
                     .expect("resolve secrets");
 
             assert_eq!(
@@ -1463,10 +1467,11 @@ catalog = "php-fpm"
     /// sight.
     #[test]
     fn container_secret_runtime_dev_key_session_delivers_optional_values() {
-        let root = temp_repo("container-secret-dev-key");
-        write_optional_only_container_manifest(&root);
+        let root_dir = temp_repo("container-secret-dev-key");
+        let root = root_dir.path();
+        write_optional_only_container_manifest(root);
         write_dev_key_vault(
-            &root,
+            root,
             &[
                 ("openai_api_key", "sk-dev-value"),
                 ("recaptcha_secret", "rc-dev-value"),
@@ -1481,7 +1486,7 @@ catalog = "php-fpm"
         crate::runner::secret_session::forget_session_passphrase_for_tests();
         let _local_dev = crate::runner::secret_session::activate_local_dev_secret_access(true);
 
-        let runtime = resolve_container_secret_runtime(&root, &test_runtime_files_policy(), false)
+        let runtime = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
             .expect("a dev-key session resolves the optional container values");
 
         assert!(
@@ -1511,18 +1516,19 @@ catalog = "php-fpm"
     /// the fix, and never reaches the runtime files as an empty value.
     #[test]
     fn container_secret_runtime_warns_for_each_undelivered_optional_key() {
-        let root = temp_repo("container-secret-undeliverable");
-        write_optional_only_container_manifest(&root);
-        write_test_vault(&root, "vault-passphrase", &[]);
+        let root_dir = temp_repo("container-secret-undeliverable");
+        let root = root_dir.path();
+        write_optional_only_container_manifest(root);
+        write_test_vault(root, "vault-passphrase", &[]);
         let _test_passphrase = ScopedEnvVar::remove("EFFIGY_TEST_SECRETS_PASSPHRASE");
         let _internal_passphrase = ScopedEnvVar::remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE");
         crate::runner::secret_session::forget_session_passphrase_for_tests();
 
-        let runtime = resolve_container_secret_runtime(&root, &test_runtime_files_policy(), false)
+        let runtime = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
             .expect("optional keys must not fail the bring-up");
 
         assert!(runtime.env.is_empty());
-        super::stage_container_secret_runtime(&root, &test_runtime_files_policy(), &runtime)
+        super::stage_container_secret_runtime(root, &test_runtime_files_policy(), &runtime)
             .expect("stage locked delivery");
         let dir = root.join(".effigy/runtime/secrets/web");
         assert!(!dir.join("runtime.env").exists());
@@ -1556,9 +1562,10 @@ catalog = "php-fpm"
 
     #[test]
     fn container_secret_runtime_direct_command_uses_local_key() {
-        let root = temp_repo("container-secret-local-dev-scope");
-        write_optional_only_container_manifest(&root);
-        write_dev_key_vault(&root, &[("openai_api_key", "sk-dev-value")]);
+        let root_dir = temp_repo("container-secret-local-dev-scope");
+        let root = root_dir.path();
+        write_optional_only_container_manifest(root);
+        write_dev_key_vault(root, &[("openai_api_key", "sk-dev-value")]);
         let _ci = ScopedEnvVar::remove("CI");
         let _isolated =
             ScopedEnvVar::remove(effigy_context::EXTERNAL_TASK_SOURCE_ISOLATION_ENV_NAME);
@@ -1566,7 +1573,7 @@ catalog = "php-fpm"
         let _public_passphrase = ScopedEnvVar::remove("EFFIGY_SECRET_PASSPHRASE");
         let _internal_passphrase = ScopedEnvVar::remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE");
         crate::runner::secret_session::forget_session_passphrase_for_tests();
-        let runtime = resolve_container_secret_runtime(&root, &test_runtime_files_policy(), false)
+        let runtime = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
             .expect("direct command resolves local key");
         assert_eq!(runtime.env.len(), 1);
         assert_eq!(runtime.env[0].1.expose(), "sk-dev-value");
@@ -1578,9 +1585,10 @@ catalog = "php-fpm"
             "CI",
             effigy_context::EXTERNAL_TASK_SOURCE_ISOLATION_ENV_NAME,
         ] {
-            let root = temp_repo("container-secret-restricted");
-            write_optional_only_container_manifest(&root);
-            write_dev_key_vault(&root, &[("openai_api_key", "sk-dev-value")]);
+            let root_dir = temp_repo("container-secret-restricted");
+            let root = root_dir.path();
+            write_optional_only_container_manifest(root);
+            write_dev_key_vault(root, &[("openai_api_key", "sk-dev-value")]);
             let _test_passphrase = ScopedEnvVar::remove("EFFIGY_TEST_SECRETS_PASSPHRASE");
             let _public_passphrase = ScopedEnvVar::remove("EFFIGY_SECRET_PASSPHRASE");
             let _internal_passphrase = ScopedEnvVar::remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE");
@@ -1590,7 +1598,7 @@ catalog = "php-fpm"
             let _restricted = ScopedEnvVar::set(variable, "1");
             crate::runner::secret_session::forget_session_passphrase_for_tests();
             let runtime =
-                resolve_container_secret_runtime(&root, &test_runtime_files_policy(), false)
+                resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
                     .expect("optional secrets do not block");
             assert!(
                 runtime.env.is_empty(),
@@ -1602,12 +1610,13 @@ catalog = "php-fpm"
 
     #[test]
     fn container_secret_runtime_warns_for_a_declared_key_the_vault_does_not_store() {
-        let root = temp_repo("container-secret-unstored");
-        write_optional_only_container_manifest(&root);
-        write_test_vault(&root, "vault-passphrase", &[("unrelated", "hidden")]);
+        let root_dir = temp_repo("container-secret-unstored");
+        let root = root_dir.path();
+        write_optional_only_container_manifest(root);
+        write_test_vault(root, "vault-passphrase", &[("unrelated", "hidden")]);
         let _env = ScopedEnvVar::set("EFFIGY_TEST_SECRETS_PASSPHRASE", "vault-passphrase");
 
-        let runtime = resolve_container_secret_runtime(&root, &test_runtime_files_policy(), false)
+        let runtime = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
             .expect("optional keys must not fail the bring-up");
 
         assert!(runtime.env.is_empty());
@@ -1874,11 +1883,13 @@ catalog = "php-fpm"
         repo_root: PathBuf,
         runtime_dir: String,
         _env: crate::contract_test_support::EnvGuard,
+        _root: tempfile::TempDir,
     }
 
     impl RunningServiceFixture {
         fn new(name: &str) -> Self {
-            let root = temp_repo(name);
+            let root_dir = temp_repo(name);
+            let root = root_dir.path();
             let repo_root = root.join("repo");
             fs::create_dir_all(&repo_root).expect("mkdir repo");
             let runtime_dir = root.join("container/secrets");
@@ -2022,6 +2033,7 @@ exit 0
                 repo_root,
                 runtime_dir: runtime_dir.display().to_string(),
                 _env: env,
+                _root: root_dir,
             }
         }
 
@@ -2051,16 +2063,8 @@ exit 0
             .unwrap_or_else(|| "dev".to_owned())
     }
 
-    fn temp_repo(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "effigy-container-secret-env-{name}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).expect("mkdir");
-        root
+    fn temp_repo(name: &str) -> tempfile::TempDir {
+        crate::runner::container_command::test_support::temp_repo("container-secret-env", name)
     }
 
     struct ScopedEnvVar {

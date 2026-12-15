@@ -792,7 +792,8 @@ fn container_up_preparation_renders_once_and_runs_no_apply() {
     crate::contract_test_support::assert_waits_for_path_mutator(|boundary| {
         boundary();
         let _environment = crate::contract_test_support::clean_fixture_environment();
-        let root = temp_repo("container-up-one-render", "one-render");
+        let root_dir = temp_repo("container-up-one-render", "one-render");
+        let root = root_dir.path();
         let home = root.join("home");
         let bin = root.join("bin");
         fs::create_dir_all(&home).expect("mkdir home");
@@ -830,7 +831,7 @@ primary_service = "app"
             "services:\n  app:\n    image: alpine:latest\n",
         )
         .expect("write compose");
-        crate::runner::test_support::migrate_declared_compose_files(&root);
+        crate::runner::test_support::migrate_declared_compose_files(root);
 
         let _runtime = crate::contract_test_support::EnvGuard::set_many(&[
             (
@@ -846,7 +847,7 @@ primary_service = "app"
         ]);
 
         let mut operation = DetachedOperationState::default();
-        let prepared = prepare_container_up(&root, Some("web"), false, true, &mut operation);
+        let prepared = prepare_container_up(root, Some("web"), false, true, &mut operation);
 
         let plan = prepared.expect("container up prepares");
         let objects = root.join(".effigy/state/objects");
@@ -869,7 +870,8 @@ primary_service = "app"
 #[test]
 fn the_creation_load_captures_a_mount_created_during_preparation() {
     let _environment = crate::contract_test_support::clean_fixture_environment();
-    let root = temp_repo("workspace-mount-creation-plan", "direct");
+    let root_dir = temp_repo("workspace-mount-creation-plan", "direct");
+    let root = root_dir.path();
     fs::write(
         root.join("effigy.toml"),
         r#"
@@ -902,11 +904,11 @@ mounts = ["prepared:/workspace-root/prepared:ro"]
     let source = root.join("prepared");
     fs::create_dir(&source).expect("preparation creates source");
     let (policy, decisions) =
-        crate::runner::test_support::load_fixture_policy_for_creation(&root, Some("web"))
+        crate::runner::test_support::load_fixture_policy_for_creation(root, Some("web"))
             .expect("resolve creation-time mounts");
 
     let backend = effigy_containers::ContainerManager::defaults();
-    let request = effigy_containers::ContainerManagerRequest::new(&root)
+    let request = effigy_containers::ContainerManagerRequest::new(root)
         .backend_override(effigy_containers::BackendId::docker_compose());
     let plan = backend
         .compose_invocation_plan(
@@ -983,7 +985,8 @@ fn annotate_left_running_shared_services_adds_text_and_json() {
 
 #[test]
 fn run_container_reset_rejects_keep_data_with_wipe_data() {
-    let root = temp_repo("container-eject", "reset-conflicting-data-flags");
+    let root_dir = temp_repo("container-eject", "reset-conflicting-data-flags");
+    let root = root_dir.path();
     fs::write(
         root.join("effigy.toml"),
         r#"
@@ -1002,10 +1005,10 @@ primary_service = "app"
         "services:\n  app:\n    image: example\n",
     )
     .expect("compose");
-    crate::runner::test_support::migrate_declared_compose_files(&root);
+    crate::runner::test_support::migrate_declared_compose_files(root);
 
     let error = run_container_reset(
-        &root,
+        root,
         None,
         true,
         true,

@@ -785,16 +785,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Output;
 
-    fn temp_repo(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "effigy-container-data-{name}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).expect("mkdir");
-        root
+    fn temp_repo(name: &str) -> tempfile::TempDir {
+        crate::runner::container_command::test_support::temp_repo("container-data", name)
     }
 
     fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -835,9 +827,11 @@ mod tests {
     }
     #[test]
     fn run_container_data_dump_rejects_push_without_oci_destination() {
-        let root = temp_repo("data-dump-push-local");
-        let home = temp_repo("data-dump-push-local-home");
-        let _home = GatewayHomeGuard::set(&home);
+        let root_dir = temp_repo("data-dump-push-local");
+        let root = root_dir.path();
+        let home_dir = temp_repo("data-dump-push-local-home");
+        let home = home_dir.path();
+        let _home = GatewayHomeGuard::set(home);
         fs::write(
             root.join("effigy.toml"),
             r#"
@@ -855,7 +849,7 @@ database = "app"
         .expect("write manifest");
 
         let error = run_container_data_dump(
-            &root,
+            root,
             None,
             &[ContainerDbDumpInput {
                 target: Some("app".to_owned()),
@@ -874,10 +868,12 @@ database = "app"
 
     #[test]
     fn run_container_data_dump_reports_planned_oci_artifact_capture() {
-        let root = temp_repo("data-dump-oci-planned");
-        setup_workspace_app_path_bundle(&root);
-        let home = temp_repo("data-dump-oci-planned-home");
-        let _home = GatewayHomeGuard::set(&home);
+        let root_dir = temp_repo("data-dump-oci-planned");
+        let root = root_dir.path();
+        setup_workspace_app_path_bundle(root);
+        let home_dir = temp_repo("data-dump-oci-planned-home");
+        let home = home_dir.path();
+        let _home = GatewayHomeGuard::set(home);
         fs::write(
             root.join("effigy.toml"),
             r#"
@@ -893,7 +889,7 @@ databases = ["app"]
 
         for push in [false, true] {
             let rendered = run_container_data_dump_with_hooks(
-            &root,
+            root,
             None,
             &[ContainerDbDumpInput {
                 target: Some("app".to_owned()),
@@ -949,9 +945,11 @@ databases = ["app"]
     #[test]
     fn run_container_data_dump_keeps_the_password_out_of_argv_and_reports() {
         const PASSWORD: &str = "synthetic-487-dump-password";
-        let root = temp_repo("data-dump-credential");
-        let home = temp_repo("data-dump-credential-home");
-        let _home = GatewayHomeGuard::set(&home);
+        let root_dir = temp_repo("data-dump-credential");
+        let root = root_dir.path();
+        let home_dir = temp_repo("data-dump-credential-home");
+        let home = home_dir.path();
+        let _home = GatewayHomeGuard::set(home);
         fs::write(
             root.join("effigy.toml"),
             r#"
@@ -977,7 +975,7 @@ database = "acowtancy"
 
         for output_json in [true, false] {
             let rendered = run_container_data_dump_with_hooks(
-                &root,
+                root,
                 None,
                 &[ContainerDbDumpInput {
                     target: Some("acowtancy".to_owned()),
@@ -1044,10 +1042,11 @@ database = "acowtancy"
 "#,
         )
         .expect("manifest");
-        let root = temp_repo("data-dump-plan");
+        let root_dir = temp_repo("data-dump-plan");
+        let root = root_dir.path();
 
         let plans = resolve_db_dump_plans(
-            &root,
+            root,
             &manifest,
             "stack",
             &[

@@ -619,16 +619,12 @@ fn down_withdraws_only_routes_owned_by_the_environment() {
 
 #[test]
 fn registered_gateway_routes_match_environment_requires_exact_project_owned_routes() {
-    let dir = std::env::temp_dir().join(format!(
-        "gateway-registration-match-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir tempdir");
-    let repo_root = dir.join("repo");
-    let other_repo_root = dir.join("other-repo");
+    let dir = tempfile::Builder::new()
+        .prefix("gateway-registration-match-")
+        .tempdir()
+        .expect("mkdir tempdir");
+    let repo_root = dir.path().join("repo");
+    let other_repo_root = dir.path().join("other-repo");
     std::fs::create_dir_all(&repo_root).expect("mkdir repo");
     std::fs::create_dir_all(&other_repo_root).expect("mkdir other repo");
     let policy = test_policy();
@@ -693,16 +689,12 @@ fn registered_gateway_routes_match_environment_requires_exact_project_owned_rout
 
 #[test]
 fn prune_stale_container_routes_removes_old_domains_for_same_project() {
-    let dir = std::env::temp_dir().join(format!(
-        "gateway-prune-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("mkdir tempdir");
-    let route_table_path = dir.clone();
-    let repo_root = dir.join("repo");
+    let dir = tempfile::Builder::new()
+        .prefix("gateway-prune-")
+        .tempdir()
+        .expect("mkdir tempdir");
+    let route_table_path = dir.path().to_path_buf();
+    let repo_root = dir.path().join("repo");
     std::fs::create_dir_all(&repo_root).expect("mkdir repo");
 
     upsert_desired_routes(

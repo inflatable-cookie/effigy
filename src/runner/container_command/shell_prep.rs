@@ -413,7 +413,8 @@ mod tests {
                 "15432:5432",
             ),
         ] {
-            let root = temp_repo("container-shell-prep", "non-primary-service-exec-no-cwd");
+            let root_dir = temp_repo("container-shell-prep", "non-primary-service-exec-no-cwd");
+            let root = root_dir.path();
             fs::write(
                 root.join("effigy.toml"),
                 format!(
@@ -435,10 +436,10 @@ catalog = "{catalog}"
             )
             .expect("write manifest");
 
-            let policy = crate::runner::test_support::load_fixture_policy(&root, Some("web"))
+            let policy = crate::runner::test_support::load_fixture_policy(root, Some("web"))
                 .expect("load policy");
             let working_dir = super::resolve_container_exec_working_dir_for_service(
-                &root,
+                root,
                 Some("web"),
                 &policy,
                 service,
@@ -450,7 +451,8 @@ catalog = "{catalog}"
 
     #[test]
     fn primary_service_exec_keeps_primary_working_dir() {
-        let root = temp_repo("container-shell-prep", "primary-service-exec-cwd");
+        let root_dir = temp_repo("container-shell-prep", "primary-service-exec-cwd");
+        let root = root_dir.path();
         fs::write(
             root.join("effigy.toml"),
             r#"
@@ -464,10 +466,10 @@ catalog = "php-fpm"
         )
         .expect("write manifest");
 
-        let policy = crate::runner::test_support::load_fixture_policy(&root, Some("web"))
+        let policy = crate::runner::test_support::load_fixture_policy(root, Some("web"))
             .expect("load policy");
         let working_dir = super::resolve_container_exec_working_dir_for_service(
-            &root,
+            root,
             Some("web"),
             &policy,
             "app",
@@ -478,7 +480,8 @@ catalog = "php-fpm"
 
     #[test]
     fn explicit_exec_working_dir_overrides_service_default() {
-        let root = temp_repo("container-shell-prep", "explicit-exec-working-dir");
+        let root_dir = temp_repo("container-shell-prep", "explicit-exec-working-dir");
+        let root = root_dir.path();
         fs::write(
             root.join("docker-compose.yml"),
             "services:\n  app:\n    image: example\n",
@@ -494,7 +497,7 @@ working_dir = "/var/www/contact-patch"
 "#,
         )
         .expect("write manifest");
-        let policy = crate::runner::test_support::load_fixture_policy(&root, Some("web"))
+        let policy = crate::runner::test_support::load_fixture_policy(root, Some("web"))
             .expect("load policy");
         fs::create_dir_all(root.join("db/migrations")).expect("create host cwd");
 
@@ -516,7 +519,7 @@ working_dir = "/var/www/contact-patch"
             ),
         ] {
             let working_dir = resolve_container_exec_working_dir_for_operation(
-                &root,
+                root,
                 Some("web"),
                 &policy,
                 "app",

@@ -78,10 +78,20 @@ fn retired_catalog_pack_support_policy_key_is_refused() {
 fn release_tag_is_annotated_with_the_rendered_tag_as_its_message() {
     let root = temp_repo("annotated-tag");
     fs::write(root.join("README.md"), "release fixture\n").expect("fixture");
+    let init_status = Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["init", "--quiet"])
+        .status()
+        .expect("git init");
+    assert!(init_status.success(), "git init failed");
+    let config_path = root.join(".git/config");
+    let mut config = fs::read_to_string(&config_path).expect("read .git/config");
+    config.push_str(
+        "[user]\n\tname = Effigy Test\n\temail = effigy@example.invalid\n[commit]\n\tgpgsign = false\n",
+    );
+    fs::write(&config_path, config).expect("write .git/config");
     for args in [
-        &["init", "--quiet"][..],
-        &["config", "user.name", "Effigy Test"][..],
-        &["config", "user.email", "effigy@example.invalid"][..],
         &["add", "README.md"][..],
         &["commit", "--quiet", "-m", "initial"][..],
     ] {
