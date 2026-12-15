@@ -109,17 +109,6 @@ pub(in crate::runner) fn run_bootstrap_with_cwd(
             })
         },
         |event| {
-            if args.ephemeral {
-                if let BootstrapProgressEvent::RootCheckoutFinished { destination, .. } = &event {
-                    effigy_core::worktree_scope::mark_ephemeral_clone(destination).map_err(
-                        |error| {
-                            BootstrapError::task_invocation(format!(
-                                "cannot enable ephemeral scope: {error}"
-                            ))
-                        },
-                    )?;
-                }
-            }
             progress.borrow_mut().handle(event);
             Ok::<(), BootstrapError>(())
         },

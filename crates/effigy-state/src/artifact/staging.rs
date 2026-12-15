@@ -118,6 +118,13 @@ pub fn stage_local_artifact(
     let staged_root = request
         .artifact_root
         .join(staging_dir_name(request.source.path()));
+    if source_metadata.is_dir() {
+        let mut files = Vec::new();
+        collect_local_files(&source_path, &mut files)?;
+        if files.is_empty() {
+            return Err(ArtifactStagingError::NoPrimaryFiles);
+        }
+    }
     prepare_staging_root(&staged_root, &source_path)?;
 
     let staged_files = if source_metadata.is_dir() {
@@ -280,6 +287,34 @@ fn prepare_staging_root(root: &Path, source: &Path) -> Result<(), ArtifactStagin
         path: root.to_path_buf(),
         error,
     })
+}
+
+fn collect_local_files(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), ArtifactStagingError> {
+    let entries = fs::read_dir(dir).map_err(|error| ArtifactStagingError::ReadDir {
+        path: dir.to_path_buf(),
+        error,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| ArtifactStagingError::ReadDir {
+            path: dir.to_path_buf(),
+            error,
+        })?;
+        let path = entry.path();
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|error| ArtifactStagingError::ReadDir {
+                path: path.clone(),
+                error,
+            })?;
+        if metadata.file_type().is_symlink() {
+            return Err(ArtifactStagingError::Symlink { path });
+        }
+        if metadata.is_dir() {
+            collect_local_files(&path, files)?;
+        } else if metadata.is_file() {
+            files.push(path);
+        }
+    }
+    Ok(())
 }
 
 fn copy_directory_contents(

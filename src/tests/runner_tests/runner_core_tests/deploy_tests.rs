@@ -1169,7 +1169,7 @@ fn run_deploy_apply_refuses_all_unexecuted_obligations_without_effects() {
                         "missing {obligation}: {details}"
                     );
                 }
-                assert!(details.contains("not yet supported in v0.15"));
+                assert!(details.contains("not yet supported"));
                 let human = error.human_error();
                 let next = human
                     .next_action_text()

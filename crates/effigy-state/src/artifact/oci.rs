@@ -226,14 +226,23 @@ impl OciArtifactAdapter for OrasCliArtifactAdapter {
         let descriptor = self.inspect(&OciArtifactInspectRequest {
             reference: request.reference.clone(),
         })?;
-        let primary_files = parse_oras_pull_files(&pulled_root, &output.stdout)
-            .or_else(|| discover_pulled_files(&pulled_root).ok())
-            .filter(|files| !files.is_empty())
-            .ok_or_else(|| OciArtifactError::PullFailed {
+        let primary_files = match parse_oras_pull_files(&pulled_root, &output.stdout) {
+            Some(files) if !files.is_empty() => files,
+            _ => discover_pulled_files(&pulled_root).map_err(|error| {
+                OciArtifactError::PullFailed {
+                    reference: request.reference.redacted(),
+                    message: format!("failed to discover pulled files: {error}"),
+                    class: OciFailureClass::Unclassified,
+                }
+            })?,
+        };
+        if primary_files.is_empty() {
+            return Err(OciArtifactError::PullFailed {
                 reference: request.reference.redacted(),
                 message: "pull completed but no files were reported or discovered".to_owned(),
                 class: OciFailureClass::Unclassified,
-            })?;
+            });
+        }
 
         Ok(OciArtifactPullReport {
             descriptor,
@@ -568,6 +577,33 @@ mod tests {
             let files = discover_pulled_files(&root).expect("plain files are discovered");
             assert_eq!(files, vec![PathBuf::from("inside.txt")]);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_surfaces_discovery_symlinks_and_discovers_empty_report() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = effigy_test_support::Fixture::process_lifetime("effigy-state-pull-").unwrap();
+        let script = root.join("oras");
+        fs::write(&script, "#!/bin/sh\nif [ \"$1\" = pull ]; then\n  while [ \"$1\" != --output ]; do shift; done\n  shift\n  echo payload > \"$1/file\"\n  ln -s file \"$1/link\"\n  echo '{\"files\":[]}'\nelse\n  echo '{}'\nfi\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let adapter = OrasCliArtifactAdapter {
+            executable: script.clone(),
+        };
+        let request = super::OciArtifactPullRequest {
+            reference: OciArtifactRef::parse("example.test/app:1").unwrap(),
+            destination_root: root.join("pull"),
+        };
+        let error = adapter.pull(&request).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+        let contents = fs::read_to_string(&script)
+            .unwrap()
+            .replace("  ln -s file \"$1/link\"\n", "");
+        fs::write(&script, contents).unwrap();
+        assert_eq!(
+            adapter.pull(&request).unwrap().primary_files,
+            vec![std::path::PathBuf::from("file")]
+        );
     }
 
     #[cfg(unix)]

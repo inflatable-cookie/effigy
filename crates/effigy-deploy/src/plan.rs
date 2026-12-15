@@ -183,7 +183,7 @@ fn provider_preflight_report(
                 status: DeployProviderCheckStatus::Blocked.as_str().to_owned(),
                 target: Some(provider.clone()),
                 message: Some(format!(
-                    "deploy provider `{}` must be configured under `[deploy.providers.{}`]",
+                    "deploy provider `{}` must be configured under `[deploy.providers.{}]`",
                     provider, provider
                 )),
             }],

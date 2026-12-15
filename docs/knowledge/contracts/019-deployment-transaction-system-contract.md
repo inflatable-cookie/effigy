@@ -278,7 +278,7 @@ templates. See
 Report layout:
 
 ```text
-.effigy/runtime/deploy/active/<env>.json
+.effigy/state/deploy/active/<env>.json
 .effigy/reports/deploy/<env>/latest.json
 .effigy/reports/deploy/<env>/history/<timestamp>-<deployment-id>.json
 ```

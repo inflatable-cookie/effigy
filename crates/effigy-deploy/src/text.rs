@@ -108,7 +108,7 @@ mod tests {
             schema: STATUS_SCHEMA.to_owned(),
             schema_version: 1,
             env: "production".to_owned(),
-            active_path: Some(".effigy/runtime/deploy/active/production.json".to_owned()),
+            active_path: Some(".effigy/state/deploy/active/production.json".to_owned()),
             latest_path: None,
             active: Some(serde_json::json!({})),
             latest: None,
