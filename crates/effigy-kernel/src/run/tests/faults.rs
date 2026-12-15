@@ -167,7 +167,7 @@ fn run_fault_child() {
         std::env::var("EFFIGY_KERNEL_RUN_RESIDUE").as_deref() == Ok("yes"),
     );
 }
-fn exercise(residue: bool) {
+fn exercise(residue: bool, kind: Option<Fault>) {
     let initial = home();
     prepare(initial.path());
     fault::arm(None);
@@ -195,13 +195,14 @@ fn exercise(residue: bool) {
         assert!(trace.contains(&point), "missing {point:?}");
     }
     for (index, point) in trace.iter().enumerate() {
-        for fault_kind in [Fault::Enospc, Fault::Eperm] {
+        if let Some(fault_kind) = kind {
             let home = home();
             prepare(home.path());
             fault::arm(Some((index, fault_kind)));
             let _ = scenario(home.path(), residue);
             fault::arm(None);
             recover_and_check(home.path());
+            continue;
         }
         let home = home();
         prepare(home.path());
@@ -242,12 +243,28 @@ fn exercise(residue: bool) {
     }
 }
 #[test]
-fn run_fault_every_boundary_kill_enospc_eperm_recovers() {
-    exercise(false);
+fn run_fault_every_boundary_recovers_enospc() {
+    exercise(false, Some(Fault::Enospc));
 }
 #[test]
-fn run_fault_closed_residue_predecessor_boundaries_recover() {
-    exercise(true);
+fn run_fault_every_boundary_recovers_eperm() {
+    exercise(false, Some(Fault::Eperm));
+}
+#[test]
+fn run_fault_every_boundary_recovers_kill() {
+    exercise(false, None);
+}
+#[test]
+fn run_fault_closed_residue_predecessor_boundaries_recover_enospc() {
+    exercise(true, Some(Fault::Enospc));
+}
+#[test]
+fn run_fault_closed_residue_predecessor_boundaries_recover_eperm() {
+    exercise(true, Some(Fault::Eperm));
+}
+#[test]
+fn run_fault_closed_residue_predecessor_boundaries_recover_kill() {
+    exercise(true, None);
 }
 #[test]
 fn attachments_unknown_injection_preserves_holder_and_no_destructive_calls() {

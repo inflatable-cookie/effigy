@@ -458,10 +458,31 @@ done
         {
             thread::sleep(Duration::from_millis(25));
         }
-        // FSEvents replays the seed's own create once the watcher is up, and the
-        // guest chmods that file too. Let that settle, then clear its logs, so
-        // the counts below cover only the write under test.
-        thread::sleep(Duration::from_secs(1));
+        assert!(
+            !fs::read_to_string(&starts).unwrap_or_default().is_empty(),
+            "runtime did not start"
+        );
+        // A probe confirms the watcher and guest have processed an event before
+        // clearing seed traffic. Wait for the same echo window to become quiet.
+        let probe = watch.join("probe");
+        fs::write(&probe, "probe").expect("probe write");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !lines().iter().any(|line| line == "/workspace/probe") {
+            assert!(Instant::now() < deadline, "probe was not relayed");
+            thread::sleep(Duration::from_millis(25));
+        }
+        let mut count = lines().len();
+        let mut quiet_until = Instant::now() + Duration::from_millis(1500);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < quiet_until {
+            assert!(Instant::now() < deadline, "seed traffic did not settle");
+            thread::sleep(Duration::from_millis(25));
+            let next = lines().len();
+            if next != count {
+                count = next;
+                quiet_until = Instant::now() + Duration::from_millis(1500);
+            }
+        }
         for log in [&received, &chmods, &failures] {
             let _ = fs::remove_file(log);
         }
@@ -471,7 +492,10 @@ done
             thread::sleep(Duration::from_millis(25));
         }
         // The window in which a looping echo would have re-sent the path.
-        thread::sleep(Duration::from_millis(1500));
+        let echo_deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < echo_deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
         drop(handle);
         // The guest chmod must have run on the real host file, without error.
         assert_eq!(

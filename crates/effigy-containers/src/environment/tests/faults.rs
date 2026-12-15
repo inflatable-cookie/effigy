@@ -312,11 +312,14 @@ fn a_slow_gate_acquisition_does_not_spend_the_predecessor_settlement() {
     drop(abandoned);
     let slept = Rc::new(Cell::new(false));
     let slept_in = slept.clone();
+    let clock = Rc::new(std::cell::RefCell::new(None));
+    let clock_in = clock.clone();
     let admitted = with_hook(
         move |point| {
             if point == "GateAcquire" && !slept_in.replace(true) {
                 // Longer than the settlement budget this admission was given.
-                std::thread::sleep(std::time::Duration::from_millis(900));
+                *clock_in.borrow_mut() =
+                    Some(SettleClock::outlive(std::time::Duration::from_millis(900)));
             }
             Ok(())
         },
@@ -328,6 +331,7 @@ fn a_slow_gate_acquisition_does_not_spend_the_predecessor_settlement() {
         Err(error) => panic!("admission with predecessor {predecessor}: {error}"),
     };
     run.finish(true).unwrap();
+    drop(clock);
     // No run of the owner is left open: the predecessor settled.
     assert_store_sound(&ctx);
 }

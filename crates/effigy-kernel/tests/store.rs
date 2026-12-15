@@ -894,7 +894,7 @@ fn store_helper_hold_writer() {
             // really held, not one about to be.
             txn.resource(&holding, "test")?;
             println!("HOLDING");
-            std::thread::sleep(Duration::from_millis(2500));
+            assert_eq!(support::read_command().as_deref(), Some("release"));
             Ok(())
         })
         .unwrap();
@@ -1031,8 +1031,18 @@ fn store_settle_write_survives_another_process_holding_the_store() {
     // minutes. The settle must outlast the other process's write lock and
     // still record the outcome (K4, §5.5).
     let started = Instant::now();
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    let release = std::thread::spawn(move || {
+        started_rx.recv().unwrap();
+        // Keep the lock beyond the original cleanup deadline.
+        std::thread::sleep(Duration::from_millis(1100));
+        holder.send("release");
+        holder
+    });
+    started_tx.send(()).unwrap();
     let outcome = run.settle(&cleanup, &mut adapter).expect("settle lands");
     let waited = started.elapsed();
+    let mut holder = release.join().unwrap();
     assert!(
         waited >= Duration::from_millis(1000),
         "settle did not wait for the busy store: {waited:?}"

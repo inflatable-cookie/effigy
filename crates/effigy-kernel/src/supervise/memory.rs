@@ -1979,11 +1979,11 @@ mod tests {
             "the owner's remaining ceiling binds before the 60 s allowance: {budget:?}"
         );
         // Startup/scheduling time is not added back: the absolute nanos are the
-        // ceiling, so a second later the same guard budget has shrunk.
-        std::thread::sleep(Duration::from_secs(1));
+        // ceiling, so the same guard budget shrinks as time passes.
+        std::thread::sleep(Duration::from_millis(10));
         let later = bounded.settlement_budget();
         assert!(
-            later <= Duration::from_secs(49) && later > Duration::from_secs(47),
+            later < budget && later > Duration::from_secs(47),
             "a guard never restarts the owner's remaining duration: {later:?}"
         );
         let spent = Config {
