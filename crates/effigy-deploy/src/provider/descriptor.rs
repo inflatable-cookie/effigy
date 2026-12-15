@@ -104,7 +104,8 @@ pub(super) fn validate_capability_paths(
 }
 
 pub(super) fn validate_provider_name(provider_name: &str) -> Result<(), DeployError> {
-    let valid = !provider_name.is_empty()
+    let valid = !matches!(provider_name, "." | "..")
+        && !provider_name.is_empty()
         && provider_name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
@@ -144,6 +145,8 @@ mod tests {
     #[test]
     fn a_provider_id_must_be_ascii_and_path_safe() {
         validate_provider_name("acme-cdn_2").expect("a plain id is accepted");
+        assert!(validate_provider_name(".").is_err());
+        assert!(validate_provider_name("..").is_err());
         let error = validate_provider_name("../acme").expect_err("a path segment is not an id");
         assert!(
             error.to_string().contains("has an invalid id"),

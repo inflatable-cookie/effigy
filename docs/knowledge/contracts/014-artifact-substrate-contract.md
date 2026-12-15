@@ -95,6 +95,10 @@ Artifact operation report:
 - the shipped output/report payload Effigy returns for inspect, stage, seed,
   dump, apply, or capture work in the current process
 
+Local directory staging rejects symlinks, and re-staging clears the previous
+payload. OCI pulls start with a clean, reference-specific pull directory; OCI
+references beginning with a hyphen are rejected.
+
 ## Source Rules
 
 Supported sources:

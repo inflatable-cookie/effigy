@@ -6,6 +6,9 @@ use std::path::Path;
 /// Render `value` as one path component: anything outside `[A-Za-z0-9-_.]`
 /// becomes `-`, so a value from a config file can never add a directory level.
 pub fn safe_path_component(value: &str) -> String {
+    if matches!(value, "." | "..") {
+        return value.replace('.', "-");
+    }
     value
         .chars()
         .map(|ch| {
@@ -36,6 +39,8 @@ mod tests {
     fn safe_path_component_never_adds_a_directory_level() {
         assert_eq!(safe_path_component("uat/../etc"), "uat-..-etc");
         assert_eq!(safe_path_component("example-app"), "example-app");
+        assert_eq!(safe_path_component("."), "-");
+        assert_eq!(safe_path_component(".."), "--");
     }
 
     #[test]

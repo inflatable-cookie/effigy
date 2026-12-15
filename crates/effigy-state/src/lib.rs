@@ -10,4 +10,5 @@ pub mod artifact;
 mod atomic;
 mod paths;
 
+pub use atomic::write_atomic;
 pub use paths::{path_display, safe_path_component};

@@ -195,7 +195,7 @@ pub(super) fn write_json_report<T: Serialize>(
                 ))
             })?;
         }
-        fs::write(path, format!("{encoded}\n")).map_err(|error| {
+        effigy_state::write_atomic(path, format!("{encoded}\n").as_bytes()).map_err(|error| {
             DeployError::task_invocation(format!(
                 "failed to write deploy report {}: {error}",
                 path_display(path, repo_root)

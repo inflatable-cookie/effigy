@@ -99,7 +99,14 @@ pub fn stage_local_artifact(
 ) -> Result<StagedArtifactReport, ArtifactStagingError> {
     let source_path = resolve_local_path(&request.base_dir, request.source.path());
 
-    if !source_path.is_file() && !source_path.is_dir() {
+    let source_metadata =
+        fs::symlink_metadata(&source_path).map_err(|_| ArtifactStagingError::SourceNotFile {
+            path: source_path.clone(),
+        })?;
+    if source_metadata.file_type().is_symlink() {
+        return Err(ArtifactStagingError::Symlink { path: source_path });
+    }
+    if !source_metadata.is_file() && !source_metadata.is_dir() {
         return Err(ArtifactStagingError::SourceNotFile { path: source_path });
     }
 
@@ -111,12 +118,9 @@ pub fn stage_local_artifact(
     let staged_root = request
         .artifact_root
         .join(staging_dir_name(request.source.path()));
-    fs::create_dir_all(&staged_root).map_err(|error| ArtifactStagingError::CreateDir {
-        path: staged_root.clone(),
-        error,
-    })?;
+    prepare_staging_root(&staged_root, &source_path)?;
 
-    let staged_files = if source_path.is_dir() {
+    let staged_files = if source_metadata.is_dir() {
         copy_directory_contents(&source_path, &staged_root)?
     } else {
         let file_name =
@@ -149,10 +153,7 @@ pub fn stage_oci_artifact(
     let staged_root = request
         .artifact_root
         .join(staging_dir_name(Path::new(request.source.reference())));
-    fs::create_dir_all(&staged_root).map_err(|error| ArtifactStagingError::CreateDir {
-        path: staged_root.clone(),
-        error,
-    })?;
+    prepare_staging_root(&staged_root, &request.pulled_root)?;
 
     let mut staged_files = Vec::with_capacity(request.primary_files.len());
     let pulled_root = request.pulled_root.canonicalize().ok();
@@ -171,6 +172,15 @@ pub fn stage_oci_artifact(
             });
         }
         let source_path = resolve_local_path(&request.pulled_root, primary_file);
+        let mut checked = request.pulled_root.clone();
+        for component in primary_file.components() {
+            checked.push(component.as_os_str());
+            if fs::symlink_metadata(&checked).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(ArtifactStagingError::UnsafePulledPath {
+                    path: primary_file.clone(),
+                });
+            }
+        }
         if !source_path.is_file() {
             return Err(ArtifactStagingError::SourceNotFile { path: source_path });
         }
@@ -214,6 +224,52 @@ pub fn stage_oci_artifact(
     write_staged_report(staged_root, metadata)
 }
 
+fn prepare_staging_root(root: &Path, source: &Path) -> Result<(), ArtifactStagingError> {
+    // Reject overlapping trees before removing or copying either one.
+    if let (Ok(source), Some(parent)) = (source.canonicalize(), root.parent()) {
+        fs::create_dir_all(parent).map_err(|error| ArtifactStagingError::CreateDir {
+            path: parent.to_path_buf(),
+            error,
+        })?;
+        if parent
+            .canonicalize()
+            .is_ok_and(|parent| parent.starts_with(&source))
+        {
+            return Err(ArtifactStagingError::SourceNotFile { path: source });
+        }
+    }
+    // Never remove a staging directory containing the source itself.
+    if let (Ok(existing), Ok(source)) = (root.canonicalize(), source.canonicalize()) {
+        if source.starts_with(&existing) {
+            return Err(ArtifactStagingError::SourceNotFile { path: source });
+        }
+    }
+    match fs::symlink_metadata(root) {
+        Ok(metadata) => {
+            let result = if metadata.is_dir() {
+                fs::remove_dir_all(root)
+            } else {
+                fs::remove_file(root)
+            };
+            result.map_err(|error| ArtifactStagingError::CreateDir {
+                path: root.to_path_buf(),
+                error,
+            })?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ArtifactStagingError::CreateDir {
+                path: root.to_path_buf(),
+                error,
+            })
+        }
+    }
+    fs::create_dir_all(root).map_err(|error| ArtifactStagingError::CreateDir {
+        path: root.to_path_buf(),
+        error,
+    })
+}
+
 fn copy_directory_contents(
     source_root: &Path,
     staged_root: &Path,
@@ -243,9 +299,17 @@ fn copy_directory_contents_inner(
             error,
         })?;
         let path = entry.path();
-        if path.is_dir() {
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|error| ArtifactStagingError::ReadDir {
+                path: path.clone(),
+                error,
+            })?;
+        if metadata.file_type().is_symlink() {
+            return Err(ArtifactStagingError::Symlink { path });
+        }
+        if metadata.is_dir() {
             copy_directory_contents_inner(source_root, &path, staged_root, staged_files)?;
-        } else if path.is_file() {
+        } else if metadata.is_file() {
             let relative_path =
                 path.strip_prefix(source_root)
                     .map_err(|_| ArtifactStagingError::Copy {

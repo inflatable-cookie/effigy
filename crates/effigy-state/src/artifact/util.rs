@@ -36,20 +36,7 @@ pub(crate) fn path_relative_to_root(root: &Path, path: &Path) -> PathBuf {
 }
 
 pub(crate) fn safe_oci_pull_dir_name(reference: &str) -> String {
-    let mut slug = String::new();
-    for ch in reference.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-        } else if !slug.ends_with('-') {
-            slug.push('-');
-        }
-    }
-    let slug = slug.trim_matches('-');
-    if slug.is_empty() {
-        "artifact".to_owned()
-    } else {
-        slug.to_owned()
-    }
+    format!("{}-{:016x}", slugify(reference), stable_hash(reference))
 }
 
 pub(crate) fn digest_from_ref(reference: &str) -> Option<String> {
