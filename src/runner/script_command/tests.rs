@@ -144,7 +144,7 @@ fn run_rhai_feature_refuses_deploy_execution() {
             assert!(details["message"]
                 .as_str()
                 .expect("message")
-                .contains("not yet supported in v0.15"));
+                .contains("not yet supported"));
         }
     }
     assert!(!repo_root.join(".effigy/reports/deploy").exists());
