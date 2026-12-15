@@ -7,6 +7,9 @@ max-threads = 4
 [test-groups.native-database-aliases]
 max-threads = 1
 
+[test-groups.fsevents]
+max-threads = 1
+
 [profile.default]
 # Bound workspace runs locally and on hosted CI, including lifecycle cases.
 # Focused profiles retain their stricter per-test limits.
@@ -30,6 +33,11 @@ success-output = "immediate"
 # Both forwarding proofs need the same native alias pool on port 5432.
 filter = 'package(effigy) & test(/scoped_host_database_alias_tests::each_scoped_(host_task|managed_session)_connects_to_only_its_own_test_database$/)'
 test-group = "native-database-aliases"
+
+[[profile.default.overrides]]
+# Keep real-FSEvents relay tests from competing for fseventsd readiness.
+filter = 'package(effigy-containers) & test(fs_relay::relay::tests::)'
+test-group = "fsevents"
 
 # Private cold-start fixtures have separate roots and listeners, so six may
 # progress together while ordinary tests use the remaining runner capacity.
