@@ -1020,7 +1020,7 @@ fn acquire_and_publish(
         }
         let Some(reason) = reason else {
             if let Some(pin) = &pinned {
-                reports.insert(name.clone(), pin_report(manifest, selection, pin));
+                reports.insert(name.clone(), pin_report(manifest, selection, pin)?);
             }
             continue;
         };
@@ -1074,7 +1074,7 @@ fn acquire_and_publish(
                     warn(progress, &message);
                     warnings.push(message.clone());
                     step.finish(Some(short_pin(pin)), Some(message));
-                    reports.insert(name.clone(), pin_report(manifest, selection, pin));
+                    reports.insert(name.clone(), pin_report(manifest, selection, pin)?);
                     continue;
                 }
                 step.finish(None, Some(failure.to_string()));
@@ -1112,7 +1112,7 @@ fn acquire_and_publish(
             .is_some_and(|pin| parent(manifest).join(".effigy").join(&pin.object).is_dir());
         if mode == Mode::Refresh && !pin_changed && existing_object_usable {
             if let Some(existing) = &pinned {
-                reports.insert(name.clone(), pin_report(manifest, selection, existing));
+                reports.insert(name.clone(), pin_report(manifest, selection, existing)?);
                 continue;
             }
         }
@@ -1127,7 +1127,7 @@ fn acquire_and_publish(
         if let Some(fallback) = &selected.fallback {
             notes.push(fallback.notice(name));
         }
-        reports.insert(name.clone(), pin_report(manifest, selection, &selected));
+        reports.insert(name.clone(), pin_report(manifest, selection, &selected)?);
         pins.insert(name.clone(), selected);
     }
     // Git exclusions are explicit Prepare effects, never a manifest read effect.
@@ -1879,15 +1879,16 @@ fn pin_report(
     manifest: &Path,
     selection: &BundleSelection,
     pin: &SourcePin,
-) -> BundleSourceInspectReport {
-    BundleSourceInspectReport {
-        source_type: selection.kind(),
-        source_path: selection.label(),
+) -> Result<BundleSourceInspectReport, ManifestError> {
+    let selected = BundleSelection::from_spec(manifest, &pin.declaration)?;
+    Ok(BundleSourceInspectReport {
+        source_type: selected.kind(),
+        source_path: selected.label(),
         local_path: parent(manifest).join(".effigy").join(&pin.object),
         version_hint: pin.revision.clone().or_else(|| Some(pin.version.clone())),
         stale: !same_declaration(&pin.declaration, selection),
         fallback: pin.fallback.clone(),
-    }
+    })
 }
 #[allow(
     clippy::too_many_arguments,
@@ -2229,6 +2230,32 @@ fn copy_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_git_pin_report_uses_pinned_source_after_path_transition() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = root.path().join("effigy.toml");
+        let git = BundleSelection::Git {
+            url: "https://example.com/repo.git".into(),
+            reference: None,
+            rev: None,
+        };
+        let path = BundleSelection::Path {
+            path: "local".into(),
+        };
+        let pin = SourcePin {
+            declaration: git.spec(),
+            object: "cache/sources/test".into(),
+            version: "abc".into(),
+            revision: Some("abc".into()),
+            fallback: None,
+        };
+        let report = pin_report(&manifest, &path, &pin).unwrap();
+        assert_eq!(report.source_type, git.kind());
+        assert_eq!(report.source_path, git.label());
+        assert_eq!(report.version_hint.as_deref(), Some("abc"));
+        assert!(report.stale);
+    }
 
     fn fixture(root: &Path) -> (PathBuf, SourcePreparation) {
         let bundle = root.join("bundle");

@@ -379,19 +379,15 @@ fn resolve_source(
     if let Some(root) = legacy_root(manifest, selection)
         .filter(|root| root.is_dir() || matches!(selection, BundleSelection::Path { .. }))
     {
+        let version_hint = legacy_version(&root, selection);
         return Ok(ResolvedBundleSource {
             source_type: selection.kind(),
             source_path: selection.label(),
-            version_hint: legacy_version(&root, selection),
+            version_hint: version_hint.clone(),
             local_path: root.clone(),
             stale: false,
             fallback: None,
-            git_provenance: git_provenance(
-                selection,
-                selection,
-                legacy_version(&root, selection).as_deref(),
-                None,
-            ),
+            git_provenance: git_provenance(selection, selection, version_hint.as_deref(), None),
         });
     }
     Err(error(manifest, format!("source `{name}` is not prepared; run `effigy bundle sync` (or start `effigy dev` / `effigy bootstrap`)")))
@@ -575,7 +571,14 @@ fn legacy_version(root: &Path, selection: &BundleSelection) -> Option<String> {
                     return None;
                 }
                 read_small(&root.join(".git").join(reference), 4096)
-                    .map(|value| value.trim().into())
+                    .map(|value| value.trim().to_owned())
+                    .or_else(|| {
+                        let packed = read_small(&root.join(".git/packed-refs"), 1024 * 1024)?;
+                        packed
+                            .lines()
+                            .filter_map(|line| line.split_once(' '))
+                            .find_map(|(sha, name)| (name == reference).then(|| sha.to_owned()))
+                    })
             } else {
                 Some(head.into())
             }
@@ -631,6 +634,31 @@ mod tests {
     use super::hold::held_generations;
     use super::*;
     use std::collections::BTreeSet;
+    #[test]
+    fn legacy_git_version_reads_packed_ref_and_prefers_loose_ref() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".git/refs/heads")).unwrap();
+        std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            root.path().join(".git/packed-refs"),
+            "# pack-refs\nother refs/heads/main-extra\nabc123 refs/heads/main\n^peeled\n",
+        )
+        .unwrap();
+        let selection = BundleSelection::Git {
+            url: "https://example.com/repo".into(),
+            reference: None,
+            rev: None,
+        };
+        assert_eq!(
+            legacy_version(root.path(), &selection).as_deref(),
+            Some("abc123")
+        );
+        std::fs::write(root.path().join(".git/refs/heads/main"), "loose\n").unwrap();
+        assert_eq!(
+            legacy_version(root.path(), &selection).as_deref(),
+            Some("loose")
+        );
+    }
     #[test]
     fn missing_remote_source_is_a_pure_error() {
         let home = tempfile::tempdir().unwrap();

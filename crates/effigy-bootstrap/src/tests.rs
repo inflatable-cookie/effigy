@@ -26,11 +26,11 @@ fn derive_repo_name_supports_https_and_ssh_git_urls() {
 fn normalize_bootstrap_repo_url_rewrites_scp_style_ssh_remotes() {
     assert_eq!(
         normalize_bootstrap_repo_url("git@github.com:betterthanclay/effigy.git"),
-        "ssh://git@github.com/betterthanclay/effigy.git"
+        "ssh://git@github.com/betterthanclay/effigy"
     );
     assert_eq!(
         normalize_bootstrap_repo_url("https://github.com/betterthanclay/effigy.git"),
-        "https://github.com/betterthanclay/effigy.git"
+        "https://github.com/betterthanclay/effigy"
     );
 }
 
@@ -232,4 +232,28 @@ fn a_result_without_a_start_says_so() {
     assert_eq!(json["manifest"]["bootstrap_contract_found"], false);
     assert_eq!(json["setup"]["ran"].as_array().map(Vec::len), Some(0));
     assert_eq!(json["start"]["ran"], false);
+}
+
+#[test]
+fn scp_short_name_normalization_and_spaced_submodule_paths() {
+    assert_eq!(
+        derive_repo_name("git@host:repo.git").as_deref(),
+        Some("repo")
+    );
+    assert_eq!(
+        normalize_bootstrap_repo_url("git@host:repo.git/"),
+        normalize_bootstrap_repo_url("ssh://git@host/repo/")
+    );
+    assert_eq!(
+        super::parse_submodule_status(" abc123 dir with spaces (heads/main)"),
+        Some((' ', "dir with spaces"))
+    );
+    assert_eq!(
+        super::parse_submodule_status("-abc123 dir with spaces"),
+        Some(('-', "dir with spaces"))
+    );
+    assert_eq!(
+        super::parse_submodule_status("éabc123 dir with spaces (v1)"),
+        Some(('é', "dir with spaces"))
+    );
 }
