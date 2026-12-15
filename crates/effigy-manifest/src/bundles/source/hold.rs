@@ -130,6 +130,17 @@ fn holds_dir(manifest: &Path) -> PathBuf {
     parent(manifest).join(".effigy").join(HOLDS_DIR)
 }
 
+/// Signal 0 probes existence. EPERM still means the process exists.
+fn process_is_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 performs the permission and existence check only; it
+    // delivers nothing to the target process.
+    let sent = unsafe { libc::kill(pid, 0) };
+    sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,15 +174,4 @@ mod tests {
         );
         assert!(held_generations(&manifest).contains("generation-a"));
     }
-}
-
-/// Signal 0 probes existence. EPERM still means the process exists.
-fn process_is_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: signal 0 performs the permission and existence check only; it
-    // delivers nothing to the target process.
-    let sent = unsafe { libc::kill(pid, 0) };
-    sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
