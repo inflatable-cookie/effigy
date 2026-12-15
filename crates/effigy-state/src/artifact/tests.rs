@@ -680,3 +680,38 @@ fn oci_restaging_removes_obsolete_files() {
     assert!(!second.staged_root().join("old").exists());
     assert!(second.staged_root().join("new").exists());
 }
+
+#[test]
+fn invalid_local_directory_preserves_previous_stage() {
+    let repo = temp_dir();
+    let source = repo.join("input");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("payload"), b"original").unwrap();
+    let request = LocalArtifactStagingRequest::new(
+        super::LocalArtifactRef::new("input".into()),
+        repo.clone(),
+        default_local_artifact_root(&repo),
+    );
+    let staged = stage_local_artifact(&request).unwrap();
+    fs::remove_file(source.join("payload")).unwrap();
+    assert!(matches!(
+        stage_local_artifact(&request),
+        Err(super::ArtifactStagingError::NoPrimaryFiles)
+    ));
+    assert_eq!(
+        fs::read(staged.staged_root().join("payload")).unwrap(),
+        b"original"
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing", source.join("link")).unwrap();
+        assert!(matches!(
+            stage_local_artifact(&request),
+            Err(super::ArtifactStagingError::Symlink { .. })
+        ));
+        assert_eq!(
+            fs::read(staged.staged_root().join("payload")).unwrap(),
+            b"original"
+        );
+    }
+}

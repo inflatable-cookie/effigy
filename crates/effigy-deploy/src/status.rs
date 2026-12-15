@@ -86,6 +86,20 @@ pub(super) fn run_deploy_history(
                     status: value
                         .get("status")
                         .and_then(Value::as_str)
+                        .or_else(|| {
+                            if value
+                                .get("blockers")
+                                .and_then(Value::as_array)
+                                .is_some_and(|b| !b.is_empty())
+                            {
+                                Some("blocked")
+                            } else {
+                                value
+                                    .get("provider_preflight")
+                                    .and_then(|p| p.get("status"))
+                                    .and_then(Value::as_str)
+                            }
+                        })
                         .unwrap_or("unknown")
                         .to_owned(),
                 }),
@@ -260,6 +274,59 @@ mod tests {
         let text = run_deploy_history(root.path(), "uat", None, false).unwrap();
         assert!(text.contains("Warnings (1)"));
         assert!(text.contains("bad.json"));
+    }
+    #[test]
+    fn history_derives_status_from_serialized_plan() {
+        use super::super::report::*;
+        let root = tempfile::tempdir().unwrap();
+        let dir = super::deploy_history_dir(root.path(), "uat");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plan = DeployPlanReport {
+            schema: PLAN_SCHEMA.into(),
+            schema_version: 1,
+            deployment_id: "attempt".into(),
+            env: "uat".into(),
+            provider: "test".into(),
+            provider_provenance: None,
+            app: DeployPlanApp {
+                name: "app".into(),
+                project_name: "project".into(),
+            },
+            code: DeployCodeRef {
+                requested_ref: "main".into(),
+                kind: "branch".into(),
+                resolved_ref: None,
+                resolved_commit: None,
+            },
+            release_policy: DeployReleasePolicyReport {
+                mode: "none".into(),
+                required: false,
+                gates_required: false,
+            },
+            artifact_policy: DeployArtifactPolicyReport {
+                mode: "none".into(),
+                blockers: vec![],
+            },
+            provider_preflight: DeployProviderPreflightReport {
+                status: "planned".into(),
+                checks: vec![],
+                blockers: vec![],
+            },
+            hooks: vec![],
+            health_checks: vec![],
+            warnings: vec![],
+            blockers: vec![],
+            written_report_path: None,
+            written_history_path: None,
+        };
+        for (blockers, expected) in [(vec![], "planned"), (vec!["blocked".into()], "blocked")] {
+            plan.blockers = blockers;
+            std::fs::write(dir.join("attempt.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+            let json: Value =
+                serde_json::from_str(&run_deploy_history(root.path(), "uat", None, true).unwrap())
+                    .unwrap();
+            assert_eq!(json["entries"][0]["status"], expected);
+        }
     }
     struct FailingScriptRunner;
 

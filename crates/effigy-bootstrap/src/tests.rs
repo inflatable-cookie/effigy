@@ -276,3 +276,54 @@ fn scp_short_name_normalization_and_spaced_submodule_paths() {
         Some(('é', "dir with spaces"))
     );
 }
+
+#[test]
+fn clean_first_submodule_retains_marker_and_detects_dirty_files() {
+    let root = tempfile::tempdir().unwrap();
+    let child = root.path().join("child");
+    let parent = root.path().join("parent");
+    std::fs::create_dir(&child).unwrap();
+    std::fs::create_dir(&parent).unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for dir in [&child, &parent] {
+        git(dir, &["init", "-q"]);
+        git(dir, &["config", "user.email", "test@example.test"]);
+        git(dir, &["config", "user.name", "Test"]);
+    }
+    std::fs::write(child.join("file"), "clean").unwrap();
+    git(&child, &["add", "file"]);
+    git(&child, &["commit", "-qm", "initial"]);
+    git(
+        &parent,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            child.to_str().unwrap(),
+            "vendor",
+        ],
+    );
+    git(&parent, &["commit", "-qam", "submodule"]);
+    let status = super::git_stdout(&parent, &["submodule", "status", "--recursive"]).unwrap();
+    assert!(status.starts_with(' '), "{status:?}");
+    assert!(super::prepare_submodules(&parent, true)
+        .unwrap()
+        .drift
+        .is_empty());
+    std::fs::write(parent.join("vendor/file"), "dirty").unwrap();
+    assert!(super::prepare_submodules(&parent, true).unwrap().drift[0].contains("local changes"));
+}

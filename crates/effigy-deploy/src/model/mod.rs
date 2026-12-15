@@ -160,7 +160,10 @@ pub(crate) fn detect_static_fallback(repo_root: &Path, dir: &str) -> Option<Stri
         "svelte.config.mjs",
         "svelte.config.cjs",
     ];
-    let fallback_regex = Regex::new(r#"fallback\s*:\s*["']([^"']+)["']"#).ok()?;
+    static FALLBACK_REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let fallback_regex = FALLBACK_REGEX.get_or_init(|| {
+        Regex::new(r#"fallback\s*:\s*["']([^"']+)["']"#).expect("valid fallback regex")
+    });
 
     for config_name in config_names {
         let path = service_root.join(config_name);

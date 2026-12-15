@@ -143,7 +143,7 @@ pub(super) struct DeployReportPaths {
 pub(super) fn deploy_active_path(repo_root: &Path, env: &str) -> PathBuf {
     repo_root
         .join(".effigy")
-        .join("runtime")
+        .join("state")
         .join("deploy")
         .join("active")
         .join(format!("{}.json", safe_path_component(env)))
@@ -225,8 +225,8 @@ pub(super) fn json_value<T: Serialize>(value: &T) -> Result<Value, DeployError> 
 #[cfg(test)]
 mod tests {
     use super::{
-        deploy_history_dir, deploy_latest_path, deploy_report_paths, read_optional_json,
-        write_json_report,
+        deploy_active_path, deploy_history_dir, deploy_latest_path, deploy_report_paths,
+        read_optional_json, write_json_report,
     };
     use serde_json::json;
     use std::path::Path;
@@ -234,6 +234,10 @@ mod tests {
     #[test]
     fn report_paths_cannot_escape_the_reports_root() {
         let root = Path::new("/repo");
+        assert_eq!(
+            deploy_active_path(root, "production"),
+            root.join(".effigy/state/deploy/active/production.json")
+        );
         // `safe_path_component` is `effigy_state::paths`'s, so a `..` segment
         // stays a file name instead of walking out of the report tree.
         assert_eq!(

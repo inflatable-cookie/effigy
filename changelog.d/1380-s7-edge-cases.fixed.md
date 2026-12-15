@@ -1,0 +1,1 @@
+Fix bootstrap submodule checks and ephemeral validation, preserve staged artifacts on invalid local inputs, surface OCI pull discovery errors, and correct deploy history statuses and active state paths.

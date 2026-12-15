@@ -11,7 +11,7 @@ pub(super) fn refuse_deploy_execution(
     output_json: bool,
 ) -> Result<String, DeployError> {
     let message = format!(
-        "`deploy {operation}` is not yet supported in v0.15; no deployment was executed. Full execution design is tracked in the deploy lane (Q-003)."
+        "`deploy {operation}` is not yet supported; no deployment was executed. Full execution design is tracked in the deploy lane (Q-003)."
     );
     // The one next step, shared by the text `next:` line and the JSON
     // `next_action`. The first command is runnable as written in this checkout.

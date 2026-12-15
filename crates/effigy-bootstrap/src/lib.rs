@@ -929,7 +929,7 @@ fn prepare_submodules(
         if !submodule.is_dir() {
             continue;
         }
-        if repo_has_uncommitted_changes(&submodule).unwrap_or(true) {
+        if repo_has_uncommitted_changes(&submodule)? {
             report.drift.push(format!(
                 "submodule `{path}` has local changes; left untouched"
             ));
@@ -968,7 +968,9 @@ fn git_stdout(repo_root: &Path, args: &[&str]) -> Result<String, BootstrapError>
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned())
 }
 
 fn run_git(repo_root: &Path, args: &[&str]) -> Result<(), BootstrapError> {

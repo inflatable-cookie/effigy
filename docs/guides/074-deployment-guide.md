@@ -221,7 +221,7 @@ what the old version recorded; they do not prove state, hooks, health or gates
 ran. The unsupported commands leave these files untouched:
 
 ```text
-.effigy/runtime/deploy/active/<env>.json
+.effigy/state/deploy/active/<env>.json
 .effigy/reports/deploy/<env>/latest.json
 .effigy/reports/deploy/<env>/history/<deployment-id>.json
 ```
