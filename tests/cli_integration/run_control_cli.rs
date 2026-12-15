@@ -17,9 +17,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-#[path = "support/sentinel.rs"]
-mod sentinel;
-use sentinel::Sentinels;
+use crate::sentinel::Sentinels;
 
 use effigy_kernel::observe::Observed;
 

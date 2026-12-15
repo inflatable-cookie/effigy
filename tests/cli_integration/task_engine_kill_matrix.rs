@@ -28,9 +28,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-#[path = "support/sentinel.rs"]
-mod sentinel;
-use sentinel::Sentinels;
+use crate::sentinel::Sentinels;
 
 const TASK: &str = r#"[tasks.hold]
 run = "sleep 300 & echo $! > grandchild.pid; echo $$ > leader.pid; wait"

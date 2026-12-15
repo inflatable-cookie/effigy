@@ -732,7 +732,7 @@ its own process, so the seam reaches nothing else. Its sibling,
 `settlements_start_their_own_budget_after_slow_or_failed_activations`, keeps
 `main`'s wall clock and reports the miss a loaded host causes. The same rule
 replaces the run lookup's host-sensitive promptness bounds with structural
-proofs (`tests/run_control_cli.rs`): a pending SQLite write transaction stays
+proofs (`tests/cli_integration/run_control_cli.rs`): a pending SQLite write transaction stays
 open through `effigy runs`, and fifty configured peers include damaged
 journals while local and peer-key lookups retain their ownership assertions.
 The two invoked run-deadline ceilings remain at their original numbers,

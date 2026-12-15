@@ -26,7 +26,7 @@ docstring. Use a disposable checkout: teardown retires the stack's containers,
 volumes and networks, and the proof asserts the engine inventory is unchanged
 afterwards.
 
-Real-engine signal settlement is proven by `tests/task_engine_kill_matrix.rs`
+Real-engine signal settlement is proven by `tests/cli_integration/task_engine_kill_matrix.rs`
 through `effigy test:task-engine:kill-matrix` on the host and
 `effigy test:task-engine:kill-matrix:linux` on a Linux engine host: owner
 INT/TERM/HUP/KILL, descendant closure, settled rows and honest owner-death

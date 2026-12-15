@@ -266,7 +266,7 @@ Two rules keep the answer honest:
   repository task may own a built-in word (contract `043`), so a lock conflict
   in a repository that declares a `tasks` task says the built-in inventory is
   unavailable there instead of suggesting `effigy tasks status …`;
-- `tests/suggested_commands.rs` collects every backtick-quoted `effigy …` form in
+- `tests/cli_integration/suggested_commands.rs` collects every backtick-quoted `effigy …` form in
   `src/` and `crates/`, substitutes its placeholders and parses it with this
   checkout's grammar. A suggestion that stops parsing fails
   `effigy test:feedback:suggestions`.

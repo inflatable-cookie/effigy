@@ -2092,7 +2092,7 @@ binding also refuse recovery. Backend operation still requires a usable
 context under the cleared environment.
 
 Signal settlement is proven against the real task engine, not by a packet
-observer: `tests/task_engine_kill_matrix.rs` runs the real Effigy binary and
+observer: `tests/cli_integration/task_engine_kill_matrix.rs` runs the real Effigy binary and
 settles owner INT/TERM/HUP/KILL, descendant closure, the released foreground
 gate and honest owner-death rows (`test:task-engine:kill-matrix`), and the same
 matrix runs on a Linux engine host

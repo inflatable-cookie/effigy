@@ -35,7 +35,7 @@
 # The real-daemon cases run under a private HOME, private state root and
 # unprivileged loopback ports, so they run beside a running machine gateway
 # and never read, signal or stop it.
-"test:gateway:operator:process" = { durable = true, run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_operator --no-capture --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 }
+"test:gateway:operator:process" = { durable = true, run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration -E 'test(gateway_operator::)' --no-capture --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 }
 "proof:gateway:bind-addresses" = { durable = true, visibility = "internal", group = "Maintenance", run = "python3 tests/scripts/gateway-bind-probe.py", timeout_ms = 10000 }
 # Contributor setup
 # Renamed 2026-10-22 so it does not read as the `effigy bootstrap` feature.
@@ -71,10 +71,10 @@
 
 "test:bundles:consumers" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { run = "sh scripts/oxide-selector.sh exec -- cargo build --profile discovery-proof -p effigy-kernel --features fault-injection --bin kernel-custody-fixture", timeout_ms = 600000 },
-  { run = "EFFIGY_BUNDLE_CONSUMERS=$HOME/Dev/legacy/sites/cbs:$HOME/Dev/legacy/sites/inventors:$HOME/Dev/projects/acowtancy:$HOME/Dev/legacy/libraries/decodelabs/chirp EFFIGY_ACTIVE_VERSION=0.15.0 EFFIGY_KERNEL_CUSTODY_FIXTURE=$PWD/target/discovery-proof/kernel-custody-fixture sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test bundle_pins --run-ignored only -E 'test(consumer_effective_)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
+  { run = "EFFIGY_BUNDLE_CONSUMERS=$HOME/Dev/legacy/sites/cbs:$HOME/Dev/legacy/sites/inventors:$HOME/Dev/projects/acowtancy:$HOME/Dev/legacy/libraries/decodelabs/chirp EFFIGY_ACTIVE_VERSION=0.15.0 EFFIGY_KERNEL_CUSTODY_FIXTURE=$PWD/target/discovery-proof/kernel-custody-fixture sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration --run-ignored only -E 'test(bundle_pins::) & test(consumer_effective_)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 
-"test:docs:parity" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test documentation_coverage_tests --filterset 'test(project_local_and_distributed_effigy_skills_have_semantic_parity) | test(public_help_families_and_current_contract_paths_are_documented)' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail", timeout_ms = 600000 }] }
+"test:docs:parity" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration --filterset 'test(documentation_coverage_tests::) & (test(project_local_and_distributed_effigy_skills_have_semantic_parity) | test(public_help_families_and_current_contract_paths_are_documented))' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail", timeout_ms = 600000 }] }
 
 "test:containers:isolated-dirs:compat" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(run_manifest_task_php_app_)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
@@ -241,11 +241,11 @@
 # Q-006 run control: lost-follow fault points (engine hooks, fault-injection
 # builds only), expiry, key races and stop; the CLI proofs drive the binary.
 "test:run-control" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --features fault-injection --lib -E 'test(/^runner::run_control::/) | test(/^runner::task_engine::admission::/)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 }] }
-"test:run-control:cli" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test run_control_cli --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 }] }
+"test:run-control:cli" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration -E 'test(run_control_cli::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 }] }
 "test:task-engine:consumer-baseline" = { durable = true, visibility = "internal", group = "Maintenance", admission = "heavy", run = [{ run = "python3 tests/scripts/sequence-consumer-baseline.py --commit 7df05cf3fada5fc9e338c730ad685299c042e040 {args}", timeout_ms = 1500000 }] }
 "qa:task-engine:sequence-consumers" = { visibility = "internal", group = "Maintenance", run = [{ run = "python3 tests/scripts/sequence-consumer-plans.py --binary target/discovery-proof/effigy {args}", timeout_ms = 900000 }] }
 
-"test:task-engine:kill-matrix" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test task_engine_kill_matrix --test-threads 2 --no-fail-fast --retries 0 --no-tests fail {args}", timeout_ms = 900000 }] }
+"test:task-engine:kill-matrix" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration -E 'test(task_engine_kill_matrix::)' --test-threads 2 --no-fail-fast --retries 0 --no-tests fail {args}", timeout_ms = 900000 }] }
 
 # Linux task-engine signal settlement runs in one private, disposable Colima VM
 # (2 CPU/3 GiB, private HOME, cache, Docker context and source copy); the
@@ -260,9 +260,9 @@
 # Vault policy retirement: source diagnostics and unchanged secret consumers.
 "test:secrets:policy:config-help" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh exec -- bash tests/scripts/vault-validation.sh cargo nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-builtin -p effigy --lib --test cli_output_tests -E 'test(config::docs::tests::) | test(cli_config_help_and_schema_omit_retired_vault_keys) | test(cli_general_and_work_help_show_grouped_public_tasks_only) | test(cli_help_remains_available_when_repository_task_discovery_fails) | test(cli_public_task_help_json_disables_forced_color) | test(cli_help_for_builtin_owned_help_matches_the_direct_command_exactly) | test(run_manifest_task_builtin_config_prints_reference) | test(run_manifest_task_builtin_config_schema_prints_canonical_template)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 }] }
 
-"test:secrets:manifest" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-manifest --lib --test secrets_config --test workspace_app_bundle -E 'binary(secrets_config) | binary(workspace_app_bundle) | test(composition::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 }] }
+"test:secrets:manifest" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-manifest --lib --test integration -E 'test(secrets_config::) | test(workspace_app_bundle::) | test(composition::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 }] }
 "test:secrets:policy:compatibility" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { run = "sh scripts/oxide-selector.sh exec -- bash tests/scripts/vault-validation.sh cargo nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy -p effigy-doctor -p effigy-cli --lib --test cli_output_tests --test documentation_coverage_tests -E 'test(state_apply_hook_receives_declared_state_secret) | test(/^manifest_schema::tests::manifest_schema_(accepts_every_documented_shape|rejects_each_bad_key_with_its_path)/) | test(cli_container_status_succeeds_with_unrelated_required_container_secrets) | test(cli_container_reset_succeeds_with_unrelated_required_container_secrets) | test(member_logs_inherit_pipeline_secret_redaction) | test(project_local_and_distributed_effigy_skills) | test(public_help_families) | test(builtin_help_topics_render_expected_content)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
+  { run = "sh scripts/oxide-selector.sh exec -- bash tests/scripts/vault-validation.sh cargo nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy -p effigy-doctor -p effigy-cli --lib --test cli_output_tests --test cli_integration -E 'test(state_apply_hook_receives_declared_state_secret) | test(/^manifest_schema::tests::manifest_schema_(accepts_every_documented_shape|rejects_each_bad_key_with_its_path)/) | test(cli_container_status_succeeds_with_unrelated_required_container_secrets) | test(cli_container_reset_succeeds_with_unrelated_required_container_secrets) | test(member_logs_inherit_pipeline_secret_redaction) | (test(documentation_coverage_tests::) & (test(project_local_and_distributed_effigy_skills) | test(public_help_families))) | test(builtin_help_topics_render_expected_content)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
 ] }
 
 "test:secrets:policy:consumers" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ task = "test:secrets:callers" }, { task = "test:secrets:cli" }, { task = "test:secrets:policy:compatibility" }, { task = "test:secrets:policy:config-help" }] }
@@ -273,7 +273,7 @@
 
 "test:secrets:callers" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ id = "vault-validation-short-root", run = "bash tests/scripts/vault-validation-tests.sh", timeout_ms = 120000 }, { run = "sh scripts/oxide-selector.sh exec -- bash tests/scripts/vault-validation.sh cargo nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy -p effigy-rhai --lib -E 'test(secrets_tests::) | test(secret_vault::tests::) | test(vault_generate_hook_tests::) | test(task_env_tests::) | test(secret_env::tests::) | test(secret_session::tests::) | (package(effigy-rhai) & test(secrets::))' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 }] }
 
-"test:secrets:cli" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh exec -- bash tests/scripts/vault-validation.sh cargo nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test secrets_local_dev_cli_tests --test secrets_vault_generate_cli_tests --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 }] }
+"test:secrets:cli" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh exec -- bash tests/scripts/vault-validation.sh cargo nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration -E 'test(secrets_local_dev_cli_tests::) | test(secrets_vault_generate_cli_tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 }] }
 
 # Common local commands
 "fmt:check" = { platform = "any", visibility = "public", group = "Development", description = "Check formatting with rustfmt without rewriting files.", run = "sh scripts/oxide-selector.sh fmt --all -- --check" }
@@ -309,7 +309,7 @@
 # prompt. The host-process supervisor route is covered by
 # `host_process_supervisor_spawns_with_the_session_secret_route`.
 "test:managed:session-secrets" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "managed-session-secrets-pty", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test managed_session_secrets_cli_tests --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 900000 },
+  { id = "managed-session-secrets-pty", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration -E 'test(managed_session_secrets_cli_tests::)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 900000 },
 ] }
 
 # Release and distribution proofs
@@ -682,7 +682,7 @@
 # mistyped argument gets, a guard that parses every `effigy …` form a message
 # suggests, and the key names `secrets doctor` prints.
 "test:feedback:suggestions" = { durable = true, visibility = "internal", group = "Maintenance", description = "Prove the targeted usage of an argument error and that every suggested command parses under this checkout's grammar.", run = [
-  { id = "suggested-commands", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test suggested_commands --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
+  { id = "suggested-commands", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration -E 'test(suggested_commands::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
   { id = "argument-error-text", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(cli::parse_error::tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
   { id = "parse-error-output", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_output_tests -E 'test(core_output_tests::cli_parse_error)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
   { id = "usage-hint", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-cli --lib -E 'test(usage_hint::tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
@@ -710,7 +710,7 @@
 # Run the Rhai library together so process-wide fixture leaks are observable.
 "test:release:rhai-generation-isolation" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { id = "shared-rhai-library", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-rhai --lib --no-fail-fast --retries 0 --no-tests fail -j 8", timeout_ms = 600000 },
-  { id = "production-hook-cli", run = "sh scripts/oxide-selector.sh nextest run -p effigy --test secrets_vault_generate_cli_tests --no-capture --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
+  { id = "production-hook-cli", run = "sh scripts/oxide-selector.sh nextest run -p effigy --test cli_integration -E 'test(secrets_vault_generate_cli_tests::)' --no-capture --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
   { id = "hook-cleanup", run = "sh scripts/oxide-selector.sh nextest run -p effigy --lib --filterset 'test(vault_generate_hook_tests)' --no-capture --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 "check:release:rhai-generation-isolation" = { visibility = "internal", group = "Maintenance", run = [
@@ -818,10 +818,10 @@ qa = { visibility = "public", group = "Validation", description = "Built-in test
 "test:fixtures:hygiene:environment" = { durable = true, visibility = "internal", run = [
   { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-containers --features fault-injection --lib -E 'test(environment::)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 900000 },
 ] }
-"test:fixtures:hygiene:reclaim" = { durable = true, visibility = "internal", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test task_engine_kill_matrix -E 'test(task_engine_reclaim_race_after_holder_kill_never_overlaps_runs)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 }] }
+"test:fixtures:hygiene:reclaim" = { durable = true, visibility = "internal", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_integration -E 'test(task_engine_kill_matrix::) & test(task_engine_reclaim_race_after_holder_kill_never_overlaps_runs)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 }] }
 
 "test:fixtures:hygiene:acceptance:once" = { durable = true, visibility = "internal", admission = "heavy", run = [
-  { run = "sh scripts/oxide-selector.sh nextest run --cargo-profile fixture-proof --config-file .config/nextest.toml --user-config-file none -p effigy --lib --test gateway_private --test gateway_operator --test cli_output_tests -E 'binary(gateway_private) | binary(gateway_operator) | binary(cli_output_tests)' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail -j 2", timeout_ms = 3100000 },
+  { run = "sh scripts/oxide-selector.sh nextest run --cargo-profile fixture-proof --config-file .config/nextest.toml --user-config-file none -p effigy --lib --test gateway_private --test cli_integration --test cli_output_tests -E 'binary(gateway_private) | (binary(cli_integration) & test(gateway_operator::)) | binary(cli_output_tests)' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail -j 2", timeout_ms = 3100000 },
 ] }
 
 "test:fixtures:hygiene:shared:recovery" = { durable = true, visibility = "internal", admission = "heavy", run = [
@@ -833,7 +833,7 @@ qa = { visibility = "public", group = "Validation", description = "Built-in test
 ] }
 
 "test:fixtures:hygiene:run-control" = { durable = true, visibility = "internal", run = [
-  { run = "sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file .config/nextest.toml --user-config-file none -p effigy --test run_control_cli --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail -j 2", timeout_ms = 900000 },
+  { run = "sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file .config/nextest.toml --user-config-file none -p effigy --test cli_integration -E 'test(run_control_cli::)' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail -j 2", timeout_ms = 900000 },
 ] }
 "test:fixtures:hygiene:container-policy" = { durable = true, visibility = "internal", run = [
   { run = "sh scripts/oxide-selector.sh nextest run --cargo-profile discovery-proof --config-file .config/nextest.toml --user-config-file none -p effigy-containers -E 'test(backend::tests::) | test(policy::compose_file::tests::)' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail -j 2", timeout_ms = 900000 },
