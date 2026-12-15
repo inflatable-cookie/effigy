@@ -865,7 +865,20 @@ pub struct BunRegistration {
 impl BunRegistration {
     pub(crate) fn normalize(&mut self) {
         self.consumers.sort();
-        self.consumers.dedup();
+        let mut consumers: Vec<BunConsumerReference> = Vec::with_capacity(self.consumers.len());
+        for consumer in self.consumers.drain(..) {
+            if let Some(existing) = consumers
+                .last_mut()
+                .filter(|item| item.same_claim(&consumer))
+            {
+                if existing.checkout_root.is_none() && consumer.checkout_root.is_some() {
+                    existing.checkout_root = consumer.checkout_root;
+                }
+            } else {
+                consumers.push(consumer);
+            }
+        }
+        self.consumers = consumers;
     }
 }
 
@@ -964,5 +977,39 @@ impl BunRegistrationIndex {
             (&left.package_name, &left.package_path)
                 .cmp(&(&right.package_name, &right.package_path))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_normalize_deduplicates_claims_and_keeps_checkout_evidence() {
+        let consumer_repo = PathBuf::from("/consumer");
+        let library_path = PathBuf::from("/library");
+        let checkout_root = PathBuf::from("/checkout");
+        let mut registration = BunRegistration {
+            package_name: "underlay".to_owned(),
+            package_path: PathBuf::from("/library/underlay"),
+            effigy_created: true,
+            consumers: vec![
+                BunConsumerReference {
+                    consumer_repo: consumer_repo.clone(),
+                    library_path: library_path.clone(),
+                    checkout_root: None,
+                },
+                BunConsumerReference {
+                    consumer_repo,
+                    library_path,
+                    checkout_root: Some(checkout_root.clone()),
+                },
+            ],
+        };
+
+        registration.normalize();
+
+        assert_eq!(registration.consumers.len(), 1);
+        assert_eq!(registration.consumers[0].checkout_root, Some(checkout_root));
     }
 }

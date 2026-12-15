@@ -609,34 +609,37 @@ impl CatalogResolver {
         fragment_name: &str,
     ) -> Result<HashMap<String, HashMap<String, toml::Value>>, CatalogError> {
         let mut variants = HashMap::new();
-        if let Ok(entries) = std::fs::read_dir(variants_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                // Only `.toml` presets are variants; anything else under
-                // `variants/` (README.md, .DS_Store, …) is ignored.
-                if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
-                    continue;
-                }
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let contents = std::fs::read_to_string(&path).map_err(|error| {
-                    CatalogError::InvalidServiceToml {
-                        name: fragment_name.to_string(),
-                        reason: format!(
-                            "failed to read variant preset `{stem}` from {}: {error}",
-                            path.display()
-                        ),
-                    }
-                })?;
-                variants.insert(
-                    stem.to_string(),
-                    Self::parse_param_variant(fragment_name, stem, &contents)?,
-                );
+        let entries = match std::fs::read_dir(variants_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(variants),
+            Err(error) => return Err(CatalogError::Io(error)),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if !path.is_file() {
+                continue;
             }
+            // Only `.toml` presets are variants; anything else under
+            // `variants/` (README.md, .DS_Store, …) is ignored.
+            if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let contents = std::fs::read_to_string(&path).map_err(|error| {
+                CatalogError::InvalidServiceToml {
+                    name: fragment_name.to_string(),
+                    reason: format!(
+                        "failed to read variant preset `{stem}` from {}: {error}",
+                        path.display()
+                    ),
+                }
+            })?;
+            variants.insert(
+                stem.to_string(),
+                Self::parse_param_variant(fragment_name, stem, &contents)?,
+            );
         }
         Ok(variants)
     }
@@ -1078,6 +1081,18 @@ mod tests {
             matches!(config_error, CatalogError::Io(_)),
             "{config_error:?}"
         );
+    }
+
+    #[test]
+    fn variants_directory_io_errors_are_not_silently_ignored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fragment_dir = write_fragment(dir.path(), "svc");
+        std::fs::write(fragment_dir.join("variants"), "not a directory")
+            .expect("variants path file");
+
+        let resolver = CatalogResolver::new(Some(dir.path().to_path_buf()));
+        let error = resolver.resolve("project/svc").unwrap_err();
+        assert!(matches!(error, CatalogError::Io(_)), "{error:?}");
     }
 
     #[test]

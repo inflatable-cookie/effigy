@@ -262,10 +262,15 @@ fn resolve_local_bundle_defaults(
     active_version: &str,
 ) -> Result<LocalBundleDefaults, ManifestError> {
     if !bundle_dir.is_dir() {
+        let source_type = match source.source_type {
+            BundleSourceType::Path => "path",
+            BundleSourceType::Git => "git",
+            BundleSourceType::Oci => "oci",
+        };
         return Err(ManifestError::Compose {
             path: manifest_path.to_path_buf(),
             detail: format!(
-                "`[bundle].base = {{ type = \"path\", dir = ... }}` must point at a directory, got {}",
+                "`[bundle].base` source type = \"{source_type}\" must resolve to a directory, got {}",
                 bundle_dir.display()
             ),
         });
@@ -1323,8 +1328,14 @@ fn apply_bundle_extend_path(
     if let (Some(default_table), Some(current_table)) =
         (default_value.as_table(), current_value.as_table())
     {
-        let mut combined = Value::Table(default_table.clone());
-        merge_values_with_incoming_overrides(&mut combined, &Value::Table(current_table.clone()));
+        let mut combined = Value::Table(current_table.clone());
+        let step_candidate = step_candidate_at_path(path);
+        merge_missing_table(
+            &mut combined,
+            &Value::Table(default_table.clone()),
+            0,
+            step_candidate,
+        );
         *current_value = combined;
         return Ok(());
     }
@@ -1336,23 +1347,15 @@ fn apply_bundle_extend_path(
     })
 }
 
-fn merge_values_with_incoming_overrides(current: &mut Value, incoming: &Value) {
-    if let (Some(current_table), Some(incoming_table)) =
-        (current.as_table_mut(), incoming.as_table())
-    {
-        for (key, incoming_value) in incoming_table {
-            match current_table.get_mut(key) {
-                Some(current_value) => {
-                    merge_values_with_incoming_overrides(current_value, incoming_value)
-                }
-                None => {
-                    current_table.insert(key.clone(), incoming_value.clone());
-                }
-            }
-        }
-    } else {
-        *current = incoming.clone();
+/// Preserve `merge_missing_table`'s context while applying an extension at a
+/// nested path: the root `tasks` map and `env` maps are not step tables, while
+/// task and command entries below them are.
+fn step_candidate_at_path(path: &str) -> bool {
+    let mut step_candidate = true;
+    for (depth, key) in path.split('.').enumerate() {
+        step_candidate = key != "env" && !(depth == 0 && key == "tasks");
     }
+    step_candidate
 }
 
 pub(super) fn lookup_value_at_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
@@ -1437,6 +1440,86 @@ mod correctness_tests {
                 toml::Value::String("mine".to_owned()),
             ]))
         );
+    }
+
+    #[test]
+    fn extending_a_step_table_preserves_executor_replacement() {
+        let mut current: Value =
+            toml::from_str("[tasks.generate]\ntask = 'custom-generator'\n").unwrap();
+        let defaults: Value =
+            toml::from_str("[tasks.generate]\nrhai = 'default-generator'\ntimeout_ms = 30\n")
+                .unwrap();
+
+        apply_bundle_extend_path(
+            Path::new("effigy.toml"),
+            &mut current,
+            &defaults,
+            "tasks.generate",
+        )
+        .unwrap();
+
+        assert_eq!(
+            lookup_value_at_path(&current, "tasks.generate.task"),
+            Some(&Value::String("custom-generator".to_owned()))
+        );
+        assert_eq!(lookup_value_at_path(&current, "tasks.generate.rhai"), None);
+        assert_eq!(
+            lookup_value_at_path(&current, "tasks.generate.timeout_ms"),
+            Some(&Value::Integer(30))
+        );
+
+        let mut deploy: Value =
+            toml::from_str("[deploy.model.services.build]\ntask = 'custom-build'\n").unwrap();
+        let deploy_defaults: Value =
+            toml::from_str("[deploy.model.services.build]\nrhai = 'default-build'\n").unwrap();
+        apply_bundle_extend_path(
+            Path::new("effigy.toml"),
+            &mut deploy,
+            &deploy_defaults,
+            "deploy.model.services.build",
+        )
+        .unwrap();
+        assert_eq!(
+            lookup_value_at_path(&deploy, "deploy.model.services.build.rhai"),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_materialized_non_path_bundle_reports_its_source_type() {
+        let root = tempfile::tempdir().unwrap();
+        for (source_type, label) in [
+            (BundleSourceType::Git, "git"),
+            (BundleSourceType::Oci, "oci"),
+        ] {
+            let source = ResolvedBundleSource {
+                source_type,
+                source_path: PathBuf::from("bundle-source"),
+                local_path: root.path().join(label),
+                version_hint: None,
+                stale: false,
+                fallback: None,
+                git_provenance: None,
+            };
+            let error = match resolve_local_bundle_defaults(
+                Path::new("effigy.toml"),
+                &source.local_path,
+                &BTreeMap::new(),
+                &source,
+                "0.0.0",
+            ) {
+                Err(error) => error,
+                Ok(_) => panic!("expected missing bundle directory error"),
+            };
+            let ManifestError::Compose { detail, .. } = error else {
+                panic!("expected compose error, got {error:?}");
+            };
+            assert!(
+                detail.contains(&format!("source type = \"{label}\"")),
+                "{detail}"
+            );
+            assert!(!detail.contains("type = \"path\""), "{detail}");
+        }
     }
 
     #[test]

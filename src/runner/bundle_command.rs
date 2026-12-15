@@ -159,35 +159,30 @@ fn walk_task_mode_graph(
     if !visiting.insert(identity.clone()) {
         return None;
     }
-    let value = read_toml_value(path)?;
-    let mut mode = task_mode_from_value(&value, name);
-    for include in include_entries(&value)? {
-        if include.path.trim().is_empty() {
-            visiting.remove(&identity);
-            return None;
-        }
-        let Some(resolved) = resolve_include_path(path, &include.path) else {
-            visiting.remove(&identity);
-            return None;
-        };
-        if !resolved.is_file() {
-            if include.optional {
-                continue;
-            }
-            visiting.remove(&identity);
-            return None;
-        }
-        match walk_task_mode_graph(&resolved, name, visiting) {
-            None => {
-                visiting.remove(&identity);
+    let result = (|| {
+        let value = read_toml_value(path)?;
+        let mut mode = task_mode_from_value(&value, name);
+        for include in include_entries(&value)? {
+            if include.path.trim().is_empty() {
                 return None;
             }
-            Some(Some(child)) => mode = Some(child),
-            Some(None) => {}
+            let resolved = resolve_include_path(path, &include.path)?;
+            if !resolved.is_file() {
+                if include.optional {
+                    continue;
+                }
+                return None;
+            }
+            match walk_task_mode_graph(&resolved, name, visiting) {
+                None => return None,
+                Some(Some(child)) => mode = Some(child),
+                Some(None) => {}
+            }
         }
-    }
+        Some(mode)
+    })();
     visiting.remove(&identity);
-    Some(mode)
+    result
 }
 
 struct IncludePeek {
@@ -755,6 +750,24 @@ fn source_type_label(source_type: BundleSourceType) -> &'static str {
 mod tests {
     use super::*;
     use effigy_context::{CapturedEnv, EffigyRuntimeContext};
+
+    #[test]
+    fn failed_task_mode_graph_walk_clears_visiting_after_early_return() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let manifest = directory.path().join("effigy.toml");
+        std::fs::write(&manifest, "[manifest]\ninclude = [42]\n").expect("write malformed");
+        let mut visiting = BTreeSet::new();
+
+        assert_eq!(walk_task_mode_graph(&manifest, "dev", &mut visiting), None);
+        assert!(visiting.is_empty());
+
+        std::fs::write(&manifest, "[tasks.dev]\nmode = 'tui'\n").expect("write valid");
+        assert_eq!(
+            walk_task_mode_graph(&manifest, "dev", &mut visiting),
+            Some(Some("tui".to_owned()))
+        );
+        assert!(visiting.is_empty());
+    }
 
     #[test]
     fn task_local_status_logs_and_stop_are_not_prepare_or_pin_paths() {
