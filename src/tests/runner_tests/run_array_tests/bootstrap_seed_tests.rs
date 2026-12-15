@@ -30,7 +30,7 @@ printf "%s\n" "$*" >> "$EFFIGY_TEST_DOCKER_ARGS_FILE"
 subcmd=""
 for arg in "$@"; do
   case "$arg" in
-    up|down|ps|logs|exec|kill|inspect|info)
+    up|down|ps|logs|exec|kill|inspect|info|volume)
       subcmd="$arg"
       break
       ;;
@@ -105,6 +105,11 @@ case "$subcmd" in
     rm -f "$state/running"
     printf "down\n" >> "$order"
     printf "compose-down\n"
+    ;;
+  volume)
+    # The bootstrap collision probe lists volumes on the Docker backend;
+    # this fixture owns none.
+    exit 0
     ;;
   *)
     printf "unexpected docker invocation: %s\n" "$*" >&2
