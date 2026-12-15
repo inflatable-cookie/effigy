@@ -1950,7 +1950,7 @@ mod detached_capture_tests {
         r,w=os.pipe()
         child=os.fork()
         if child==0:
-         os.close(r); signal.signal(signal.SIGTERM,signal.SIG_IGN); os.write(w,b'r'); os.close(w); time.sleep(0.7); open('late-write','w').write('bad'); os._exit(0)
+         os.close(r); signal.signal(signal.SIGTERM,signal.SIG_IGN); os.write(w,b'r'); os.close(w); time.sleep(0.3); open('late-write','w').write('bad'); os._exit(0)
         os.close(w); assert os.read(r,1)==b'r'; os.close(r); os._exit({exit_code})
         "#)).unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1969,7 +1969,7 @@ mod detached_capture_tests {
                 &[],
                 Instant::now() + Duration::from_secs(5),
             );
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(500));
             assert_eq!(result.is_ok(), exit_code == 0, "{result:?}");
             assert!(
                 !fixture.path().join("late-write").exists(),

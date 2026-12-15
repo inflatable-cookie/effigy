@@ -1438,7 +1438,8 @@ fn settlements_start_their_own_budget_after_slow_or_failed_activations() {
     let stack1 = env("stack");
     let fake1 = Fake::new();
     let render1 = closure("one");
-    let started = std::time::Instant::now();
+    let started = effigy_core::run_deadline::now();
+    let clock = std::cell::RefCell::new(None);
     let applied = reconcile(
         &ctx1,
         &stack1,
@@ -1453,26 +1454,23 @@ fn settlements_start_their_own_budget_after_slow_or_failed_activations() {
         },
         || {
             // A cold stack's bring-up, longer than the settlement budget.
-            std::thread::sleep(std::time::Duration::from_millis(900));
+            *clock.borrow_mut() = Some(SettleClock::outlive(
+                ctx1.cleanup_budget() + std::time::Duration::from_millis(200),
+            ));
             fake1.apply()
         },
     )
     .unwrap()
     .applied;
     assert_eq!(applied, Applied::Reconciled);
-    assert!(
-        started.elapsed() > ctx1.cleanup_budget(),
-        "the activation did not outlive the budget: {:?}",
-        started.elapsed()
-    );
-    // The activation run that follows the slow apply also settles on a budget
-    // of its own, and publishes `active`.
-    std::thread::sleep(std::time::Duration::from_millis(900));
+    // The held clock has advanced past the original budget.
+    assert!(effigy_core::run_deadline::now().duration_since(started) > ctx1.cleanup_budget());
     activate(&ctx1, &stack1, &[]).unwrap();
     assert!(record(&ctx1, &stack1).active());
     assert_eq!(fake1.calls(), ["apply"]);
     assert_store_sound(&ctx1);
 
+    drop(clock);
     // Phase 2: a failed activation settles on its own budget too, so the
     // record is left settled and the next up reconciles it from what is
     // running (effigy#447).
@@ -1488,6 +1486,7 @@ fn settlements_start_their_own_budget_after_slow_or_failed_activations() {
     let fake2 = Fake::new();
     fake2.queue(Err(BackendError::NotStarted("runtime refused".into())));
     let render2 = closure("one");
+    let clock = std::cell::RefCell::new(None);
     let failed = reconcile(
         &ctx2,
         &stack2,
@@ -1501,10 +1500,13 @@ fn settlements_start_their_own_budget_after_slow_or_failed_activations() {
             compose_files: &[],
         },
         || {
-            std::thread::sleep(std::time::Duration::from_millis(900));
+            *clock.borrow_mut() = Some(SettleClock::outlive(
+                ctx2.cleanup_budget() + std::time::Duration::from_millis(200),
+            ));
             fake2.apply()
         },
     );
+    drop(clock);
     assert!(matches!(failed, Err(EnvError::Backend(_))), "{failed:?}");
     assert!(!record(&ctx2, &stack2).active());
     assert_store_sound(&ctx2);

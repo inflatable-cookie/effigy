@@ -34,6 +34,19 @@ fn wait_gone(identity: &ProcessIdentity) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+// Observe the whole negative-assertion window, failing immediately if the
+// exact workload generation disappears rather than sleeping blindly.
+fn assert_alive_for(identity: &ProcessIdentity, window: Duration, message: &str) {
+    let until = Instant::now() + window;
+    loop {
+        assert!(alive(identity), "{message}");
+        let remaining = until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
 struct Observer {
     child: Child,
     input: ChildStdin,
@@ -290,10 +303,10 @@ fn probe_escaped_descendant_without_nonce_is_outside_every_owners_bound() {
         if action != "guard-kill" {
             signal(&observer.identity, libc::SIGKILL);
         }
-        std::thread::sleep(Duration::from_millis(1500));
-        assert!(
-            alive(&workload.0[1]),
-            "unidentifiable escaped process was signalled"
+        assert_alive_for(
+            &workload.0[1],
+            Duration::from_millis(1500),
+            "unidentifiable escaped process was signalled",
         );
     }
 }
@@ -475,10 +488,10 @@ fn probe_cleared_group_member_after_leader_exit_uses_only_available_evidence() {
         if action == "guard-kill" || group_capability {
             wait_gone(&workload.0[1]);
         } else {
-            std::thread::sleep(Duration::from_millis(1500));
-            assert!(
-                alive(&workload.0[1]),
-                "fallback signalled a member without evidence"
+            assert_alive_for(
+                &workload.0[1],
+                Duration::from_millis(1500),
+                "fallback signalled a member without evidence",
             );
         }
         if action == "observer-stop" {
