@@ -1,0 +1,1 @@
+Host-process logs remain readable after a macOS reboot renumbers `st_dev`: persisted provenance now matches the canonical file by inode on its verified parent filesystem, refreshes the current boot's device on commit, and still refuses replaced inodes or interrupted pre-reboot appends.
