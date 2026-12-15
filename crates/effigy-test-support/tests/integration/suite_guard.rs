@@ -76,7 +76,7 @@ fn selector_fails_and_names_a_setsid_child_that_traps_term_and_hup() {
         .arg("--")
         .arg(std::env::current_exe().expect("test binary"))
         .args([
-            "suite_guard_leaks_and_panics",
+            "suite_guard::suite_guard_leaks_and_panics",
             "--ignored",
             "--exact",
             "--nocapture",
@@ -104,7 +104,7 @@ fn selector_sweeps_after_the_runner_is_killed_mid_test() {
         .args(["--timeout", "5", "--"])
         .arg(std::env::current_exe().expect("test binary"))
         .args([
-            "suite_guard_child_outlives_runner",
+            "suite_guard::suite_guard_child_outlives_runner",
             "--ignored",
             "--exact",
             "--nocapture",
@@ -133,7 +133,7 @@ fn a_parent_bound_fixture_exits_when_its_runner_is_killed() {
         .args([
             "--ignored",
             "--exact",
-            "parent_bound_fixture_runner",
+            "suite_guard::parent_bound_fixture_runner",
             "--nocapture",
         ])
         .stdout(Stdio::piped())

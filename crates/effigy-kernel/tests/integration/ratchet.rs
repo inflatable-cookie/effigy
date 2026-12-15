@@ -1,4 +1,4 @@
-#[path = "../qa/ratchet.rs"]
+#[path = "../../qa/ratchet.rs"]
 mod ratchet;
 use ratchet::*;
 fn counts(source: &str) -> std::collections::BTreeMap<String, usize> {
