@@ -36,7 +36,11 @@ pub(crate) fn path_relative_to_root(root: &Path, path: &Path) -> PathBuf {
 }
 
 pub(crate) fn safe_oci_pull_dir_name(reference: &str) -> String {
-    format!("{}-{:016x}", slugify(reference), stable_hash(reference))
+    // Redact here as well as at the call site: a pull directory name ends up
+    // in paths and error reports, so embedded registry credentials must never
+    // reach the slug or the hash input, whoever passes the reference in.
+    let redacted = redact_oci_reference(reference);
+    format!("{}-{:016x}", slugify(&redacted), stable_hash(&redacted))
 }
 
 pub(crate) fn digest_from_ref(reference: &str) -> Option<String> {

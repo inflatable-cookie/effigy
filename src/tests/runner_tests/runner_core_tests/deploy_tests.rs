@@ -1377,10 +1377,28 @@ fn run_deploy_plan_blocks_required_release_without_tag_ref() {
         output_json: true,
     }))
     .expect_err("production plan should be blocked");
-    let rendered = out.to_string();
+    // A blocked `--json` plan is a structured failure: its `Display` text is
+    // the generic summary, so the blockers are asserted on the structured
+    // JSON details and payload instead.
+    let details = out
+        .json_error_details()
+        .expect("a blocked plan carries structured json details");
     assert!(
-        rendered.contains("release_policy `required`"),
-        "got: {rendered}"
+        details.contains("release_policy `required`"),
+        "got: {details}"
+    );
+    let payload = out
+        .json_error_value()
+        .expect("a blocked plan carries a structured json payload");
+    let blockers = payload["blockers"]
+        .as_array()
+        .expect("the plan payload lists its blockers");
+    assert!(
+        blockers
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(|blocker| blocker.contains("release_policy `required`")),
+        "got: {payload}"
     );
 }
 

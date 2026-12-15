@@ -27,6 +27,21 @@ pub(super) fn load_deploy_config(repo_root: &Path) -> Result<ManifestDeployConfi
 pub(super) fn parse_deploy_config(
     deploy_value: &toml::Value,
 ) -> Result<ManifestDeployConfig, DeployError> {
+    // `deny_unknown_fields` cannot coexist with the `#[serde(flatten)]` env
+    // map below (serde then refuses every environment name), so the
+    // top-level check is explicit: the only non-environment keys are
+    // `providers` and `model`, and every other key must be an environment
+    // table. A scalar there is a typo (for example `release_polcy` written
+    // under `[deploy]`), never an environment.
+    if let toml::Value::Table(table) = deploy_value {
+        for (key, value) in table {
+            if !matches!(key.as_str(), "providers" | "model") && !value.is_table() {
+                return Err(DeployError::task_invocation(format!(
+                    "failed to parse composed `[deploy]` config: unknown field `{key}`; `[deploy]` keys are `providers`, `model`, or an environment table such as `[deploy.production]`"
+                )));
+            }
+        }
+    }
     deploy_value.clone().try_into().map_err(|error| {
         DeployError::task_invocation(format!(
             "failed to parse composed `[deploy]` config: {error}"
@@ -147,6 +162,7 @@ fn undeclared_environment_message(name: &str, declared: &[String]) -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ManifestDeployEnvConfig {
     pub(super) provider: ManifestDeployProviderSelection,
     pub(super) state: Option<String>,
@@ -277,7 +293,7 @@ fn default_code_ref() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArtifactPolicy, ManifestDeployConfig, ReleasePolicy};
+    use super::{parse_deploy_config, ArtifactPolicy, ManifestDeployConfig, ReleasePolicy};
 
     fn config(environments: &[&str], production_state: bool) -> ManifestDeployConfig {
         let mut envs = std::collections::BTreeMap::new();
@@ -362,6 +378,39 @@ mod tests {
             .expect("declared environment");
         assert!(!resolved.is_development());
         assert_eq!(resolved.state(), Some("production"));
+    }
+
+    #[test]
+    fn a_typo_in_an_environment_key_is_refused_instead_of_using_defaults() {
+        // `release_polcy` must not silently fall back to the permissive
+        // default release policy.
+        let deploy_value: toml::Value =
+            toml::from_str("[uat]\nprovider = \"render\"\nrelease_polcy = \"required\"\n")
+                .expect("toml value");
+        let error =
+            parse_deploy_config(&deploy_value).expect_err("an unknown environment key is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("failed to parse composed `[deploy]` config"),
+            "got: {message}"
+        );
+        assert!(
+            message.contains("unknown field `release_polcy`"),
+            "got: {message}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_top_level_deploy_key_is_refused() {
+        let deploy_value: toml::Value =
+            toml::from_str("release_polcy = \"required\"\n").expect("toml value");
+        let error =
+            parse_deploy_config(&deploy_value).expect_err("an unknown `[deploy]` key is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown field `release_polcy`"),
+            "got: {message}"
+        );
     }
 
     #[test]

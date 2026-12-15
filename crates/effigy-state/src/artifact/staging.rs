@@ -150,13 +150,26 @@ pub fn stage_oci_artifact(
     }
 
     let source_ref = ArtifactSourceRef::Oci(request.source.clone());
-    let staged_root = request
-        .artifact_root
-        .join(staging_dir_name(Path::new(request.source.reference())));
-    prepare_staging_root(&staged_root, &request.pulled_root)?;
 
-    let mut staged_files = Vec::with_capacity(request.primary_files.len());
+    // Validate everything before `prepare_staging_root` wipes the staged
+    // directory: a failed re-stage must never destroy a previously valid
+    // staged artifact that a consumer may still be reading.
+    let digest = match (
+        digest_from_ref(request.source.reference()),
+        request.digest.as_deref(),
+    ) {
+        (Some(pinned), Some(observed)) if pinned != observed => {
+            return Err(ArtifactStagingError::DigestMismatch {
+                pinned,
+                observed: observed.to_owned(),
+            });
+        }
+        (Some(pinned), _) => Some(pinned),
+        (None, observed) => observed.map(str::to_owned),
+    };
+
     let pulled_root = request.pulled_root.canonicalize().ok();
+    let mut validated_sources = Vec::with_capacity(request.primary_files.len());
     for primary_file in &request.primary_files {
         // Pull reports are untrusted input: a staged path must stay inside both
         // the pull directory and the staging directory.
@@ -182,7 +195,9 @@ pub fn stage_oci_artifact(
             }
         }
         if !source_path.is_file() {
-            return Err(ArtifactStagingError::SourceNotFile { path: source_path });
+            return Err(ArtifactStagingError::SourceNotFile {
+                path: source_path.clone(),
+            });
         }
         let inside_pull_root = source_path
             .canonicalize()
@@ -194,26 +209,23 @@ pub fn stage_oci_artifact(
                 path: primary_file.clone(),
             });
         }
+        validated_sources.push((primary_file.clone(), source_path));
+    }
+
+    let staged_root = request
+        .artifact_root
+        .join(staging_dir_name(Path::new(&request.source.redacted())));
+    prepare_staging_root(&staged_root, &request.pulled_root)?;
+
+    let mut staged_files = Vec::with_capacity(validated_sources.len());
+    for (primary_file, source_path) in &validated_sources {
         let staged_payload = staged_root.join(primary_file);
-        copy_file(&source_path, &staged_payload)?;
+        copy_file(source_path, &staged_payload)?;
         staged_files.push(staged_payload);
     }
 
     let mut metadata =
         ArtifactMetadata::new(request.kind, &source_ref, staged_root.clone(), staged_files);
-    let digest = match (
-        digest_from_ref(request.source.reference()),
-        request.digest.as_deref(),
-    ) {
-        (Some(pinned), Some(observed)) if pinned != observed => {
-            return Err(ArtifactStagingError::DigestMismatch {
-                pinned,
-                observed: observed.to_owned(),
-            });
-        }
-        (Some(pinned), _) => Some(pinned),
-        (None, observed) => observed.map(str::to_owned),
-    };
     if let Some(digest) = digest {
         metadata = metadata.with_digest(digest);
     }

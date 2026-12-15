@@ -21,7 +21,17 @@ pub(super) fn resolve_code_ref(
 ) -> Result<DeployCodeRef, DeployError> {
     if requested == "release-tag" {
         let tag = git_output(repo_root, &["describe", "--tags", "--abbrev=0"]).ok();
-        let commit = git_output(repo_root, &["rev-parse", tag.as_deref().unwrap_or("HEAD")]).ok();
+        let commit = git_output(
+            repo_root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                tag.as_deref().unwrap_or("HEAD"),
+            ],
+        )
+        .ok();
         return Ok(DeployCodeRef {
             requested_ref: requested.to_owned(),
             kind: "tag".to_owned(),
@@ -31,7 +41,14 @@ pub(super) fn resolve_code_ref(
     }
     let (kind, value) = requested.split_once(':').unwrap_or(("branch", requested));
     let commit = match kind {
-        "branch" | "tag" => git_output(repo_root, &["rev-parse", value]).ok(),
+        // `--end-of-options` keeps a value such as `--upload-pack=…` a
+        // (nonexistent) revision name instead of a git option. `rev-parse`
+        // without `--verify` would also echo an ambiguous value back.
+        "branch" | "tag" => git_output(
+            repo_root,
+            &["rev-parse", "--verify", "--quiet", "--end-of-options", value],
+        )
+        .ok(),
         "sha" => Some(value.to_owned()),
         other => {
             return Err(DeployError::task_invocation(format!(
@@ -84,6 +101,16 @@ mod tests {
             resolved.resolved_ref.as_deref(),
             Some("0123456789abcdef0123456789abcdef01234567")
         );
+    }
+
+    #[test]
+    fn an_option_shaped_ref_is_a_revision_name_never_a_git_option() {
+        // Without the end-of-options guard this value is a rev-parse option
+        // whose help text would be reported as the resolved commit.
+        let resolved = resolve_code_ref(Path::new("."), "branch:--help")
+            .expect("an option-shaped ref still resolves as a branch");
+        assert_eq!(resolved.kind, "branch");
+        assert_eq!(resolved.resolved_commit, None);
     }
 
     #[test]

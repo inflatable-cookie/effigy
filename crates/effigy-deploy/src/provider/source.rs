@@ -165,13 +165,19 @@ fn ensure_git_checkout(
         run_git(
             repo_root,
             None,
-            &["clone", "--no-checkout", url, &local_path.to_string_lossy()],
+            &[
+                "clone",
+                "--no-checkout",
+                "--",
+                url,
+                &local_path.to_string_lossy(),
+            ],
         )?;
     } else {
         run_git(
             local_path,
             Some(local_path),
-            &["remote", "set-url", "origin", url],
+            &["remote", "set-url", "origin", "--", url],
         )?;
     }
     let Some(pinned) = pinned else {
@@ -179,12 +185,12 @@ fn ensure_git_checkout(
         run_git(
             local_path,
             Some(local_path),
-            &["fetch", "--depth", "1", "origin", reference],
+            &["fetch", "--depth", "1", "origin", "--", reference],
         )?;
         run_git(
             local_path,
             Some(local_path),
-            &["checkout", "--detach", "FETCH_HEAD"],
+            &["checkout", "--detach", "--end-of-options", "FETCH_HEAD"],
         )?;
         return Ok(GitCheckoutResolution::Fetched);
     };
@@ -201,14 +207,14 @@ fn ensure_git_checkout(
         let fetched_ref = run_git(
             local_path,
             Some(local_path),
-            &["fetch", "--depth", "1", "origin", fetch_source],
+            &["fetch", "--depth", "1", "origin", "--", fetch_source],
         )
         .is_ok();
         if !fetched_ref || !git_rev_exists(local_path, pinned) {
             run_git(
                 local_path,
                 Some(local_path),
-                &["fetch", "--depth", "1", "origin", pinned],
+                &["fetch", "--depth", "1", "origin", "--", pinned],
             )?;
         }
     }
@@ -229,7 +235,7 @@ fn materialize_checkout(local_path: &Path, commit: Option<&str>) -> Result<(), D
     run_git(
         local_path,
         Some(local_path),
-        &["checkout", "--detach", target],
+        &["checkout", "--detach", "--end-of-options", target],
     )
 }
 
@@ -243,7 +249,13 @@ fn offline_provider_message(provider_name: &str, local_path: &Path, detail: &str
 fn git_head(local_path: &Path) -> Result<Option<String>, DeployError> {
     let output = run_git_output(
         Some(local_path),
-        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            "HEAD",
+        ],
         |error| {
             DeployError::task_invocation(format!(
                 "failed to run git for deploy provider package in {}: {error}",
@@ -264,7 +276,13 @@ fn git_head(local_path: &Path) -> Result<Option<String>, DeployError> {
 fn git_rev_exists(local_path: &Path, reference: &str) -> bool {
     run_git_output(
         Some(local_path),
-        &["rev-parse", "--verify", "--quiet", reference],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            reference,
+        ],
         |_| (),
         |_| (),
     )

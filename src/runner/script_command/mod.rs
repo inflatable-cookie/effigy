@@ -6,10 +6,9 @@ use effigy_containers::ContainerCapturedExecOperation;
 use effigy_context::TaskSourceContext;
 use effigy_execution::ExecutionSurface;
 use effigy_rhai::{
-    execute_rhai_script_with_runtime_context_and_secret_policy, install_stop_requested_flag,
-    load_script, load_script_args_from_env, required_env, HostCallbacks, HostCommandOutput,
-    RhaiSecretPolicy, RhaiSecretTarget, ScriptContext, EFFIGY_RHAI_REPO_ROOT,
-    EFFIGY_RHAI_TASK_NAME,
+    install_stop_requested_flag, load_script, load_script_args_from_env, required_env,
+    HostCallbacks, HostCommandOutput, RhaiSecretPolicy, RhaiSecretTarget, ScriptContext,
+    EFFIGY_RHAI_REPO_ROOT, EFFIGY_RHAI_TASK_NAME,
 };
 
 use effigy_cli::{ContainerArgs, ContainerSubcommand, InternalScriptRunArgs, TaskInvocation};
@@ -79,6 +78,27 @@ pub(in crate::runner) fn execute_repo_rhai_script_with_secret_policy(
     args: &[String],
     policy: RhaiSecretPolicy<'_>,
 ) -> Result<(), RunnerError> {
+    execute_repo_rhai_script_with_secret_policy_and_env(
+        repo_root,
+        task_name,
+        file,
+        args,
+        policy,
+        &[],
+    )
+}
+
+/// Execute a repo script under an explicit secret policy plus host-env values
+/// visible only to this run (deploy provider context/report paths). The
+/// process environment is never mutated.
+pub(in crate::runner) fn execute_repo_rhai_script_with_secret_policy_and_env(
+    repo_root: &Path,
+    task_name: &str,
+    file: &Path,
+    args: &[String],
+    policy: RhaiSecretPolicy<'_>,
+    host_env: &[(String, String)],
+) -> Result<(), RunnerError> {
     let context = ScriptContext {
         cwd: repo_root.to_path_buf(),
         repo_root: repo_root.to_path_buf(),
@@ -87,13 +107,14 @@ pub(in crate::runner) fn execute_repo_rhai_script_with_secret_policy(
     };
     let script = load_script(file, &context.cwd).map_err(map_rhai_error)?;
     let runtime_context = active_runtime_context().map(attach_internal_task_source);
-    execute_rhai_script_with_runtime_context_and_secret_policy(
+    effigy_rhai::execute_rhai_script_with_runtime_context_and_secret_policy_and_host_env(
         &context,
         runtime_context.as_ref(),
         &script,
         args,
         &host_callbacks(),
         policy,
+        host_env,
     )
     .map_err(map_rhai_error)
 }

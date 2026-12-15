@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use effigy_rhai::RhaiSecretPolicy;
@@ -12,6 +11,10 @@ use super::DeployProviderPackage;
 use crate::DeployError;
 
 /// Host callback for executing a deploy provider's Rhai script under a secret policy.
+///
+/// `env` carries host values visible only to this script run (the provider
+/// context and report paths); implementations must not publish them into
+/// the process environment.
 pub trait DeployScriptRunner {
     fn run_script(
         &self,
@@ -19,6 +22,7 @@ pub trait DeployScriptRunner {
         task_name: &str,
         file: &Path,
         args: &[String],
+        env: &[(String, String)],
         policy: RhaiSecretPolicy<'_>,
     ) -> Result<(), DeployError>;
 }
@@ -110,11 +114,6 @@ fn run_provider_phase(
     plan: bool,
     script_runner: &dyn DeployScriptRunner,
 ) -> Result<Option<DeployProviderPhaseReport>, DeployError> {
-    let _guard = provider_script_env_lock().lock().map_err(|error| {
-        DeployError::task_invocation(format!(
-            "failed to lock deploy provider script environment: {error}"
-        ))
-    })?;
     let workspace = provider_phase_workspace(repo_root, provider_name, phase)?;
     let refusal = plan_mode_secret_refusal(provider_name, phase);
     let secret_policy = if plan {
@@ -125,21 +124,22 @@ fn run_provider_phase(
     let context_path = workspace.path.join("context.json");
     let report_path = workspace.path.join("report.json");
     write_provider_json(&context_path, &context)?;
-    let _env_guard = ScopedProviderEnvOverride::set(&[
+    let env = [
         (
-            "EFFIGY_DEPLOY_PROVIDER_CONTEXT",
+            "EFFIGY_DEPLOY_PROVIDER_CONTEXT".to_owned(),
             context_path.display().to_string(),
         ),
         (
-            "EFFIGY_DEPLOY_PROVIDER_REPORT",
+            "EFFIGY_DEPLOY_PROVIDER_REPORT".to_owned(),
             report_path.display().to_string(),
         ),
-    ]);
+    ];
     script_runner.run_script(
         repo_root,
         &format!("deploy-provider:{provider_name}:{phase}"),
         &package.root.join(script),
         &[],
+        &env,
         secret_policy,
     )?;
     if !report_path.is_file() {
@@ -160,11 +160,6 @@ fn run_provider_phase(
     })?;
     validate_provider_phase_report(provider_name, phase, &report)?;
     Ok(Some(report))
-}
-
-fn provider_script_env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 /// A provider phase's context/report directory. It lives under the checkout's
@@ -299,38 +294,96 @@ fn write_provider_json(path: &Path, value: &Value) -> Result<(), DeployError> {
     })
 }
 
-struct ScopedProviderEnvOverride {
-    previous: Vec<(&'static str, Option<String>)>,
-}
-
-impl ScopedProviderEnvOverride {
-    fn set(values: &[(&'static str, String)]) -> Self {
-        let previous = values
-            .iter()
-            .map(|(key, _)| (*key, std::env::var(key).ok()))
-            .collect::<Vec<_>>();
-        for (key, value) in values {
-            std::env::set_var(key, value);
-        }
-        Self { previous }
-    }
-}
-
-impl Drop for ScopedProviderEnvOverride {
-    fn drop(&mut self) {
-        for (key, value) in self.previous.iter().rev() {
-            if let Some(value) = value {
-                std::env::set_var(key, value);
-            } else {
-                std::env::remove_var(key);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{is_provider_phase_workspace_name, PROVIDER_PHASE_SWEEP_LIMIT};
+    use super::{
+        is_provider_phase_workspace_name, run_provider_preflight, PROVIDER_PHASE_SWEEP_LIMIT,
+    };
+    use crate::provider::descriptor::{
+        DeployProviderCapabilities, DeployProviderDescriptor, DeployProviderMetadata,
+    };
+    use crate::provider::{DeployProviderPackage, DeployProviderProvenance};
+    use crate::{DeployError, DeployScriptRunner};
+    use effigy_rhai::RhaiSecretPolicy;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    struct CapturingRunner {
+        env: Mutex<Vec<(String, String)>>,
+    }
+
+    impl DeployScriptRunner for CapturingRunner {
+        fn run_script(
+            &self,
+            _repo_root: &Path,
+            _task_name: &str,
+            _file: &Path,
+            _args: &[String],
+            env: &[(String, String)],
+            _policy: RhaiSecretPolicy<'_>,
+        ) -> Result<(), DeployError> {
+            *self.env.lock().expect("capture lock") = env.to_vec();
+            let report_path = env
+                .iter()
+                .find(|(key, _)| key == "EFFIGY_DEPLOY_PROVIDER_REPORT")
+                .map(|(_, value)| value.clone())
+                .expect("report path is passed to the runner");
+            std::fs::write(
+                report_path,
+                r#"{"schema":"effigy.deploy-provider.report.v1","phase":"preflight","provider":"acme","status":"planned","checks":[],"warnings":[],"blockers":[],"files":[]}"#,
+            )
+            .map_err(|error| DeployError::task_invocation(error.to_string()))
+        }
+    }
+
+    #[test]
+    fn provider_phase_env_reaches_the_runner_without_touching_the_process_env() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let package = DeployProviderPackage {
+            root: root.path().to_path_buf(),
+            descriptor: DeployProviderDescriptor {
+                provider: DeployProviderMetadata {
+                    schema: "effigy.deploy-provider.v1".to_owned(),
+                    name: "acme".to_owned(),
+                    display_name: "Acme".to_owned(),
+                    version: "1.0.0".to_owned(),
+                },
+                capabilities: DeployProviderCapabilities {
+                    preflight: Some("preflight.rhai".to_owned()),
+                    ..DeployProviderCapabilities::default()
+                },
+                policy: Default::default(),
+            },
+            provenance: DeployProviderProvenance::path(),
+            warnings: Vec::new(),
+        };
+        let runner = CapturingRunner {
+            env: Mutex::new(Vec::new()),
+        };
+        let before = std::env::var("EFFIGY_DEPLOY_PROVIDER_CONTEXT").ok();
+        let report = run_provider_preflight(
+            root.path(),
+            "acme",
+            &package,
+            serde_json::json!({ "phase": "preflight" }),
+            &runner,
+        )
+        .expect("preflight phase runs")
+        .expect("preflight capability reports");
+        assert_eq!(report.provider, "acme");
+        let captured = runner.env.lock().expect("capture lock").clone();
+        let context_path = captured
+            .iter()
+            .find(|(key, _)| key == "EFFIGY_DEPLOY_PROVIDER_CONTEXT")
+            .map(|(_, value)| value.clone())
+            .expect("context path is passed to the runner");
+        assert!(context_path.ends_with("context.json"), "{context_path}");
+        assert_eq!(
+            std::env::var("EFFIGY_DEPLOY_PROVIDER_CONTEXT").ok(),
+            before,
+            "the process environment is never mutated"
+        );
+    }
 
     #[test]
     fn simultaneous_workspaces_are_distinct() {

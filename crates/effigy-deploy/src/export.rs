@@ -3,7 +3,7 @@ use std::path::Path;
 use serde_json::json;
 
 use super::config::load_deploy_config;
-use super::model::derive::derive_deploy_model;
+use super::model::derive::derive_deploy_model_from_config;
 use super::model::production::reserved_local_domains;
 use super::model::*;
 use super::provider::context::{build_provider_context, DeployProviderContextRequest};
@@ -22,7 +22,8 @@ pub(super) fn run_deploy_export(
 ) -> Result<String, DeployError> {
     let config = load_deploy_config(repo_root)?;
     let resolved_env = config.resolve_environment(env)?;
-    let model = derive_deploy_model(repo_root, resolved_env.name.as_deref())?;
+    // Reuse the config loaded above instead of loading the manifest twice.
+    let model = derive_deploy_model_from_config(repo_root, &config, resolved_env.name.as_deref())?;
     let provider_name = provider.as_str();
 
     if let Some(env_config) = resolved_env.config.as_ref() {

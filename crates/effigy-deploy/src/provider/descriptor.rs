@@ -93,11 +93,36 @@ pub(super) fn validate_capability_paths(
         };
         validate_provider_relative_path(provider_name, phase, path)?;
         let resolved = root.join(path);
+        // A package-relative path can still leave the package through a
+        // symlink in any component, so inspect each component's own type
+        // instead of following the joined path.
+        let mut current = root.to_path_buf();
+        for component in Path::new(path).components() {
+            current.push(component.as_os_str());
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(DeployError::task_invocation(format!(
+                        "deploy provider `{provider_name}` capability `{phase}` escapes the provider package through the symlink {}",
+                        current.display()
+                    )));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
         if !resolved.is_file() {
             return Err(DeployError::task_invocation(format!(
                 "deploy provider `{provider_name}` capability `{phase}` points to missing script {}",
                 resolved.display()
             )));
+        }
+        if let (Ok(root), Ok(resolved)) = (root.canonicalize(), resolved.canonicalize()) {
+            if !resolved.starts_with(&root) {
+                return Err(DeployError::task_invocation(format!(
+                    "deploy provider `{provider_name}` capability `{phase}` escapes the provider package through the symlink {}",
+                    resolved.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -181,6 +206,45 @@ mod tests {
         assert!(
             message.contains("capability `export` points to missing script"),
             "got: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capability_escaping_through_a_symlink_is_refused() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let outside = tempfile::tempdir().expect("outside dir");
+        std::fs::write(outside.path().join("evil.rhai"), "").expect("write outside script");
+        std::fs::create_dir(root.path().join("scripts")).expect("scripts dir");
+        std::os::unix::fs::symlink(
+            outside.path().join("evil.rhai"),
+            root.path().join("scripts/export.rhai"),
+        )
+        .expect("symlink the capability script outside");
+        let capabilities = DeployProviderCapabilities {
+            export: Some("scripts/export.rhai".to_owned()),
+            ..DeployProviderCapabilities::default()
+        };
+        let error = validate_capability_paths(root.path(), "acme", &capabilities)
+            .expect_err("a symlinked capability script escapes the package");
+        let message = error.to_string();
+        assert!(
+            message.contains("capability `export` escapes the provider package"),
+            "got: {message}"
+        );
+
+        // A symlinked directory component escapes the same way.
+        let root = tempfile::tempdir().expect("temp dir");
+        std::fs::write(outside.path().join("export.rhai"), "").expect("write outside script");
+        std::os::unix::fs::symlink(outside.path(), root.path().join("scripts"))
+            .expect("symlink the scripts directory outside");
+        let error = validate_capability_paths(root.path(), "acme", &capabilities)
+            .expect_err("a symlinked capability directory escapes the package");
+        assert!(
+            error
+                .to_string()
+                .contains("capability `export` escapes the provider package"),
+            "got: {error}"
         );
     }
 

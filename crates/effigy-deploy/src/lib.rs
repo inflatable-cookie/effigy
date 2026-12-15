@@ -84,15 +84,57 @@ pub(crate) fn render_command_result(
     text: String,
 ) -> Result<String, DeployError> {
     if output_json {
-        let rendered = json.to_string();
         if ok {
-            Ok(rendered)
+            Ok(json.to_string())
         } else {
-            Err(DeployError::task_invocation(rendered))
+            // A JSON failure travels as structured JSON with its human facts
+            // paired, so `--json` callers parse one envelope instead of
+            // scraping JSON out of a plain error string.
+            let human = DeployError::task_invocation(text).human_error();
+            Err(DeployError::structured_json(json, false, human))
         }
     } else if ok {
         Ok(text)
     } else {
         Err(DeployError::task_invocation(text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_command_result;
+    use crate::DeployError;
+    use serde_json::json;
+
+    #[test]
+    fn a_failed_json_result_is_structured_with_its_human_facts() {
+        let error = render_command_result(
+            true,
+            false,
+            json!({ "ok": false, "blockers": ["nope"] }),
+            "deploy is blocked\nnext: fix the blocker".to_owned(),
+        )
+        .expect_err("a blocked plan fails");
+        assert!(
+            matches!(error, DeployError::StructuredJson(_)),
+            "got: {error}"
+        );
+        let rendered: serde_json::Value =
+            serde_json::from_str(error.rendered_output().expect("json payload")).expect("parse");
+        assert_eq!(rendered, json!({ "ok": false, "blockers": ["nope"] }));
+        assert_eq!(error.human_error().what_failed(), "deploy is blocked");
+    }
+
+    #[test]
+    fn a_failed_text_result_stays_a_plain_message() {
+        let error = render_command_result(
+            false,
+            false,
+            json!({ "ok": false }),
+            "deploy is blocked".to_owned(),
+        )
+        .expect_err("a blocked plan fails");
+        assert_eq!(error.to_string(), "deploy is blocked");
+        assert_eq!(error.rendered_output(), None);
     }
 }
