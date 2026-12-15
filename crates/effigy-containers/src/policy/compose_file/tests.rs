@@ -19,16 +19,52 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+struct IsolatedHostEnv {
+    previous_home: Option<std::ffi::OsString>,
+    previous_colima_home: Option<std::ffi::OsString>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl IsolatedHostEnv {
+    fn new(home: &Path) -> Self {
+        let lock = crate::test_env_lock();
+        let previous_home = std::env::var_os("HOME");
+        let previous_colima_home = std::env::var_os("COLIMA_HOME");
+        std::env::set_var("HOME", home);
+        std::env::remove_var("COLIMA_HOME");
+        Self {
+            previous_home,
+            previous_colima_home,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for IsolatedHostEnv {
+    fn drop(&mut self) {
+        match &self.previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        match &self.previous_colima_home {
+            Some(value) => std::env::set_var("COLIMA_HOME", value),
+            None => std::env::remove_var("COLIMA_HOME"),
+        }
+    }
+}
+
 struct Checkout {
     fixture: effigy_test_support::Fixture,
     root: PathBuf,
     home: PathBuf,
+    _env: IsolatedHostEnv,
 }
 
 fn checkout(files: &[(&str, &str)]) -> Checkout {
     let fixture = effigy_test_support::Fixture::new("effigy-container-policy-").unwrap();
     let root = fixture.path().join("checkout");
-    let home = fixture.path().join("home/.effigy");
+    let fixture_home = fixture.path().join("home");
+    let home = fixture_home.join(".effigy");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&root).unwrap();
     for (path, content) in files {
@@ -37,10 +73,12 @@ fn checkout(files: &[(&str, &str)]) -> Checkout {
         std::fs::write(path, content).unwrap();
     }
     let root = root.canonicalize().unwrap();
+    let env = IsolatedHostEnv::new(&fixture_home);
     Checkout {
         fixture,
         root,
         home,
+        _env: env,
     }
 }
 
