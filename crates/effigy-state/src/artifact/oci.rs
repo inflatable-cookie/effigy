@@ -1,6 +1,8 @@
 use super::errors::{OciArtifactError, OciFailureClass};
 use super::refs::OciArtifactRef;
-use super::util::{digest_from_ref, path_relative_to_root, safe_oci_pull_dir_name};
+use super::util::{
+    digest_from_ref, path_relative_to_root, remove_existing_path, safe_oci_pull_dir_name,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -160,34 +162,14 @@ impl OciArtifactAdapter for OrasCliArtifactAdapter {
         let pulled_root = request
             .destination_root
             .join(safe_oci_pull_dir_name(&request.reference.redacted()));
-        match fs::symlink_metadata(&pulled_root) {
-            Ok(metadata) => {
-                let result = if metadata.is_dir() {
-                    fs::remove_dir_all(&pulled_root)
-                } else {
-                    fs::remove_file(&pulled_root)
-                };
-                result.map_err(|error| OciArtifactError::PullFailed {
-                    reference: request.reference.redacted(),
-                    message: format!(
-                        "failed to clear pull directory {}: {error}",
-                        pulled_root.display()
-                    ),
-                    class: OciFailureClass::Unclassified,
-                })?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(OciArtifactError::PullFailed {
-                    reference: request.reference.redacted(),
-                    message: format!(
-                        "failed to inspect pull directory {}: {error}",
-                        pulled_root.display()
-                    ),
-                    class: OciFailureClass::Unclassified,
-                })
-            }
-        }
+        remove_existing_path(&pulled_root).map_err(|error| OciArtifactError::PullFailed {
+            reference: request.reference.redacted(),
+            message: format!(
+                "failed to clear pull directory {}: {error}",
+                pulled_root.display()
+            ),
+            class: OciFailureClass::Unclassified,
+        })?;
         fs::create_dir_all(&pulled_root).map_err(|error| OciArtifactError::PullFailed {
             reference: request.reference.redacted(),
             message: format!(

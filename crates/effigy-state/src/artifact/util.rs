@@ -1,4 +1,18 @@
+use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Remove an existing file, symlink, or directory at `path`.
+///
+/// Inspect the entry without following it so replacing a symlink at a staging
+/// or pull root removes the link itself rather than its target.
+pub(crate) fn remove_existing_path(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
 
 pub(crate) fn looks_like_unprefixed_registry_ref(value: &str) -> bool {
     let Some((registry, rest)) = value.split_once('/') else {

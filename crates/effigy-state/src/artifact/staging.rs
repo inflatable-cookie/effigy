@@ -1,7 +1,7 @@
 use super::errors::ArtifactStagingError;
 use super::metadata::ArtifactMetadata;
 use super::refs::{ArtifactKind, ArtifactSourceRef, LocalArtifactRef, OciArtifactRef};
-use super::util::{digest_from_ref, resolve_local_path, staging_dir_name};
+use super::util::{digest_from_ref, remove_existing_path, resolve_local_path, staging_dir_name};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -263,26 +263,10 @@ fn prepare_staging_root(root: &Path, source: &Path) -> Result<(), ArtifactStagin
             return Err(ArtifactStagingError::SourceNotFile { path: source });
         }
     }
-    match fs::symlink_metadata(root) {
-        Ok(metadata) => {
-            let result = if metadata.is_dir() {
-                fs::remove_dir_all(root)
-            } else {
-                fs::remove_file(root)
-            };
-            result.map_err(|error| ArtifactStagingError::CreateDir {
-                path: root.to_path_buf(),
-                error,
-            })?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(ArtifactStagingError::CreateDir {
-                path: root.to_path_buf(),
-                error,
-            })
-        }
-    }
+    remove_existing_path(root).map_err(|error| ArtifactStagingError::CreateDir {
+        path: root.to_path_buf(),
+        error,
+    })?;
     fs::create_dir_all(root).map_err(|error| ArtifactStagingError::CreateDir {
         path: root.to_path_buf(),
         error,
