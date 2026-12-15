@@ -67,6 +67,7 @@ pub(crate) fn build_library_mounts(
             source: Some(canonical_source),
             named_volume: None,
             named_volume_owner: NamedVolumeOwner::Checkout,
+            shared_cache_dir: None,
         });
     }
     Ok(rendered)

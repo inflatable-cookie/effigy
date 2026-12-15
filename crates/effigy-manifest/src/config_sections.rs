@@ -57,7 +57,8 @@ mod tests {
         ManifestContainerDnsConfig, ManifestContainerFsEventsConfig, ManifestContainerFsEventsMode,
         ManifestContainerHostConfig, ManifestContainerHostMount, ManifestContainerServiceConfig,
         ManifestContainersConfig, ManifestInlineWorkspaceContainerConfig, ManifestIsolationConfig,
-        ManifestJsPackageManager, ManifestSystemsConfig, ManifestWorkspaceContainerRef,
+        ManifestJsPackageManager, ManifestSystemMount, ManifestSystemsConfig,
+        ManifestWorkspaceContainerRef,
     };
 
     #[derive(Debug, serde::Deserialize)]
@@ -391,9 +392,96 @@ mounts = [{ member = "underlay", source = "../underlay" }]
         .to_string();
 
         assert!(
-            error.contains("exactly one of `member` or `source`"),
+            error.contains("exactly one of `member`, `source`, `shared_volume` or `shared_cache`"),
             "unexpected parse error: {error}"
         );
+    }
+
+    #[test]
+    fn systems_config_accepts_shared_volume_and_shared_cache_mounts() {
+        let parsed: SystemWrapper = toml::from_str(
+            r#"
+[systems.dev.workspaces.app]
+mounts = [
+  { shared_volume = "effigy-shared-composer-home", target = "/home/dev/.config/composer" },
+  { shared_cache = "composer-cache", target = "/home/dev/.cache/composer", options = ["ro"] },
+  { shared_volume = "effigy.shared_1-x", target = "/home/dev/data", catalog = false },
+]
+"#,
+        )
+        .expect("parse shared mounts");
+
+        let mounts = &parsed.systems.systems["dev"].workspaces["app"].mounts;
+        let [volume, cache, third] = mounts.as_slice() else {
+            panic!("three mounts expected, got {}", mounts.len());
+        };
+        let ManifestSystemMount::Table(volume) = volume else {
+            panic!("structured shared volume expected");
+        };
+        assert_eq!(
+            volume.shared_volume.as_deref(),
+            Some("effigy-shared-composer-home")
+        );
+        assert_eq!(volume.shared_cache, None);
+        assert_eq!(volume.source, None);
+        assert!(
+            !mounts[0].is_catalog(),
+            "a shared volume is not a catalog member"
+        );
+
+        let ManifestSystemMount::Table(cache) = cache else {
+            panic!("structured shared cache expected");
+        };
+        assert_eq!(cache.shared_cache.as_deref(), Some("composer-cache"));
+        assert_eq!(cache.shared_volume, None);
+        assert_eq!(cache.target.as_deref(), Some("/home/dev/.cache/composer"));
+        assert_eq!(cache.options, vec!["ro".to_owned()]);
+        assert!(
+            !mounts[1].is_catalog(),
+            "a shared cache is not a catalog member"
+        );
+
+        assert!(!third.is_catalog(), "`catalog = false` is not a member");
+    }
+
+    #[test]
+    fn systems_config_rejects_invalid_shared_mounts() {
+        for invalid in [
+            // Exactly one source selector.
+            r#"{ shared_volume = "vol", source = "../x", target = "/x" }"#,
+            r#"{ shared_cache = "cache", member = "web", target = "/x" }"#,
+            r#"{ shared_volume = "vol", shared_cache = "cache", target = "/x" }"#,
+            // Volume names: Docker volume grammar, no traversal or paths.
+            r#"{ shared_volume = "a/b", target = "/x" }"#,
+            r#"{ shared_volume = "a:b", target = "/x" }"#,
+            r#"{ shared_volume = "~home", target = "/x" }"#,
+            r#"{ shared_volume = "a..b", target = "/x" }"#,
+            r#"{ shared_volume = "-leading", target = "/x" }"#,
+            r#"{ shared_volume = " ", target = "/x" }"#,
+            r#"{ shared_volume = "has space", target = "/x" }"#,
+            // Cache names: one path segment under <effigy_home>/shared/.
+            r#"{ shared_cache = "../escape", target = "/x" }"#,
+            r#"{ shared_cache = "a/b", target = "/x" }"#,
+            r#"{ shared_cache = "a\\b", target = "/x" }"#,
+            r#"{ shared_cache = ".", target = "/x" }"#,
+            r#"{ shared_cache = "..", target = "/x" }"#,
+            r#"{ shared_cache = "", target = "/x" }"#,
+            // Target is required, absolute, and free of traversal.
+            r#"{ shared_volume = "vol" }"#,
+            r#"{ shared_cache = "cache" }"#,
+            r#"{ shared_cache = "cache", target = "relative/path" }"#,
+            r#"{ shared_volume = "vol", target = "/a/../b" }"#,
+            r#"{ shared_volume = "vol", target = "/a:b" }"#,
+            // Shared mounts are never catalog members.
+            r#"{ shared_volume = "vol", target = "/x", catalog = true }"#,
+            r#"{ shared_cache = "cache", target = "/x", catalog = true }"#,
+        ] {
+            let manifest = format!("[systems.dev]\nmounts = [{invalid}]\n");
+            assert!(
+                toml::from_str::<SystemWrapper>(&manifest).is_err(),
+                "invalid shared mount unexpectedly parsed: {invalid}"
+            );
+        }
     }
 
     #[test]

@@ -21,6 +21,9 @@ pub(super) struct WorkspaceMountRewrite {
     /// The names Compose ends up using for the host-shared named volumes this
     /// render mounts. Ownership reads them from the policy's render metadata.
     pub(super) host_shared_volumes: std::collections::BTreeSet<String>,
+    /// The Effigy-managed cache directories this render binds. Prepare creates
+    /// each one before Compose runs.
+    pub(super) shared_cache_dirs: std::collections::BTreeSet<PathBuf>,
 }
 
 /// Rewrite and validate every Compose file the workspace container will be
@@ -76,6 +79,10 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
         .iter()
         .filter(|mount| mount.named_volume_owner == NamedVolumeOwner::HostShared)
         .filter_map(|mount| mount.named_volume.clone())
+        .collect::<std::collections::BTreeSet<_>>();
+    let shared_cache_dirs = injected_mounts
+        .iter()
+        .filter_map(|mount| mount.shared_cache_dir.clone())
         .collect::<std::collections::BTreeSet<_>>();
     let (mask_mounts, ordinary_mounts): (Vec<_>, Vec<_>) = injected_mounts
         .iter()
@@ -302,6 +309,7 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
         paths: rewrite_paths,
         decisions: extra_mount_decisions,
         host_shared_volumes: rendered_host_shared_volumes,
+        shared_cache_dirs,
     })
 }
 
@@ -1046,6 +1054,7 @@ mod overlay_tests {
             source: None,
             named_volume: Some(shared.to_owned()),
             named_volume_owner: NamedVolumeOwner::HostShared,
+            shared_cache_dir: None,
         };
         let host_shared = std::collections::BTreeSet::from([shared.to_owned()]);
         inject_workspace_named_volumes(

@@ -3,8 +3,9 @@ use std::collections::BTreeSet;
 
 use crate::{ContainerPolicyError, EffectiveContainerPolicy};
 
-/// Prepare the directories Effigy owns for declared media and Composer cache.
-/// Other host mounts remain user-owned and must already exist.
+/// Prepare the directories Effigy owns: declared media, and the shared cache
+/// directories the render binds. Other host mounts remain user-owned and must
+/// already exist.
 pub fn prepare_container_mount_sources(
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), ContainerPolicyError> {
@@ -14,36 +15,8 @@ pub fn prepare_container_mount_sources(
             crate::policy_support::parse_media_mount(&policy.repo_root, &policy.name, mount)?;
         directories.insert(source);
     }
-    if let Some(home) = crate::policy_support::effigy_home_dir() {
-        let cache = home.join("shared/composer-cache");
-        let expected = format!("{}:/home/dev/.cache/composer", cache.display());
-        for file in &policy.compose_files {
-            let content = policy.read_compose(file)?;
-            let compose: serde_yaml::Value = serde_yaml::from_str(&content).map_err(|error| {
-                ContainerPolicyError::TaskInvocation(format!(
-                    "cannot read mount sources from {}: {error}",
-                    file.display()
-                ))
-            })?;
-            let Some(services) = compose
-                .get("services")
-                .and_then(serde_yaml::Value::as_mapping)
-            else {
-                continue;
-            };
-            if services.values().any(|service| {
-                service
-                    .get("volumes")
-                    .and_then(serde_yaml::Value::as_sequence)
-                    .is_some_and(|volumes| {
-                        volumes
-                            .iter()
-                            .any(|volume| volume.as_str() == Some(expected.as_str()))
-                    })
-            }) {
-                directories.insert(cache.clone());
-            }
-        }
+    if let Some(render) = &policy.render {
+        directories.extend(render.shared_cache_dirs.iter().cloned());
     }
     for directory in directories {
         std::fs::create_dir_all(&directory).map_err(|error| ContainerPolicyError::Read {

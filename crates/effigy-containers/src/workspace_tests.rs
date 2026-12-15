@@ -90,6 +90,8 @@ mod structured_mount_tests {
         ));
         let structured = ManifestSystemMount::Table(ManifestSystemMountTable {
             member: None,
+            shared_volume: None,
+            shared_cache: None,
             source: Some("shared".to_owned()),
             target: Some("/workspace-root/shared".to_owned()),
             options: vec!["ro".to_owned(), "cached".to_owned()],
@@ -118,6 +120,8 @@ mod structured_mount_tests {
         fs::create_dir_all(repo_root.join("shared-tools")).expect("mkdir source");
         let mount = ManifestSystemMount::Table(ManifestSystemMountTable {
             member: None,
+            shared_volume: None,
+            shared_cache: None,
             source: Some("shared-tools".to_owned()),
             target: None,
             options: vec![],
@@ -134,6 +138,126 @@ mod structured_mount_tests {
         let _ = fs::remove_dir_all(repo_root);
     }
 
+    fn shared_table(
+        volume: Option<&str>,
+        cache: Option<&str>,
+        target: Option<&str>,
+        options: &[&str],
+    ) -> ManifestSystemMount {
+        ManifestSystemMount::Table(ManifestSystemMountTable {
+            member: None,
+            source: None,
+            shared_volume: volume.map(str::to_owned),
+            shared_cache: cache.map(str::to_owned),
+            target: target.map(str::to_owned),
+            options: options.iter().map(|option| (*option).to_owned()).collect(),
+            catalog: false,
+        })
+    }
+
+    #[test]
+    fn shared_volume_mount_renders_a_host_shared_named_volume() {
+        let mount = shared_table(
+            Some("effigy-shared-composer-home"),
+            None,
+            Some("/home/dev/.config/composer"),
+            &["ro"],
+        );
+
+        let parsed = parse_workspace_extra_mount(
+            Path::new("/checkout"),
+            "dev",
+            Path::new("/workspace-root"),
+            &mount,
+        )
+        .expect("shared volume mount");
+
+        assert!(
+            parsed.decision.is_none(),
+            "a named volume is not a host path"
+        );
+        let rendered = parsed.mount.expect("shared volume mount is included");
+        assert_eq!(
+            rendered.named_volume.as_deref(),
+            Some("effigy-shared-composer-home")
+        );
+        assert_eq!(rendered.named_volume_owner, NamedVolumeOwner::HostShared);
+        assert_eq!(rendered.source, None);
+        assert_eq!(rendered.shared_cache_dir, None);
+        assert_eq!(
+            rendered.rendered,
+            "effigy-shared-composer-home:/home/dev/.config/composer:ro"
+        );
+    }
+
+    #[test]
+    fn shared_volume_refuses_a_name_that_would_render_as_a_host_path() {
+        for volume in ["/etc", "a:b", "~home", "../x", "a..b", "-leading", ""] {
+            let error = parse_workspace_extra_mount(
+                Path::new("/checkout"),
+                "dev",
+                Path::new("/workspace-root"),
+                &shared_table(Some(volume), None, Some("/home/dev/data"), &[]),
+            )
+            .err();
+            assert!(error.is_some(), "volume `{volume}` must be refused");
+        }
+    }
+
+    #[test]
+    fn shared_cache_mount_binds_a_directory_under_the_effigy_home() {
+        let home = temp_dir("shared-cache-home");
+        let parsed = crate::policy_support::with_test_effigy_home(&home, || {
+            parse_workspace_extra_mount(
+                Path::new("/checkout"),
+                "dev",
+                Path::new("/workspace-root"),
+                &shared_table(
+                    None,
+                    Some("composer-cache"),
+                    Some("/home/dev/.cache/composer"),
+                    &[],
+                ),
+            )
+            .expect("shared cache mount")
+        });
+
+        let expected = home.join("shared").join("composer-cache");
+        let rendered = parsed.mount.expect("shared cache mount is included");
+        assert_eq!(
+            rendered.shared_cache_dir.as_deref(),
+            Some(expected.as_path())
+        );
+        assert_eq!(rendered.source.as_deref(), Some(expected.as_path()));
+        assert_eq!(rendered.named_volume, None);
+        assert_eq!(
+            rendered.rendered,
+            format!("{}:/home/dev/.cache/composer", expected.display())
+        );
+        let decision = parsed.decision.expect("a host path is reported");
+        assert_eq!(decision.source, expected.display().to_string());
+        assert_eq!(decision.target, "/home/dev/.cache/composer");
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn shared_cache_mount_refuses_a_name_that_leaves_the_shared_root() {
+        let home = temp_dir("shared-cache-escape");
+        for cache in ["../escape", "a/b", "a\\b", ".", "..", ""] {
+            let error = crate::policy_support::with_test_effigy_home(&home, || {
+                parse_workspace_extra_mount(
+                    Path::new("/checkout"),
+                    "dev",
+                    Path::new("/workspace-root"),
+                    &shared_table(None, Some(cache), Some("/home/dev/.cache/composer"), &[]),
+                )
+                .err()
+            });
+            assert!(error.is_some(), "cache `{cache}` must be refused");
+        }
+        let _ = fs::remove_dir_all(home);
+    }
+
     #[test]
     fn structured_catalog_mount_preserves_isolation_auto_adoption() {
         let repo_root = temp_dir("isolation");
@@ -146,6 +270,8 @@ mod structured_mount_tests {
         .expect("producer manifest");
         let mount = ManifestSystemMount::Table(ManifestSystemMountTable {
             member: None,
+            shared_volume: None,
+            shared_cache: None,
             source: Some("producer".to_owned()),
             target: Some("/workspace-root/producer".to_owned()),
             options: vec![],
@@ -176,6 +302,8 @@ mod structured_mount_tests {
         let legacy = ManifestSystemMount::Spec(ManifestSystemMountSpec::parse("../book"));
         let structured = ManifestSystemMount::Table(ManifestSystemMountTable {
             member: None,
+            shared_volume: None,
+            shared_cache: None,
             source: Some("../book".to_owned()),
             target: Some("/workspace-root/book".to_owned()),
             options: vec![],
@@ -213,6 +341,8 @@ mod structured_mount_tests {
         let repo_root = temp_dir("absent-catalog");
         let mount = ManifestSystemMount::Table(ManifestSystemMountTable {
             member: Some("book".to_owned()),
+            shared_volume: None,
+            shared_cache: None,
             source: Some("../book".to_owned()),
             target: Some("/workspace-root/book".to_owned()),
             options: vec![],
@@ -1273,6 +1403,7 @@ mod guest_isolation_tests {
             source: Some(source.to_path_buf()),
             named_volume: None,
             named_volume_owner: NamedVolumeOwner::Checkout,
+            shared_cache_dir: None,
         }
     }
 

@@ -36,6 +36,7 @@ pub(crate) use host_integration::{
     with_test_host_composer_home, with_test_host_home, with_test_host_mkcert_root_ca,
     with_test_host_ssh_agent_socket, WorkspaceCatalogCapabilities,
 };
+use host_integration::{PHP_FPM_COMPOSER_CACHE_TARGET, PHP_FPM_COMPOSER_HOME_TARGET};
 use isolation::build_isolation_mounts;
 use library_mounts::build_library_mounts;
 
@@ -140,22 +141,30 @@ pub(crate) struct WorkspaceComposeRewrite<'a> {
     pub(crate) data_volumes: &'a std::collections::BTreeMap<String, WorkspaceDataVolume>,
 }
 
-/// The honored mount decisions, and the names Compose ends up using for the
-/// host-shared volumes the render mounts.
+/// What rewriting the workspace mounts into Compose inputs learned.
+pub(crate) struct MaterializedWorkspaceMounts {
+    /// The extra mounts the render included or skipped.
+    pub(crate) decisions: Vec<WorkspaceExtraMountDecision>,
+    /// The names Compose ends up using for the host-shared named volumes.
+    pub(crate) host_shared_volumes: std::collections::BTreeSet<String>,
+    /// The Effigy-managed cache directories the render binds.
+    pub(crate) shared_cache_dirs: std::collections::BTreeSet<PathBuf>,
+}
+
+/// The honored mount decisions, the host-shared volume names Compose ends up
+/// using, and the shared cache directories the render binds.
 pub(crate) fn materialize_runtime_workspace_mount_rewrite(
     request: WorkspaceComposeRewrite<'_>,
     compose_files: &mut [PathBuf],
     record_optional_extra_mount_decisions: bool,
     draft: &mut crate::policy::render::Draft,
-) -> Result<
-    (
-        Vec<WorkspaceExtraMountDecision>,
-        std::collections::BTreeSet<String>,
-    ),
-    ContainerPolicyError,
-> {
+) -> Result<MaterializedWorkspaceMounts, ContainerPolicyError> {
     if compose_files.is_empty() {
-        return Ok((Vec::new(), std::collections::BTreeSet::new()));
+        return Ok(MaterializedWorkspaceMounts {
+            decisions: Vec::new(),
+            host_shared_volumes: std::collections::BTreeSet::new(),
+            shared_cache_dirs: std::collections::BTreeSet::new(),
+        });
     }
     // Every file Compose is handed is rewritten and validated, not only the
     // first: a later overlay replaces entries at the same guest target.
@@ -175,7 +184,11 @@ pub(crate) fn materialize_runtime_workspace_mount_rewrite(
         )));
     }
     compose_files.clone_from_slice(&rewritten);
-    Ok((rewrite.decisions, rewrite.host_shared_volumes))
+    Ok(MaterializedWorkspaceMounts {
+        decisions: rewrite.decisions,
+        host_shared_volumes: rewrite.host_shared_volumes,
+        shared_cache_dirs: rewrite.shared_cache_dirs,
+    })
 }
 
 pub use ownership::{
@@ -196,6 +209,9 @@ pub(crate) struct RenderedWorkspaceMount {
     source: Option<PathBuf>,
     named_volume: Option<String>,
     named_volume_owner: NamedVolumeOwner,
+    /// The Effigy-managed cache directory under `<effigy_home>/shared/` this
+    /// mount binds. Prepare creates it before Compose runs.
+    shared_cache_dir: Option<PathBuf>,
 }
 
 /// Who owns a named volume a workspace mount introduces.
@@ -274,14 +290,23 @@ fn build_workspace_runtime_mounts(
         source: Some(canonical_repo_root.clone()),
         named_volume: None,
         named_volume_owner: NamedVolumeOwner::Checkout,
+        shared_cache_dir: None,
     }];
     mounts.extend(build_worktree_git_mounts(&canonical_repo_root));
     let catalog_capabilities =
         load_workspace_catalog_capabilities(repo_root, config, primary_service)?;
     let mut extra_mount_decisions = Vec::new();
+    // Guest targets the workspace's own `mounts` declare. A declared mount takes
+    // precedence over a legacy php-fpm default at the same target, so the
+    // declarative shared mounts can replace those defaults without a duplicate
+    // guest mount.
+    let mut declared_targets = std::collections::BTreeSet::new();
     for mount in &workspace.mounts {
         let parsed = parse_workspace_extra_mount(repo_root, container_name, workspace_root, mount)?;
         if let Some(mount) = parsed.mount {
+            if let Ok(target) = normalize_guest_target(container_name, &mount.target) {
+                declared_targets.insert(target);
+            }
             mounts.push(mount);
         }
         if record_optional_extra_mount_decisions {
@@ -297,16 +322,19 @@ fn build_workspace_runtime_mounts(
         workspace,
         &mounts,
     )?);
-    let host_composer_home_mount = build_host_composer_home_mount(config, primary_service)?;
-    if let Some(mount) = host_composer_home_mount {
-        mounts.push(mount);
-    } else {
-        if let Some(mount) = build_shared_composer_home_mount(config, primary_service)? {
+    // Legacy php-fpm Composer defaults. Each yields to a declared mount at its
+    // guest target; retiring them is a later phase, once bundles declare theirs.
+    if !declared_targets.contains(PHP_FPM_COMPOSER_HOME_TARGET) {
+        if let Some(mount) = build_host_composer_home_mount(config, primary_service)? {
+            mounts.push(mount);
+        } else if let Some(mount) = build_shared_composer_home_mount(config, primary_service)? {
             mounts.push(mount);
         }
     }
-    if let Some(mount) = build_shared_composer_cache_mount(config, primary_service)? {
-        mounts.push(mount);
+    if !declared_targets.contains(PHP_FPM_COMPOSER_CACHE_TARGET) {
+        if let Some(mount) = build_shared_composer_cache_mount(config, primary_service)? {
+            mounts.push(mount);
+        }
     }
     if let Some(mount) = build_host_git_config_mount(config, primary_service, catalog_capabilities)
     {
@@ -387,6 +415,7 @@ fn build_guest_mask_mounts(
                 source: None,
                 named_volume: Some(volume_name),
                 named_volume_owner: NamedVolumeOwner::Checkout,
+                shared_cache_dir: None,
             }
         })
         .collect()
@@ -1235,6 +1264,7 @@ fn build_worktree_git_mounts(canonical_repo_root: &Path) -> Vec<RenderedWorkspac
             source: None,
             named_volume: None,
             named_volume_owner: NamedVolumeOwner::Checkout,
+            shared_cache_dir: None,
         });
     };
     push(&layout.common_git_dir);
@@ -1334,6 +1364,7 @@ fn parse_legacy_workspace_extra_mount(
             source: Some(canonical_source.clone()),
             named_volume: None,
             named_volume_owner: NamedVolumeOwner::Checkout,
+            shared_cache_dir: None,
         }),
         decision: Some(WorkspaceExtraMountDecision {
             source: canonical_source.display().to_string(),
@@ -1349,6 +1380,12 @@ fn parse_structured_workspace_extra_mount(
     workspace_root: &Path,
     mount: &ManifestSystemMountTable,
 ) -> Result<ParsedWorkspaceExtraMount, ContainerPolicyError> {
+    if let Some(volume) = mount.shared_volume.as_deref() {
+        return build_shared_volume_mount(container_name, volume, mount);
+    }
+    if let Some(cache) = mount.shared_cache.as_deref() {
+        return build_shared_cache_mount(container_name, cache, mount);
+    }
     let source_raw = mount.source.as_deref().ok_or_else(|| {
         ContainerPolicyError::TaskInvocation(format!(
             "container `{container_name}` workspace mount member was not resolved"
@@ -1414,6 +1451,7 @@ fn parse_structured_workspace_extra_mount(
             source: Some(canonical_source.clone()),
             named_volume: None,
             named_volume_owner: NamedVolumeOwner::Checkout,
+            shared_cache_dir: None,
         }),
         decision: (!catalog_member).then(|| WorkspaceExtraMountDecision {
             source: canonical_source.display().to_string(),
@@ -1421,6 +1459,111 @@ fn parse_structured_workspace_extra_mount(
             decision: WorkspaceExtraMountDecisionKind::IncludedInComposeSpec,
         }),
     })
+}
+
+/// A `shared_volume` mount: one host-shared named volume every checkout on the
+/// machine mounts. Ownership never verifies, adopts or removes it as checkout
+/// data; the render records it through the host-shared classification.
+fn build_shared_volume_mount(
+    container_name: &str,
+    volume: &str,
+    mount: &ManifestSystemMountTable,
+) -> Result<ParsedWorkspaceExtraMount, ContainerPolicyError> {
+    check_shared_mount_name(container_name, "shared_volume", volume)?;
+    let target = shared_mount_target(container_name, "shared_volume", volume, mount)?;
+    Ok(ParsedWorkspaceExtraMount {
+        mount: Some(RenderedWorkspaceMount {
+            rendered: render_with_options(format!("{volume}:{target}"), &mount.options),
+            target,
+            source: None,
+            named_volume: Some(volume.to_owned()),
+            named_volume_owner: NamedVolumeOwner::HostShared,
+            shared_cache_dir: None,
+        }),
+        // A named volume is not a host path, so it is not a source/target
+        // pair the diagnostic reports.
+        decision: None,
+    })
+}
+
+/// A `shared_cache` mount: a directory under `<effigy_home>/shared/`, created
+/// by Prepare and bound into the guest like any other host path.
+fn build_shared_cache_mount(
+    container_name: &str,
+    cache: &str,
+    mount: &ManifestSystemMountTable,
+) -> Result<ParsedWorkspaceExtraMount, ContainerPolicyError> {
+    check_shared_mount_name(container_name, "shared_cache", cache)?;
+    let target = shared_mount_target(container_name, "shared_cache", cache, mount)?;
+    let Some(effigy_home) = crate::policy_support::effigy_home_dir() else {
+        return Err(ContainerPolicyError::TaskInvocation(format!(
+            "container `{container_name}` shared cache `{cache}` needs an Effigy home directory, \
+             and this machine has none"
+        )));
+    };
+    let source = effigy_home.join("shared").join(cache);
+    Ok(ParsedWorkspaceExtraMount {
+        mount: Some(RenderedWorkspaceMount {
+            rendered: render_with_options(format!("{}:{target}", source.display()), &mount.options),
+            target: target.clone(),
+            source: Some(source.clone()),
+            named_volume: None,
+            named_volume_owner: NamedVolumeOwner::Checkout,
+            shared_cache_dir: Some(source.clone()),
+        }),
+        decision: Some(WorkspaceExtraMountDecision {
+            source: source.display().to_string(),
+            target,
+            decision: WorkspaceExtraMountDecisionKind::IncludedInComposeSpec,
+        }),
+    })
+}
+
+/// Refuse a shared-mount name the manifest would not have accepted. The manifest
+/// enforces this at load; the check keeps a directly built table from rendering
+/// a host path (`/etc`), a volume-spec split (`a:b`), or a directory outside
+/// `<effigy_home>/shared/` (`../x`).
+fn check_shared_mount_name(
+    container_name: &str,
+    selector: &str,
+    name: &str,
+) -> Result<(), ContainerPolicyError> {
+    let mut chars = name.chars();
+    let plain = matches!(chars.next(), Some(first) if first.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && !name.contains("..");
+    if plain {
+        Ok(())
+    } else {
+        Err(ContainerPolicyError::TaskInvocation(format!(
+            "container `{container_name}` `{selector}` name `{name}` must start with a letter or \
+             digit and contain only letters, digits, `_`, `.` or `-`"
+        )))
+    }
+}
+
+/// The guest target a shared mount must declare, normalized like every other
+/// mount target.
+fn shared_mount_target(
+    container_name: &str,
+    selector: &str,
+    name: &str,
+    mount: &ManifestSystemMountTable,
+) -> Result<String, ContainerPolicyError> {
+    let target = mount.target.as_deref().ok_or_else(|| {
+        ContainerPolicyError::TaskInvocation(format!(
+            "container `{container_name}` `{selector}` mount `{name}` must declare `target`"
+        ))
+    })?;
+    normalize_guest_target(container_name, target)
+}
+
+fn render_with_options(mut rendered: String, options: &[String]) -> String {
+    if !options.is_empty() {
+        rendered.push(':');
+        rendered.push_str(&options.join(","));
+    }
+    rendered
 }
 
 fn default_workspace_mount_target(workspace_root: &Path, source: &Path) -> String {

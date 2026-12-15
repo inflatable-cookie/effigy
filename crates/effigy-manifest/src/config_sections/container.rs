@@ -146,10 +146,18 @@ impl<'de> serde::Deserialize<'de> for ManifestSystemMount {
     }
 }
 
+/// A structured system mount. Exactly one of `member`, `source`,
+/// `shared_volume` or `shared_cache` is set.
+///
+/// `shared_volume` mounts a host-shared named volume every checkout on the
+/// machine uses; `shared_cache` mounts an Effigy-managed directory under
+/// `<effigy_home>/shared/`. Neither is a catalog member.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManifestSystemMountTable {
     pub member: Option<String>,
     pub source: Option<String>,
+    pub shared_volume: Option<String>,
+    pub shared_cache: Option<String>,
     pub target: Option<String>,
     pub options: Vec<String>,
     pub catalog: bool,
@@ -172,6 +180,10 @@ struct RawManifestSystemMountTable {
     #[serde(default)]
     source: Option<String>,
     #[serde(default)]
+    shared_volume: Option<String>,
+    #[serde(default)]
+    shared_cache: Option<String>,
+    #[serde(default)]
     target: Option<String>,
     #[serde(default)]
     options: Vec<String>,
@@ -187,16 +199,63 @@ impl<'de> serde::Deserialize<'de> for ManifestSystemMountTable {
         let raw = RawManifestSystemMountTable::deserialize(deserializer)?;
         let member = validate_mount_string::<D::Error>(raw.member, "member")?;
         let source = validate_mount_string::<D::Error>(raw.source, "source")?;
+        let shared_volume = validate_mount_string::<D::Error>(raw.shared_volume, "shared_volume")?;
+        let shared_cache = validate_mount_string::<D::Error>(raw.shared_cache, "shared_cache")?;
         let target = validate_mount_string::<D::Error>(raw.target, "target")?;
-        if member.is_some() == source.is_some() {
+        let declared = [
+            member.is_some(),
+            source.is_some(),
+            shared_volume.is_some(),
+            shared_cache.is_some(),
+        ]
+        .into_iter()
+        .filter(|set| *set)
+        .count();
+        if declared != 1 {
             return Err(serde::de::Error::custom(
-                "structured mount must declare exactly one of `member` or `source`",
+                "structured mount must declare exactly one of `member`, `source`, `shared_volume` or `shared_cache`",
             ));
         }
         if member.is_some() && raw.catalog.is_some() {
             return Err(serde::de::Error::custom(
                 "structured member mount cannot declare `catalog`; member mounts imply catalog membership",
             ));
+        }
+        if let Some(name) = &shared_volume {
+            if !is_plain_mount_name(name) {
+                return Err(serde::de::Error::custom(format!(
+                    "structured mount `shared_volume` `{name}` must be a Docker volume name: \
+                     letters, digits, `_`, `.` or `-`, starting with a letter or digit"
+                )));
+            }
+        }
+        if let Some(name) = &shared_cache {
+            if !is_plain_mount_name(name) {
+                return Err(serde::de::Error::custom(format!(
+                    "structured mount `shared_cache` `{name}` must be a single path segment: \
+                     letters, digits, `_`, `.` or `-`, starting with a letter or digit"
+                )));
+            }
+        }
+        if shared_volume.is_some() || shared_cache.is_some() {
+            if raw.catalog == Some(true) {
+                return Err(serde::de::Error::custom(
+                    "structured shared mount cannot declare `catalog`; shared mounts are host state, not catalog members",
+                ));
+            }
+            let Some(target) = target.as_deref() else {
+                return Err(serde::de::Error::custom(
+                    "structured `shared_volume` and `shared_cache` mounts must declare `target`",
+                ));
+            };
+            if !target.starts_with('/')
+                || target.contains(':')
+                || target.split('/').any(|part| part == "..")
+            {
+                return Err(serde::de::Error::custom(format!(
+                    "structured mount `target` `{target}` must be an absolute guest path without `..` or `:`"
+                )));
+            }
         }
         if raw.options.iter().any(|option| option.trim().is_empty()) {
             return Err(serde::de::Error::custom(
@@ -206,11 +265,23 @@ impl<'de> serde::Deserialize<'de> for ManifestSystemMountTable {
         Ok(Self {
             member,
             source,
+            shared_volume,
+            shared_cache,
             target,
             options: raw.options,
             catalog: raw.catalog.unwrap_or(false),
         })
     }
+}
+
+/// `[A-Za-z0-9][A-Za-z0-9_.-]*` with no `..`: the shape of a Docker volume name
+/// and of the single path segment under `<effigy_home>/shared/`. Neither can
+/// contain `/`, `\`, `:` or `~`, so neither can name a path outside its root.
+fn is_plain_mount_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && !value.contains("..")
 }
 
 crate::schema::schema_from_shape!(ManifestSystemMount, SystemMountShape);
@@ -278,6 +349,8 @@ impl ManifestSystemMount {
         Ok(Self::Table(ManifestSystemMountTable {
             member: None,
             source: Some(source.clone()),
+            shared_volume: None,
+            shared_cache: None,
             target: table.target.clone(),
             options: table.options.clone(),
             catalog: true,

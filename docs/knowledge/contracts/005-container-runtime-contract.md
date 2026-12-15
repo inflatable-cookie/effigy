@@ -983,7 +983,9 @@ declares its named volume's owner, and the render carries the resulting names
 into the policy (`Rendered::shared_named_volumes`), so ownership never infers
 the classification from a volume name. The built-in shared Composer home
 (`effigy-shared-composer-home`) is the first such volume: every PHP workspace
-on the machine mounts the same one. A host-shared volume enters the rendered
+on the machine mounts the same one. A workspace mount table's `shared_volume`
+declares the same classification for any named volume the manifest names; the
+built-in remains a legacy php-fpm default until those defaults retire. A host-shared volume enters the rendered
 workspace Compose as an external volume, whether or not the input already
 declares that source: the mount uses the compact platform name and the rewrite
 keeps the injected source definition beside it, so both names are the

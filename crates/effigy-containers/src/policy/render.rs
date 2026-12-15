@@ -37,6 +37,9 @@ pub struct Rendered {
     /// compact platform name it mounts and the source definition it keeps
     /// beside it. Volume ownership never verifies, adopts or removes one.
     pub(crate) shared_named_volumes: std::collections::BTreeSet<String>,
+    /// Effigy-managed cache directories under `<effigy_home>/shared/` this
+    /// render binds. Prepare creates each one before Compose runs.
+    pub(crate) shared_cache_dirs: std::collections::BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -543,6 +546,7 @@ impl Draft {
             workspace_data_volumes: BTreeMap::new(),
             workspace_data_owner_profile: None,
             shared_named_volumes: std::collections::BTreeSet::new(),
+            shared_cache_dirs: std::collections::BTreeSet::new(),
         });
         Ok(())
     }
@@ -762,6 +766,7 @@ pub(crate) fn test_render(shared_named_volumes: std::collections::BTreeSet<Strin
         workspace_data_volumes: BTreeMap::new(),
         workspace_data_owner_profile: None,
         shared_named_volumes,
+        shared_cache_dirs: std::collections::BTreeSet::new(),
     }
 }
 

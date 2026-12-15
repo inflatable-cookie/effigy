@@ -87,6 +87,7 @@ pub(crate) fn build_isolation_mounts(
                 source: None,
                 named_volume: Some(volume_name),
                 named_volume_owner: NamedVolumeOwner::Checkout,
+                shared_cache_dir: None,
             });
         }
     }
