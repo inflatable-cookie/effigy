@@ -28,9 +28,7 @@ unicode-normalization = "0.1"
 
 [dev-dependencies]
 effigy-test-support = { path = "../effigy-test-support" }
-# Interpreter conformance only: product engines still own script integration.
-rhai = "1"
-syn = { version = "3", features = ["full", "visit", "extra-traits"] }
+syn = { version = "3", features = ["full", "visit"] }
 proc-macro2 = "1"
 tempfile = "3"
 

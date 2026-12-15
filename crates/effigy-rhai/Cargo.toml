@@ -34,4 +34,6 @@ walkdir = "2"
 workspace = true
 
 [dev-dependencies]
+effigy-kernel = { path = "../effigy-kernel" }
 effigy-test-support = { path = "../effigy-test-support" }
+libc = "0.2"

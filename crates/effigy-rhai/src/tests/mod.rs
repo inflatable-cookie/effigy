@@ -28,6 +28,7 @@ mod scan_retirement;
 mod script_policy;
 mod secrets;
 mod semver;
+mod signal;
 mod storage_retirement;
 mod string_values;
 mod utility;
