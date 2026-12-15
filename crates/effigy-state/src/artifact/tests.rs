@@ -715,3 +715,67 @@ fn invalid_local_directory_preserves_previous_stage() {
         );
     }
 }
+
+#[test]
+fn restaging_replaces_a_file_at_the_staging_root() {
+    let repo = temp_dir();
+    fs::write(repo.join("payload.sql"), b"payload").unwrap();
+    let source = ArtifactSourceRef::parse("payload.sql").unwrap();
+    let ArtifactSourceRef::Local(local) = source else {
+        panic!("expected local source");
+    };
+    let request =
+        LocalArtifactStagingRequest::new(local, repo.clone(), default_local_artifact_root(&repo));
+    let first = stage_local_artifact(&request).unwrap();
+    let staged_root = first.staged_root().to_path_buf();
+    fs::remove_dir_all(&staged_root).unwrap();
+    fs::write(&staged_root, b"blocking file").unwrap();
+
+    let second = stage_local_artifact(&request).unwrap();
+
+    assert_eq!(second.staged_root(), staged_root);
+    assert!(staged_root.is_dir());
+    assert_eq!(
+        fs::read(staged_root.join("payload.sql")).unwrap(),
+        b"payload"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn restaging_replaces_a_symlink_at_the_staging_root_without_touching_its_target() {
+    let repo = temp_dir();
+    fs::write(repo.join("payload.sql"), b"payload").unwrap();
+    let outside = repo.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    let source = ArtifactSourceRef::parse("payload.sql").unwrap();
+    let ArtifactSourceRef::Local(local) = source else {
+        panic!("expected local source");
+    };
+    let request =
+        LocalArtifactStagingRequest::new(local, repo.clone(), default_local_artifact_root(&repo));
+    let first = stage_local_artifact(&request).unwrap();
+    let staged_root = first.staged_root().to_path_buf();
+    fs::remove_dir_all(&staged_root).unwrap();
+    std::os::unix::fs::symlink(&outside, &staged_root).unwrap();
+    assert!(fs::symlink_metadata(&staged_root)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+
+    let second = stage_local_artifact(&request).unwrap();
+
+    assert_eq!(second.staged_root(), staged_root);
+    assert!(staged_root.is_dir());
+    assert!(!fs::symlink_metadata(&staged_root)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read(staged_root.join("payload.sql")).unwrap(),
+        b"payload"
+    );
+    assert!(!outside.join("payload.sql").exists());
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+}
