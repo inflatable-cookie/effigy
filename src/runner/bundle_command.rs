@@ -56,67 +56,138 @@ fn declared_task_mode(manifest_path: &Path, task_name: &str) -> Option<String> {
         None => (parent.to_path_buf(), task_name),
     };
     let overlay = catalog_root.join(effigy_core::repo_markers::LOCAL_OVERLAY_FILE);
-    task_mode_from_toml_file(&overlay, leaf)
-        .or_else(|| task_mode_from_include_graph(&catalog_root.join(TASK_MANIFEST_FILE), leaf))
+    // Both graphs validate before any mode is accepted: the overlay's own
+    // `[manifest].include` graph counts (composition reads included
+    // fragments of `effigy.local.toml` before the manifest's), and a mode
+    // from either graph must not bypass a malformed, missing-required, or
+    // cyclic include anywhere in the other. Any failed peek fails closed.
+    let base = walk_task_mode_graph(
+        &catalog_root.join(TASK_MANIFEST_FILE),
+        leaf,
+        &mut BTreeSet::new(),
+    )?;
+    if overlay.is_file() {
+        match walk_task_mode_graph(&overlay, leaf, &mut BTreeSet::new()) {
+            Some(Some(mode)) => return Some(mode),
+            Some(None) => {}
+            None => return None,
+        }
+    }
+    base
 }
 
-/// Membership is the committed root `[catalog.members]` table, not an overlay.
-/// A handle that is missing or whose directory is not here fails closed.
+/// Membership is the committed `[catalog.members]` table, not an overlay: the
+/// root manifest first, then each `[manifest].include` in order. The whole
+/// reachable graph is validated before a member is accepted — a malformed
+/// include anywhere (including in the file that declares the member, or in a
+/// later sibling), a non-string member value, a missing required include, or
+/// a cycle fails closed. A handle whose directory is not here also fails
+/// closed.
 fn catalog_member_dir(root: &Path, manifest_path: &Path, alias: &str) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(manifest_path).ok()?;
-    let value: toml::Value = toml::from_str(&text).ok()?;
-    let relative = value.get("catalog")?.get("members")?.get(alias)?.as_str()?;
+    /// Walk one file and its include subtree, recording the first member
+    /// declaration in parent-first order. `None` is a failed peek.
+    fn search(
+        path: &Path,
+        alias: &str,
+        visiting: &mut BTreeSet<PathBuf>,
+        found: &mut Option<String>,
+    ) -> Option<()> {
+        let identity = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !visiting.insert(identity.clone()) {
+            return None;
+        }
+        let result = (|| {
+            let value = read_toml_value(path)?;
+            if let Some(raw) = value
+                .get("catalog")
+                .and_then(|catalog| catalog.get("members"))
+                .and_then(|members| members.get(alias))
+            {
+                let relative = raw.as_str()?;
+                if found.is_none() {
+                    *found = Some(relative.to_owned());
+                }
+            }
+            for include in include_entries(&value)? {
+                if include.path.trim().is_empty() {
+                    return None;
+                }
+                let resolved = resolve_include_path(path, &include.path)?;
+                if !resolved.is_file() {
+                    if include.optional {
+                        continue;
+                    }
+                    return None;
+                }
+                search(&resolved, alias, visiting, found)?;
+            }
+            Some(())
+        })();
+        visiting.remove(&identity);
+        result
+    }
+    let mut found = None;
+    search(manifest_path, alias, &mut BTreeSet::new(), &mut found)?;
+    let relative = found?;
     if relative.trim().is_empty() {
         return None;
     }
     Some(root.join(relative))
 }
 
+fn resolve_include_path(from: &Path, include: &str) -> Option<PathBuf> {
+    let parent = from.parent()?;
+    Some(if Path::new(include).is_absolute() {
+        PathBuf::from(include)
+    } else {
+        parent.join(include)
+    })
+}
+
 /// Parent file first, then each `[manifest].include` in order, matching
 /// composition: a later fragment overwrites a declared mode. A cycle or a
 /// missing required include fails closed.
-fn task_mode_from_include_graph(path: &Path, name: &str) -> Option<String> {
-    fn walk(path: &Path, name: &str, visiting: &mut BTreeSet<PathBuf>) -> Option<Option<String>> {
-        let identity = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if !visiting.insert(identity.clone()) {
+///
+/// `None` is a failed peek (unreadable file, cycle, malformed or missing
+/// required include); `Some(None)` is a clean walk that found no mode.
+fn walk_task_mode_graph(
+    path: &Path,
+    name: &str,
+    visiting: &mut BTreeSet<PathBuf>,
+) -> Option<Option<String>> {
+    let identity = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visiting.insert(identity.clone()) {
+        return None;
+    }
+    let value = read_toml_value(path)?;
+    let mut mode = task_mode_from_value(&value, name);
+    for include in include_entries(&value)? {
+        if include.path.trim().is_empty() {
+            visiting.remove(&identity);
             return None;
         }
-        let value = read_toml_value(path)?;
-        let mut mode = task_mode_from_value(&value, name);
-        for include in include_entries(&value) {
-            if include.path.trim().is_empty() {
-                visiting.remove(&identity);
-                return None;
+        let Some(resolved) = resolve_include_path(path, &include.path) else {
+            visiting.remove(&identity);
+            return None;
+        };
+        if !resolved.is_file() {
+            if include.optional {
+                continue;
             }
-            let Some(parent) = path.parent() else {
-                visiting.remove(&identity);
-                return None;
-            };
-            let resolved = if Path::new(&include.path).is_absolute() {
-                PathBuf::from(&include.path)
-            } else {
-                parent.join(&include.path)
-            };
-            if !resolved.is_file() {
-                if include.optional {
-                    continue;
-                }
-                visiting.remove(&identity);
-                return None;
-            }
-            match walk(&resolved, name, visiting) {
-                None => {
-                    visiting.remove(&identity);
-                    return None;
-                }
-                Some(Some(child)) => mode = Some(child),
-                Some(None) => {}
-            }
+            visiting.remove(&identity);
+            return None;
         }
-        visiting.remove(&identity);
-        Some(mode)
+        match walk_task_mode_graph(&resolved, name, visiting) {
+            None => {
+                visiting.remove(&identity);
+                return None;
+            }
+            Some(Some(child)) => mode = Some(child),
+            Some(None) => {}
+        }
     }
-    walk(path, name, &mut BTreeSet::new()).flatten()
+    visiting.remove(&identity);
+    Some(mode)
 }
 
 struct IncludePeek {
@@ -124,17 +195,20 @@ struct IncludePeek {
     optional: bool,
 }
 
-fn include_entries(value: &toml::Value) -> Vec<IncludePeek> {
-    let Some(entries) = value
+/// `None` when an entry is neither a string nor a `{ path, optional? }`
+/// table, when `path` is not a string, or when `optional` is not a boolean:
+/// a malformed include must fail the peek closed, never vanish silently.
+fn include_entries(value: &toml::Value) -> Option<Vec<IncludePeek>> {
+    let Some(include) = value
         .get("manifest")
         .and_then(|manifest| manifest.get("include"))
-        .and_then(toml::Value::as_array)
     else {
-        return Vec::new();
+        return Some(Vec::new());
     };
+    let entries = include.as_array()?;
     entries
         .iter()
-        .filter_map(|entry| {
+        .map(|entry| {
             if let Some(path) = entry.as_str() {
                 return Some(IncludePeek {
                     path: path.to_owned(),
@@ -142,12 +216,13 @@ fn include_entries(value: &toml::Value) -> Vec<IncludePeek> {
                 });
             }
             let table = entry.as_table()?;
+            let optional = match table.get("optional") {
+                None => false,
+                Some(value) => value.as_bool()?,
+            };
             Some(IncludePeek {
                 path: table.get("path")?.as_str()?.to_owned(),
-                optional: table
-                    .get("optional")
-                    .and_then(toml::Value::as_bool)
-                    .unwrap_or(false),
+                optional,
             })
         })
         .collect()
@@ -156,10 +231,6 @@ fn include_entries(value: &toml::Value) -> Vec<IncludePeek> {
 fn read_toml_value(path: &Path) -> Option<toml::Value> {
     let text = std::fs::read_to_string(path).ok()?;
     toml::from_str(&text).ok()
-}
-
-fn task_mode_from_toml_file(path: &Path, name: &str) -> Option<String> {
-    task_mode_from_value(&read_toml_value(path)?, name)
 }
 
 fn task_mode_from_value(value: &toml::Value, name: &str) -> Option<String> {
@@ -245,6 +316,8 @@ struct BundleSyncPayload<'a> {
     sources: &'a BTreeMap<String, BundleSourceInspectReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 fn run_active_bundle_inspect(
@@ -332,6 +405,7 @@ fn run_bundle_sync(repo_override: Option<&Path>, output_json: bool) -> Result<St
             manifest_path: &manifest_path,
             sources: &report.sources,
             notes: report.notes.clone(),
+            warnings: report.warnings.clone(),
         };
         return Ok(json_text(&payload));
     }
@@ -348,11 +422,6 @@ fn run_bundle_sync(repo_override: Option<&Path>, output_json: bool) -> Result<St
     if let Some(version_hint) = &report.version_hint {
         lines.push(format!("version={version_hint}"));
     }
-    if !report.applicable {
-        lines.push("status=not-applicable".to_owned());
-        lines.push("current bundle source is local; nothing to refresh".to_owned());
-        return Ok(lines.join("\n"));
-    }
     lines.push(format!(
         "status={}",
         if report.changed {
@@ -363,6 +432,9 @@ fn run_bundle_sync(repo_override: Option<&Path>, output_json: bool) -> Result<St
     ));
     for note in &report.notes {
         lines.push(format!("note={note}"));
+    }
+    for warning in &report.warnings {
+        lines.push(format!("warning={warning}"));
     }
     Ok(lines.join("\n"))
 }
@@ -568,13 +640,23 @@ pub(in crate::runner) fn prepare_sources_at(root: &Path) -> Result<(), RunnerErr
 /// Whether this process has not yet refreshed the manifest's sources. The
 /// command's start is the one switch (contract 020): a later Prepare in the same
 /// process only fills a missing pin, so nothing it resolves moves under it.
-fn first_refresh_in_process(manifest: &Path) -> bool {
-    static REFRESHED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
-    let key = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf());
+static REFRESHED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn refreshed_key(manifest: &Path) -> PathBuf {
+    std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.to_path_buf())
+}
+
+fn refreshed_in_process(manifest: &Path) -> bool {
     REFRESHED
         .lock()
-        .map(|mut refreshed| refreshed.insert(key))
-        .unwrap_or(true)
+        .map(|refreshed| refreshed.contains(&refreshed_key(manifest)))
+        .unwrap_or(false)
+}
+
+fn mark_refreshed_in_process(manifest: &Path) {
+    if let Ok(mut refreshed) = REFRESHED.lock() {
+        refreshed.insert(refreshed_key(manifest));
+    }
 }
 
 /// Acquire missing bundle and catalog sources and refresh a stale pin through
@@ -584,10 +666,17 @@ pub(in crate::runner) fn prepare_bundle_sources_for_manifest(
     manifest: &Path,
 ) -> Result<(), RunnerError> {
     let preparation = source_preparation()?;
-    let prepared = if first_refresh_in_process(manifest) {
-        effigy_manifest::prepare_bundle_sources(manifest, &preparation)
-    } else {
+    // Only a successful refresh consumes the one refresh: a failed Prepare
+    // must leave the retry eligible instead of degrading later calls to
+    // missing-pin fills that never refresh again.
+    let prepared = if refreshed_in_process(manifest) {
         effigy_manifest::prepare_missing_bundle_sources(manifest, &preparation)
+    } else {
+        let prepared = effigy_manifest::prepare_bundle_sources(manifest, &preparation);
+        if prepared.is_ok() {
+            mark_refreshed_in_process(manifest);
+        }
+        prepared
     };
     prepared.map_err(RunnerError::from)?;
     Ok(())
@@ -860,6 +949,226 @@ mod tests {
         };
         assert!(is_task_local_session_invocation(&need_status));
         assert!(!is_managed_tui_session_invocation(&need_status, &manifest));
+    }
+
+    #[test]
+    fn a_failed_refresh_leaves_the_retry_eligible_in_this_process() {
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let tmp = directory.path().to_path_buf();
+        let manifest = tmp.join("missing").join("effigy.toml");
+        let context = EffigyRuntimeContext::builder()
+            .cwd_override(Some(tmp.clone()))
+            .captured_env(CapturedEnv {
+                home: Some(tmp.as_os_str().into()),
+                ..CapturedEnv::default()
+            })
+            .capture_lossy()
+            .expect("capture context");
+        crate::runner::command_context::with_runtime_context(&context, || {
+            assert!(
+                prepare_bundle_sources_for_manifest(&manifest).is_err(),
+                "preparing a missing manifest fails"
+            );
+            assert!(
+                !refreshed_in_process(&manifest),
+                "the failed refresh must not consume the one refresh"
+            );
+
+            std::fs::create_dir_all(manifest.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&manifest, "[tasks.dev]\nrun = \"echo hi\"\n").expect("write");
+            prepare_bundle_sources_for_manifest(&manifest)
+                .expect("the retry refreshes and succeeds");
+            assert!(
+                refreshed_in_process(&manifest),
+                "only the successful refresh is remembered"
+            );
+        });
+    }
+
+    #[test]
+    fn catalog_members_and_overlay_modes_follow_the_include_graph() {
+        use effigy_cli::TaskInvocation;
+
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let root = directory.path();
+        std::fs::write(
+            root.join("members.toml"),
+            "[catalog.members]\napi = \"api\"\n",
+        )
+        .expect("write members fragment");
+        std::fs::write(
+            root.join("effigy.toml"),
+            "[manifest]\ninclude = [\"members.toml\"]\n\n[tasks.dev]\nrun = \"echo root\"\n",
+        )
+        .expect("write root");
+        let api = root.join("api");
+        std::fs::create_dir(&api).expect("api catalog");
+        std::fs::write(
+            api.join("effigy.toml"),
+            "[catalog]\nalias = \"api\"\n\n[tasks.dev]\nrun = \"echo api\"\n",
+        )
+        .expect("write member catalog");
+        std::fs::write(
+            api.join("overlay-tasks.toml"),
+            "[tasks.dev]\nmode = \"tui\"\n",
+        )
+        .expect("write overlay fragment");
+        std::fs::write(
+            api.join(effigy_core::repo_markers::LOCAL_OVERLAY_FILE),
+            "[manifest]\ninclude = [\"overlay-tasks.toml\"]\n",
+        )
+        .expect("write member overlay");
+
+        let manifest = root.join("effigy.toml");
+        assert_eq!(
+            catalog_member_dir(root, &manifest, "api"),
+            Some(api.clone()),
+            "membership declared in an included fragment resolves"
+        );
+        let status = TaskInvocation {
+            options: None,
+            name: "api/dev".to_owned(),
+            args: vec!["status".to_owned()],
+        };
+        assert!(
+            is_managed_tui_session_invocation(&status, &manifest),
+            "a tui mode from the overlay's own include graph skips the pin"
+        );
+
+        std::fs::write(
+            root.join("effigy.toml"),
+            "[manifest]\ninclude = [42]\n\n[tasks.dev]\nmode = \"tui\"\nrun = \"echo root\"\n",
+        )
+        .expect("rewrite root with malformed include");
+        let root_status = TaskInvocation {
+            options: None,
+            name: "dev".to_owned(),
+            args: vec!["status".to_owned()],
+        };
+        assert!(
+            !is_managed_tui_session_invocation(&root_status, &manifest),
+            "a malformed include entry fails the peek closed"
+        );
+    }
+
+    #[test]
+    fn a_member_behind_a_malformed_include_graph_never_classifies_as_tui() {
+        use effigy_cli::TaskInvocation;
+
+        // The whole reachable graph must validate before a member (or its
+        // mode) is accepted: a malformed include in the file declaring the
+        // member, in a later sibling, or a non-string member value all fail
+        // the peek closed, as does an unreadable local overlay.
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let root = directory.path();
+        let api = root.join("api");
+        std::fs::create_dir(&api).expect("api catalog");
+        std::fs::write(
+            api.join("effigy.toml"),
+            "[catalog]\nalias = \"api\"\n\n[tasks.dev]\nmode = \"tui\"\nrun = \"echo api\"\n",
+        )
+        .expect("write member catalog");
+        let manifest = root.join("effigy.toml");
+        let status = TaskInvocation {
+            options: None,
+            name: "api/dev".to_owned(),
+            args: vec!["status".to_owned()],
+        };
+        let assert_not_tui = |label: &str| {
+            assert!(
+                !is_managed_tui_session_invocation(&status, &manifest),
+                "{label}"
+            );
+        };
+
+        std::fs::write(
+            root.join("members.toml"),
+            "[catalog.members]\napi = \"api\"\n",
+        )
+        .expect("write members fragment");
+        std::fs::write(
+            &manifest,
+            "[manifest]\ninclude = [42]\n\n[catalog.members]\napi = \"api\"\n",
+        )
+        .expect("write root declaring member beside malformed include");
+        assert_not_tui("malformed include in the declaring file fails closed");
+
+        std::fs::write(&manifest, "[manifest]\ninclude = [\"members.toml\", 42]\n")
+            .expect("write root with malformed later sibling");
+        assert_not_tui("malformed later sibling include fails closed");
+
+        std::fs::write(
+            &manifest,
+            "[manifest]\ninclude = [\"members.toml\", \"missing.toml\"]\n",
+        )
+        .expect("write root with missing required include");
+        assert_not_tui("missing required include fails closed");
+
+        std::fs::write(&manifest, "[catalog.members]\napi = 42\n")
+            .expect("write root with non-string member");
+        assert_not_tui("non-string member value fails closed");
+
+        std::fs::write(&manifest, "[catalog.members]\napi = \"api\"\n").expect("write clean root");
+        assert!(
+            is_managed_tui_session_invocation(&status, &manifest),
+            "the same member classifies as tui once the graph is clean"
+        );
+
+        std::fs::write(
+            api.join(effigy_core::repo_markers::LOCAL_OVERLAY_FILE),
+            "this is not = valid = toml\n",
+        )
+        .expect("write invalid overlay");
+        assert_not_tui("an unreadable overlay fails closed instead of falling through");
+    }
+
+    #[test]
+    fn an_overlay_mode_never_bypasses_an_invalid_base_graph() {
+        use effigy_cli::TaskInvocation;
+
+        // A valid TUI mode in `effigy.local.toml` must not classify the task
+        // while the base `effigy.toml` include graph is malformed, missing a
+        // required include, or cyclic: both graphs validate first.
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let root = directory.path();
+        std::fs::write(
+            root.join(effigy_core::repo_markers::LOCAL_OVERLAY_FILE),
+            "[tasks.dev]\nmode = \"tui\"\n",
+        )
+        .expect("write valid tui overlay");
+        let manifest = root.join("effigy.toml");
+        let status = TaskInvocation {
+            options: None,
+            name: "dev".to_owned(),
+            args: vec!["status".to_owned()],
+        };
+
+        for (label, base) in [
+            (
+                "malformed base include",
+                "[manifest]\ninclude = [42]\n\n[tasks.dev]\nrun = \"echo hi\"\n",
+            ),
+            (
+                "missing required base include",
+                "[manifest]\ninclude = [\"missing.toml\"]\n\n[tasks.dev]\nrun = \"echo hi\"\n",
+            ),
+            (
+                "cyclic base include",
+                "[manifest]\ninclude = [\"effigy.toml\"]\n\n[tasks.dev]\nrun = \"echo hi\"\n",
+            ),
+        ] {
+            std::fs::write(&manifest, base).expect("write base manifest");
+            assert!(
+                !is_managed_tui_session_invocation(&status, &manifest),
+                "{label} fails closed behind a valid overlay"
+            );
+        }
+
+        std::fs::write(&manifest, "[tasks.dev]\nrun = \"echo hi\"\n").expect("write clean base");
+        assert!(
+            is_managed_tui_session_invocation(&status, &manifest),
+            "the overlay mode classifies once the base graph is clean"
+        );
     }
 
     #[test]

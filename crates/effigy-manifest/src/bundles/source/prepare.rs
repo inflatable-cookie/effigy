@@ -1570,12 +1570,19 @@ fn parse_symref_head_branch(raw: &[u8]) -> Option<String> {
         let Some(rest) = trimmed.strip_prefix("ref: ") else {
             continue;
         };
-        let target = rest
-            .split_whitespace()
-            .next()
-            .unwrap_or(rest)
-            .strip_suffix("HEAD")
-            .unwrap_or_else(|| rest.split_whitespace().next().unwrap_or(rest));
+        // `git ls-remote --symref` prints `ref: refs/heads/<branch>\tHEAD`.
+        // Captured output passes the terminal sanitizer, which drops the
+        // TAB (see `split_ls_remote_line`), gluing `HEAD` onto the branch.
+        // Strip that suffix only in the glued single-token form, so a
+        // branch literally named `myHEAD` survives in the separated form
+        // and still parses in the glued one (`myHEADHEAD` -> `myHEAD`).
+        let mut tokens = rest.split_whitespace();
+        let first = tokens.next().unwrap_or(rest);
+        let target = if tokens.next().is_some() {
+            first
+        } else {
+            first.strip_suffix("HEAD").unwrap_or(first)
+        };
         if let Some(branch) = target.strip_prefix("refs/heads/") {
             if !branch.is_empty() {
                 return Some(branch.to_owned());
@@ -3357,6 +3364,30 @@ mod tests {
             )
             .as_deref(),
             Some("trunk")
+        );
+        // A branch whose name ends in `HEAD` keeps its full name.
+        assert_eq!(
+            parse_symref_head_branch(
+                format!("ref: refs/heads/myHEAD\tHEAD\n{HEAD_SHA}\tHEAD\n").as_bytes()
+            )
+            .as_deref(),
+            Some("myHEAD")
+        );
+        // Captured output drops the TAB, gluing `HEAD` onto the branch;
+        // exactly that one glued suffix comes off.
+        assert_eq!(
+            parse_symref_head_branch(
+                format!("ref: refs/heads/trunkHEAD\n{HEAD_SHA}HEAD\n").as_bytes()
+            )
+            .as_deref(),
+            Some("trunk")
+        );
+        assert_eq!(
+            parse_symref_head_branch(
+                format!("ref: refs/heads/myHEADHEAD\n{HEAD_SHA}HEAD\n").as_bytes()
+            )
+            .as_deref(),
+            Some("myHEAD")
         );
 
         let tmp = tempfile::tempdir().unwrap();

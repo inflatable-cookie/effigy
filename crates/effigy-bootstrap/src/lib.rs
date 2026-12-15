@@ -26,6 +26,36 @@ use effigy_manifest::{
 };
 use serde_json::json;
 
+/// Which bootstrap phase a selector belongs to. The runner keys session
+/// policy (lease refresh, workspace cleanup) and failure hints off this
+/// instead of comparing phase-name strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapPhase {
+    Setup,
+    Seed,
+    Start,
+}
+
+impl BootstrapPhase {
+    /// The phase name as failure messages spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BootstrapPhase::Setup => "bootstrap setup",
+            BootstrapPhase::Seed => "bootstrap seed",
+            BootstrapPhase::Start => "bootstrap start",
+        }
+    }
+
+    /// The short word (`setup`, `seed`, `start`) status lines use.
+    pub fn label(self) -> &'static str {
+        match self {
+            BootstrapPhase::Setup => "setup",
+            BootstrapPhase::Seed => "seed",
+            BootstrapPhase::Start => "start",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootstrapRequest {
     /// The git URL to acquire. `None` uses the existing checkout in place.
@@ -181,6 +211,9 @@ pub fn resolve_bootstrap_request(
     branch: Option<&str>,
     start_requested: bool,
 ) -> Result<BootstrapRequest, BootstrapError> {
+    if let Some(branch) = branch {
+        validate_bootstrap_branch(branch)?;
+    }
     let repo_url = repo_url.map(str::trim).filter(|url| !url.is_empty());
     let Some(repo_url) = repo_url else {
         if branch.is_some() {
@@ -283,7 +316,7 @@ pub fn execute_bootstrap_request_with_progress<LoadBootstrap, RunSelector, Repor
 ) -> Result<BootstrapExecutionResult, BootstrapError>
 where
     LoadBootstrap: FnMut(&Path) -> Result<Option<ManifestBootstrapConfig>, BootstrapError>,
-    RunSelector: FnMut(&Path, &str, &str) -> Result<(), BootstrapError>,
+    RunSelector: FnMut(&Path, &str, BootstrapPhase) -> Result<(), BootstrapError>,
     ReportProgress: FnMut(BootstrapProgressEvent) -> Result<(), BootstrapError>,
 {
     report_progress(BootstrapProgressEvent::RootCheckoutStarted {
@@ -355,7 +388,7 @@ where
             destination: destination.clone(),
             selector: selector.clone(),
         })?;
-        run_selector(&destination, selector, "bootstrap setup")?;
+        run_selector(&destination, selector, BootstrapPhase::Setup)?;
         report_progress(BootstrapProgressEvent::SetupTaskFinished {
             destination: destination.clone(),
             selector: selector.clone(),
@@ -370,7 +403,7 @@ where
                 destination: destination.clone(),
                 selector: selector.clone(),
             })?;
-            run_selector(&destination, selector, "bootstrap seed")?;
+            run_selector(&destination, selector, BootstrapPhase::Seed)?;
             report_progress(BootstrapProgressEvent::SeedTaskFinished {
                 destination: destination.clone(),
                 selector: selector.clone(),
@@ -386,7 +419,7 @@ where
                 destination: destination.clone(),
                 selector: selector.to_owned(),
             })?;
-            run_selector(&destination, selector, "bootstrap start")?;
+            run_selector(&destination, selector, BootstrapPhase::Start)?;
             report_progress(BootstrapProgressEvent::StartTaskFinished {
                 destination: destination.clone(),
                 selector: selector.to_owned(),
@@ -741,11 +774,25 @@ pub fn normalize_bootstrap_repo_url(repo_url: &str) -> String {
 ///
 /// A non-empty foreign directory is refused, and an existing checkout with
 /// local changes is never touched.
+/// A branch name that starts with `-` reaches `git checkout` / `git pull` as
+/// an option, never a branch, so reject it before any git call.
+fn validate_bootstrap_branch(branch: &str) -> Result<(), BootstrapError> {
+    if branch.starts_with('-') {
+        return Err(BootstrapError::task_invocation(format!(
+            "invalid `--branch` value `{branch}`: a branch name must not start with `-`"
+        )));
+    }
+    Ok(())
+}
+
 fn sync_root_checkout(
     repo_url: &str,
     destination: &Path,
     branch: Option<&str>,
 ) -> Result<&'static str, BootstrapError> {
+    if let Some(branch) = branch {
+        validate_bootstrap_branch(branch)?;
+    }
     if destination.exists() && !destination.is_dir() {
         return Err(BootstrapError::task_invocation(format!(
             "bootstrap destination exists but is not a directory: {}",

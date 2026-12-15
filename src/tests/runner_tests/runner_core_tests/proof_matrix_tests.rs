@@ -4,10 +4,11 @@ use crate::runner::interactive_session::{
     InteractiveSessionIntent,
 };
 use crate::runner::runtime_session_context::{LeaseRefreshPolicy, PublicWorkspaceCleanupOverride};
+use effigy_bootstrap::BootstrapPhase;
 
 #[test]
 fn bootstrap_and_workspace_proof_matrix_keeps_public_cleanup_contract_visible() {
-    let bootstrap_run = bootstrap_runtime_session_context("bootstrap run");
+    let bootstrap_run = bootstrap_runtime_session_context(BootstrapPhase::Setup);
     assert_eq!(
         bootstrap_run.lease_refresh_policy,
         LeaseRefreshPolicy::SkipRefresh
@@ -17,7 +18,7 @@ fn bootstrap_and_workspace_proof_matrix_keeps_public_cleanup_contract_visible() 
         PublicWorkspaceCleanupOverride::Default
     );
 
-    let bootstrap_start = bootstrap_runtime_session_context("bootstrap start");
+    let bootstrap_start = bootstrap_runtime_session_context(BootstrapPhase::Start);
     assert_eq!(
         bootstrap_start.lease_refresh_policy,
         LeaseRefreshPolicy::SkipRefresh

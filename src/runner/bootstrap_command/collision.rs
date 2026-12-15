@@ -52,11 +52,13 @@ pub(super) struct ProbeScope {
 }
 
 /// The runtime reads are deferred until the profile is known to be running.
+/// A read that fails is an error, never an empty result: treating a Docker
+/// or Colima failure as "nothing there" would let a real collision through.
 pub(super) trait CollisionProbe {
-    fn routes(&mut self) -> Vec<RouteEvidence>;
-    fn running(&mut self) -> bool;
-    fn containers(&mut self) -> Vec<ContainerEvidence>;
-    fn volumes(&mut self) -> Vec<VolumeEvidence>;
+    fn routes(&mut self) -> Result<Vec<RouteEvidence>, BootstrapError>;
+    fn running(&mut self) -> Result<bool, BootstrapError>;
+    fn containers(&mut self) -> Result<Vec<ContainerEvidence>, BootstrapError>;
+    fn volumes(&mut self) -> Result<Vec<VolumeEvidence>, BootstrapError>;
 }
 
 pub(super) fn probe_environment(
@@ -66,10 +68,10 @@ pub(super) fn probe_environment(
     declared_volumes: &[String],
     scope: ProbeScope,
     probe: &mut impl CollisionProbe,
-) -> Vec<String> {
+) -> Result<Vec<String>, BootstrapError> {
     let mut found = Vec::new();
     let mut foreign = false;
-    for route in probe.routes() {
+    for route in probe.routes()? {
         if domains.contains(&route.domain) && canonical(Path::new(&route.owner)) != root {
             foreign = true;
             found.push(format!(
@@ -78,11 +80,11 @@ pub(super) fn probe_environment(
             ));
         }
     }
-    if !probe.running() {
-        return found;
+    if !probe.running()? {
+        return Ok(found);
     }
     let mut owns_containers = false;
-    for row in probe.containers() {
+    for row in probe.containers()? {
         if owner_is_foreign(root, row.owner.as_deref(), scope.has_record) {
             foreign = true;
             found.push(format!(
@@ -105,7 +107,7 @@ pub(super) fn probe_environment(
     let owns_project =
         scope.has_record || (!foreign && (owns_containers || scope.has_checkout_token));
     if !owns_project {
-        for volume in probe.volumes() {
+        for volume in probe.volumes()? {
             let belongs = declared_volumes.contains(&volume.name)
                 || match volume.project.as_deref().filter(|label| !label.is_empty()) {
                     Some(label) => label == project,
@@ -116,7 +118,7 @@ pub(super) fn probe_environment(
             }
         }
     }
-    found
+    Ok(found)
 }
 
 struct LiveProbe<'a> {
@@ -125,65 +127,96 @@ struct LiveProbe<'a> {
     routes: &'a [crate::runner::gateway_client::desired::DesiredRoute],
 }
 
+fn probe_error(context: &str, error: impl std::fmt::Display) -> BootstrapError {
+    BootstrapError::task_invocation(format!("cannot {context} for collision probe: {error}"))
+}
+
 impl CollisionProbe for LiveProbe<'_> {
-    fn routes(&mut self) -> Vec<RouteEvidence> {
-        self.routes
+    fn routes(&mut self) -> Result<Vec<RouteEvidence>, BootstrapError> {
+        Ok(self
+            .routes
             .iter()
             .map(|route| RouteEvidence {
                 domain: route.domain.clone(),
                 owner: route.project.clone(),
             })
-            .collect()
+            .collect())
     }
 
-    fn running(&mut self) -> bool {
-        effigy_containers::exec::colima_is_running_with_deadline(
-            self.policy,
+    fn running(&mut self) -> Result<bool, BootstrapError> {
+        use effigy_containers::exec::RuntimeObservation;
+        match effigy_containers::exec::observe_runtime_backend(self.policy, self.checkout)
+            .map_err(|error| probe_error("check whether the container runtime is running", error))?
+        {
+            RuntimeObservation::Running => Ok(true),
+            RuntimeObservation::Stopped => Ok(false),
+            RuntimeObservation::Unavailable { detail } => Err(probe_error(
+                "check whether the container runtime is running",
+                detail,
+            )),
+        }
+    }
+
+    fn containers(&mut self) -> Result<Vec<ContainerEvidence>, BootstrapError> {
+        let rows = effigy_containers::exec::list_compose_containers_for_policy_including_stopped_with_timeout(self.checkout, self.policy, Duration::from_secs(5))
+            .map_err(|error| probe_error("list containers", error))?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One batched inspect for every container, not one call per row.
+        let names: Vec<String> = rows.iter().map(|row| row.container_name.clone()).collect();
+        let output = effigy_containers::exec::inspect_containers_for_policy(
             self.checkout,
+            self.policy,
+            &names,
             Some(Instant::now() + Duration::from_secs(5)),
         )
-        .unwrap_or(false)
-    }
-
-    fn containers(&mut self) -> Vec<ContainerEvidence> {
-        let rows = effigy_containers::exec::list_compose_containers_for_policy_including_stopped_with_timeout(self.checkout, self.policy, Duration::from_secs(5)).unwrap_or_default();
-        rows.into_iter()
+        .map_err(|error| probe_error("inspect containers", error))?;
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|error| probe_error("inspect containers", error))?;
+        let mut labels: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for item in value.as_array().into_iter().flatten() {
+            let Some(name) = item.get("Name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if let Some(label) = item
+                .pointer("/Config/Labels/com.effigy.checkout")
+                .and_then(serde_json::Value::as_str)
+            {
+                labels.insert(name.trim_start_matches('/').to_owned(), label.to_owned());
+            }
+        }
+        Ok(rows
+            .into_iter()
             .map(|row| {
-                let output = effigy_containers::exec::inspect_containers_for_policy(
-                    self.checkout,
-                    self.policy,
-                    std::slice::from_ref(&row.container_name),
-                    Some(Instant::now() + Duration::from_secs(5)),
-                );
-                let label = output.ok().and_then(|output| {
-                    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-                    value
-                        .as_array()?
-                        .first()?
-                        .pointer("/Config/Labels/com.effigy.checkout")?
-                        .as_str()
-                        .map(str::to_owned)
-                });
-                let owner = label
+                let owner = labels
+                    .get(&row.container_name)
                     .filter(|value| !value.is_empty())
-                    .or(row.working_dir.filter(|value| !value.is_empty()));
+                    .cloned()
+                    .or_else(|| row.working_dir.filter(|value| !value.is_empty()));
                 ContainerEvidence {
                     name: row.container_name,
                     owner,
                 }
             })
-            .collect()
+            .collect())
     }
 
-    fn volumes(&mut self) -> Vec<VolumeEvidence> {
-        list_volumes(self.checkout, &self.policy.profile)
-            .unwrap_or_default()
+    fn volumes(&mut self) -> Result<Vec<VolumeEvidence>, BootstrapError> {
+        // The policy's actual runtime endpoint, not its Colima profile name:
+        // a Docker-backed policy must list Docker volumes even when no
+        // environment override is set.
+        let endpoint = effigy_containers::backend::runtime_endpoint(self.checkout, self.policy)
+            .map_err(|error| probe_error("resolve the runtime endpoint", error))?;
+        Ok(list_volumes(self.checkout, &endpoint)
+            .map_err(|error| probe_error("list volumes", error))?
             .into_iter()
             .map(|row| VolumeEvidence {
                 name: row.name,
                 project: row.project,
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -244,7 +277,7 @@ pub(super) fn collisions(
                 policy: &policy,
                 routes: &routes,
             },
-        ));
+        )?);
     }
     found.sort();
     found.dedup();
@@ -328,8 +361,69 @@ fn prompt_answer(
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::path::Path;
 
-    use super::prompt_answer;
+    use effigy_bootstrap::BootstrapError;
+
+    use super::{probe_environment, prompt_answer, CollisionProbe, LiveProbe, ProbeScope};
+
+    struct FailingProbe {
+        fail_running: bool,
+    }
+
+    impl CollisionProbe for FailingProbe {
+        fn routes(&mut self) -> Result<Vec<super::RouteEvidence>, BootstrapError> {
+            Ok(Vec::new())
+        }
+        fn running(&mut self) -> Result<bool, BootstrapError> {
+            if self.fail_running {
+                return Err(BootstrapError::task_invocation("runtime probe exploded"));
+            }
+            Ok(true)
+        }
+        fn containers(&mut self) -> Result<Vec<super::ContainerEvidence>, BootstrapError> {
+            Err(BootstrapError::task_invocation("docker inspect exploded"))
+        }
+        fn volumes(&mut self) -> Result<Vec<super::VolumeEvidence>, BootstrapError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn probe_errors_propagate_instead_of_reading_as_empty() {
+        let root = Path::new("/tmp/checkout");
+        let mut failing_running = FailingProbe { fail_running: true };
+        let error = probe_environment(
+            root,
+            "app",
+            &[],
+            &[],
+            ProbeScope::default(),
+            &mut failing_running,
+        )
+        .expect_err("running probe failure surfaces");
+        assert!(
+            error.to_string().contains("runtime probe exploded"),
+            "{error}"
+        );
+
+        let mut failing_containers = FailingProbe {
+            fail_running: false,
+        };
+        let error = probe_environment(
+            root,
+            "app",
+            &[],
+            &[],
+            ProbeScope::default(),
+            &mut failing_containers,
+        )
+        .expect_err("container probe failure surfaces");
+        assert!(
+            error.to_string().contains("docker inspect exploded"),
+            "{error}"
+        );
+    }
 
     /// Run the prompt over `answers` and return its decision and everything it
     /// wrote, so the tests pin the question as well as the answer.
@@ -342,6 +436,89 @@ mod tests {
             decision,
             String::from_utf8(output).expect("utf-8 prompt output"),
         )
+    }
+
+    /// The real `LiveProbe` against a stub `docker`: a permission failure is
+    /// a probe error, while the daemon-not-running answer is a stopped
+    /// runtime that skips the container and volume reads.
+    #[cfg(unix)]
+    #[test]
+    fn live_probe_distinguishes_a_stopped_engine_from_a_failing_one() {
+        use crate::runner::test_support::DockerBackendFixture;
+
+        let fixture = DockerBackendFixture::new();
+        let policy = fixture.policy("demo", "workspace");
+
+        fixture.state_engine_permission_denied();
+        let error = probe_environment(
+            fixture.root(),
+            "demo",
+            &[],
+            &[],
+            ProbeScope::default(),
+            &mut LiveProbe {
+                checkout: fixture.root(),
+                policy: &policy,
+                routes: &[],
+            },
+        )
+        .expect_err("a permission failure surfaces instead of reading as stopped");
+        assert!(error.to_string().contains("permission denied"), "{error}");
+
+        let stopped = DockerBackendFixture::new();
+        let stopped_policy = stopped.policy("demo", "workspace");
+        stopped.state_engine_stopped();
+        let found = probe_environment(
+            stopped.root(),
+            "demo",
+            &[],
+            &[],
+            ProbeScope::default(),
+            &mut LiveProbe {
+                checkout: stopped.root(),
+                policy: &stopped_policy,
+                routes: &[],
+            },
+        )
+        .expect("a stopped engine is a clean skip");
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// A Docker-backed policy (selected by user preference, with no
+    /// environment override) lists volumes through the Docker endpoint, not
+    /// through its Colima profile name.
+    #[cfg(unix)]
+    #[test]
+    fn live_probe_volumes_use_the_policy_runtime_endpoint() {
+        use crate::runner::test_support::DockerBackendFixture;
+
+        let fixture = DockerBackendFixture::new();
+        let _no_override =
+            crate::contract_test_support::EnvGuard::set_many(&[("EFFIGY_COMPOSE_BACKEND", None)]);
+        let config_dir = fixture.root().join("home").join(".effigy");
+        std::fs::create_dir_all(&config_dir).expect("user config dir");
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "[containers]\nbackend = \"docker\"\n",
+        )
+        .expect("user backend preference");
+        let policy = fixture.policy("demo", "workspace");
+
+        let mut probe = LiveProbe {
+            checkout: fixture.root(),
+            policy: &policy,
+            routes: &[],
+        };
+        let volumes = probe.volumes().expect("docker volume listing");
+        assert!(volumes.is_empty(), "{volumes:?}");
+        assert!(
+            fixture
+                .calls()
+                .iter()
+                .any(|call| call.starts_with("volume ls")),
+            "volumes were listed through docker: {:?}",
+            fixture.calls()
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::process::Command as ProcessCommand;
 
 use effigy_bootstrap::{
     execute_bootstrap_request_with_progress, plan_bootstrap_request, render_bootstrap_plan,
-    render_bootstrap_result, resolve_bootstrap_request, BootstrapError,
+    render_bootstrap_result, resolve_bootstrap_request, BootstrapError, BootstrapPhase,
 };
 use effigy_manifest::{ManifestBootstrapConfig, PinnedSourceState};
 use support::{
@@ -25,7 +25,11 @@ fn load_bootstrap(manifest_path: &Path) -> Result<Option<ManifestBootstrapConfig
 
 /// Record the selector order beside the checkout so setup-before-start is
 /// provable without leaving the checkout dirty.
-fn record_selector(root: &Path, selector: &str, _phase: &str) -> Result<(), BootstrapError> {
+fn record_selector(
+    root: &Path,
+    selector: &str,
+    _phase: BootstrapPhase,
+) -> Result<(), BootstrapError> {
     let log = root.parent().unwrap_or(root).join("selectors.txt");
     let script = format!("printf '%s\\n' '{selector}' >> '{}'", log.display());
     let output = ProcessCommand::new("sh")

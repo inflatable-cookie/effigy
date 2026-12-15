@@ -413,9 +413,21 @@ pub fn observe_runtime_backend(
                 &[OsString::from("ps")],
             )?;
             if output.status.success() {
-                Ok(RuntimeObservation::Running)
-            } else {
+                return Ok(RuntimeObservation::Running);
+            }
+            // Only the engine's own "daemon is not running" answer reads as
+            // Stopped. Any other failure (permission denied, API errors) is a
+            // probe failure the caller must see, never a silent Stopped.
+            let failure = ContainerExecError::Failure {
+                command: "docker ps".to_owned(),
+                code: output.status.code(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            };
+            if failure.engine_absence().is_some() {
                 Ok(RuntimeObservation::Stopped)
+            } else {
+                Err(failure)
             }
         }
         ComposeBackend::ColimaNerdctl => {
