@@ -64,8 +64,24 @@ opt-level = 3
 opt-level = 3
 
 # Every secrets test runs at least one argon2id KDF (19 MiB, t=2). Optimising
-# the KDF keeps the suite honest without spending seconds per test.
+# the KDF and its Blake2b/Poly1305 primitives keeps dev and test binaries fast
+# without spending seconds per test.
+[profile.dev.package."argon2:0.6.0"]
+opt-level = 3
+
 [profile.test.package."argon2:0.6.0"]
+opt-level = 3
+
+[profile.dev.package."blake2:0.11.0"]
+opt-level = 3
+
+[profile.test.package."blake2:0.11.0"]
+opt-level = 3
+
+[profile.dev.package."chacha20poly1305:0.11.0"]
+opt-level = 3
+
+[profile.test.package."chacha20poly1305:0.11.0"]
 opt-level = 3
 
 # Read-boundary proofs exercise the shipping CLI configuration without symbols,
@@ -160,9 +176,6 @@ tempfile = "3"
 [dev-dependencies]
 effigy-json-schema = { path = "crates/effigy-json-schema" }
 effigy-test-support = { path = "crates/effigy-test-support" }
-# A settled-run proof asks the kernel whether a workload group still exists.
-libc = "0.2"
-base64 = "0.23"
 # Ordinary HTTP/1 server fixture for the managed listener readiness probe.
 bytes = "1"
 http-body-util = "0.1"
