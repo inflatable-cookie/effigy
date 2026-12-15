@@ -76,10 +76,24 @@ fn opened(dir: &DirFd, name: &FileName, trust: Trust) -> io::Result<Option<(File
     }
     Ok(result)
 }
+fn dir_device(dir: &DirFd) -> io::Result<u64> {
+    Ok(FileIdentity::of(&fs::fstat(dir.raw())?).device)
+}
+/// A persisted identity survives a reboot's device renumbering only when its
+/// inode still names the live file and that file remains on the verified
+/// parent directory's current filesystem.
+fn same_persisted_identity(
+    dir: &DirFd,
+    persisted: FileIdentity,
+    live: &libc::stat,
+) -> io::Result<bool> {
+    let live = FileIdentity::of(live);
+    Ok(persisted.inode == live.inode && live.device == dir_device(dir)?)
+}
 fn trusted(dir: &DirFd, name: &FileName, proof: &Provenance) -> io::Result<File> {
     let (file, stat) =
         opened(dir, name, Trust::Private)?.ok_or_else(|| refused("canonical log missing"))?;
-    if proof.version != 2 || FileIdentity::of(&stat) != proof.canonical {
+    if proof.version != 2 || !same_persisted_identity(dir, proof.canonical, &stat)? {
         return Err(refused("canonical log identity changed"));
     }
     Ok(file)
@@ -106,7 +120,7 @@ pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<F
         // stage private; publishing it is the only recovery this needs.
         if dir.entry(&name).map_err(io)?.is_none() {
             if let Some((_, stat)) = opened(&dir, &stage, Trust::Private)? {
-                if FileIdentity::of(&stat) == proof.canonical && stat.st_size == 0 {
+                if same_persisted_identity(&dir, proof.canonical, &stat)? && stat.st_size == 0 {
                     super::atomic::rename(
                         &dir,
                         &stage,
@@ -119,8 +133,9 @@ pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<F
             }
         }
         let file = trusted(&dir, &name, &proof)?;
+        let live_identity = FileIdentity::of(&fs::fstat(file.as_raw_fd())?);
         let _lock = super::atomic::FileLock::exclusive(trusted(&dir, &name, &proof)?)?;
-        if super::atomic::pending_extent(&dir, &ready, proof.canonical)?.is_some() {
+        if super::atomic::pending_extent(&dir, &ready, live_identity)?.is_some() {
             return Err(refused("a failed or interrupted append remains pending; preserve the log and pending record for operator recovery"));
         }
         if file.metadata()?.len() != proof.committed {
@@ -193,16 +208,18 @@ impl Commit {
     }
     pub(super) fn open(path: &Path, file: &File) -> io::Result<Self> {
         let (dir, name, _, ready) = names(path)?;
-        let (proof, record_identity) = record_identity::<Provenance>(&dir, &ready)?
+        let (mut proof, record_identity) = record_identity::<Provenance>(&dir, &ready)?
             .ok_or_else(|| refused("ready provenance missing"))?;
+        let live_stat = fs::fstat(file.as_raw_fd())?;
         if proof.version != 2
-            || FileIdentity::of(&fs::fstat(file.as_raw_fd())?) != proof.canonical
+            || !same_persisted_identity(&dir, proof.canonical, &live_stat)?
             || file.metadata()?.len() != proof.committed
         {
             return Err(refused(
                 "canonical extent or identity changed; producer refused",
             ));
         }
+        proof.canonical.device = FileIdentity::of(&live_stat).device;
         Ok(Self {
             dir,
             ready,
@@ -273,17 +290,18 @@ fn readable(path: &Path) -> io::Result<(DirFd, FileName, File, PlainLog)> {
         refused("log has no canonical provenance yet; reopen after its host owner starts")
     })?;
     if proof.version != 2
-        || proof.canonical != FileIdentity::of(&stat)
+        || !same_persisted_identity(&dir, proof.canonical, &stat)?
         || stat.st_nlink != 1
         || stat.st_size < 0
         || (stat.st_size as u64) < proof.committed
     {
         return Err(refused("canonical read identity changed"));
     }
-    let committed = super::atomic::pending_extent(&dir, &ready, proof.canonical)?
+    let live_identity = FileIdentity::of(&stat);
+    let committed = super::atomic::pending_extent(&dir, &ready, live_identity)?
         .map_or(proof.committed, |before| before.min(proof.committed));
     let log = PlainLog {
-        identity: proof.canonical,
+        identity: live_identity,
         length: committed,
     };
     Ok((dir, name, file, log))
@@ -428,6 +446,93 @@ mod tests {
         assert_eq!(FileIdentity::of(&recovered_stat), canonical);
         write_committed(&path, &mut recovered, b"safe\n");
         assert_eq!(std::fs::read(&path).unwrap(), b"safe\n");
+    }
+    fn rewrite_ready_identity(path: &Path, canonical: FileIdentity) {
+        let (dir, _, _, ready) = names(path).unwrap();
+        let (mut proof, record_identity) = record_identity::<Provenance>(&dir, &ready)
+            .unwrap()
+            .unwrap();
+        proof.canonical = canonical;
+        publish(&dir, &ready, &proof, "reboot", Some(record_identity)).unwrap();
+    }
+    fn live_identity(path: &Path) -> FileIdentity {
+        FileIdentity::of(&fs::fstat(File::open(path).unwrap().as_raw_fd()).unwrap())
+    }
+    #[test]
+    fn reboot_renumbered_device_is_admitted_and_refreshed_on_commit() {
+        let home = effigy_test_support::short_tempdir("lb-").unwrap();
+        let path = home.path().join("app.log");
+        let mut writer = prepare(&path, [3; 32], "first").unwrap();
+        write_committed(&path, &mut writer, b"before\n");
+        drop(writer);
+        let live = live_identity(&path);
+        let old = FileIdentity {
+            device: live.device.wrapping_add(1),
+            inode: live.inode,
+        };
+        assert_ne!(old.device, live.device);
+        rewrite_ready_identity(&path, old);
+        let (dir, _, _, ready) = names(&path).unwrap();
+        assert_eq!(
+            record::<Provenance>(&dir, &ready)
+                .unwrap()
+                .unwrap()
+                .canonical,
+            old
+        );
+        let mut writer = prepare(&path, [3; 32], "restart").unwrap();
+        let commit = Commit::open(&path, &writer).unwrap();
+        assert_eq!(commit.proof.canonical, live);
+        drop(commit);
+        write_committed(&path, &mut writer, b"after\n");
+        let refreshed = record::<Provenance>(&dir, &ready).unwrap().unwrap();
+        assert_eq!(refreshed.canonical, live);
+        assert_eq!(refreshed.committed, 13);
+        let result = read(&path, Some(live), 0, 4096).unwrap();
+        assert_eq!(result.log.identity, live);
+        assert_eq!(result.bytes, b"before\nafter\n");
+        assert!(!result.cutover);
+    }
+    #[test]
+    fn persisted_inode_change_is_still_refused() {
+        let home = effigy_test_support::short_tempdir("li-").unwrap();
+        let path = home.path().join("app.log");
+        let mut writer = prepare(&path, [3; 32], "first").unwrap();
+        write_committed(&path, &mut writer, b"before\n");
+        drop(writer);
+        let live = live_identity(&path);
+        let wrong = FileIdentity {
+            device: live.device,
+            inode: live.inode.wrapping_add(1),
+        };
+        assert_ne!(wrong.inode, live.inode);
+        rewrite_ready_identity(&path, wrong);
+        let error = prepare(&path, [3; 32], "restart").unwrap_err().to_string();
+        assert!(error.contains("canonical log identity changed"), "{error}");
+        assert!(read(&path, None, 0, 4096).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
+    }
+    #[test]
+    fn pre_reboot_pending_append_is_still_detected_and_refused() {
+        let home = effigy_test_support::short_tempdir("lp-").unwrap();
+        let path = home.path().join("app.log");
+        let mut writer = prepare(&path, [3; 32], "first").unwrap();
+        write_committed(&path, &mut writer, b"before\n");
+        drop(writer);
+        let live = live_identity(&path);
+        let old = FileIdentity {
+            device: live.device.wrapping_add(1),
+            inode: live.inode,
+        };
+        let (dir, _, _, ready) = names(&path).unwrap();
+        crate::custody::merged::atomic::begin_append(&dir, &ready, old, 7).unwrap();
+        assert_eq!(
+            crate::custody::merged::atomic::pending_extent(&dir, &ready, live).unwrap(),
+            Some(7)
+        );
+        let error = prepare(&path, [3; 32], "restart").unwrap_err().to_string();
+        assert!(error.contains("pending"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
     }
     #[test]
     fn direct_reader_resets_on_new_inode_even_when_new_file_is_larger() {

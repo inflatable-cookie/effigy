@@ -193,7 +193,11 @@ pub(crate) fn pending_extent(
         return Err(rejected("invalid pending append record"));
     }
     let pending: Pending = serde_json::from_reader(file.take(257)).map_err(io::Error::other)?;
-    if pending.version != 1 || pending.identity != identity {
+    let dir_device = FileIdentity::of(&fs::fstat(dir.raw())?).device;
+    if pending.version != 1
+        || pending.identity.inode != identity.inode
+        || identity.device != dir_device
+    {
         return Err(rejected("pending append identity changed"));
     }
     Ok(Some(pending.committed))
