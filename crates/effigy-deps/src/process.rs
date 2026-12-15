@@ -571,8 +571,8 @@ mod tests {
     fn expired_budget_terminates_the_owned_process_tree() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("survivor");
-        // The descendant writes the marker only if it survives one second
-        // past the bounded call, while the foreground sleep keeps the direct
+        // The descendant writes the marker one second after it starts, while
+        // the foreground sleep keeps the direct
         // child alive for thirty: returning proves the direct child was
         // reaped, and the absent marker proves the tree died with it.
         let script = format!("(sleep 1; printf leaked > {}) & sleep 30", marker.display());
@@ -595,7 +595,7 @@ mod tests {
             started.elapsed() < Duration::from_secs(20),
             "bounded child held the caller past its budget"
         );
-        std::thread::sleep(Duration::from_millis(1300));
+        std::thread::sleep(Duration::from_secs(2));
         assert!(
             !marker.exists(),
             "timed-out dependency child tree survived the deadline"
