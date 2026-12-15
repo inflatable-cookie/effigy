@@ -88,7 +88,7 @@
 ] }
 
 "lint:containers:render" = { visibility = "internal", group = "Maintenance", run = "sh scripts/oxide-selector.sh clippy -p effigy-core -p effigy-catalog -p effigy-runtime -p effigy-containers -p effigy --all-targets -- -D warnings" }
-"test:containers:mount-prepare" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-containers -p effigy --lib -E 'test(policy::mounts::) | test(tests::compose::) | test(tests::volumes_reports::) | test(container_runtime_prep::tests::) | test(container_command::lifecycle::tests::)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 }] }
+"test:containers:mount-prepare" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-containers -p effigy --lib -E 'test(policy::mounts::) | test(tests::compose::) | test(tests::volumes_reports::) | test(container_runtime_prep::tests::) | test(container_command::lifecycle::tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 }] }
 "test:containers:generations:cli" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { run = "sh scripts/oxide-selector.sh build --bin effigy", timeout_ms = 600000 },
   { run = "python3 tests/scripts/container-render-sentinel.py ./target/debug/effigy", timeout_ms = 180000 },
@@ -99,13 +99,13 @@
   { run = "python3 tests/scripts/container-render-consumers.py ./target/debug/effigy", timeout_ms = 2400000 },
 ] }
 
-"test:containers:generations:callers" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(container_runtime_prep::tests::) | test(exec_command::tests::) | test(execute::pipeline::standard::tests::) | test(workspace_command::session::tests::)' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail -j 1", timeout_ms = 1200000 }] }
-"test:containers:generations:gateway-ci" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_private --no-fail-fast --retries 0 --no-tests fail -j 1 {args}", timeout_ms = 1200000 }] }
-"test:containers:generations:cli-ci" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_output_tests --no-fail-fast --retries 0 --no-tests fail -j 1 {args}", timeout_ms = 1200000 }] }
+"test:containers:generations:callers" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(container_runtime_prep::tests::) | test(exec_command::tests::) | test(execute::pipeline::standard::tests::) | test(workspace_command::session::tests::)' --no-fail-fast --retries 0 --no-tests fail --status-level fail --final-status-level fail", timeout_ms = 1200000 }] }
+"test:containers:generations:gateway-ci" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_private --no-fail-fast --retries 0 --no-tests fail {args}", timeout_ms = 1200000 }] }
+"test:containers:generations:cli-ci" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_output_tests --no-fail-fast --retries 0 --no-tests fail {args}", timeout_ms = 1200000 }] }
 "test:kernel:environment" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-kernel --features fault-injection --lib -E 'test(run::tests::environment_) | test(run::tests::attachments_) | test(objects::tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 }] }
 # Let nextest's 1800-second journal-heavy suite budget expire before the outer
 # task deadline; 900 seconds cut off a valid serial sweep under host contention.
-"test:containers:environment" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/journal-heavy-nextest.toml --user-config-file none -p effigy-containers --features fault-injection --lib -E 'test(environment::)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 1900000 }] }
+"test:containers:environment" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/journal-heavy-nextest.toml --user-config-file none -p effigy-containers --features fault-injection --lib -E 'test(environment::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 1900000 }] }
 "test:environment:runner" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy -p effigy-runtime --lib -E 'test(container_command::) | test(container_runtime_prep::) | test(runner::environment) | test(execute::pipeline::) | test(exec_command::) | test(deferral_tests::) | test(workspace_command) | test(task_engine::) | test(write::) | test(session::)' --no-fail-fast --retries 0 --no-tests fail -j 4", timeout_ms = 1800000 }] }
 # Busy refusals (#302): the refusal names the observed holder and row, the
 # explicit unknown/absent cases are unchanged in effect, and held-by and
@@ -528,13 +528,13 @@
   "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(runner::workspace_command::permissions::gnu_accept::bulk_gnu_container_full_acceptance)' --no-fail-fast --retries 0 --no-tests fail --run-ignored only --no-capture",
 ] }
 "test:workspace:artifact-provisioning" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "workspace-artifact-provisioning", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(runner::workspace_command::tests::)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
+  { id = "workspace-artifact-provisioning", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(runner::workspace_command::tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 "test:workspace:artifact-admission" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "direct-compose-ownership-admission", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-containers --lib --filterset 'test(tests::compose::) | test(tests::policies::) | test(tests::volumes_reports::) | test(policy_support::generated_compose::tests::)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
+  { id = "direct-compose-ownership-admission", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-containers --lib --filterset 'test(tests::compose::) | test(tests::policies::) | test(tests::volumes_reports::) | test(policy_support::generated_compose::tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 "test:workspace:artifact-readiness" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "readiness-and-affected-callers", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(nested_container_target_tests::) | test(container_runtime_prep::tests::) | test(exec_command::tests::) | test(exec_command::transport::colima::tests::) | test(exec_command::transport::capture_deadline_tests::)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
+  { id = "readiness-and-affected-callers", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(nested_container_target_tests::) | test(container_runtime_prep::tests::) | test(exec_command::tests::) | test(exec_command::transport::colima::tests::) | test(exec_command::transport::capture_deadline_tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 "test:workspace:artifact-activation" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { task = "test:workspace:artifact-readiness" },
@@ -552,16 +552,16 @@
   { id = "owned-gateway-container-callers", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/managed-host-listeners-nextest.toml --user-config-file none -p effigy --test gateway_private --filterset 'test(managed_host_)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
 ] }
 "test:workspace:artifact-managed-callers" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "managed-container-callers", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(managed_tui_tests::)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
+  { id = "managed-container-callers", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(managed_tui_tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 "test:workspace:artifact-diagnostics" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "unchanged-diagnosis-and-permission-transport", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(doctor_ports::tests::) | test(deferral_tests::token_and_implicit_tests::run_manifest_task_php_app)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
+  { id = "unchanged-diagnosis-and-permission-transport", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(doctor_ports::tests::) | test(deferral_tests::token_and_implicit_tests::run_manifest_task_php_app)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 "test:workspace:artifact-owner-integrations" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "bound-owner-integrations", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(container_command::support::tests::) | test(container_command::secret_env::tests::)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
+  { id = "bound-owner-integrations", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(container_command::support::tests::) | test(container_command::secret_env::tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 "test:workspace:artifact-builder" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "builder-activation", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(direct_builder_activation_tests::) | test(run_manifest_task_run_array_rhai_steps_support_container_helpers)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
+  { id = "builder-activation", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(direct_builder_activation_tests::) | test(run_manifest_task_run_array_rhai_steps_support_container_helpers)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 
 # Exercise the milestone's captured/concurrent runner shape, rather than the
@@ -675,7 +675,7 @@
 
 # The Q-017 gate: no fixed-label spinner can reach a command plane, and the
 # whole workspace is linted, not a chosen package list (effigy#467).
-"lint:feedback" = { visibility = "internal", group = "Maintenance", description = "Check Rust formatting, fixed-label spinner entry points, and every workspace target with strict Clippy.", run = [{ task = "fmt:check" }, { task = "lint:feedback:inventory" }, { run = "sh scripts/oxide-selector.sh clippy --workspace --all-targets -- -D warnings", timeout_ms = 1800000 }] }
+"lint:feedback" = { visibility = "internal", group = "Maintenance", description = "Check Rust formatting, fixed-label spinner entry points, and every workspace target with strict Clippy.", run = [{ concurrency = 3, parallel = [{ task = "fmt:check" }, { task = "lint:feedback:inventory" }, { run = "sh scripts/oxide-selector.sh clippy --workspace --all-targets -- -D warnings", timeout_ms = 1800000 }] }] }
 "test:feedback:inventory" = { visibility = "internal", group = "Maintenance", run = [{ run = "python3 scripts/test_feedback_inventory.py", timeout_ms = 900000 }] }
 "lint:feedback:inventory" = { visibility = "internal", group = "Maintenance", run = [{ run = "python3 scripts/check-feedback-inventory.py", timeout_ms = 900000 }] }
 # Argument errors and suggested commands (effigy#318): the targeted usage a
@@ -688,7 +688,8 @@
   { id = "usage-hint", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-cli --lib -E 'test(usage_hint::tests::)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
   { id = "secrets-doctor-text", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(doctor_text_tests)' --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
 ]}
-"qa:docs" = { visibility = "public", group = "Validation", description = "Check documentation links, examples, agent defaults, knowledge, the changelog and the manifest reference.", run = [
+"qa:docs" = { visibility = "public", group = "Validation", description = "Check documentation links, examples, agent defaults, knowledge, the changelog and the manifest reference.", run = [{ concurrency = 4, parallel = [
+  { task = "qa:docs:manifest-schema" },
   { task = "qa:docs:links" },
   { task = "qa:docs:examples" },
   { task = "qa:docs:agent-defaults" },
@@ -697,8 +698,7 @@
   { task = "qa:docs:cargo-routes" },
   { task = "qa:docs:human-error-debug" },
   { task = "qa:docs:mktemp" },
-  { task = "qa:docs:manifest-schema" },
-] }
+] }] }
 
 # JSON contract QA
 "qa:json" = { visibility = "public", group = "Validation", description = "Validate every active JSON contract row, its envelope and its payload schema.", run = [{ task = "contracts check-json --print-selected=text" }] }
@@ -730,20 +730,21 @@
 # fixture. Disposable trees only; no live runtime.
 "test:architecture:runtime-container-drift-controls" = { durable = true, visibility = "internal", group = "Maintenance", run = { rhai = "scripts/check-runtime-container-drift-controls.rhai" } }
 "qa:architecture:container-exec-readiness" = { visibility = "internal", group = "Maintenance", run = [
-  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-containers -E 'test(status_report_includes_primary_service_exec_ready_state)' --no-fail-fast --retries 0 --no-tests fail --no-capture",
-  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-runtime -E 'test(read::tests::primary_service_exec_readiness_)' --no-fail-fast --retries 0 --no-tests fail --no-capture",
+  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-containers -p effigy-runtime -E '(package(effigy-containers) & test(status_report_includes_primary_service_exec_ready_state)) | (package(effigy-runtime) & test(read::tests::primary_service_exec_readiness_))' --no-fail-fast --retries 0 --no-tests fail --no-capture",
 ] }
 "qa:architecture:barge-container-boundary" = { visibility = "internal", group = "Maintenance", description = "Keep raw container runtime calls, placement reads and lease locks behind the documented Barge adapter seams.", run = "python3 -I -B scripts/check-barge-container-boundary.py" }
 "qa:architecture:crate-dag" = { visibility = "internal", group = "Maintenance", description = "Enforce workspace crate layers and the Barge gateway boundary.", run = "python3 -I -B scripts/check-crate-dag.py" }
 "qa:architecture:runner-boundaries" = { visibility = "internal", group = "Maintenance", description = "Ratchet production dependencies between runner modules.", run = "python3 -I -B scripts/check-runner-boundaries.py" }
 "qa:architecture:json-contracts" = { visibility = "internal", group = "Maintenance", description = "Register every production runner schema ID and ratchet hand-built json! payloads.", run = "python3 -I -B scripts/check-json-contracts.py" }
 "qa:architecture" = { visibility = "public", group = "Validation", description = "Guard crate and runner layers, Barge boundaries, the kernel ratchet, JSON contracts, runtime-container drift and container exec readiness.", run = [
-  { task = "qa:kernel-ratchet" },
-  { task = "qa:architecture:runtime-container-drift" },
-  { task = "qa:architecture:barge-container-boundary" },
-  { task = "qa:architecture:crate-dag" },
-  { task = "qa:architecture:runner-boundaries" },
-  { task = "qa:architecture:json-contracts" },
+  { concurrency = 6, parallel = [
+    { task = "qa:kernel-ratchet" },
+    { task = "qa:architecture:runtime-container-drift" },
+    { task = "qa:architecture:barge-container-boundary" },
+    { task = "qa:architecture:crate-dag" },
+    { task = "qa:architecture:runner-boundaries" },
+    { task = "qa:architecture:json-contracts" },
+  ] },
   { task = "qa:architecture:container-exec-readiness" },
 ] }
 
@@ -754,8 +755,7 @@
 "qa:ci:fast".run = [
   "sh scripts/oxide-selector.sh nextest run --workspace --no-fail-fast --no-tests fail",
   "sh scripts/oxide-selector.sh test --workspace --doc",
-  { task = "qa:released-surface" },
-  { task = "qa:ci:json" },
+  "effigy contracts check-json --print-selected=json",
 ]
 "qa:ci:local".description = "Check format, clippy, workspace tests, doc tests, links and JSON contracts locally."
 "qa:ci:local".admission = "heavy"
@@ -764,11 +764,10 @@
   "sh scripts/oxide-selector.sh clippy --workspace --all-targets -- -D warnings",
   "sh scripts/oxide-selector.sh nextest run --workspace --no-fail-fast --no-tests fail",
   "sh scripts/oxide-selector.sh test --workspace --doc",
-  { task = "qa:released-surface" },
   "effigy docs check links",
-  { task = "qa:ci:json" },
+  "effigy contracts check-json --print-selected=json",
 ]
-"qa:gates" = { visibility = "internal", group = "Maintenance", run = [{ task = "qa:docs" }, { task = "qa:json" }, { task = "qa:architecture" }, { task = "lint:feedback" }] }
+"qa:gates" = { visibility = "internal", group = "Maintenance", run = [{ concurrency = 2, parallel = [{ task = "qa:docs" }, { task = "qa:json" }] }, { task = "qa:architecture" }, { task = "lint:feedback" }] }
 "qa:ci" = { visibility = "public", group = "Validation", description = "Check docs, JSON contracts, released surface and architecture; workspace tests run separately.", run = [
   { task = "qa:docs" },
   { task = "qa:ci:json" },
@@ -785,10 +784,8 @@
   { task = "qa:architecture:json-contracts" },
 ] }
 "prepush:ci" = { visibility = "public", group = "Validation", description = "Check library and CLI tests, docs, JSON contracts and architecture before pushing.", run = [
-  { task = "qa:ci:json" },
-  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none --test cli_output_tests -E 'test(cli_json_mode)' --no-fail-fast --retries 0 --no-tests fail",
-  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none --lib --no-fail-fast --retries 0 --no-tests fail",
-  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none --test cli_output_tests --no-fail-fast --retries 0 --no-tests fail",
+  "effigy contracts check-json --print-selected=json",
+  "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --test cli_output_tests --no-fail-fast --retries 0 --no-tests fail",
   { task = "qa:docs" },
   { task = "qa:architecture" },
 ] }

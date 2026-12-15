@@ -1,5 +1,5 @@
 [test-groups.cold-start]
-max-threads = 1
+max-threads = 4
 
 [test-groups.native-database-aliases]
 max-threads = 1
