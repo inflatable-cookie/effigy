@@ -1,0 +1,1 @@
+Deduplicate legacy and current Bun claims without orphaning registrations, preserve task executor replacements during bundle extension, and report bundle source and catalog variant I/O errors accurately.

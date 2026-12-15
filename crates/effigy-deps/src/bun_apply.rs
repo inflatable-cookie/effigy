@@ -97,13 +97,11 @@ fn execute_bun_link_inner(
 
 /// Retire registrations this owner created when it is interrupted.
 ///
-/// An owner interrupted mid-link still holds the machine index lock for its
-/// whole apply, so it cannot wait for that lock: it would deadlock against its
-/// own blocked thread. It reads the index instead — a read is an atomic
-/// snapshot — so it still sees another consumer's claim. A registration another
-/// consumer claims is retained, never unregistered by an owner that is dying.
-/// The claim this owner recorded is left for `deps status` to report and
-/// `deps unlink bun` or the next link to retire.
+/// After an interrupted link stops the in-flight `bun link`, retirement waits
+/// for that apply transaction to release the machine index lock before reading
+/// the index. The locked read proves whether another consumer still claims each
+/// registration. Shared registrations are retained, and an unshared
+/// registration this owner created can be unregistered safely.
 pub fn retire_owned_bun_registrations(
     home: impl AsRef<Path>,
     consumer_repo: impl AsRef<Path>,
@@ -273,7 +271,12 @@ fn retire_claims_in_index(
             .registrations
             .iter()
             .find(|candidate| candidate.package_name == registration.package_name)
-            .is_some_and(|candidate| candidate.consumers.len() > 1);
+            .is_some_and(|candidate| {
+                candidate
+                    .consumers
+                    .iter()
+                    .any(|consumer| !consumer.same_claim(&stored))
+            });
         if shared {
             // Another consumer still holds the registration.
             index.release_reference(&registration.package_name, &stored);

@@ -18,6 +18,7 @@ pub const BUN_REGISTRATION_INDEX_SCHEMA_VERSION: u32 = 1;
 const REPO_LINK_STATE_PATH: &str = ".effigy/local/dependency-links.json";
 const BUN_REGISTRATION_INDEX_PATH: &str = ".effigy/deps/bun-registrations.json";
 const BUN_REGISTRATION_LOCK_FILE: &str = "bun-registrations.lock";
+const TEMP_FILE_ATTEMPTS: u32 = 8;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,29 +538,41 @@ pub(crate) fn write_atomic(
         _ => Path::new("."),
     };
     fs::create_dir_all(parent).map_err(|error| DepsError::io("create directory", parent, error))?;
-    let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("state");
-    let temp_path = parent.join(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     set_owner_only_mode(&mut options, owner_only);
-    let mut file = options
-        .open(&temp_path)
-        .map_err(|error| DepsError::io("create temporary state", &temp_path, error))?;
-    let result = (|| {
-        file.write_all(contents)
-            .map_err(|error| DepsError::io("write temporary state", &temp_path, error))?;
-        file.sync_all()
-            .map_err(|error| DepsError::io("sync temporary state", &temp_path, error))?;
-        fs::rename(&temp_path, path).map_err(|error| DepsError::io("replace", path, error))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
+    let mut collision = None;
+    for _ in 0..TEMP_FILE_ATTEMPTS {
+        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!(".{file_name}.tmp-{}-{counter}", std::process::id()));
+        let mut file = match options.open(&temp_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                collision = Some((temp_path, error));
+                continue;
+            }
+            Err(error) => {
+                return Err(DepsError::io("create temporary state", &temp_path, error));
+            }
+        };
+        let result = (|| {
+            file.write_all(contents)
+                .map_err(|error| DepsError::io("write temporary state", &temp_path, error))?;
+            file.sync_all()
+                .map_err(|error| DepsError::io("sync temporary state", &temp_path, error))?;
+            fs::rename(&temp_path, path).map_err(|error| DepsError::io("replace", path, error))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        return result;
     }
-    result
+    let (temp_path, error) = collision.expect("every exhausted attempt collided");
+    Err(DepsError::io("create temporary state", &temp_path, error))
 }
 
 #[cfg(unix)]
@@ -1006,6 +1019,51 @@ mod tests {
         assert_eq!(
             fs::read_to_string(temp.path().join("bare-state.json")).expect("written in tempdir"),
             "{\"ok\":true}\n"
+        );
+    }
+
+    #[test]
+    fn write_atomic_retries_a_colliding_temporary_name() {
+        const CHILD: &str = "EFFIGY_DEPS_STATE_ATOMIC_RETRY_TEST";
+        if std::env::var(CHILD).as_deref() == Ok("1") {
+            let destination = Path::new("retry-state.json");
+            let collision =
+                PathBuf::from(format!(".retry-state.json.tmp-{}-0", std::process::id()));
+            fs::write(&collision, b"preexisting").expect("create colliding temporary");
+
+            write_atomic(destination, b"published", false).expect("retry temporary name");
+
+            assert_eq!(
+                fs::read(destination).expect("published state"),
+                b"published"
+            );
+            assert_eq!(
+                fs::read(&collision).expect("preserve collision"),
+                b"preexisting"
+            );
+            assert!(
+                !PathBuf::from(format!(".retry-state.json.tmp-{}-1", std::process::id())).exists(),
+                "successful temporary must be renamed into place"
+            );
+            return;
+        }
+
+        let temp = tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "state::tests::write_atomic_retries_a_colliding_temporary_name",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .current_dir(temp.path())
+            .output()
+            .expect("isolated atomic retry test");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

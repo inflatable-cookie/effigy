@@ -687,6 +687,56 @@ fn retirement_unregisters_a_last_owned_claim_and_keeps_the_consumer_link() {
 }
 
 #[test]
+fn legacy_and_current_claims_for_one_consumer_do_not_orphan_registration() {
+    let fixture = fixture(&[("underlay", DependencyDepth::Direct)]);
+    let process = FixtureProcess::new(&fixture.home);
+    link(&fixture, &process);
+
+    let mut index = BunRegistrationIndexStore::for_home(&fixture.home)
+        .read()
+        .unwrap();
+    let registration = &mut index.registrations[0];
+    let current_claim = BunConsumerReference {
+        consumer_repo: fixture.repo.clone(),
+        library_path: fixture.library.clone(),
+        checkout_root: Some(fixture.repo.clone()),
+    };
+    let legacy_claim = BunConsumerReference {
+        consumer_repo: fixture.repo.clone(),
+        library_path: fixture.library.clone(),
+        checkout_root: None,
+    };
+    registration.consumers = vec![legacy_claim, current_claim];
+    process.requests.borrow_mut().clear();
+
+    let retirement = retire_claims_in_index(
+        &mut index,
+        &fixture.home,
+        &fixture.repo,
+        &fixture.library,
+        &process,
+        &FsBunPlanObserver,
+    );
+
+    assert_eq!(retirement.unregistered, ["underlay"]);
+    assert!(retirement.released_shared.is_empty(), "{retirement:?}");
+    assert!(
+        process
+            .requests
+            .borrow()
+            .iter()
+            .any(|request| request.args == ["unlink", "--no-save"]),
+        "retirement must run bun unlink --no-save"
+    );
+    assert_eq!(
+        FsBunPlanObserver
+            .observe_path(&bun_registration_path(&fixture.home, "underlay"))
+            .unwrap(),
+        BunPathObservation::Missing
+    );
+}
+
+#[test]
 fn retirement_releases_only_the_owning_consumers_claim() {
     let fixture = fixture(&[("underlay", DependencyDepth::Direct)]);
     let process = FixtureProcess::new(&fixture.home);
