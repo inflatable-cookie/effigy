@@ -1030,23 +1030,27 @@ fn store_settle_write_survives_another_process_holding_the_store() {
     // The cleanup budget is one second; the store's own settle window is two
     // minutes. The settle must outlast the other process's write lock and
     // still record the outcome (K4, §5.5).
-    let started = Instant::now();
-    let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(0);
-    let release = std::thread::spawn(move || {
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(0);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let outcome = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            started_tx.send(()).unwrap();
+            done_tx.send(run.settle(&cleanup, &mut adapter)).unwrap();
+        });
         started_rx.recv().unwrap();
-        // Keep the lock beyond the original cleanup deadline.
-        std::thread::sleep(Duration::from_millis(1100));
+        // The original cleanup deadline must pass while settle is still
+        // blocked by the writer, before we release the held transaction.
+        let pending = done_rx.recv_timeout(Duration::from_millis(1100));
         holder.send("release");
-        holder
+        assert!(
+            matches!(pending, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "settle did not wait for the busy store: {pending:?}"
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap()
+            .expect("settle lands")
     });
-    started_tx.send(()).unwrap();
-    let outcome = run.settle(&cleanup, &mut adapter).expect("settle lands");
-    let waited = started.elapsed();
-    let mut holder = release.join().unwrap();
-    assert!(
-        waited >= Duration::from_millis(1000),
-        "settle did not wait for the busy store: {waited:?}"
-    );
     assert_eq!(outcome.workload(), &WorkloadOutcome::Interrupted);
     assert_eq!(holder.expect("RELEASED", Duration::from_secs(60)), "");
     assert!(holder.wait_for_exit().success());
