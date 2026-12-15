@@ -1,6 +1,6 @@
-#[path = "../qa/ratchet.rs"]
-mod ratchet;
-use ratchet::*;
+#[path = "../../qa/ratchet.rs"]
+mod qa_ratchet;
+use qa_ratchet::*;
 fn counts(source: &str) -> std::collections::BTreeMap<String, usize> {
     scan_source(source, false).unwrap().0
 }
