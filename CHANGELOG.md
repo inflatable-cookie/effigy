@@ -6,6 +6,22 @@ During v0.x, MINOR bumps may include breaking changes.
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-15
+
+### Added
+- Workspace `mounts` tables accept `shared_volume` and `shared_cache`. `shared_volume` mounts a named volume every checkout on the machine shares, and `shared_cache` binds a directory under `<effigy_home>/shared/` that Effigy creates before Compose runs. A bundle can declare its Composer home and cache this way, without Effigy core naming a service. Each table sets exactly one source selector and a `target`, and neither can be a catalog member.
+
+### Fixed
+- Prevent path traversal and symlink traversal during artifact staging, clear stale staged and pulled files, and preserve deploy status and history output when provider or history reads fail.
+- Fixed bundle pin inspection, defaults path validation and input normalization, and made bootstrap repository URLs and submodule paths handle common Git formats safely.
+- Fixed S7 P0 correctness and safety issues in `effigy-catalog` and `effigy-deps`, including normalizing qualified catalog names in compose sibling lookup and database parameter resolution, keeping non-`.conf` config variant keys such as `my.cnf` consistent across embedded loading, directory loading, and `extract()`, handling empty `Path::parent()` for bare filenames in volume commands and `write_atomic()`, propagating `DepsError::ProcessTimeout` and canonicalizing symlinked Git roots in `head_blob()`, guarding `terminate_owned_tree()` against zero and overflowing PIDs, and ensuring `interrupt_cleanup()` cleans up state and leftover children on panic.
+- Hardened OCI artifact staging and deploy configuration: registry credentials no longer reach pull directory names, push digest mismatches and unsafe staged paths fail before any staged artifact is wiped, symlinks in pulled artifacts and provider capability scripts are refused, unknown `[deploy]` keys and option-shaped git references are rejected, provider IDs keep their configured case, and deploy provider scripts receive their context paths without mutating the process environment.
+- Bundle source holds, sync reporting, and the bootstrap collision probe no longer lose or hide failures: concurrent holds in one process keep separate links, a failed refresh can be retried in the same process, bundle sync surfaces its warnings in text and JSON, padded extend paths and input names resolve consistently, `HEAD`-suffixed branch names survive symref parsing, commented `[manifest]` bounds are honoured, option-like `--branch` values are rejected, collision-probe Docker and Colima errors abort instead of reading as empty, and bootstrap phases are typed instead of stringly named.
+- Fixed S7 Round 2 P0 issues in `effigy-catalog` and `effigy-deps`: volume usage parsing keeps mount points containing spaces intact, catalog listing and resolution ignore directories without `service.toml`, overlay fragments from `fragment_from_sources` now enforce `[requires]`, only `.toml` files under `variants/` load as presets, unreadable Dockerfile and config-variant errors surface instead of being dropped, and atomic writes now create the temporary file exclusively and sync before renaming. Cargo unlink canonicalizes symlinked Git roots so macOS `/var` links no longer refuse tracked lockfiles, a recorded lockfile missing from disk is reported without aborting the unlink, Bun link reports keep retirement failures when the index commit fails, and Cargo lockfile baseline schema mismatches report as unsupported-schema errors.
+- Fix bootstrap submodule checks and ephemeral validation, preserve staged artifacts on invalid local inputs, surface OCI pull discovery errors, and correct deploy history statuses and active state paths.
+- Deduplicate legacy and current Bun claims without orphaning registrations, preserve task executor replacements during bundle extension, and report bundle source and catalog variant I/O errors accurately.
+- Host-process logs remain readable after a macOS reboot renumbers `st_dev`: persisted provenance now matches the canonical file by inode on its verified parent filesystem, refreshes the current boot's device on commit, and still refuses replaced inodes or interrupted pre-reboot appends.
+
 ## [0.19.1] - 2026-12-14
 
 ### Fixed
