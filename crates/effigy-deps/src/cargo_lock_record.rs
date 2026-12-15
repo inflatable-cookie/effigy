@@ -166,6 +166,7 @@ pub(crate) fn head_blob(
             let blob = output.stdout.trim();
             Ok((!blob.is_empty()).then(|| blob.to_owned()))
         }
+        Err(error) if crate::is_process_timeout(&error) => Err(error),
         Err(_) => Ok(None),
     }
 }
@@ -196,8 +197,144 @@ fn repo_relative_to_git_root(
         cwd: repo_root.to_path_buf(),
     })?;
     let git_root = PathBuf::from(toplevel.stdout.trim());
-    Ok(path
-        .strip_prefix(&git_root)
+    let canonical_git_root = canonicalize_lossy(&git_root);
+    let canonical_path = canonicalize_lossy(path);
+    Ok(canonical_path
+        .strip_prefix(&canonical_git_root)
         .ok()
         .map(|relative| relative.display().to_string()))
+}
+
+fn canonicalize_lossy(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return canonical_parent.join(file_name);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::ProcessOutput;
+
+    struct StubProcess {
+        toplevel: String,
+        head_blob_result: Result<ProcessOutput, DepsError>,
+    }
+
+    impl ReadOnlyProcess for StubProcess {
+        fn run(&self, request: &ProcessRequest) -> Result<ProcessOutput, DepsError> {
+            if request.args.iter().any(|arg| arg == "--show-toplevel") {
+                return Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: format!("{}\n", self.toplevel),
+                    stderr: String::new(),
+                });
+            }
+            match &self.head_blob_result {
+                Ok(output) => Ok(output.clone()),
+                Err(DepsError::ProcessTimeout {
+                    program,
+                    cwd,
+                    budget,
+                }) => Err(DepsError::ProcessTimeout {
+                    program: program.clone(),
+                    cwd: cwd.clone(),
+                    budget: *budget,
+                }),
+                Err(DepsError::ProcessFailed {
+                    program,
+                    cwd,
+                    status,
+                    stderr,
+                }) => Err(DepsError::ProcessFailed {
+                    program: program.clone(),
+                    cwd: cwd.clone(),
+                    status: *status,
+                    stderr: stderr.clone(),
+                }),
+                Err(other) => panic!("unexpected stub error: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn head_blob_propagates_timeout_and_treats_other_errors_as_untracked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lockfile = dir.path().join("Cargo.lock");
+        std::fs::write(&lockfile, "").expect("touch lockfile");
+
+        let timeout_process = StubProcess {
+            toplevel: dir.path().display().to_string(),
+            head_blob_result: Err(DepsError::ProcessTimeout {
+                program: "git".to_owned(),
+                cwd: dir.path().to_path_buf(),
+                budget: Duration::from_millis(50),
+            }),
+        };
+        let error = head_blob(dir.path(), &lockfile, &timeout_process)
+            .expect_err("process timeout must propagate");
+        assert!(crate::is_process_timeout(&error));
+
+        let untracked_process = StubProcess {
+            toplevel: dir.path().display().to_string(),
+            head_blob_result: Err(DepsError::ProcessFailed {
+                program: "git".to_owned(),
+                cwd: dir.path().to_path_buf(),
+                status: Some(128),
+                stderr: "fatal: path 'Cargo.lock' does not exist in 'HEAD'".to_owned(),
+            }),
+        };
+        assert_eq!(
+            head_blob(dir.path(), &lockfile, &untracked_process).expect("untracked is Ok(None)"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_relative_to_git_root_resolves_symlinked_roots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_repo = dir.path().join("real-repo");
+        let link_repo = dir.path().join("link-repo");
+        std::fs::create_dir_all(&real_repo).expect("create real repo");
+        std::os::unix::fs::symlink(&real_repo, &link_repo).expect("create symlink");
+        let lockfile = real_repo.join("Cargo.lock");
+        std::fs::write(&lockfile, "").expect("touch lockfile");
+
+        let real_toplevel = StubProcess {
+            toplevel: real_repo.display().to_string(),
+            head_blob_result: Ok(ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        };
+        assert_eq!(
+            repo_relative_to_git_root(&link_repo, &link_repo.join("Cargo.lock"), &real_toplevel)
+                .expect("symlinked path vs real toplevel"),
+            Some("Cargo.lock".to_owned())
+        );
+
+        let link_toplevel = StubProcess {
+            toplevel: link_repo.display().to_string(),
+            head_blob_result: Ok(ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        };
+        assert_eq!(
+            repo_relative_to_git_root(&real_repo, &lockfile, &link_toplevel)
+                .expect("real path vs symlinked toplevel"),
+            Some("Cargo.lock".to_owned())
+        );
+    }
 }

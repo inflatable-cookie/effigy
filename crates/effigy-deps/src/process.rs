@@ -157,11 +157,42 @@ fn owned_command(request: &ProcessRequest) -> Command {
 fn terminate_owned_tree(pid: u32) {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
-    let _ = kill(Pid::from_raw(-(pid as i32)), Signal::SIGKILL);
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    if pid <= 0 {
+        return;
+    }
+    let _ = kill(Pid::from_raw(-pid), Signal::SIGKILL);
 }
 
 #[cfg(not(unix))]
 fn terminate_owned_tree(_pid: u32) {}
+
+struct CleanupGuard {
+    prev_terminating: bool,
+    prev_cleanup_spawn: bool,
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        CLEANUP_SPAWN.with(|in_cleanup| in_cleanup.set(self.prev_cleanup_spawn));
+        let leftover = owned_children()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .pids
+            .clone();
+        for pid in leftover {
+            terminate_owned_tree(pid);
+        }
+        if std::thread::panicking() {
+            owned_children()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .terminating = self.prev_terminating;
+        }
+    }
+}
 
 /// Run the interrupted owner's cleanup with no child process left running.
 ///
@@ -170,11 +201,13 @@ fn terminate_owned_tree(_pid: u32) {}
 /// allowed to run — then anything it started and left behind is stopped too.
 pub fn interrupt_cleanup<T>(cleanup: impl FnOnce() -> T) -> T {
     let deadline = Instant::now() + Duration::from_secs(1);
+    let mut prev_terminating = None;
     loop {
         let (pids, spawning) = {
             let mut state = owned_children()
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
+            prev_terminating.get_or_insert(state.terminating);
             state.terminating = true;
             (state.pids.clone(), state.spawning)
         };
@@ -186,21 +219,16 @@ pub fn interrupt_cleanup<T>(cleanup: impl FnOnce() -> T) -> T {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    let result = CLEANUP_SPAWN.with(|in_cleanup| {
+    let prev_cleanup_spawn = CLEANUP_SPAWN.with(|in_cleanup| {
+        let prev = in_cleanup.get();
         in_cleanup.set(true);
-        let result = cleanup();
-        in_cleanup.set(false);
-        result
+        prev
     });
-    let leftover = owned_children()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .pids
-        .clone();
-    for pid in leftover {
-        terminate_owned_tree(pid);
-    }
-    result
+    let _guard = CleanupGuard {
+        prev_terminating: prev_terminating.unwrap_or(false),
+        prev_cleanup_spawn,
+    };
+    cleanup()
 }
 
 /// A [`ReadOnlyProcess`] that shares the doctor's remaining monotonic deadline.
@@ -626,6 +654,58 @@ mod tests {
         assert!(
             begin_spawn().is_none(),
             "a spawn started after interrupt cleanup would escape it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_owned_tree_ignores_non_positive_and_overflow_pids() {
+        // Without the PID guard, pid 0 would signal the test runner's own
+        // process group and overflowed u32 values would wrap to arbitrary
+        // positive or -1 PIDs.
+        terminate_owned_tree(0);
+        terminate_owned_tree(i32::MAX as u32 + 1);
+        terminate_owned_tree(u32::MAX);
+    }
+
+    #[test]
+    fn interrupt_cleanup_restores_flags_and_terminates_children_on_panic() {
+        if run_cleanup_isolated(
+            "process::tests::interrupt_cleanup_restores_flags_and_terminates_children_on_panic",
+        ) {
+            return;
+        }
+        let mut child = owned_command(&ProcessRequest {
+            program: "sleep".to_owned(),
+            args: vec!["10".to_owned()],
+            cwd: std::env::temp_dir(),
+        })
+        .spawn()
+        .expect("spawn child");
+
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::process::interrupt_cleanup(|| {
+                let slot = begin_spawn().expect("cleanup spawn allowed inside cleanup");
+                let _tracked = slot.publish(child.id());
+                std::mem::forget(_tracked);
+                panic!("simulated cleanup panic");
+            });
+        }));
+        assert!(panic_result.is_err(), "simulated panic must unwind");
+
+        assert!(
+            !CLEANUP_SPAWN.with(std::cell::Cell::get),
+            "CLEANUP_SPAWN must be restored after a cleanup panic"
+        );
+        let slot =
+            begin_spawn().expect("state.terminating must not stay latched after a cleanup panic");
+        drop(slot);
+        let status = child
+            .wait()
+            .expect("cleanup drop guard must terminate child");
+        assert!(
+            !status.success(),
+            "child spawned before cleanup panic must be terminated"
         );
     }
 }

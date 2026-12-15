@@ -532,7 +532,10 @@ pub(crate) fn write_atomic(
     contents: &[u8],
     owner_only: bool,
 ) -> Result<(), DepsError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
     fs::create_dir_all(parent).map_err(|error| DepsError::io("create directory", parent, error))?;
     let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = path
@@ -674,10 +677,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        now_unix_ms, plan_repo_local_state_ignore, BunRegistrationIndexStore, IgnoreFileChange,
-        LockRecord, RepoLinkState, RepoLinkStateStore, BUN_REGISTRATION_INDEX_SCHEMA,
-        BUN_REGISTRATION_INDEX_SCHEMA_VERSION, REPO_LINK_STATE_SCHEMA,
-        REPO_LINK_STATE_SCHEMA_VERSION,
+        now_unix_ms, plan_repo_local_state_ignore, write_atomic, BunRegistrationIndexStore,
+        IgnoreFileChange, LockRecord, RepoLinkState, RepoLinkStateStore,
+        BUN_REGISTRATION_INDEX_SCHEMA, BUN_REGISTRATION_INDEX_SCHEMA_VERSION,
+        REPO_LINK_STATE_SCHEMA, REPO_LINK_STATE_SCHEMA_VERSION,
     };
     use crate::{
         canonical_existing_path, BunConsumerReference, BunReferenceRelease, CargoLinkOwnership,
@@ -969,5 +972,40 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(lock_mode, 0o600);
+    }
+
+    #[test]
+    fn write_atomic_supports_bare_filename_in_current_directory() {
+        const CHILD: &str = "EFFIGY_DEPS_STATE_BARE_FILE_TEST";
+        if std::env::var(CHILD).as_deref() == Ok("1") {
+            write_atomic(Path::new("bare-state.json"), b"{\"ok\":true}\n", false)
+                .expect("write bare filename");
+            assert_eq!(
+                fs::read_to_string("bare-state.json").expect("read bare filename"),
+                "{\"ok\":true}\n"
+            );
+            return;
+        }
+        let temp = tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "state::tests::write_atomic_supports_bare_filename_in_current_directory",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .current_dir(temp.path())
+            .output()
+            .expect("isolated bare filename test");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(temp.path().join("bare-state.json")).expect("written in tempdir"),
+            "{\"ok\":true}\n"
+        );
     }
 }

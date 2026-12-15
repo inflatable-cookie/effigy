@@ -40,14 +40,51 @@ pub struct CatalogFragment {
     /// Raw Dockerfile contents, if present.
     pub dockerfile: Option<String>,
 
-    /// Available config variants (filename stem -> contents).
+    /// Available config variants (key -> contents).
     pub config_variants: HashMap<String, String>,
+
+    /// Original filenames under `configs/` keyed by `config_variants` key, so
+    /// legacy `file_stem` compatibility aliases apply only to non-`.conf`
+    /// files and extraction preserves exact filenames.
+    pub(crate) config_variant_filenames: HashMap<String, String>,
 
     /// Available parameter preset variants (filename stem -> param table).
     pub param_variants: HashMap<String, HashMap<String, toml::Value>>,
 
     /// Which source this fragment was loaded from.
     pub source: FragmentSource,
+}
+
+impl CatalogFragment {
+    /// Resolve a config variant selector, preserving compatibility with the
+    /// prior directory-loader `file_stem` key for non-`.conf` files.
+    ///
+    /// Exact key matches (such as `"default"` or `"my.cnf"`) win first. When no
+    /// exact key matches, a stem selector (such as `"my"` for `my.cnf`)
+    /// resolves only when exactly one `config_variants` entry shares that
+    /// `file_stem`.
+    pub fn resolve_config_variant(&self, variant: &str) -> Option<&str> {
+        if let Some(content) = self.config_variants.get(variant) {
+            return Some(content.as_str());
+        }
+        let mut matches = self.config_variants.iter().filter(|(key, _)| {
+            let filename = self
+                .config_variant_filenames
+                .get(key.as_str())
+                .map(String::as_str)
+                .unwrap_or(key.as_str());
+            !filename.ends_with(".conf")
+                && Path::new(filename)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    == Some(variant)
+        });
+        let (_, content) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(content.as_str())
+    }
 }
 
 /// Where a fragment was loaded from.
@@ -359,6 +396,7 @@ impl CatalogResolver {
             compose_template: compose_template.to_string(),
             dockerfile: None,
             config_variants: HashMap::new(),
+            config_variant_filenames: HashMap::new(),
             param_variants: HashMap::new(),
             source,
         })
@@ -398,7 +436,8 @@ impl CatalogResolver {
         let dockerfile = std::fs::read_to_string(&dockerfile_path).ok();
 
         // Config variants (optional)
-        let config_variants = Self::load_config_variants_from_dir(&dir.join("configs"));
+        let (config_variants, config_variant_filenames) =
+            Self::load_config_variants_from_dir(&dir.join("configs"));
         let param_variants = Self::load_param_variants_from_dir(&dir.join("variants"), name)?;
 
         Ok(CatalogFragment {
@@ -407,6 +446,7 @@ impl CatalogResolver {
             compose_template,
             dockerfile,
             config_variants,
+            config_variant_filenames,
             param_variants,
             source,
         })
@@ -452,16 +492,22 @@ impl CatalogResolver {
 
         // Config variants (optional) — scan embedded assets for configs/<name>/*
         let config_prefix = format!("{name}/configs/");
-        let config_variants: HashMap<String, String> = BundledCatalog::iter()
-            .filter(|path| path.starts_with(&config_prefix))
-            .filter_map(|path| {
-                let filename = path.strip_prefix(&config_prefix)?;
-                let stem = filename.strip_suffix(".conf").unwrap_or(filename);
-                let data = BundledCatalog::get(&path)?;
-                let content = std::str::from_utf8(data.data.as_ref()).ok()?;
-                Some((stem.to_string(), content.to_string()))
-            })
-            .collect();
+        let mut config_variants = HashMap::new();
+        let mut config_variant_filenames = HashMap::new();
+        for path in BundledCatalog::iter().filter(|path| path.starts_with(&config_prefix)) {
+            let Some(filename) = path.strip_prefix(&config_prefix) else {
+                continue;
+            };
+            let Some(data) = BundledCatalog::get(&path) else {
+                continue;
+            };
+            let Ok(content) = std::str::from_utf8(data.data.as_ref()) else {
+                continue;
+            };
+            let key = config_variant_key(filename).to_string();
+            config_variant_filenames.insert(key.clone(), filename.to_string());
+            config_variants.insert(key, content.to_string());
+        }
         let variants_prefix = format!("{name}/variants/");
         let mut param_variants = HashMap::new();
         for path in BundledCatalog::iter().filter(|path| path.starts_with(&variants_prefix)) {
@@ -488,27 +534,33 @@ impl CatalogResolver {
             compose_template,
             dockerfile,
             config_variants,
+            config_variant_filenames,
             param_variants,
             source: FragmentSource::Baseline,
         })
     }
 
     /// Load config variants from a `configs/` directory.
-    fn load_config_variants_from_dir(configs_dir: &Path) -> HashMap<String, String> {
+    fn load_config_variants_from_dir(
+        configs_dir: &Path,
+    ) -> (HashMap<String, String>, HashMap<String, String>) {
         let mut variants = HashMap::new();
+        let mut filenames = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(configs_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() {
-                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    if let Some(filename) = path.file_name().and_then(|s| s.to_str()) {
+                        let key = config_variant_key(filename).to_string();
                         if let Ok(content) = std::fs::read_to_string(&path) {
-                            variants.insert(stem.to_string(), content);
+                            filenames.insert(key.clone(), filename.to_string());
+                            variants.insert(key, content);
                         }
                     }
                 }
             }
         }
-        variants
+        (variants, filenames)
     }
 
     fn load_param_variants_from_dir(
@@ -604,7 +656,12 @@ impl CatalogResolver {
             let configs_dir = fragment_dir.join("configs");
             std::fs::create_dir_all(&configs_dir)?;
             for (variant_name, content) in &fragment.config_variants {
-                std::fs::write(configs_dir.join(format!("{variant_name}.conf")), content)?;
+                let filename = fragment
+                    .config_variant_filenames
+                    .get(variant_name)
+                    .cloned()
+                    .unwrap_or_else(|| config_variant_filename(variant_name));
+                std::fs::write(configs_dir.join(filename), content)?;
             }
         }
 
@@ -662,7 +719,7 @@ pub fn service_name(catalog: &str) -> &str {
 /// Whether a declared source handle is usable in qualified names.
 pub fn validate_source_handle(name: &str) -> Result<(), String> {
     if name.trim().is_empty() || name != name.trim() {
-        return Err("source names must be non-empty and untrimmed".to_owned());
+        return Err("source names must be non-empty and trimmed".to_owned());
     }
     if name.contains('/') || name.contains(':') {
         return Err("source names must not contain '/' or ':'".to_owned());
@@ -704,6 +761,24 @@ fn fragment_dirs(dir: &Path) -> Vec<(String, PathBuf)> {
     dirs
 }
 
+/// Derive the variant key from a `configs/` filename.
+///
+/// `.conf` is stripped as the default extension; non-`.conf` filenames such as
+/// `my.cnf` keep their extension so embedded loading, directory loading, and
+/// extraction round-trip consistently.
+fn config_variant_key(filename: &str) -> &str {
+    filename.strip_suffix(".conf").unwrap_or(filename)
+}
+
+/// Reconstruct the `configs/` filename for an extracted config variant key.
+fn config_variant_filename(variant_name: &str) -> String {
+    if Path::new(variant_name).extension().is_some() {
+        variant_name.to_owned()
+    } else {
+        format!("{variant_name}.conf")
+    }
+}
+
 /// Return the fragment name when `path` is a first-level bundled service
 /// manifest (`<name>/service.toml`).
 fn bundled_fragment_name_from_asset_path(path: &str) -> Option<&str> {
@@ -716,7 +791,10 @@ fn bundled_fragment_name_from_asset_path(path: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::bundled_fragment_name_from_asset_path;
+    use super::{
+        bundled_fragment_name_from_asset_path, config_variant_filename, config_variant_key,
+        validate_source_handle, CatalogResolver,
+    };
 
     #[test]
     fn non_fragment_asset_paths_are_rejected() {
@@ -749,6 +827,110 @@ mod tests {
         assert_eq!(
             bundled_fragment_name_from_asset_path("php-fpm/service.toml"),
             Some("php-fpm")
+        );
+    }
+
+    #[test]
+    fn non_conf_config_variants_round_trip_across_embedded_extract_and_dir_load() {
+        assert_eq!(config_variant_key("default.conf"), "default");
+        assert_eq!(config_variant_key("my.cnf"), "my.cnf");
+        assert_eq!(config_variant_filename("default"), "default.conf");
+        assert_eq!(config_variant_filename("my.cnf"), "my.cnf");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolver = CatalogResolver::new(None);
+        let embedded = resolver.resolve("mariadb").expect("embedded mariadb");
+        assert!(embedded.config_variants.contains_key("default"));
+        assert!(embedded.config_variants.contains_key("my.cnf"));
+
+        let extracted_dir = resolver
+            .extract("mariadb", dir.path())
+            .expect("extract mariadb");
+        assert!(extracted_dir.join("configs/default.conf").is_file());
+        assert!(extracted_dir.join("configs/my.cnf").is_file());
+        assert!(!extracted_dir.join("configs/my.cnf.conf").exists());
+
+        let disk_resolver = CatalogResolver::new(Some(dir.path().to_path_buf()));
+        let reloaded = disk_resolver
+            .resolve("project/mariadb")
+            .expect("disk mariadb");
+        assert_eq!(reloaded.config_variants, embedded.config_variants);
+        assert_eq!(
+            reloaded.config_variant_filenames,
+            embedded.config_variant_filenames
+        );
+        assert_eq!(
+            reloaded.resolve_config_variant("my"),
+            reloaded.resolve_config_variant("my.cnf")
+        );
+        assert_eq!(
+            embedded.resolve_config_variant("my"),
+            embedded.resolve_config_variant("my.cnf")
+        );
+    }
+
+    #[test]
+    fn resolve_config_variant_requires_unambiguous_stem_alias_and_prefers_exact_match() {
+        let mut fragment = CatalogResolver::new(None)
+            .resolve("mariadb")
+            .expect("embedded mariadb");
+        fragment.config_variants.clear();
+        fragment.config_variant_filenames.clear();
+        fragment
+            .config_variants
+            .insert("my.cnf".to_owned(), "cnf-body".to_owned());
+        fragment
+            .config_variant_filenames
+            .insert("my.cnf".to_owned(), "my.cnf".to_owned());
+        fragment
+            .config_variants
+            .insert("my.ini".to_owned(), "ini-body".to_owned());
+        fragment
+            .config_variant_filenames
+            .insert("my.ini".to_owned(), "my.ini".to_owned());
+        fragment
+            .config_variants
+            .insert("default.staging".to_owned(), "staging-body".to_owned());
+        fragment.config_variant_filenames.insert(
+            "default.staging".to_owned(),
+            "default.staging.conf".to_owned(),
+        );
+
+        assert_eq!(fragment.resolve_config_variant("my.cnf"), Some("cnf-body"));
+        assert_eq!(fragment.resolve_config_variant("my.ini"), Some("ini-body"));
+        assert_eq!(
+            fragment.resolve_config_variant("my"),
+            None,
+            "ambiguous stem selector across my.cnf and my.ini must be rejected"
+        );
+        assert_eq!(
+            fragment.resolve_config_variant("default"),
+            None,
+            "dotted .conf filenames must not synthesize a stem alias"
+        );
+        assert_eq!(
+            fragment.resolve_config_variant("default.staging"),
+            Some("staging-body")
+        );
+
+        fragment
+            .config_variants
+            .insert("my".to_owned(), "conf-body".to_owned());
+        fragment
+            .config_variant_filenames
+            .insert("my".to_owned(), "my.conf".to_owned());
+        assert_eq!(
+            fragment.resolve_config_variant("my"),
+            Some("conf-body"),
+            "exact match from my.conf must take precedence over stem aliases"
+        );
+    }
+
+    #[test]
+    fn validate_source_handle_error_wording_is_accurate() {
+        assert_eq!(
+            validate_source_handle(" acme").unwrap_err(),
+            "source names must be non-empty and trimmed"
         );
     }
 }
