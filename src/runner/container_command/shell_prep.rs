@@ -436,10 +436,10 @@ catalog = "{catalog}"
             )
             .expect("write manifest");
 
-            let policy = crate::runner::test_support::load_fixture_policy(&root, Some("web"))
+            let policy = crate::runner::test_support::load_fixture_policy(root, Some("web"))
                 .expect("load policy");
             let working_dir = super::resolve_container_exec_working_dir_for_service(
-                &root,
+                root,
                 Some("web"),
                 &policy,
                 service,
@@ -466,10 +466,10 @@ catalog = "php-fpm"
         )
         .expect("write manifest");
 
-        let policy = crate::runner::test_support::load_fixture_policy(&root, Some("web"))
+        let policy = crate::runner::test_support::load_fixture_policy(root, Some("web"))
             .expect("load policy");
         let working_dir = super::resolve_container_exec_working_dir_for_service(
-            &root,
+            root,
             Some("web"),
             &policy,
             "app",
@@ -497,7 +497,7 @@ working_dir = "/var/www/contact-patch"
 "#,
         )
         .expect("write manifest");
-        let policy = crate::runner::test_support::load_fixture_policy(&root, Some("web"))
+        let policy = crate::runner::test_support::load_fixture_policy(root, Some("web"))
             .expect("load policy");
         fs::create_dir_all(root.join("db/migrations")).expect("create host cwd");
 
@@ -519,7 +519,7 @@ working_dir = "/var/www/contact-patch"
             ),
         ] {
             let working_dir = resolve_container_exec_working_dir_for_operation(
-                &root,
+                root,
                 Some("web"),
                 &policy,
                 "app",

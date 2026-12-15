@@ -895,10 +895,13 @@ fn a_missing_release_record_is_unknown_and_status_recreates_no_directory() {
     assert!(!fixture.home.join(".effigy").exists());
 }
 
-fn baseline_release_expectations() -> &'static (Vec<record::RecordIdentity>, Vec<(String, String)>)
-{
-    static BASELINE: OnceLock<(Vec<record::RecordIdentity>, Vec<(String, String)>)> =
-        OnceLock::new();
+struct BaselineExpectations {
+    identities: Vec<record::RecordIdentity>,
+    digests: Vec<(String, String)>,
+}
+
+fn baseline_release_expectations() -> &'static BaselineExpectations {
+    static BASELINE: OnceLock<BaselineExpectations> = OnceLock::new();
     BASELINE.get_or_init(|| {
         let fixture = fixture("baseline");
         single_identity_project(&fixture);
@@ -906,15 +909,15 @@ fn baseline_release_expectations() -> &'static (Vec<record::RecordIdentity>, Vec
         effects.artifact_path = Some("dist/app-0.2.5.tgz".to_owned());
         let outcome = run(&fixture, &mut effects, ReleaseAction::Run, None);
         assert!(outcome.succeeded(), "{:?}", outcome.record.errors);
-        (
-            outcome.record.identities.clone(),
-            artifact_digests(&outcome),
-        )
+        BaselineExpectations {
+            identities: outcome.record.identities.clone(),
+            digests: artifact_digests(&outcome),
+        }
     })
 }
 
 fn assert_checkpoint_resumes_with_the_same_candidate(stop: ReleaseStage) {
-    let (baseline_identities, baseline_digests) = baseline_release_expectations();
+    let baseline = baseline_release_expectations();
     let fixture = fixture(&format!("checkpoint-{}", stop.label()));
     single_identity_project(&fixture);
     let mut effects = TestEffects::new(&fixture.root);
@@ -968,14 +971,14 @@ fn assert_checkpoint_resumes_with_the_same_candidate(stop: ReleaseStage) {
     }
     // And the release is equal to the uninterrupted one.
     assert_eq!(
-        &outcome.record.identities,
-        baseline_identities,
+        outcome.record.identities,
+        baseline.identities,
         "versions differ from the uninterrupted run after {}",
         stop.label()
     );
     assert_eq!(
-        &artifact_digests(&outcome),
-        baseline_digests,
+        artifact_digests(&outcome),
+        baseline.digests,
         "artifact digests differ from the uninterrupted run after {}",
         stop.label()
     );

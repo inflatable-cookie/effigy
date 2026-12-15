@@ -831,7 +831,7 @@ mod tests {
         let root = root_dir.path();
         let home_dir = temp_repo("data-dump-push-local-home");
         let home = home_dir.path();
-        let _home = GatewayHomeGuard::set(&home);
+        let _home = GatewayHomeGuard::set(home);
         fs::write(
             root.join("effigy.toml"),
             r#"
@@ -849,7 +849,7 @@ database = "app"
         .expect("write manifest");
 
         let error = run_container_data_dump(
-            &root,
+            root,
             None,
             &[ContainerDbDumpInput {
                 target: Some("app".to_owned()),
@@ -873,7 +873,7 @@ database = "app"
         setup_workspace_app_path_bundle(root);
         let home_dir = temp_repo("data-dump-oci-planned-home");
         let home = home_dir.path();
-        let _home = GatewayHomeGuard::set(&home);
+        let _home = GatewayHomeGuard::set(home);
         fs::write(
             root.join("effigy.toml"),
             r#"
@@ -889,7 +889,7 @@ databases = ["app"]
 
         for push in [false, true] {
             let rendered = run_container_data_dump_with_hooks(
-            &root,
+            root,
             None,
             &[ContainerDbDumpInput {
                 target: Some("app".to_owned()),
@@ -949,7 +949,7 @@ databases = ["app"]
         let root = root_dir.path();
         let home_dir = temp_repo("data-dump-credential-home");
         let home = home_dir.path();
-        let _home = GatewayHomeGuard::set(&home);
+        let _home = GatewayHomeGuard::set(home);
         fs::write(
             root.join("effigy.toml"),
             r#"
@@ -975,7 +975,7 @@ database = "acowtancy"
 
         for output_json in [true, false] {
             let rendered = run_container_data_dump_with_hooks(
-                &root,
+                root,
                 None,
                 &[ContainerDbDumpInput {
                     target: Some("acowtancy".to_owned()),
@@ -1046,7 +1046,7 @@ database = "acowtancy"
         let root = root_dir.path();
 
         let plans = resolve_db_dump_plans(
-            &root,
+            root,
             &manifest,
             "stack",
             &[

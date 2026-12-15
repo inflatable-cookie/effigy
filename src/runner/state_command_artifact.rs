@@ -635,7 +635,7 @@ mod tests {
         fs::write(&seed, "select 1;").expect("write seed");
 
         let source = ArtifactSourceRef::Local(LocalArtifactRef::new(PathBuf::from("seed.sql")));
-        let report = inspect_report(&source, &repo, &cwd, true, None).expect("inspect");
+        let report = inspect_report(&source, repo, cwd, true, None).expect("inspect");
 
         assert_eq!(report["source_type"], "local");
         assert_eq!(report["exists"], true);
@@ -653,7 +653,7 @@ mod tests {
         let cwd = cwd_dir.path();
         fs::write(cwd.join("seed.sql"), "select 1;").expect("write seed");
 
-        let output = run_artifact_stage("seed.sql", &repo, &cwd, true, true).expect("stage");
+        let output = run_artifact_stage("seed.sql", repo, cwd, true, true).expect("stage");
         let report: Value = serde_json::from_str(&output).expect("json");
 
         assert_eq!(report["schema"], "effigy.artifact.stage.v1");
@@ -675,7 +675,7 @@ mod tests {
         let cwd = cwd_dir.path();
         fs::write(cwd.join("seed.sql"), "select 1;").expect("write seed");
 
-        let output = run_artifact_stage("seed.sql", &repo, &cwd, true, false).expect("stage");
+        let output = run_artifact_stage("seed.sql", repo, cwd, true, false).expect("stage");
 
         assert!(output.contains("[artifact] staged seed.sql"));
         assert!(output.contains("metadata_path="));
@@ -692,7 +692,7 @@ mod tests {
             .expect("parse");
         let adapter = FakeOciArtifactAdapter;
 
-        let report = inspect_report(&parsed, &repo, &cwd, true, Some(&adapter)).expect("inspect");
+        let report = inspect_report(&parsed, repo, cwd, true, Some(&adapter)).expect("inspect");
 
         assert_eq!(report["transport"]["live"], true);
         assert_eq!(
@@ -712,8 +712,8 @@ mod tests {
 
         let report = stage_artifact_report(
             "oci://ghcr.io/acowtancy/private:uat",
-            &repo,
-            &cwd,
+            repo,
+            cwd,
             true,
             &adapter,
         )
@@ -744,8 +744,8 @@ mod tests {
             destination: "oci://ghcr.io/acme/uat-content:2026-05-06",
             kind: Some("uat-content-snapshot"),
             environment_label: Some("uat"),
-            repo_root: &repo,
-            invocation_cwd: &cwd,
+            repo_root: repo,
+            invocation_cwd: cwd,
             farmyard_handoff: true,
             push: false,
         })
@@ -781,8 +781,8 @@ mod tests {
             destination: "oci://ghcr.io/acme/media:2026-05-13",
             kind: Some("object-store"),
             environment_label: Some("uat"),
-            repo_root: &repo,
-            invocation_cwd: &cwd,
+            repo_root: repo,
+            invocation_cwd: cwd,
             farmyard_handoff: true,
             push: false,
         })
@@ -824,8 +824,8 @@ mod tests {
             destination: "oci://ghcr.io/acme/uat-content@sha256:abc123",
             kind: None,
             environment_label: None,
-            repo_root: &repo,
-            invocation_cwd: &cwd,
+            repo_root: repo,
+            invocation_cwd: cwd,
             farmyard_handoff: false,
             push: false,
         })
@@ -849,8 +849,8 @@ mod tests {
                 destination: "oci://ghcr.io/acme/uat-content:2026-05-06",
                 kind: None,
                 environment_label: None,
-                repo_root: &repo,
-                invocation_cwd: &cwd,
+                repo_root: repo,
+                invocation_cwd: cwd,
                 farmyard_handoff: false,
                 push: true,
             },
@@ -881,8 +881,8 @@ mod tests {
                 destination: "oci://ghcr.io/acme/uat-content:2026-05-06",
                 kind: None,
                 environment_label: None,
-                repo_root: &repo,
-                invocation_cwd: &cwd,
+                repo_root: repo,
+                invocation_cwd: cwd,
                 farmyard_handoff: false,
                 push: true,
             },

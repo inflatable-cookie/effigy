@@ -831,7 +831,7 @@ primary_service = "app"
             "services:\n  app:\n    image: alpine:latest\n",
         )
         .expect("write compose");
-        crate::runner::test_support::migrate_declared_compose_files(&root);
+        crate::runner::test_support::migrate_declared_compose_files(root);
 
         let _runtime = crate::contract_test_support::EnvGuard::set_many(&[
             (
@@ -847,7 +847,7 @@ primary_service = "app"
         ]);
 
         let mut operation = DetachedOperationState::default();
-        let prepared = prepare_container_up(&root, Some("web"), false, true, &mut operation);
+        let prepared = prepare_container_up(root, Some("web"), false, true, &mut operation);
 
         let plan = prepared.expect("container up prepares");
         let objects = root.join(".effigy/state/objects");
@@ -904,11 +904,11 @@ mounts = ["prepared:/workspace-root/prepared:ro"]
     let source = root.join("prepared");
     fs::create_dir(&source).expect("preparation creates source");
     let (policy, decisions) =
-        crate::runner::test_support::load_fixture_policy_for_creation(&root, Some("web"))
+        crate::runner::test_support::load_fixture_policy_for_creation(root, Some("web"))
             .expect("resolve creation-time mounts");
 
     let backend = effigy_containers::ContainerManager::defaults();
-    let request = effigy_containers::ContainerManagerRequest::new(&root)
+    let request = effigy_containers::ContainerManagerRequest::new(root)
         .backend_override(effigy_containers::BackendId::docker_compose());
     let plan = backend
         .compose_invocation_plan(
@@ -1005,10 +1005,10 @@ primary_service = "app"
         "services:\n  app:\n    image: example\n",
     )
     .expect("compose");
-    crate::runner::test_support::migrate_declared_compose_files(&root);
+    crate::runner::test_support::migrate_declared_compose_files(root);
 
     let error = run_container_reset(
-        &root,
+        root,
         None,
         true,
         true,
