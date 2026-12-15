@@ -297,7 +297,7 @@ fn parse_volume_usage_bytes_map_reads_multiple_lines() {
 #[test]
 fn parse_volume_usage_bytes_map_keeps_spaced_mount_points_intact() {
     let parsed = parse_volume_usage_bytes_map(
-        "2048\t/var/lib/docker/volumes/my project/_data\n1024  /var/lib/docker/volumes/two words/_data\n512\t/var/lib/docker/volumes/plain/_data\n",
+        "2048\t/var/lib/docker/volumes/my project/_data\n1024  /var/lib/docker/volumes/two words/_data\n512\t/var/lib/docker/volumes/plain/_data\n  256\t/var/lib/docker/volumes/leading space/_data\n",
     );
     assert_eq!(
         parsed.get("/var/lib/docker/volumes/my project/_data"),
@@ -311,7 +311,12 @@ fn parse_volume_usage_bytes_map_keeps_spaced_mount_points_intact() {
         parsed.get("/var/lib/docker/volumes/plain/_data"),
         Some(&524_288)
     );
-    assert_eq!(parsed.len(), 3, "spaced paths must not truncate or split");
+    assert_eq!(
+        parsed.get("/var/lib/docker/volumes/leading space/_data"),
+        Some(&262_144),
+        "leading whitespace before the size must not drop the entry"
+    );
+    assert_eq!(parsed.len(), 4, "spaced paths must not truncate or split");
 }
 
 #[test]

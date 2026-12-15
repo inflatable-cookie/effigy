@@ -409,6 +409,7 @@ pub fn parse_volume_usage_bytes_map(output: &str) -> BTreeMap<String, u64> {
     output
         .lines()
         .filter_map(|line| {
+            let line = line.trim_start();
             let separator = line.find(char::is_whitespace)?;
             let kibibytes = line[..separator].parse::<u64>().ok()?;
             let mount_point = line[separator..].trim();

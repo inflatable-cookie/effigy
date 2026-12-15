@@ -187,6 +187,10 @@ pub struct CatalogResolver {
     effigy: Version,
 }
 
+/// Config variant contents keyed by variant key, plus the original
+/// `configs/` filename each key came from.
+type ConfigVariants = (HashMap<String, String>, HashMap<String, String>);
+
 impl CatalogResolver {
     /// Create a resolver with the project catalog directory, if any, above
     /// the compiled baseline.
@@ -575,9 +579,7 @@ impl CatalogResolver {
     /// Load config variants from a `configs/` directory. A missing
     /// directory is simply no variants; a present-but-unreadable or
     /// non-UTF-8 variant file is an error, never a silently dropped variant.
-    fn load_config_variants_from_dir(
-        configs_dir: &Path,
-    ) -> Result<(HashMap<String, String>, HashMap<String, String>), CatalogError> {
+    fn load_config_variants_from_dir(configs_dir: &Path) -> Result<ConfigVariants, CatalogError> {
         let mut variants = HashMap::new();
         let mut filenames = HashMap::new();
         let entries = match std::fs::read_dir(configs_dir) {
