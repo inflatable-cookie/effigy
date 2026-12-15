@@ -1,0 +1,750 @@
+use std::ffi::OsString;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use effigy_test_support::process::FixtureCommandExt;
+use serde_json::Value;
+
+use super::*;
+
+/// effigy#321 brief item 5: a service whose health still reads `starting`
+/// holds the bring-up, so a host process starts only after the service reports
+/// healthy. The wait is the environment's own readiness gate (no glue loop):
+/// `container up` waits for every declared service before it starts host
+/// processes.
+#[test]
+fn container_up_waits_for_slow_service_health_before_host_processes() {
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let docker_dir = std::env::split_paths(&effects.env_path)
+        .next()
+        .expect("sentinel PATH directory");
+    let docker_log = fixture.path().join("docker-fixture.log");
+    write_slow_health_fake_docker(&docker_dir.join("docker"));
+
+    let home = fixture.path().join("home");
+    private_directory(&home);
+    let foreign_ca = fixture.path().join("foreign-ca");
+    private_directory(&foreign_ca);
+    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let (private_gateway, _https_address) =
+        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
+
+    let checkout = fixture.path().join("slow-health");
+    init_fixture_checkout(
+        &checkout,
+        "web",
+        Some("services:\n  app:\n    image: fixture\n    ports:\n      - \"127.0.0.1:48091:80\"\n    healthcheck:\n      test: [\"CMD\", \"true\"]\n      interval: 1s\n"),
+        "Slow Health Fixture",
+        "slow-health-fixture@example.invalid",
+    );
+    let checkout = checkout
+        .canonicalize()
+        .expect("canonical slow-health checkout");
+
+    let started_marker = fixture.path().join("host-process-started");
+    let healthy_marker = fixture.path().join("service-healthy");
+    let manifest = format!(
+        "[containers]\ndefault = \"web\"\n\n\
+[containers.web]\ndriver = \"colima\"\nprofile = \"slow-health\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
+[[containers.web.host_processes]]\nname = \"worker\"\nrun = {}\nrestart = \"never\"\n\n\
+[containers.web.host_processes.env]\nHOST_PROCESS_START_FILE = {}\n",
+        toml_quote("printf started > \"$HOST_PROCESS_START_FILE\"; exec /bin/sleep 20"),
+        toml_quote(&started_marker.display().to_string()),
+    );
+    fs::write(checkout.join("effigy.toml"), manifest).expect("write slow-health manifest");
+    crate::compose_migration::migrate_declared(&checkout);
+
+    let mut cleanup = ManagedContainerCleanup::new(
+        vec![checkout.clone()],
+        home,
+        private_gateway,
+        &foreign_ca,
+        &effects,
+        docker_log.clone(),
+    );
+
+    let up_stdout_path = fixture.path().join("up-stdout.json");
+    let up_stderr_path = fixture.path().join("up-stderr.txt");
+    let up_stdout = Stdio::from(fs::File::create(&up_stdout_path).expect("up stdout file"));
+    let up_stderr = Stdio::from(fs::File::create(&up_stderr_path).expect("up stderr file"));
+    let mut up = container_command(&checkout, &cleanup)
+        .args(["up", "--detach", "--json"])
+        .env("FAKE_HEALTHY", &healthy_marker)
+        .stdout(up_stdout)
+        .stderr(up_stderr)
+        .spawn_owned()
+        .expect("spawn container up");
+    let up_report = || {
+        format!(
+            "stdout={} stderr={} docker={}",
+            fs::read_to_string(&up_stdout_path).unwrap_or_default(),
+            fs::read_to_string(&up_stderr_path).unwrap_or_default(),
+            fs::read_to_string(&docker_log).unwrap_or_default()
+        )
+    };
+
+    // The bring-up has reached the service health wait, and it is still there:
+    // the service reports `starting` until the test writes the marker.
+    let probe_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let log = fs::read_to_string(&docker_log).unwrap_or_default();
+        if log.contains("inspect") {
+            break;
+        }
+        assert!(
+            up.try_wait().expect("poll container up").is_none(),
+            "`container up` finished before it read the service's health: {}",
+            up_report()
+        );
+        assert!(
+            Instant::now() < probe_deadline,
+            "the bring-up never read the service's health: {}",
+            up_report()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !started_marker.exists(),
+        "a host process started while its service still reported `starting`: {}",
+        up_report()
+    );
+
+    fs::write(&healthy_marker, "healthy\n").expect("report the service healthy");
+    let status = up.wait_with_output().expect("wait for container up").status;
+    assert!(status.success(), "container up failed: {}", up_report());
+    wait_for_path_exists(
+        &started_marker,
+        Duration::from_secs(20),
+        "the host process to start after the service reported healthy",
+    );
+
+    let down = run_container_cli(&checkout, &cleanup, &["down", "--json"]);
+    assert_success(down);
+    cleanup.checkouts.clear();
+}
+
+/// The fixture effigy#322 needs in both placements: one container service and
+/// two environment host processes, and a plain `[tasks.dev]` bound to that
+/// environment that lists no `concurrent` entry per process.
+struct PlainEnvironmentFixture {
+    checkout: PathBuf,
+    home: PathBuf,
+    private_gateway: PathBuf,
+    foreign_ca: PathBuf,
+    effects_path: OsString,
+    mkcert: PathBuf,
+    effect_log: PathBuf,
+    mkcert_calls: PathBuf,
+    docker_log: PathBuf,
+    healthy: PathBuf,
+    api_pid: PathBuf,
+    worker_pid: PathBuf,
+}
+
+impl PlainEnvironmentFixture {
+    fn build(
+        fixture: &Path,
+        effects: &HostEffectSentinels,
+        private_gateway: &Path,
+        foreign_ca: &Path,
+    ) -> Self {
+        let docker_dir = std::env::split_paths(&effects.env_path)
+            .next()
+            .expect("sentinel PATH directory");
+        let docker_log = fixture.join("docker-fixture.log");
+        write_slow_health_fake_docker(&docker_dir.join("docker"));
+
+        let home = fixture.join("home");
+        private_directory(&home);
+        let checkout = fixture.join("plain-environment");
+        init_fixture_checkout(
+            &checkout,
+            "web",
+            Some("services:\n  app:\n    image: fixture\n    ports:\n      - \"127.0.0.1:48092:80\"\n"),
+            "Plain Environment Fixture",
+            "plain-environment-fixture@example.invalid",
+        );
+        let checkout = checkout.canonicalize().expect("canonical checkout");
+
+        // The fixture adapter reports the service healthy only once this exists.
+        let healthy = fixture.join("service-healthy");
+        fs::write(&healthy, "healthy\n").expect("report the service healthy");
+        let api_pid = fixture.join("api.pid");
+        let worker_pid = fixture.join("worker.pid");
+        let manifest = format!(
+            "[tasks.dev]\nmode = \"tui\"\nworkspace = \"app\"\nrun = \"printf 'service up\\n'; echo $$ > service.pid; while true; do sleep 1; done\"\n\n\
+[systems]\ndefault = \"dev\"\n\n\
+[systems.dev]\ndefault_workspace = \"app\"\n\n\
+[systems.dev.workspaces.app]\ncontainer = \"web\"\nworking_dir = \"/workspace\"\n\n\
+[containers]\ndefault = \"web\"\n\n\
+[containers.web]\ndriver = \"colima\"\nprofile = \"plain-environment\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
+[[containers.web.host_processes]]\nname = \"api\"\nrun = {api_run}\nrestart = \"never\"\n\n\
+[containers.web.host_processes.env]\nAPI_PID_FILE = {api_pid}\n\n\
+[[containers.web.host_processes]]\nname = \"worker\"\nrun = {worker_run}\nrestart = \"never\"\n\n\
+[containers.web.host_processes.env]\nWORKER_PID_FILE = {worker_pid}\n",
+            api_run = toml_quote("printf 'api serving\\n'; echo $$ > \"$API_PID_FILE\"; exec sleep 60"),
+            worker_run =
+                toml_quote("printf 'worker up\\n'; echo $$ > \"$WORKER_PID_FILE\"; exec sleep 60"),
+            api_pid = toml_quote(&api_pid.display().to_string()),
+            worker_pid = toml_quote(&worker_pid.display().to_string()),
+        );
+        fs::write(checkout.join("effigy.toml"), manifest).expect("write session manifest");
+        crate::compose_migration::migrate_declared(&checkout);
+        Self {
+            checkout,
+            home,
+            private_gateway: private_gateway.to_path_buf(),
+            foreign_ca: foreign_ca.to_path_buf(),
+            effects_path: effects.env_path.clone(),
+            mkcert: effects.private_mkcert.clone(),
+            effect_log: effects.log.clone(),
+            mkcert_calls: effects.mkcert_calls.clone(),
+            docker_log,
+            healthy,
+            api_pid,
+            worker_pid,
+        }
+    }
+
+    fn cleanup(&self) -> ManagedContainerCleanup {
+        ManagedContainerCleanup {
+            checkouts: vec![self.checkout.clone()],
+            home: self.home.clone(),
+            private_gateway: self.private_gateway.clone(),
+            foreign_ca: self.foreign_ca.clone(),
+            effects_path: self.effects_path.clone(),
+            mkcert: self.mkcert.clone(),
+            effect_log: self.effect_log.clone(),
+            mkcert_calls: self.mkcert_calls.clone(),
+            docker_log: self.docker_log.clone(),
+        }
+    }
+
+    /// The headless session, logged where the test reads what it showed.
+    fn session(&self, cleanup: &ManagedContainerCleanup, log: &Path) -> Command {
+        let mut command = self.command(cleanup, &["dev", "--headless"]);
+        command
+            .env("FAKE_HEALTHY", &self.healthy)
+            .stdout(Stdio::from(
+                fs::File::create(log).expect("headless session log"),
+            ))
+            .stderr(Stdio::from(
+                fs::File::create(log.with_extension("err")).expect("headless session errors"),
+            ));
+        command
+    }
+
+    /// This environment's lifecycle CLI. The Linux workspace artifact is not
+    /// this fixture's subject: readiness probes exercise the exec path, and
+    /// the environment stays plain because its declared workspace publishes
+    /// no guest here.
+    fn command(&self, cleanup: &ManagedContainerCleanup, args: &[&str]) -> Command {
+        let mut command = fixture_task_command(&self.checkout, cleanup, args);
+        command.env("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", "1");
+        command
+    }
+
+    /// The environment's CLI with this fixture's own inputs, so its status and
+    /// teardown resolve the same plain environment the session did.
+    fn container_cli(
+        &self,
+        cleanup: &ManagedContainerCleanup,
+        scope: &str,
+        args: &[&str],
+    ) -> Output {
+        let mut command = container_command_for_env(&self.checkout, cleanup, "web");
+        command
+            .args(args)
+            .env("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", "1");
+        run_fixture_cli(scope, &mut command)
+    }
+}
+
+fn assert_host_process_stopped(pid_file: &Path, report: &dyn Fn() -> String) {
+    let pid: u32 = fs::read_to_string(pid_file)
+        .expect("recorded host process pid")
+        .trim()
+        .parse()
+        .expect("host process pid");
+    wait_for_process_exit(
+        pid,
+        Duration::from_secs(20),
+        &format!("host process {pid} outlived its session: {}", report()),
+    );
+    println!(
+        "[fixture] host process {pid} (from {}) exited",
+        pid_file.display()
+    );
+}
+
+/// Report the exact fixture PIDs the session's own log recorded — its
+/// supervisor and every workload start — and prove each exited once the session
+/// settled (effigy#493). Host processes are covered by their own pid files, so a
+/// borrowed environment's still-running processes are never asserted stopped.
+fn report_session_processes_absent(log: &Path, scope: &str) {
+    let shown = fs::read_to_string(log).unwrap_or_default();
+    let mut pids = Vec::new();
+    for line in shown.lines() {
+        let recorded = line
+            .split_once("supervised by pid ")
+            .map(|(_, rest)| rest.split_whitespace().next().unwrap_or_default())
+            .or_else(|| {
+                line.contains("[managed] started `")
+                    .then(|| line.split_once("(pid ").map(|(_, rest)| rest))
+                    .flatten()
+                    .map(|rest| rest.split(')').next().unwrap_or_default())
+            });
+        if let Some(pid) = recorded
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .filter(|pid| !pids.contains(pid))
+        {
+            pids.push(pid);
+        }
+    }
+    assert!(
+        !pids.is_empty(),
+        "{scope}: the session recorded no pid, so its cleanup cannot be proved"
+    );
+    for pid in pids {
+        wait_for_process_exit(
+            pid,
+            Duration::from_secs(20),
+            &format!("{scope}: fixture pid {pid} outlived its session"),
+        );
+        println!("[fixture] {scope}: pid {pid} exited");
+    }
+}
+
+/// effigy#322 acceptance, through the real binary: a plain `[tasks.dev]`
+/// bound to a hybrid environment (one container service, two host processes)
+/// shows both host processes and its workload in `--headless`, and closing it
+/// stops everything the session started. No `*:tui` selector, no `concurrent`
+/// entry per process, no wrapper task.
+#[test]
+fn managed_plain_environment_session_shows_host_processes_and_stops_them() {
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let foreign_ca = fixture.path().join("foreign-ca");
+    private_directory(&foreign_ca);
+    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let private_gateway = start_plain_environment_gateway(
+        fixture.path(),
+        &effects,
+        &foreign_ca,
+        &mut gateway_cleanup,
+        "plain environment",
+    );
+    let plain =
+        PlainEnvironmentFixture::build(fixture.path(), &effects, &private_gateway, &foreign_ca);
+    let mut cleanup = plain.cleanup();
+    let output_path = fixture.path().join("dev-headless.log");
+    let report = || {
+        format!(
+            "stdout={} stderr={} docker={}",
+            fs::read_to_string(&output_path).unwrap_or_default(),
+            fs::read_to_string(output_path.with_extension("err")).unwrap_or_default(),
+            fs::read_to_string(&plain.docker_log).unwrap_or_default()
+        )
+    };
+
+    let dev = plain
+        .session(&cleanup, &output_path)
+        .spawn_owned()
+        .expect("spawn managed session");
+    let dev_pid = dev.id();
+
+    // The session shows the environment's host processes, with their status
+    // and their live output, and its own workload starts beside them. The
+    // fake backend does not run the workload's command, so the workload is
+    // proven by its start line.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let shown = fs::read_to_string(&output_path).unwrap_or_default();
+        let complete = ["[api] [host] running", "[worker] [host] running"]
+            .iter()
+            .all(|needle| shown.contains(needle))
+            && shown.contains("api serving")
+            && shown.contains("worker up")
+            && shown.contains("[managed] started `dev`");
+        if complete {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the session never showed its host processes and workload: {}",
+            report()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let stop = run_fixture_cli(
+        "plain environment dev stop",
+        &mut plain.command(&cleanup, &["dev", "stop"]),
+    );
+    assert_success(stop);
+    let status = dev.wait_with_output().expect("wait for the session client");
+    assert!(
+        status.status.success(),
+        "the stopped session did not exit cleanly: {}",
+        report()
+    );
+    println!(
+        "[fixture] plain environment session client: pid {dev_pid} exited ({})",
+        status.status
+    );
+    report_session_processes_absent(&output_path, "plain environment");
+
+    for pid_file in [&plain.api_pid, &plain.worker_pid] {
+        assert_host_process_stopped(pid_file, &report);
+    }
+    let status_json =
+        plain.container_cli(&cleanup, "plain environment status", &["status", "--json"]);
+    assert!(
+        status_json.status.success(),
+        "container status failed: {}",
+        String::from_utf8_lossy(&status_json.stderr)
+    );
+    let stopped: Value =
+        serde_json::from_slice(&status_json.stdout).expect("container status json");
+    assert_eq!(
+        stopped["result"]["environment"]["record"]["state"].as_str(),
+        Some("stopped"),
+        "the environment the session started was not brought down: {stopped}"
+    );
+    for process in stopped["result"]["host_processes"]
+        .as_array()
+        .expect("host process rows")
+    {
+        assert_eq!(
+            process["state"].as_str(),
+            Some("closed"),
+            "the environment's host processes are stopped: {process}"
+        );
+    }
+    cleanup.checkouts.clear();
+    stop_private_gateway(
+        &mut gateway_cleanup,
+        &effects,
+        &foreign_ca,
+        &private_gateway,
+        "plain environment",
+    );
+}
+
+/// The same session over an environment an explicit `container up` already
+/// started: it borrows it, and closing the session leaves the environment and
+/// its host processes running (contract 053 §5). Placement is the
+/// environment's property, so a container placement behaves the same way.
+#[test]
+fn managed_plain_environment_session_leaves_a_borrowed_environment_running() {
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let foreign_ca = fixture.path().join("foreign-ca");
+    private_directory(&foreign_ca);
+    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let private_gateway = start_plain_environment_gateway(
+        fixture.path(),
+        &effects,
+        &foreign_ca,
+        &mut gateway_cleanup,
+        "borrowed plain environment",
+    );
+    let plain =
+        PlainEnvironmentFixture::build(fixture.path(), &effects, &private_gateway, &foreign_ca);
+    let cleanup = plain.cleanup();
+    let report = || {
+        format!(
+            "docker={} api={}",
+            fs::read_to_string(&plain.docker_log).unwrap_or_default(),
+            fs::read_to_string(&plain.api_pid).unwrap_or_default()
+        )
+    };
+
+    let up = run_fixture_cli(
+        "borrowed plain environment container up",
+        plain
+            .command(&cleanup, &["container", "up", "--detach"])
+            .env("FAKE_HEALTHY", &plain.healthy),
+    );
+    assert_success(up);
+    wait_for_path_exists(&plain.api_pid, Duration::from_secs(60), "the host process");
+
+    let output_path = fixture.path().join("borrowed-headless.log");
+    let dev = plain
+        .session(&cleanup, &output_path)
+        .spawn_owned()
+        .expect("spawn managed session");
+    let dev_pid = dev.id();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !fs::read_to_string(&output_path)
+        .unwrap_or_default()
+        .contains("[managed] started `dev`")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the session never started: {}",
+            fs::read_to_string(&output_path).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let stop = run_fixture_cli(
+        "borrowed plain environment dev stop",
+        &mut plain.command(&cleanup, &["dev", "stop"]),
+    );
+    assert_success(stop);
+    let status = dev.wait_with_output().expect("wait for the session client");
+    assert!(
+        status.status.success(),
+        "the stopped session did not exit cleanly: {}",
+        fs::read_to_string(&output_path).unwrap_or_default()
+    );
+    println!(
+        "[fixture] borrowed plain environment session client: pid {dev_pid} exited ({})",
+        status.status
+    );
+    report_session_processes_absent(&output_path, "borrowed plain environment");
+
+    let api: u32 = fs::read_to_string(&plain.api_pid)
+        .expect("recorded host process pid")
+        .trim()
+        .parse()
+        .expect("host process pid");
+    assert!(
+        effigy_process::process_is_running(api),
+        "a borrowed environment's host process survived the session's stop: {}",
+        report()
+    );
+    println!(
+        "[fixture] borrowed plain environment host process {api} keeps running after the session's stop"
+    );
+    let status_json = plain.container_cli(
+        &cleanup,
+        "borrowed plain environment status",
+        &["status", "--json"],
+    );
+    assert!(
+        status_json.status.success(),
+        "container status failed: {}",
+        String::from_utf8_lossy(&status_json.stderr)
+    );
+    let borrowed: Value =
+        serde_json::from_slice(&status_json.stdout).expect("container status json");
+    assert_eq!(
+        borrowed["result"]["runtime_running"].as_bool(),
+        Some(true),
+        "the borrowed environment is left running: {borrowed}"
+    );
+    assert_eq!(
+        borrowed["result"]["environment"]["record"]["state"].as_str(),
+        Some("active"),
+        "the borrowed environment keeps its active record: {borrowed}"
+    );
+    for process in borrowed["result"]["host_processes"]
+        .as_array()
+        .expect("host process rows")
+    {
+        assert_eq!(
+            process["state"].as_str(),
+            Some("running"),
+            "a borrowed environment's host process keeps running: {process}"
+        );
+    }
+    let down = plain.container_cli(
+        &cleanup,
+        "borrowed plain environment down",
+        &["down", "--json"],
+    );
+    assert_success(down);
+    for pid_file in [&plain.api_pid, &plain.worker_pid] {
+        assert_host_process_stopped(pid_file, &report);
+    }
+    stop_private_gateway(
+        &mut gateway_cleanup,
+        &effects,
+        &foreign_ca,
+        &private_gateway,
+        "borrowed plain environment",
+    );
+}
+
+/// Regression (effigy#332, Acow #756). `container <env> up --detach` runs as a
+/// step of a task. The environment-owned supervisor belongs to the
+/// environment, not to that `up`: after the task exits it keeps restarting and
+/// publishing its listener generation, reusing the port Effigy reserved, and
+/// `down` settles it and releases the port.
+#[test]
+fn environment_owned_supervisor_outlives_the_task_that_started_it() {
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let docker_dir = std::env::split_paths(&effects.env_path)
+        .next()
+        .expect("sentinel PATH directory");
+    let docker_log = fixture.path().join("docker-fixture.log");
+    write_fake_docker(&docker_dir.join("docker"));
+
+    let home = fixture.path().join("home");
+    private_directory(&home);
+    let foreign_ca = fixture.path().join("foreign-ca");
+    private_directory(&foreign_ca);
+    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let (private_gateway, https_address) =
+        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
+    let ca_path = private_gateway.join("ca/rootCA.pem");
+    let routes_path = private_gateway.to_path_buf();
+
+    let checkout = fixture.path().join("checkout");
+    init_fixture_checkout(
+        &checkout,
+        "web",
+        Some("services:\n  app:\n    image: fixture\n"),
+        "Task Lease Fixture",
+        "task-lease-fixture@example.invalid",
+    );
+
+    let control = fixture.path().join("listener-control");
+    fs::create_dir(&control).expect("listener control directory");
+    let child_binary = std::env::current_exe().expect("integration test binary");
+    let body = "task-lease-body";
+    let domain = "task-lease.host.test";
+    let profile = "fixture";
+    let task = "fixture:up";
+    let listener_run =
+        "exec \"$FIXTURE_BINARY\" --ignored --exact managed_listener_fixture_child --nocapture";
+    let task_run = format!("\"{EFFIGY}\" container web up --detach");
+    let fixture_env = format!(
+        "FIXTURE_BINARY = {}\nFIXTURE_BODY = {}\nFIXTURE_READINESS_DELAY_MS = \"0\"\nFIXTURE_PREVIOUS_PORT_FILE = {}\nFIXTURE_RESTART_FILE = {}\nFIXTURE_PAUSED_FILE = {}\nFIXTURE_CONTINUE_FILE = {}\nFIXTURE_READINESS_REFUSED_FILE = {}\n",
+        toml_quote(&child_binary.display().to_string()),
+        toml_quote(body),
+        toml_quote(&control.join("previous-port").display().to_string()),
+        toml_quote(&control.join("restart").display().to_string()),
+        toml_quote(&control.join("listener-paused").display().to_string()),
+        toml_quote(&control.join("continue-exit").display().to_string()),
+        toml_quote(&control.join("readiness-refused").display().to_string()),
+    );
+    let manifest = format!(
+        "[containers]\ndefault = \"web\"\n\n\
+         [containers.web]\ndriver = \"colima\"\nprofile = {profile}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n\
+         [[containers.web.host_processes]]\nname = \"app\"\nrun = {listener_run}\nrestart = \"on-failure\"\nrestart_delay_ms = 100\n\n\
+         [containers.web.host_processes.env]\n{fixture_env}\n\
+         [containers.web.host_processes.listener]\nbind = \"127.0.0.1:0\"\n\n\
+         [containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = 20\n\n\
+         [containers.web.host_processes.listener.route]\ndomain = {domain}\ntls = true\n\n\
+         [tasks.\"{task}\"]\ndurable = true\nrun = {task_run}\n",
+        profile = toml_quote(profile),
+        listener_run = toml_quote(listener_run),
+        fixture_env = fixture_env,
+        domain = toml_quote(domain),
+        task = task,
+        task_run = toml_quote(&task_run),
+    );
+    fs::write(checkout.join("effigy.toml"), manifest).expect("write task-owned listener config");
+    crate::compose_migration::migrate_declared(&checkout);
+
+    let cleanup = ManagedContainerCleanup::new(
+        vec![checkout.clone()],
+        home,
+        private_gateway,
+        &foreign_ca,
+        &effects,
+        docker_log,
+    );
+    let state_path = host_lifecycle::path(&checkout, "web", profile, "app");
+    let log_path = state_path.with_file_name("app.log");
+
+    // The task's step is the only thing that starts the environment. The task
+    // runs with the same private fixture identity a container command would,
+    // because its step runs one.
+    let started = fixture_task_command(&checkout, &cleanup, &[task])
+        .output_owned()
+        .expect("run the starting task");
+    let started_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&started.stdout),
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(
+        started.status.success(),
+        "the task that starts the environment failed: {started_text}\nlog={}",
+        fs::read_to_string(&log_path).unwrap_or_default()
+    );
+    // The task's custody is over: its lease is revoked, and the supervisor
+    // still owns the listener because the environment owns it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let first = wait_for_listener_generation(
+        &state_path,
+        &routes_path,
+        domain,
+        "",
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    let first_address = first["address"]
+        .as_str()
+        .expect("first listener address")
+        .parse::<SocketAddr>()
+        .expect("first listener socket address");
+    assert_ne!(first_address.port(), 0);
+    // Publication precedes asynchronous proxy consumption. Both witnesses
+    // share the original readiness window rather than starting another one.
+    wait_for_listener_https(https_address, &ca_path, domain, &first, body, deadline);
+
+    // A generation that ends after the task's lease is gone still settles its
+    // own route and restarts: both are endpoint-store work.
+    fs::write(control.join("restart"), "restart\n").expect("ask the listener to restart");
+    wait_for_path_exists(
+        &control.join("listener-paused"),
+        Duration::from_secs(30),
+        "the first listener generation to release its port",
+    );
+    fs::write(control.join("continue-exit"), "exit\n").expect("let the generation exit");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let successor = wait_for_listener_generation(
+        &state_path,
+        &routes_path,
+        domain,
+        first["generation"].as_str().unwrap(),
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    assert_eq!(
+        successor["address"], first["address"],
+        "a restart reuses the port Effigy reserved"
+    );
+    assert_ne!(
+        successor["process"]["identity"]["pid"], first["process"]["identity"]["pid"],
+        "the successor must be a fresh listener process"
+    );
+    wait_for_listener_https(https_address, &ca_path, domain, &successor, body, deadline);
+    let log = fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        !log.contains("is not a valid run request"),
+        "a supervisor store failure never reads as an invalid request: {log}"
+    );
+
+    // `down` settles the run through the kernel and releases the reserved port.
+    let down = run_container_cli(&checkout, &cleanup, &["down", "--json"]);
+    let down_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&down.stdout),
+        String::from_utf8_lossy(&down.stderr)
+    );
+    assert!(
+        down.status.success(),
+        "`container web down` failed: {down_text}"
+    );
+    assert!(
+        RouteTable::load(&routes_path)
+            .expect("route table")
+            .lookup(domain)
+            .is_none(),
+        "down withdraws the listener route: {down_text}"
+    );
+    assert_eq!(
+        read_json_file(&state_path)["status"],
+        "stopped",
+        "down records the terminal listener state"
+    );
+}
