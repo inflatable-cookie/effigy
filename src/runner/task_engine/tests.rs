@@ -865,16 +865,18 @@ fn a_built_in_suite_settles_its_process_tree_before_the_scratch_is_released() {
     std::fs::create_dir(&scratch_root).expect("scratch root");
     let config = scratch_config(&scratch_root);
     let seen = work.path().join("suite-tmpdir.txt");
+    let descendant_pid_file = work.path().join("descendant.pid");
     let late = work.path().join("descendant.txt");
 
     crate::runner::scratch::with_test_scratch(Some(config.root.clone()), true, || {
         let mut parent = TaskRun::standalone_scratching(root.path(), "effigy test")
             .expect("the built-in run is admitted");
-        let command = format!(
-            "printf '%s' \"$TMPDIR\" > {}; ( sleep 1; printf late > {} ) & exit 0",
-            seen.display(),
-            late.display()
-        );
+        let command = "printf '%s' \"$TMPDIR\" > suite-tmpdir.txt; \
+             sh -c 'printf \"%s\" \"$$\" > descendant.pid; \
+             sleep 30; printf late > descendant.txt' & \
+             i=0; while [ ! -s descendant.pid ] && [ \"$i\" -lt 500 ]; do \
+             i=$((i + 1)); sleep 0.01; done; \
+             test -s descendant.pid && kill -0 \"$(cat descendant.pid)\"";
         {
             use effigy_builtin::BuiltinRuntimePorts;
             let ports =
@@ -892,21 +894,41 @@ fn a_built_in_suite_settles_its_process_tree_before_the_scratch_is_released() {
                 .expect("custody available")
                 .expect("a held run owns its suites");
             let outcome = custody
-                .run(&command, work.path(), &suite_env, false)
+                .run(command, work.path(), &suite_env, false)
                 .expect("the suite ran");
             assert_eq!(outcome.code, Some(0));
+            let descendant_pid: i32 = std::fs::read_to_string(&descendant_pid_file)
+                .expect("the descendant recorded its PID")
+                .parse()
+                .expect("the descendant PID is numeric");
+            assert_eq!(
+                unsafe { libc::kill(descendant_pid, 0) },
+                0,
+                "the descendant must still be alive when the suite returns"
+            );
             // The attempt's own outcome closes its child run, which stops the
             // suite's whole process group.
             custody.settle(&outcome);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while unsafe { libc::kill(descendant_pid, 0) } == 0
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_ne!(
+                unsafe { libc::kill(descendant_pid, 0) },
+                0,
+                "custody settlement must stop the suite's descendant"
+            );
         }
         assert!(parent.close(WorkloadOutcome::Succeeded).is_empty());
     });
 
     let suite_temp = std::fs::read_to_string(&seen).expect("the suite saw its temp dir");
     assert!(Path::new(&suite_temp).starts_with(&config.root));
-    // The backgrounded descendant would write after a second; the suite's
-    // settle stopped its group first, so it never gets there.
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // The descendant's long sleep gave custody time to settle its process
+    // group; it never reaches the late marker write.
     assert!(
         !late.exists(),
         "a suite's descendant must not outlive the run that owns it"
