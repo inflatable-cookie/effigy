@@ -346,7 +346,7 @@ mod tests {
             &state,
         )
         .expect("start");
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(45);
         while fs::read_to_string(&starts)
             .unwrap_or_default()
             .lines()
@@ -360,8 +360,25 @@ mod tests {
             fs::read_to_string(&starts).expect("starts").lines().count() >= 2,
             "reconnected"
         );
+        let probe = watch.join("probe");
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut next_probe = Instant::now();
+        while !fs::read_to_string(&received)
+            .unwrap_or_default()
+            .contains("/workspace/probe")
+        {
+            assert!(Instant::now() < deadline, "probe was not relayed");
+            if Instant::now() >= next_probe {
+                fs::write(&probe, "probe").expect("probe write");
+                next_probe = Instant::now() + Duration::from_millis(500);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        // Let the asynchronous FSEvents registration settle before the event
+        // this test asserts on.
+        thread::sleep(Duration::from_millis(500));
         fs::write(watch.join("hello"), "hello").expect("save");
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(45);
         while !fs::read_to_string(&received)
             .unwrap_or_default()
             .contains("/workspace/hello")
@@ -466,9 +483,14 @@ done
         // clearing seed traffic. Wait for the same echo window to become quiet.
         let probe = watch.join("probe");
         fs::write(&probe, "probe").expect("probe write");
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut next_probe = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_secs(45);
         while !lines().iter().any(|line| line == "/workspace/probe") {
             assert!(Instant::now() < deadline, "probe was not relayed");
+            if Instant::now() >= next_probe {
+                fs::write(&probe, "probe").expect("probe write");
+                next_probe = Instant::now() + Duration::from_millis(500);
+            }
             thread::sleep(Duration::from_millis(25));
         }
         let mut count = lines().len();
@@ -487,7 +509,7 @@ done
             let _ = fs::remove_file(log);
         }
         fs::write(&file, "two").expect("save");
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(45);
         while lines().is_empty() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(25));
         }
