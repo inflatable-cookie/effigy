@@ -214,7 +214,7 @@ pub fn stage_oci_artifact(
 
     let staged_root = request
         .artifact_root
-        .join(staging_dir_name(Path::new(request.source.reference())));
+        .join(staging_dir_name(Path::new(&request.source.redacted())));
     prepare_staging_root(&staged_root, &request.pulled_root)?;
 
     let mut staged_files = Vec::with_capacity(validated_sources.len());

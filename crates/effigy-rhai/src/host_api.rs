@@ -58,7 +58,10 @@ pub(super) fn register_host_api(
         let _ = emit_host_log(message.as_str(), true);
     });
     engine.register_fn("env", |name: ImmutableString| -> String {
-        std::env::var(name.as_str()).unwrap_or_default()
+        // Resolve through the same per-run host-env overrides as the deploy
+        // provider helpers, so `env("EFFIGY_DEPLOY_PROVIDER_CONTEXT")` sees
+        // this run's context path rather than only the process environment.
+        crate::lookup_host_env(name.as_str()).unwrap_or_default()
     });
 
     // Register all modules

@@ -532,6 +532,7 @@ mod tests {
         OciArtifactRef, OrasCliArtifactAdapter,
     };
     use std::fs;
+    #[cfg(not(unix))]
     use std::path::PathBuf;
 
     #[test]
