@@ -56,11 +56,16 @@ fn declared_task_mode(manifest_path: &Path, task_name: &str) -> Option<String> {
         None => (parent.to_path_buf(), task_name),
     };
     let overlay = catalog_root.join(effigy_core::repo_markers::LOCAL_OVERLAY_FILE);
-    // The overlay's own `[manifest].include` graph counts too: composition
-    // reads included fragments of `effigy.local.toml` before the manifest's.
-    // An overlay that exists but does not parse, or whose include graph is
-    // malformed, fails the whole peek closed: never fall through to the
-    // manifest's mode behind an unreadable overlay.
+    // Both graphs validate before any mode is accepted: the overlay's own
+    // `[manifest].include` graph counts (composition reads included
+    // fragments of `effigy.local.toml` before the manifest's), and a mode
+    // from either graph must not bypass a malformed, missing-required, or
+    // cyclic include anywhere in the other. Any failed peek fails closed.
+    let base = walk_task_mode_graph(
+        &catalog_root.join(TASK_MANIFEST_FILE),
+        leaf,
+        &mut BTreeSet::new(),
+    )?;
     if overlay.is_file() {
         match walk_task_mode_graph(&overlay, leaf, &mut BTreeSet::new()) {
             Some(Some(mode)) => return Some(mode),
@@ -68,7 +73,7 @@ fn declared_task_mode(manifest_path: &Path, task_name: &str) -> Option<String> {
             None => return None,
         }
     }
-    task_mode_from_include_graph(&catalog_root.join(TASK_MANIFEST_FILE), leaf)
+    base
 }
 
 /// Membership is the committed `[catalog.members]` table, not an overlay: the
@@ -142,10 +147,7 @@ fn resolve_include_path(from: &Path, include: &str) -> Option<PathBuf> {
 /// Parent file first, then each `[manifest].include` in order, matching
 /// composition: a later fragment overwrites a declared mode. A cycle or a
 /// missing required include fails closed.
-fn task_mode_from_include_graph(path: &Path, name: &str) -> Option<String> {
-    walk_task_mode_graph(path, name, &mut BTreeSet::new()).flatten()
-}
-
+///
 /// `None` is a failed peek (unreadable file, cycle, malformed or missing
 /// required include); `Some(None)` is a clean walk that found no mode.
 fn walk_task_mode_graph(
@@ -1118,6 +1120,55 @@ mod tests {
         )
         .expect("write invalid overlay");
         assert_not_tui("an unreadable overlay fails closed instead of falling through");
+    }
+
+    #[test]
+    fn an_overlay_mode_never_bypasses_an_invalid_base_graph() {
+        use effigy_cli::TaskInvocation;
+
+        // A valid TUI mode in `effigy.local.toml` must not classify the task
+        // while the base `effigy.toml` include graph is malformed, missing a
+        // required include, or cyclic: both graphs validate first.
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let root = directory.path();
+        std::fs::write(
+            root.join(effigy_core::repo_markers::LOCAL_OVERLAY_FILE),
+            "[tasks.dev]\nmode = \"tui\"\n",
+        )
+        .expect("write valid tui overlay");
+        let manifest = root.join("effigy.toml");
+        let status = TaskInvocation {
+            options: None,
+            name: "dev".to_owned(),
+            args: vec!["status".to_owned()],
+        };
+
+        for (label, base) in [
+            (
+                "malformed base include",
+                "[manifest]\ninclude = [42]\n\n[tasks.dev]\nrun = \"echo hi\"\n",
+            ),
+            (
+                "missing required base include",
+                "[manifest]\ninclude = [\"missing.toml\"]\n\n[tasks.dev]\nrun = \"echo hi\"\n",
+            ),
+            (
+                "cyclic base include",
+                "[manifest]\ninclude = [\"effigy.toml\"]\n\n[tasks.dev]\nrun = \"echo hi\"\n",
+            ),
+        ] {
+            std::fs::write(&manifest, base).expect("write base manifest");
+            assert!(
+                !is_managed_tui_session_invocation(&status, &manifest),
+                "{label} fails closed behind a valid overlay"
+            );
+        }
+
+        std::fs::write(&manifest, "[tasks.dev]\nrun = \"echo hi\"\n").expect("write clean base");
+        assert!(
+            is_managed_tui_session_invocation(&status, &manifest),
+            "the overlay mode classifies once the base graph is clean"
+        );
     }
 
     #[test]
