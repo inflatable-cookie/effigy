@@ -54,9 +54,15 @@ fn list_shows_overrides_at_correct_layer() {
     let dir = tempfile::tempdir().unwrap();
     let local = dir.path().join("local");
 
-    // Create a project-local custom service.
+    // Create a project-local custom service. A directory only counts as a
+    // fragment once it holds a `service.toml`, so write a minimal manifest.
     let custom_dir = local.join("my-custom-service");
     std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::write(
+        custom_dir.join("service.toml"),
+        "[service]\nname = \"my-custom-service\"\ndescription = \"Custom service\"\n",
+    )
+    .unwrap();
 
     let resolver = CatalogResolver::new(Some(local.clone()));
     let list = resolver.list();

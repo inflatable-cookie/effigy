@@ -403,13 +403,20 @@ pub fn parse_volume_usage_bytes(output: &str) -> Option<u64> {
 }
 
 pub fn parse_volume_usage_bytes_map(output: &str) -> BTreeMap<String, u64> {
+    // `du -sk` prints `<kibibytes>\t<path>` per line. The path is everything
+    // after the first separator run, so mount points containing spaces stay
+    // intact instead of truncating at the first space.
     output
         .lines()
         .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let kibibytes = parts.next()?.parse::<u64>().ok()?;
-            let mount_point = parts.next()?.to_owned();
-            Some((mount_point, kibibytes.saturating_mul(1024)))
+            let line = line.trim_start();
+            let separator = line.find(char::is_whitespace)?;
+            let kibibytes = line[..separator].parse::<u64>().ok()?;
+            let mount_point = line[separator..].trim();
+            if mount_point.is_empty() {
+                return None;
+            }
+            Some((mount_point.to_owned(), kibibytes.saturating_mul(1024)))
         })
         .collect()
 }

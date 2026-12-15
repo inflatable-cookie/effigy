@@ -12,7 +12,7 @@
 //! place keeps every reader on one complete generation of the file.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,15 +35,37 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_owned());
-    let temp = dir.join(format!(
-        ".{file_name}.tmp-{}-{}",
-        std::process::id(),
-        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    if let Err(error) = fs::write(&temp, bytes) {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
+    // `create_new` refuses to clobber a leftover temporary from a crashed
+    // writer, and `sync_all` makes the bytes durable before the rename
+    // publishes them, so a crash never leaves an empty or torn generation
+    // behind. A name collision retries with the next sequence number.
+    let mut attempts = 0u32;
+    let temp = loop {
+        attempts += 1;
+        let candidate = dir.join(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                break candidate;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     if let Err(error) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
         return Err(error);
