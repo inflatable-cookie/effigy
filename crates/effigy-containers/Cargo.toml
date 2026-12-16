@@ -40,7 +40,7 @@ nix = { version = "0.32", default-features = false, features = ["socket", "uio"]
 # Fake-colima tests call `Colima::with_host_os("macos")`, so they run on Linux CI.
 barge-containers = { workspace = true, features = ["testing"] }
 effigy-test-support = { path = "../effigy-test-support" }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 tempfile = "3"
 
 [lints]

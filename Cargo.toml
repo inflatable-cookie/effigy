@@ -189,7 +189,7 @@ effigy-containers = { path = "crates/effigy-containers", features = ["test-suppo
 nix = { version = "0.32", default-features = false, features = ["term"] }
 # A run-control proof writes the fixture journal in a loop to show a read
 # beside a continuous writer answers at once (effigy#339).
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [package.metadata.cargo-machete]
 ignored = [
