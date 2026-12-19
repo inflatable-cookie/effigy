@@ -580,6 +580,11 @@ replaces its child generation, the dependent process restarts with its new
 endpoint environment. Effigy withdraws the route before stopping or replacing a
 child generation.
 
+Plain host processes normally hold later entries until they start. Set
+`background = true` on a plain worker to let independent later processes start
+while it waits for its own `depends_on` listeners. The worker remains supervised
+and stops with the environment. Listeners cannot use this option.
+
 Fixed ports must bind exactly and fail on collision. Static `target_host` routes
 keep their existing external-target behavior.
 
