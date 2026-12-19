@@ -497,6 +497,7 @@ pub struct EntryWaits {
 struct HostLaunchOrder {
     selected: Vec<String>,
     plain: BTreeSet<String>,
+    background: BTreeSet<String>,
 }
 
 impl EntryWaits {
@@ -531,8 +532,17 @@ impl EntryWaits {
     /// The host activation considers these selected entries in dependency
     /// order. Plain workloads wait for their predecessors and hold their
     /// successors until their launch settles.
-    pub fn set_host_launch_order(&mut self, selected: Vec<String>, plain: BTreeSet<String>) {
-        self.host_launch_order = Some(HostLaunchOrder { selected, plain });
+    pub fn set_host_launch_order(
+        &mut self,
+        selected: Vec<String>,
+        plain: BTreeSet<String>,
+        background: BTreeSet<String>,
+    ) {
+        self.host_launch_order = Some(HostLaunchOrder {
+            selected,
+            plain,
+            background,
+        });
     }
 
     /// The environment phase reports the containers that are healthy now.
@@ -887,7 +897,9 @@ impl EntryWaits {
                 .selected
                 .iter()
                 .take_while(|name| name.as_str() != entry)
-                .filter(|name| plain || order.plain.contains(*name))
+                .filter(|name| {
+                    (plain && !order.background.contains(*name)) || order.plain.contains(*name)
+                })
                 .filter_map(|name| Some((name.as_str(), self.records.get(name)?.phase)))
                 .find(|(_, phase)| !plan_moved_past(*phase));
         }

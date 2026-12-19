@@ -440,6 +440,11 @@ pub(in crate::runner) fn run_host_activation(
             .filter(|(process, _)| process.listener.is_none() && !process.background)
             .map(|(process, _)| process.name.clone())
             .collect(),
+        entries
+            .iter()
+            .filter(|(process, _)| process.background)
+            .map(|(process, _)| process.name.clone())
+            .collect(),
     );
     graph.publish_all(now());
     let mut next_refresh = now();
@@ -802,7 +807,12 @@ mod tests {
         ) -> Result<Option<ReadinessOutcome>, RunnerError> {
             self.observe();
             if let Some((name, release)) = self.barrier {
-                if name == process.name && !self.spawns.iter().any(|spawn| spawn == release) {
+                if name == process.name
+                    && !self
+                        .frames
+                        .last()
+                        .is_some_and(|frame| state_of(frame, release).phase == EntryPhase::Ready)
+                {
                     assert!(self.frames.len() < 25, "{release} never started");
                     return Ok(None);
                 }

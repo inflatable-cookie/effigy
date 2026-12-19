@@ -1280,6 +1280,13 @@ shutdown_grace_secs = 10
     }
 
     #[test]
+    fn host_process_background_defaults_to_false() {
+        let process: crate::ManifestContainerHostProcess =
+            toml::from_str("name = \"jobs\"\nrun = \"worker\"\n").unwrap();
+        assert!(!process.background);
+    }
+
+    #[test]
     fn background_is_allowed_only_for_plain_host_processes() {
         let plain = parse(
             r#"
