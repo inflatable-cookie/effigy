@@ -11,8 +11,6 @@ use effigy_core::path_probe::command_available_in_path;
 
 use super::{TestRunner, TestRunnerPlan};
 
-mod cache;
-
 /// The plain-Cargo escape Effigy's selectors share.
 pub const ESCAPE_ENV: &str = "EFFIGY_OXIDE_ESCAPE";
 /// The escape command every refusal names.
@@ -99,11 +97,6 @@ fn detect_route() -> Result<Route, OxideRouteError> {
             evidence: "no `oxide` on PATH; running plain Cargo".to_owned(),
         });
     }
-    let path = cache::oxide_path();
-    let key = path.as_deref().and_then(cache::key);
-    if key.as_deref().is_some_and(cache::hit) {
-        return Ok(oxide_route());
-    }
     let output = std::process::Command::new("oxide")
         .args(["pool", "describe", "--json"])
         .output()
@@ -125,14 +118,7 @@ fn detect_route() -> Result<Route, OxideRouteError> {
                 .map(str::to_owned)
         });
     match schema.as_deref() {
-        Some(POOL_SCHEMA) => {
-            if let (Some(path), Some(key)) = (path.as_deref(), key.as_deref()) {
-                if cache::key(path).as_deref() == Some(key) {
-                    cache::store(key);
-                }
-            }
-            Ok(oxide_route())
-        }
+        Some(POOL_SCHEMA) => Ok(oxide_route()),
         Some(unknown) => Err(OxideRouteError::new(format!(
             "`oxide pool describe --json` reported unknown schema `{unknown}`; {ESCAPE_COMMAND} runs plain Cargo"
         ))),

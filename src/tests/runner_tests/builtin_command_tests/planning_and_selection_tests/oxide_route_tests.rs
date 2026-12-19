@@ -90,6 +90,28 @@ impl Fixture {
     }
 }
 
+/// Every oxide invocation is a `pool describe` probe, ending in the leased
+/// suite command. Routing may probe more than once per run (plan and
+/// execution each decide), so only the shape is pinned, not the count.
+fn assert_probed_then_leased(fixture: &Fixture, leased: &str) {
+    let invocations = fixture.oxide_invocations();
+    assert!(
+        invocations.len() >= 2,
+        "oxide must be probed at least once before leasing: {invocations:?}"
+    );
+    assert!(
+        invocations[..invocations.len() - 1]
+            .iter()
+            .all(|invocation| invocation == "pool describe --json"),
+        "every pre-lease invocation must be a pool probe: {invocations:?}"
+    );
+    assert_eq!(
+        invocations.last().map(String::as_str),
+        Some(leased),
+        "the suite must run as `oxide {leased}`: {invocations:?}"
+    );
+}
+
 /// Every argument line a fixture binary recorded; a binary that never ran
 /// leaves no file at all.
 fn recorded_invocations(log: &std::path::Path) -> Vec<String> {
@@ -105,10 +127,6 @@ fn builtin_test_plan_and_execution_lease_nextest_through_oxide() {
     let fixture = Fixture::new("builtin-test-oxide-nextest", POOL_SCHEMA_OK, true);
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_with(true))),
-        (
-            "XDG_CACHE_HOME",
-            Some(fixture.root.join("cache").display().to_string()),
-        ),
         ("EFFIGY_OXIDE_ESCAPE", None),
     ]);
 
@@ -122,11 +140,7 @@ fn builtin_test_plan_and_execution_lease_nextest_through_oxide() {
 
     let out = run_builtin_ok(fixture.root.clone(), "test", &[]);
     assert_output_contains_all(&out, &["Test Results", "targets:", "root"]);
-    assert_eq!(
-        fixture.oxide_invocations(),
-        vec!["pool describe --json".to_owned(), "nextest run".to_owned()],
-        "the suite must run as `oxide nextest run`, not as plain Cargo"
-    );
+    assert_probed_then_leased(&fixture, "nextest run");
     assert!(
         fixture.nextest_invocations().is_empty(),
         "cargo-nextest must not be invoked directly: {:?}",
@@ -140,10 +154,6 @@ fn builtin_test_routes_the_cargo_test_fallback_as_oxide_test() {
     let fixture = Fixture::new("builtin-test-oxide-cargo-test", POOL_SCHEMA_OK, false);
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_with(false))),
-        (
-            "XDG_CACHE_HOME",
-            Some(fixture.root.join("cache").display().to_string()),
-        ),
         ("EFFIGY_OXIDE_ESCAPE", None),
     ]);
 
@@ -153,10 +163,7 @@ fn builtin_test_routes_the_cargo_test_fallback_as_oxide_test() {
 
     let out = run_builtin_ok(fixture.root.clone(), "test", &[]);
     assert_output_contains_all(&out, &["Test Results", "root"]);
-    assert_eq!(
-        fixture.oxide_invocations(),
-        vec!["pool describe --json".to_owned(), "test".to_owned()]
-    );
+    assert_probed_then_leased(&fixture, "test");
 }
 
 #[test]
@@ -166,10 +173,6 @@ fn builtin_test_escape_keeps_the_plain_cargo_route() {
     // The oxide stub records any call, so an empty log proves it was not used.
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_with(true))),
-        (
-            "XDG_CACHE_HOME",
-            Some(fixture.root.join("cache").display().to_string()),
-        ),
         ("EFFIGY_OXIDE_ESCAPE", Some("cargo".to_owned())),
     ]);
 
@@ -204,10 +207,6 @@ fn builtin_test_refuses_an_oxide_that_cannot_report_its_pool() {
     );
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_with(true))),
-        (
-            "XDG_CACHE_HOME",
-            Some(fixture.root.join("cache").display().to_string()),
-        ),
         ("EFFIGY_OXIDE_ESCAPE", None),
     ]);
 
@@ -232,10 +231,6 @@ fn builtin_test_reports_an_oxide_refused_suite_and_names_the_escape() {
     );
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_with(true))),
-        (
-            "XDG_CACHE_HOME",
-            Some(fixture.root.join("cache").display().to_string()),
-        ),
         ("EFFIGY_OXIDE_ESCAPE", None),
     ]);
 
@@ -250,10 +245,7 @@ fn builtin_test_reports_an_oxide_refused_suite_and_names_the_escape() {
         &["Test Results", "exit=1", "EFFIGY_OXIDE_ESCAPE=cargo"],
         &[],
     );
-    assert_eq!(
-        fixture.oxide_invocations(),
-        vec!["pool describe --json".to_owned(), "nextest run".to_owned()]
-    );
+    assert_probed_then_leased(&fixture, "nextest run");
 }
 
 #[test]
@@ -263,10 +255,6 @@ fn builtin_test_plain_route_is_unchanged_when_oxide_is_absent() {
     // A PATH that reaches Cargo but never the host's own `oxide`.
     let _env = EnvGuard::set_many(&[
         ("PATH", Some(fixture.path_without_oxide())),
-        (
-            "XDG_CACHE_HOME",
-            Some(fixture.root.join("cache").display().to_string()),
-        ),
         ("EFFIGY_OXIDE_ESCAPE", None),
     ]);
     fs::remove_file(fixture.bin.join("oxide")).expect("remove oxide stub");
