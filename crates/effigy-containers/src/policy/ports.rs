@@ -253,6 +253,32 @@ impl PortRecoveryTransaction {
         }
     }
 
+    /// Return the previously persisted allocations whose bindings are still
+    /// declared ephemerally in `policy.compose_files`, dropping stale entries
+    /// whose ports were pinned or removed.
+    pub fn active_baseline(&self) -> Result<BTreeMap<(String, u16), u16>, ContainerPolicyError> {
+        let Some(baseline) = &self.baseline else {
+            return Ok(BTreeMap::new());
+        };
+        let mut ephemeral_by_service: BTreeMap<&str, BTreeSet<u16>> = BTreeMap::new();
+        let mut active = BTreeMap::new();
+        for ((service, container_port), host_port) in baseline {
+            let ports = match ephemeral_by_service.entry(service.as_str()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let discovered = service_ephemeral_container_ports(&self.policy, service)?
+                        .into_iter()
+                        .collect();
+                    entry.insert(discovered)
+                }
+            };
+            if ports.contains(container_port) {
+                active.insert((service.clone(), *container_port), *host_port);
+            }
+        }
+        Ok(active)
+    }
+
     /// Write deterministic recovery Compose files for `allocations` at the
     /// project's stable recovery path and record them as the staged override.
     pub fn stage(

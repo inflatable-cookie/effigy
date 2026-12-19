@@ -34,7 +34,7 @@ use effigy_containers::exec::{
 };
 use effigy_containers::{EffectiveContainerPolicy, EffectiveDnsRoute};
 use effigy_ui::steps::ContainerPhase;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -572,13 +572,16 @@ fn resolve_gateway_routes_recovering_ephemeral_collisions_with(
     mut refresh_rows: impl FnMut() -> Result<Vec<RunningComposeContainer>, RunnerError>,
 ) -> Result<CollisionResolution, RunnerError> {
     let mut avoid_ports = BTreeSet::new();
-    // Keep previously allocated ports across retries so a service fixed on an
-    // earlier attempt is not reverted when nerdctl evaluates dependencies, and
-    // persist them at stable paths so later ordinary applies do not recreate
-    // the recovered service back onto its ephemeral port.
-    let mut allocations = BTreeMap::new();
+    // Seed from the persisted record (still-ephemeral bindings only) so a
+    // second recovery never drops pins saved by an earlier one, keep them
+    // across retries so nerdctl does not revert a fixed service, and persist
+    // them at stable paths so later ordinary applies keep the recovered ports.
     let mut recovery_tx =
         effigy_containers::policy::ports::PortRecoveryTransaction::begin(repo_root, policy);
+    let mut allocations = recovery_tx.active_baseline()?;
+    for host_port in allocations.values() {
+        avoid_ports.insert(*host_port);
+    }
     for attempt in 0..=MAX_EPHEMERAL_PORT_REALLOCATION_ATTEMPTS {
         let routes = match resolve_gateway_routes_unchecked(repo_root, policy, &rows) {
             Ok(routes) => routes,
