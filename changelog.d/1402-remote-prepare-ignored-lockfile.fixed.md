@@ -1,0 +1,1 @@
+Remote task preparation passes `cargo fetch --locked` only when the manifest's `Cargo.lock` is part of the uploaded tree. A library crate with a gitignored local lockfile no longer fails remote prepare with exit 101 (`--locked` refusing to create the lock file); Cargo fetches without `--locked` instead.

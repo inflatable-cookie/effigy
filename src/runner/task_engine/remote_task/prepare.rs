@@ -43,18 +43,29 @@ pub(super) fn prepare_command_with_preamble(
     let mut steps = Vec::new();
     let target_dirs = command_target_dirs(checkout, cwd, command);
     let rust_manifests = detect_rust_manifests(checkout, cwd, command, &target_dirs)?;
+    let uploaded = if rust_manifests.is_empty() {
+        BTreeSet::new()
+    } else {
+        uploaded_paths(checkout)?
+    };
     for rel_manifest in rust_manifests {
+        // `--locked` makes cargo refuse to write a lockfile the machine does not
+        // hold, so it is passed only when the lockfile is part of the upload.
+        let locked = if lockfile_uploaded(checkout, &rel_manifest, &uploaded) {
+            " --locked"
+        } else {
+            ""
+        };
         let is_root_from_root =
             rel_manifest == "Cargo.toml" && relative_cwd(checkout, cwd)?.is_none();
         if is_root_from_root {
-            steps.push(
-                "if command -v cargo >/dev/null 2>&1; then CARGO_NET_GIT_FETCH_WITH_CLI=\"${CARGO_NET_GIT_FETCH_WITH_CLI:-true}\" cargo fetch --locked; fi"
-                    .to_owned(),
-            );
+            steps.push(format!(
+                "if command -v cargo >/dev/null 2>&1; then CARGO_NET_GIT_FETCH_WITH_CLI=\"${{CARGO_NET_GIT_FETCH_WITH_CLI:-true}}\" cargo fetch{locked}; fi"
+            ));
         } else {
             let quoted = shell_quote(&rel_manifest);
             steps.push(format!(
-                "if command -v cargo >/dev/null 2>&1; then CARGO_NET_GIT_FETCH_WITH_CLI=\"${{CARGO_NET_GIT_FETCH_WITH_CLI:-true}}\" cargo fetch --locked --manifest-path \"$BARGE_WORK_DIR\"/{quoted}; fi"
+                "if command -v cargo >/dev/null 2>&1; then CARGO_NET_GIT_FETCH_WITH_CLI=\"${{CARGO_NET_GIT_FETCH_WITH_CLI:-true}}\" cargo fetch{locked} --manifest-path \"$BARGE_WORK_DIR\"/{quoted}; fi"
             ));
         }
     }
@@ -220,6 +231,55 @@ fn js_lockfile_in(dir: &Path) -> Option<JsLockfile> {
     } else {
         None
     }
+}
+
+/// The checkout-relative paths the remote upload carries: Git's tracked files
+/// plus its untracked, non-ignored files. This is the closure
+/// `workspace_artifact_source::working_tree_source` ships, so a lockfile outside
+/// it never reaches the machine.
+fn uploaded_paths(checkout: &Path) -> Result<BTreeSet<PathBuf>, RunnerError> {
+    let output = effigy_core::git_exec::run_git_output(
+        Some(checkout),
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+        |error| {
+            RunnerError::task_invocation(format!(
+                "cannot list the files a remote task uploads: {error}"
+            ))
+        },
+        |detail| {
+            RunnerError::task_invocation(format!(
+                "cannot list the files a remote task uploads: {detail}"
+            ))
+        },
+    )?;
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|record| std::str::from_utf8(record).ok())
+        .filter(|record| !record.is_empty())
+        .map(PathBuf::from)
+        .collect())
+}
+
+/// Whether the `Cargo.lock` cargo reads for `rel_manifest` is uploaded: the
+/// nearest one at or above the manifest's directory, within the checkout.
+fn lockfile_uploaded(checkout: &Path, rel_manifest: &str, uploaded: &BTreeSet<PathBuf>) -> bool {
+    let Some(start) = checkout.join(rel_manifest).parent().map(Path::to_path_buf) else {
+        return false;
+    };
+    let Some(lock_dir) = find_ancestor_with_file(&start, checkout, "Cargo.lock") else {
+        return false;
+    };
+    lock_dir
+        .join("Cargo.lock")
+        .strip_prefix(checkout)
+        .is_ok_and(|relative| uploaded.contains(relative))
 }
 
 fn has_cargo_lock_in_ancestors(manifest: &Path, checkout: &Path) -> bool {
