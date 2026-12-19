@@ -5,6 +5,7 @@ mod pipeline;
 mod prepare_helpers;
 mod render_json;
 mod run;
+mod selection;
 #[cfg(test)]
 pub mod test_support;
 mod text;
@@ -15,10 +16,10 @@ pub use model::{
     ReleaseContext, ReleaseError, ReleaseGateRun, ReleaseStatus,
 };
 pub use pipeline::{
-    plan_release_pipeline, plan_release_pipeline_with_version, resolve_release_pipeline, GateStage,
-    IdentityKind, ReleaseArtifactPlan, ReleaseIdentityPlan, ReleasePipeline, ReleasePipelinePlan,
-    ReleaseRunSummary, ResolvedArtifact, ResolvedIdentity, ResolvedTarget, TargetKind,
-    RELEASE_STAGES,
+    plan_release_pipeline, plan_release_pipeline_scoped, plan_release_pipeline_with_version,
+    resolve_release_pipeline, GateStage, IdentityKind, ReleaseArtifactPlan, ReleaseChangelogPlan,
+    ReleaseIdentityPlan, ReleasePipeline, ReleasePipelinePlan, ReleaseRunSummary, ResolvedArtifact,
+    ResolvedIdentity, ResolvedTarget, TargetKind, RELEASE_STAGES,
 };
 use prepare_helpers::{apply_bump, unreleased_counts};
 pub use prepare_helpers::{
@@ -27,14 +28,14 @@ pub use prepare_helpers::{
     suggested_bump,
 };
 pub use run::{
-    abort_release, active_release_version_override, new_run_id, parse_release_task_output,
+    abort_release, active_release_candidate, new_run_id, parse_release_task_output,
     read_release_observation_for_root, read_release_record, read_release_task_output, release_home,
     release_input_value, release_owner, release_receipt_for_run, release_run_payload,
     render_release_abort_json, render_release_abort_text, render_release_receipt_json,
     render_release_receipt_text, render_release_run_json, run_release, run_release_with_observer,
-    settle_release, sha256_bytes, verify_artifact_digests, GitEffects, PreparedCommit,
-    RecordApproval, RecordArtifact, RecordArtifactFile, RecordCheckpoint, RecordDecision,
-    RecordDestination, RecordGate, RecordIdentity, RecordTarget, RecordTargetState,
+    settle_release, sha256_bytes, verify_artifact_digests, ActiveReleaseCandidate, GitEffects,
+    PreparedCommit, RecordApproval, RecordArtifact, RecordArtifactFile, RecordCheckpoint,
+    RecordDecision, RecordDestination, RecordGate, RecordIdentity, RecordTarget, RecordTargetState,
     RecordVerification, ReleaseAbortReport, ReleaseAction, ReleaseCheckpoint, ReleaseEffects,
     ReleaseReceipt, ReleaseRecord, ReleaseRunOutcome, ReleaseRunRequest, ReleaseRunStatus,
     ReleaseSession, ReleaseStage, ReleaseState, ReleaseTaskOutput, ReleaseTaskSubject, ReportsOnly,
@@ -42,6 +43,7 @@ pub use run::{
     RELEASE_OUTPUT_ENV, RELEASE_RECEIPT_SCHEMA, RELEASE_RECORD_SCHEMA, RELEASE_TASK_INPUT_SCHEMA,
     RELEASE_TASK_OUTPUT_SCHEMA,
 };
+pub use selection::same_identity_selection;
 
 pub use effigy_changelog::BumpKind;
 pub use git::{
@@ -390,20 +392,37 @@ pub fn resolve_sync_files_for_sources(
         return Ok(Vec::new());
     };
 
+    resolve_sync_entries(
+        root,
+        "release.sync-files",
+        &config.sync_files,
+        version_sources,
+    )
+}
+
+/// Resolve one declared `sync_files` list, for the release or one identity.
+/// `field` names the list in refusals, and `version_sources` are the version
+/// files its entries follow.
+pub(crate) fn resolve_sync_entries(
+    root: &Path,
+    field: &str,
+    entries: &[String],
+    version_sources: &[ResolvedVersionSource],
+) -> Result<Vec<ResolvedSyncFile>, ReleaseError> {
     let has_cargo_version_source = version_sources
         .iter()
         .any(|source| matches!(source.kind, VersionFileKind::CargoToml));
     let mut resolved = Vec::new();
     let mut seen = BTreeSet::new();
-    for configured in &config.sync_files {
+    for configured in entries {
         let trimmed = configured.trim();
-        let path = resolve_sync_file_path(root, trimmed)?;
+        let path = resolve_sync_file_path(root, field, trimmed)?;
         if !seen.insert(path.clone()) {
             continue;
         }
         match path.file_name().and_then(|name| name.to_str()) {
             Some("Cargo.lock") if has_cargo_version_source => {
-                require_cargo_workspace_root(&path)?;
+                require_cargo_workspace_root(&path, field)?;
                 resolved.push(ResolvedSyncFile {
                     path,
                     kind: SyncFileKind::CargoLock,
@@ -411,14 +430,13 @@ pub fn resolve_sync_files_for_sources(
             }
             Some("Cargo.lock") => {
                 return Err(ReleaseError::TaskInvocation(
-                    "release.sync-files `Cargo.lock` is only supported when the release version file is Cargo.toml".to_owned(),
+                    format!("{field} `Cargo.lock` is only supported when the release version file is Cargo.toml"),
                 ));
             }
             Some("package.json") if version_sources.iter().any(|source| source.path == path) => {
-                return Err(ReleaseError::TaskInvocation(
-                    "release.sync-files must not repeat the primary release version file"
-                        .to_owned(),
-                ));
+                return Err(ReleaseError::TaskInvocation(format!(
+                    "{field} must not repeat the primary release version file"
+                )));
             }
             Some("package.json") => {
                 let source = ResolvedVersionSource {
@@ -441,13 +459,13 @@ pub fn resolve_sync_files_for_sources(
             }
             Some(other) => {
                 return Err(ReleaseError::TaskInvocation(format!(
-                    "unsupported release.sync-files entry `{other}`; supported entries are `Cargo.lock`, `package.json`, and `package-lock.json`"
+                    "unsupported {field} entry `{other}`; supported entries are `Cargo.lock`, `package.json`, and `package-lock.json`"
                 )));
             }
             None => {
-                return Err(ReleaseError::TaskInvocation(
-                    "release.sync-files entries must resolve to a file path".to_owned(),
-                ));
+                return Err(ReleaseError::TaskInvocation(format!(
+                    "{field} entries must resolve to a file path"
+                )));
             }
         }
     }
@@ -462,11 +480,15 @@ pub fn resolve_sync_files_for_sources(
 /// refused, so the prepare stage can only rewrite files the release root owns.
 /// A nested entry stays allowed: contract 054 §4.1 syncs the lockfile of a
 /// workspace-excluded Cargo consumer, which sits below the root on purpose.
-fn resolve_sync_file_path(root: &Path, configured: &str) -> Result<PathBuf, ReleaseError> {
+fn resolve_sync_file_path(
+    root: &Path,
+    field: &str,
+    configured: &str,
+) -> Result<PathBuf, ReleaseError> {
     let raw = Path::new(configured);
     if raw.is_absolute() {
         return Err(ReleaseError::TaskInvocation(format!(
-            "release.sync-files entry `{configured}` must be relative to the release root, not an absolute path"
+            "{field} entry `{configured}` must be relative to the release root, not an absolute path"
         )));
     }
     let mut relative = PathBuf::new();
@@ -476,23 +498,23 @@ fn resolve_sync_file_path(root: &Path, configured: &str) -> Result<PathBuf, Rele
             Component::CurDir => {}
             Component::ParentDir => {
                 return Err(ReleaseError::TaskInvocation(format!(
-                    "release.sync-files entry `{configured}` must not contain `..`; a sync file stays inside the release root"
+                    "{field} entry `{configured}` must not contain `..`; a sync file stays inside the release root"
                 )));
             }
             Component::RootDir | Component::Prefix(_) => {
                 return Err(ReleaseError::TaskInvocation(format!(
-                    "release.sync-files entry `{configured}` must be relative to the release root"
+                    "{field} entry `{configured}` must be relative to the release root"
                 )));
             }
         }
     }
     if relative.as_os_str().is_empty() {
-        return Err(ReleaseError::TaskInvocation(
-            "release.sync-files entries must name a file".to_owned(),
-        ));
+        return Err(ReleaseError::TaskInvocation(format!(
+            "{field} entries must name a file"
+        )));
     }
     let path = root.join(&relative);
-    ensure_sync_path_inside_root(root, &path, configured)?;
+    ensure_sync_path_inside_root(root, &path, field, configured)?;
     Ok(path)
 }
 
@@ -504,11 +526,12 @@ fn resolve_sync_file_path(root: &Path, configured: &str) -> Result<PathBuf, Rele
 fn ensure_sync_path_inside_root(
     root: &Path,
     path: &Path,
+    field: &str,
     configured: &str,
 ) -> Result<(), ReleaseError> {
     let canonical_root = std::fs::canonicalize(root).map_err(|error| {
         ReleaseError::TaskInvocation(format!(
-            "failed to resolve the release root {} for release.sync-files: {error}",
+            "failed to resolve the release root {} for {field}: {error}",
             root.display()
         ))
     })?;
@@ -520,7 +543,7 @@ fn ensure_sync_path_inside_root(
                     return Ok(());
                 }
                 return Err(ReleaseError::TaskInvocation(format!(
-                    "release.sync-files entry `{configured}` resolves to {} outside the release root {}",
+                    "{field} entry `{configured}` resolves to {} outside the release root {}",
                     resolved.display(),
                     canonical_root.display()
                 )));
@@ -529,7 +552,7 @@ fn ensure_sync_path_inside_root(
                 Some(parent) if parent != probe => probe = parent.to_path_buf(),
                 _ => {
                     return Err(ReleaseError::TaskInvocation(format!(
-                        "release.sync-files entry `{configured}` could not be resolved inside the release root"
+                        "{field} entry `{configured}` could not be resolved inside the release root"
                     )));
                 }
             },
@@ -543,16 +566,16 @@ fn ensure_sync_path_inside_root(
 /// A lockfile under a plain member directory belongs to the enclosing
 /// workspace, so syncing it would rewrite a lockfile the release did not
 /// declare. Requiring a sibling `Cargo.toml` states that ownership up front.
-fn require_cargo_workspace_root(lockfile: &Path) -> Result<(), ReleaseError> {
+fn require_cargo_workspace_root(lockfile: &Path, field: &str) -> Result<(), ReleaseError> {
     let Some(directory) = lockfile.parent() else {
         return Err(ReleaseError::TaskInvocation(format!(
-            "release.sync-files entry `{}` must name a Cargo.lock file inside the release root",
+            "{field} entry `{}` must name a Cargo.lock file inside the release root",
             lockfile.display()
         )));
     };
     if !directory.join("Cargo.toml").is_file() {
         return Err(ReleaseError::TaskInvocation(format!(
-            "release.sync-files entry `{}` has no Cargo.toml beside it; declare the Cargo.lock of a workspace rooted at its own directory"
+            "{field} entry `{}` has no Cargo.toml beside it; declare the Cargo.lock of a workspace rooted at its own directory"
 ,
             lockfile.display()
         )));

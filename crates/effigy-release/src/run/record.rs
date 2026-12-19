@@ -279,6 +279,10 @@ pub struct ReleaseRecord {
     /// so a resumed Run re-derives the candidate versions it froze at validate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_override: Option<String>,
+    /// The `--identity` selection the Run releases; empty means every identity.
+    /// Every continuation plans with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_identities: Vec<String>,
     /// The archived release that authorized this source and branch. Cleared
     /// when the patch completes validation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,6 +317,7 @@ impl ReleaseRecord {
             candidate_commit: None,
             identities: Vec::new(),
             version_override: None,
+            selected_identities: Vec::new(),
             pending_recovery_from: None,
             artifacts: Vec::new(),
             gates: Vec::new(),

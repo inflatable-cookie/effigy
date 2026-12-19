@@ -113,11 +113,7 @@ pub fn render_release_status_text(status: &ReleaseStatus) -> String {
             ),
             None => "  Version source: none".to_owned(),
         },
-        if status.plan.changelog_in_use {
-            format!("  Changelog: {}", status.changelog_path.display())
-        } else {
-            "  Changelog: not used (no `semver` identity)".to_owned()
-        },
+        changelog_line(&status.plan),
         format!(
             "  Changelog valid: {}",
             if !status.plan.changelog_in_use {
@@ -216,7 +212,32 @@ pub fn render_release_status_text(status: &ReleaseStatus) -> String {
     lines.join("\n")
 }
 
+fn changelog_line(plan: &ReleasePipelinePlan) -> String {
+    match plan.changelogs.as_slice() {
+        [] => "  Changelog: not used (no `semver` identity)".to_owned(),
+        [changelog] => format!("  Changelog: {}", changelog.path.display()),
+        changelogs => format!(
+            "  Changelogs: {}",
+            changelogs
+                .iter()
+                .map(|changelog| format!(
+                    "{} ({})",
+                    changelog.path.display(),
+                    changelog.identities.join(", ")
+                ))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    }
+}
+
 fn append_pipeline_lines(lines: &mut Vec<String>, plan: &ReleasePipelinePlan) {
+    if !plan.selected_identities.is_empty() {
+        lines.push(format!(
+            "  Selected identities: {}",
+            plan.selected_identities.join(", ")
+        ));
+    }
     lines.push(format!(
         "  Config shape: {}",
         if plan.single_identity_shorthand {
@@ -360,11 +381,7 @@ pub fn render_release_pipeline_plan_text(plan: &ReleasePipelinePlan) -> String {
         "  Mode: plan-only (non-destructive; no Run starts, no file is written)".to_owned(),
         "  Stages: validate -> pre-gates -> prepare -> certify -> publish -> verify -> closeout"
             .to_owned(),
-        if plan.changelog_in_use {
-            format!("  Changelog: {}", plan.changelog_path.display())
-        } else {
-            "  Changelog: not used (no `semver` identity)".to_owned()
-        },
+        changelog_line(plan),
         format!(
             "  Changelog valid: {}",
             if !plan.changelog_in_use {

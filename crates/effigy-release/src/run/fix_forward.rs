@@ -17,7 +17,7 @@ use super::{
     ReleaseRunStatus, ReleaseSession, ReleaseStage, ReleaseTaskSubject,
 };
 use crate::pipeline::{
-    plan_release_pipeline_with_version, IdentityKind, ReleasePipelinePlan, TargetKind,
+    plan_release_pipeline_scoped, IdentityKind, ReleasePipelinePlan, TargetKind,
 };
 use crate::ReleaseError;
 
@@ -25,7 +25,17 @@ fn refused(reason: impl std::fmt::Display) -> ReleaseError {
     ReleaseError::TaskInvocation(format!("release recovery refused: {reason}"))
 }
 
-fn plan(request: &ReleaseRunRequest) -> Result<ReleasePipelinePlan, ReleaseError> {
+fn plan(
+    request: &ReleaseRunRequest,
+    record: &ReleaseRecord,
+) -> Result<ReleasePipelinePlan, ReleaseError> {
+    if !request.identities.is_empty()
+        && !crate::same_identity_selection(&request.identities, &record.selected_identities)
+    {
+        return Err(refused(
+            "`--identity` must match the failed release's selection; omit it to reuse that selection",
+        ));
+    }
     let version = request
         .version_override
         .as_ref()
@@ -43,7 +53,11 @@ fn plan(request: &ReleaseRunRequest) -> Result<ReleasePipelinePlan, ReleaseError
             "`--after-failed` requires `--to` at or before certify",
         ));
     }
-    let plan = plan_release_pipeline_with_version(&request.repo_root, Some(version))?;
+    let plan = plan_release_pipeline_scoped(
+        &request.repo_root,
+        Some(version),
+        &record.selected_identities,
+    )?;
     if !plan.ready {
         return Err(refused(plan.blockers.join("; ")));
     }
@@ -113,7 +127,7 @@ pub(super) fn preserve(
             "a clean descendant of the tagged candidate on the original release branch is required",
         ));
     }
-    let plan = plan(request)?;
+    let plan = plan(request, record)?;
     let [identity] = record.identities.as_slice() else {
         return Err(refused("one tagged semver identity is required"));
     };

@@ -497,8 +497,10 @@ At `release.identities.<name>`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
+| `changelog` | string | For `kind = "semver"`: this identity's own changelog. Its fragments live in `changelog.d/` beside it. Absent means `release.changelog`. |
 | `follows` | string | Bump together with this identity instead of independently. |
 | `kind` | `"semver"` or `"digest"` or `"source"` or `"task"` |  |
+| `sync_files` | list of string | For `kind = "semver"`: the files that carry this identity's version. Absent or empty means `release.sync_files`. Also accepts `sync-files`. |
 | `tag_format` | string | Also accepts `tag-format`. |
 | `task` | string | For `kind = "task"`: the task that prints this identity. |
 | `version_file` | string | Also accepts `version-file`. |

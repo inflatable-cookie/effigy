@@ -152,6 +152,37 @@ check = "release:check:npm"    # idempotency probe; see §7
 verify = "release:verify:npm"
 ```
 
+### 4.2.1 Release trains (i-5c62deeb)
+
+Identities that ship on their own schedules each declare a `changelog` and,
+where they need one, `sync_files`:
+
+```toml
+[release.identities.rust]
+version_file = "rust/Cargo.toml"
+changelog = "rust/CHANGELOG.md"
+sync_files = ["rust/Cargo.lock"]
+tag_format = "rust-v{version}"
+```
+
+Both belong to `semver` identities and default to the release-level values.
+An identity's fragments live in `changelog.d/` beside its changelog, so two
+different changelogs may not share a directory. Each changelog drives its own
+identities' bumps and is promoted and folded on its own.
+
+`--identity <name>`, repeatable on `release status`, `release --plan` and
+`release run`, scopes the release to those identities: versions, changelogs,
+fragments, sync files, tags and task inputs. Omitting it releases them all.
+
+- A selection that takes one side of a `follows` link, a shared changelog or a
+  shared sync file is refused, because it would rewrite something an unselected
+  identity owns.
+- An artifact or target named after an identity belongs to it and is skipped
+  when it isn't selected. Every other artifact, target and gate serves any
+  selection. Approval checkpoints don't change with the selection.
+- The Run records its selection. Every continuation plans with it, and a
+  different one is refused while the Run is unfinished.
+
 ### 4.3 No version bump: a digest or source-only release (for example Contact Patch or Paseo Queue)
 
 ```toml
@@ -188,7 +219,7 @@ GLIBC and Homebrew checks) become Effigy repo tasks, wired as gates or as
 | Command | Does |
 | --- | --- |
 | `effigy release status [--json]` | Shows the next versions, the active or last Run, its stage and what it's waiting on. |
-| `effigy release --plan` | The whole pipeline with no mutation: versions, files, gates, artifacts, targets. Replaces `simulate`. |
+| `effigy release --plan` | The whole pipeline with no mutation: versions, files, gates, artifacts, targets. Replaces `simulate`. `status`, `--plan` and `run` take `--identity <name>` (§4.2.1). |
 | `effigy release run [--to <stage>]` | Starts a Run, or continues the active one, up to `--to` (default `closeout`). Replaces `prepare` plus `execute`. |
 | `effigy release resume <run>` | Continues an interrupted Run from its last checkpoint. |
 | `effigy release settle <run>` | Settles the recorded invocation without advancing stages. |
@@ -352,9 +383,9 @@ surface and the choices §4 left open; §12 records the Run.
   directory name, and synthesises the shorthand's one `tag` target and no
   artifacts.
 - **`follows` binds the follower to its leader's version number.** §4.2 says
-  "bump together with core; omit for independent bumps", and one changelog
-  feeds every identity, so the follower is released at the leader's next
-  version under its own `tag_format`, not merely with the same bump kind. A
+  "bump together with core; omit for independent bumps", and a follow group
+  reads one changelog (a follower with a different one is refused), so the
+  follower is released at the leader's next version under its own `tag_format`, not merely with the same bump kind. A
   follower whose leader's version is not greater than its own current version
   is a blocker. Chains are allowed; cycles and self-references are refused.
 - **A named `semver` identity declares its own `version_file`.** The shorthand's
@@ -363,10 +394,10 @@ surface and the choices §4 left open; §12 records the Run.
   shared default tag would collide.
 - **A gate that declares `task` runs as `effigy <task>`.** One runner executes
   both gate forms, and the plan reports the task name alongside the command.
-- **`sync_files` stays release-level.** §4.2 gives identities their own version
-  source but no per-identity lockfile, so the configured sync files belong to
-  the release, which also means a release with no `semver` identity refuses
-  `sync_files`.
+- **`sync_files` defaults to the release level.** An identity's own list (§4.2.1)
+  replaces it and may not name a release version file. A file two identities
+  declare is written only when both resolve the same next version. A release
+  with no `semver` identity refuses `sync_files`.
 - **A sync file may be nested, but only the declared file is written.** A
   `Cargo.lock` entry may name a workspace-excluded consumer's lockfile below
   the release root. `prepare` runs `cargo update -p <package>` for each release
@@ -531,12 +562,11 @@ runnable row for them: no `effigy` command emits them. `effigy-release`'s tests
 validate the documents a real Run writes and reads against those shipped
 documents, so the protocol and its schema cannot drift apart silently.
 
-**One changelog and one lockfile version.** One changelog feeds every identity,
-so `prepare` promotes `[Unreleased]` into the first `semver` identity's next
-version. `sync_files` stay release-level (§11), so a release whose `semver`
-identities resolve to different next versions refuses `prepare` when it
-declares sync files: a lockfile carries one version. `follows` is the way to
-keep them equal.
+**One version per changelog and per sync file.** `prepare` promotes each
+changelog's `[Unreleased]` into the next version of the first identity it
+feeds. Identities that declare the same sync file (§11) must resolve the same
+next version or `prepare` refuses: a lockfile carries one version. `follows`
+keeps them equal.
 
 **The prepared-state library is now unreachable.** `effigy-release` still
 exports `release prepare`'s prepared-state mechanics (`build_release_prepare_plan`,

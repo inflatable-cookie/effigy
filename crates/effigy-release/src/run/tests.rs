@@ -592,6 +592,7 @@ fn request(
         action,
         to,
         version_override: None,
+        identities: Vec::new(),
     }
 }
 
@@ -1030,6 +1031,7 @@ fn resume_with_a_version_override_continues_after_prepare() {
         action: ReleaseAction::Run,
         to: Some(ReleaseStage::Prepare),
         version_override: Some(version),
+        identities: Vec::new(),
     };
     effects.bind_invocation(&started.action, started.to);
     let stopped = run_release(&started, &mut effects).expect("release invocation");
@@ -4037,3 +4039,4 @@ mod settlement_tests {
 mod abort;
 mod changelog_fragments;
 mod fix_forward;
+mod identity_selection;

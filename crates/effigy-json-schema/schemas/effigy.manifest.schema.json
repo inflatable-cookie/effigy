@@ -1808,12 +1808,33 @@
     "ManifestReleaseIdentityConfig": {
       "additionalProperties": false,
       "properties": {
+        "changelog": {
+          "description": "For `kind = \"semver\"`: this identity's own changelog. Its fragments live\nin `changelog.d/` beside it. Absent means `release.changelog`.",
+          "type": "string"
+        },
         "follows": {
           "description": "Bump together with this identity instead of independently.",
           "type": "string"
         },
         "kind": {
           "$ref": "#/$defs/ManifestReleaseIdentityKind"
+        },
+        "sync-files": {
+          "default": [],
+          "description": "For `kind = \"semver\"`: the files that carry this identity's version.\nAbsent or empty means `release.sync_files`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-effigy-alias-of": "sync_files"
+        },
+        "sync_files": {
+          "default": [],
+          "description": "For `kind = \"semver\"`: the files that carry this identity's version.\nAbsent or empty means `release.sync_files`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "tag-format": {
           "type": "string",

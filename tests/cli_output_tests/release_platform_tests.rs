@@ -2022,3 +2022,96 @@ fn release_status_still_reports_without_an_absolute_home() {
     assert!(succeeded, "{parsed}");
     assert_eq!(parsed["result"]["schema"], "effigy.release.status.v1");
 }
+
+/// Two trains, each with its own changelog: `--identity` through the real CLI.
+fn trains_workspace() -> PathBuf {
+    let root = temp_workspace("release-platform-trains");
+    let write = |relative: &str, contents: &str| {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().expect("parent")).expect("create fixture directory");
+        fs::write(path, contents).expect("write fixture file");
+    };
+    write(
+        "effigy.toml",
+        "[release.identities.rust]\nversion_file = \"rust/VERSION\"\nchangelog = \"rust/CHANGELOG.md\"\ntag_format = \"rust-v{version}\"\n\n[release.identities.ts]\nversion_file = \"ts/VERSION\"\nchangelog = \"ts/CHANGELOG.md\"\ntag_format = \"ts-v{version}\"\n\n[release.targets.tags]\nkind = \"tag\"\n",
+    );
+    write(".gitignore", ".effigy/\n");
+    for train in ["rust", "ts"] {
+        write(&format!("{train}/VERSION"), "1.0.0\n");
+        write(
+            &format!("{train}/CHANGELOG.md"),
+            "# Changelog\n\n## [Unreleased]\n\n### Added\n- A thing.\n\n## [1.0.0] - 2026-10-01\n\n### Fixed\n- A previous release.\n",
+        );
+    }
+    init_git_repo(&root);
+    git_commit_all(&root, "trains");
+    attach_bare_remote(&root);
+    root
+}
+
+fn release_result(root: &Path, args: &[&str]) -> Value {
+    let output = run_json_cli_command(root, args);
+    let parsed = parse_stdout_json(&output);
+    assert!(output.status.success(), "{args:?} failed: {parsed}");
+    parsed["result"].clone()
+}
+
+fn release_refusal(root: &Path, args: &[&str]) -> String {
+    let output = run_json_cli_command(root, args);
+    let parsed = parse_stdout_json(&output);
+    assert!(!output.status.success(), "{args:?} succeeded: {parsed}");
+    parsed["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn identity_names(payload: &Value) -> Vec<&str> {
+    payload["identities"]
+        .as_array()
+        .expect("identities")
+        .iter()
+        .map(|identity| identity["name"].as_str().expect("identity name"))
+        .collect()
+}
+
+#[test]
+fn cli_release_identity_selection_scopes_plan_status_and_run() {
+    let root = trains_workspace();
+
+    let all = release_result(&root, &["release", "--plan"]);
+    assert_eq!(identity_names(&all), ["rust", "ts"]);
+    assert_eq!(all["changelogs"].as_array().expect("changelogs").len(), 2);
+    assert_eq!(all.get("selected_identities"), None);
+
+    let ts = release_result(&root, &["release", "--plan", "--identity", "ts"]);
+    assert_eq!(identity_names(&ts), ["ts"]);
+    assert_eq!(ts["selected_identities"], serde_json::json!(["ts"]));
+    assert!(ts["changelog"]["path"]
+        .as_str()
+        .expect("changelog path")
+        .ends_with("ts/CHANGELOG.md"));
+    assert_eq!(ts.get("changelogs"), None);
+
+    let unknown = release_refusal(&root, &["release", "status", "--identity", "go"]);
+    assert!(unknown.contains("rust, ts"), "{unknown}");
+
+    release_result(
+        &root,
+        &["release", "run", "--identity", "ts", "--to", "validate"],
+    );
+    // Without the flag, status and the Run keep the recorded selection.
+    let status = release_result(&root, &["release", "status"]);
+    assert_eq!(identity_names(&status), ["ts"]);
+    let id = status["run"]["id"].as_str().expect("run id").to_owned();
+    let refused = release_refusal(&root, &["release", "run", "--identity", "rust"]);
+    assert!(refused.contains("not `--identity rust`"), "{refused}");
+
+    release_result(&root, &["release", "resume", &id]);
+
+    assert_eq!(git_stdout(&root, &["tag", "--list"]), "ts-v1.1.0");
+    assert_eq!(
+        fs::read_to_string(root.join("rust/VERSION")).expect("rust version"),
+        "1.0.0\n"
+    );
+}

@@ -59,6 +59,37 @@ struct ChangelogPayload {
     diagnostics: Vec<String>,
 }
 
+/// One changelog of a release that reads more than one.
+#[derive(Serialize)]
+struct IdentityChangelogPayload {
+    path: String,
+    identities: Vec<String>,
+    valid: bool,
+    diagnostics: Vec<String>,
+    unreleased: UnreleasedPayload,
+}
+
+/// Empty when one changelog feeds the release: `changelog` already says it all.
+fn identity_changelogs(plan: &ReleasePipelinePlan) -> Vec<IdentityChangelogPayload> {
+    if plan.changelogs.len() < 2 {
+        return Vec::new();
+    }
+    plan.changelogs
+        .iter()
+        .map(|group| IdentityChangelogPayload {
+            path: group.path.display().to_string(),
+            identities: group.identities.clone(),
+            valid: group.valid,
+            diagnostics: group.diagnostics.clone(),
+            unreleased: UnreleasedPayload {
+                empty: group.unreleased_empty,
+                entry_count: group.unreleased_counts.values().copied().sum::<usize>(),
+                counts: group.unreleased_counts.clone(),
+            },
+        })
+        .collect()
+}
+
 #[derive(Serialize)]
 struct UnreleasedPayload {
     empty: bool,
@@ -118,6 +149,10 @@ struct ReleaseStatusPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     version_source: Option<VersionSourcePayload>,
     changelog: ChangelogPayload,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    changelogs: Vec<IdentityChangelogPayload>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    selected_identities: Vec<String>,
     unreleased: UnreleasedPayload,
     suggested_bump: String,
     next_version: Option<String>,
@@ -153,6 +188,8 @@ impl From<&ReleaseStatus> for ReleaseStatusPayload {
                 diagnostic_count: status.changelog_diagnostics.len(),
                 diagnostics: status.changelog_diagnostics.clone(),
             },
+            changelogs: identity_changelogs(&status.plan),
+            selected_identities: status.plan.selected_identities.clone(),
             unreleased: UnreleasedPayload {
                 empty: status.unreleased_empty,
                 entry_count: status.unreleased_counts.values().copied().sum::<usize>(),
@@ -285,6 +322,10 @@ struct ReleasePipelinePlanPayload {
     repo_root: String,
     config_shape: &'static str,
     changelog: ChangelogPayload,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    changelogs: Vec<IdentityChangelogPayload>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    selected_identities: Vec<String>,
     unreleased: UnreleasedPayload,
     identities: Vec<ReleaseIdentityPayload>,
     files: Vec<String>,
@@ -317,6 +358,8 @@ impl From<&ReleasePipelinePlan> for ReleasePipelinePlanPayload {
                 diagnostic_count: plan.changelog_diagnostics.len(),
                 diagnostics: plan.changelog_diagnostics.clone(),
             },
+            changelogs: identity_changelogs(plan),
+            selected_identities: plan.selected_identities.clone(),
             unreleased: UnreleasedPayload {
                 empty: plan.unreleased_empty,
                 entry_count: plan.unreleased_counts.values().copied().sum::<usize>(),
