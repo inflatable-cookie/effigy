@@ -182,6 +182,7 @@ fn remote_task_prepare_detects_nested_js_and_rust_targets_from_the_local_command
     let dir = tempfile::tempdir().expect("checkout");
     let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
     let root = root_dir.as_path();
+    git_fixture(root, &["init", "-q"]);
     let sub = root.join("sub");
     std::fs::create_dir_all(&sub).expect("nested target");
     std::fs::write(sub.join("bun.lock"), "").expect("bun.lock");
@@ -329,6 +330,7 @@ fn single_command_task_with_nested_cargo_and_template_env_preserves_local_remote
     let dir = tempfile::tempdir().expect("checkout");
     let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
     let root = root_dir.as_path();
+    git_fixture(root, &["init", "-q"]);
     let sub = root.join("sub");
     std::fs::create_dir_all(&sub).expect("nested cargo dir");
     std::fs::write(sub.join("Cargo.toml"), "[package]\nname = \"sub\"\n").expect("Cargo.toml");
@@ -630,6 +632,7 @@ fn remote_task_prepare_receives_explicit_path_and_deferred_project_env() {
     let dir = tempfile::tempdir().expect("checkout");
     let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
     let root = root_dir.as_path();
+    git_fixture(root, &["init", "-q"]);
     std::fs::write(root.join("pnpm-lock.yaml"), "").expect("pnpm lock");
     std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").expect("Cargo.toml");
     std::fs::write(root.join("Cargo.lock"), "").expect("Cargo.lock");
@@ -722,6 +725,7 @@ fn remote_task_expands_places_for_explicit_env_in_command_and_prepare_after_wake
     let dir = tempfile::tempdir().expect("checkout");
     let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
     let root = root_dir.as_path();
+    git_fixture(root, &["init", "-q"]);
     std::fs::write(root.join("pnpm-lock.yaml"), "").expect("pnpm lock");
     std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").expect("Cargo.toml");
     std::fs::write(root.join("Cargo.lock"), "").expect("Cargo.lock");
@@ -1036,6 +1040,8 @@ fn remote_task_prepare_detects_js_and_rust_lockfiles() {
     let dir = tempfile::tempdir().expect("checkout");
     let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
     let root = root_dir.as_path();
+    // Remote prepare reads the uploaded file set from Git, so the checkout is a repo.
+    git_fixture(root, &["init", "-q"]);
     assert_eq!(
         prepare_command(root, root, "printf ok").expect("no lockfiles"),
         None
@@ -1127,6 +1133,57 @@ fn remote_task_prepare_detects_js_and_rust_lockfiles() {
     assert!(web_only[2].contains("bun install --frozen-lockfile"));
     assert!(web_only[2].contains("\"$BARGE_WORK_DIR\"/'web'"));
     assert!(!web_only[2].contains("cargo fetch"));
+}
+
+#[test]
+fn remote_task_prepare_passes_locked_for_a_tracked_cargo_lock() {
+    let dir = tempfile::tempdir().expect("checkout");
+    let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+    let root = root_dir.as_path();
+    git_fixture(root, &["init", "-q"]);
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").expect("manifest");
+    std::fs::write(root.join("Cargo.lock"), "").expect("lock");
+    git_fixture(root, &["add", "."]);
+    git_fixture(root, &["commit", "-q", "-m", "app"]);
+
+    let prep = prepare_command(root, root, "cargo test")
+        .expect("tracked lock prep")
+        .expect("some");
+    assert!(prep[2].contains("cargo fetch --locked"), "{}", prep[2]);
+}
+
+#[test]
+fn remote_task_prepare_omits_locked_for_a_gitignored_cargo_lock() {
+    // A library crate's lockfile is ignored, so the upload never carries it and
+    // `--locked` would make the remote fetch fail on the missing file.
+    let dir = tempfile::tempdir().expect("checkout");
+    let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+    let root = root_dir.as_path();
+    git_fixture(root, &["init", "-q"]);
+    std::fs::write(root.join(".gitignore"), "Cargo.lock\n").expect("gitignore");
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"lib\"\n").expect("manifest");
+    std::fs::write(root.join("Cargo.lock"), "").expect("lock");
+
+    let prep = prepare_command(root, root, "cargo test")
+        .expect("ignored lock prep")
+        .expect("some");
+    assert!(prep[2].contains("cargo fetch"), "{}", prep[2]);
+    assert!(!prep[2].contains("--locked"), "{}", prep[2]);
+}
+
+#[test]
+fn remote_task_prepare_has_no_cargo_fetch_without_a_cargo_lock() {
+    let dir = tempfile::tempdir().expect("checkout");
+    let root_dir = dir.path().canonicalize().expect("canonicalize checkout");
+    let root = root_dir.as_path();
+    git_fixture(root, &["init", "-q"]);
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"app\"\n").expect("manifest");
+
+    assert_eq!(
+        prepare_command(root, root, "cargo test").expect("no lock prep"),
+        None,
+        "no Cargo.lock means no fetch step and no --locked"
+    );
 }
 
 #[test]
