@@ -554,7 +554,16 @@ fn resolve_gateway_routes_unchecked(
 }
 
 enum CollisionResolution {
-    Routes(Vec<RegisteredGatewayRoute>),
+    Routes(
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "inspected by unit tests; bring-up only checks whether a service was recreated"
+            )
+        )]
+        Vec<RegisteredGatewayRoute>,
+    ),
     ExplicitDeferred,
     UnpublishedDeferred,
 }

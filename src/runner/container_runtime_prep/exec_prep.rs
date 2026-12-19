@@ -97,6 +97,7 @@ pub(super) enum ExecPrepGatewayPorts {
     RepairEphemeral,
 }
 
+#[cfg(test)]
 pub(in crate::runner) fn prepare_container_exec_runtime_with(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
