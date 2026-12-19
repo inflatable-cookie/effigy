@@ -51,6 +51,15 @@ jobs:
           cargo clippy -p effigy -p effigy-containers -p effigy-kernel --all-targets --features effigy-kernel/fault-injection -- -D warnings
           cargo clippy -p effigy-kernel --features fault-injection --bin kernel-custody-fixture -- -D warnings
 
+      # Parity with local `lint:feedback:inventory`: the script sets
+      # CLIPPY_CONF_DIR to config/feedback-lint for its own warn-only Clippy
+      # sweep, so the disallowed-methods gate stays off the -D warnings runs
+      # above (the reviewed spinner sink is exempt there, not here).
+      - name: Feedback inventory
+        env:
+          CLIPPY_CONF_DIR: ${{ github.workspace }}/config/feedback-lint
+        run: python3 scripts/check-feedback-inventory.py
+
       - name: Prove real Cargo partitioner
         env:
           TMPDIR: ${{ runner.temp }}
