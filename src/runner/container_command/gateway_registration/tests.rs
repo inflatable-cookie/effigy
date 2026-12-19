@@ -3552,3 +3552,29 @@ fn two_separate_ephemeral_port_recoveries_preserve_earlier_pins_and_drop_stale_o
         drop(busy_silo);
     });
 }
+
+#[test]
+fn bringup_port_repair_budget_respects_health_timeout_and_tighter_deadline() {
+    let mut policy = test_policy();
+    policy.health_timeout_secs = 4;
+
+    // Even with no deadline or a far-future apply deadline, the budget is
+    // capped by the declared health timeout.
+    assert_eq!(
+        bringup_port_repair_budget(&policy, None, None).expect("health cap with no deadline"),
+        Duration::from_secs(4)
+    );
+    let far = Instant::now() + Duration::from_secs(120);
+    assert!(
+        bringup_port_repair_budget(&policy, None, Some(far)).expect("health cap with far deadline")
+            <= Duration::from_secs(4)
+    );
+
+    // A tighter caller deadline wins over a larger health timeout.
+    policy.health_timeout_secs = 60;
+    let tight = Instant::now() + Duration::from_secs(2);
+    assert!(
+        bringup_port_repair_budget(&policy, None, Some(tight)).expect("tight deadline wins")
+            <= Duration::from_secs(2)
+    );
+}

@@ -232,12 +232,16 @@ pub(super) fn prepare_container_exec_runtime_for_activation(
                             .as_ref()
                             .map(crate::runner::container_command::secret_env::compose_env)
                             .unwrap_or_default();
+                        let port_repair_deadline = deadline.min(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_secs(policy.health_timeout_secs.max(1)),
+                        );
                         crate::runner::container_command::gateway_registration::repair_ephemeral_gateway_port_collisions_for_bringup(
                             repo_root,
                             policy,
                             &env,
                             None,
-                            Some(deadline),
+                            Some(port_repair_deadline),
                             &mut RetainedComposeOwner::new(run, effect),
                             &mut || crate::runner::environment::ensure_mount_repair_unheld(policy),
                         )

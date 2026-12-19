@@ -325,6 +325,7 @@ fn build_ephemeral_port_recreate_request(
 }
 
 fn bringup_port_repair_budget(
+    policy: &EffectiveContainerPolicy,
     stop_requested: Option<&AtomicBool>,
     deadline: Option<Instant>,
 ) -> Result<Duration, RunnerError> {
@@ -333,6 +334,8 @@ fn bringup_port_repair_budget(
             "ephemeral gateway port repair interrupted by stop request",
         ));
     }
+    let health_cap = Duration::from_secs(policy.health_timeout_secs.max(1))
+        .min(GATEWAY_SERVICE_PORT_READY_TIMEOUT);
     match deadline {
         Some(deadline) => {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -341,9 +344,9 @@ fn bringup_port_repair_budget(
                     "ephemeral gateway port repair exceeded the bring-up deadline",
                 ));
             }
-            Ok(remaining.min(GATEWAY_SERVICE_PORT_READY_TIMEOUT))
+            Ok(remaining.min(health_cap))
         }
-        None => Ok(GATEWAY_SERVICE_PORT_READY_TIMEOUT),
+        None => Ok(health_cap),
     }
 }
 
@@ -353,9 +356,15 @@ fn snapshot_gateway_service_rows(
     stop_requested: Option<&AtomicBool>,
     deadline: Option<Instant>,
 ) -> Result<Option<Vec<RunningComposeContainer>>, RunnerError> {
-    let timeout = bringup_port_repair_budget(stop_requested, deadline)?;
+    let timeout = bringup_port_repair_budget(policy, stop_requested, deadline)?;
     let read_deadline = Instant::now() + timeout;
-    let rows = match list_running_rows_with_colima_repair(repo_root, policy, Some(read_deadline)) {
+    // Query inventory directly with the bounded deadline so a hung runtime is
+    // not followed by an extra Colima reachability probe.
+    let rows = match list_running_compose_containers_for_policy_with_deadline(
+        repo_root,
+        policy,
+        Some(read_deadline),
+    ) {
         Ok(rows) => rows,
         Err(_) => return Ok(None),
     };
@@ -427,11 +436,13 @@ pub(in crate::runner) fn repair_ephemeral_gateway_port_collisions_for_bringup(
             .map_err(|error| RunnerError::task_invocation(error.to_string()))
         },
         || {
+            let timeout = bringup_port_repair_budget(policy, stop_requested, deadline)?;
             wait_for_gateway_service_ports_ready_bounded(
                 repo_root,
                 policy,
-                deadline,
+                timeout,
                 stop_requested,
+                ColimaProbeOnError::Skip,
                 &mut |_| {},
             )
         },
@@ -450,7 +461,7 @@ fn repair_ephemeral_gateway_port_collisions_for_bringup_with(
     mut refresh_rows: impl FnMut() -> Result<Vec<RunningComposeContainer>, RunnerError>,
     on_recreate_primary: &mut dyn FnMut() -> Result<(), RunnerError>,
 ) -> Result<bool, RunnerError> {
-    let _ = bringup_port_repair_budget(stop_requested, deadline)?;
+    let _ = bringup_port_repair_budget(policy, stop_requested, deadline)?;
     if !effigy_containers::policy::ports::policy_has_ephemeral_published_ports(policy)? {
         return Ok(false);
     }
@@ -463,7 +474,7 @@ fn repair_ephemeral_gateway_port_collisions_for_bringup_with(
         policy,
         rows,
         |override_files, services| {
-            let _ = bringup_port_repair_budget(stop_requested, deadline)?;
+            let _ = bringup_port_repair_budget(policy, stop_requested, deadline)?;
             if should_guard_primary_recreate(policy, services) {
                 on_recreate_primary()?;
             }
@@ -472,7 +483,7 @@ fn repair_ephemeral_gateway_port_collisions_for_bringup_with(
             Ok(())
         },
         || {
-            let _ = bringup_port_repair_budget(stop_requested, deadline)?;
+            let _ = bringup_port_repair_budget(policy, stop_requested, deadline)?;
             refresh_rows()
         },
     )?;
@@ -824,41 +835,72 @@ fn live_route_matches(
         })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ColimaProbeOnError {
+    Allow,
+    Skip,
+}
+
 fn wait_for_gateway_service_ports_ready(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     on_wait: &mut dyn FnMut(GatewayPortWait<'_>),
 ) -> Result<Vec<RunningComposeContainer>, RunnerError> {
-    wait_for_gateway_service_ports_ready_bounded(repo_root, policy, None, None, on_wait)
+    wait_for_gateway_service_ports_ready_bounded(
+        repo_root,
+        policy,
+        GATEWAY_SERVICE_PORT_READY_TIMEOUT,
+        None,
+        ColimaProbeOnError::Allow,
+        on_wait,
+    )
 }
 
 fn wait_for_gateway_service_ports_ready_bounded(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
-    overall_deadline: Option<Instant>,
+    timeout: Duration,
     stop_requested: Option<&AtomicBool>,
+    colima_probe: ColimaProbeOnError,
     on_wait: &mut dyn FnMut(GatewayPortWait<'_>),
 ) -> Result<Vec<RunningComposeContainer>, RunnerError> {
-    let timeout = bringup_port_repair_budget(stop_requested, overall_deadline)?;
     let deadline = Instant::now() + timeout;
     let mut running_rows = |remaining| {
         if stop_requested.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return Err("interrupted by stop request".to_owned());
         }
-        list_running_rows_with_colima_repair(repo_root, policy, Some(Instant::now() + remaining))
+        let read_deadline = Instant::now() + remaining;
+        let rows = match colima_probe {
+            ColimaProbeOnError::Allow => {
+                list_running_rows_with_colima_repair(repo_root, policy, Some(read_deadline))
+            }
+            ColimaProbeOnError::Skip => list_running_compose_containers_for_policy_with_deadline(
+                repo_root,
+                policy,
+                Some(read_deadline),
+            )
+            .map_err(RunnerError::from),
+        };
+        rows.map_err(|error| error.to_string()).and_then(|rows| {
+            effigy_containers::exec::verify_owned_running_compose_rows(
+                repo_root, policy, &rows, deadline,
+            )
             .map_err(|error| error.to_string())
-            .and_then(|rows| {
-                effigy_containers::exec::verify_owned_running_compose_rows(
-                    repo_root, policy, &rows, deadline,
-                )
-                .map_err(|error| error.to_string())
-            })
+        })
     };
-    let mut all_rows = |remaining| {
-        list_compose_containers_for_policy_including_stopped_with_timeout(
-            repo_root, policy, remaining,
-        )
-        .map_err(|error| error.to_string())
+    let mut all_rows = |remaining: Duration| {
+        let bound = match colima_probe {
+            ColimaProbeOnError::Allow => remaining,
+            ColimaProbeOnError::Skip => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err("bring-up port repair budget exhausted".to_owned());
+                }
+                remaining.min(left)
+            }
+        };
+        list_compose_containers_for_policy_including_stopped_with_timeout(repo_root, policy, bound)
+            .map_err(|error| error.to_string())
     };
     let mut pause = thread::sleep;
     wait_for_gateway_service_ports_ready_observed(

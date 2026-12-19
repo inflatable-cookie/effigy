@@ -322,13 +322,18 @@ fn run_container_up_inner(
                 }
                 if crate::runner::container_runtime_prep::container_policy_uses_gateway_surface(
                     &plan.policy,
-                ) {
+                ) && observation
+                    .get()
+                    .is_none_or(|obs| std::time::Instant::now() < obs)
+                {
+                    let port_repair_deadline =
+                        observation.get().map_or(deadline, |obs| deadline.min(obs));
                     let port_repair = crate::runner::container_command::gateway_registration::repair_ephemeral_gateway_port_collisions_for_bringup(
                         repo_root,
                         &plan.policy,
                         &plan.compose_secret_env,
                         Some(&plan.stop_flag),
-                        Some(deadline),
+                        Some(port_repair_deadline),
                         &mut RetainedComposeOwner::new(run, effect),
                         &mut || {
                             crate::runner::environment::ensure_mount_repair_unheld(&plan.policy)?;
