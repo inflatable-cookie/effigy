@@ -548,6 +548,25 @@ name      := base32_lower(SHA-256(canonical)[0..20])
 | Gateway | machine | instance (`default`, or the private home's digest) |
 | HostProcess | checkout | environment name, profile, host process name |
 
+#### Deferred-name recovery compatibility and downgrade boundary
+
+`ResolvedInvocation` frames may carry the optional `recovery_root` field when
+the selector is a deferred built-in name. It is part of the invocation digest
+and lets an interrupted run reconstruct that selector from its original task
+root. PR #1327 first wrote this field (`b8dffd36a`, merged 2026-12-12):
+v0.18.3 and earlier readers reject those frames because their decoder denies
+unknown fields. The first compatible release is v0.19.0; it reads both older
+frames without the field and newer frames with it. Invocations that do not
+need a deferred selector keep omitting the field.
+
+Do not downgrade a checkout with deferred-name invocation frames in its
+kernel journal to v0.18.3 or earlier. Those readers fail closed when they
+encounter the frame, including while reading retained run history. Use
+v0.19.0 or later to inspect and recover affected runs (`effigy run status`
+and `effigy run stop`). There is no in-place journal downgrade or frame
+migration; keep the journal intact and use a compatible reader, or use an
+older release only with a checkout that has no such journal frames.
+
 `CheckoutId` tokens live in Git's per-checkout state. Linked worktrees and
 ephemeral clones reuse the existing runtime-scope token
 (`crates/effigy-core/src/worktree_scope.rs`), so Compose project and volume

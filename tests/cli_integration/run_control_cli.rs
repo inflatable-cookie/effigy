@@ -278,6 +278,120 @@ fn wait_child(child: &mut OwnedChild) -> std::process::ExitStatus {
     }
 }
 
+/// Tracks only process incarnations observed from this fixture's run. Cleanup
+/// signals an exact PID only while its boot and start identity still match.
+#[derive(Default)]
+struct OwnedPids(Vec<effigy_kernel::ident::ProcessIdentity>);
+
+impl OwnedPids {
+    fn track(&mut self, pid: u32) {
+        let identity = effigy_kernel::ident::process_identity(pid)
+            .verified()
+            .cloned()
+            .unwrap_or_else(|| panic!("fixture-owned pid {pid} is not verified"));
+        assert_eq!(identity.pid, pid);
+        if !self.0.contains(&identity) {
+            self.0.push(identity);
+        }
+    }
+
+    fn signal(&self, pid: u32) {
+        self.signal_with(pid, libc::SIGKILL);
+    }
+
+    fn signal_with(&self, pid: u32, signal: i32) {
+        let identity = self
+            .0
+            .iter()
+            .find(|identity| identity.pid == pid)
+            .unwrap_or_else(|| panic!("pid {pid} was not tracked"));
+        if effigy_kernel::ident::process_identity(pid).verified() == Some(identity) {
+            // SAFETY: this is an exact, freshly revalidated fixture-owned pid.
+            let result = unsafe { libc::kill(pid as i32, signal) };
+            assert!(
+                result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
+                "could not stop fixture-owned pid {pid}: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    fn wait_gone(&self, identity: &effigy_kernel::ident::ProcessIdentity) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while effigy_kernel::ident::process_identity(identity.pid).verified() == Some(identity) {
+            assert!(
+                Instant::now() < deadline,
+                "fixture-owned pid {} did not exit",
+                identity.pid
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for OwnedPids {
+    fn drop(&mut self) {
+        for identity in self.0.iter().rev() {
+            if effigy_kernel::ident::process_identity(identity.pid).verified() != Some(identity) {
+                continue;
+            }
+            // SAFETY: cleanup revalidates the exact process incarnation and
+            // never signals a PID merely because it appears in a process list.
+            let result = unsafe { libc::kill(identity.pid as i32, libc::SIGKILL) };
+            if result != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                eprintln!(
+                    "could not stop fixture-owned pid {} during cleanup: {}",
+                    identity.pid,
+                    std::io::Error::last_os_error()
+                );
+                continue;
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while effigy_kernel::ident::process_identity(identity.pid).verified() == Some(identity)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if effigy_kernel::ident::process_identity(identity.pid).verified() == Some(identity) {
+                eprintln!("fixture-owned pid {} survived cleanup", identity.pid);
+            }
+        }
+    }
+}
+
+fn managed_status_from(fixture: &Fixture, root: &std::path::Path) -> serde_json::Value {
+    let output = fixture
+        .effigy(&[])
+        .arg("--repo")
+        .arg(root)
+        .args(["dev", "status", "--json"])
+        .output_owned()
+        .expect("managed status");
+    assert!(output.status.success(), "{}", text(&output));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status JSON");
+    envelope.get("result").cloned().unwrap_or(envelope)
+}
+
+/// Finds the run sentinel only among the known supervisor's direct children.
+/// The returned PID is still identity-checked before any signal.
+fn sentinel_children(supervisor: u32) -> Vec<u32> {
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,command="])
+        .output()
+        .expect("list process ancestry");
+    assert!(output.status.success(), "ps failed: {}", text(&output));
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse::<u32>().ok()?;
+            let parent = fields.next()?.parse::<u32>().ok()?;
+            let command = fields.collect::<Vec<_>>().join(" ");
+            (parent == supervisor && command.contains("__kernel-sentinel")).then_some(pid)
+        })
+        .collect()
+}
+
 /// Q-012 §3 (Tom 2026-10-26): v0.14's `.effigy/locks/*.lock` records are
 /// ignored, never read for liveness. A lock naming a live, unrelated pid used
 /// to refuse the task after a reboot reused the pid; it must now refuse
@@ -815,6 +929,128 @@ fn run_stop_settles_a_running_task_and_its_children() {
     let run = fixture.status_json("stop-1");
     assert_eq!(run["state"], "cancelled");
     assert_eq!(run["cleanup"], "complete");
+}
+
+#[test]
+fn an_interrupted_deferred_selector_recovers_from_a_parent_directory() {
+    let fixture = Fixture::new();
+    git(&fixture.repo, &["init", "-q"]);
+    let app = fixture.repo.join("catalogs/app");
+    fs::create_dir_all(&app).expect("nested catalog");
+    fs::write(
+        app.join("effigy.toml"),
+        r#"[tasks.dev]
+mode = "tui"
+concurrent = [{ name = "worker", run = "echo $$ > worker.pid; exec sleep 300" }]
+"#,
+    )
+    .expect("managed selector manifest");
+    let alias = fixture.repo.join("app-alias");
+    std::os::unix::fs::symlink(&app, &alias).expect("catalog path alias");
+
+    // `dev` is a deferred built-in name. Start through the symlinked catalog
+    // path so the persisted recovery root must canonicalize back to `app`.
+    let start = fixture
+        .effigy(&["dev", "--detach"])
+        .current_dir(&alias)
+        .output_owned()
+        .expect("detached managed selector");
+    assert!(start.status.success(), "{}", text(&start));
+
+    let status = managed_status_from(&fixture, &alias);
+    assert_eq!(status["state"], "running", "{status}");
+    let run_id = status["run"]["run_id"]
+        .as_str()
+        .expect("managed run id")
+        .to_owned();
+    let supervisor = status["run"]["pid"].as_u64().expect("supervisor pid") as u32;
+    let worker = status["processes"]
+        .as_array()
+        .expect("managed process list")
+        .iter()
+        .find(|process| process["name"] == "worker")
+        .and_then(|process| process["pid"].as_u64())
+        .expect("worker pid") as u32;
+    let written_worker: u32 = fs::read_to_string(app.join("worker.pid"))
+        .expect("worker pid marker")
+        .trim()
+        .parse()
+        .expect("worker pid number");
+    assert_eq!(worker, written_worker, "status names this workload leader");
+
+    let mut owned = OwnedPids::default();
+    owned.track(supervisor);
+    owned.track(worker);
+    let sentinels = sentinel_children(supervisor);
+    assert_eq!(sentinels.len(), 1, "the supervisor owns one sentinel");
+    owned.track(sentinels[0]);
+    assert_ne!(supervisor, worker, "supervisor and workload are distinct");
+    assert!(alive(worker), "the workload starts before interruption");
+
+    // Stop the sentinel and actual detached supervisor by their exact tracked
+    // identities, leaving the journal open for the other-directory recovery.
+    owned.signal_with(supervisor, libc::SIGSTOP);
+    owned.signal(sentinels[0]);
+    owned.signal(supervisor);
+    for pid in [sentinels[0], supervisor] {
+        let identity = owned
+            .0
+            .iter()
+            .find(|identity| identity.pid == pid)
+            .expect("tracked custody process");
+        owned.wait_gone(identity);
+    }
+
+    // This lookup is from the checkout root, not the original nested catalog
+    // (or its symlink). It must retain the `dev` task's original recovery root.
+    let interrupted = fixture.run(&["run", "status", &run_id, "--json"]);
+    assert!(interrupted.status.success(), "{}", text(&interrupted));
+    let interrupted: serde_json::Value =
+        serde_json::from_slice(&interrupted.stdout).expect("interrupted status JSON");
+    assert_eq!(
+        interrupted["result"]["run"]["state"], "interrupted",
+        "{interrupted}"
+    );
+    assert_ne!(
+        interrupted["result"]["run"]["phase"], "closed",
+        "{interrupted}"
+    );
+
+    let recovered = fixture
+        .effigy(&[])
+        .args(["run", "stop"])
+        .arg(&run_id)
+        .arg("--json")
+        .output_owned()
+        .expect("recover interrupted run");
+    assert!(recovered.status.success(), "{}", text(&recovered));
+    let recovered: serde_json::Value =
+        serde_json::from_slice(&recovered.stdout).expect("recovery JSON");
+    assert_eq!(
+        recovered["result"]["stop"], "settled-interrupted",
+        "{recovered}"
+    );
+    assert_eq!(
+        recovered["result"]["run"]["cleanup"], "complete",
+        "{recovered}"
+    );
+    assert!(
+        !alive(worker),
+        "recovery stopped the verified owned workload"
+    );
+
+    let final_status = fixture.run(&["run", "status", &run_id, "--json"]);
+    assert!(final_status.status.success(), "{}", text(&final_status));
+    let final_status: serde_json::Value =
+        serde_json::from_slice(&final_status.stdout).expect("settled status JSON");
+    assert_eq!(
+        final_status["result"]["run"]["phase"], "closed",
+        "{final_status}"
+    );
+    assert_eq!(
+        final_status["result"]["run"]["cleanup"], "complete",
+        "{final_status}"
+    );
 }
 
 /// Q-014 (Tom 2026-10-27): a completed run leaves no custody anchor. This is a
