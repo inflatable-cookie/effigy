@@ -47,25 +47,10 @@ type = "list"
 default = []
 description = "npm packages to install globally when Node.js is enabled (e.g., eclint)"
 
-[params.mount_host_composer_home]
-type = "bool"
-default = false
-description = "Mount the host Composer home into the workspace container when explicitly enabled and available"
-
-[params.mount_shared_composer_auth]
-type = "bool"
-default = true
-description = "Mount shared Effigy-managed Composer auth/config files into the workspace container"
-
-[params.mount_shared_composer_cache]
-type = "bool"
-default = true
-description = "Mount a shared Effigy-managed Composer cache directory into the workspace container"
-
 [params.composer_global_packages]
 type = "list"
 default = []
-description = "Composer packages to install globally in the container image as a fallback when no host Composer home is mounted"
+description = "Composer packages to install globally in the container image"
 
 [params.mount_host_git_config]
 type = "bool"

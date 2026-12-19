@@ -287,7 +287,7 @@ fn assemble_php_mariadb_redis_stack() {
 }
 
 #[test]
-fn php_fpm_supports_container_composer_global_fallbacks() {
+fn php_fpm_installs_configured_composer_global_packages() {
     let resolver = bundled_resolver();
     let assembler = ComposeAssembler::new(resolver);
 
@@ -332,54 +332,6 @@ fn php_fpm_supports_container_composer_global_fallbacks() {
         result.dockerfiles["app"]
             .contains("composer global config --no-plugins allow-plugins true"),
         "php-fpm dockerfile should trust composer plugins during fallback global installs"
-    );
-    assert!(
-        !result.compose_yaml.contains("COMPOSER_GLOBAL_PACKAGES")
-            || result.compose_yaml.contains("COMPOSER_GLOBAL_PACKAGES: phpunit/phpunit"),
-        "php-fpm compose should only pass composer global packages when fallback installs are active:\n{}",
-        result.compose_yaml
-    );
-}
-
-#[test]
-fn php_fpm_skips_container_composer_globals_when_host_mount_is_enabled() {
-    let resolver = bundled_resolver();
-    let assembler = ComposeAssembler::new(resolver);
-
-    let services = vec![ServiceDeclaration {
-        name: "app".to_string(),
-        catalog: "php-fpm".to_string(),
-        params: {
-            let mut p = HashMap::new();
-            p.insert(
-                "mount_host_composer_home".to_string(),
-                toml::Value::Boolean(true),
-            );
-            p.insert(
-                "composer_global_packages".to_string(),
-                toml::Value::Array(vec![toml::Value::String("acme/effigy".to_string())]),
-            );
-            p
-        },
-        variant: None,
-        config: None,
-    }];
-
-    let result = assembler
-        .assemble(
-            &services,
-            "test-project",
-            ".",
-            ".effigy-catalog",
-            1000,
-            1000,
-        )
-        .unwrap();
-
-    assert!(
-        !result.compose_yaml.contains("COMPOSER_GLOBAL_PACKAGES:"),
-        "php-fpm compose should bypass container fallback globals when host composer home mounting is enabled:\n{}",
-        result.compose_yaml
     );
 }
 

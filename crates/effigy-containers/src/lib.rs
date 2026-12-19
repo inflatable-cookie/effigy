@@ -107,8 +107,6 @@ pub(crate) use compose::with_test_compose_backend;
 pub use policy::validation::{validate_compose_backend_runtime, validate_container_policy};
 #[cfg(any(test, feature = "test-support"))]
 pub use policy_support::with_test_effigy_home;
-#[cfg(test)]
-pub(crate) use workspace::with_test_host_composer_home;
 
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

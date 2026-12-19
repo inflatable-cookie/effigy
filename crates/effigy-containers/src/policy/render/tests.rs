@@ -354,7 +354,7 @@ fn prepare_establishes_owned_cache_paths_before_publication() {
     let alias = fixture.path().join("alias");
     std::os::unix::fs::symlink(real.parent().unwrap(), &alias).unwrap();
     let home = alias.join("home/.effigy");
-    std::fs::write(checkout.join("effigy.toml"), "[containers]\ndefault='web'\n[containers.web]\nprimary_service='app'\nworking_dir='/workspace'\n[containers.web.services.app]\ncatalog='php-fpm'\n[systems.dev]\ndefault_workspace='app'\n[systems.dev.workspaces.app]\ncontainer='web'\n").unwrap();
+    std::fs::write(checkout.join("effigy.toml"), "[containers]\ndefault='web'\n[containers.web]\nprimary_service='app'\nworking_dir='/workspace'\n[containers.web.services.app]\ncatalog='php-fpm'\n[systems.dev]\ndefault_workspace='app'\n[systems.dev.workspaces.app]\ncontainer='web'\nmounts=[{shared_cache='composer-cache',target='/home/dev/.cache/composer'}]\n").unwrap();
     crate::with_test_effigy_home(&home, || {
         crate::tests::fixture_policy(&checkout, None).unwrap();
         assert!(!home.join("shared/composer-cache").exists());
