@@ -1982,6 +1982,71 @@ fn release_run_version_override_is_reported_by_status_and_a_resume_cuts_the_same
 }
 
 #[test]
+fn release_status_drops_the_recorded_version_once_prepare_committed_it() {
+    let root = temp_workspace("release-status-after-prepare");
+    writable_release_project_cut_to_0_3_0(&root);
+    init_git_repo(&root);
+    git_commit_all(&root, "fixture");
+    let _remote = attach_bare_remote(&root);
+    let home = temp_workspace("release-status-after-prepare-home");
+
+    // Pause after prepare: the bumped version files are committed, so the
+    // recorded `--version` 0.3.0 is no longer ahead of the current version.
+    let stopped = run_release_cli(
+        &root,
+        &home,
+        &["release", "run", "--version", "0.3.0", "--to", "prepare"],
+    );
+    let stopped_ok = stopped.status.success();
+    let stopped = parse_stdout_json(&stopped);
+    assert!(stopped_ok, "{stopped}");
+    assert_eq!(stopped["result"]["receipt"]["release"]["status"], "paused");
+    assert_eq!(stopped["result"]["receipt"]["published"], false);
+    let run_id = stopped["result"]["receipt"]["release"]["id"]
+        .as_str()
+        .expect("release id")
+        .to_owned();
+
+    // Status must not replay the recorded `--version` against the committed
+    // version. The prepared tree is a blocked next release, so the exit status
+    // stays non-zero, but the paused Run is still reported in JSON and text.
+    let json = run_release_cli(&root, &home, &["release", "status"]);
+    let json = parse_stdout_json(&json);
+    assert!(!json.to_string().contains("invalid `--version`"), "{json}");
+    let payload = if json["result"].is_null() {
+        json["error"]["details"].clone()
+    } else {
+        json["result"].clone()
+    };
+    assert_eq!(payload["run"]["id"], run_id.as_str(), "{json}");
+    assert_eq!(payload["run"]["status"], "paused", "{json}");
+    assert_eq!(payload["run"]["stage"], "prepare", "{json}");
+
+    let text = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .arg("--repo")
+        .arg(&root)
+        .args(["release", "status"])
+        .env("HOME", &home)
+        .env("NO_COLOR", "1")
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .output_owned()
+        .expect("run effigy");
+    let text_report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&text.stdout),
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert!(
+        !text_report.contains("invalid `--version`"),
+        "{text_report}"
+    );
+    assert!(
+        text_report.contains("Release Status Blocked"),
+        "{text_report}"
+    );
+}
+
+#[test]
 fn release_plan_version_override_reports_the_bump_it_cuts_in_json() {
     let root = temp_workspace("release-plan-version-bump");
     writable_release_project(&root);

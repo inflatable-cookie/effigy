@@ -677,6 +677,9 @@ fn recorded_version_override(
 pub struct ActiveReleaseCandidate {
     /// The Run's `--identity` selection; empty means every identity.
     pub identities: Vec<String>,
+    /// The recorded `--version`, until `prepare` commits the bumped version
+    /// files. After that the override no longer exceeds the current version,
+    /// so it is dropped, as a resume drops it (see `continue_record`).
     pub version_override: Option<semver::Version>,
 }
 
@@ -687,8 +690,13 @@ pub fn active_release_candidate(
 ) -> Result<Option<ActiveReleaseCandidate>, ReleaseError> {
     match read_release_record(home, repo_root)? {
         Some(record) if record.status != ReleaseRunStatus::Complete => {
+            let version_override = if record.candidate_commit.is_some() {
+                None
+            } else {
+                recorded_version_override(&record)?
+            };
             Ok(Some(ActiveReleaseCandidate {
-                version_override: recorded_version_override(&record)?,
+                version_override,
                 identities: record.selected_identities,
             }))
         }

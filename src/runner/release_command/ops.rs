@@ -29,7 +29,9 @@ pub(super) fn collect_release_status(
     // release with no `semver` identity (contract 054 §4.3) still reports.
     // An unfinished Run planned with its recorded `--identity` selection and
     // `--version`; status reports that candidate, not the changelog's
-    // suggestion. Another selection is its own question, so it takes neither.
+    // suggestion. Once prepare has committed the bumped version, the recorded
+    // `--version` is dropped, as a resume drops it. Another selection is its
+    // own question, so it takes neither.
     // Status is a diagnostic, so an unavailable home or unreadable record
     // leaves them unknown here, and the status payload reports that state.
     let active = release_home_via_release().ok().and_then(|home| {
