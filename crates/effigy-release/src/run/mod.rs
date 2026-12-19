@@ -47,16 +47,18 @@ pub(crate) fn plan_prepare_mutations(
         ));
     }
 
-    let semver = semver_identities(plan);
-    let Some(primary) = semver
-        .first()
-        .and_then(|identity| identity.next_version.clone())
-    else {
-        return Ok(mutations);
-    };
-
-    if plan.changelog_in_use {
-        let source = crate::pipeline::load_changelog_source(&plan.changelog_path)?;
+    for group in &plan.changelogs {
+        // Each changelog is promoted to the version of the first identity it
+        // feeds; one with nothing to version is left alone.
+        let Some(version) = plan
+            .identities
+            .iter()
+            .find(|identity| group.identities.contains(&identity.name))
+            .and_then(|identity| identity.next_version.clone())
+        else {
+            continue;
+        };
+        let source = crate::pipeline::load_changelog_source(&group.path)?;
         // Prepare folds only what the plan validated. A changed, added or
         // newly malformed fragment refuses before any file is written.
         if let Some(problem) = source
@@ -68,31 +70,38 @@ pub(crate) fn plan_prepare_mutations(
                 "changelog.d no longer validates, so nothing was folded: {problem}; fix it and re-run `effigy release --plan`"
             )));
         }
-        if !same_fragment_set(&plan.changelog_fragments, &source.fragments.fragments) {
+        if !same_fragment_set(&group.fragments, &source.fragments.fragments) {
             return Err(ReleaseError::TaskInvocation(
                 "changelog.d fragments changed since the release was planned; re-run `effigy release --plan` before preparing".to_owned(),
             ));
         }
         let date = OffsetDateTime::now_utc().date().to_string();
-        let after = render_prepared_changelog_contents(&source.changelog, &primary, &date)?;
+        let after = render_prepared_changelog_contents(&source.changelog, &version, &date)?;
         if after != source.raw {
+            let feeds = if plan.changelogs.len() == 1 {
+                "one changelog feeds every identity (contract 054 §4.2)".to_owned()
+            } else {
+                format!("this changelog feeds {}", group.identities.join(", "))
+            };
             mutations.push(changelog_write_mutation(
-                &plan.changelog_path,
+                &group.path,
                 &source.raw,
                 &after,
-                &primary,
+                &version,
                 &date,
+                feeds,
             ));
         }
-        if !plan.changelog_fragments.is_empty() {
+        if !group.fragments.is_empty() {
             mutations.extend(
-                plan.changelog_fragments
+                group
+                    .fragments
                     .iter()
-                    .map(|fragment| fragment_fold_mutation(fragment, &primary)),
+                    .map(|fragment| fragment_fold_mutation(fragment, &version)),
             );
             // The adoption marker is git-tracked: keep `.gitkeep` in the folder.
-            let keep = plan
-                .changelog_path
+            let keep = group
+                .path
                 .parent()
                 .unwrap_or_else(|| Path::new(""))
                 .join(effigy_changelog::FRAGMENT_DIR)
@@ -103,32 +112,57 @@ pub(crate) fn plan_prepare_mutations(
         }
     }
 
-    let sync_files = plan_sync_files(plan);
-    if !sync_files.is_empty() {
-        for identity in semver.iter().skip(1) {
-            if identity.next_version.as_ref() != Some(&primary) {
-                return Err(ReleaseError::TaskInvocation(format!(
-                        "release identities `{}` and `{}` have different next versions ({primary} and {}), and the release declares `sync-files`; a lockfile carries one version, so remove `release.sync-files` or give the identities the same version with `follows`",
-                        semver[0].name,
-                        identity.name,
-                        identity
-                            .next_version
-                            .as_ref()
-                            .map(ToString::to_string)
-                            .unwrap_or_else(|| "none".to_owned())
-                    )));
+    mutations.extend(plan_sync_mutations(plan)?);
+    Ok(mutations)
+}
+
+/// Write each sync file at the version of the identities that declare it.
+fn plan_sync_mutations(plan: &ReleasePipelinePlan) -> Result<Vec<FileMutationPlan>, ReleaseError> {
+    let cargo_version_paths: Vec<PathBuf> = plan
+        .identities
+        .iter()
+        .filter_map(|identity| identity.version_source.as_ref())
+        .filter(|source| matches!(source.kind, crate::VersionFileKind::CargoToml))
+        .map(|source| source.path.clone())
+        .collect();
+    let mut sync_files: Vec<(&ResolvedSyncFile, Vec<&ReleaseIdentityPlan>)> = Vec::new();
+    for identity in &plan.identities {
+        for sync in &identity.sync_files {
+            match sync_files
+                .iter_mut()
+                .find(|(known, _)| known.path == sync.path)
+            {
+                Some((_, owners)) => owners.push(identity),
+                None => sync_files.push((sync, vec![identity])),
             }
         }
-        let cargo_version_paths: Vec<PathBuf> = semver
+    }
+
+    let mut mutations = Vec::new();
+    for (sync, owners) in sync_files {
+        let Some(version) = owners[0].next_version.as_ref() else {
+            continue;
+        };
+        if let Some(other) = owners
             .iter()
-            .filter_map(|identity| identity.version_source.as_ref())
-            .filter(|source| matches!(source.kind, crate::VersionFileKind::CargoToml))
-            .map(|source| source.path.clone())
-            .collect();
+            .find(|identity| identity.next_version.as_ref() != Some(version))
+        {
+            return Err(ReleaseError::TaskInvocation(format!(
+                "release identities `{}` and `{}` have different next versions ({version} and {}), and both declare `sync-files` entry {}; a lockfile carries one version, so list it only under the identity that owns it or give the identities the same version with `follows`",
+                owners[0].name,
+                other.name,
+                other
+                    .next_version
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "none".to_owned()),
+                sync.path.display()
+            )));
+        }
         mutations.extend(build_sync_mutations(
             &plan.repo_root,
-            &sync_files,
-            &primary,
+            std::slice::from_ref(sync),
+            version,
             &cargo_version_paths,
         )?);
     }
@@ -141,34 +175,6 @@ fn semver_identities(plan: &ReleasePipelinePlan) -> Vec<ReleaseIdentityPlan> {
         .iter()
         .filter(|identity| identity.kind == IdentityKind::Semver)
         .cloned()
-        .collect()
-}
-
-/// The release-level sync files, which never repeat an identity's version file.
-fn plan_sync_files(plan: &ReleasePipelinePlan) -> Vec<ResolvedSyncFile> {
-    plan.files
-        .iter()
-        .filter(|path| {
-            !plan.identities.iter().any(|identity| {
-                identity
-                    .version_source
-                    .as_ref()
-                    .is_some_and(|source| &source.path == *path)
-            })
-        })
-        .filter(|path| path != &&plan.changelog_path)
-        .filter_map(|path| {
-            let kind = match path.file_name().and_then(|name| name.to_str()) {
-                Some("Cargo.lock") => crate::SyncFileKind::CargoLock,
-                Some("package.json") => crate::SyncFileKind::PackageJson,
-                Some("package-lock.json") => crate::SyncFileKind::PackageLockJson,
-                _ => return None,
-            };
-            Some(ResolvedSyncFile {
-                path: path.clone(),
-                kind,
-            })
-        })
         .collect()
 }
 
@@ -212,15 +218,15 @@ use time::OffsetDateTime;
 
 use crate::model::{FileMutationApply, FileMutationPlan};
 use crate::pipeline::{
-    plan_release_pipeline_with_version, GateStage, IdentityKind, ReleaseIdentityPlan,
+    plan_release_pipeline_scoped, GateStage, IdentityKind, ReleaseIdentityPlan,
     ReleasePipelinePlan, TargetKind,
 };
 use crate::prepare_helpers::build_sync_mutations;
 use crate::version::{build_version_mutation_detail_lines, render_updated_version_contents};
 use crate::ResolvedGate;
 use crate::{
-    render_prepared_changelog_contents, run_release_gates_with_observer, GateObserver,
-    ReleaseError, ResolvedSyncFile, SilentGateObserver,
+    render_prepared_changelog_contents, run_release_gates_with_observer, same_identity_selection,
+    GateObserver, ReleaseError, ResolvedSyncFile, SilentGateObserver,
 };
 
 const ANNOTATED_TAG_MESSAGE: &str = "Release {tag}";
@@ -256,6 +262,9 @@ pub struct ReleaseRunRequest {
     /// `--version`: the version to cut instead of the changelog-derived one.
     /// Applies when a Run starts; a resumed Run keeps its frozen candidate.
     pub version_override: Option<semver::Version>,
+    /// `--identity`: the identities to release; empty means all. Applies when a
+    /// Run starts; a resumed Run keeps its recorded selection.
+    pub identities: Vec<String>,
 }
 
 /// The result of one invocation: the durable record after it, and its receipt.
@@ -388,6 +397,7 @@ fn run_release_with_budget(
             record.source_commit = Some(patch.head);
             record.branch = Some(patch.branch);
             record.pending_recovery_from = Some(previous.trim().to_owned());
+            record.selected_identities = patch.plan.selected_identities.clone();
             persist_record(&state, &record, &mut run)?;
             return Ok((
                 patch.plan,
@@ -413,6 +423,7 @@ fn run_release_with_budget(
                 )));
             }
         }
+        let selection = run_selection(request, existing.as_ref())?;
         // An unfinished Run plans with the version it recorded, so a resume
         // re-derives the candidate versions it froze at validate. Once prepare
         // has committed the bumped version files, the recorded override no
@@ -427,8 +438,11 @@ fn run_release_with_budget(
             }
             _ => request.version_override.clone(),
         };
-        let plan =
-            plan_release_pipeline_with_version(&request.repo_root, version_override.as_ref())?;
+        let plan = plan_release_pipeline_scoped(
+            &request.repo_root,
+            version_override.as_ref(),
+            &selection,
+        )?;
         // A crash between the record and receipt writes leaves receipt.json one
         // checkpoint behind. Opening the Run rewrites it from the record, so the
         // file catches up before any stage runs.
@@ -499,6 +513,7 @@ fn run_release_with_budget(
     if record.stage.is_empty() && record.pending_recovery_from.is_none() {
         record.release_id = run_id_text.clone();
     }
+    record.selected_identities = plan.selected_identities.clone();
     record.updated_at = now();
 
     let to = request.to.unwrap_or(ReleaseStage::Closeout);
@@ -603,6 +618,34 @@ enum Continuation {
     Nothing(ReleaseRecord),
 }
 
+/// The `--identity` selection this invocation plans with: the unfinished Run's
+/// recorded one, else the request's. A different one is refused, never dropped.
+fn run_selection(
+    request: &ReleaseRunRequest,
+    existing: Option<&ReleaseRecord>,
+) -> Result<Vec<String>, ReleaseError> {
+    let Some(record) = existing.filter(|record| record.status != ReleaseRunStatus::Complete) else {
+        return Ok(request.identities.clone());
+    };
+    if !request.identities.is_empty()
+        && !same_identity_selection(&request.identities, &record.selected_identities)
+    {
+        let recorded = if record.selected_identities.is_empty() {
+            "every identity".to_owned()
+        } else {
+            record.selected_identities.join(", ")
+        };
+        return Err(ReleaseError::TaskInvocation(format!(
+            "release Run {} is unfinished and releases {recorded}, not `--identity {}`; `effigy release resume {}` continues it, and `effigy release abort {}` discards it first",
+            record.release_id,
+            request.identities.join(" --identity "),
+            record.release_id,
+            record.release_id,
+        )));
+    }
+    Ok(record.selected_identities.clone())
+}
+
 /// A record for a Run that starts now, carrying the `--version` it was given.
 fn fresh_record(request: &ReleaseRunRequest) -> ReleaseRecord {
     let mut record = ReleaseRecord::new("", &request.repo_root, &now());
@@ -628,15 +671,26 @@ fn recorded_version_override(
         .transpose()
 }
 
-/// The `--version` an unfinished release Run planned with, so `release status`
-/// reports the candidate that Run will publish. `None` when no Run is unfinished.
-pub fn active_release_version_override(
+/// What an unfinished release Run planned with, so `release status` reports the
+/// candidate that Run will publish.
+#[derive(Debug, Clone)]
+pub struct ActiveReleaseCandidate {
+    /// The Run's `--identity` selection; empty means every identity.
+    pub identities: Vec<String>,
+    pub version_override: Option<semver::Version>,
+}
+
+/// The unfinished release Run's planning inputs. `None` when no Run is unfinished.
+pub fn active_release_candidate(
     home: &Path,
     repo_root: &Path,
-) -> Result<Option<semver::Version>, ReleaseError> {
+) -> Result<Option<ActiveReleaseCandidate>, ReleaseError> {
     match read_release_record(home, repo_root)? {
         Some(record) if record.status != ReleaseRunStatus::Complete => {
-            recorded_version_override(&record)
+            Ok(Some(ActiveReleaseCandidate {
+                version_override: recorded_version_override(&record)?,
+                identities: record.selected_identities,
+            }))
         }
         _ => Ok(None),
     }
@@ -2142,6 +2196,7 @@ fn changelog_write_mutation(
     after: &str,
     version: &semver::Version,
     date: &str,
+    feeds: String,
 ) -> FileMutationPlan {
     FileMutationPlan {
         path: path.to_path_buf(),
@@ -2151,7 +2206,7 @@ fn changelog_write_mutation(
         after_preview: format!("[{version}] - {date} added; [Unreleased] reset"),
         detail_lines: vec![
             format!("{} records the release notes", path.display()),
-            "one changelog feeds every identity (contract 054 §4.2)".to_owned(),
+            feeds,
         ],
         diff_preview: crate::build_diff_preview(before, after),
         apply: FileMutationApply::Write {

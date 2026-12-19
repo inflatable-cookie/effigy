@@ -60,16 +60,21 @@ where
     let mut args = args.into_iter();
     let mut common = CommonArgs::default();
     let mut check_gates = false;
+    let mut identities = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check-gates" => check_gates = true,
+            "--identity" => identities.push(identity_value(&mut args)?),
             other => shared_flag_arm!(other, &mut args, common, HelpTopic::Release),
         }
     }
 
     Ok(Command::Release(ReleaseArgs {
-        subcommand: ReleaseSubcommand::Status { check_gates },
+        subcommand: ReleaseSubcommand::Status {
+            check_gates,
+            identities,
+        },
         repo_override: common.repo_override,
         output_json: common.output_json,
         task_platform: None,
@@ -104,9 +109,11 @@ where
     let mut to: Option<String> = None;
     let mut version_override: Option<String> = None;
     let mut after_failed = None;
+    let mut identities = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--identity" => identities.push(identity_value(&mut args)?),
             "--after-failed" => {
                 let run = next_required_value(
                     &mut args,
@@ -150,6 +157,7 @@ where
             to,
             version_override,
             after_failed,
+            identities,
         },
         repo_override: common.repo_override,
         output_json: common.output_json,
@@ -417,9 +425,11 @@ where
     let mut args = args.into_iter();
     let mut common = CommonArgs::default();
     let mut version_override: Option<String> = None;
+    let mut identities = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--identity" => identities.push(identity_value(&mut args)?),
             "--version" => {
                 version_override = Some(next_required_value(
                     &mut args,
@@ -433,9 +443,75 @@ where
     }
 
     Ok(Command::Release(ReleaseArgs {
-        subcommand: ReleaseSubcommand::Plan { version_override },
+        subcommand: ReleaseSubcommand::Plan {
+            version_override,
+            identities,
+        },
         repo_override: common.repo_override,
         output_json: common.output_json,
         task_platform: None,
     }))
+}
+
+/// One `--identity <name>` value. The flag repeats to select several.
+fn identity_value(args: &mut impl Iterator<Item = String>) -> Result<String, CliParseError> {
+    let name = next_required_value(
+        args,
+        CliParseError::MissingFlagValue {
+            flag: "--identity".to_owned(),
+        },
+    )?;
+    let name = name.trim();
+    if name.is_empty() || name.starts_with('-') {
+        return Err(CliParseError::MissingFlagValue {
+            flag: "--identity".to_owned(),
+        });
+    }
+    Ok(name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<ReleaseSubcommand, CliParseError> {
+        parse_release_command(args.iter().map(|arg| (*arg).to_owned())).map(|command| match command
+        {
+            Command::Release(args) => args.subcommand,
+            other => panic!("expected a release command, got {other:?}"),
+        })
+    }
+
+    #[test]
+    fn release_identity_repeats_on_status_plan_and_run() {
+        let flags = ["--identity", "rust", "--identity", "ts"];
+        let expected = vec!["rust".to_owned(), "ts".to_owned()];
+        for verb in ["status", "--plan", "run"] {
+            let args = [&[verb][..], &flags].concat();
+            let identities = match parse(&args).expect("parse --identity") {
+                ReleaseSubcommand::Status { identities, .. }
+                | ReleaseSubcommand::Plan { identities, .. }
+                | ReleaseSubcommand::Run { identities, .. } => identities,
+                other => panic!("unexpected subcommand {other:?}"),
+            };
+            assert_eq!(identities, expected, "{verb}");
+        }
+    }
+
+    #[test]
+    fn release_identity_needs_a_name_and_continuations_take_none() {
+        for args in [
+            &["run", "--identity"][..],
+            &["run", "--identity", " "],
+            &["status", "--identity", "--json"],
+        ] {
+            assert!(
+                matches!(parse(args), Err(CliParseError::MissingFlagValue { .. })),
+                "{args:?}"
+            );
+        }
+        for verb in ["resume", "approve", "decide", "abort", "receipt", "gates"] {
+            assert!(parse(&[verb, "--identity", "rust"]).is_err(), "{verb}");
+        }
+    }
 }

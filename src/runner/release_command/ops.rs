@@ -3,13 +3,13 @@ use std::path::Path;
 
 use effigy_core::resolver::ResolvedTarget;
 use effigy_release::{
-    active_release_version_override, collect_release_gate_run,
+    active_release_candidate, collect_release_gate_run,
     collect_release_status as collect_release_status_via_release, gate_outcome_word, git_head_sha,
-    plan_release_pipeline_with_version as plan_release_pipeline_with_version_via_release,
-    release_home as release_home_via_release, release_receipt_for_run,
-    run_release_gates_with_observer, run_release_with_observer, GateExecutionReport, GateObserver,
-    GateResult, GitEffects, ReleaseAction, ReleaseGateRun, ReleasePipelinePlan, ReleaseRunOutcome,
-    ReleaseRunRequest, ReleaseStage, ReleaseStatus, ResolvedGate,
+    plan_release_pipeline_scoped, release_home as release_home_via_release,
+    release_receipt_for_run, run_release_gates_with_observer, run_release_with_observer,
+    same_identity_selection, GateExecutionReport, GateObserver, GateResult, GitEffects,
+    ReleaseAction, ReleaseGateRun, ReleasePipelinePlan, ReleaseRunOutcome, ReleaseRunRequest,
+    ReleaseStage, ReleaseStatus, ResolvedGate,
 };
 
 use effigy_ui::steps::{finish_line, live_step, ProgressSource, Step};
@@ -22,22 +22,32 @@ pub(super) const NEXT_GATE_OR_STAGE: &str = "the next gate or stage";
 pub(super) fn collect_release_status(
     resolved: &ResolvedTarget,
     check_gates: bool,
+    identities: Vec<String>,
     platform: Option<&str>,
 ) -> Result<ReleaseStatus, RunnerError> {
     // Status resolves the pipeline instead of the shorthand context, so a
     // release with no `semver` identity (contract 054 §4.3) still reports.
-    // An unfinished Run planned with its recorded `--version`; status reports
-    // that candidate, not the changelog's suggestion. Status is a diagnostic,
-    // so an unavailable home or unreadable record leaves the override unknown
-    // here, and the status payload reports that state itself.
-    let version_override = release_home_via_release().ok().and_then(|home| {
-        active_release_version_override(&home, &resolved.resolved_root)
+    // An unfinished Run planned with its recorded `--identity` selection and
+    // `--version`; status reports that candidate, not the changelog's
+    // suggestion. Another selection is its own question, so it takes neither.
+    // Status is a diagnostic, so an unavailable home or unreadable record
+    // leaves them unknown here, and the status payload reports that state.
+    let active = release_home_via_release().ok().and_then(|home| {
+        active_release_candidate(&home, &resolved.resolved_root)
             .ok()
             .flatten()
     });
-    let plan = plan_release_pipeline_with_version_via_release(
+    let (selection, version_override) = match active {
+        Some(active) if identities.is_empty() => (active.identities, active.version_override),
+        Some(active) if same_identity_selection(&identities, &active.identities) => {
+            (identities, active.version_override)
+        }
+        _ => (identities, None),
+    };
+    let plan = plan_release_pipeline_scoped(
         &resolved.resolved_root,
         version_override.as_ref(),
+        &selection,
     )?;
     if check_gates && !plan.gates.is_empty() {
         emit_release_progress_line("checking release gates for status");
@@ -57,10 +67,12 @@ pub(super) fn collect_release_status(
 pub(super) fn collect_release_plan(
     resolved: &ResolvedTarget,
     version_override: Option<semver::Version>,
+    identities: &[String],
 ) -> Result<ReleasePipelinePlan, RunnerError> {
-    Ok(plan_release_pipeline_with_version_via_release(
+    Ok(plan_release_pipeline_scoped(
         &resolved.resolved_root,
         version_override.as_ref(),
+        identities,
     )?)
 }
 
@@ -70,6 +82,7 @@ pub(super) fn release_run_action(
     action: ReleaseAction,
     to: Option<ReleaseStage>,
     version_override: Option<semver::Version>,
+    identities: Vec<String>,
     platform: Option<&str>,
 ) -> Result<ReleaseRunOutcome, RunnerError> {
     let home = release_home_via_release()?;
@@ -84,6 +97,7 @@ pub(super) fn release_run_action(
         action,
         to,
         version_override,
+        identities,
     };
     let mut effects = GitEffects::new(&resolved.resolved_root).with_platform(platform);
     let mut observer = ReleaseRunSteps {

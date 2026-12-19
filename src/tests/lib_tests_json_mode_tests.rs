@@ -122,7 +122,10 @@ fn command_requests_json_checks_task_or_global_mode() {
         output_json: true,
     });
     let cmd_release = Command::Release(ReleaseArgs {
-        subcommand: ReleaseSubcommand::Status { check_gates: false },
+        subcommand: ReleaseSubcommand::Status {
+            check_gates: false,
+            identities: Vec::new(),
+        },
         repo_override: None,
         output_json: true,
         task_platform: None,
@@ -180,7 +183,10 @@ fn apply_global_json_flag_sets_non_task_command_json_mode() {
         output_json: false,
     });
     let release_cmd = Command::Release(ReleaseArgs {
-        subcommand: ReleaseSubcommand::Status { check_gates: false },
+        subcommand: ReleaseSubcommand::Status {
+            check_gates: false,
+            identities: Vec::new(),
+        },
         repo_override: None,
         output_json: false,
         task_platform: None,

@@ -21,8 +21,8 @@ use effigy_manifest::{load_task_manifest, TASK_MANIFEST_FILE};
 use crate::prepare_helpers::{apply_bump, suggested_bump, unreleased_counts};
 use crate::{
     format_release_tag, git_head_sha, git_tag_exists, git_work_tree_clean, read_current_version,
-    resolve_config_path, resolve_sync_files_for_sources, resolve_version_source, ReleaseError,
-    ResolvedSyncFile, ResolvedVersionSource,
+    resolve_config_path, resolve_sync_entries, resolve_version_source, ReleaseError,
+    ResolvedSyncFile, ResolvedVersionSource, SyncFileKind, VersionFileKind,
 };
 
 /// The stage boundaries a Run can stop at for approval (contract 054 §3).
@@ -99,6 +99,10 @@ pub struct ResolvedIdentity {
     pub tag_format: Option<String>,
     pub follows: Option<String>,
     pub task: Option<String>,
+    /// A `semver` identity's changelog: its own, else the release's.
+    pub changelog_path: Option<PathBuf>,
+    /// The files this identity's version is written to beyond its version file.
+    pub sync_files: Vec<ResolvedSyncFile>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +151,9 @@ pub struct ReleasePipeline {
     pub targets: Vec<ResolvedTarget>,
     pub approvals: Vec<String>,
     pub approval_defaulted: bool,
+    /// The `--identity` selection this pipeline is scoped to, in declaration
+    /// order. Empty means every identity.
+    pub selected_identities: Vec<String>,
 }
 
 impl ReleasePipeline {
@@ -206,6 +213,23 @@ pub struct ReleaseIdentityPlan {
     pub tag_format: Option<String>,
     pub task: Option<String>,
     pub files: Vec<PathBuf>,
+    pub changelog_path: Option<PathBuf>,
+    pub sync_files: Vec<ResolvedSyncFile>,
+}
+
+/// One changelog the release reads, and the `semver` identities it feeds.
+#[derive(Debug, Clone)]
+pub struct ReleaseChangelogPlan {
+    pub path: PathBuf,
+    pub identities: Vec<String>,
+    pub valid: bool,
+    pub diagnostics: Vec<String>,
+    /// The valid `changelog.d` fragments beside this changelog.
+    pub fragments: Vec<changelog::Fragment>,
+    pub unreleased_counts: BTreeMap<String, usize>,
+    pub unreleased_empty: bool,
+    /// Versions this changelog already records.
+    pub released_versions: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -222,7 +246,12 @@ pub struct ReleaseArtifactPlan {
 pub struct ReleasePipelinePlan {
     pub repo_root: PathBuf,
     pub single_identity_shorthand: bool,
+    /// The `--identity` selection the plan is scoped to; empty means all.
+    pub selected_identities: Vec<String>,
+    /// The first `semver` identity's changelog, else `release.changelog`.
     pub changelog_path: PathBuf,
+    /// Every changelog the planned identities read.
+    pub changelogs: Vec<ReleaseChangelogPlan>,
     /// Whether this release reads the changelog at all: true when it has a
     /// `semver` identity (contract 054 §4.3).
     pub changelog_in_use: bool,
@@ -233,9 +262,6 @@ pub struct ReleasePipelinePlan {
     pub changelog_fragments: Vec<changelog::Fragment>,
     pub unreleased_counts: BTreeMap<String, usize>,
     pub unreleased_empty: bool,
-    /// Versions the changelog already records, for `--plan --version` and for
-    /// reporting that a planned version is not new.
-    pub existing_changelog_versions: Vec<String>,
     pub identities: Vec<ReleaseIdentityPlan>,
     pub gates: Vec<crate::ResolvedGate>,
     pub artifacts: Vec<ReleaseArtifactPlan>,
@@ -291,22 +317,29 @@ pub fn resolve_release_pipeline(root: &Path) -> Result<ReleasePipeline, ReleaseE
 
     let identities = resolve_identities(root, config, single_identity_shorthand)?;
 
+    let release_changelog = release_changelog_path(root, config)?;
+    let mut identities = identities;
     // Contract 054 §4.3: changelog bump rules apply only to `semver`
     // identities, so a release with none never reads — or requires — a
     // changelog. That is the §4.3 example's shape: no `changelog` key and no
     // file.
-    let changelog_path = resolve_config_path(
-        root,
-        config.and_then(|config| config.changelog.as_deref()),
-        "CHANGELOG.md",
-        "release.changelog",
-    )?;
-    if has_semver_identity(&identities) && !changelog_path.exists() {
-        return Err(ReleaseError::TaskInvocation(format!(
-            "release changelog path does not exist: {}",
-            changelog_path.display()
-        )));
+    for identity in &identities {
+        let Some(path) = &identity.changelog_path else {
+            continue;
+        };
+        if !path.exists() {
+            let owner = if *path == release_changelog {
+                "release".to_owned()
+            } else {
+                format!("release.identities.{}", identity.name)
+            };
+            return Err(ReleaseError::TaskInvocation(format!(
+                "{owner} changelog path does not exist: {}",
+                path.display()
+            )));
+        }
     }
+    reject_shared_fragment_directories(&identities)?;
     let gates = resolve_gates(config)?;
     let artifacts = resolve_artifacts(config);
     let targets = if single_identity_shorthand {
@@ -345,24 +378,8 @@ pub fn resolve_release_pipeline(root: &Path) -> Result<ReleasePipeline, ReleaseE
         }
     };
 
-    let version_sources: Vec<ResolvedVersionSource> = identities
-        .iter()
-        .filter(|identity| identity.kind == IdentityKind::Semver)
-        .filter_map(|identity| identity.version_source.clone())
-        .collect();
-    let sync_files = if version_sources.is_empty() {
-        if config
-            .map(|config| !config.sync_files.is_empty())
-            .unwrap_or(false)
-        {
-            return Err(ReleaseError::TaskInvocation(
-                "release.sync-files needs a `semver` identity: there is no version for a lockfile or package manifest to carry".to_owned(),
-            ));
-        }
-        Vec::new()
-    } else {
-        resolve_sync_files_for_sources(root, config, &version_sources)?
-    };
+    let sync_files = resolve_identity_sync_files(root, config, &mut identities)?;
+    let changelog_path = primary_changelog_path(&identities, &release_changelog);
 
     Ok(ReleasePipeline {
         repo_root: root.to_path_buf(),
@@ -379,7 +396,158 @@ pub fn resolve_release_pipeline(root: &Path) -> Result<ReleasePipeline, ReleaseE
         targets,
         approvals: approvals.0,
         approval_defaulted: approvals.1,
+        selected_identities: Vec::new(),
     })
+}
+
+fn release_changelog_path(
+    root: &Path,
+    config: Option<&ManifestReleaseConfig>,
+) -> Result<PathBuf, ReleaseError> {
+    resolve_config_path(
+        root,
+        config.and_then(|config| config.changelog.as_deref()),
+        "CHANGELOG.md",
+        "release.changelog",
+    )
+}
+
+pub(crate) fn primary_changelog_path(identities: &[ResolvedIdentity], fallback: &Path) -> PathBuf {
+    identities
+        .iter()
+        .find_map(|identity| identity.changelog_path.clone())
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+/// Fragments live in `changelog.d/` beside their changelog, so two different
+/// changelogs in one directory would both fold the same fragments.
+fn reject_shared_fragment_directories(identities: &[ResolvedIdentity]) -> Result<(), ReleaseError> {
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let changelogs = identities
+        .iter()
+        .filter_map(|identity| Some((identity, identity.changelog_path.as_ref()?)))
+        .collect::<Vec<_>>();
+    for (index, (first, first_path)) in changelogs.iter().enumerate() {
+        for (second, second_path) in &changelogs[index + 1..] {
+            if first_path == second_path {
+                continue;
+            }
+            let same_file = canonical(first_path) == canonical(second_path);
+            let same_directory =
+                first_path.parent().map(canonical) == second_path.parent().map(canonical);
+            if same_file || same_directory {
+                return Err(ReleaseError::TaskInvocation(format!(
+                    "release identities `{}` and `{}` name different changelogs ({} and {}) that share one `changelog.d/`; put each changelog in its own directory, or give both identities the same `changelog` path",
+                    first.name,
+                    second.name,
+                    first_path.display(),
+                    second_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve each `semver` identity's sync files and return their union.
+///
+/// An identity without its own list inherits `release.sync_files`; an inherited
+/// `Cargo.lock` follows only the inheritors versioned by a `Cargo.toml`, since a
+/// lockfile records no other identity's version.
+fn resolve_identity_sync_files(
+    root: &Path,
+    config: Option<&ManifestReleaseConfig>,
+    identities: &mut [ResolvedIdentity],
+) -> Result<Vec<ResolvedSyncFile>, ReleaseError> {
+    let version_sources: Vec<ResolvedVersionSource> = identities
+        .iter()
+        .filter_map(|identity| identity.version_source.clone())
+        .collect();
+    let Some(config) = config else {
+        return Ok(Vec::new());
+    };
+    if version_sources.is_empty() {
+        if !config.sync_files.is_empty() {
+            return Err(ReleaseError::TaskInvocation(
+                "release.sync-files needs a `semver` identity: there is no version for a lockfile or package manifest to carry".to_owned(),
+            ));
+        }
+        return Ok(Vec::new());
+    }
+
+    let own_entries = |name: &str| {
+        config
+            .identities
+            .iter()
+            .find(|(key, identity)| key.trim() == name && !identity.sync_files.is_empty())
+            .map(|(_, identity)| identity.sync_files.as_slice())
+    };
+    let inheritor_sources: Vec<ResolvedVersionSource> = identities
+        .iter()
+        .filter(|identity| own_entries(&identity.name).is_none())
+        .filter_map(|identity| identity.version_source.clone())
+        .collect();
+    let inherited = if inheritor_sources.is_empty() {
+        Vec::new()
+    } else {
+        resolve_sync_entries(
+            root,
+            "release.sync-files",
+            &config.sync_files,
+            &inheritor_sources,
+        )?
+    };
+
+    let is_version_file = |sync: &ResolvedSyncFile| {
+        version_sources
+            .iter()
+            .any(|source| source.path == sync.path)
+    };
+    // An identity with its own list is no inheritor, and its version file is
+    // still not the inherited list's to write.
+    if inherited.iter().any(is_version_file) {
+        return Err(ReleaseError::TaskInvocation(
+            "release.sync-files must not repeat the primary release version file".to_owned(),
+        ));
+    }
+
+    let mut union = inherited.clone();
+    for identity in identities.iter_mut() {
+        let Some(source) = identity.version_source.clone() else {
+            continue;
+        };
+        let Some(entries) = own_entries(&identity.name) else {
+            identity.sync_files = inherited
+                .iter()
+                .filter(|sync| {
+                    sync.kind != SyncFileKind::CargoLock
+                        || source.kind == VersionFileKind::CargoToml
+                })
+                .cloned()
+                .collect();
+            continue;
+        };
+        let field = format!("release.identities.{}.sync-files", identity.name);
+        identity.sync_files =
+            resolve_sync_entries(root, &field, entries, std::slice::from_ref(&source))?;
+        if let Some(clobbered) = identity
+            .sync_files
+            .iter()
+            .find(|sync| is_version_file(sync))
+        {
+            return Err(ReleaseError::TaskInvocation(format!(
+                "{field} must not repeat a release version file: {}",
+                clobbered.path.display()
+            )));
+        }
+        for sync in &identity.sync_files {
+            if !union.iter().any(|existing| existing.path == sync.path) {
+                union.push(sync.clone());
+            }
+        }
+    }
+    Ok(union)
 }
 
 fn reject_pipeline_keys_with_shorthand(config: &ManifestReleaseConfig) -> Result<(), ReleaseError> {
@@ -407,6 +575,8 @@ fn resolve_identities(
             tag_format: Some(tag_format),
             follows: None,
             task: None,
+            changelog_path: Some(release_changelog_path(root, config)?),
+            sync_files: Vec::new(),
         }]);
     }
 
@@ -464,6 +634,24 @@ fn resolve_identities(
                 kind.label()
             )));
         }
+        if kind != IdentityKind::Semver
+            && (identity.changelog.is_some() || !identity.sync_files.is_empty())
+        {
+            return Err(ReleaseError::TaskInvocation(format!(
+                "release.identities.{trimmed} is kind `{}`; `changelog` and `sync-files` belong to a `semver` identity",
+                kind.label()
+            )));
+        }
+        let changelog_path = match (kind, identity.changelog.as_deref()) {
+            (IdentityKind::Semver, Some(configured)) => Some(resolve_config_path(
+                root,
+                Some(configured),
+                "CHANGELOG.md",
+                &format!("release.identities.{trimmed}.changelog"),
+            )?),
+            (IdentityKind::Semver, None) => Some(release_changelog_path(root, Some(config))?),
+            _ => None,
+        };
         identities.push(ResolvedIdentity {
             name: trimmed.to_owned(),
             kind,
@@ -471,6 +659,8 @@ fn resolve_identities(
             tag_format,
             follows: identity.follows.as_ref().map(|name| name.trim().to_owned()),
             task: identity.task.clone(),
+            changelog_path,
+            sync_files: Vec::new(),
         });
     }
     Ok(identities)
@@ -712,6 +902,12 @@ fn validate_pipeline_shape(
                     identity.name
                 )));
             }
+            if leader.changelog_path != identity.changelog_path {
+                return Err(ReleaseError::TaskInvocation(format!(
+                    "release.identities.{} follows `{follows}` but reads a different changelog; identities that bump together release one set of notes, so give both the same `changelog`",
+                    identity.name
+                )));
+            }
         }
     }
 
@@ -796,101 +992,140 @@ pub fn plan_release_pipeline_with_version(
     root: &Path,
     version_override: Option<&semver::Version>,
 ) -> Result<ReleasePipelinePlan, ReleaseError> {
-    let pipeline = resolve_release_pipeline(root)?;
+    plan_release_pipeline_scoped(root, version_override, &[])
+}
+
+/// As [`plan_release_pipeline_with_version`], scoped to the `--identity`
+/// selection. An empty selection plans every identity.
+pub fn plan_release_pipeline_scoped(
+    root: &Path,
+    version_override: Option<&semver::Version>,
+    selection: &[String],
+) -> Result<ReleasePipelinePlan, ReleaseError> {
+    let pipeline = crate::selection::select_identities(resolve_release_pipeline(root)?, selection)?;
     let changelog_in_use = has_semver_identity(&pipeline.identities);
     // Changelog bump rules apply only to `semver` identities (contract 054
     // §4.3), so a release with none neither reads nor is blocked by a
     // changelog: the file may be absent or unparseable.
-    let (
-        parsed_changelog,
-        changelog_valid,
-        changelog_diagnostics,
-        changelog_fragments,
-        fragment_blockers,
-    ) = if changelog_in_use {
-        let source = load_changelog_source(&pipeline.changelog_path)?;
-        // Each fragment problem names its file and remedy in the blocker
-        // the Run refuses with, not only in the diagnostics list.
-        let fragment_blockers = source
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.rule.starts_with("fragment-"))
-            .map(|diagnostic| match &diagnostic.suggestion {
-                Some(remedy) => format!("{} (fix: {remedy})", diagnostic.message),
-                None => diagnostic.message.clone(),
-            })
-            .collect::<Vec<_>>();
+    let mut grouped: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for identity in &pipeline.identities {
+        let Some(path) = &identity.changelog_path else {
+            continue;
+        };
+        match grouped.iter_mut().find(|(known, _)| known == path) {
+            Some((_, names)) => names.push(identity.name.clone()),
+            None => grouped.push((path.clone(), vec![identity.name.clone()])),
+        }
+    }
+    let several = grouped.len() > 1;
+
+    let mut blockers = Vec::new();
+    let mut changelogs = Vec::with_capacity(grouped.len());
+    let mut parsed_changelogs: Vec<changelog::Changelog> = Vec::with_capacity(grouped.len());
+    for (path, names) in grouped {
+        let source = load_changelog_source(&path)?;
         let diagnostics = source
             .diagnostics
             .iter()
-            .map(ToString::to_string)
+            .map(|diagnostic| {
+                if several {
+                    format!("{}: {diagnostic}", path.display())
+                } else {
+                    diagnostic.to_string()
+                }
+            })
             .collect::<Vec<_>>();
-        let valid = diagnostics.is_empty();
-        (
-            Some(source.changelog),
-            valid,
-            diagnostics,
-            source.fragments.fragments,
-            fragment_blockers,
-        )
-    } else {
-        (None, true, Vec::new(), Vec::new(), Vec::new())
-    };
-    let counts = parsed_changelog
-        .as_ref()
-        .map(unreleased_counts)
-        .unwrap_or_default();
-    let unreleased_empty = counts.values().copied().sum::<usize>() == 0;
-    let initial_tag_current_version = pipeline.initial_tag_current_version
-        && parsed_changelog
-            .as_ref()
-            .is_some_and(|parsed| parsed.latest_version().is_none());
-
-    let mut blockers = Vec::new();
-    if changelog_in_use {
-        if !changelog_diagnostics.is_empty() {
+        let counts = unreleased_counts(&source.changelog);
+        let unreleased_empty = counts.values().copied().sum::<usize>() == 0;
+        let location = if several {
+            format!(" in {}", path.display())
+        } else {
+            String::new()
+        };
+        if !diagnostics.is_empty() {
             blockers.push(format!(
-                "changelog validation failed with {} issue(s)",
-                changelog_diagnostics.len()
+                "changelog validation failed with {} issue(s){location}",
+                diagnostics.len()
             ));
         }
-        blockers.extend(fragment_blockers);
+        // Each fragment problem names its file and remedy in the blocker the
+        // Run refuses with, not only in the diagnostics list.
+        blockers.extend(
+            source
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.rule.starts_with("fragment-"))
+                .map(|diagnostic| match &diagnostic.suggestion {
+                    Some(remedy) => format!("{}{location} (fix: {remedy})", diagnostic.message),
+                    None => format!("{}{location}", diagnostic.message),
+                }),
+        );
         if unreleased_empty {
-            blockers.push("unreleased changelog section has no entries".to_owned());
+            blockers.push(format!(
+                "unreleased changelog section has no entries{location}"
+            ));
         }
+        changelogs.push(ReleaseChangelogPlan {
+            path,
+            identities: names,
+            valid: diagnostics.is_empty(),
+            diagnostics,
+            fragments: source.fragments.fragments,
+            unreleased_counts: counts,
+            unreleased_empty,
+            released_versions: changelog_release_versions(&source.changelog),
+        });
+        parsed_changelogs.push(source.changelog);
     }
+    let changelog_for = |name: &str| {
+        changelogs
+            .iter()
+            .position(|group| group.identities.iter().any(|member| member == name))
+    };
 
     let mut identities: Vec<ReleaseIdentityPlan> = Vec::with_capacity(pipeline.identities.len());
     for identity in &pipeline.identities {
+        let parsed = changelog_for(&identity.name).map(|index| &parsed_changelogs[index]);
+        let initial_tag_current_version = pipeline.initial_tag_current_version
+            && parsed.is_some_and(|parsed| parsed.latest_version().is_none());
         identities.push(resolve_identity_plan(
             &pipeline,
             identity,
-            parsed_changelog.as_ref(),
+            parsed,
             initial_tag_current_version,
             &mut blockers,
         )?);
     }
-    let existing_changelog_versions = changelog_release_versions(parsed_changelog.as_ref());
     if let Some(version) = version_override {
-        apply_version_override(&mut identities, &existing_changelog_versions, version)?;
+        apply_version_override(
+            &mut identities,
+            |name| {
+                changelog_for(name)
+                    .map(|index| changelogs[index].released_versions.as_slice())
+                    .unwrap_or_default()
+            },
+            version,
+        )?;
     }
     bind_followers(&mut identities, &mut blockers);
 
-    let latest_changelog_version = parsed_changelog
-        .as_ref()
-        .and_then(|parsed| parsed.latest_version())
-        .and_then(|release| release.version.clone());
-    if let Some(latest) = latest_changelog_version {
-        for identity in identities
-            .iter()
-            .filter(|identity| identity.kind == IdentityKind::Semver)
-        {
-            if let Some(current) = &identity.current_version {
-                if latest != *current {
-                    blockers.push(format!(
-                        "version file reports {current} but latest changelog release is {latest}"
-                    ));
-                }
+    for identity in &identities {
+        let Some(index) = changelog_for(&identity.name) else {
+            continue;
+        };
+        let latest = parsed_changelogs[index]
+            .latest_version()
+            .and_then(|release| release.version.clone());
+        if let (Some(latest), Some(current)) = (latest, &identity.current_version) {
+            if latest != *current {
+                let location = if several {
+                    format!(" in {}", changelogs[index].path.display())
+                } else {
+                    String::new()
+                };
+                blockers.push(format!(
+                    "version file reports {current} but latest changelog release is {latest}{location}"
+                ));
             }
         }
     }
@@ -928,9 +1163,15 @@ pub fn plan_release_pipeline_with_version(
             }
         }
     }
-    if changelog_in_use && seen_files.insert(pipeline.changelog_path.clone()) {
-        files.push(pipeline.changelog_path.clone());
+    for group in &changelogs {
+        if seen_files.insert(group.path.clone()) {
+            files.push(group.path.clone());
+        }
     }
+    let changelog_fragments = changelogs
+        .iter()
+        .flat_map(|group| group.fragments.iter().cloned())
+        .collect::<Vec<_>>();
     for fragment in &changelog_fragments {
         if seen_files.insert(fragment.path.clone()) {
             files.push(fragment.path.clone());
@@ -944,17 +1185,29 @@ pub fn plan_release_pipeline_with_version(
 
     let working_tree_clean = git_work_tree_clean(root)?;
 
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (category, count) in changelogs
+        .iter()
+        .flat_map(|group| group.unreleased_counts.iter())
+    {
+        *counts.entry(category.clone()).or_default() += count;
+    }
+
     Ok(ReleasePipelinePlan {
         repo_root: root.to_path_buf(),
         single_identity_shorthand: pipeline.single_identity_shorthand,
+        selected_identities: pipeline.selected_identities.clone(),
         changelog_path: pipeline.changelog_path.clone(),
         changelog_in_use,
-        changelog_valid,
-        changelog_diagnostics,
+        changelog_valid: changelogs.iter().all(|group| group.valid),
+        changelog_diagnostics: changelogs
+            .iter()
+            .flat_map(|group| group.diagnostics.iter().cloned())
+            .collect(),
         changelog_fragments,
+        unreleased_empty: counts.values().copied().sum::<usize>() == 0,
         unreleased_counts: counts,
-        unreleased_empty,
-        existing_changelog_versions,
+        changelogs,
         identities,
         gates: pipeline.gates.clone(),
         artifacts,
@@ -1018,6 +1271,8 @@ fn resolve_identity_plan(
                 tag_format: identity.tag_format.clone(),
                 task: None,
                 files,
+                changelog_path: identity.changelog_path.clone(),
+                sync_files: identity.sync_files.clone(),
             })
         }
         IdentityKind::Source => {
@@ -1055,19 +1310,17 @@ fn release_plan_without_version(
         tag_format: None,
         task: identity.task.clone(),
         files: Vec::new(),
+        changelog_path: None,
+        sync_files: Vec::new(),
     }
 }
 
-fn changelog_release_versions(parsed: Option<&changelog::Changelog>) -> Vec<String> {
+fn changelog_release_versions(parsed: &changelog::Changelog) -> Vec<String> {
     parsed
-        .map(|parsed| {
-            parsed
-                .releases
-                .iter()
-                .filter_map(|release| release.version.as_ref().map(ToString::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+        .releases
+        .iter()
+        .filter_map(|release| release.version.as_ref().map(ToString::to_string))
+        .collect()
 }
 
 /// Apply `--version` to the single leading `semver` identity, the one that no
@@ -1075,9 +1328,9 @@ fn changelog_release_versions(parsed: Option<&changelog::Changelog>) -> Vec<Stri
 /// flag cannot say which leader it means, so a release with zero or several
 /// leaders refuses it. The override must move forward from the current
 /// version, and it cannot reuse a version the changelog already released.
-fn apply_version_override(
+fn apply_version_override<'a>(
     identities: &mut [ReleaseIdentityPlan],
-    existing_changelog_versions: &[String],
+    released_versions: impl Fn(&str) -> &'a [String],
     version: &semver::Version,
 ) -> Result<(), ReleaseError> {
     let leaders = identities
@@ -1118,7 +1371,7 @@ fn apply_version_override(
             "invalid `--version`: {version} must be greater than current version {current}"
         )));
     }
-    if existing_changelog_versions
+    if released_versions(name)
         .iter()
         .any(|existing| existing == &version.to_string())
     {

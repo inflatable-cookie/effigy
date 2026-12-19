@@ -21,8 +21,11 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
     let platform = args.task_platform.as_deref();
 
     match args.subcommand {
-        ReleaseSubcommand::Status { check_gates } => {
-            let status = collect_release_status(&resolved, check_gates, platform)?;
+        ReleaseSubcommand::Status {
+            check_gates,
+            identities,
+        } => {
+            let status = collect_release_status(&resolved, check_gates, identities, platform)?;
             // With `--check-gates`, the exit status reports the gate check
             // verdict independently of the optional next-version proposal: an
             // empty `[Unreleased]` section keeps `ready` false and stays
@@ -74,10 +77,13 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
                 Err(RunnerError::task_invocation(rendered))
             }
         }
-        ReleaseSubcommand::Plan { version_override } => {
+        ReleaseSubcommand::Plan {
+            version_override,
+            identities,
+        } => {
             let requested_version_override =
                 parse_version_override(version_override.as_deref(), "`release --plan --version`")?;
-            let plan = collect_release_plan(&resolved, requested_version_override)?;
+            let plan = collect_release_plan(&resolved, requested_version_override, &identities)?;
             if args.output_json {
                 let payload = release_plan_payload(&plan);
                 if plan.ready {
@@ -102,6 +108,7 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
             to,
             version_override,
             after_failed,
+            identities,
         } => {
             let version_override =
                 parse_version_override(version_override.as_deref(), "`release run --version`")?;
@@ -123,6 +130,7 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
                     },
                     stage,
                     version_override,
+                    identities,
                     platform,
                 )?,
             )
@@ -134,6 +142,7 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
                 ReleaseAction::Resume { run },
                 None,
                 None,
+                Vec::new(),
                 platform,
             )?,
         ),
@@ -154,6 +163,7 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
                 ReleaseAction::Approve { run },
                 None,
                 None,
+                Vec::new(),
                 platform,
             )?,
         ),
@@ -171,6 +181,7 @@ pub(super) fn run_release(args: ReleaseArgs) -> Result<String, RunnerError> {
                 },
                 None,
                 None,
+                Vec::new(),
                 platform,
             )?,
         ),

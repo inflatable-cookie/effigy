@@ -16,7 +16,10 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                 "--json",
             ],
             Command::Release(ReleaseArgs {
-                subcommand: ReleaseSubcommand::Status { check_gates: true },
+                subcommand: ReleaseSubcommand::Status {
+                    check_gates: true,
+                    identities: Vec::new(),
+                },
                 repo_override: Some(PathBuf::from("/tmp/repo")),
                 output_json: true,
                 task_platform: None,
@@ -46,6 +49,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                     to: Some("certify".to_owned()),
                     version_override: None,
                     after_failed: None,
+                    identities: Vec::new(),
                 },
                 repo_override: Some(PathBuf::from("/tmp/repo")),
                 output_json: true,
@@ -59,6 +63,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                     to: None,
                     version_override: Some("0.12.0".to_owned()),
                     after_failed: None,
+                    identities: Vec::new(),
                 },
                 repo_override: None,
                 output_json: false,
@@ -80,6 +85,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                     to: Some("prepare".to_owned()),
                     version_override: Some("0.12.0".to_owned()),
                     after_failed: None,
+                    identities: Vec::new(),
                 },
                 repo_override: None,
                 output_json: true,
@@ -93,6 +99,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                     to: Some("certify".to_owned()),
                     version_override: Some("0.18.0".to_owned()),
                     after_failed: None,
+                    identities: Vec::new(),
                 },
                 repo_override: None,
                 output_json: false,
@@ -115,6 +122,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
                     to: Some("certify".to_owned()),
                     version_override: Some("0.18.3".to_owned()),
                     after_failed: Some("failed-run".to_owned()),
+                    identities: Vec::new(),
                 },
                 repo_override: None,
                 output_json: false,
@@ -126,6 +134,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
             Command::Release(ReleaseArgs {
                 subcommand: ReleaseSubcommand::Plan {
                     version_override: None,
+                    identities: Vec::new(),
                 },
                 repo_override: Some(PathBuf::from("/tmp/repo")),
                 output_json: true,
@@ -137,6 +146,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
             Command::Release(ReleaseArgs {
                 subcommand: ReleaseSubcommand::Plan {
                     version_override: Some("0.2.8".to_owned()),
+                    identities: Vec::new(),
                 },
                 repo_override: None,
                 output_json: true,
@@ -148,6 +158,7 @@ fn parse_release_read_and_plan_commands_map_their_flags() {
             Command::Release(ReleaseArgs {
                 subcommand: ReleaseSubcommand::Plan {
                     version_override: None,
+                    identities: Vec::new(),
                 },
                 repo_override: None,
                 output_json: true,

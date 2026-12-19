@@ -110,6 +110,8 @@ Current built-in release commands:
   - the whole pipeline with no mutation: identities with their current and next
     versions, files to change, gates by stage, artifacts, targets and approval
     checkpoints; accepts `--version <SEMVER>` for a single `semver` identity
+    and `--identity <name>` to scope the release (section 4a), as `status` and
+    `run` do
 - `effigy release run [--to <stage>] [--version <SEMVER>]`
   - start a release Run, or continue the active one, up to `--to` (default
     `closeout`). `validate` checks a clean tree, the changelog, the version
@@ -516,6 +518,52 @@ through `release run`. A release with several identities gets one version file
 per identity, a `follows` link where they must move together, and its own
 `tag_format` per identity; the Run's `publish` stage pushes one annotated tag
 per identity.
+
+### Release trains and `--identity`
+
+A repository that cuts several trains on their own schedules gives each
+identity its own changelog, and its own sync files where it has them:
+
+```toml
+[release.identities.rust]
+version_file = "rust/Cargo.toml"
+changelog = "rust/CHANGELOG.md"      # fragments in rust/changelog.d/
+sync_files = ["rust/Cargo.lock"]
+tag_format = "rust-v{version}"
+
+[release.identities.ts]
+version_file = "ts/package.json"
+changelog = "ts/CHANGELOG.md"
+sync_files = ["ts/package-lock.json"]
+tag_format = "ts-v{version}"
+
+[release.targets.tags]
+kind = "tag"
+```
+
+```bash
+effigy release --plan --identity rust
+effigy release run --identity rust --identity ts
+```
+
+- `changelog` and `sync_files` belong to `semver` identities. An identity that
+  omits one inherits the release-level value. An inherited `Cargo.lock` follows
+  only the identities versioned by a `Cargo.toml`.
+- Each changelog's version bump comes from its own notes and fragments. Two
+  different changelogs can't sit in one directory, because they would share a
+  `changelog.d/`.
+- `--identity` works on `release status`, `release --plan` and `release run`.
+  Omit it to release every identity; a train with no notes then blocks the
+  whole release, so select the trains that have something to ship.
+- A selection is refused when it would half-release something shared: a
+  `follows` group (which must also share one `changelog`), a changelog, or a
+  sync file. A multi-train repository therefore gives each train its own.
+- A Run records its selection. `resume`, `approve` and `decide` keep it, and
+  `release run` refuses a different one until the Run finishes or is aborted.
+  Without the flag, `release status` reports an unfinished Run's selection.
+- An artifact or target named after an identity is skipped when that identity
+  isn't selected. Every other artifact, target and gate runs for any selection,
+  and a task reads the selected identities from `$EFFIGY_RELEASE_INPUT`.
 
 ## 5) Workflow Walkthrough
 

@@ -516,7 +516,9 @@ fn a_version_override_is_recorded_and_a_resume_from_before_prepare_cuts_the_same
     );
     assert_eq!(stopped.record.identities[0].tag.as_deref(), Some("v0.3.0"));
     assert_eq!(
-        active_release_version_override(&fixture.home, &fixture.root).expect("active override"),
+        active_release_candidate(&fixture.home, &fixture.root)
+            .expect("active candidate")
+            .and_then(|candidate| candidate.version_override),
         Some(version)
     );
 

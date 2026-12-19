@@ -784,12 +784,15 @@ pub struct ReleaseArgs {
 pub enum ReleaseSubcommand {
     Status {
         check_gates: bool,
+        /// `--identity`, repeatable; empty means every identity.
+        identities: Vec<String>,
     },
     Gates,
     /// `effigy release --plan`: the whole pipeline, no mutation (contract 054
     /// §5). Replaces the retired `simulate`.
     Plan {
         version_override: Option<String>,
+        identities: Vec<String>,
     },
     /// `effigy release run [--to <stage>] [--version <SEMVER>]`: one durable
     /// Run (054 §3, §5). `--version` cuts the named version instead of the
@@ -798,6 +801,8 @@ pub enum ReleaseSubcommand {
         to: Option<String>,
         version_override: Option<String>,
         after_failed: Option<String>,
+        /// The Run records it, so `resume` and `approve` keep the selection.
+        identities: Vec<String>,
     },
     /// `effigy release resume <run>`: continue from the last checkpoint.
     ResumeRun {

@@ -123,6 +123,15 @@ pub struct ManifestReleaseIdentityConfig {
     /// For `kind = "task"`: the task that prints this identity.
     #[serde(default)]
     pub task: Option<String>,
+    /// For `kind = "semver"`: this identity's own changelog. Its fragments live
+    /// in `changelog.d/` beside it. Absent means `release.changelog`.
+    #[serde(default)]
+    pub changelog: Option<String>,
+    /// For `kind = "semver"`: the files that carry this identity's version.
+    /// Absent or empty means `release.sync_files`.
+    #[serde(default, alias = "sync-files")]
+    #[schemars(extend("x-effigy-aliases" = ["sync-files"]))]
+    pub sync_files: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -265,6 +274,35 @@ verify = "release:verify:npm"
         assert_eq!(npm.check.as_deref(), Some("release:check:npm"));
         assert_eq!(npm.verify.as_deref(), Some("release:verify:npm"));
         assert_eq!(parsed.approve, Some(vec!["publish".to_owned()]));
+    }
+
+    #[test]
+    fn release_identity_changelog_and_sync_files_parse_and_default_to_absent() {
+        let parsed: ManifestReleaseConfig = toml::from_str(
+            r#"
+[identities.rust]
+version_file = "rust/Cargo.toml"
+changelog = "rust/CHANGELOG.md"
+sync_files = ["rust/Cargo.lock"]
+
+[identities.ts]
+version_file = "ts/package.json"
+sync-files = ["ts/package-lock.json"]
+
+[identities.config]
+version_file = "config/VERSION"
+"#,
+        )
+        .expect("parse per-identity changelog and sync files");
+        let identity = |name: &str| parsed.identities.get(name).expect("identity");
+        assert_eq!(
+            identity("rust").changelog.as_deref(),
+            Some("rust/CHANGELOG.md")
+        );
+        assert_eq!(identity("rust").sync_files, ["rust/Cargo.lock"]);
+        assert_eq!(identity("ts").sync_files, ["ts/package-lock.json"]);
+        assert_eq!(identity("config").changelog, None);
+        assert!(identity("config").sync_files.is_empty());
     }
 
     #[test]

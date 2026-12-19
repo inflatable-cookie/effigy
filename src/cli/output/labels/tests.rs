@@ -91,7 +91,10 @@ fn command_kind_and_name_maps_command_variants() {
         output_json: false,
     });
     let release = Command::Release(ReleaseArgs {
-        subcommand: ReleaseSubcommand::Status { check_gates: false },
+        subcommand: ReleaseSubcommand::Status {
+            check_gates: false,
+            identities: Vec::new(),
+        },
         repo_override: None,
         output_json: false,
         task_platform: None,
