@@ -657,3 +657,33 @@ fn only_a_changed_meaning_or_a_live_wait_is_written() {
 fn base_clock() -> Instant {
     Instant::now()
 }
+
+#[test]
+fn background_hosts_are_not_launch_barriers() {
+    let now = Instant::now();
+    let order = SessionOrder::new(
+        ["jobs", "setup", "front"]
+            .into_iter()
+            .map(|name| OrderEntry {
+                name: name.to_owned(),
+                waits_for: vec![],
+                waits_for_readiness: false,
+                after_environment: false,
+            })
+            .collect(),
+    );
+    let mut waits = EntryWaits::new(order, None, now);
+    waits.set_host_launch_order(
+        vec!["jobs".into(), "setup".into(), "front".into()],
+        ["setup".into()].into_iter().collect(),
+        ["jobs".into()].into_iter().collect(),
+    );
+    assert_eq!(waits.state("setup", now).unwrap().waiting_on, None);
+    assert_eq!(
+        waits.state("front", now).unwrap().waiting_on,
+        Some(WaitOn::Launch {
+            name: "setup".into(),
+            phase: EntryPhase::Waiting
+        })
+    );
+}

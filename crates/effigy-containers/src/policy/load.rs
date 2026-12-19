@@ -1127,6 +1127,7 @@ fn resolve_host_process(
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
         depends_on: entry.depends_on.clone(),
+        background: entry.background,
         listener: entry.listener.as_ref().map(|listener| {
             let declared = listener.route.domain.clone();
             EffectiveManagedHostListener {

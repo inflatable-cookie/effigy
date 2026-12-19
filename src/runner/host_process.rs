@@ -834,6 +834,7 @@ mod tests {
             cwd: PathBuf::new(),
             env: Vec::new(),
             depends_on: Vec::new(),
+            background: false,
             listener: None,
             restart,
             restart_delay_ms: 10,
@@ -859,14 +860,13 @@ mod tests {
     #[test]
     fn host_process_owned_stop_names_pid_and_sigkill_after_grace() {
         let fixture = fixture();
-        let policy = policy(
-            &fixture.checkout,
-            vec![host_process(
-                "app",
-                "trap '' TERM; exec /bin/sleep 120",
-                HostProcessRestart::Never,
-            )],
+        let mut app = host_process(
+            "app",
+            "trap '' TERM; exec /bin/sleep 120",
+            HostProcessRestart::Never,
         );
+        app.background = true;
+        let policy = policy(&fixture.checkout, vec![app]);
         super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
             .expect("host process starts");
         let dir = host_process_dir_for_policy(&fixture.checkout, &policy);
