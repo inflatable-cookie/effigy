@@ -1,0 +1,1 @@
+Ephemeral container host port bindings now detect and recover from unrelated host loopback listeners during bring-up and gateway registration by recreating only the colliding service with a host-verified free loopback port, while explicit and fixed port collisions continue to be refused.
