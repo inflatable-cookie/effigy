@@ -116,6 +116,39 @@ fn repo_prune_skips_volume_mounted_after_inventory() {
 }
 
 #[test]
+fn unverified_in_use_volume_is_counted_without_identity() {
+    let fixture = VolumeFixture::new();
+    fixture.volume("late-cache", json!({"com.effigy.repo-root": "relative"}));
+    fs::write(fixture.root().join("initial-mount"), "").unwrap();
+    let report = fixture.run(&["prune", "--dormant", "--yes"]);
+    assert_eq!(report["unverified_skipped_count"], 1, "{report}");
+    assert_eq!(report["skipped_count"], 0, "{report}");
+    assert!(!report.to_string().contains("late-cache"), "{report}");
+}
+
+#[test]
+fn disappeared_candidate_is_reported() {
+    let fixture = VolumeFixture::new();
+    fixture.volume("late-cache", json!({"com.effigy.repo-root": fixture.repo}));
+    fs::write(fixture.root().join("disappear"), "").unwrap();
+    let report = fixture.run(&["prune", "--dormant", "--yes"]);
+    assert_eq!(report["disappeared_skipped_count"], 1, "{report}");
+    assert!(fixture.removals().is_empty());
+}
+
+#[test]
+fn incomplete_recheck_and_verification_fail_closed() {
+    for flag in ["fail-recheck", "fail-verify"] {
+        let fixture = VolumeFixture::new();
+        fixture.volume("late-cache", json!({"com.effigy.repo-root": fixture.repo}));
+        fs::write(fixture.root().join(flag), "").unwrap();
+        let output = fixture.output(&["prune", "--dormant", "--yes"]);
+        assert!(!output.status.success(), "{flag}");
+        assert!(fixture.removals().is_empty(), "{flag}");
+    }
+}
+
+#[test]
 fn repo_prune_respects_runtime_refusal_after_recheck() {
     let fixture = VolumeFixture::new();
     fixture.volume("late-cache", json!({"com.effigy.repo-root": fixture.repo}));
@@ -240,14 +273,24 @@ const FAKE_DOCKER: &str = r#"#!/bin/sh
 set -eu
 case "$*" in
     'ps --format '*)
+        if [ -f "$VOLUME_FIXTURE/seen-ps" ] && [ -f "$VOLUME_FIXTURE/fail-recheck" ]; then exit 1; fi
+        if [ -f "$VOLUME_FIXTURE/seen-ps" ] && [ -f "$VOLUME_FIXTURE/disappear" ]; then rm "$VOLUME_FIXTURE/volumes/late-cache"; fi
+        if [ -f "$VOLUME_FIXTURE/initial-mount" ]; then
+            printf 'late-container\tUp 1 minute\t\tfixture-web-dev\t%s\tapp\n' "$VOLUME_FIXTURE/checkout"
+        fi
         if [ -f "$VOLUME_FIXTURE/late-mount" ]; then
             if [ -f "$VOLUME_FIXTURE/seen-ps" ]; then
                 printf 'late-container\tUp 1 minute\t\tfixture-web-dev\t%s\tapp\n' "$VOLUME_FIXTURE/checkout"
             else touch "$VOLUME_FIXTURE/seen-ps"; fi
-        fi ;;
+        fi
+        touch "$VOLUME_FIXTURE/seen-ps" ;;
     'inspect late-container') printf '[{"Mounts":[{"Type":"volume","Name":"late-cache","Destination":"/data"}]}]\n' ;;
     'volume ls --format '*)
-        for path in "$VOLUME_FIXTURE/volumes/"*; do printf '%s\n' "${path##*/}"; done ;;
+        for path in "$VOLUME_FIXTURE/volumes/"*; do [ -f "$path" ] || continue; printf '%s\n' "${path##*/}"; done ;;
+    'volume inspect late-cache')
+        if [ -f "$VOLUME_FIXTURE/fail-verify" ] && [ -f "$VOLUME_FIXTURE/seen-inspect" ]; then exit 1; fi
+        touch "$VOLUME_FIXTURE/seen-inspect"
+        printf '['; cat "$VOLUME_FIXTURE/volumes/late-cache"; printf ']\n' ;;
     'volume inspect replaced-cache')
         printf '['
         cat "$VOLUME_FIXTURE/replaced.json"

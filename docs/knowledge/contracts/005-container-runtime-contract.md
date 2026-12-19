@@ -1033,9 +1033,13 @@ Prune preserves in-use and persistent volumes. Explicit
 
 Repo-scoped volume prune reports `persistent_skipped_count` and
 `unverified_skipped_count` as aggregate JSON counts, without identifying
-unverified volumes. These counts are additional to the existing `skipped_count`.
-It refreshes attachment discovery before removal; a non-forced runtime removal
-still decides whether a volume acquired after that check can be removed.
+unverified volumes. These repo-only counts are separate from `skipped_count`:
+an in-use volume with unverified ownership is counted as unverified rather than
+included in `volumes` or `skipped_count`, to avoid exposing its identity. A
+`disappeared_skipped_count` records candidates absent from the recheck. Incomplete
+discovery or verification aborts the prune, which may already have removed earlier
+volumes. A non-forced runtime removal still decides whether a volume acquired
+after the recheck can be removed.
 
 The focused `test:containers:generations:cli` proof snapshots bytes and filesystem
 metadata around status, hosts, scope, plan, render and logs for a migrated `compose_file`

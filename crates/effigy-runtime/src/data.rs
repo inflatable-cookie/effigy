@@ -645,6 +645,7 @@ where
         let mut entries = Vec::new();
         let mut persistent_skipped = 0u64;
         let mut unverified_skipped = 0u64;
+        let mut disappeared_skipped = 0u64;
         for (index, volume) in volumes.into_iter().enumerate() {
             let done = index as u64 + 1;
             let name = volume.name.clone();
@@ -675,19 +676,18 @@ where
                 continue;
             }
             // Re-inventory immediately before removal. Fail closed on incomplete
-            // discovery or a disappeared volume; the non-forced rm remains the
+            // discovery; a disappeared volume is skipped. The non-forced rm remains the
             // final authority for a mount that arrives after this check.
             let refreshed =
                 collect_global_volume_entries(repo_root, false, &run_runtime_volume_capture)
                     .into_complete_entries()?;
-            let current = refreshed
+            let Some(current) = refreshed
                 .iter()
                 .find(|entry| entry.profile == volume.profile && entry.name == name)
-                .ok_or_else(|| {
-                    EffigyRuntimeError::task_invocation(format!(
-                        "volume `{name}` disappeared during prune"
-                    ))
-                })?;
+            else {
+                disappeared_skipped += 1;
+                continue;
+            };
             if current.in_use {
                 entries.push(ContainerVolumePruneEntry {
                     name: volume.name,
@@ -732,9 +732,12 @@ where
         );
         report.json["persistent_skipped_count"] = persistent_skipped.into();
         report.json["unverified_skipped_count"] = unverified_skipped.into();
-        report.success_text.push_str(&format!(
-            "\n[info] additionally skipped {persistent_skipped} persistent and {unverified_skipped} unverified volume(s)"
-        ));
+        report.json["disappeared_skipped_count"] = disappeared_skipped.into();
+        if persistent_skipped + unverified_skipped + disappeared_skipped > 0 {
+            report.success_text.push_str(&format!(
+                "\n[info] additionally skipped {persistent_skipped} persistent, {unverified_skipped} unverified and {disappeared_skipped} disappeared volume(s)"
+            ));
+        }
         Ok(render_container_report(report, output_json))
     })
 }
