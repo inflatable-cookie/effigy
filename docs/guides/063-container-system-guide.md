@@ -821,9 +821,9 @@ Compose sees it as external, and ownership never verifies, adopts or removes it
 as checkout data. `shared_cache` binds `<effigy_home>/shared/<name>`, which
 Effigy creates before Compose runs. The name must be a Docker volume name, or a
 single path segment, so it cannot leave its root. Neither form can declare
-`catalog = true`. A declared mount takes its guest target over the legacy
-php-fpm Composer defaults, so a bundle can declare its own Composer mounts;
-those defaults stay until they are retired.
+`catalog = true`. No catalog service adds Composer mounts on its own: a
+workspace or bundle that wants a shared Composer home or cache declares them as
+above.
 
 `container up` resolves these optional sources after runtime and shared
 service preparation, just before it submits the primary Compose up. A source

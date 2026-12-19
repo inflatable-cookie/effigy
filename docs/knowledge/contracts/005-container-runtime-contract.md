@@ -984,12 +984,10 @@ own Compose projects and volumes.
 Host-shared named volumes are outside checkout ownership. A workspace mount
 declares its named volume's owner, and the render carries the resulting names
 into the policy (`Rendered::shared_named_volumes`), so ownership never infers
-the classification from a volume name. The built-in shared Composer home
-(`effigy-shared-composer-home`) is the first such volume: every PHP workspace
-on the machine mounts the same one. A workspace mount table's `shared_volume`
-declares the same classification for any named volume the manifest names; the
-built-in remains a legacy php-fpm default until those defaults retire. A host-shared volume enters the rendered
-workspace Compose as an external volume, whether or not the input already
+the classification from a volume name. A workspace mount table's `shared_volume`
+declares it for the named volume the manifest names; a shared Composer home, for
+example, is one such declaration, never a catalog default. A host-shared volume
+enters the rendered workspace Compose as an external volume, whether or not the input already
 declares that source: the mount uses the compact platform name and the rewrite
 keeps the injected source definition beside it, so both names are the
 machine's. Compose therefore never creates, relabels or deletes it, and an
@@ -2294,8 +2292,8 @@ alias address belongs to the routes registered at `up`.
 
 ### Bind-source preparation
 
-Policy assembly and validation resolve declared media paths and the shared
-Composer cache mount without creating their directories. Activation calls
+Policy assembly and validation resolve declared media paths and `shared_cache`
+mounts without creating their directories. Activation calls
 `policy::mounts::prepare_container_mount_sources` before Compose uses them,
 including detached admission and task preparation. Media sources are revalidated
 against the checkout at Prepare; other host mounts remain user-owned.

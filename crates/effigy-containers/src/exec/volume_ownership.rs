@@ -798,7 +798,10 @@ mod tests {
 
     use super::*;
     use crate::exec::compose_ops::tests::{write_fake_docker, PathGuard};
-    use crate::workspace::{compact_named_volume_name, SHARED_COMPOSER_HOME_VOLUME_SOURCE};
+    use crate::workspace::compact_named_volume_name;
+
+    /// A host-shared volume name as a manifest `shared_volume` declares it.
+    const SHARED_COMPOSER_HOME_VOLUME_SOURCE: &str = "effigy-shared-composer-home";
 
     fn workspace_policy(
         root: &Path,
@@ -1280,6 +1283,9 @@ default_workspace = "app"
 [systems.dev.workspaces.app]
 container = "web"
 working_dir = "/var/www/html"
+mounts = [
+  { shared_volume = "effigy-shared-composer-home", target = "/home/dev/.config/composer" },
+]
 "#,
             )
             .expect("write manifest");

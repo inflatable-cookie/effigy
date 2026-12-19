@@ -1626,41 +1626,16 @@ container = "web"
     });
 }
 
-/// One PHP workspace, three composer-state modes: an enabled host composer
-/// home replaces the shared one, the default mounts the shared cache and home,
-/// and disabling both shared mounts removes them.
+/// The `php-fpm` catalog implies no Composer mounts: a workspace gets a
+/// Composer home or cache only by declaring it.
 #[test]
-fn composer_mount_modes() {
-    #[derive(Clone, Copy)]
-    enum ComposerMount {
-        HostHome,
-        Shared,
-        Disabled,
-    }
-
-    let cases: [(&str, ComposerMount, &str); 3] = [
-        (
-            "the host composer home is enabled",
-            ComposerMount::HostHome,
-            "mount_host_composer_home = true",
-        ),
-        ("the default shared mounts", ComposerMount::Shared, ""),
-        (
-            "both shared mounts are disabled",
-            ComposerMount::Disabled,
-            "mount_shared_composer_auth = false\nmount_shared_composer_cache = false",
-        ),
-    ];
-    for (name, mode, params) in cases {
-        with_temp_effigy_home("catalog-php-composer", |home| {
-            let _lock = crate::test_env_lock();
-            let root = temp_repo("catalog-php-composer");
-            let host_composer_home = root.join("host-composer-home");
-            fs::create_dir_all(&host_composer_home).expect("mkdir host composer home");
-            fs::write(
-                root.join("effigy.toml"),
-                format!(
-                    r#"
+fn php_fpm_workspace_without_declared_mounts_has_no_composer_mounts() {
+    with_temp_effigy_home("catalog-php-no-composer-mounts", |home| {
+        let _lock = crate::test_env_lock();
+        let root = temp_repo("catalog-php-no-composer-mounts");
+        fs::write(
+            root.join("effigy.toml"),
+            r#"
 [containers]
 default = "web"
 
@@ -1670,7 +1645,6 @@ primary_service = "app"
 [containers.web.services.app]
 catalog = "php-fpm"
 version = "8.3"
-{params}
 
 [systems.dev]
 default_workspace = "app"
@@ -1678,109 +1652,30 @@ default_workspace = "app"
 [systems.dev.workspaces.app]
 container = "web"
 working_dir = "/var/www/html"
-"#
-                ),
-            )
-            .expect("write manifest");
+"#,
+        )
+        .expect("write manifest");
 
-            let policy = with_test_host_composer_home(Some(&host_composer_home), || {
-                crate::tests::fixture_policy(&root, Some("web")).expect("policy")
-            });
-            if matches!(mode, ComposerMount::Shared) {
-                assert!(!home.join("shared/composer-cache").exists(), "{name}");
-                crate::policy::mounts::prepare_container_mount_sources(&policy)
-                    .expect("prepare cache");
-                assert!(home.join("shared/composer-cache").is_dir(), "{name}");
-            }
-            let rewritten = policy
-                .read_compose(&policy.compose_files[0])
-                .expect("read compose");
-            let document: serde_yaml::Value =
-                serde_yaml::from_str(&rewritten).expect("parse rewritten compose");
-            let mounts: Vec<&str> = document["services"]["app"]["volumes"]
-                .as_sequence()
-                .map(|volumes| {
-                    volumes
-                        .iter()
-                        .filter_map(serde_yaml::Value::as_str)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let with_target = |target: &str| -> Vec<&&str> {
-                mounts
-                    .iter()
-                    .filter(|mount| mount.ends_with(target))
-                    .collect()
-            };
-            let host_mount = format!(
-                "{}:/home/dev/.config/composer",
-                host_composer_home.display()
-            );
-            match mode {
-                ComposerMount::HostHome => {
-                    assert_eq!(
-                        with_target(":/home/dev/.config/composer"),
-                        [&host_mount.as_str()],
-                        "{name}"
-                    );
-                    assert_eq!(
-                        with_target(":/home/dev/.cache/composer").len(),
-                        1,
-                        "{name}: the cache stays shared"
-                    );
-                }
-                ComposerMount::Shared => {
-                    assert_eq!(
-                        with_target(":/home/dev/.config/composer").len(),
-                        1,
-                        "{name}"
-                    );
-                    let shared = with_target(":/home/dev/.config/composer")[0];
-                    assert!(
-                        shared.starts_with("efv-"),
-                        "the shared home is a managed volume: {shared}"
-                    );
-                    // The Composer home is shared with every other PHP
-                    // workspace, so it enters Compose as an external volume:
-                    // Compose then never creates, relabels or deletes it, and
-                    // one checkout's reset keeps the machine's copy.
-                    let source = shared.split(':').next().expect("mount source");
-                    assert_eq!(
-                        document["volumes"][source]["external"].as_bool(),
-                        Some(true),
-                        "the shared Composer home must be external: {document:?}"
-                    );
-                    // The render carries that classification into the policy,
-                    // which is what volume ownership reads.
-                    let render = policy.render.as_ref().expect("rendered policy");
-                    assert!(
-                        render.shared_named_volumes.contains(source),
-                        "the render reports the shared Composer home: {:?}",
-                        render.shared_named_volumes
-                    );
-                    assert_eq!(with_target(":/home/dev/.cache/composer").len(), 1, "{name}");
-                }
-                ComposerMount::Disabled => {
-                    assert!(
-                        with_target(":/home/dev/.config/composer").is_empty(),
-                        "{name}"
-                    );
-                    assert!(
-                        with_target(":/home/dev/.cache/composer").is_empty(),
-                        "{name}"
-                    );
-                }
-            }
-        });
-    }
+        let policy = load_prepared_policy(&root, Some("web")).expect("policy");
+
+        let document = parsed_compose(&policy, 0);
+        let volumes = service_volumes(&document, "app");
+        assert!(
+            !volumes.iter().any(|mount| {
+                mount.contains(":/home/dev/.config/composer")
+                    || mount.contains(":/home/dev/.cache/composer")
+            }),
+            "no implicit composer mounts: {volumes:?}"
+        );
+        assert!(!home.join("shared/composer-cache").exists());
+    });
 }
 
 /// A PHP stack that declares its Composer home and cache as structured
-/// workspace mounts takes both targets from the declaration: the legacy
-/// php-fpm defaults yield (no duplicate guest mount), the cache directory is
+/// workspace mounts gets one guest mount per target, the cache directory is
 /// created at prepare, and the declared home is a host-shared volume.
 #[test]
-fn declared_shared_mounts_take_precedence_over_php_fpm_composer_defaults() {
+fn declared_shared_mounts_provide_the_composer_home_and_cache() {
     with_temp_effigy_home("catalog-php-declared-shared-mounts", |home| {
         let _lock = crate::test_env_lock();
         let root = temp_repo("catalog-php-declared-shared-mounts");
@@ -1811,9 +1706,8 @@ mounts = [
         )
         .expect("write manifest");
 
-        // A duplicate guest target would fail here, at policy load.
-        let policy = crate::tests::fixture_policy(&root, Some("web"))
-            .expect("declared shared mounts replace the php-fpm defaults");
+        let policy =
+            crate::tests::fixture_policy(&root, Some("web")).expect("declared shared mounts");
         let cache = home.join("shared").join("composer-cache");
         assert!(!cache.exists(), "policy load does not create the cache");
         crate::policy::mounts::prepare_container_mount_sources(&policy).expect("prepare cache");
@@ -1860,6 +1754,13 @@ mounts = [
             Some(true),
             "the declared shared volume is external: {document:?}"
         );
+        // The render carries that classification into the policy, which is
+        // what volume ownership reads.
+        assert!(
+            render.shared_named_volumes.contains(shared_home),
+            "the render reports the declared volume: {:?}",
+            render.shared_named_volumes
+        );
         assert!(
             policy.is_host_shared_volume(shared_home),
             "volume ownership reads the declared volume as host-shared"
@@ -1883,10 +1784,8 @@ fn generated_php_workspace_host_integration_and_shared_service_stack_proof_stays
     with_temp_effigy_home("catalog-php-host-integration-proof", |_| {
         let _lock = crate::test_env_lock();
         let root = temp_repo("catalog-php-host-integration-proof");
-        let host_composer_home = root.join("host-composer-home");
         let ssh_dir = root.join("ssh-home");
         let sibling = tempfile::tempdir().expect("external sibling tempdir");
-        fs::create_dir_all(&host_composer_home).expect("mkdir host composer home");
         fs::create_dir_all(&ssh_dir).expect("mkdir ssh dir");
         fs::create_dir_all(sibling.path().join("public")).expect("mkdir sibling public");
         fs::write(ssh_dir.join("config"), "Host gideonreeling.co.uk\n").expect("write ssh config");
@@ -1910,7 +1809,6 @@ mounts = [
 [containers.web.services.app]
 catalog = "php-fpm"
 version = "8.3"
-mount_host_composer_home = true
 ssh_dir_path = "{}"
 
 [containers.web.services.db]
@@ -1935,9 +1833,7 @@ working_dir = "/var/www/html"
         )
         .expect("write manifest");
 
-        let policy = with_test_host_composer_home(Some(&host_composer_home), || {
-            load_prepared_policy(&root, Some("web")).expect("policy")
-        });
+        let policy = load_prepared_policy(&root, Some("web")).expect("policy");
         let document = parsed_compose(&policy, 0);
         let volumes = service_volumes(&document, "app");
         let mut efv_targets: Vec<&str> = volumes
@@ -1958,17 +1854,6 @@ working_dir = "/var/www/html"
                 "/var/www/html/.effigy/state",
             ],
             "the stack keeps exactly its three managed mounts: {volumes:?}"
-        );
-        assert!(
-            volumes.contains(&format!(
-                "{}:/home/dev/.config/composer",
-                host_composer_home.display()
-            )),
-            "rewritten compose should mount the host composer home: {document:?}"
-        );
-        assert!(
-            !volumes.contains(&"effigy-shared-composer-home:/home/dev/.config/composer".to_owned()),
-            "workspace proof should not fall back to the shared composer-home volume when host composer home is enabled: {document:?}"
         );
         assert!(
             volumes.contains(&format!("{}:/home/dev/.ssh:ro", ssh_dir.display())),

@@ -405,9 +405,6 @@ PHP-FPM workspace / application server.
     workspace-side servers such as a Vite/Zest dev process
   - `node_version` (default `""`)
   - `node_global_packages` (default `""`)
-  - `mount_host_composer_home` (default `false`)
-  - `mount_shared_composer_auth` (default `true`)
-  - `mount_shared_composer_cache` (default `true`)
   - `composer_global_packages` (default `""`)
 - Exposed ports: none by default; explicit `host_ports` can publish
   workspace-side development servers.
@@ -423,27 +420,16 @@ PHP-FPM workspace / application server.
   same environment.
 - Gateway: not itself HTTP-facing; pair with `nginx` for route exposure.
 
-Composer state knobs:
+Composer state:
 
-- `mount_host_composer_home = true` revives the old full host Composer-home
-  bind. Leave this off unless a repo explicitly wants host-owned global tools.
-- `mount_shared_composer_auth = true` mounts one Effigy-managed shared
-  Composer-home volume at `/home/dev/.config/composer` so PHP workspaces can
-  reuse the same auth, config, and Composer global state without binding the
-  host Composer directory. That volume belongs to the machine, not to a
-  checkout: every PHP workspace mounts the same one, a second environment is
-  never asked to prove it created it, and no checkout's reset or retirement
-  removes it. Effigy creates it host-wide the first time a workspace needs it.
-- `mount_shared_composer_cache = true` mounts an Effigy-managed shared Composer
-  download cache for faster repeated installs.
-
-The normal path is:
-
-- shared Composer home on a named Docker volume
-- shared cache under `~/.effigy/shared/composer-cache/`
-- `COMPOSER_CACHE_DIR` is pinned to `/home/dev/.cache/composer` so Composer
-  actually uses the shared cache mount rather than defaulting back under
-  `COMPOSER_HOME`
+- The service adds no Composer mounts. `COMPOSER_HOME` is
+  `/home/dev/.config/composer` and `COMPOSER_CACHE_DIR` is
+  `/home/dev/.cache/composer`; both stay inside the container unless the
+  workspace declares mounts there.
+- To share them across PHP checkouts, declare `shared_volume` and
+  `shared_cache` entries on the workspace `mounts` (see the
+  [container system guide](063-container-system-guide.md)). A bundle can declare
+  them for its users.
 
 PHP runtime defaults:
 

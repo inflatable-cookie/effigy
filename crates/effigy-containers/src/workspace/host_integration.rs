@@ -5,21 +5,9 @@ use std::process::Command as ProcessCommand;
 
 use effigy_manifest::{ManifestContainerConfig, ManifestContainerServiceConfig};
 
-use crate::{
-    catalog_resolver, mount_spec::expand_host_path, policy_support::effigy_home_dir,
-    ContainerPolicyError,
-};
+use crate::{catalog_resolver, mount_spec::expand_host_path, ContainerPolicyError};
 
 use super::{NamedVolumeOwner, RenderedWorkspaceMount};
-
-pub(super) const PHP_FPM_COMPOSER_HOME_TARGET: &str = "/home/dev/.config/composer";
-pub(super) const PHP_FPM_COMPOSER_CACHE_TARGET: &str = "/home/dev/.cache/composer";
-/// The one Composer home named volume Effigy shares across every PHP
-/// workspace on this host. It holds Composer auth and global state, so its
-/// lifetime belongs to the machine rather than to any single checkout. The
-/// mount declares that ownership, and the render carries the resulting name
-/// into the policy's host-shared volume set.
-pub(crate) const SHARED_COMPOSER_HOME_VOLUME_SOURCE: &str = "effigy-shared-composer-home";
 
 /// Container target for the host `~/.gitconfig` mount.
 const HOST_GIT_CONFIG_TARGET: &str = "/home/dev/.gitconfig";
@@ -322,87 +310,6 @@ pub(super) fn host_root_ca_mounts(cas: &HostRootCas) -> Vec<RenderedWorkspaceMou
     .collect()
 }
 
-pub(crate) fn build_host_composer_home_mount(
-    config: &ManifestContainerConfig,
-    primary_service: &str,
-) -> Result<Option<RenderedWorkspaceMount>, ContainerPolicyError> {
-    let Some(service) = config.services.get(primary_service) else {
-        return Ok(None);
-    };
-    if effigy_catalog::service_name(&service.catalog) != "php-fpm"
-        || !service_bool_param(service, "mount_host_composer_home", false)
-    {
-        return Ok(None);
-    }
-    let Some(host_composer_home) = detect_host_composer_home()? else {
-        return Ok(None);
-    };
-    Ok(Some(RenderedWorkspaceMount {
-        target: PHP_FPM_COMPOSER_HOME_TARGET.to_owned(),
-        rendered: format!(
-            "{}:{}",
-            host_composer_home.display(),
-            PHP_FPM_COMPOSER_HOME_TARGET
-        ),
-        source: None,
-        named_volume: None,
-        named_volume_owner: NamedVolumeOwner::Checkout,
-        shared_cache_dir: None,
-    }))
-}
-
-pub(crate) fn build_shared_composer_home_mount(
-    config: &ManifestContainerConfig,
-    primary_service: &str,
-) -> Result<Option<RenderedWorkspaceMount>, ContainerPolicyError> {
-    let Some(service) = config.services.get(primary_service) else {
-        return Ok(None);
-    };
-    if effigy_catalog::service_name(&service.catalog) != "php-fpm"
-        || !service_bool_param(service, "mount_shared_composer_auth", true)
-    {
-        return Ok(None);
-    }
-    Ok(Some(RenderedWorkspaceMount {
-        target: PHP_FPM_COMPOSER_HOME_TARGET.to_owned(),
-        rendered: format!("{SHARED_COMPOSER_HOME_VOLUME_SOURCE}:{PHP_FPM_COMPOSER_HOME_TARGET}"),
-        source: None,
-        named_volume: Some(SHARED_COMPOSER_HOME_VOLUME_SOURCE.to_owned()),
-        // Every PHP workspace on this host mounts the same Composer home, so
-        // no single checkout owns it: the machine's copy outlives and outranks
-        // any one checkout's data.
-        named_volume_owner: NamedVolumeOwner::HostShared,
-        shared_cache_dir: None,
-    }))
-}
-
-pub(crate) fn build_shared_composer_cache_mount(
-    config: &ManifestContainerConfig,
-    primary_service: &str,
-) -> Result<Option<RenderedWorkspaceMount>, ContainerPolicyError> {
-    let Some(service) = config.services.get(primary_service) else {
-        return Ok(None);
-    };
-    if effigy_catalog::service_name(&service.catalog) != "php-fpm"
-        || !service_bool_param(service, "mount_shared_composer_cache", true)
-    {
-        return Ok(None);
-    }
-    let Some(effigy_home) = effigy_home_dir() else {
-        return Ok(None);
-    };
-    let source = effigy_home.join("shared").join("composer-cache");
-    Ok(Some(RenderedWorkspaceMount {
-        target: PHP_FPM_COMPOSER_CACHE_TARGET.to_owned(),
-        rendered: format!("{}:{}", source.display(), PHP_FPM_COMPOSER_CACHE_TARGET),
-        source: None,
-        named_volume: None,
-        named_volume_owner: NamedVolumeOwner::Checkout,
-        // The render binds this directory, so Prepare creates it from the render.
-        shared_cache_dir: Some(source),
-    }))
-}
-
 /// Build the env vars Effigy needs to inject on the workspace primary
 /// service alongside the rewritten volume list. Currently just
 /// `SSH_AUTH_SOCK` when host SSH agent forwarding is active.
@@ -603,48 +510,11 @@ fn service_string_param<'a>(
         .filter(|value| !value.is_empty())
 }
 
-fn detect_host_composer_home() -> Result<Option<PathBuf>, ContainerPolicyError> {
-    #[cfg(test)]
-    if let Some(value) = test_host_composer_home_override() {
-        return Ok(value);
-    }
-
-    let output = match ProcessCommand::new("composer")
-        .args(["global", "config", "home", "--absolute"])
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(ContainerPolicyError::TaskInvocation(format!(
-                "failed to probe host composer home: {error}"
-            )))
-        }
-    };
-
-    if !output.status.success() {
-        return Ok(None);
-    }
-
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if raw.is_empty() {
-        return Ok(None);
-    }
-
-    let path = PathBuf::from(raw);
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    path.canonicalize().map(Some).or(Ok(Some(path)))
-}
-
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_HOME: RefCell<Option<Option<PathBuf>>> = const { RefCell::new(None) };
     static TEST_HOST_SSH_AGENT_SOCKET: RefCell<Option<Option<PathBuf>>> = const { RefCell::new(None) };
     static TEST_HOST_MKCERT_ROOT_CA: RefCell<Option<Option<PathBuf>>> = const { RefCell::new(None) };
-    static TEST_HOST_COMPOSER_HOME: RefCell<Option<Option<PathBuf>>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -714,28 +584,4 @@ pub(crate) fn with_test_host_mkcert_root_ca<T>(path: Option<&Path>, run: impl Fn
 #[cfg(test)]
 fn test_host_mkcert_root_ca_override() -> Option<Option<PathBuf>> {
     TEST_HOST_MKCERT_ROOT_CA.with(|slot| slot.borrow().clone())
-}
-
-#[cfg(test)]
-pub(crate) fn with_test_host_composer_home<T>(path: Option<&Path>, run: impl FnOnce() -> T) -> T {
-    struct ResetGuard(Option<Option<PathBuf>>);
-
-    impl Drop for ResetGuard {
-        fn drop(&mut self) {
-            let previous = self.0.take();
-            TEST_HOST_COMPOSER_HOME.with(|slot| {
-                *slot.borrow_mut() = previous;
-            });
-        }
-    }
-
-    let previous =
-        TEST_HOST_COMPOSER_HOME.with(|slot| slot.borrow_mut().replace(path.map(Path::to_path_buf)));
-    let _guard = ResetGuard(previous);
-    run()
-}
-
-#[cfg(test)]
-fn test_host_composer_home_override() -> Option<Option<PathBuf>> {
-    TEST_HOST_COMPOSER_HOME.with(|slot| slot.borrow().clone())
 }

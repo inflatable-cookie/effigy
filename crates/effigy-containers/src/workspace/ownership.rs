@@ -576,9 +576,7 @@ mod tests {
     #[test]
     fn the_host_shared_composer_home_stays_repairable_beside_a_borrowed_volume() {
         let root = temp_root("host-shared-composer");
-        let shared = crate::workspace::compact_named_volume_name(
-            crate::workspace::SHARED_COMPOSER_HOME_VOLUME_SOURCE,
-        );
+        let shared = crate::workspace::compact_named_volume_name("effigy-shared-composer-home");
         let mut policy = policy_with_compose(
             &root,
             &format!(

@@ -22,21 +22,16 @@ mod ownership;
 use compose_rewrite::inject_workspace_service_environment;
 use compose_rewrite::rewrite_workspace_mounts_for_direct_compose;
 pub(crate) use compose_rewrite::{map_compose_paths, normalize_runtime_rewrite_paths};
-#[cfg(test)]
-pub(crate) use host_integration::SHARED_COMPOSER_HOME_VOLUME_SOURCE;
 pub(crate) use host_integration::{
-    build_host_composer_home_mount, build_host_git_config_mount, build_host_root_ca_mounts,
-    build_host_ssh_agent_mount, build_host_ssh_config_mount, build_host_ssh_dir_mount,
-    build_host_ssh_known_hosts_mount, build_shared_composer_cache_mount,
-    build_shared_composer_home_mount, build_workspace_runtime_environment,
-    load_workspace_catalog_capabilities,
+    build_host_git_config_mount, build_host_root_ca_mounts, build_host_ssh_agent_mount,
+    build_host_ssh_config_mount, build_host_ssh_dir_mount, build_host_ssh_known_hosts_mount,
+    build_workspace_runtime_environment, load_workspace_catalog_capabilities,
 };
 #[cfg(test)]
 pub(crate) use host_integration::{
-    with_test_host_composer_home, with_test_host_home, with_test_host_mkcert_root_ca,
-    with_test_host_ssh_agent_socket, WorkspaceCatalogCapabilities,
+    with_test_host_home, with_test_host_mkcert_root_ca, with_test_host_ssh_agent_socket,
+    WorkspaceCatalogCapabilities,
 };
-use host_integration::{PHP_FPM_COMPOSER_CACHE_TARGET, PHP_FPM_COMPOSER_HOME_TARGET};
 use isolation::build_isolation_mounts;
 use library_mounts::build_library_mounts;
 
@@ -296,17 +291,9 @@ fn build_workspace_runtime_mounts(
     let catalog_capabilities =
         load_workspace_catalog_capabilities(repo_root, config, primary_service)?;
     let mut extra_mount_decisions = Vec::new();
-    // Guest targets the workspace's own `mounts` declare. A declared mount takes
-    // precedence over a legacy php-fpm default at the same target, so the
-    // declarative shared mounts can replace those defaults without a duplicate
-    // guest mount.
-    let mut declared_targets = std::collections::BTreeSet::new();
     for mount in &workspace.mounts {
         let parsed = parse_workspace_extra_mount(repo_root, container_name, workspace_root, mount)?;
         if let Some(mount) = parsed.mount {
-            if let Ok(target) = normalize_guest_target(container_name, &mount.target) {
-                declared_targets.insert(target);
-            }
             mounts.push(mount);
         }
         if record_optional_extra_mount_decisions {
@@ -322,20 +309,6 @@ fn build_workspace_runtime_mounts(
         workspace,
         &mounts,
     )?);
-    // Legacy php-fpm Composer defaults. Each yields to a declared mount at its
-    // guest target; retiring them is a later phase, once bundles declare theirs.
-    if !declared_targets.contains(PHP_FPM_COMPOSER_HOME_TARGET) {
-        if let Some(mount) = build_host_composer_home_mount(config, primary_service)? {
-            mounts.push(mount);
-        } else if let Some(mount) = build_shared_composer_home_mount(config, primary_service)? {
-            mounts.push(mount);
-        }
-    }
-    if !declared_targets.contains(PHP_FPM_COMPOSER_CACHE_TARGET) {
-        if let Some(mount) = build_shared_composer_cache_mount(config, primary_service)? {
-            mounts.push(mount);
-        }
-    }
     if let Some(mount) = build_host_git_config_mount(config, primary_service, catalog_capabilities)
     {
         mounts.push(mount);
