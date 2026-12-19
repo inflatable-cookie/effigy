@@ -892,9 +892,11 @@ fn compose_up_override_files_replace_compose_file_arguments_while_keeping_projec
     fs::write(&original, "services:\n  app:\n    image: alpine\n").unwrap();
     fs::write(&override_file, "services:\n  app:\n    image: alpine\n").unwrap();
     let calls = root.join("calls.log");
+    let env_log = root.join("env.log");
     let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
-        calls.display()
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' \"$EFFIGY_RECOVERY_SECRET\" >> '{}'\n",
+        calls.display(),
+        env_log.display()
     );
     let bin_dir = write_fake_docker(root, &script);
     let _guard = PathGuard::with_docker_bin(&bin_dir);
@@ -906,13 +908,17 @@ fn compose_up_override_files_replace_compose_file_arguments_while_keeping_projec
         &policy,
         &ComposeUpRequest {
             detached: true,
-            force_recreate: true,
+            force_recreate: false,
+            no_deps: true,
             services: vec!["app".to_owned()],
             compose_files_override: Some(vec![override_file.clone()]),
             ..Default::default()
         },
         "docker compose recreate ephemeral port",
-        &[],
+        &[(
+            "EFFIGY_RECOVERY_SECRET".to_owned(),
+            OsString::from("kept-value"),
+        )],
         None,
         &mut |_| {},
         None,
@@ -921,6 +927,7 @@ fn compose_up_override_files_replace_compose_file_arguments_while_keeping_projec
     .expect("override compose up succeeds");
 
     let recorded = fs::read_to_string(&calls).unwrap();
+    let seen_env = fs::read_to_string(&env_log).unwrap();
     assert!(
         recorded.contains(&override_file.display().to_string()),
         "{recorded}"
@@ -933,5 +940,7 @@ fn compose_up_override_files_replace_compose_file_arguments_while_keeping_projec
         recorded.contains(&format!("--project-directory {}", root.display())),
         "{recorded}"
     );
-    assert!(recorded.contains("--force-recreate app"), "{recorded}");
+    assert!(recorded.contains("--no-deps app"), "{recorded}");
+    assert!(!recorded.contains("--force-recreate"), "{recorded}");
+    assert_eq!(seen_env.trim(), "kept-value", "{seen_env}");
 }

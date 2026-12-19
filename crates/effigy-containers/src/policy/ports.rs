@@ -21,11 +21,23 @@ pub use super::host_ports::stable_host_port;
 
 /// The concrete host port a declared binding pins, if it pins one.
 ///
-/// A binding is `[<publish-address>:]<host>:<container>`. Compose's
-/// `127.0.0.1::<container>` form leaves the host empty: the OS assigns it and
-/// nothing pins anything.
+/// A binding is `[<publish-address>:]<host>:<container>[/proto]`. Compose's
+/// `127.0.0.1::<container>` and `0:<container>` forms leave the host
+/// unassigned: the OS picks it and nothing pins anything. Non-numeric container
+/// specs (such as `8080:${APP_PORT}` or `8080:80-81`) still return their
+/// pinned host port.
 pub fn pinned_host_port(declared: &str) -> Option<u16> {
-    declared_binding_ports(declared).and_then(|(host, _)| host)
+    let body = declared
+        .split_once('/')
+        .map_or(declared, |(prefix, _)| prefix)
+        .trim();
+    let mut parts = body.rsplit(':');
+    let container = parts.next()?.trim();
+    let host = parts.next().unwrap_or_default().trim();
+    if container.is_empty() || host.is_empty() || host == "0" {
+        return None;
+    }
+    host.parse().ok()
 }
 
 /// Parse `[<publish-address>:]<host>:<container>[/proto]` or `<container>[/proto]`
@@ -43,12 +55,16 @@ pub fn declared_binding_ports(declared: &str) -> Option<(Option<u16>, u16)> {
         return None;
     }
     let container = container_raw.parse::<u16>().ok()?;
+    let host = pinned_host_port(declared);
+    if host.is_some() {
+        return Some((host, container));
+    }
     let host_raw = parts.next().unwrap_or_default().trim();
     if host_raw.is_empty() || host_raw == "0" {
-        return Some((None, container));
+        Some((None, container))
+    } else {
+        None
     }
-    let host = host_raw.parse::<u16>().ok()?;
-    Some((Some(host), container))
 }
 
 /// Refuse a manifest pin whose port another process already holds, naming the
@@ -264,6 +280,143 @@ fn read_raw_compose_file(
     })
 }
 
+/// Whether any service in `policy.compose_files` publishes at least one
+/// ephemeral port (without a fixed non-zero host port).
+pub fn policy_has_ephemeral_published_ports(
+    policy: &EffectiveContainerPolicy,
+) -> Result<bool, ContainerPolicyError> {
+    for path in &policy.compose_files {
+        let raw = read_raw_compose_file(policy, path)?;
+        let document: YamlValue = serde_yaml::from_str(&raw).map_err(|error| {
+            ContainerPolicyError::TaskInvocation(format!(
+                "failed to parse compose file {} while checking for ephemeral ports: {error}",
+                path.display()
+            ))
+        })?;
+        let Some(services) = document.get("services").and_then(YamlValue::as_mapping) else {
+            continue;
+        };
+        for service in services.keys().filter_map(YamlValue::as_str) {
+            if !service_ephemeral_container_ports(policy, service)?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `services` contains `target` or transitively depends on `target`
+/// via `depends_on` in `policy.compose_files`.
+pub fn service_or_dependency_includes(
+    policy: &EffectiveContainerPolicy,
+    services: &[String],
+    target: &str,
+) -> Result<bool, ContainerPolicyError> {
+    if services.iter().any(|service| service == target) {
+        return Ok(true);
+    }
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in &policy.compose_files {
+        let raw = read_raw_compose_file(policy, path)?;
+        let document: YamlValue = serde_yaml::from_str(&raw).map_err(|error| {
+            ContainerPolicyError::TaskInvocation(format!(
+                "failed to parse compose file {} while inspecting service dependencies: {error}",
+                path.display()
+            ))
+        })?;
+        let Some(defined) = document.get("services").and_then(YamlValue::as_mapping) else {
+            continue;
+        };
+        for (name_val, body) in defined {
+            let Some(name) = name_val.as_str() else {
+                continue;
+            };
+            let entry = graph.entry(name.to_owned()).or_default();
+            match body.get("depends_on") {
+                Some(YamlValue::Sequence(deps)) => {
+                    for dep in deps.iter().filter_map(YamlValue::as_str) {
+                        entry.insert(dep.to_owned());
+                    }
+                }
+                Some(YamlValue::Mapping(deps)) => {
+                    for dep in deps.keys().filter_map(YamlValue::as_str) {
+                        entry.insert(dep.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<String> = services.to_vec();
+    while let Some(current) = stack.pop() {
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        if current == target {
+            return Ok(true);
+        }
+        if let Some(deps) = graph.get(&current) {
+            stack.extend(deps.iter().cloned());
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_relative_compose_path(source_dir: &Path, raw: &str) -> String {
+    if raw.contains('$') {
+        return raw.to_owned();
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return raw.to_owned();
+    }
+    source_dir.join(path).to_string_lossy().into_owned()
+}
+
+fn resolve_relative_compose_references(document: &mut YamlValue, source_dir: &Path) {
+    if let Some(include) = document
+        .get_mut("include")
+        .and_then(YamlValue::as_sequence_mut)
+    {
+        for entry in include.iter_mut() {
+            match entry {
+                YamlValue::String(raw) => {
+                    *raw = resolve_relative_compose_path(source_dir, raw);
+                }
+                YamlValue::Mapping(mapping) => match mapping.get_mut("path") {
+                    Some(YamlValue::String(raw)) => {
+                        *raw = resolve_relative_compose_path(source_dir, raw);
+                    }
+                    Some(YamlValue::Sequence(paths)) => {
+                        for path in paths.iter_mut() {
+                            if let YamlValue::String(raw) = path {
+                                *raw = resolve_relative_compose_path(source_dir, raw);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    if let Some(services) = document
+        .get_mut("services")
+        .and_then(YamlValue::as_mapping_mut)
+    {
+        for body in services.values_mut().filter_map(YamlValue::as_mapping_mut) {
+            if let Some(YamlValue::String(file)) = body
+                .get_mut("extends")
+                .and_then(YamlValue::as_mapping_mut)
+                .and_then(|extends| extends.get_mut("file"))
+            {
+                *file = resolve_relative_compose_path(source_dir, file);
+            }
+        }
+    }
+}
+
 /// Return the container ports that `service` publishes ephemerally (without a
 /// fixed non-zero host port) across `policy.compose_files`.
 pub fn service_ephemeral_container_ports(
@@ -381,6 +534,12 @@ pub fn materialize_ephemeral_port_recovery_compose_files(
                     }
                 }
             }
+        }
+        if let Some(source_dir) = source_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            resolve_relative_compose_references(&mut document, source_dir);
         }
         let rendered = serde_yaml::to_string(&document).map_err(|error| {
             ContainerPolicyError::TaskInvocation(format!(
@@ -621,6 +780,145 @@ mod tests {
         assert!(
             !recovery_dir.exists(),
             "recovery directory should clean up on drop"
+        );
+    }
+
+    #[test]
+    fn pinned_host_port_preserves_non_numeric_container_specs() {
+        assert_eq!(pinned_host_port("8080:${APP_PORT}"), Some(8080));
+        assert_eq!(pinned_host_port("127.0.0.1:8080:${APP_PORT}"), Some(8080));
+        assert_eq!(pinned_host_port("8080:80-81"), Some(8080));
+        assert_eq!(pinned_host_port("8080:80/tcp"), Some(8080));
+        assert_eq!(pinned_host_port("0:80"), None);
+        assert_eq!(pinned_host_port("127.0.0.1:0:80"), None);
+        assert_eq!(declared_binding_ports("8080:${APP_PORT}"), None);
+        assert_eq!(declared_binding_ports("127.0.0.1:0:80"), Some((None, 80)));
+    }
+
+    #[test]
+    fn policy_ephemeral_detection_and_dependency_graph_walk_work() {
+        let repo = tempfile::tempdir().expect("temp repo");
+        let pinned_path = repo.path().join("pinned.yml");
+        std::fs::write(
+            &pinned_path,
+            "services:\n  web:\n    image: nginx\n    ports:\n      - \"127.0.0.1:18080:80\"\n",
+        )
+        .expect("write pinned compose");
+        let mut policy = crate::policy::model::test_policy(repo.path());
+        policy.compose_files = vec![pinned_path];
+        assert!(!policy_has_ephemeral_published_ports(&policy).expect("pinned only"));
+
+        let graph_path = repo.path().join("graph.yml");
+        std::fs::write(
+            &graph_path,
+            r#"services:
+  app:
+    image: php
+    depends_on:
+      - mailpit
+  mailpit:
+    image: axllent/mailpit
+    ports:
+      - "127.0.0.1::8025"
+    depends_on:
+      worker:
+        condition: service_started
+  worker:
+    image: php
+    depends_on:
+      - db
+      - mailpit
+  db:
+    image: postgres
+"#,
+        )
+        .expect("write graph compose");
+        policy.compose_files = vec![graph_path];
+        assert!(policy_has_ephemeral_published_ports(&policy).expect("has ephemeral"));
+        assert!(
+            service_or_dependency_includes(&policy, &["mailpit".to_owned()], "mailpit")
+                .expect("direct")
+        );
+        assert!(
+            service_or_dependency_includes(&policy, &["mailpit".to_owned()], "db")
+                .expect("transitive through mapping depends_on and cycle")
+        );
+        assert!(
+            !service_or_dependency_includes(&policy, &["mailpit".to_owned()], "app")
+                .expect("reverse edge is not a dependency")
+        );
+    }
+
+    #[test]
+    fn recovery_compose_files_resolve_relative_include_and_extends_paths() {
+        let repo = tempfile::tempdir().expect("temp repo");
+        let subdir = repo.path().join("infra");
+        std::fs::create_dir_all(&subdir).expect("create infra");
+        let compose_path = subdir.join("compose.yml");
+        std::fs::write(
+            &compose_path,
+            r#"include:
+  - ./base.yml
+  - path: ../shared/net.yml
+  - path:
+      - ./extra.yml
+      - /abs/keep.yml
+      - ${VAR_COMPOSE}
+services:
+  mailpit:
+    extends:
+      file: ./templates/mailpit.yml
+      service: mailpit
+    ports:
+      - "127.0.0.1::8025"
+  other:
+    extends:
+      file: /abs/other.yml
+      service: other
+"#,
+        )
+        .expect("write compose");
+
+        let mut policy = crate::policy::model::test_policy(repo.path());
+        policy.compose_files = vec![compose_path];
+        let allocations = BTreeMap::from([(("mailpit".to_owned(), 8025), 58025)]);
+        let recovery =
+            materialize_ephemeral_port_recovery_compose_files(repo.path(), &policy, &allocations)
+                .expect("materialize");
+        let doc: YamlValue = serde_yaml::from_str(
+            &std::fs::read_to_string(&recovery.compose_files[0]).expect("read"),
+        )
+        .expect("parse yaml");
+
+        assert_eq!(
+            doc["include"][0].as_str(),
+            Some(subdir.join("./base.yml").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            doc["include"][1]["path"].as_str(),
+            Some(subdir.join("../shared/net.yml").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            doc["include"][2]["path"][0].as_str(),
+            Some(subdir.join("./extra.yml").to_string_lossy().as_ref())
+        );
+        assert_eq!(doc["include"][2]["path"][1].as_str(), Some("/abs/keep.yml"));
+        assert_eq!(
+            doc["include"][2]["path"][2].as_str(),
+            Some("${VAR_COMPOSE}")
+        );
+        assert_eq!(
+            doc["services"]["mailpit"]["extends"]["file"].as_str(),
+            Some(
+                subdir
+                    .join("./templates/mailpit.yml")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(
+            doc["services"]["other"]["extends"]["file"].as_str(),
+            Some("/abs/other.yml")
         );
     }
 }
