@@ -4,7 +4,6 @@
 //! there is nothing to allocate or release here.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValue;
@@ -14,6 +13,7 @@ pub use super::host_ports::{
     allocate_free_host_loopback_ports, listener_command_looks_runtime_managed, port_holder,
     PortHolder,
 };
+use crate::record_file;
 use crate::{ContainerPolicyError, EffectiveContainerPolicy};
 
 /// The host port a `stable_ports` environment derives for a container port.
@@ -150,13 +150,14 @@ fn port_recovery_paths(repo_root: &Path, project_name: &str) -> Option<(PathBuf,
     ))
 }
 
+/// Replace `path` with `bytes` unless it already holds them. The kernel's gated
+/// record publish owns the temporary file, the rename and the directory sync.
 fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), ContainerPolicyError> {
     if let Ok(existing) = std::fs::read(path) {
         if existing == bytes {
             return Ok(());
         }
     }
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().ok_or_else(|| {
         ContainerPolicyError::TaskInvocation(format!(
             "port-recovery path {} has no parent directory",
@@ -167,27 +168,10 @@ fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), ContainerPolic
         path: parent.to_path_buf(),
         error,
     })?;
-    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file");
-    let temp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    if let Err(error) = std::fs::write(&temp_path, bytes) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(ContainerPolicyError::Read {
-            path: temp_path,
-            error,
-        });
-    }
-    if let Err(error) = std::fs::rename(&temp_path, path) {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(ContainerPolicyError::Read {
-            path: path.to_path_buf(),
-            error,
-        });
-    }
-    Ok(())
+    record_file::publish(path, bytes).map_err(|error| ContainerPolicyError::Read {
+        path: path.to_path_buf(),
+        error,
+    })
 }
 
 fn load_persisted_port_recovery(record_path: &Path) -> Option<BTreeMap<(String, u16), u16>> {
@@ -222,7 +206,7 @@ pub fn clear_ephemeral_port_recovery(repo_root: &Path, policy: &EffectiveContain
     else {
         return;
     };
-    let _ = std::fs::remove_file(&record_path);
+    let _ = record_file::remove(&record_path);
     let _ = std::fs::remove_dir_all(&files_dir);
 }
 
