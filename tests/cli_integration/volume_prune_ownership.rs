@@ -88,6 +88,12 @@ fn repo_volume_prune_removes_only_proven_checkout_volumes() {
 
     let report = fixture.run(&["prune", "--dormant", "--yes"]);
     assert_eq!(report["removed_count"], 3, "{report}");
+    assert_eq!(report["persistent_skipped_count"], 1, "{report}");
+    assert!(
+        report["unverified_skipped_count"].as_u64().unwrap() > 0,
+        "{report}"
+    );
+    assert!(!report.to_string().contains("foreign-live"), "{report}");
     assert_eq!(
         fixture.removals(),
         [
@@ -96,6 +102,27 @@ fn repo_volume_prune_removes_only_proven_checkout_volumes() {
             "volume rm owned-through-alias",
         ]
     );
+}
+
+#[test]
+fn repo_prune_skips_volume_mounted_after_inventory() {
+    let fixture = VolumeFixture::new();
+    fixture.volume("late-cache", json!({"com.effigy.repo-root": fixture.repo}));
+    fs::write(fixture.root().join("late-mount"), "").unwrap();
+    let report = fixture.run(&["prune", "--dormant", "--yes"]);
+    assert_eq!(report["removed_count"], 0, "{report}");
+    assert_eq!(report["skipped_count"], 1, "{report}");
+    assert!(fixture.removals().is_empty());
+}
+
+#[test]
+fn repo_prune_respects_runtime_refusal_after_recheck() {
+    let fixture = VolumeFixture::new();
+    fixture.volume("late-cache", json!({"com.effigy.repo-root": fixture.repo}));
+    fs::write(fixture.root().join("refuse-removal"), "").unwrap();
+    let output = fixture.output(&["prune", "--dormant", "--yes"]);
+    assert!(!output.status.success());
+    assert_eq!(fixture.removals(), ["volume rm late-cache"]);
 }
 
 #[test]
@@ -149,8 +176,20 @@ impl VolumeFixture {
     }
 
     fn run(&self, args: &[&str]) -> Value {
+        let output = self.output(args);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let envelope: Value = serde_json::from_str(&stdout).expect("command JSON");
+        envelope["result"].clone()
+    }
+
+    fn output(&self, args: &[&str]) -> std::process::Output {
         let root = self.root();
-        let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        Command::new(env!("CARGO_BIN_EXE_effigy"))
             .args(["--json", "container", "volume"])
             .args(args)
             .current_dir(&self.repo)
@@ -168,15 +207,7 @@ impl VolumeFixture {
                 format!("{}:/usr/bin:/bin", root.join("bin").display()),
             )
             .output_owned()
-            .expect("run effigy against fake providers");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let envelope: Value = serde_json::from_str(&stdout).expect("command JSON");
-        envelope["result"].clone()
+            .expect("run effigy against fake providers")
     }
 
     fn removals(&self) -> Vec<String> {
@@ -208,7 +239,13 @@ const FAKE_COLIMA: &str = r#"#!/bin/sh
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 set -eu
 case "$*" in
-    'ps --format '*) exit 0 ;;
+    'ps --format '*)
+        if [ -f "$VOLUME_FIXTURE/late-mount" ]; then
+            if [ -f "$VOLUME_FIXTURE/seen-ps" ]; then
+                printf 'late-container\tUp 1 minute\t\tfixture-web-dev\t%s\tapp\n' "$VOLUME_FIXTURE/checkout"
+            else touch "$VOLUME_FIXTURE/seen-ps"; fi
+        fi ;;
+    'inspect late-container') printf '[{"Mounts":[{"Type":"volume","Name":"late-cache","Destination":"/data"}]}]\n' ;;
     'volume ls --format '*)
         for path in "$VOLUME_FIXTURE/volumes/"*; do printf '%s\n' "${path##*/}"; done ;;
     'volume inspect replaced-cache')
@@ -224,7 +261,7 @@ case "$*" in
             sep=','
         done
         printf ']\n' ;;
-    'volume rm '*) printf '%s\n' "$*" >> "$VOLUME_FIXTURE/removals" ;;
+    'volume rm '*) printf '%s\n' "$*" >> "$VOLUME_FIXTURE/removals"; if [ -f "$VOLUME_FIXTURE/refuse-removal" ]; then exit 1; fi ;;
     *) printf 'unexpected docker call: %s\n' "$*" >&2; exit 1 ;;
 esac
 "#;

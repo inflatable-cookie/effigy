@@ -631,8 +631,10 @@ where
             ProgressFrame::new(format!("inspecting volumes for `{}`", repo_root.display()))
                 .label("Inspecting volumes")
         });
-        let volumes = collect_repo_volume_entries(repo_root, true, &run_runtime_volume_capture)?
-            .into_complete_entries()?;
+        let mut volumes =
+            collect_repo_volume_entries(repo_root, false, &run_runtime_volume_capture)?
+                .into_complete_entries()?;
+        volumes.retain(|volume| volume.orphaned || volume.persist == Some(true));
         let total = volumes.len() as u64;
         progress.update(|_| {
             ProgressFrame::new("removing volumes")
@@ -641,10 +643,17 @@ where
                 .waiting_for(PROBE_VOLUME_REMOVE)
         });
         let mut entries = Vec::new();
+        let mut persistent_skipped = 0u64;
+        let mut unverified_skipped = 0u64;
         for (index, volume) in volumes.into_iter().enumerate() {
             let done = index as u64 + 1;
             let name = volume.name.clone();
+            if !verify_repo_prune_volume(repo_root, &volume, &run_runtime_volume_capture, true)? {
+                unverified_skipped += 1;
+                continue;
+            }
             if volume.persist == Some(true) {
+                persistent_skipped += 1;
                 continue;
             }
             if volume.in_use {
@@ -665,7 +674,35 @@ where
                 });
                 continue;
             }
-            if !verify_repo_prune_volume(repo_root, &volume, &run_runtime_volume_capture)? {
+            // Re-inventory immediately before removal. Fail closed on incomplete
+            // discovery or a disappeared volume; the non-forced rm remains the
+            // final authority for a mount that arrives after this check.
+            let refreshed =
+                collect_global_volume_entries(repo_root, false, &run_runtime_volume_capture)
+                    .into_complete_entries()?;
+            let current = refreshed
+                .iter()
+                .find(|entry| entry.profile == volume.profile && entry.name == name)
+                .ok_or_else(|| {
+                    EffigyRuntimeError::task_invocation(format!(
+                        "volume `{name}` disappeared during prune"
+                    ))
+                })?;
+            if current.in_use {
+                entries.push(ContainerVolumePruneEntry {
+                    name: volume.name,
+                    backend: volume.backend,
+                    profile: volume.profile,
+                    project_name: volume.project_name,
+                    size_bytes: volume.size_bytes,
+                    removed: false,
+                    in_use: true,
+                    orphan_reason: volume.orphan_reason,
+                });
+                continue;
+            }
+            if !verify_repo_prune_volume(repo_root, &volume, &run_runtime_volume_capture, false)? {
+                unverified_skipped += 1;
                 continue;
             }
             progress.update(|_| {
@@ -688,14 +725,17 @@ where
                 orphan_reason: volume.orphan_reason,
             });
         }
-        Ok(render_container_report(
-            volume_prune_report(
-                &format!("repo volume inventory for {}", repo_root.display()),
-                "dormant",
-                &entries,
-            ),
-            output_json,
-        ))
+        let mut report = volume_prune_report(
+            &format!("repo volume inventory for {}", repo_root.display()),
+            "dormant",
+            &entries,
+        );
+        report.json["persistent_skipped_count"] = persistent_skipped.into();
+        report.json["unverified_skipped_count"] = unverified_skipped.into();
+        report.success_text.push_str(&format!(
+            "\n[info] additionally skipped {persistent_skipped} persistent and {unverified_skipped} unverified volume(s)"
+        ));
+        Ok(render_container_report(report, output_json))
     })
 }
 

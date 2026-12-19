@@ -1031,6 +1031,12 @@ Project matches and inferred ownership are read-only inventory signals.
 Prune preserves in-use and persistent volumes. Explicit
 `--global --orphans` uses the global orphan policy (effigy#1324).
 
+Repo-scoped volume prune reports `persistent_skipped_count` and
+`unverified_skipped_count` as aggregate JSON counts, without identifying
+unverified volumes. These counts are additional to the existing `skipped_count`.
+It refreshes attachment discovery before removal; a non-forced runtime removal
+still decides whether a volume acquired after that check can be removed.
+
 The focused `test:containers:generations:cli` proof snapshots bytes and filesystem
 metadata around status, hosts, scope, plan, render and logs for a migrated `compose_file`
 and pinned bundles. The operator-only `test:containers:generations:consumers`

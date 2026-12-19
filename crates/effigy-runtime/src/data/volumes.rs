@@ -688,6 +688,7 @@ pub(super) fn verify_repo_prune_volume<F>(
     repo_root: &Path,
     volume: &ContainerVolumeGlobalEntry,
     capture: &F,
+    allow_persistent: bool,
 ) -> Result<bool, EffigyRuntimeError>
 where
     F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
@@ -710,10 +711,11 @@ where
         )));
     };
     if !volume_has_effigy_ownership_signal(metadata)
-        || metadata
-            .labels
-            .get(LABEL_PERSIST)
-            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        || !allow_persistent
+            && metadata
+                .labels
+                .get(LABEL_PERSIST)
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
     {
         return Ok(false);
     }
