@@ -121,7 +121,7 @@ manual dispatch (existing annotated vX.Y.Z tag)
   │     ├─ x86_64-unknown-linux-gnu
   │     ├─ aarch64-apple-darwin
   │     ├─ x86_64-apple-darwin
-  │     └─ aarch64-unknown-linux-gnu (cross-compiled)
+  │     └─ aarch64-unknown-linux-gnu
   │
   ├─ 3. Check Linux GLIBC floor before publish
   │
@@ -222,6 +222,13 @@ The source checkout currently pins `rust-toolchain.toml` to Rust 1.100.0.
 Workspace package manifests do not declare `rust-version`, and CI uses stable
 Rust rather than a lower-toolchain compatibility matrix. The pin documents the
 current build toolchain; it is not evidence of a wider supported MSRV range.
+The release workflow installs Rust first, then runs `rustup target add` for
+each matrix target, so the target is added to the toolchain selected by
+`rust-toolchain.toml` — the pinned toolchain, not whatever stable happened
+to be installed. Every target builds on a matching-OS runner (the
+`x86_64-apple-darwin` binary cross-compiles on the ARM `macos-15` runner
+with the rustup target alone), so the workflow needs no separate
+cross-compilation toolchain setup.
 
 ### 5c) Caching
 
