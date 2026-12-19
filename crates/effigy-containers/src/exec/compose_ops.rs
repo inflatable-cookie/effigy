@@ -286,6 +286,9 @@ pub fn shutdown_container_with_progress(
         .map_err(|error| {
             map_compose_down_error("docker compose down", policy, shutdown_timeout, error)
         });
+    if result.is_ok() {
+        crate::policy::ports::clear_ephemeral_port_recovery(repo_root, policy);
+    }
     timing.finish(result)
 }
 
@@ -779,7 +782,10 @@ pub(super) fn run_parsed_compose_via_barge(
             };
             compose
                 .down_with_progress(&down_options, down_timeout, |_| {})
-                .map(|()| success_output())
+                .map(|()| {
+                    crate::policy::ports::clear_ephemeral_port_recovery(repo_root, policy);
+                    success_output()
+                })
                 .map_err(|error| map_compose_down_error(label, policy, down_timeout, error))
         }
         ParsedComposeSubcommand::Kill(options) => {

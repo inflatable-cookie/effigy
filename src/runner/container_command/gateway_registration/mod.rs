@@ -370,28 +370,13 @@ fn snapshot_gateway_service_rows(
     }
 }
 
-fn should_guard_primary_recreate(
-    policy: &EffectiveContainerPolicy,
-    services: &[String],
-    is_colima: bool,
-) -> bool {
-    if services
+fn should_guard_primary_recreate(policy: &EffectiveContainerPolicy, services: &[String]) -> bool {
+    // Without `--force-recreate`, both Docker (with `--no-deps`) and nerdctl
+    // leave unchanged dependencies alone, so the primary is only recreated when
+    // it is itself in `services`.
+    services
         .iter()
         .any(|service| service == &policy.primary_service)
-    {
-        return true;
-    }
-    if !is_colima {
-        return false;
-    }
-    // Fail closed if dependency inspection errors on nerdctl, where `--no-deps`
-    // is unavailable.
-    effigy_containers::policy::ports::service_or_dependency_includes(
-        policy,
-        services,
-        &policy.primary_service,
-    )
-    .unwrap_or(true)
 }
 
 /// Check and repair ephemeral published host-port collisions inside a bring-up
@@ -423,7 +408,6 @@ pub(in crate::runner) fn repair_ephemeral_gateway_port_collisions_for_bringup(
         policy,
         stop_requested,
         deadline,
-        is_colima,
         || snapshot_gateway_service_rows(repo_root, policy, stop_requested, deadline),
         |override_files, services| {
             let request =
@@ -461,7 +445,6 @@ fn repair_ephemeral_gateway_port_collisions_for_bringup_with(
     policy: &EffectiveContainerPolicy,
     stop_requested: Option<&AtomicBool>,
     deadline: Option<Instant>,
-    is_colima: bool,
     mut initial_rows: impl FnMut() -> Result<Option<Vec<RunningComposeContainer>>, RunnerError>,
     mut recreate_services: impl FnMut(&[PathBuf], &[String]) -> Result<(), RunnerError>,
     mut refresh_rows: impl FnMut() -> Result<Vec<RunningComposeContainer>, RunnerError>,
@@ -479,11 +462,9 @@ fn repair_ephemeral_gateway_port_collisions_for_bringup_with(
         repo_root,
         policy,
         rows,
-        EphemeralRecoveryMode::EphemeralOnly,
-        InitialUnpublished::Skip,
         |override_files, services| {
             let _ = bringup_port_repair_budget(stop_requested, deadline)?;
-            if should_guard_primary_recreate(policy, services, is_colima) {
+            if should_guard_primary_recreate(policy, services) {
                 on_recreate_primary()?;
             }
             recreate_services(override_files, services)?;
@@ -572,20 +553,6 @@ fn resolve_gateway_routes_unchecked(
     Ok(routes)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EphemeralRecoveryMode {
-    #[cfg(test)]
-    Strict,
-    EphemeralOnly,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InitialUnpublished {
-    #[cfg(test)]
-    Refuse,
-    Skip,
-}
-
 enum CollisionResolution {
     Routes(Vec<RegisteredGatewayRoute>),
     ExplicitDeferred,
@@ -601,19 +568,21 @@ fn resolve_gateway_routes_recovering_ephemeral_collisions_with(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     mut rows: Vec<RunningComposeContainer>,
-    mode: EphemeralRecoveryMode,
-    initial_unpublished: InitialUnpublished,
     mut recreate_services: impl FnMut(&[PathBuf], &[String]) -> Result<(), RunnerError>,
     mut refresh_rows: impl FnMut() -> Result<Vec<RunningComposeContainer>, RunnerError>,
 ) -> Result<CollisionResolution, RunnerError> {
     let mut avoid_ports = BTreeSet::new();
     // Keep previously allocated ports across retries so a service fixed on an
-    // earlier attempt is not reverted when nerdctl evaluates dependencies.
+    // earlier attempt is not reverted when nerdctl evaluates dependencies, and
+    // persist them at stable paths so later ordinary applies do not recreate
+    // the recovered service back onto its ephemeral port.
     let mut allocations = BTreeMap::new();
+    let mut recovery_tx =
+        effigy_containers::policy::ports::PortRecoveryTransaction::begin(repo_root, policy);
     for attempt in 0..=MAX_EPHEMERAL_PORT_REALLOCATION_ATTEMPTS {
         let routes = match resolve_gateway_routes_unchecked(repo_root, policy, &rows) {
             Ok(routes) => routes,
-            Err(_) if attempt == 0 && initial_unpublished == InitialUnpublished::Skip => {
+            Err(_) if attempt == 0 => {
                 return Ok(CollisionResolution::UnpublishedDeferred);
             }
             Err(error) => return Err(error),
@@ -642,13 +611,8 @@ fn resolve_gateway_routes_recovering_ephemeral_collisions_with(
                 &listener_command,
                 &rows,
             ) {
-                HostListenerCollision::Explicit(error) => {
-                    return match mode {
-                        EphemeralRecoveryMode::Strict => Err(error),
-                        EphemeralRecoveryMode::EphemeralOnly => {
-                            Ok(CollisionResolution::ExplicitDeferred)
-                        }
-                    };
+                HostListenerCollision::Explicit(_error) => {
+                    return Ok(CollisionResolution::ExplicitDeferred);
                 }
                 HostListenerCollision::Ephemeral { service, port } => {
                     if first_ephemeral_refusal.is_none() {
@@ -665,6 +629,7 @@ fn resolve_gateway_routes_recovering_ephemeral_collisions_with(
         }
 
         if ephemeral_collisions.is_empty() {
+            recovery_tx.commit();
             return Ok(CollisionResolution::Routes(routes));
         }
         if attempt == MAX_EPHEMERAL_PORT_REALLOCATION_ATTEMPTS {
@@ -705,14 +670,9 @@ fn resolve_gateway_routes_recovering_ephemeral_collisions_with(
             allocations.insert((service, container_port), free_port);
         }
 
-        let recovery_files =
-            effigy_containers::policy::ports::materialize_ephemeral_port_recovery_compose_files(
-                repo_root,
-                policy,
-                &allocations,
-            )?;
-        recreate_services(&recovery_files.compose_files, &services)?;
-        drop(recovery_files);
+        let recovery_files = recovery_tx.stage(&allocations)?;
+        recreate_services(&recovery_files, &services)?;
+        recovery_tx.record_applied(&allocations);
         rows = refresh_rows()?;
     }
 

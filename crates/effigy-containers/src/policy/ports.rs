@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
 use serde_yaml::Value as YamlValue;
 
 use super::host_ports::port_is_free;
@@ -99,65 +100,251 @@ pub fn pinned_host_port_conflict(
     None
 }
 
-/// Temporary Compose files rewritten with host-verified free loopback ports
-/// for colliding ephemeral bindings. Dropped as soon as `compose up` finishes.
-#[derive(Debug)]
-pub struct EphemeralPortRecoveryFiles {
-    _dir: RecoveryDir,
-    pub compose_files: Vec<PathBuf>,
+const PORT_RECOVERY_DIR: &str = ".effigy/runtime/port-recovery";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedPortRecovery {
+    /// Service -> container_port -> allocated host port.
+    allocations: BTreeMap<String, BTreeMap<u16, u16>>,
 }
 
-#[derive(Debug)]
-struct RecoveryDir {
-    path: PathBuf,
-}
+impl PersistedPortRecovery {
+    fn from_flat(allocations: &BTreeMap<(String, u16), u16>) -> Self {
+        let mut nested: BTreeMap<String, BTreeMap<u16, u16>> = BTreeMap::new();
+        for ((service, container_port), host_port) in allocations {
+            nested
+                .entry(service.clone())
+                .or_default()
+                .insert(*container_port, *host_port);
+        }
+        Self {
+            allocations: nested,
+        }
+    }
 
-impl RecoveryDir {
-    fn create(
-        repo_root: &Path,
-        policy: &EffectiveContainerPolicy,
-    ) -> Result<Self, ContainerPolicyError> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let parent = if let Some(plan) = crate::artifact_source::policy_stage(policy)? {
-            plan.stage_root.join("port-recovery")
-        } else if repo_root.is_dir() {
-            let _ = effigy_core::runtime_dir::ensure_effigy_ignored_in_git_root(repo_root);
-            repo_root
-                .join(".effigy")
-                .join("runtime")
-                .join("port-recovery")
-        } else {
-            std::env::temp_dir().join("effigy-port-recovery")
-        };
-        std::fs::create_dir_all(&parent).map_err(|error| ContainerPolicyError::Read {
-            path: parent.clone(),
-            error,
-        })?;
-        for _ in 0..32 {
-            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!("run-{}-{seq}", std::process::id()));
-            match std::fs::create_dir(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(ContainerPolicyError::Read {
-                        path: candidate,
-                        error,
-                    })
-                }
+    fn into_flat(self) -> BTreeMap<(String, u16), u16> {
+        let mut flat = BTreeMap::new();
+        for (service, ports) in self.allocations {
+            for (container_port, host_port) in ports {
+                flat.insert((service.clone(), container_port), host_port);
             }
         }
-        Err(ContainerPolicyError::TaskInvocation(format!(
-            "unable to create temporary port-recovery directory under {}",
-            parent.display()
-        )))
+        flat
     }
 }
 
-impl Drop for RecoveryDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+fn port_recovery_paths(repo_root: &Path, project_name: &str) -> Option<(PathBuf, PathBuf)> {
+    if repo_root.as_os_str().is_empty()
+        || !repo_root.is_dir()
+        || project_name.is_empty()
+        || project_name.contains('/')
+        || project_name.contains('\\')
+        || project_name.contains("..")
+    {
+        return None;
     }
+    let root = repo_root.join(PORT_RECOVERY_DIR);
+    Some((
+        root.join(format!("{project_name}.json")),
+        root.join(project_name),
+    ))
+}
+
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), ContainerPolicyError> {
+    if let Ok(existing) = std::fs::read(path) {
+        if existing == bytes {
+            return Ok(());
+        }
+    }
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or_else(|| {
+        ContainerPolicyError::TaskInvocation(format!(
+            "port-recovery path {} has no parent directory",
+            path.display()
+        ))
+    })?;
+    std::fs::create_dir_all(parent).map_err(|error| ContainerPolicyError::Read {
+        path: parent.to_path_buf(),
+        error,
+    })?;
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let temp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    if let Err(error) = std::fs::write(&temp_path, bytes) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(ContainerPolicyError::Read {
+            path: temp_path,
+            error,
+        });
+    }
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(ContainerPolicyError::Read {
+            path: path.to_path_buf(),
+            error,
+        });
+    }
+    Ok(())
+}
+
+fn load_persisted_port_recovery(record_path: &Path) -> Option<BTreeMap<(String, u16), u16>> {
+    let raw = std::fs::read(record_path).ok()?;
+    let record: PersistedPortRecovery = serde_json::from_slice(&raw).ok()?;
+    if record.allocations.is_empty() {
+        return None;
+    }
+    Some(record.into_flat())
+}
+
+fn save_persisted_port_recovery_json(
+    repo_root: &Path,
+    record_path: &Path,
+    allocations: &BTreeMap<(String, u16), u16>,
+) -> Result<(), ContainerPolicyError> {
+    let _ = effigy_core::runtime_dir::ensure_effigy_ignored_in_git_root(repo_root);
+    let payload =
+        serde_json::to_vec(&PersistedPortRecovery::from_flat(allocations)).map_err(|error| {
+            ContainerPolicyError::TaskInvocation(format!(
+                "failed to serialize port-recovery state for {}: {error}",
+                record_path.display()
+            ))
+        })?;
+    write_file_atomically(record_path, &payload)
+}
+
+/// Remove any persisted ephemeral port recovery override and generated Compose
+/// copies for `policy.project_name` under `repo_root`.
+pub fn clear_ephemeral_port_recovery(repo_root: &Path, policy: &EffectiveContainerPolicy) {
+    let Some((record_path, files_dir)) = port_recovery_paths(repo_root, &policy.project_name)
+    else {
+        return;
+    };
+    let _ = std::fs::remove_file(&record_path);
+    let _ = std::fs::remove_dir_all(&files_dir);
+}
+
+/// RAII transaction that stages persistent per-project ephemeral port recovery
+/// Compose files at stable paths under `.effigy/runtime/port-recovery/` so
+/// subsequent ordinary applies keep the recovered bindings and gateway routes
+/// stay live. Rolls back unapplied staged changes on drop.
+#[derive(Debug)]
+pub struct PortRecoveryTransaction {
+    repo_root: PathBuf,
+    policy: EffectiveContainerPolicy,
+    baseline: Option<BTreeMap<(String, u16), u16>>,
+    staged: bool,
+    committed: bool,
+}
+
+impl PortRecoveryTransaction {
+    /// Start a transaction anchored at whatever recovery state is currently on disk.
+    pub fn begin(repo_root: &Path, policy: &EffectiveContainerPolicy) -> Self {
+        let baseline = port_recovery_paths(repo_root, &policy.project_name)
+            .and_then(|(record_path, _)| load_persisted_port_recovery(&record_path));
+        Self {
+            repo_root: repo_root.to_path_buf(),
+            policy: policy.clone(),
+            baseline,
+            staged: false,
+            committed: false,
+        }
+    }
+
+    /// Write deterministic recovery Compose files for `allocations` at the
+    /// project's stable recovery path and record them as the staged override.
+    pub fn stage(
+        &mut self,
+        allocations: &BTreeMap<(String, u16), u16>,
+    ) -> Result<Vec<PathBuf>, ContainerPolicyError> {
+        let Some((record_path, files_dir)) =
+            port_recovery_paths(&self.repo_root, &self.policy.project_name)
+        else {
+            return Err(ContainerPolicyError::TaskInvocation(format!(
+                "cannot persist ephemeral port recovery for project `{}` under {}",
+                self.policy.project_name,
+                self.repo_root.display()
+            )));
+        };
+        let _ = effigy_core::runtime_dir::ensure_effigy_ignored_in_git_root(&self.repo_root);
+        let (rewrote_any, compose_files) =
+            write_recovery_compose_files_into(&files_dir, &self.policy, allocations)?;
+        if !rewrote_any {
+            return Err(ContainerPolicyError::TaskInvocation(
+                "ephemeral port recovery matched no ephemeral bindings in compose files".to_owned(),
+            ));
+        }
+        save_persisted_port_recovery_json(&self.repo_root, &record_path, allocations)?;
+        self.staged = true;
+        Ok(compose_files)
+    }
+
+    /// Advance the rollback baseline after Compose has actually applied `allocations`.
+    pub fn record_applied(&mut self, allocations: &BTreeMap<(String, u16), u16>) {
+        self.baseline = Some(allocations.clone());
+    }
+
+    /// Keep the staged/applied recovery state after the recovery loop succeeds.
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PortRecoveryTransaction {
+    fn drop(&mut self) {
+        if self.committed || !self.staged {
+            return;
+        }
+        let Some((record_path, files_dir)) =
+            port_recovery_paths(&self.repo_root, &self.policy.project_name)
+        else {
+            return;
+        };
+        match &self.baseline {
+            Some(previous) => {
+                if let Ok((true, _)) =
+                    write_recovery_compose_files_into(&files_dir, &self.policy, previous)
+                {
+                    let _ =
+                        save_persisted_port_recovery_json(&self.repo_root, &record_path, previous);
+                } else {
+                    clear_ephemeral_port_recovery(&self.repo_root, &self.policy);
+                }
+            }
+            None => clear_ephemeral_port_recovery(&self.repo_root, &self.policy),
+        }
+    }
+}
+
+/// If `policy.project_name` has persisted ephemeral port recovery allocations
+/// that still match ephemeral bindings in `policy.compose_files`, materialize
+/// (or reuse unchanged) the stable recovery Compose files and return them.
+///
+/// Stale records whose bindings were pinned or removed in the source Compose
+/// files are cleared and return `Ok(None)`.
+pub fn resolved_ephemeral_port_recovery_compose_files(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<Option<Vec<PathBuf>>, ContainerPolicyError> {
+    if policy.compose_files.is_empty() {
+        return Ok(None);
+    }
+    let Some((record_path, files_dir)) = port_recovery_paths(repo_root, &policy.project_name)
+    else {
+        return Ok(None);
+    };
+    let Some(allocations) = load_persisted_port_recovery(&record_path) else {
+        return Ok(None);
+    };
+    let (rewrote_any, compose_files) =
+        write_recovery_compose_files_into(&files_dir, policy, &allocations)?;
+    if !rewrote_any {
+        clear_ephemeral_port_recovery(repo_root, policy);
+        return Ok(None);
+    }
+    Ok(Some(compose_files))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,64 +492,6 @@ pub fn policy_has_ephemeral_published_ports(
     Ok(false)
 }
 
-/// Whether `services` contains `target` or transitively depends on `target`
-/// via `depends_on` in `policy.compose_files`.
-pub fn service_or_dependency_includes(
-    policy: &EffectiveContainerPolicy,
-    services: &[String],
-    target: &str,
-) -> Result<bool, ContainerPolicyError> {
-    if services.iter().any(|service| service == target) {
-        return Ok(true);
-    }
-    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for path in &policy.compose_files {
-        let raw = read_raw_compose_file(policy, path)?;
-        let document: YamlValue = serde_yaml::from_str(&raw).map_err(|error| {
-            ContainerPolicyError::TaskInvocation(format!(
-                "failed to parse compose file {} while inspecting service dependencies: {error}",
-                path.display()
-            ))
-        })?;
-        let Some(defined) = document.get("services").and_then(YamlValue::as_mapping) else {
-            continue;
-        };
-        for (name_val, body) in defined {
-            let Some(name) = name_val.as_str() else {
-                continue;
-            };
-            let entry = graph.entry(name.to_owned()).or_default();
-            match body.get("depends_on") {
-                Some(YamlValue::Sequence(deps)) => {
-                    for dep in deps.iter().filter_map(YamlValue::as_str) {
-                        entry.insert(dep.to_owned());
-                    }
-                }
-                Some(YamlValue::Mapping(deps)) => {
-                    for dep in deps.keys().filter_map(YamlValue::as_str) {
-                        entry.insert(dep.to_owned());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut visited = BTreeSet::new();
-    let mut stack: Vec<String> = services.to_vec();
-    while let Some(current) = stack.pop() {
-        if !visited.insert(current.clone()) {
-            continue;
-        }
-        if current == target {
-            return Ok(true);
-        }
-        if let Some(deps) = graph.get(&current) {
-            stack.extend(deps.iter().cloned());
-        }
-    }
-    Ok(false)
-}
-
 fn resolve_relative_compose_path(source_dir: &Path, raw: &str) -> String {
     if raw.contains('$') {
         return raw.to_owned();
@@ -494,15 +623,16 @@ fn rewrite_compose_port_entry(entry: &mut YamlValue, parsed: &ParsedComposePort,
     }
 }
 
-/// Write temporary copies of `policy.compose_files` where ephemeral port
-/// bindings in `allocations` (`(service, container_port) -> host_port`) are
-/// replaced with explicit host-verified loopback bindings.
-pub fn materialize_ephemeral_port_recovery_compose_files(
-    repo_root: &Path,
+fn write_recovery_compose_files_into(
+    dir: &Path,
     policy: &EffectiveContainerPolicy,
     allocations: &BTreeMap<(String, u16), u16>,
-) -> Result<EphemeralPortRecoveryFiles, ContainerPolicyError> {
-    let dir = RecoveryDir::create(repo_root, policy)?;
+) -> Result<(bool, Vec<PathBuf>), ContainerPolicyError> {
+    std::fs::create_dir_all(dir).map_err(|error| ContainerPolicyError::Read {
+        path: dir.to_path_buf(),
+        error,
+    })?;
+    let mut rewrote_any = false;
     let mut compose_files = Vec::with_capacity(policy.compose_files.len());
     for (index, source_path) in policy.compose_files.iter().enumerate() {
         let raw = read_raw_compose_file(policy, source_path)?;
@@ -531,6 +661,7 @@ pub fn materialize_ephemeral_port_recovery_compose_files(
                     };
                     if parsed.host_port.is_none() && parsed.container_port == *container_port {
                         rewrite_compose_port_entry(entry, &parsed, *allocated_host_port);
+                        rewrote_any = true;
                     }
                 }
             }
@@ -551,17 +682,11 @@ pub fn materialize_ephemeral_port_recovery_compose_files(
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("compose.yml");
-        let target_path = dir.path.join(format!("{index}-{file_name}"));
-        std::fs::write(&target_path, rendered).map_err(|error| ContainerPolicyError::Read {
-            path: target_path.clone(),
-            error,
-        })?;
+        let target_path = dir.join(format!("{index}-{file_name}"));
+        write_file_atomically(&target_path, rendered.as_bytes())?;
         compose_files.push(target_path);
     }
-    Ok(EphemeralPortRecoveryFiles {
-        _dir: dir,
-        compose_files,
-    })
+    Ok((rewrote_any, compose_files))
 }
 
 #[cfg(test)]
@@ -762,24 +887,98 @@ mod tests {
             (("mailpit".to_owned(), 1025), 51025),
             (("mailpit".to_owned(), 8025), 58025),
         ]);
-        let recovery =
-            materialize_ephemeral_port_recovery_compose_files(repo.path(), &policy, &allocations)
-                .expect("materialize recovery files");
-        let rewritten =
-            std::fs::read_to_string(&recovery.compose_files[0]).expect("read rewritten");
+        let mut tx = PortRecoveryTransaction::begin(repo.path(), &policy);
+        let staged = tx.stage(&allocations).expect("stage recovery files");
+        let rewritten = std::fs::read_to_string(&staged[0]).expect("read rewritten");
         assert!(rewritten.contains("127.0.0.1:51025:1025"), "{rewritten}");
         assert!(rewritten.contains("127.0.0.1:58025:8025"), "{rewritten}");
         assert!(rewritten.contains("127.0.0.1:18080:80"), "{rewritten}");
 
-        let recovery_dir = recovery.compose_files[0]
-            .parent()
-            .expect("recovery parent")
-            .to_path_buf();
-        assert!(recovery_dir.is_dir());
-        drop(recovery);
+        // Dropping an uncommitted transaction rolls back cleanly.
+        drop(tx);
+        assert_eq!(
+            resolved_ephemeral_port_recovery_compose_files(repo.path(), &policy)
+                .expect("resolve after rollback"),
+            None
+        );
+
+        // Committing persists the exact path/bytes across ordinary resolves,
+        // and clearing removes them.
+        let mut tx = PortRecoveryTransaction::begin(repo.path(), &policy);
+        let staged = tx.stage(&allocations).expect("stage again");
+        tx.record_applied(&allocations);
+        tx.commit();
+        assert_eq!(
+            resolved_ephemeral_port_recovery_compose_files(repo.path(), &policy)
+                .expect("resolve committed"),
+            Some(staged.clone())
+        );
+
+        // Updating the source Compose file to pin the ports drops the stale record.
+        let pinned_source = r#"services:
+  mailpit:
+    image: axllent/mailpit
+    ports:
+      - "127.0.0.1:21025:1025"
+      - "127.0.0.1:28025:8025"
+"#;
+        std::fs::write(&policy.compose_files[0], pinned_source).expect("rewrite pinned compose");
+        assert_eq!(
+            resolved_ephemeral_port_recovery_compose_files(repo.path(), &policy)
+                .expect("stale record cleared when ports are pinned"),
+            None
+        );
         assert!(
-            !recovery_dir.exists(),
-            "recovery directory should clean up on drop"
+            !staged[0].exists(),
+            "stale recovery files should be removed"
+        );
+    }
+
+    #[test]
+    fn port_recovery_transaction_keeps_previously_applied_state_when_later_retry_fails() {
+        let repo = tempfile::tempdir().expect("temp repo");
+        let compose_path = repo.path().join("docker-compose.yml");
+        std::fs::write(
+            &compose_path,
+            r#"services:
+  mailpit:
+    image: axllent/mailpit
+    ports:
+      - "127.0.0.1::8025"
+  silo:
+    image: minio/minio
+    ports:
+      - "127.0.0.1::9000"
+"#,
+        )
+        .expect("write compose");
+        let mut policy = crate::policy::model::test_policy(repo.path());
+        policy.compose_files = vec![compose_path];
+
+        let first = BTreeMap::from([(("mailpit".to_owned(), 8025), 58025)]);
+        let second = BTreeMap::from([
+            (("mailpit".to_owned(), 8025), 58025),
+            (("silo".to_owned(), 9000), 59000),
+        ]);
+        let mut tx = PortRecoveryTransaction::begin(repo.path(), &policy);
+        let _ = tx.stage(&first).expect("stage first");
+        tx.record_applied(&first);
+        let _ = tx.stage(&second).expect("stage second");
+        // Drop without commit or record_applied(&second): rolls back to `first`.
+        drop(tx);
+
+        let files = resolved_ephemeral_port_recovery_compose_files(repo.path(), &policy)
+            .expect("resolve rolled back")
+            .expect("first applied state preserved");
+        let rendered = std::fs::read_to_string(&files[0]).expect("read rendered");
+        assert!(rendered.contains("127.0.0.1:58025:8025"), "{rendered}");
+        assert!(rendered.contains("127.0.0.1::9000"), "{rendered}");
+
+        clear_ephemeral_port_recovery(repo.path(), &policy);
+        assert_eq!(
+            resolved_ephemeral_port_recovery_compose_files(repo.path(), &policy)
+                .expect("resolve after clear"),
+            None
         );
     }
 
@@ -796,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_ephemeral_detection_and_dependency_graph_walk_work() {
+    fn policy_ephemeral_detection_distinguishes_pinned_and_ephemeral_stacks() {
         let repo = tempfile::tempdir().expect("temp repo");
         let pinned_path = repo.path().join("pinned.yml");
         std::fs::write(
@@ -808,45 +1007,14 @@ mod tests {
         policy.compose_files = vec![pinned_path];
         assert!(!policy_has_ephemeral_published_ports(&policy).expect("pinned only"));
 
-        let graph_path = repo.path().join("graph.yml");
+        let ephemeral_path = repo.path().join("ephemeral.yml");
         std::fs::write(
-            &graph_path,
-            r#"services:
-  app:
-    image: php
-    depends_on:
-      - mailpit
-  mailpit:
-    image: axllent/mailpit
-    ports:
-      - "127.0.0.1::8025"
-    depends_on:
-      worker:
-        condition: service_started
-  worker:
-    image: php
-    depends_on:
-      - db
-      - mailpit
-  db:
-    image: postgres
-"#,
+            &ephemeral_path,
+            "services:\n  mailpit:\n    image: axllent/mailpit\n    ports:\n      - \"127.0.0.1::8025\"\n",
         )
-        .expect("write graph compose");
-        policy.compose_files = vec![graph_path];
+        .expect("write ephemeral compose");
+        policy.compose_files = vec![ephemeral_path];
         assert!(policy_has_ephemeral_published_ports(&policy).expect("has ephemeral"));
-        assert!(
-            service_or_dependency_includes(&policy, &["mailpit".to_owned()], "mailpit")
-                .expect("direct")
-        );
-        assert!(
-            service_or_dependency_includes(&policy, &["mailpit".to_owned()], "db")
-                .expect("transitive through mapping depends_on and cycle")
-        );
-        assert!(
-            !service_or_dependency_includes(&policy, &["mailpit".to_owned()], "app")
-                .expect("reverse edge is not a dependency")
-        );
     }
 
     #[test]
@@ -882,13 +1050,11 @@ services:
         let mut policy = crate::policy::model::test_policy(repo.path());
         policy.compose_files = vec![compose_path];
         let allocations = BTreeMap::from([(("mailpit".to_owned(), 8025), 58025)]);
-        let recovery =
-            materialize_ephemeral_port_recovery_compose_files(repo.path(), &policy, &allocations)
-                .expect("materialize");
-        let doc: YamlValue = serde_yaml::from_str(
-            &std::fs::read_to_string(&recovery.compose_files[0]).expect("read"),
-        )
-        .expect("parse yaml");
+        let mut tx = PortRecoveryTransaction::begin(repo.path(), &policy);
+        let staged = tx.stage(&allocations).expect("stage");
+        let doc: YamlValue =
+            serde_yaml::from_str(&std::fs::read_to_string(&staged[0]).expect("read"))
+                .expect("parse yaml");
 
         assert_eq!(
             doc["include"][0].as_str(),

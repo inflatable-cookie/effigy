@@ -2492,8 +2492,6 @@ fn ephemeral_gateway_port_recovers_from_busy_host_loopback_listener() {
             repo.path(),
             &policy,
             initial_rows,
-            EphemeralRecoveryMode::Strict,
-            InitialUnpublished::Refuse,
             |override_files, services| {
                 recreate_calls += 1;
                 assert_eq!(services, ["mailpit"]);
@@ -2616,8 +2614,6 @@ fn ephemeral_gateway_port_recovery_refuses_after_bounded_retries_without_routing
             repo.path(),
             &policy,
             stubborn_rows.clone(),
-            EphemeralRecoveryMode::Strict,
-            InitialUnpublished::Refuse,
             |_, _| {
                 recreate_calls += 1;
                 Ok(())
@@ -2692,23 +2688,31 @@ fn explicit_and_fixed_port_collisions_with_host_listeners_are_refused_without_re
             ("shared service", shared_policy, Vec::new()),
         ] {
             let mut recreate_calls = 0usize;
-            let error = match resolve_gateway_routes_recovering_ephemeral_collisions_with(
+            let resolution = resolve_gateway_routes_recovering_ephemeral_collisions_with(
                 repo.path(),
                 &policy,
-                case_rows,
-                EphemeralRecoveryMode::Strict,
-                InitialUnpublished::Refuse,
+                case_rows.clone(),
                 |_, _| {
                     recreate_calls += 1;
                     Ok(())
                 },
                 || unreachable!("explicit collision must never recreate"),
-            ) {
-                Ok(_) => panic!("{label}: explicit host listener collision must be refused"),
-                Err(error) => error,
-            };
-
+            )
+            .expect("explicit collision defers cleanly during bring-up recovery");
+            assert!(
+                matches!(resolution, CollisionResolution::ExplicitDeferred),
+                "{label} must defer to Routes stage"
+            );
             assert_eq!(recreate_calls, 0, "{label} must never trigger recreate");
+
+            let error = finish_gateway_route_registration(
+                repo.path(),
+                &policy,
+                None,
+                &case_rows,
+                &mut |_| {},
+            )
+            .expect_err("registration path must refuse explicit host listener collision");
             let message = error.to_string();
             assert!(
                 message.contains(&format!("host port {busy_port} is already held by")),
@@ -2768,7 +2772,6 @@ fn bringup_port_repair_skips_when_no_ephemeral_ports_unpublished_unreadable_or_e
             &pinned_policy,
             None,
             None,
-            false,
             || {
                 initial_reads += 1;
                 Ok(None)
@@ -2809,7 +2812,6 @@ fn bringup_port_repair_skips_when_no_ephemeral_ports_unpublished_unreadable_or_e
             &ephemeral_policy,
             None,
             None,
-            false,
             || Ok(None),
             |_, _| unreachable!("unavailable snapshot must not recreate"),
             || unreachable!("unavailable snapshot must not wait"),
@@ -2833,7 +2835,6 @@ fn bringup_port_repair_skips_when_no_ephemeral_ports_unpublished_unreadable_or_e
             &ephemeral_policy,
             None,
             None,
-            false,
             || Ok(Some(unpublished_rows.clone())),
             |_, _| unreachable!("unpublished ports must not recreate during bring-up"),
             || unreachable!("unpublished ports must not wait during bring-up"),
@@ -2882,7 +2883,6 @@ fn bringup_port_repair_skips_when_no_ephemeral_ports_unpublished_unreadable_or_e
             &explicit_policy,
             None,
             None,
-            false,
             || Ok(Some(explicit_rows.clone())),
             |_, _| unreachable!("explicit collision must defer to Routes stage"),
             || unreachable!("explicit collision must not refresh"),
@@ -2974,7 +2974,6 @@ fn bringup_port_repair_honors_stop_flag_deadline_recreate_failure_and_primary_de
             &policy,
             Some(&stop),
             None,
-            false,
             || unreachable!("stop flag must short-circuit"),
             |_, _| unreachable!(),
             || unreachable!(),
@@ -2989,7 +2988,6 @@ fn bringup_port_repair_honors_stop_flag_deadline_recreate_failure_and_primary_de
             &policy,
             None,
             Some(Instant::now()),
-            false,
             || unreachable!("expired deadline must short-circuit"),
             |_, _| unreachable!(),
             || unreachable!(),
@@ -2998,14 +2996,14 @@ fn bringup_port_repair_honors_stop_flag_deadline_recreate_failure_and_primary_de
         .expect_err("expired deadline must fail promptly");
         assert!(err.to_string().contains("deadline"), "{err}");
 
-        // Failing recreate propagates error; Docker (--no-deps) does not guard primary dep.
-        let mut docker_primary_guards = 0usize;
+        // Failing recreate propagates error, rolls back staged recovery files,
+        // and does not guard primary when only a dependent service collides.
+        let mut non_primary_guards = 0usize;
         let err = repair_ephemeral_gateway_port_collisions_for_bringup_with(
             repo.path(),
             &policy,
             None,
             None,
-            false,
             || Ok(Some(rows.clone())),
             |_, services| {
                 assert_eq!(services, ["mailpit"]);
@@ -3013,26 +3011,38 @@ fn bringup_port_repair_honors_stop_flag_deadline_recreate_failure_and_primary_de
             },
             || unreachable!("refresh must not run after recreate failure"),
             &mut || {
-                docker_primary_guards += 1;
+                non_primary_guards += 1;
                 Ok(())
             },
         )
         .expect_err("recreate failure must propagate");
         assert!(err.to_string().contains("compose recreate boom"), "{err}");
-        assert_eq!(docker_primary_guards, 0);
+        assert_eq!(non_primary_guards, 0);
+        assert_eq!(
+            effigy_containers::policy::ports::resolved_ephemeral_port_recovery_compose_files(
+                repo.path(),
+                &policy,
+            )
+            .expect("resolve after failed recreate"),
+            None,
+            "failed recreate must roll back unapplied recovery override"
+        );
 
-        // On Colima/nerdctl (no --no-deps), mailpit depending on primary triggers the guard.
-        let mut colima_primary_guards = 0usize;
+        // Successful recovery of mailpit (even with `depends_on: [app]`) does
+        // not falsely guard primary because `--force-recreate` is disabled, and
+        // persists the exact recovered Compose file path for later ordinary applies.
+        let mut primary_guards = 0usize;
         let reallocated = std::cell::Cell::new(None);
+        let staged_path = std::cell::RefCell::new(None);
         let repaired = repair_ephemeral_gateway_port_collisions_for_bringup_with(
             repo.path(),
             &policy,
             None,
             None,
-            true,
             || Ok(Some(rows.clone())),
             |override_files, services| {
                 assert_eq!(services, ["mailpit"]);
+                *staged_path.borrow_mut() = Some(override_files[0].clone());
                 let doc: serde_yaml::Value = serde_yaml::from_str(
                     &std::fs::read_to_string(&override_files[0]).expect("read override"),
                 )
@@ -3060,13 +3070,29 @@ fn bringup_port_repair_honors_stop_flag_deadline_recreate_failure_and_primary_de
                 ])
             },
             &mut || {
-                colima_primary_guards += 1;
+                primary_guards += 1;
                 Ok(())
             },
         )
-        .expect("colima repair succeeds");
+        .expect("repair succeeds");
         assert!(repaired);
-        assert_eq!(colima_primary_guards, 1);
+        assert_eq!(primary_guards, 0);
+        let recovered_file = staged_path.into_inner().expect("staged path");
+        let spec = effigy_containers::compose::compose_spec_for_repo(repo.path(), &policy)
+            .expect("ordinary compose_spec_for_repo after recovery");
+        assert_eq!(spec.files, vec![recovered_file.clone()]);
+        let allocated_port = reallocated.get().expect("allocated port");
+        let persisted_yaml = std::fs::read_to_string(&spec.files[0]).expect("read persisted");
+        assert!(
+            persisted_yaml.contains(&format!("127.0.0.1:{allocated_port}:8025")),
+            "{persisted_yaml}"
+        );
+        effigy_containers::policy::ports::clear_ephemeral_port_recovery(repo.path(), &policy);
+        let spec_after_clear =
+            effigy_containers::compose::compose_spec_for_repo(repo.path(), &policy)
+                .expect("compose_spec_for_repo after clear");
+        assert_eq!(spec_after_clear.files, policy.compose_files);
+        assert!(!recovered_file.exists());
 
         drop(busy_listener);
     });
@@ -3153,8 +3179,6 @@ fn ephemeral_gateway_port_recovery_preserves_prior_allocations_across_retries() 
             repo.path(),
             &policy,
             initial_rows,
-            EphemeralRecoveryMode::EphemeralOnly,
-            InitialUnpublished::Skip,
             |override_files, services| {
                 let doc: serde_yaml::Value = serde_yaml::from_str(
                     &std::fs::read_to_string(&override_files[0]).expect("read override"),

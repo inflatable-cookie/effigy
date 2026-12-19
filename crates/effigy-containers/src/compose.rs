@@ -244,6 +244,12 @@ pub fn compose_spec_for_repo(
     } else {
         None
     };
+    if let Some(recovery_files) =
+        crate::policy::ports::resolved_ephemeral_port_recovery_compose_files(repo_root, policy)
+            .map_err(|error| error.to_string())?
+    {
+        spec.files = recovery_files;
+    }
     Ok(spec)
 }
 
