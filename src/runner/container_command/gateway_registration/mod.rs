@@ -29,14 +29,19 @@ use effigy_containers::exec::{
     colima_advice_mode, colima_profile_recovery_advice,
     list_compose_containers_for_policy_including_stopped_with_timeout,
     list_running_compose_containers_for_policy,
-    list_running_compose_containers_for_policy_with_deadline, RunningComposeContainer,
+    list_running_compose_containers_for_policy_with_deadline, run_compose_up_with_env_owner,
+    ComposeUpRequest, RetainedComposeOwner, RunningComposeContainer,
 };
 use effigy_containers::{EffectiveContainerPolicy, EffectiveDnsRoute};
 use effigy_ui::steps::ContainerPhase;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const GATEWAY_SERVICE_PORT_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const GATEWAY_SERVICE_PORT_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const GATEWAY_EXIT_DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_EPHEMERAL_PORT_REALLOCATION_ATTEMPTS: usize = 3;
 fn gateway_runtime_target_error(detail: impl Into<String>) -> RunnerError {
     RunnerError::gateway_runtime_target("validation", detail)
 }
@@ -300,6 +305,196 @@ pub(in crate::runner) fn register_gateway_routes_for_verified_container_observed
     finish_gateway_route_registration(repo_root, policy, binding, &rows, on_wait)
 }
 
+fn build_ephemeral_port_recreate_request(
+    services: &[String],
+    override_files: &[PathBuf],
+    is_colima: bool,
+) -> ComposeUpRequest {
+    // Do not set `force_recreate`: the rewritten port binding already changes
+    // each colliding service's config, so Compose leaves unchanged dependencies
+    // alone even on nerdctl (which rejects `--no-deps` and follows depends_on).
+    ComposeUpRequest {
+        detached: true,
+        build: false,
+        remove_orphans: false,
+        force_recreate: false,
+        no_deps: !is_colima,
+        services: services.to_vec(),
+        compose_files_override: Some(override_files.to_vec()),
+    }
+}
+
+fn bringup_port_repair_budget(
+    policy: &EffectiveContainerPolicy,
+    stop_requested: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<Duration, RunnerError> {
+    if stop_requested.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(RunnerError::task_invocation(
+            "ephemeral gateway port repair interrupted by stop request",
+        ));
+    }
+    let health_cap = Duration::from_secs(policy.health_timeout_secs.max(1))
+        .min(GATEWAY_SERVICE_PORT_READY_TIMEOUT);
+    match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RunnerError::task_invocation(
+                    "ephemeral gateway port repair exceeded the bring-up deadline",
+                ));
+            }
+            Ok(remaining.min(health_cap))
+        }
+        None => Ok(health_cap),
+    }
+}
+
+fn snapshot_gateway_service_rows(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    stop_requested: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+) -> Result<Option<Vec<RunningComposeContainer>>, RunnerError> {
+    let timeout = bringup_port_repair_budget(policy, stop_requested, deadline)?;
+    let read_deadline = Instant::now() + timeout;
+    // Query inventory directly with the bounded deadline so a hung runtime is
+    // not followed by an extra Colima reachability probe.
+    let rows = match list_running_compose_containers_for_policy_with_deadline(
+        repo_root,
+        policy,
+        Some(read_deadline),
+    ) {
+        Ok(rows) => rows,
+        Err(_) => return Ok(None),
+    };
+    match effigy_containers::exec::verify_owned_running_compose_rows(
+        repo_root,
+        policy,
+        &rows,
+        read_deadline,
+    ) {
+        Ok(verified) => Ok(Some(verified)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn should_guard_primary_recreate(policy: &EffectiveContainerPolicy, services: &[String]) -> bool {
+    // Without `--force-recreate`, both Docker (with `--no-deps`) and nerdctl
+    // leave unchanged dependencies alone, so the primary is only recreated when
+    // it is itself in `services`.
+    services
+        .iter()
+        .any(|service| service == &policy.primary_service)
+}
+
+/// Check and repair ephemeral published host-port collisions inside a bring-up
+/// `reconcile_owned` run, where `RetainedComposeOwner` and secret env are
+/// available if a colliding service must be recreated.
+///
+/// Stacks without ephemeral published ports, or whose routes are not yet
+/// published on the single initial snapshot read, return `Ok(false)` so the
+/// normal readiness and `Routes` stages own waiting and diagnostics.
+/// Explicit/fixed port collisions are left untouched so `integrations` reports
+/// them on its standard `Routes` stage. Returns `true` if any service was
+/// recreated.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runner) fn repair_ephemeral_gateway_port_collisions_for_bringup(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    compose_env: &[(String, OsString)],
+    stop_requested: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+    owner: &mut RetainedComposeOwner<'_, '_>,
+    on_recreate_primary: &mut dyn FnMut() -> Result<(), RunnerError>,
+) -> Result<bool, RunnerError> {
+    let is_colima = matches!(
+        effigy_containers::compose::resolve_compose_backend_for_repo(repo_root, policy),
+        effigy_containers::compose::ComposeBackend::ColimaNerdctl
+    );
+    repair_ephemeral_gateway_port_collisions_for_bringup_with(
+        repo_root,
+        policy,
+        stop_requested,
+        deadline,
+        || snapshot_gateway_service_rows(repo_root, policy, stop_requested, deadline),
+        |override_files, services| {
+            let request =
+                build_ephemeral_port_recreate_request(services, override_files, is_colima);
+            run_compose_up_with_env_owner(
+                repo_root,
+                policy,
+                &request,
+                "docker compose recreate ephemeral port",
+                compose_env,
+                stop_requested,
+                &mut |_| {},
+                deadline,
+                Some(owner),
+            )
+            .map(|_| ())
+            .map_err(|error| RunnerError::task_invocation(error.to_string()))
+        },
+        || {
+            let timeout = bringup_port_repair_budget(policy, stop_requested, deadline)?;
+            wait_for_gateway_service_ports_ready_bounded(
+                repo_root,
+                policy,
+                timeout,
+                stop_requested,
+                ColimaProbeOnError::Skip,
+                &mut |_| {},
+            )
+        },
+        on_recreate_primary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn repair_ephemeral_gateway_port_collisions_for_bringup_with(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    stop_requested: Option<&AtomicBool>,
+    deadline: Option<Instant>,
+    mut initial_rows: impl FnMut() -> Result<Option<Vec<RunningComposeContainer>>, RunnerError>,
+    mut recreate_services: impl FnMut(&[PathBuf], &[String]) -> Result<(), RunnerError>,
+    mut refresh_rows: impl FnMut() -> Result<Vec<RunningComposeContainer>, RunnerError>,
+    on_recreate_primary: &mut dyn FnMut() -> Result<(), RunnerError>,
+) -> Result<bool, RunnerError> {
+    let _ = bringup_port_repair_budget(policy, stop_requested, deadline)?;
+    if !effigy_containers::policy::ports::policy_has_ephemeral_published_ports(policy)? {
+        return Ok(false);
+    }
+    let Some(rows) = initial_rows()? else {
+        return Ok(false);
+    };
+    let mut recreated_any = false;
+    let outcome = resolve_gateway_routes_recovering_ephemeral_collisions_with(
+        repo_root,
+        policy,
+        rows,
+        |override_files, services| {
+            let _ = bringup_port_repair_budget(policy, stop_requested, deadline)?;
+            if should_guard_primary_recreate(policy, services) {
+                on_recreate_primary()?;
+            }
+            recreate_services(override_files, services)?;
+            recreated_any = true;
+            Ok(())
+        },
+        || {
+            let _ = bringup_port_repair_budget(policy, stop_requested, deadline)?;
+            refresh_rows()
+        },
+    )?;
+    match outcome {
+        CollisionResolution::Routes(_) => Ok(recreated_any),
+        CollisionResolution::ExplicitDeferred | CollisionResolution::UnpublishedDeferred => {
+            Ok(false)
+        }
+    }
+}
+
 /// The work after the declared service ports are published: prove the primary
 /// container still owns its binding, resolve every declared route against the
 /// published ports and write the table. Each step is reported as it starts, so
@@ -339,6 +534,16 @@ fn resolve_gateway_routes_for_registration(
     policy: &EffectiveContainerPolicy,
     rows: &[RunningComposeContainer],
 ) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
+    let routes = resolve_gateway_routes_unchecked(repo_root, policy, rows)?;
+    validate_gateway_routes_against_host_listeners(policy, &routes)?;
+    Ok(routes)
+}
+
+fn resolve_gateway_routes_unchecked(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    rows: &[RunningComposeContainer],
+) -> Result<Vec<RegisteredGatewayRoute>, RunnerError> {
     let mut routes = match observe_gateway_routes(repo_root, policy, rows)? {
         GatewayRoutes::Published(routes) => routes,
         GatewayRoutes::Unpublished { route, .. } => {
@@ -356,8 +561,244 @@ fn resolve_gateway_routes_for_registration(
     routes.extend(project_alias_routes);
     routes.extend(shared_alias_routes);
     validate_gateway_routes_against_rows(repo_root, policy, &routes, rows)?;
-    validate_gateway_routes_against_host_listeners(policy, &routes)?;
     Ok(routes)
+}
+
+enum CollisionResolution {
+    Routes(
+        #[cfg_attr(
+            not(test),
+            expect(
+                dead_code,
+                reason = "inspected by unit tests; bring-up only checks whether a service was recreated"
+            )
+        )]
+        Vec<RegisteredGatewayRoute>,
+    ),
+    ExplicitDeferred,
+    UnpublishedDeferred,
+}
+
+enum HostListenerCollision {
+    Ephemeral { service: String, port: u16 },
+    Explicit(RunnerError),
+}
+
+fn resolve_gateway_routes_recovering_ephemeral_collisions_with(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    mut rows: Vec<RunningComposeContainer>,
+    mut recreate_services: impl FnMut(&[PathBuf], &[String]) -> Result<(), RunnerError>,
+    mut refresh_rows: impl FnMut() -> Result<Vec<RunningComposeContainer>, RunnerError>,
+) -> Result<CollisionResolution, RunnerError> {
+    let mut avoid_ports = BTreeSet::new();
+    // Seed from the persisted record (still-ephemeral bindings only) so a
+    // second recovery never drops pins saved by an earlier one, keep them
+    // across retries so nerdctl does not revert a fixed service, and persist
+    // them at stable paths so later ordinary applies keep the recovered ports.
+    let mut recovery_tx =
+        effigy_containers::policy::ports::PortRecoveryTransaction::begin(repo_root, policy);
+    let mut allocations = recovery_tx.active_baseline()?;
+    for host_port in allocations.values() {
+        avoid_ports.insert(*host_port);
+    }
+    for attempt in 0..=MAX_EPHEMERAL_PORT_REALLOCATION_ATTEMPTS {
+        let routes = match resolve_gateway_routes_unchecked(repo_root, policy, &rows) {
+            Ok(routes) => routes,
+            Err(_) if attempt == 0 => {
+                return Ok(CollisionResolution::UnpublishedDeferred);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut ephemeral_collisions = Vec::new();
+        let mut first_ephemeral_refusal = None;
+
+        for route in &routes {
+            if route.external_target {
+                continue;
+            }
+            let Some(target_port) = route_host_target(route)
+                .map(parse_target_host_port)
+                .transpose()?
+            else {
+                continue;
+            };
+            let Some(listener_command) = non_runtime_listener_for_port(target_port)? else {
+                continue;
+            };
+            match classify_host_listener_collision(
+                repo_root,
+                policy,
+                route,
+                target_port,
+                &listener_command,
+                &rows,
+            ) {
+                HostListenerCollision::Explicit(_error) => {
+                    return Ok(CollisionResolution::ExplicitDeferred);
+                }
+                HostListenerCollision::Ephemeral { service, port } => {
+                    if first_ephemeral_refusal.is_none() {
+                        first_ephemeral_refusal = Some(host_listener_refusal(
+                            policy,
+                            route,
+                            target_port,
+                            &listener_command,
+                        ));
+                    }
+                    ephemeral_collisions.push((service, port));
+                }
+            }
+        }
+
+        if ephemeral_collisions.is_empty() {
+            recovery_tx.commit();
+            return Ok(CollisionResolution::Routes(routes));
+        }
+        if attempt == MAX_EPHEMERAL_PORT_REALLOCATION_ATTEMPTS {
+            return Err(first_ephemeral_refusal.expect("at least one ephemeral collision"));
+        }
+
+        for (_, port) in &ephemeral_collisions {
+            avoid_ports.insert(*port);
+        }
+        collect_project_published_ports(repo_root, policy, &rows, &mut avoid_ports);
+
+        let services: Vec<String> = ephemeral_collisions
+            .into_iter()
+            .map(|(service, _)| service)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut targets = Vec::new();
+        for service in &services {
+            let container_ports =
+                effigy_containers::policy::ports::service_ephemeral_container_ports(
+                    policy, service,
+                )?;
+            if container_ports.is_empty() {
+                return Err(first_ephemeral_refusal.expect("at least one ephemeral collision"));
+            }
+            for container_port in container_ports {
+                targets.push((service.clone(), container_port));
+            }
+        }
+
+        let free_ports = effigy_containers::policy::ports::allocate_free_host_loopback_ports(
+            targets.len(),
+            &avoid_ports,
+        )?;
+        for ((service, container_port), free_port) in targets.into_iter().zip(free_ports) {
+            avoid_ports.insert(free_port);
+            allocations.insert((service, container_port), free_port);
+        }
+
+        let recovery_files = recovery_tx.stage(&allocations)?;
+        recreate_services(&recovery_files, &services)?;
+        recovery_tx.record_applied(&allocations);
+        rows = refresh_rows()?;
+    }
+
+    unreachable!("loop returns on exhaustion or success")
+}
+
+fn collect_project_published_ports(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    rows: &[RunningComposeContainer],
+    avoid_ports: &mut BTreeSet<u16>,
+) {
+    for row in rows
+        .iter()
+        .filter(|row| row_matches_policy_project(row, repo_root, policy))
+    {
+        for port in &row.ports {
+            if let Ok(binding) = port.binding() {
+                for host_port in binding.host.0..=binding.host.1 {
+                    avoid_ports.insert(host_port);
+                }
+            }
+        }
+    }
+}
+
+fn classify_host_listener_collision(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    route: &RegisteredGatewayRoute,
+    target_port: u16,
+    listener_command: &str,
+    rows: &[RunningComposeContainer],
+) -> HostListenerCollision {
+    let refusal = host_listener_refusal(policy, route, target_port, listener_command);
+    let is_shared_service = policy.shared_services.iter().any(|shared| {
+        route.service.as_deref() == Some(shared.service_name.as_str())
+            && route.tcp_port == Some(shared.container_port)
+            && shared.host_port == target_port
+    });
+    if is_shared_service {
+        return HostListenerCollision::Explicit(refusal);
+    }
+    if policy.declared_ports.iter().any(|declared| {
+        effigy_containers::policy::ports::pinned_host_port(declared) == Some(target_port)
+    }) {
+        return HostListenerCollision::Explicit(refusal);
+    }
+    if policy.ports_declared_explicitly && policy.declared_ports.is_empty() {
+        return HostListenerCollision::Explicit(refusal);
+    }
+    let Some((service, container_port)) =
+        find_published_single_port_binding(repo_root, policy, route, rows, target_port)
+    else {
+        return HostListenerCollision::Explicit(refusal);
+    };
+    let container_port_pinned = policy.declared_ports.iter().any(|declared| {
+        effigy_containers::policy::ports::declared_binding_ports(declared)
+            .is_some_and(|(host, container)| host.is_some() && container == container_port)
+    });
+    if container_port_pinned {
+        return HostListenerCollision::Explicit(refusal);
+    }
+    match effigy_containers::policy::ports::service_publishes_ephemeral_container_port(
+        policy,
+        &service,
+        container_port,
+    ) {
+        Ok(true) => HostListenerCollision::Ephemeral {
+            service,
+            port: target_port,
+        },
+        _ => HostListenerCollision::Explicit(refusal),
+    }
+}
+
+fn find_published_single_port_binding(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    route: &RegisteredGatewayRoute,
+    rows: &[RunningComposeContainer],
+    target_port: u16,
+) -> Option<(String, u16)> {
+    for row in rows
+        .iter()
+        .filter(|row| row_matches_policy_project(row, repo_root, policy))
+        .filter(|row| row.status.lifecycle == ContainerLifecycle::Running)
+        .filter(|row| row_matches_route_service(row, route))
+    {
+        for port in &row.ports {
+            let Ok(binding) = port.binding() else {
+                continue;
+            };
+            if binding.host.0 == target_port
+                && binding.host.1 == target_port
+                && binding.container.0 == binding.container.1
+            {
+                let service = row.service.clone().or_else(|| route.service.clone())?;
+                return Some((service, binding.container.0));
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn tls_route_exposure(
@@ -394,39 +835,85 @@ fn live_route_matches(
         })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ColimaProbeOnError {
+    Allow,
+    Skip,
+}
+
 fn wait_for_gateway_service_ports_ready(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     on_wait: &mut dyn FnMut(GatewayPortWait<'_>),
 ) -> Result<Vec<RunningComposeContainer>, RunnerError> {
-    let deadline = Instant::now() + GATEWAY_SERVICE_PORT_READY_TIMEOUT;
-    let mut running_rows = |timeout| {
-        list_running_rows_with_colima_repair(repo_root, policy, Some(Instant::now() + timeout))
+    wait_for_gateway_service_ports_ready_bounded(
+        repo_root,
+        policy,
+        GATEWAY_SERVICE_PORT_READY_TIMEOUT,
+        None,
+        ColimaProbeOnError::Allow,
+        on_wait,
+    )
+}
+
+fn wait_for_gateway_service_ports_ready_bounded(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    timeout: Duration,
+    stop_requested: Option<&AtomicBool>,
+    colima_probe: ColimaProbeOnError,
+    on_wait: &mut dyn FnMut(GatewayPortWait<'_>),
+) -> Result<Vec<RunningComposeContainer>, RunnerError> {
+    let deadline = Instant::now() + timeout;
+    let mut running_rows = |remaining| {
+        if stop_requested.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("interrupted by stop request".to_owned());
+        }
+        let read_deadline = Instant::now() + remaining;
+        let rows = match colima_probe {
+            ColimaProbeOnError::Allow => {
+                list_running_rows_with_colima_repair(repo_root, policy, Some(read_deadline))
+            }
+            ColimaProbeOnError::Skip => list_running_compose_containers_for_policy_with_deadline(
+                repo_root,
+                policy,
+                Some(read_deadline),
+            )
+            .map_err(RunnerError::from),
+        };
+        rows.map_err(|error| error.to_string()).and_then(|rows| {
+            effigy_containers::exec::verify_owned_running_compose_rows(
+                repo_root, policy, &rows, deadline,
+            )
             .map_err(|error| error.to_string())
-            .and_then(|rows| {
-                effigy_containers::exec::verify_owned_running_compose_rows(
-                    repo_root, policy, &rows, deadline,
-                )
-                .map_err(|error| error.to_string())
-            })
+        })
     };
-    let mut all_rows = |timeout| {
-        list_compose_containers_for_policy_including_stopped_with_timeout(
-            repo_root, policy, timeout,
-        )
-        .map_err(|error| error.to_string())
+    let mut all_rows = |remaining: Duration| {
+        let bound = match colima_probe {
+            ColimaProbeOnError::Allow => remaining,
+            ColimaProbeOnError::Skip => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err("bring-up port repair budget exhausted".to_owned());
+                }
+                remaining.min(left)
+            }
+        };
+        list_compose_containers_for_policy_including_stopped_with_timeout(repo_root, policy, bound)
+            .map_err(|error| error.to_string())
     };
     let mut pause = thread::sleep;
     wait_for_gateway_service_ports_ready_observed(
         repo_root,
         policy,
-        GATEWAY_SERVICE_PORT_READY_TIMEOUT,
+        timeout,
         GATEWAY_SERVICE_PORT_POLL_INTERVAL,
         on_wait,
         PortPollReads {
             running_rows: &mut running_rows,
             all_rows: &mut all_rows,
             pause: &mut pause,
+            stop_requested,
         },
     )
 }
@@ -451,6 +938,7 @@ fn wait_for_gateway_service_ports_ready_with(
             running_rows: &mut running_rows,
             all_rows: &mut all_rows,
             pause: &mut pause,
+            stop_requested: None,
         },
     )
 }
@@ -461,6 +949,7 @@ struct PortPollReads<'a> {
     running_rows: &'a mut dyn FnMut(Duration) -> Result<Vec<RunningComposeContainer>, String>,
     all_rows: &'a mut dyn FnMut(Duration) -> Result<Vec<RunningComposeContainer>, String>,
     pause: &'a mut dyn FnMut(Duration),
+    stop_requested: Option<&'a AtomicBool>,
 }
 
 fn wait_for_gateway_service_ports_ready_observed(
@@ -475,6 +964,14 @@ fn wait_for_gateway_service_ports_ready_observed(
     let mut last_detail = None;
     let mut attempts = 0_u64;
     loop {
+        if reads
+            .stop_requested
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(RunnerError::task_invocation(
+                "gateway port wait interrupted by stop request",
+            ));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -1318,6 +1815,26 @@ fn validate_gateway_routes_against_rows(
     Ok(())
 }
 
+fn route_host_target(route: &RegisteredGatewayRoute) -> Option<&str> {
+    route.target.as_deref().or(route.tcp_target.as_deref())
+}
+
+fn host_listener_refusal(
+    policy: &EffectiveContainerPolicy,
+    route: &RegisteredGatewayRoute,
+    target_port: u16,
+    listener_command: &str,
+) -> RunnerError {
+    gateway_runtime_target_error(format!(
+        "container `{}` selected gateway target `{}` for domain `{}` but host port {} is already held by `{}`; gateway registration refuses to target an unrelated host listener",
+        policy.name,
+        route_host_target(route).unwrap_or("<dns-only>"),
+        route.domain,
+        target_port,
+        listener_command
+    ))
+}
+
 fn validate_gateway_routes_against_host_listeners(
     policy: &EffectiveContainerPolicy,
     routes: &[RegisteredGatewayRoute],
@@ -1329,9 +1846,7 @@ fn validate_gateway_routes_against_host_listeners(
             // refuses to attach to host processes.
             continue;
         }
-        let Some(target_port) = route
-            .target
-            .as_deref()
+        let Some(target_port) = route_host_target(route)
             .map(parse_target_host_port)
             .transpose()?
         else {
@@ -1340,14 +1855,12 @@ fn validate_gateway_routes_against_host_listeners(
         let Some(listener_command) = non_runtime_listener_for_port(target_port)? else {
             continue;
         };
-        return Err(gateway_runtime_target_error(format!(
-            "container `{}` selected gateway target `{}` for domain `{}` but host port {} is already held by `{}`; gateway registration refuses to target an unrelated host listener",
-            policy.name,
-            route.target.as_deref().unwrap_or("<dns-only>"),
-            route.domain,
+        return Err(host_listener_refusal(
+            policy,
+            route,
             target_port,
-            listener_command
-        )));
+            &listener_command,
+        ));
     }
     Ok(())
 }

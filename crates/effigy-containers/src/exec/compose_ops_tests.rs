@@ -882,3 +882,136 @@ esac
         assert!(root.join("applied").is_file(), "{calls}");
     }
 }
+
+#[test]
+fn compose_up_override_files_replace_compose_file_arguments_while_keeping_project_dir() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let original = root.join("compose.yml");
+    let override_file = root.join("recovery.yml");
+    fs::write(&original, "services:\n  app:\n    image: alpine\n").unwrap();
+    fs::write(&override_file, "services:\n  app:\n    image: alpine\n").unwrap();
+    let calls = root.join("calls.log");
+    let env_log = root.join("env.log");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' \"$EFFIGY_RECOVERY_SECRET\" >> '{}'\n",
+        calls.display(),
+        env_log.display()
+    );
+    let bin_dir = write_fake_docker(root, &script);
+    let _guard = PathGuard::with_docker_bin(&bin_dir);
+    let mut policy = crate::policy::model::test_policy(root);
+    policy.compose_files = vec![original.clone()];
+
+    run_compose_up_with_env_owner(
+        root,
+        &policy,
+        &ComposeUpRequest {
+            detached: true,
+            force_recreate: false,
+            no_deps: true,
+            services: vec!["app".to_owned()],
+            compose_files_override: Some(vec![override_file.clone()]),
+            ..Default::default()
+        },
+        "docker compose recreate ephemeral port",
+        &[(
+            "EFFIGY_RECOVERY_SECRET".to_owned(),
+            OsString::from("kept-value"),
+        )],
+        None,
+        &mut |_| {},
+        None,
+        None,
+    )
+    .expect("override compose up succeeds");
+
+    let recorded = fs::read_to_string(&calls).unwrap();
+    let seen_env = fs::read_to_string(&env_log).unwrap();
+    assert!(
+        recorded.contains(&override_file.display().to_string()),
+        "{recorded}"
+    );
+    assert!(
+        !recorded.contains(&original.display().to_string()),
+        "{recorded}"
+    );
+    assert!(
+        recorded.contains(&format!("--project-directory {}", root.display())),
+        "{recorded}"
+    );
+    assert!(recorded.contains("--no-deps app"), "{recorded}");
+    assert!(!recorded.contains("--force-recreate"), "{recorded}");
+    assert_eq!(seen_env.trim(), "kept-value", "{seen_env}");
+}
+
+#[test]
+fn ordinary_compose_up_uses_persisted_ephemeral_port_recovery_and_down_clears_it() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let original = root.join("compose.yml");
+    fs::write(
+        &original,
+        "services:\n  mailpit:\n    image: axllent/mailpit\n    ports:\n      - \"127.0.0.1::8025\"\n",
+    )
+    .unwrap();
+    let calls = root.join("calls.log");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+        calls.display()
+    );
+    let bin_dir = write_fake_docker(root, &script);
+    let _guard = PathGuard::with_docker_bin(&bin_dir);
+    let mut policy = crate::policy::model::test_policy(root);
+    policy.compose_files = vec![original.clone()];
+
+    // Simulate a completed bring-up recovery for mailpit:8025 -> 58917.
+    let allocations = BTreeMap::from([(("mailpit".to_owned(), 8025), 58917)]);
+    let mut tx = crate::policy::ports::PortRecoveryTransaction::begin(root, &policy);
+    let recovered = tx.stage(&allocations).expect("stage recovery");
+    tx.record_applied(&allocations);
+    tx.commit();
+
+    // A later ordinary apply (e.g. Task, Rhai, Deferral, DataSeed, or
+    // `container up`) passes `compose_files_override: None` and must still
+    // use the recovered Compose file with the pinned host port.
+    run_compose_up_with_env_owner(
+        root,
+        &policy,
+        &ComposeUpRequest {
+            detached: true,
+            compose_files_override: None,
+            ..Default::default()
+        },
+        "docker compose up",
+        &[],
+        None,
+        &mut |_| {},
+        None,
+        None,
+    )
+    .expect("ordinary compose up succeeds");
+
+    let recorded = fs::read_to_string(&calls).unwrap();
+    assert!(
+        recorded.contains(&recovered[0].display().to_string()),
+        "{recorded}"
+    );
+    assert!(
+        !recorded.contains(&original.display().to_string()),
+        "{recorded}"
+    );
+    let recovered_yaml = fs::read_to_string(&recovered[0]).unwrap();
+    assert!(
+        recovered_yaml.contains("127.0.0.1:58917:8025"),
+        "{recovered_yaml}"
+    );
+
+    // `compose down` clears the persisted recovery so the next bring-up starts fresh.
+    shutdown_container_with_progress(root, &policy, false, &mut |_| {})
+        .expect("compose down succeeds");
+    let spec_after_down =
+        crate::compose::compose_spec_for_repo(root, &policy).expect("compose spec after down");
+    assert_eq!(spec_after_down.files, vec![original]);
+    assert!(!recovered[0].exists());
+}

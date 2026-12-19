@@ -12,14 +12,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use barge_containers::compose::{
-    Compose, ComposeContainer, ComposeTarget, DownOptions, ExecSpec, KillOptions, LogsOptions,
-    ProgressEvent, ProgressKind, PsScope, PullPolicy, UpOptions,
+    Compose, ComposeContainer, ComposeSpec, ComposeTarget, DownOptions, ExecSpec, KillOptions,
+    LogsOptions, ProgressEvent, ProgressKind, PsScope, PullPolicy, UpOptions,
 };
 use effigy_ui::steps::ContainerPhase;
 
@@ -181,6 +181,35 @@ fn build_compose(
     })
 }
 
+fn compose_spec_for_up(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    request: &ComposeUpRequest,
+) -> Result<ComposeSpec, String> {
+    let mut spec = crate::compose::compose_spec_for_repo(repo_root, policy)?;
+    if let Some(files) = &request.compose_files_override {
+        spec.files = files.clone();
+    }
+    Ok(spec)
+}
+
+fn build_compose_for_up(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    request: &ComposeUpRequest,
+    command: &str,
+) -> Result<Compose, ContainerExecError> {
+    let spec = compose_spec_for_up(repo_root, policy, request).map_err(|reason| {
+        ContainerExecError::Failure {
+            command: command.to_owned(),
+            code: None,
+            stdout: String::new(),
+            stderr: reason,
+        }
+    })?;
+    Compose::new(spec).map_err(|error| map_barge_error(command, error))
+}
+
 fn success_output() -> Output {
     Output {
         status: ExitStatus::from_raw(0),
@@ -257,6 +286,9 @@ pub fn shutdown_container_with_progress(
         .map_err(|error| {
             map_compose_down_error("docker compose down", policy, shutdown_timeout, error)
         });
+    if result.is_ok() {
+        crate::policy::ports::clear_ephemeral_port_recovery(repo_root, policy);
+    }
     timing.finish(result)
 }
 
@@ -339,6 +371,7 @@ pub struct ComposeUpRequest {
     pub force_recreate: bool,
     pub no_deps: bool,
     pub services: Vec<String>,
+    pub compose_files_override: Option<Vec<PathBuf>>,
 }
 
 /// Run `compose up` via Barge, preserving Colima bring-up serialization, K12
@@ -363,7 +396,7 @@ pub fn run_compose_up_with_env_owner(
         compose_target_for_repo(repo_root, policy),
         Ok(ComposeTarget::Nerdctl(_))
     );
-    let compose = build_compose(repo_root, policy, label)?;
+    let compose = build_compose_for_up(repo_root, policy, request, label)?;
     let timeout = timeout_from_deadline(deadline, label)?;
     let mut up_options = UpOptions::default();
     up_options.detached = request.detached;
@@ -439,15 +472,14 @@ fn run_barge_compose_up_observed(
 ) -> Result<Output, ContainerExecError> {
     // Re-attach host env into the spec when Docker runs with non-empty secret env.
     let compose_with_env = if !env.is_empty() {
-        let mut spec =
-            crate::compose::compose_spec_for_repo(repo_root, policy).map_err(|reason| {
-                ContainerExecError::Failure {
-                    command: label.to_owned(),
-                    code: None,
-                    stdout: String::new(),
-                    stderr: reason,
-                }
-            })?;
+        let mut spec = compose_spec_for_up(repo_root, policy, request).map_err(|reason| {
+            ContainerExecError::Failure {
+                command: label.to_owned(),
+                code: None,
+                stdout: String::new(),
+                stderr: reason,
+            }
+        })?;
         let mut env_map = BTreeMap::new();
         for (key, value) in env {
             let text = value.to_str().ok_or_else(|| ContainerExecError::Failure {
@@ -750,7 +782,10 @@ pub(super) fn run_parsed_compose_via_barge(
             };
             compose
                 .down_with_progress(&down_options, down_timeout, |_| {})
-                .map(|()| success_output())
+                .map(|()| {
+                    crate::policy::ports::clear_ephemeral_port_recovery(repo_root, policy);
+                    success_output()
+                })
                 .map_err(|error| map_compose_down_error(label, policy, down_timeout, error))
         }
         ParsedComposeSubcommand::Kill(options) => {

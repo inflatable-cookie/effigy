@@ -89,12 +89,39 @@ fn refresh_reused_runtime_secret_files(
     Ok(())
 }
 
+/// Whether `reconcile_owned` repairs colliding ephemeral gateway host ports
+/// before closing its retained custody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExecPrepGatewayPorts {
+    Skip,
+    RepairEphemeral,
+}
+
+#[cfg(test)]
 pub(in crate::runner) fn prepare_container_exec_runtime_with(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     container_name: Option<&str>,
     start: StartPolicy<'_>,
     disposition: ExecPrepDisposition,
+) -> Result<(), RunnerError> {
+    prepare_container_exec_runtime_for_activation(
+        repo_root,
+        policy,
+        container_name,
+        start,
+        disposition,
+        ExecPrepGatewayPorts::Skip,
+    )
+}
+
+pub(super) fn prepare_container_exec_runtime_for_activation(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    container_name: Option<&str>,
+    start: StartPolicy<'_>,
+    disposition: ExecPrepDisposition,
+    gateway_ports: ExecPrepGatewayPorts,
 ) -> Result<(), RunnerError> {
     validate_policy_runtime(repo_root, policy)?;
     let (_runtime_started, _colima_bringup_guard) =
@@ -193,6 +220,32 @@ pub(in crate::runner) fn prepare_container_exec_runtime_with(
                                 Ok(())
                             },
                         )
+                    })
+                    .and_then(|()| {
+                        if gateway_ports != ExecPrepGatewayPorts::RepairEphemeral
+                            || !super::gateway::container_policy_uses_gateway_surface(policy)
+                        {
+                            return Ok(());
+                        }
+                        let env = applied_secrets
+                            .borrow()
+                            .as_ref()
+                            .map(crate::runner::container_command::secret_env::compose_env)
+                            .unwrap_or_default();
+                        let port_repair_deadline = deadline.min(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_secs(policy.health_timeout_secs.max(1)),
+                        );
+                        crate::runner::container_command::gateway_registration::repair_ephemeral_gateway_port_collisions_for_bringup(
+                            repo_root,
+                            policy,
+                            &env,
+                            None,
+                            Some(port_repair_deadline),
+                            &mut RetainedComposeOwner::new(run, effect),
+                            &mut || crate::runner::environment::ensure_mount_repair_unheld(policy),
+                        )
+                        .map(|_| ())
                     })
                     .map_err(|error| {
                         let message = error.to_string();
