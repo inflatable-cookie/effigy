@@ -290,6 +290,7 @@ fn run_container_up_inner(
                                 force_recreate: true,
                                 no_deps: true,
                                 services: vec![plan.policy.primary_service.clone()],
+                                compose_files_override: None,
                             };
                             run_compose_up_with_env_owner(
                                 repo_root,
@@ -318,6 +319,38 @@ fn run_container_up_inner(
                     let message = error.to_string();
                     *detached_failure.borrow_mut() = Some(error);
                     return Err(BackendError::Uncertain(message));
+                }
+                if crate::runner::container_runtime_prep::container_policy_uses_gateway_surface(
+                    &plan.policy,
+                ) {
+                    let port_repair = crate::runner::container_command::gateway_registration::repair_ephemeral_gateway_port_collisions_for_bringup(
+                        repo_root,
+                        &plan.policy,
+                        &plan.compose_secret_env,
+                        Some(&plan.stop_flag),
+                        Some(deadline),
+                        &mut RetainedComposeOwner::new(run, effect),
+                        &mut || {
+                            crate::runner::environment::ensure_mount_repair_unheld(&plan.policy)?;
+                            measured_readiness.forget();
+                            Ok(())
+                        },
+                    );
+                    match port_repair {
+                        Ok(true) => {
+                            observation.set(if unbounded_test_observation_budget() {
+                                None
+                            } else {
+                                Some(readiness::observation_deadline(&plan.policy))
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            let message = error.to_string();
+                            *detached_failure.borrow_mut() = Some(error);
+                            return Err(BackendError::Uncertain(message));
+                        }
+                    }
                 }
                 Ok(())
             },
@@ -574,6 +607,7 @@ fn run_container_up_compose(
         force_recreate: recreate,
         no_deps: false,
         services: Vec::new(),
+        compose_files_override: None,
     };
     let output = run_compose_up_with_env_owner(
         &plan.policy.repo_root,

@@ -9,7 +9,12 @@
 //! re-up recreates nothing. If a derived port is taken, the runtime's bind
 //! failure names it and the caller reports that.
 
+use std::collections::BTreeSet;
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+
 use sha2::{Digest, Sha256};
+
+use crate::ContainerPolicyError;
 
 /// First port a derived binding may take. Above the ephemeral range's usual
 /// low end, below the ports a developer is likely to hard-code.
@@ -18,6 +23,9 @@ const STABLE_BASE: u16 = 20000;
 /// How many ports above the derived candidate are candidates for the next
 /// unused binding in the same plan.
 const STABLE_SPAN: u16 = 1000;
+
+/// Maximum kernel ephemeral bind attempts per requested host-verified port.
+const MAX_EPHEMERAL_ALLOC_ATTEMPTS: usize = 64;
 
 /// A stable host port for `owner`'s `container_port` binding.
 ///
@@ -40,7 +48,70 @@ pub fn stable_host_port(owner: &str, container_port: u16, taken: &mut Vec<u16>) 
 
 /// Whether this process can bind `127.0.0.1:port`.
 pub fn port_is_free(port: u16) -> bool {
-    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+}
+
+/// Allocate `count` distinct host-verified free loopback ports on `127.0.0.1`,
+/// avoiding every port in `avoid` and any port with an active TCP listener.
+///
+/// Listeners stay open until every requested port is selected so two ports in
+/// the same batch never collide, then drop before the caller passes them to
+/// Compose.
+pub fn allocate_free_host_loopback_ports(
+    count: usize,
+    avoid: &BTreeSet<u16>,
+) -> Result<Vec<u16>, ContainerPolicyError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut seen = avoid.clone();
+    let mut held = Vec::with_capacity(count);
+    let mut blocked = Vec::new();
+    let mut ports = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let mut allocated = None;
+        for _ in 0..MAX_EPHEMERAL_ALLOC_ATTEMPTS {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| {
+                ContainerPolicyError::TaskInvocation(format!(
+                    "failed to bind ephemeral loopback port on 127.0.0.1: {error}"
+                ))
+            })?;
+            let port = listener
+                .local_addr()
+                .map_err(|error| {
+                    ContainerPolicyError::TaskInvocation(format!(
+                        "failed to inspect bound loopback port on 127.0.0.1: {error}"
+                    ))
+                })?
+                .port();
+            if seen.contains(&port) {
+                blocked.push(listener);
+                continue;
+            }
+            if let Err(error) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+                if error.kind() == std::io::ErrorKind::AddrInUse {
+                    blocked.push(listener);
+                    continue;
+                }
+            }
+            seen.insert(port);
+            held.push(listener);
+            allocated = Some(port);
+            break;
+        }
+        let Some(port) = allocated else {
+            return Err(ContainerPolicyError::TaskInvocation(
+                "unable to allocate a free host loopback port for ephemeral container binding"
+                    .to_owned(),
+            ));
+        };
+        ports.push(port);
+    }
+
+    drop(held);
+    drop(blocked);
+    Ok(ports)
 }
 
 /// A process listening on a loopback port: its short name, and its full command
@@ -251,5 +322,25 @@ mod tests {
             database,
             "the same owner and port derive the same port every time"
         );
+    }
+
+    #[test]
+    fn allocate_free_host_loopback_ports_skips_held_and_avoided_ports() {
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind busy port");
+        let busy_port = busy.local_addr().expect("busy addr").port();
+        let avoid = BTreeSet::from([busy_port, 49164]);
+
+        let allocated = allocate_free_host_loopback_ports(3, &avoid).expect("allocate free ports");
+        assert_eq!(allocated.len(), 3);
+        let unique: BTreeSet<u16> = allocated.iter().copied().collect();
+        assert_eq!(unique.len(), 3, "allocated ports must be distinct");
+        for port in &allocated {
+            assert!(!avoid.contains(port), "allocated avoided port {port}");
+            assert!(
+                port_is_free(*port),
+                "allocated port {port} should be bindable"
+            );
+        }
+        drop(busy);
     }
 }

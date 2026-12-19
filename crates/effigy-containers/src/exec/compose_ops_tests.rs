@@ -882,3 +882,56 @@ esac
         assert!(root.join("applied").is_file(), "{calls}");
     }
 }
+
+#[test]
+fn compose_up_override_files_replace_compose_file_arguments_while_keeping_project_dir() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let original = root.join("compose.yml");
+    let override_file = root.join("recovery.yml");
+    fs::write(&original, "services:\n  app:\n    image: alpine\n").unwrap();
+    fs::write(&override_file, "services:\n  app:\n    image: alpine\n").unwrap();
+    let calls = root.join("calls.log");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+        calls.display()
+    );
+    let bin_dir = write_fake_docker(root, &script);
+    let _guard = PathGuard::with_docker_bin(&bin_dir);
+    let mut policy = crate::policy::model::test_policy(root);
+    policy.compose_files = vec![original.clone()];
+
+    run_compose_up_with_env_owner(
+        root,
+        &policy,
+        &ComposeUpRequest {
+            detached: true,
+            force_recreate: true,
+            services: vec!["app".to_owned()],
+            compose_files_override: Some(vec![override_file.clone()]),
+            ..Default::default()
+        },
+        "docker compose recreate ephemeral port",
+        &[],
+        None,
+        &mut |_| {},
+        None,
+        None,
+    )
+    .expect("override compose up succeeds");
+
+    let recorded = fs::read_to_string(&calls).unwrap();
+    assert!(
+        recorded.contains(&override_file.display().to_string()),
+        "{recorded}"
+    );
+    assert!(
+        !recorded.contains(&original.display().to_string()),
+        "{recorded}"
+    );
+    assert!(
+        recorded.contains(&format!("--project-directory {}", root.display())),
+        "{recorded}"
+    );
+    assert!(recorded.contains("--force-recreate app"), "{recorded}");
+}

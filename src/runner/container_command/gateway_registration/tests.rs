@@ -2403,3 +2403,319 @@ fn shared_alias_stays_live_until_the_last_environment_releases_it() {
     assert!(live_alias().is_none());
     assert_eq!(checkout_loopback_ip(&checkout, false).unwrap(), None);
 }
+
+#[test]
+fn ephemeral_gateway_port_recovers_from_busy_host_loopback_listener() {
+    with_test_home("ephemeral-port-recovery", || {
+        let repo = tempfile::tempdir().expect("temp repo");
+        let compose_path = repo.path().join("docker-compose.yml");
+        std::fs::write(
+            &compose_path,
+            r#"services:
+  web:
+    image: nginx
+    ports:
+      - "127.0.0.1:18080:80"
+  mailpit:
+    image: axllent/mailpit
+    ports:
+      - "127.0.0.1::1025"
+      - "127.0.0.1::8025"
+"#,
+        )
+        .expect("write compose");
+
+        // Hold an ephemeral loopback port to simulate an unrelated host listener
+        // (such as cloudflared) holding the port the guest VM picked.
+        let busy_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind busy");
+        let busy_port = busy_listener.local_addr().expect("busy addr").port();
+
+        let mut policy = test_policy();
+        policy.repo_root = repo.path().to_path_buf();
+        policy.compose_files = vec![compose_path];
+        policy.service_aliases.clear();
+        policy.ports_declared_explicitly = false;
+        policy.declared_ports = vec![
+            "18080:80".to_owned(),
+            "127.0.0.1::1025".to_owned(),
+            "127.0.0.1::8025".to_owned(),
+        ];
+        policy.dns_routes = vec![
+            effigy_containers::EffectiveDnsRoute {
+                domain: "clientname.test".to_owned(),
+                declared_domain: "clientname.test".to_owned(),
+                tls: true,
+                port: Some(80),
+                service: Some("web".to_owned()),
+                target_host: None,
+            },
+            effigy_containers::EffectiveDnsRoute {
+                domain: "mail.clientname.test".to_owned(),
+                declared_domain: "mail.clientname.test".to_owned(),
+                tls: true,
+                port: Some(8025),
+                service: Some("mailpit".to_owned()),
+                target_host: None,
+            },
+        ];
+
+        let initial_rows = vec![
+            RunningComposeContainer {
+                container_name: format!("{}-web-1", policy.project_name),
+                status: "Up 10 seconds".into(),
+                ports: vec!["127.0.0.1:18080->80/tcp".into()],
+                project_name: Some(policy.project_name.clone()),
+                working_dir: None,
+                service: Some("web".to_owned()),
+                oneoff: false,
+            },
+            RunningComposeContainer {
+                container_name: format!("{}-mailpit-1", policy.project_name),
+                status: "Up 10 seconds".into(),
+                ports: vec![
+                    "0.0.0.0:49100->1025/tcp".into(),
+                    format!("0.0.0.0:{busy_port}->8025/tcp").into(),
+                ],
+                project_name: Some(policy.project_name.clone()),
+                working_dir: None,
+                service: Some("mailpit".to_owned()),
+                oneoff: false,
+            },
+        ];
+
+        let mut recreate_calls = 0usize;
+        let reallocated_mailpit_port = std::cell::Cell::new(None);
+        let resolution = resolve_gateway_routes_recovering_ephemeral_collisions_with(
+            repo.path(),
+            &policy,
+            initial_rows,
+            EphemeralRecoveryMode::Strict,
+            |override_files, services| {
+                recreate_calls += 1;
+                assert_eq!(services, ["mailpit"]);
+                assert_eq!(override_files.len(), 1);
+                let rewritten =
+                    std::fs::read_to_string(&override_files[0]).expect("read override compose");
+                let doc: serde_yaml::Value =
+                    serde_yaml::from_str(&rewritten).expect("parse override yaml");
+                let mailpit_ports = doc["services"]["mailpit"]["ports"]
+                    .as_sequence()
+                    .expect("mailpit ports");
+                let smtp_port = mailpit_ports[0]
+                    .as_str()
+                    .and_then(effigy_containers::policy::ports::pinned_host_port)
+                    .expect("allocated smtp host port");
+                let http_port = mailpit_ports[1]
+                    .as_str()
+                    .and_then(effigy_containers::policy::ports::pinned_host_port)
+                    .expect("allocated http host port");
+                assert_ne!(smtp_port, busy_port);
+                assert_ne!(http_port, busy_port);
+                assert_ne!(smtp_port, http_port);
+                assert_ne!(http_port, 49100);
+                assert!(effigy_containers::policy::ports::port_holder(http_port).is_none());
+                assert_eq!(
+                    doc["services"]["web"]["ports"][0].as_str(),
+                    Some("127.0.0.1:18080:80")
+                );
+                reallocated_mailpit_port.set(Some((smtp_port, http_port)));
+                Ok(())
+            },
+            || {
+                let (smtp_port, http_port) =
+                    reallocated_mailpit_port.get().expect("reallocated ports");
+                Ok(vec![
+                    RunningComposeContainer {
+                        container_name: format!("{}-web-1", policy.project_name),
+                        status: "Up 10 seconds".into(),
+                        ports: vec!["127.0.0.1:18080->80/tcp".into()],
+                        project_name: Some(policy.project_name.clone()),
+                        working_dir: None,
+                        service: Some("web".to_owned()),
+                        oneoff: false,
+                    },
+                    RunningComposeContainer {
+                        container_name: format!("{}-mailpit-1", policy.project_name),
+                        status: "Up 2 seconds".into(),
+                        ports: vec![
+                            format!("127.0.0.1:{smtp_port}->1025/tcp").into(),
+                            format!("127.0.0.1:{http_port}->8025/tcp").into(),
+                        ],
+                        project_name: Some(policy.project_name.clone()),
+                        working_dir: None,
+                        service: Some("mailpit".to_owned()),
+                        oneoff: false,
+                    },
+                ])
+            },
+        )
+        .expect("ephemeral port collision should recover with free host port");
+
+        let CollisionResolution::Routes(routes) = resolution else {
+            panic!("expected resolved routes");
+        };
+        assert_eq!(recreate_calls, 1);
+        let (_, http_port) = reallocated_mailpit_port
+            .get()
+            .expect("reallocated http port");
+        assert_eq!(routes[0].target.as_deref(), Some("127.0.0.1:18080"));
+        assert_eq!(
+            routes[1].target.as_deref(),
+            Some(format!("127.0.0.1:{http_port}").as_str())
+        );
+        drop(busy_listener);
+    });
+}
+
+#[test]
+fn ephemeral_gateway_port_recovery_refuses_after_bounded_retries_without_routing_to_busy_port() {
+    with_test_home("ephemeral-port-exhausted", || {
+        let repo = tempfile::tempdir().expect("temp repo");
+        let compose_path = repo.path().join("docker-compose.yml");
+        std::fs::write(
+            &compose_path,
+            "services:\n  mailpit:\n    image: axllent/mailpit\n    ports:\n      - \"127.0.0.1::8025\"\n",
+        )
+        .expect("write compose");
+
+        let busy_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind busy");
+        let busy_port = busy_listener.local_addr().expect("busy addr").port();
+
+        let mut policy = test_policy();
+        policy.repo_root = repo.path().to_path_buf();
+        policy.compose_files = vec![compose_path];
+        policy.service_aliases.clear();
+        policy.ports_declared_explicitly = false;
+        policy.declared_ports = vec!["127.0.0.1::8025".to_owned()];
+        policy.dns_routes = vec![effigy_containers::EffectiveDnsRoute {
+            domain: "mail.clientname.test".to_owned(),
+            declared_domain: "mail.clientname.test".to_owned(),
+            tls: false,
+            port: Some(8025),
+            service: Some("mailpit".to_owned()),
+            target_host: None,
+        }];
+
+        let stubborn_rows = vec![RunningComposeContainer {
+            container_name: format!("{}-mailpit-1", policy.project_name),
+            status: "Up 2 seconds".into(),
+            ports: vec![format!("0.0.0.0:{busy_port}->8025/tcp").into()],
+            project_name: Some(policy.project_name.clone()),
+            working_dir: None,
+            service: Some("mailpit".to_owned()),
+            oneoff: false,
+        }];
+
+        let mut recreate_calls = 0usize;
+        let error = match resolve_gateway_routes_recovering_ephemeral_collisions_with(
+            repo.path(),
+            &policy,
+            stubborn_rows.clone(),
+            EphemeralRecoveryMode::Strict,
+            |_, _| {
+                recreate_calls += 1;
+                Ok(())
+            },
+            || Ok(stubborn_rows.clone()),
+        ) {
+            Ok(_) => panic!("exhausted ephemeral retries must refuse"),
+            Err(error) => error,
+        };
+
+        assert_eq!(recreate_calls, MAX_EPHEMERAL_PORT_REALLOCATION_ATTEMPTS);
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("host port {busy_port} is already held by")),
+            "{message}"
+        );
+        assert!(
+            message.contains("gateway registration refuses to target an unrelated host listener"),
+            "{message}"
+        );
+        drop(busy_listener);
+    });
+}
+
+#[test]
+fn explicit_and_fixed_port_collisions_with_host_listeners_are_refused_without_recreate() {
+    with_test_home("explicit-port-refusal", || {
+        let busy_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind busy");
+        let busy_port = busy_listener.local_addr().expect("busy addr").port();
+
+        let repo = tempfile::tempdir().expect("temp repo");
+        let compose_path = repo.path().join("docker-compose.yml");
+        std::fs::write(
+            &compose_path,
+            format!(
+                "services:\n  app:\n    image: nginx\n    ports:\n      - \"127.0.0.1:{busy_port}:80\"\n"
+            ),
+        )
+        .expect("write compose");
+
+        // Case 1: explicit [host].ports pin.
+        let mut explicit_policy = test_policy();
+        explicit_policy.repo_root = repo.path().to_path_buf();
+        explicit_policy.compose_files = vec![compose_path.clone()];
+        explicit_policy.service_aliases.clear();
+        explicit_policy.ports_declared_explicitly = true;
+        explicit_policy.declared_ports = vec![format!("{busy_port}:80")];
+        let rows = published_rows(&explicit_policy, &[(busy_port, 80)], None);
+
+        // Case 2: stable_ports-derived pin (ports_declared_explicitly = false, concrete host port).
+        let mut stable_policy = explicit_policy.clone();
+        stable_policy.ports_declared_explicitly = false;
+
+        // Case 3: shared_service fixed port colliding on TCP alias.
+        let mut shared_policy = test_policy();
+        shared_policy.repo_root = repo.path().to_path_buf();
+        shared_policy.compose_files = vec![compose_path];
+        shared_policy.service_aliases.clear();
+        shared_policy.dns_routes.clear();
+        shared_policy.shared_services = vec![shared_service(
+            "db",
+            "postgres",
+            "shared-postgres-dev",
+            busy_port,
+            5432,
+        )];
+
+        for (label, policy, case_rows) in [
+            ("explicit pin", explicit_policy, rows.clone()),
+            ("stable_ports pin", stable_policy, rows),
+            ("shared service", shared_policy, Vec::new()),
+        ] {
+            let mut recreate_calls = 0usize;
+            let error = match resolve_gateway_routes_recovering_ephemeral_collisions_with(
+                repo.path(),
+                &policy,
+                case_rows,
+                EphemeralRecoveryMode::Strict,
+                |_, _| {
+                    recreate_calls += 1;
+                    Ok(())
+                },
+                || unreachable!("explicit collision must never recreate"),
+            ) {
+                Ok(_) => panic!("{label}: explicit host listener collision must be refused"),
+                Err(error) => error,
+            };
+
+            assert_eq!(recreate_calls, 0, "{label} must never trigger recreate");
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("host port {busy_port} is already held by")),
+                "{label}: {message}"
+            );
+            assert!(
+                message
+                    .contains("gateway registration refuses to target an unrelated host listener"),
+                "{label}: {message}"
+            );
+        }
+
+        drop(busy_listener);
+    });
+}

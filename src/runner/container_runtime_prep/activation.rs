@@ -19,7 +19,9 @@ use crate::runner::environment::Held;
 use crate::runner::error::RunnerError;
 use crate::runner::runtime_session_context::{LeaseRefreshPolicy, RuntimeSessionContext};
 
-use super::exec_prep::{prepare_container_exec_runtime_with, ExecPrepDisposition};
+use super::exec_prep::{
+    prepare_container_exec_runtime_for_activation, ExecPrepDisposition, ExecPrepGatewayPorts,
+};
 use super::gateway::ensure_runtime_gateway_readiness_stage;
 use super::running::{check_runtime_running_state_stage, ensure_runtime_running_stage};
 use super::validation::validate_policy_runtime;
@@ -127,12 +129,18 @@ pub(in crate::runner) fn ensure_container_runtime_prepared(
     } else {
         ExecPrepDisposition::Reconcile
     };
-    prepare_container_exec_runtime_with(
+    let gateway_ports = if route.brings_up_environment() {
+        ExecPrepGatewayPorts::RepairEphemeral
+    } else {
+        ExecPrepGatewayPorts::Skip
+    };
+    prepare_container_exec_runtime_for_activation(
         repo_root,
         policy,
         container_name.or(Some(policy.name.as_str())),
         start,
         disposition,
+        gateway_ports,
     )?;
     Ok(system_was_running)
 }
