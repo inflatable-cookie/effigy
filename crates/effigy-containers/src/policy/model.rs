@@ -153,6 +153,7 @@ pub struct EffectiveHostProcess {
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
     pub depends_on: Vec<String>,
+    pub background: bool,
     pub listener: Option<EffectiveManagedHostListener>,
     pub restart: HostProcessRestart,
     pub restart_delay_ms: u64,

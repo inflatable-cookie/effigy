@@ -725,6 +725,12 @@ fn validate_host_processes(
     let mut entries_by_name = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
         let scope = format!("containers.{container_name}.host_processes[{index}]");
+        if entry.background && entry.listener.is_some() {
+            return Err(ManifestError::Compose {
+                path: manifest_path.to_path_buf(),
+                detail: format!("{scope}.background requires a plain host process; remove background or listener"),
+            });
+        }
         let trimmed_name = entry.name.trim();
         if trimmed_name.is_empty() {
             return Err(ManifestError::Compose {
@@ -1271,6 +1277,38 @@ shutdown_grace_secs = 10
         manifest
             .validate(Path::new("/tmp/effigy.toml"))
             .expect("expected valid manifest");
+    }
+
+    #[test]
+    fn background_is_allowed_only_for_plain_host_processes() {
+        let plain = parse(
+            r#"
+[containers.web]
+primary_service = "app"
+[[containers.web.host_processes]]
+name = "jobs"
+run = "worker"
+background = true
+"#,
+        );
+        plain.validate(Path::new("/tmp/effigy.toml")).unwrap();
+        let listener = parse(
+            r#"
+[containers.web]
+primary_service = "app"
+[[containers.web.host_processes]]
+name = "api"
+run = "server"
+background = true
+[containers.web.host_processes.listener]
+bind = "127.0.0.1:0"
+[containers.web.host_processes.listener.readiness]
+path = "/health"
+[containers.web.host_processes.listener.route]
+domain = "api.example.test"
+"#,
+        );
+        assert!(err(&listener).contains("background requires a plain host process"));
     }
 
     #[test]

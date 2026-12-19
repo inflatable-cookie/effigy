@@ -834,6 +834,7 @@ mod tests {
             cwd: PathBuf::new(),
             env: Vec::new(),
             depends_on: Vec::new(),
+            background: false,
             listener: None,
             restart,
             restart_delay_ms: 10,

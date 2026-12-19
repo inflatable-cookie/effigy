@@ -47,6 +47,7 @@ fn relay_policy(
         cwd: PathBuf::new(),
         env,
         depends_on: Vec::new(),
+        background: false,
         listener: None,
         restart: HostProcessRestart::OnFailure,
         restart_delay_ms: 1000,

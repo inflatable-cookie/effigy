@@ -523,6 +523,7 @@ mod tests {
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect(),
             depends_on: Vec::new(),
+            background: false,
             listener,
             restart: HostProcessRestart::Never,
             restart_delay_ms: 10,

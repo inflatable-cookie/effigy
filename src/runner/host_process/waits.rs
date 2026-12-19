@@ -437,7 +437,7 @@ pub(in crate::runner) fn run_host_activation(
             .collect(),
         entries
             .iter()
-            .filter(|(process, _)| process.listener.is_none())
+            .filter(|(process, _)| process.listener.is_none() && !process.background)
             .map(|(process, _)| process.name.clone())
             .collect(),
     );
@@ -449,7 +449,7 @@ pub(in crate::runner) fn run_host_activation(
         let mut earlier_unfinished = false;
         let mut earlier_plain_unfinished = false;
         for (process, stage) in &mut entries {
-            let plain = process.listener.is_none();
+            let plain = process.listener.is_none() && !process.background;
             if matches!(
                 *stage,
                 LaunchStage::Queued | LaunchStage::CheckingDependencies
@@ -494,7 +494,7 @@ pub(in crate::runner) fn run_host_activation(
             if *stage == LaunchStage::Complete {
                 unresolved.remove(process.name.as_str());
             } else {
-                earlier_unfinished = true;
+                earlier_unfinished |= !process.background;
                 earlier_plain_unfinished |= plain;
             }
         }
@@ -686,6 +686,7 @@ mod tests {
             cwd: PathBuf::new(),
             env: Vec::new(),
             depends_on: depends_on.iter().map(|name| (*name).to_owned()).collect(),
+            background: false,
             listener: declares_listener.then(listener),
             restart: HostProcessRestart::Never,
             restart_delay_ms: 0,
@@ -857,7 +858,7 @@ mod tests {
         let mut policy = four_entry_policy(&checkout);
         policy.host_processes = vec![
             process("api", &[], true),
-            process("setup", &[], false),
+            process("setup", &["api"], false),
             process("front", &[], true),
         ];
         let ordered = crate::runner::host_process::order_host_processes(&policy.host_processes)
@@ -897,6 +898,36 @@ mod tests {
                 phase: EntryPhase::Waiting
             })
         );
+    }
+
+    #[test]
+    fn background_job_does_not_hold_an_independent_listener() {
+        let (_dir, checkout, publisher) = fixture();
+        let mut policy = four_entry_policy(&checkout);
+        let mut jobs = process("jobs", &["api"], false);
+        jobs.background = true;
+        policy.host_processes = vec![process("api", &[], true), jobs, process("front", &[], true)];
+        let ordered =
+            crate::runner::host_process::order_host_processes(&policy.host_processes).unwrap();
+        let selected = ordered.iter().map(|process| process.name.clone()).collect();
+        let ledger = publisher.environment_source(&checkout, ENVIRONMENT);
+        let clock = Clock::new();
+        let mut graph = HostWaitGraph::for_policy(&policy, &selected, &publisher, clock.at());
+        let mut launcher = FakeLauncher {
+            ledger: &ledger,
+            clock: &clock,
+            withheld: None,
+            barrier: Some(("api", "front")),
+            observed_dependencies: BTreeSet::new(),
+            observed_listeners: BTreeSet::new(),
+            spawns: Vec::new(),
+            withdrawn: Vec::new(),
+            pending: Vec::new(),
+            spec_dependencies: Vec::new(),
+            frames: Vec::new(),
+        };
+        run_plan(&ordered, None, &mut graph, &mut launcher, &clock).unwrap();
+        assert_eq!(launcher.spawns, ["api", "front", "jobs"]);
     }
 
     #[test]

@@ -687,6 +687,9 @@ pub struct ManifestContainerHostProcess {
     /// Named host processes whose endpoint files this process consumes.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Allow later independent processes to start while this plain process waits.
+    #[serde(default)]
+    pub background: bool,
     /// Bind, readiness, and route contract for an actually owned TCP listener.
     #[serde(default)]
     pub listener: Option<ManifestManagedHostListener>,

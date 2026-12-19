@@ -695,7 +695,10 @@ name for listener-bearing environments.
 On each `up`, Effigy considers host processes in resolved dependency order.
 Listeners that can start proceed without waiting for unrelated readiness.
 Plain host processes wait for earlier entries to settle and hold later
-entries until their own launch settles. Each process's previous owned
+entries until their own launch settles. A plain process with `background = true`
+waits for its declared dependencies without holding unrelated later entries;
+it does not act as an ordering barrier. Listeners cannot set `background`.
+Supervision and shutdown remain unchanged. Each process's previous owned
 generation is settled before its successor launches.
 A listener is included in `exposed_routes` only after that successor verifies
 the current readiness request and publishes its declared route. An independent
