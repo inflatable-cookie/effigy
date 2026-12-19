@@ -96,8 +96,8 @@ impl Fixture {
 fn assert_probed_then_leased(fixture: &Fixture, leased: &str) {
     let invocations = fixture.oxide_invocations();
     assert!(
-        !invocations.is_empty(),
-        "oxide must be consulted before leasing: {invocations:?}"
+        invocations.len() >= 2,
+        "oxide must be probed at least once before leasing: {invocations:?}"
     );
     assert!(
         invocations[..invocations.len() - 1]
