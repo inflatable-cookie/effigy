@@ -1043,6 +1043,52 @@ fn a_refused_control_path_is_not_a_settled_stop_while_the_host_runs() {
 }
 
 #[test]
+fn probe_after_stop_distinguishes_absent_and_refused_control_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = gateway_state("gc");
+    let paths = private_paths(root.path());
+    let runtime = runtime().unwrap();
+
+    assert_eq!(
+        runtime.block_on(probe_after_stop(&paths)),
+        ControlProbe::Absent
+    );
+
+    let listener = std::os::unix::net::UnixListener::bind(&paths.control).unwrap();
+    std::fs::set_permissions(&paths.control, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(listener);
+    assert_eq!(
+        runtime.block_on(probe_after_stop(&paths)),
+        ControlProbe::Refused
+    );
+}
+
+#[test]
+fn probe_after_stop_marks_a_peer_that_closes_during_handshake_as_failed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = gateway_state("gc");
+    let paths = private_paths(root.path());
+    let runtime = runtime().unwrap();
+
+    runtime.block_on(async {
+        let listener = tokio::net::UnixListener::bind(&paths.control).unwrap();
+        std::fs::set_permissions(&paths.control, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(stream);
+        });
+
+        assert!(matches!(
+            probe_after_stop(&paths).await,
+            ControlProbe::Failed(_)
+        ));
+        peer.await.unwrap();
+    });
+}
+
+#[test]
 fn a_stop_settles_only_when_the_path_is_gone_or_another_host_answers() {
     assert!(stop_settled(ControlProbe::Absent, 7, "effigy", true));
     let same_host = ControlProbe::Answered {
@@ -1060,6 +1106,55 @@ fn a_stop_settles_only_when_the_path_is_gone_or_another_host_answers() {
         identity: "barge".to_owned(),
     };
     assert!(stop_settled(other_identity, 7, "effigy", true));
-    assert!(!stop_settled(ControlProbe::Failed, 7, "effigy", true));
-    assert!(stop_settled(ControlProbe::Failed, 7, "effigy", false));
+    assert!(!stop_settled(
+        ControlProbe::Failed("connection reset".to_owned()),
+        7,
+        "effigy",
+        true
+    ));
+    assert!(stop_settled(
+        ControlProbe::Failed("connection reset".to_owned()),
+        7,
+        "effigy",
+        false
+    ));
+}
+
+#[test]
+fn stop_wait_timeout_reports_the_last_probe_and_process_state() {
+    let runtime = runtime().unwrap();
+    let timeout = runtime
+        .block_on(wait_for_stop_settled(
+            Duration::from_millis(10),
+            7,
+            "effigy",
+            || std::future::ready(ControlProbe::Failed("connection reset".to_owned())),
+            |_| true,
+        ))
+        .expect_err("a failed probe from a live host should time out");
+
+    assert!(timeout.to_string().contains("within 10ms"));
+    assert!(timeout
+        .to_string()
+        .contains("last control probe: probe failed: connection reset"));
+    assert!(timeout.to_string().contains("process running: yes"));
+}
+
+#[test]
+fn stop_wait_timeout_samples_process_when_the_first_probe_never_completes() {
+    let runtime = runtime().unwrap();
+    let timeout = runtime
+        .block_on(wait_for_stop_settled(
+            Duration::from_millis(10),
+            7,
+            "effigy",
+            std::future::pending::<ControlProbe>,
+            |_| true,
+        ))
+        .expect_err("a pending first probe should time out");
+
+    assert!(timeout
+        .to_string()
+        .contains("last control probe: not completed"));
+    assert!(timeout.to_string().contains("process running: yes"));
 }

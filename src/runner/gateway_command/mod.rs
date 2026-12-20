@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -521,27 +522,76 @@ async fn stop_effigy_host(paths: &Paths) -> Result<Option<u32>, GatewayClientErr
         .await
         .map_err(|error| GatewayClientError::new("stop the machine gateway", error))?;
     drop(client);
-    timeout(STOP_TIMEOUT, async {
+    wait_for_stop_settled(
+        STOP_TIMEOUT,
+        status.pid,
+        &status.identity,
+        || probe_after_stop(paths),
+        effigy_process::process_is_running,
+    )
+    .await
+    .map_err(|error| GatewayClientError::new("stop the machine gateway", error))?;
+    Ok(Some(status.pid))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StopWaitTimeout {
+    pid: u32,
+    timeout: Duration,
+    last_probe: Option<String>,
+    process_running: bool,
+}
+
+impl std::fmt::Display for StopWaitTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Effigy host (PID {}) acknowledged stop but did not settle within {}ms (last control probe: {}; process running: {})",
+            self.pid,
+            self.timeout.as_millis(),
+            self.last_probe.as_deref().unwrap_or("not completed"),
+            if self.process_running { "yes" } else { "no" }
+        )
+    }
+}
+
+async fn wait_for_stop_settled<F, Fut>(
+    stop_timeout: Duration,
+    pid: u32,
+    identity: &str,
+    mut probe_after_stop: F,
+    mut process_is_running: impl FnMut(u32) -> bool,
+) -> Result<(), StopWaitTimeout>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ControlProbe>,
+{
+    let mut last_probe = None;
+    if timeout(stop_timeout, async {
         loop {
-            let probe = probe_after_stop(paths).await;
-            let running = effigy_process::process_is_running(status.pid);
-            if stop_settled(probe, status.pid, &status.identity, running) {
+            let probe = probe_after_stop().await;
+            let running = process_is_running(pid);
+            let description = probe.to_string();
+            if stop_settled(probe, pid, identity, running) {
                 break;
             }
+            last_probe = Some(description);
             sleep(CONTROL_POLL).await;
         }
     })
     .await
-    .map_err(|_| {
-        GatewayClientError::new(
-            "stop the machine gateway",
-            format!(
-                "Effigy host (PID {}) acknowledged stop and its control socket is still open",
-                status.pid
-            ),
-        )
-    })?;
-    Ok(Some(status.pid))
+    .is_err()
+    {
+        // The last probe can still be awaiting a connect or handshake when the
+        // deadline expires, so sample liveness independently on this path.
+        return Err(StopWaitTimeout {
+            pid,
+            timeout: stop_timeout,
+            last_probe,
+            process_running: process_is_running(pid),
+        });
+    }
+    Ok(())
 }
 
 /// What one look at the control path found after Stop was acknowledged.
@@ -553,8 +603,24 @@ enum ControlProbe {
     Refused,
     /// A host answered, with this pid and identity.
     Answered { pid: u32, identity: String },
-    /// Any other failure during the probe.
-    Failed,
+    /// Any other failure during the probe, including its diagnostic.
+    Failed(String),
+}
+
+impl std::fmt::Display for ControlProbe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => formatter.write_str("control socket absent"),
+            Self::Refused => formatter.write_str("control socket refused connection"),
+            Self::Answered { pid, identity } => {
+                write!(
+                    formatter,
+                    "host answered with PID {pid} and identity {identity}"
+                )
+            }
+            Self::Failed(error) => write!(formatter, "probe failed: {error}"),
+        }
+    }
 }
 
 async fn probe_after_stop(paths: &Paths) -> ControlProbe {
@@ -564,14 +630,14 @@ async fn probe_after_stop(paths: &Paths) -> ControlProbe {
                 pid: live.pid,
                 identity: live.identity,
             },
-            Err(_) => ControlProbe::Failed,
+            Err(error) => ControlProbe::Failed(error.to_string()),
         },
         Err(barge_gateway::Error::Io(error)) => match error.kind() {
             std::io::ErrorKind::NotFound => ControlProbe::Absent,
             std::io::ErrorKind::ConnectionRefused => ControlProbe::Refused,
-            _ => ControlProbe::Failed,
+            _ => ControlProbe::Failed(error.to_string()),
         },
-        Err(_) => ControlProbe::Failed,
+        Err(error) => ControlProbe::Failed(error.to_string()),
     }
 }
 
@@ -588,7 +654,7 @@ fn stop_settled(probe: ControlProbe, pid: u32, identity: &str, process_running: 
             pid: live_pid,
             identity: live_identity,
         } => live_pid != pid || live_identity != identity,
-        ControlProbe::Refused | ControlProbe::Failed => !process_running,
+        ControlProbe::Refused | ControlProbe::Failed(_) => !process_running,
     }
 }
 
