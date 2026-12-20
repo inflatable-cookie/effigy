@@ -17,6 +17,8 @@ mod bootstrap_cli_tests;
 mod bun_link_lifecycle_cli_tests;
 #[path = "cli_integration/bundle_pins.rs"]
 mod bundle_pins;
+#[path = "cli_integration/cancelled_sequence_cli.rs"]
+mod cancelled_sequence_cli;
 #[path = "cli_integration/catalog_sources.rs"]
 mod catalog_sources;
 #[path = "cli_integration/changelog_tests.rs"]

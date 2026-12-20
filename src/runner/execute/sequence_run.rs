@@ -80,12 +80,8 @@ pub(super) fn maybe_run_in_process_sequence(
         };
     }
     if report.code != 0 {
-        // An intentional stop (SIGTERM/SIGINT, a run stop) is not a failure:
-        // settle silently with the step's own exit code so the caller exits
-        // 143/130 with the cancelled outcome and no failure banner. The step
-        // output was already relayed under custody.
-        if matches!(report.outcome, WorkloadOutcome::Cancelled { .. }) {
-            return Err(RunnerError::RunSettled { code: report.code });
+        if let Some(settled) = cancelled_settlement(report.code, &report.outcome) {
+            return Err(settled);
         }
         return Err(RunnerError::TaskCommandFailure {
             command: format!(
@@ -129,9 +125,8 @@ pub(super) fn run_in_process_sequence_steps(
     let report = run_steps(preflight, selection, env_schema, secrets, owner, run, tree)?;
     if report.code == 0 {
         Ok(())
-    } else if matches!(report.outcome, WorkloadOutcome::Cancelled { .. }) {
-        // As above: an intentional stop settles silently with its own code.
-        Err(RunnerError::RunSettled { code: report.code })
+    } else if let Some(settled) = cancelled_settlement(report.code, &report.outcome) {
+        Err(settled)
     } else {
         Err(RunnerError::TaskCommandFailure {
             command: format!(
@@ -439,6 +434,14 @@ enum StepDisposition {
     Succeeded,
     Failed,
     Cancelled,
+}
+
+/// The silent settlement a cancelled sequence reports: its own exit code
+/// (143/130 for a signal), so the caller exits with the cancelled outcome
+/// and no failure banner. `None` for every other outcome, which reports as
+/// a failure. The step output was already relayed under custody.
+fn cancelled_settlement(code: i32, outcome: &WorkloadOutcome) -> Option<RunnerError> {
+    matches!(outcome, WorkloadOutcome::Cancelled { .. }).then_some(RunnerError::RunSettled { code })
 }
 
 fn step_disposition(code: i32, workload: &WorkloadOutcome) -> StepDisposition {
