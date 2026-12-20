@@ -31,11 +31,7 @@ mod tests;
 pub use daemon::run_internal_gateway;
 
 const STDERR_LOG: &str = "gateway.stderr.log";
-// Barge waits for accepted control peers to finish before dropping the host.
-// Each control exchange can take 60 seconds, so allow that shutdown path to
-// complete under load instead of timing out before Barge's own deadline.
-const STOP_TIMEOUT: Duration = Duration::from_secs(65);
-const LEGACY_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_POLL: Duration = Duration::from_millis(50);
 
 struct GatewayLocation {
@@ -525,10 +521,14 @@ async fn stop_effigy_host(paths: &Paths) -> Result<Option<u32>, GatewayClientErr
         .await
         .map_err(|error| GatewayClientError::new("stop the machine gateway", error))?;
     drop(client);
+    let mut last_probe = None;
+    let mut last_process_running = None;
     timeout(STOP_TIMEOUT, async {
         loop {
             let probe = probe_after_stop(paths).await;
             let running = effigy_process::process_is_running(status.pid);
+            last_probe = Some(format!("{probe:?}"));
+            last_process_running = Some(running);
             if stop_settled(probe, status.pid, &status.identity, running) {
                 break;
             }
@@ -540,8 +540,11 @@ async fn stop_effigy_host(paths: &Paths) -> Result<Option<u32>, GatewayClientErr
         GatewayClientError::new(
             "stop the machine gateway",
             format!(
-                "Effigy host (PID {}) acknowledged stop and its control socket is still open",
-                status.pid
+                    "Effigy host (PID {}) acknowledged stop but did not settle within {} seconds (last control probe: {}; process running: {})",
+                    status.pid,
+                    STOP_TIMEOUT.as_secs(),
+                    last_probe.as_deref().unwrap_or("not completed"),
+                    last_process_running.map_or("unknown", |running| if running { "yes" } else { "no" })
             ),
         )
     })?;
@@ -557,8 +560,8 @@ enum ControlProbe {
     Refused,
     /// A host answered, with this pid and identity.
     Answered { pid: u32, identity: String },
-    /// Any other failure during the probe.
-    Failed,
+    /// Any other failure during the probe, including its diagnostic.
+    Failed(String),
 }
 
 async fn probe_after_stop(paths: &Paths) -> ControlProbe {
@@ -568,14 +571,14 @@ async fn probe_after_stop(paths: &Paths) -> ControlProbe {
                 pid: live.pid,
                 identity: live.identity,
             },
-            Err(_) => ControlProbe::Failed,
+            Err(error) => ControlProbe::Failed(error.to_string()),
         },
         Err(barge_gateway::Error::Io(error)) => match error.kind() {
             std::io::ErrorKind::NotFound => ControlProbe::Absent,
             std::io::ErrorKind::ConnectionRefused => ControlProbe::Refused,
-            _ => ControlProbe::Failed,
+            _ => ControlProbe::Failed(format!("{:?}: {error}", error.kind())),
         },
-        Err(_) => ControlProbe::Failed,
+        Err(error) => ControlProbe::Failed(error.to_string()),
     }
 }
 
@@ -592,7 +595,7 @@ fn stop_settled(probe: ControlProbe, pid: u32, identity: &str, process_running: 
             pid: live_pid,
             identity: live_identity,
         } => live_pid != pid || live_identity != identity,
-        ControlProbe::Refused | ControlProbe::Failed => !process_running,
+        ControlProbe::Refused | ControlProbe::Failed(_) => !process_running,
     }
 }
 
