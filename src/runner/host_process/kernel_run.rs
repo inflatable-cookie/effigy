@@ -52,6 +52,8 @@ pub(in crate::runner) use activation::start_host_processes_for_container;
 pub(super) use activation::start_host_processes_owning;
 pub(super) use activation::start_plain_host_process;
 #[cfg(test)]
+pub(super) use activation::wait_for_stopping_predecessor_gate;
+#[cfg(test)]
 pub(super) use activation::{
     plain_launch_observation, restart_selection, rollback_after_detach_failure,
 };

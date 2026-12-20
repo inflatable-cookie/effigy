@@ -843,6 +843,31 @@ mod tests {
         }
     }
 
+    /// Journals `phase` for `run` directly. A host supervisor only journals
+    /// `stopping` at settle, after the child drain, so a test that needs a
+    /// stopping predecessor sets the phase the store will then verify
+    /// (effigy#1404).
+    fn set_run_phase(checkout: &Path, run: &str, phase: &str) {
+        let root =
+            crate::runner::task_engine::checkout_effects_root(checkout).expect("journal root");
+        let db = root.path().join(effigy_kernel::store::DB_NAME);
+        for _ in 0..100 {
+            let attempt = (|| -> Result<usize, rusqlite::Error> {
+                let conn = rusqlite::Connection::open(&db)?;
+                conn.busy_timeout(Duration::from_secs(2))?;
+                conn.execute(
+                    "UPDATE runs SET phase=?1 WHERE run_id=?2",
+                    rusqlite::params![phase, run],
+                )
+            })();
+            if matches!(attempt, Ok(1)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("could not journal phase {phase} for run {run}");
+    }
+
     fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !ready() {
@@ -1034,6 +1059,225 @@ mod tests {
             text.contains("boom from the child"),
             "the process log keeps the child's last lines: {text:?}"
         );
+    }
+
+    /// A predecessor already in `Phase::Stopping` releases its gate seconds
+    /// later: a restart during that drain waits boundedly for the release
+    /// instead of being refused at once (effigy#1404). The child ignores
+    /// SIGTERM, so the stopping drain lasts its declared grace.
+    #[test]
+    fn activation_waits_for_a_stopping_predecessor_gate() {
+        let fixture = fixture();
+        let stopping_policy = |checkout: &Path| {
+            let mut app = host_process(
+                "app",
+                "trap '' TERM; exec /bin/sleep 120",
+                HostProcessRestart::Never,
+            );
+            app.background = true;
+            app.shutdown_grace_secs = 2;
+            policy(checkout, vec![app])
+        };
+        let policy = stopping_policy(&fixture.checkout);
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            .expect("host process starts");
+        let first = super::kernel_run::host_process_status(&fixture.checkout, &policy)[0]
+            .run
+            .clone();
+        set_run_phase(
+            &fixture.checkout,
+            first.as_deref().expect("recorded predecessor run"),
+            "stopping",
+        );
+        let stop_checkout = fixture.checkout.clone();
+        let stop_policy = stopping_policy(&fixture.checkout);
+        let stopper = thread::spawn(move || {
+            super::kernel_run::stop_host_processes_for_container(&stop_checkout, &stop_policy)
+        });
+        wait_until("the predecessor to reach Phase::Stopping", || {
+            super::kernel_run::host_process_status(&fixture.checkout, &policy)
+                .first()
+                .is_some_and(|status| status.phase == Some(effigy_kernel::run::Phase::Stopping))
+        });
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            .expect("activation proceeds once the stopping predecessor releases its gate");
+        let status = super::kernel_run::host_process_status(&fixture.checkout, &policy);
+        assert_eq!(status[0].state.as_str(), "running", "{status:?}");
+        assert_ne!(
+            status[0].run, first,
+            "a successor generation runs: {status:?}"
+        );
+        let _ = stopper.join();
+        let report =
+            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
+        assert!(report.complete(), "cleanup stop: {report:?}");
+    }
+
+    /// The stopping-gate wait itself: a `Phase::Stopping` holder that
+    /// releases within the bound reports `true`; the drain is real, so the
+    /// wait does not return before the predecessor's grace runs out
+    /// (effigy#1404).
+    #[test]
+    fn stopping_gate_wait_releases_when_a_stopping_holder_drains() {
+        let fixture = fixture();
+        let mut app = host_process(
+            "app",
+            "trap '' TERM; exec /bin/sleep 120",
+            HostProcessRestart::Never,
+        );
+        app.background = true;
+        app.shutdown_grace_secs = 2;
+        let mut stop_app = host_process(
+            "app",
+            "trap '' TERM; exec /bin/sleep 120",
+            HostProcessRestart::Never,
+        );
+        stop_app.background = true;
+        stop_app.shutdown_grace_secs = 2;
+        let stop_policy = policy(&fixture.checkout, vec![stop_app]);
+        let policy = policy(&fixture.checkout, vec![app]);
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            .expect("host process starts");
+        let predecessor = super::kernel_run::host_process_status(&fixture.checkout, &policy)[0]
+            .run
+            .clone()
+            .expect("recorded predecessor run");
+        set_run_phase(&fixture.checkout, &predecessor, "stopping");
+        let stop_checkout = fixture.checkout.clone();
+        let stopper = thread::spawn(move || {
+            super::kernel_run::stop_host_processes_for_container(&stop_checkout, &stop_policy)
+        });
+        wait_until("the predecessor to reach Phase::Stopping", || {
+            super::kernel_run::host_process_status(&fixture.checkout, &policy)
+                .first()
+                .is_some_and(|status| status.phase == Some(effigy_kernel::run::Phase::Stopping))
+        });
+        let root = crate::runner::task_engine::checkout_effects_root(&fixture.checkout)
+            .expect("journal root");
+        let resource = super::kernel_run::host_process_resource(&policy, "app")
+            .expect("host process resource");
+        let started = Instant::now();
+        let drained = kernel_run::wait_for_stopping_predecessor_gate(
+            &fixture.checkout,
+            root,
+            &resource,
+            Duration::from_secs(20),
+        );
+        assert!(drained, "the stopping predecessor released its gate");
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "the wait observed the drain instead of returning at once: {:?}",
+            started.elapsed()
+        );
+        let _ = stopper.join();
+    }
+
+    /// A live holder is never waited on: the wait returns `false` at once,
+    /// so admission keeps the existing immediate refusal (effigy#1404).
+    #[test]
+    fn stopping_gate_wait_refuses_a_live_holder_immediately() {
+        let fixture = fixture();
+        let mut app = host_process("app", "exec /bin/sleep 120", HostProcessRestart::Never);
+        app.background = true;
+        let policy = policy(&fixture.checkout, vec![app]);
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            .expect("host process starts");
+        let root = crate::runner::task_engine::checkout_effects_root(&fixture.checkout)
+            .expect("journal root");
+        let resource = super::kernel_run::host_process_resource(&policy, "app")
+            .expect("host process resource");
+        let started = Instant::now();
+        let drained = kernel_run::wait_for_stopping_predecessor_gate(
+            &fixture.checkout,
+            root,
+            &resource,
+            Duration::from_secs(30),
+        );
+        assert!(!drained, "a live holder must not be waited on");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the refusal is immediate, not the bound: {:?}",
+            started.elapsed()
+        );
+        let report =
+            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
+        assert!(report.complete(), "cleanup stop: {report:?}");
+    }
+
+    /// The drain window after journal closure: the predecessor's run is
+    /// already `Closed` but its gate flock is still held. Admission is
+    /// refused once, waits for the flock to drain and retried admission
+    /// proceeds cleanly (effigy#567, effigy#1404).
+    #[test]
+    fn activation_retries_once_a_closed_predecessors_gate_drains() {
+        use effigy_kernel::ctx::{CancelToken, Deadline, EffectClass, OperationContext, Placement};
+        use effigy_kernel::gate::{Gate, Wait};
+
+        let fixture = fixture();
+        let make_policy = |checkout: &Path| {
+            let mut app = host_process("app", "exec /bin/sleep 120", HostProcessRestart::Never);
+            app.background = true;
+            policy(checkout, vec![app])
+        };
+        let policy = make_policy(&fixture.checkout);
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            .expect("host process starts");
+        let report =
+            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
+        assert!(report.complete(), "predecessor stop: {report:?}");
+
+        // Hold the predecessor's gate flock as a draining supervisor would,
+        // after its journal closure.
+        let context = OperationContext::new(
+            Deadline::Open(effigy_kernel::ctx::OpenReason::DevServer),
+            CancelToken::default(),
+            effigy_kernel::ctx::Limits {
+                capture_tail: 64 * 1024,
+                log_rotate: 1 << 20,
+                log_keep: 3,
+                line_max: 64 * 1024,
+                queue_bytes: 1 << 20,
+                probe_concurrency: 1,
+            },
+            EffectClass::Mutate,
+            Placement::Host,
+        )
+        .effects()
+        .expect("mutate context");
+        let root = crate::runner::task_engine::checkout_effects_root(&fixture.checkout)
+            .expect("journal root");
+        let resource = super::kernel_run::host_process_resource(&policy, "app")
+            .expect("host process resource");
+        let guard = Gate::acquire(
+            &context,
+            root,
+            std::slice::from_ref(&resource),
+            Wait::FailFast,
+        )
+        .expect("hold the predecessor gate");
+
+        let checkout = fixture.checkout.clone();
+        let activation_policy = make_policy(&fixture.checkout);
+        let (sent, done) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = super::kernel_run::start_host_processes_for_container(
+                &checkout,
+                &activation_policy,
+                None,
+            );
+            let _ = sent.send(result.map(|_| ()));
+        });
+        thread::sleep(Duration::from_millis(500));
+        drop(guard);
+        let result = done
+            .recv_timeout(Duration::from_secs(30))
+            .expect("activation finished after the gate drained");
+        result.expect("activation proceeds once the draining gate releases");
+        let status = super::kernel_run::host_process_status(&fixture.checkout, &policy);
+        assert_eq!(status[0].state.as_str(), "running", "{status:?}");
+        let report =
+            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
+        assert!(report.complete(), "cleanup stop: {report:?}");
     }
 
     /// Keep a duplicate of generation one's stdout outside its owned group.
