@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use crate::runner::host_process::{HostLifecycleStatus, HostPaneIdentity, HostPaneObservation};
 use effigy_containers::{EffectiveContainerPolicy, HostProcessRestart};
-use effigy_core::managed_waits::{EntryPhase, EntryState};
+use effigy_core::managed_waits::{EntryPhase, EntryState, WaitOn};
 use effigy_kernel::custody::{FileIdentity, MergedLog, PlainLog, PlainRead};
 use effigy_kernel::run::LogRead;
 
@@ -264,6 +264,24 @@ fn observed_status(tab: &HostProcessTab, view: &HostPaneObservation) -> HostStat
     }
 }
 
+/// Whether two reads of one published wait name the same wait. The elapsed
+/// time ticks on its own, and a delay's remaining time ticks with it, so
+/// neither is part of the wait's identity: its phase, what it waits on and
+/// any failure attribution are (effigy#1407).
+fn same_wait(before: &EntryState, current: &EntryState) -> bool {
+    fn fixed(wait: &Option<WaitOn>) -> Option<WaitOn> {
+        match wait {
+            Some(WaitOn::Delay { .. }) => Some(WaitOn::Delay { remaining_ms: 0 }),
+            other => other.clone(),
+        }
+    }
+    before.entry == current.entry
+        && before.phase == current.phase
+        && fixed(&before.waiting_on) == fixed(&current.waiting_on)
+        && before.not_started_because == current.not_started_because
+        && before.detail == current.detail
+}
+
 /// One host process's followed log and status, as a front end renders it.
 #[derive(Debug)]
 pub(in crate::runner) struct HostFollower {
@@ -354,15 +372,28 @@ impl HostFollower {
             return None;
         }
         self.next_poll = now + LISTENER_POLL;
+        let previous = self.wait.take();
         self.wait = self.tab.wait_ledger.read(&self.tab.name);
         self.evidence |= self.wait.is_some();
-        let waiting = self.wait.as_ref().and_then(|state| match state.phase {
-            EntryPhase::NotStarted | EntryPhase::Failed => {
-                Some(HostStatus::NotStarted(state.status_line()))
-            }
-            _ if state.waiting_on.is_some() => Some(HostStatus::Waiting(state.status_line())),
-            _ => None,
-        });
+        // A wait that is still the same wait keeps its announced status. Its
+        // elapsed time ticks every poll, so re-rendering its line would read
+        // as a new transition each second (effigy#1407).
+        let unchanged_wait = matches!(self.status, HostStatus::Waiting(_))
+            && previous
+                .as_ref()
+                .zip(self.wait.as_ref())
+                .is_some_and(|(before, current)| same_wait(before, current));
+        let waiting = if unchanged_wait {
+            Some(self.status.clone())
+        } else {
+            self.wait.as_ref().and_then(|state| match state.phase {
+                EntryPhase::NotStarted | EntryPhase::Failed => {
+                    Some(HostStatus::NotStarted(state.status_line()))
+                }
+                _ if state.waiting_on.is_some() => Some(HostStatus::Waiting(state.status_line())),
+                _ => None,
+            })
+        };
         let status = waiting.unwrap_or_else(|| {
             let observed = self
                 .tab
@@ -728,6 +759,95 @@ mod tests {
             follower.wait_state(),
             None,
             "a record that no longer says the process is waiting is no wait"
+        );
+    }
+
+    /// A probe that keeps waiting ticks its elapsed time every second, but it
+    /// is one wait: the tab announces it once, and a new probe target is a new
+    /// wait that is announced once (effigy#1407).
+    #[test]
+    fn a_probe_wait_ticking_its_elapsed_time_is_announced_once_per_target() {
+        use effigy_core::managed_waits::{EntryPhase, EntryState, WaitOn};
+        let dir = tempfile::tempdir().expect("wait dir");
+        let publisher =
+            crate::runner::managed_wait::WaitPublisher::fixture(dir.path(), Some("app"));
+        let mut tab = tab(HostProcessRestart::Never, None);
+        tab.wait_ledger = publisher.environment_source(dir.path(), "app");
+        let probe = |target: &str, elapsed_ms: u64| {
+            publisher.publish_hosts(&[EntryState {
+                entry: "api".to_owned(),
+                phase: EntryPhase::Starting,
+                waiting_on: Some(WaitOn::Probe {
+                    probe: target.to_owned(),
+                }),
+                not_started_because: None,
+                detail: None,
+                elapsed_ms,
+            }]);
+        };
+
+        probe("GET / -> 200", 12_000);
+        let mut follower = HostFollower::new(tab.clone());
+        assert_eq!(
+            follower.poll().statuses,
+            vec![HostStatus::Waiting(
+                "waiting for GET / -> 200 (12s)".to_owned()
+            )]
+        );
+        for elapsed_ms in [13_000, 14_000, 15_000] {
+            probe("GET / -> 200", elapsed_ms);
+            std::thread::sleep(ListenerPollWait::value());
+            assert!(
+                follower.poll().statuses.is_empty(),
+                "the same probe at {elapsed_ms}ms is not a new transition"
+            );
+        }
+
+        probe("GET /health/live -> 200", 15_000);
+        std::thread::sleep(ListenerPollWait::value());
+        assert_eq!(
+            follower.poll().statuses,
+            vec![HostStatus::Waiting(
+                "waiting for GET /health/live -> 200 (15s)".to_owned()
+            )],
+            "a different probe target is a new wait"
+        );
+    }
+
+    /// A delay counts its remaining time down while it holds the process; the
+    /// countdown is one wait, announced once (effigy#1407).
+    #[test]
+    fn a_counting_down_delay_is_announced_once() {
+        use effigy_core::managed_waits::{EntryPhase, EntryState, WaitOn};
+        let dir = tempfile::tempdir().expect("wait dir");
+        let publisher =
+            crate::runner::managed_wait::WaitPublisher::fixture(dir.path(), Some("app"));
+        let mut tab = tab(HostProcessRestart::Never, None);
+        tab.wait_ledger = publisher.environment_source(dir.path(), "app");
+        let delay = |remaining_ms: u64, elapsed_ms: u64| {
+            publisher.publish_hosts(&[EntryState {
+                entry: "api".to_owned(),
+                phase: EntryPhase::Waiting,
+                waiting_on: Some(WaitOn::Delay { remaining_ms }),
+                not_started_because: None,
+                detail: None,
+                elapsed_ms,
+            }]);
+        };
+
+        delay(3_000, 0);
+        let mut follower = HostFollower::new(tab.clone());
+        assert_eq!(
+            follower.poll().statuses,
+            vec![HostStatus::Waiting(
+                "scheduled delay: 3s remaining".to_owned()
+            )]
+        );
+        delay(2_000, 1_000);
+        std::thread::sleep(ListenerPollWait::value());
+        assert!(
+            follower.poll().statuses.is_empty(),
+            "a delay counting down is the same wait"
         );
     }
 

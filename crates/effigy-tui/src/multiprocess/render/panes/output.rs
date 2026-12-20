@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::core::{LogEntry, LogEntryKind};
+use crate::core::{LogEntry, LogEntryKind, ProcessExitState};
 use crate::multiprocess::state::ProcessStartupState;
 use crate::waits::{EntryPhase, EntryState};
 
@@ -65,6 +66,33 @@ pub(super) fn waiting_for_output_lines(
             ),
         ]),
     ]
+}
+
+/// The wait a process's pinned banner shows, when it is already printing
+/// output but its own readiness probe still holds it. Build output keeps
+/// scrolling beneath the banner, so the live wait is not written into the log
+/// (effigy#1407). The view model and the renderer both call this, so the rows
+/// the scroll math reserves are the rows the banner takes.
+pub(crate) fn pinned_wait<'a>(
+    active_output_seen: bool,
+    exit_states: &HashMap<String, ProcessExitState>,
+    process_name: &str,
+    entry_wait: Option<&'a EntryState>,
+) -> Option<&'a EntryState> {
+    entry_wait.filter(|entry| {
+        active_output_seen && !exit_states.contains_key(process_name) && names_its_wait(entry)
+    })
+}
+
+/// The pinned banner's single row: the entry's own wait, in the session's
+/// words, updated in place as its elapsed time advances.
+pub(crate) fn pinned_wait_line(entry: &EntryState) -> Line<'static> {
+    Line::from(Span::styled(
+        entry.status_line(),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::DIM),
+    ))
 }
 
 /// Whether this entry's own state says more than the generic spinner would:

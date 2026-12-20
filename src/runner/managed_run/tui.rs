@@ -30,7 +30,7 @@ use effigy_tui::multiprocess::{
 use super::client::{Closed, Started, StopSender};
 use super::control::Addressed;
 use super::engine::SETTLE_BUDGET;
-use super::host_tabs::{HostFollower, HostProcessTab};
+use super::host_tabs::{HostFollower, HostProcessTab, HostStatus};
 use super::output::{Cursor, READ_MAX};
 use super::wire::{self, ClientFrame, EngineEvent};
 use crate::runner::error::RunnerError;
@@ -282,12 +282,9 @@ impl Shared {
                     .push_back(event(&name, ProcessEventKind::Started, ""));
             }
             for status in poll.statuses {
-                self.queue.push_back(ProcessEvent {
-                    process: name.clone(),
-                    kind: ProcessEventKind::Stdout,
-                    payload: format!("[effigy] {}", status.line()),
-                    chunk: None,
-                });
+                if let Some(line) = host_status_event(&name, &status) {
+                    self.queue.push_back(line);
+                }
             }
             for chunk in poll.styled {
                 self.queue.push_back(event(
@@ -365,6 +362,21 @@ fn accept_style(through: &mut u64, cursor: u64, start: u64, end: u64) -> bool {
     }
     *through = end;
     true
+}
+
+/// The log line a host status adds to its tab, if any. A published wait is
+/// not one: the tab shows it live in the tab bar and the pinned banner, and a
+/// line per wait change would split the build output around it (effigy#1407).
+fn host_status_event(process: &str, status: &HostStatus) -> Option<ProcessEvent> {
+    if matches!(status, HostStatus::Waiting(_)) {
+        return None;
+    }
+    Some(ProcessEvent {
+        process: process.to_owned(),
+        kind: ProcessEventKind::Stdout,
+        payload: format!("[effigy] {}", status.line()),
+        chunk: None,
+    })
 }
 
 fn event(process: &str, kind: ProcessEventKind, payload: &str) -> ProcessEvent {
@@ -736,5 +748,45 @@ mod style_coverage_tests {
         assert!(accept_style(&mut through, 8, 8, 12));
         assert_eq!(through, 12);
         assert!(!accept_style(&mut through, 8, 4, 8));
+    }
+}
+
+#[cfg(test)]
+mod host_status_event_tests {
+    use super::*;
+
+    /// A published wait is shown in the tab bar and the pinned banner, so the
+    /// build log gets no line for it, however often it is re-announced
+    /// (effigy#1407).
+    #[test]
+    fn a_wait_is_not_injected_into_the_tui_log() {
+        let waiting = HostStatus::Waiting("waiting for GET / -> 200 (12s)".to_owned());
+        assert_eq!(host_status_event("api", &waiting), None);
+    }
+
+    /// Lifecycle transitions still reach the tab's log as before.
+    #[test]
+    fn lifecycle_statuses_still_reach_the_tab_log() {
+        assert_eq!(
+            host_status_event("api", &HostStatus::Ready("https://api.test".to_owned())),
+            Some(ProcessEvent {
+                process: "api".to_owned(),
+                kind: ProcessEventKind::Stdout,
+                payload: "[effigy] ready on https://api.test".to_owned(),
+                chunk: None,
+            })
+        );
+        assert_eq!(
+            host_status_event(
+                "api",
+                &HostStatus::NotStarted("not started — db failed".to_owned())
+            )
+            .map(|event| event.payload),
+            Some("[effigy] not started — db failed".to_owned())
+        );
+        assert_eq!(
+            host_status_event("api", &HostStatus::Exited(2)).map(|event| event.payload),
+            Some("[effigy] exited 2".to_owned())
+        );
     }
 }

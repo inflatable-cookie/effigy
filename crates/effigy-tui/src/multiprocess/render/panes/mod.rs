@@ -19,6 +19,7 @@ mod tests;
 
 use input::render_input_pane_impl;
 use output::{output_lines, waiting_for_output_lines};
+pub(crate) use output::{pinned_wait, pinned_wait_line};
 use shell_cursor::{shell_cursor_position, should_show_output_scrollbar, should_show_shell_caret};
 
 pub(crate) struct OutputPaneRenderArgs<'a> {
@@ -74,6 +75,27 @@ pub(crate) fn render_output_pane(
         active_entry_wait,
     } = args;
     let active_is_shell = active_process == "shell";
+    // A starting process that is already printing keeps its live wait on the
+    // top row; the build output scrolls in the rows beneath it (effigy#1407).
+    let (pinned_banner, area) = match pinned_wait(
+        active_output_seen,
+        exit_states,
+        process_name,
+        active_entry_wait,
+    ) {
+        Some(entry) if area.height > 0 => (
+            Some((entry, Rect { height: 1, ..area })),
+            Rect {
+                y: area.y.saturating_add(1),
+                height: area.height - 1,
+                ..area
+            },
+        ),
+        _ => (None, area),
+    };
+    if let Some((entry, banner_area)) = pinned_banner {
+        frame.render_widget(Paragraph::new(pinned_wait_line(entry)), banner_area);
+    }
     let content_area = Rect {
         width: area.width.saturating_sub(1),
         ..area
