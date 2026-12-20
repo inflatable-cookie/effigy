@@ -245,7 +245,7 @@ fn requirements_are_checked_before_the_schema_is_parsed() {
     // A future schema can change shapes this release would reject outright.
     std::fs::write(
         dir.join("service.toml"),
-        "[requires]\neffigy = \">=0.20\"\n\n[service]\nname = 7\n",
+        "[requires]\neffigy = \">=99.0\"\n\n[service]\nname = 7\n",
     )
     .unwrap();
     let error = CatalogResolver::new(None)
@@ -254,7 +254,7 @@ fn requirements_are_checked_before_the_schema_is_parsed() {
         .resolve("queue")
         .unwrap_err()
         .to_string();
-    assert!(error.contains("needs Effigy >=0.20"), "{error}");
+    assert!(error.contains("needs Effigy >=99.0"), "{error}");
 }
 
 #[test]
