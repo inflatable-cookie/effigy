@@ -413,7 +413,7 @@ pub(super) fn stop_daemon(identity: &ProcessIdentity, uid: u32) -> io::Result<()
             signaled.unproven()
         )));
     }
-    let deadline = Instant::now() + super::STOP_TIMEOUT;
+    let deadline = Instant::now() + super::LEGACY_STOP_TIMEOUT;
     loop {
         if process_gone(pid)
             || ident::process_identity(pid)

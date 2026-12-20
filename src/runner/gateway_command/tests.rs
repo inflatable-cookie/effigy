@@ -1043,6 +1043,28 @@ fn a_refused_control_path_is_not_a_settled_stop_while_the_host_runs() {
 }
 
 #[test]
+fn probe_after_stop_distinguishes_absent_and_refused_control_paths() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = gateway_state("gc");
+    let paths = private_paths(root.path());
+    let runtime = runtime().unwrap();
+
+    assert_eq!(
+        runtime.block_on(probe_after_stop(&paths)),
+        ControlProbe::Absent
+    );
+
+    let listener = std::os::unix::net::UnixListener::bind(&paths.control).unwrap();
+    std::fs::set_permissions(&paths.control, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(listener);
+    assert_eq!(
+        runtime.block_on(probe_after_stop(&paths)),
+        ControlProbe::Refused
+    );
+}
+
+#[test]
 fn a_stop_settles_only_when_the_path_is_gone_or_another_host_answers() {
     assert!(stop_settled(ControlProbe::Absent, 7, "effigy", true));
     let same_host = ControlProbe::Answered {

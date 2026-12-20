@@ -31,7 +31,11 @@ mod tests;
 pub use daemon::run_internal_gateway;
 
 const STDERR_LOG: &str = "gateway.stderr.log";
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+// Barge waits for accepted control peers to finish before dropping the host.
+// Each control exchange can take 60 seconds, so allow that shutdown path to
+// complete under load instead of timing out before Barge's own deadline.
+const STOP_TIMEOUT: Duration = Duration::from_secs(65);
+const LEGACY_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_POLL: Duration = Duration::from_millis(50);
 
 struct GatewayLocation {
