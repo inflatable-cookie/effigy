@@ -110,6 +110,8 @@ fn render_frame_with_names(
                     active_elapsed: Duration::from_secs(1),
                     active_restart_count: 0,
                     shell_cursor: None,
+                    restart_pending: &state.restart_pending,
+                    color: true,
                 },
             )
         })

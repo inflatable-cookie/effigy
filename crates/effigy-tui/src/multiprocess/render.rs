@@ -4,6 +4,7 @@ use std::time::Duration;
 use crate::core::{InputMode, LogEntry, ProcessExitState};
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::{Frame, Terminal};
 
@@ -56,6 +57,10 @@ pub(super) struct RenderUiState<'a> {
     pub(super) active_elapsed: Duration,
     pub(super) active_restart_count: usize,
     pub(super) shell_cursor: Option<(u16, u16)>,
+    /// Processes asked to restart that have not started again.
+    pub(super) restart_pending: &'a HashMap<String, bool>,
+    /// False when the operator asked for no colour.
+    pub(super) color: bool,
 }
 
 pub(super) fn render_ui(frame: &mut Frame<'_>, state: RenderUiState<'_>) {
@@ -88,6 +93,8 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, state: RenderUiState<'_>) {
         active_elapsed,
         active_restart_count,
         shell_cursor,
+        restart_pending,
+        color,
     } = state;
     let active_is_shell = active_process == "shell";
     let chunks = main_areas(frame.area(), active_is_shell, input_mode);
@@ -102,6 +109,7 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, state: RenderUiState<'_>) {
             exit_states,
             startup_states,
             entry_waits,
+            restart_pending,
         },
     );
 
@@ -132,6 +140,11 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, state: RenderUiState<'_>) {
                 active_entry_wait,
             },
         );
+        // Log text is wholly unstyled without colour; a shell keeps the
+        // attributes its own screen relies on.
+        if !color && !active_is_shell {
+            frame.buffer_mut().set_style(chunks[2], Style::reset());
+        }
     }
 
     if show_options {
@@ -156,6 +169,11 @@ pub(super) fn render_ui(frame: &mut Frame<'_>, state: RenderUiState<'_>) {
             message: footer_message,
         },
     );
+    if !color {
+        let uncoloured = Style::default().fg(Color::Reset).bg(Color::Reset);
+        let area = frame.area();
+        frame.buffer_mut().set_style(area, uncoloured);
+    }
 }
 
 pub(super) fn main_areas(area: Rect, active_is_shell: bool, input_mode: InputMode) -> Vec<Rect> {
@@ -250,6 +268,8 @@ pub fn render_snapshot_frame(snapshot: FrameSnapshot<'_>) -> Result<String, Stri
                     active_elapsed: Duration::ZERO,
                     active_restart_count: 0,
                     shell_cursor: None,
+                    restart_pending: &state.restart_pending,
+                    color: true,
                 },
             )
         })
@@ -270,10 +290,15 @@ mod tests {
     use super::*;
     use crate::core::{InputMode, LogEntry, LogEntryKind};
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
 
     /// Renders one frame of the same composition the runtime loop draws and
     /// returns the whole screen as text.
     fn frame_text(configure: impl FnOnce(&mut RenderUiState<'_>)) -> String {
+        text_of(&frame_buffer(configure))
+    }
+
+    fn frame_buffer(configure: impl FnOnce(&mut RenderUiState<'_>)) -> Buffer {
         let names = vec!["build".to_owned(), "serve".to_owned()];
         let logs = vec![LogEntry {
             styles: None,
@@ -283,6 +308,7 @@ mod tests {
         let exit_states = HashMap::new();
         let startup_states = HashMap::new();
         let entry_waits = HashMap::new();
+        let restart_pending = HashMap::new();
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("test terminal");
         terminal
             .draw(|frame| {
@@ -315,12 +341,17 @@ mod tests {
                     active_elapsed: Duration::ZERO,
                     active_restart_count: 0,
                     shell_cursor: None,
+                    restart_pending: &restart_pending,
+                    color: true,
                 };
                 configure(&mut state);
                 render_ui(frame, state);
             })
             .expect("the frame renders");
-        let buffer = terminal.backend().buffer();
+        terminal.backend().buffer().clone()
+    }
+
+    fn text_of(buffer: &Buffer) -> String {
         let mut text = String::new();
         for y in 0..buffer.area.height {
             for x in 0..buffer.area.width {
@@ -363,6 +394,38 @@ mod tests {
         assert!(text.contains("mode:command (tab)"), "{text}");
         assert!(text.contains("help (h)"), "{text}");
         assert!(text.contains("options (o)"), "{text}");
+    }
+
+    #[test]
+    fn a_frame_without_colour_keeps_its_text_and_selection_only() {
+        use ratatui::style::Modifier;
+        let styled = Style::default()
+            .fg(Color::Magenta)
+            .bg(Color::Blue)
+            .add_modifier(Modifier::BOLD);
+        let lines: &'static [Line<'static>] =
+            Box::leak(Box::new([Line::styled("compiled", styled)]));
+        let frame = |color| {
+            frame_buffer(|state| {
+                state.active_output_lines = Some(lines);
+                state.color = color;
+            })
+        };
+        let (coloured, plain) = (frame(true), frame(false));
+        assert_eq!(text_of(&coloured), text_of(&plain));
+        assert_eq!(coloured[(0, 4)].fg, Color::Magenta);
+        assert!(plain
+            .content
+            .iter()
+            .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset));
+        assert!(plain[(0, 4)].modifier.is_empty(), "log text is unstyled");
+        assert!(
+            plain
+                .content
+                .iter()
+                .any(|cell| cell.modifier.contains(Modifier::REVERSED)),
+            "the selected tab is still marked"
+        );
     }
 
     #[test]

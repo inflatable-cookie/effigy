@@ -1689,14 +1689,23 @@ never preserved by padding or replay of raw bytes.
 
 Style primitives and the existing ANSI line/parser/SGR implementation live in
 `effigy-core::terminal_text`; the TUI facade reuses them. Redaction clears style
-on masked ranges. Styles are live-only presentation data: the writer holds a
-bounded window of typed, already-redacted spans in memory and a supervisor
-forwards it to the client that is watching that run. Nothing persists them.
-A pane therefore has colour while it follows a live producer and plain committed
-text whenever it attaches to, or replays, a log: the canonical log holds only
-the redacted bytes, and no reader needs a second sidecar, identity match or
-expiry rule to render it. TUI typed ingest renders those spans directly,
-without ANSI interpretation or a second redactor.
+on masked ranges. A managed run's styles are live-only presentation data: the
+writer holds a bounded window of typed, already-redacted spans in memory and the
+supervisor forwards it to the client that is watching that run, so a replayed
+run log is plain.
+
+A host process's supervisor has no such client, so its writer records styles
+beside the canonical log (effigy#1406). The private
+`.<sha256(log basename)>.host-log-styles` file holds fixed-size records of
+committed byte range, colour and attributes, and never text: it can carry
+neither a secret nor a terminal control. `MergedLog::read_styled` returns
+exactly the bytes `read_plain` returns, split at those ranges; `read_plain` and
+the log itself are unchanged. The file is a disposable hint. It is bound to the
+log's inode, unsynced, created on the first styled range and emptied when it
+reaches 4 MiB. Ranges that outrun the committed extent at the next start are
+dropped, and a missing, damaged or unusable file means plain text: it never
+fails a capture or a read. TUI typed ingest renders spans directly, without ANSI
+interpretation or a second redactor.
 
 Host supervisors resolve project/child schemas once at their child boundary, union
 sensitivity, and retain typed environment provenance for replacement generations.

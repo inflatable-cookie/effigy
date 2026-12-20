@@ -1,4 +1,4 @@
-use ratatui_core::style::{Color, Modifier, Style};
+pub use ratatui_core::style::{Color, Modifier, Style};
 
 pub fn apply_sgr(current: Style, sgr: &str, base: Style) -> Style {
     let mut style = current;

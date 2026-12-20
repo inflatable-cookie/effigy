@@ -53,9 +53,18 @@ scrollbar uses its own rightmost column so it does not cover output text.
 
 Managed Cargo/Oxide producers use the initiating ANSI pane capability and
 respect `NO_COLOR`, CI and explicit colour preferences. Their canonical logs
-contain sanitized, redacted plain text, and colour is live-only: a pane shows
-typed styles while it follows the running producer, and a log you attach to or
-replay later is plain. Plain/JSON readers do not interpret terminal controls.
+contain sanitized, redacted plain text. A host process's pane shows its
+producer's colour, including when you attach later; very old output can lose its
+colour. A managed workload's colour is live-only, so its replayed log is plain.
+Plain/JSON readers do not interpret terminal controls.
+
+Lines without producer colour get light highlighting: dim timestamps and debug
+lines, red errors, yellow warnings, cyan or green info and ready words, and
+underlined URLs. Tabs use green for running or ready, yellow for waiting,
+starting or restarting, red for failed, and grey for stopped or not started. The
+selected tab is shown in reverse video. `NO_COLOR` or `EFFIGY_COLOR=never` turns
+all of this colour off; the selected tab stays marked.
+
 Effigy readers show only the committed extent. A failed or interrupted append
 stops capture and can refuse restart; preserve its files for operator recovery.
 Underlay and direct file reads are presentation-only: they can show a safe line

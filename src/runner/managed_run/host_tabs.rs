@@ -24,7 +24,7 @@ use effigy_core::managed_waits::{EntryPhase, EntryState};
 use effigy_kernel::custody::{FileIdentity, MergedLog, PlainLog, PlainRead};
 use effigy_kernel::run::LogRead;
 
-use super::output::{Cursor, Output, READ_MAX};
+use super::output::{pane_color, Cursor, Output, READ_MAX};
 /// How often a front end reads the host owner's lifecycle observation.
 const LISTENER_POLL: Duration = Duration::from_millis(250);
 /// The bytes an attach reads back from the end of a log it did not start.
@@ -431,8 +431,9 @@ impl HostFollower {
         if !self.positioned {
             self.position_attach()?;
         }
-        let read = MergedLog::read_plain(&self.tab.log, self.identity, self.tail.offset, READ_MAX)?;
-        Ok(self.absorb(read))
+        let (read, spans) =
+            MergedLog::read_styled(&self.tab.log, self.identity, self.tail.offset, READ_MAX)?;
+        Ok(self.absorb(read, spans))
     }
 
     /// Settles an attach at the first complete line of the log's bounded tail.
@@ -457,8 +458,13 @@ impl HostFollower {
     }
 
     /// Applies one canonical read: the position moves to its end, and the
-    /// output is what the follower shows. A cutover restarts at byte zero.
-    fn absorb(&mut self, read: PlainRead) -> (Output, effigy_core::terminal_text::StyledChunk) {
+    /// output is what the follower shows, in the styles `spans` gives the same
+    /// text. A cutover restarts at byte zero.
+    fn absorb(
+        &mut self,
+        read: PlainRead,
+        spans: Vec<effigy_core::terminal_text::StyledSpan>,
+    ) -> (Output, effigy_core::terminal_text::StyledChunk) {
         self.identity = Some(read.log.identity);
         let output = self.tail.consume(
             &LogRead {
@@ -469,7 +475,7 @@ impl HostFollower {
             },
             read.cutover,
         );
-        let chunk = output.chunk();
+        let chunk = output.styled_chunk(spans, pane_color());
         (output, chunk)
     }
 }
@@ -829,15 +835,18 @@ mod tests {
             (12, Some(previous))
         );
 
-        let (mut output, _) = follower.absorb(PlainRead {
-            log: PlainLog {
-                identity: previous,
-                length: 30,
+        let (mut output, _) = follower.absorb(
+            PlainRead {
+                log: PlainLog {
+                    identity: previous,
+                    length: 30,
+                },
+                from: 12,
+                bytes: b"api ready\n".to_vec(),
+                cutover: false,
             },
-            from: 12,
-            bytes: b"api ready\n".to_vec(),
-            cutover: false,
-        });
+            Vec::new(),
+        );
         assert_eq!(
             (output.from, output.gap, output.replaced),
             (12, false, false)
@@ -855,18 +864,21 @@ mod tests {
         let mut follower = HostFollower::new(tab);
         assert_eq!((follower.tail.offset, follower.identity), (0, None));
 
-        let (mut output, _) = follower.absorb(PlainRead {
-            log: PlainLog {
-                identity: FileIdentity {
-                    device: 1,
-                    inode: 9,
+        let (mut output, _) = follower.absorb(
+            PlainRead {
+                log: PlainLog {
+                    identity: FileIdentity {
+                        device: 1,
+                        inode: 9,
+                    },
+                    length: 6,
                 },
-                length: 6,
+                from: 0,
+                bytes: b"first\n".to_vec(),
+                cutover: false,
             },
-            from: 0,
-            bytes: b"first\n".to_vec(),
-            cutover: false,
-        });
+            Vec::new(),
+        );
         assert_eq!(follower.tail.lines(&mut output, false), ["first"]);
     }
 
@@ -889,15 +901,18 @@ mod tests {
         }));
         let mut follower = HostFollower::new(tab);
 
-        let (mut output, _) = follower.absorb(PlainRead {
-            log: PlainLog {
-                identity: replacement,
-                length: 6,
+        let (mut output, _) = follower.absorb(
+            PlainRead {
+                log: PlainLog {
+                    identity: replacement,
+                    length: 6,
+                },
+                from: 0,
+                bytes: b"fresh\n".to_vec(),
+                cutover: true,
             },
-            from: 0,
-            bytes: b"fresh\n".to_vec(),
-            cutover: true,
-        });
+            Vec::new(),
+        );
         assert!(output.replaced);
         assert_eq!(output.from, 0);
         assert_eq!(follower.tail.lines(&mut output, false), ["fresh"]);

@@ -1855,6 +1855,40 @@ def follow_log(repo: Path, container: str, process: str, out=sys.stdout, sleep=t
             legacy,
             "the operator's moved-aside file stays exactly as written"
         );
+        // The producer's colour crosses from its supervisor beside that text.
+        let (styled, spans) =
+            effigy_kernel::custody::MergedLog::read_styled(&path, None, 0, 64 * 1024).unwrap();
+        assert_eq!(styled.bytes, read.bytes);
+        let coloured: Vec<_> = spans
+            .iter()
+            .filter(|span| span.style != effigy_core::terminal_text::Style::default())
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(coloured, ["ready"]);
+        // The pane's own follower delivers that colour, unless it is disabled.
+        for (no_color, expected) in [(None, &["ready"][..]), (Some("1".into()), &[][..])] {
+            let _environment = crate::contract_test_support::EnvGuard::set_many(&[
+                ("NO_COLOR", no_color),
+                ("EFFIGY_COLOR", None),
+            ]);
+            let mut tab = crate::runner::managed_run::HostProcessTab::for_environment(
+                &fixture.checkout,
+                &policy,
+            )
+            .remove(0);
+            // Attach to the finished run instead of following a new one.
+            tab.start = Default::default();
+            let poll = crate::runner::managed_run::HostFollower::new(tab).poll();
+            let shown: Vec<_> = poll.styled.iter().flat_map(|chunk| &chunk.spans).collect();
+            let shown_text: String = shown.iter().map(|span| span.text.as_str()).collect();
+            assert_eq!(shown_text, text);
+            let coloured: Vec<_> = shown
+                .iter()
+                .filter(|span| span.style != effigy_core::terminal_text::Style::default())
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(coloured, expected);
+        }
         let script = r#"
 import io,json,sys
 from pathlib import Path

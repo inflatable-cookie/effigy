@@ -61,12 +61,14 @@ pub(super) fn drain_process_events(
                 // It has started, so it no longer waits: the tab follows the
                 // process's own state from here (effigy#458).
                 state.entry_waits.remove(&event_item.process);
+                state.clear_restart_pending_for(&event_item.process);
                 state.record_startup_state(&event_item.process, ProcessStartupState::Running);
                 state.pending_startup = state.pending_startup.saturating_sub(1);
                 true
             }
             ProcessEventKind::StartupFailed => {
                 state.record_startup_state(&event_item.process, ProcessStartupState::Failed);
+                state.clear_restart_pending_for(&event_item.process);
                 state.exit_states.insert(
                     event_item.process.clone(),
                     crate::core::ProcessExitState::Failure,

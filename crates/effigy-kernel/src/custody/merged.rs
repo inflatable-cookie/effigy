@@ -1,6 +1,8 @@
 //! The append destination installed before a captured child is released.
 pub(crate) mod atomic;
 mod migration;
+mod styles;
+use effigy_core::terminal_text::StyledSpan;
 pub use migration::{FileIdentity, PlainLog, PlainRead};
 use std::fs::File;
 #[cfg(test)]
@@ -17,6 +19,7 @@ pub struct MergedLog {
     failed: bool,
     committed: u64,
     commit: migration::Commit,
+    styles: styles::Styles,
 }
 
 impl MergedLog {
@@ -64,6 +67,7 @@ impl MergedLog {
         let commit = migration::Commit::open(path, &file)?;
         let committed = commit.extent();
         Ok(Self {
+            styles: styles::Styles::open(path, &file, committed)?,
             file,
             failed: false,
             committed,
@@ -101,10 +105,34 @@ impl MergedLog {
         migration::read(path, expected, offset, max)
     }
 
+    /// [`read_plain`](Self::read_plain), with the same text split into the
+    /// styles its writer recorded after redaction. The spans concatenate to
+    /// exactly the plain bytes; missing or doubtful styles leave them unstyled.
+    pub fn read_styled(
+        path: &Path,
+        expected: Option<FileIdentity>,
+        offset: u64,
+        max: usize,
+    ) -> io::Result<(PlainRead, Vec<StyledSpan>)> {
+        let read = Self::read_plain(path, expected, offset, max)?;
+        let text = std::str::from_utf8(&read.bytes).map_err(io::Error::other)?;
+        let spans = styles::spans(path, read.log.identity.inode, read.from, text);
+        Ok((read, spans))
+    }
+
     /// Absolute plain-text offset after the last successful durable append.
     /// A failed write can leave an unacknowledged partial suffix on disk.
     pub fn committed_offset(&self) -> u64 {
         self.committed
+    }
+
+    /// Commit already sanitized and redacted text, plain, beside its styles.
+    pub(super) fn append_styled(&mut self, spans: &[StyledSpan]) -> io::Result<()> {
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+        if !self.failed {
+            self.styles.record(self.committed, spans);
+        }
+        self.append(text.as_bytes())
     }
 
     pub(super) fn append(&mut self, bytes: &[u8]) -> io::Result<()> {

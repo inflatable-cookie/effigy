@@ -2,6 +2,13 @@
 //! advances a second offset or decodes producer terminal controls.
 use effigy_core::terminal_text::{Style, StyledChunk, StyledSpan};
 use effigy_kernel::run::LogRead;
+use effigy_ui::theme::{resolve_color_enabled, OutputMode};
+
+/// Whether a pane draws colour: `NO_COLOR` and `EFFIGY_COLOR=never` say no.
+/// Only a terminal pane draws styled chunks; text front ends use plain lines.
+pub(super) fn pane_color() -> bool {
+    resolve_color_enabled(OutputMode::from_env(), true)
+}
 
 pub(super) const READ_MAX: usize = 64 * 1024;
 
@@ -25,8 +32,8 @@ pub(super) struct Output {
 }
 
 impl Output {
-    /// Committed bytes reach a pane as plain text: a log holds no style, so an
-    /// attach or replay renders exactly the redacted canonical bytes.
+    /// Committed bytes as one unstyled chunk, for a log without recorded
+    /// styles and for a front end with colour disabled.
     pub(super) fn chunk(&self) -> StyledChunk {
         StyledChunk {
             offset: self.from,
@@ -39,6 +46,16 @@ impl Output {
                 }]
             },
         }
+    }
+
+    /// The same text in the styles its writer recorded after redaction.
+    pub(super) fn styled_chunk(&self, spans: Vec<StyledSpan>, color: bool) -> StyledChunk {
+        let mut chunk = self.chunk();
+        // A stopped follower shows no text, so it shows no styled text either.
+        if color && !self.text.is_empty() {
+            chunk.spans = spans;
+        }
+        chunk
     }
 }
 
@@ -210,6 +227,29 @@ mod tests {
             );
         }
         assert_eq!((streams[0].offset, streams[1].offset), (13, 4));
+    }
+
+    #[test]
+    fn styled_chunks_carry_producer_styles_unless_colour_is_disabled() {
+        use effigy_core::terminal_text::style::Color;
+        let span = |text: &str, style| StyledSpan {
+            text: text.into(),
+            style,
+        };
+        let text = "boom at [REDACTED]\n";
+        let spans = vec![
+            span("boom", Style::default().fg(Color::Red)),
+            span(" at [REDACTED]\n", Style::default()),
+        ];
+        let mut cursor = Cursor::default();
+        let mut output = cursor.consume(&read(0, text.as_bytes()), false);
+        assert_eq!(output.styled_chunk(spans.clone(), true).spans, spans);
+        let plain = output.styled_chunk(spans.clone(), false);
+        assert_eq!(plain.spans, [span(text, Style::default())]);
+        assert_eq!(cursor.lines(&mut output, false), ["boom at [REDACTED]"]);
+        // A refused read shows nothing, styled or not.
+        let refused = cursor.consume(&read(text.len() as u64, b"\x1b[2J"), false);
+        assert!(refused.failed && refused.styled_chunk(spans, true).spans.is_empty());
     }
 
     #[test]

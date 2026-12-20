@@ -23,9 +23,10 @@ impl Destination {
             Self::Run(log) => log.committed_offset(),
         }
     }
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+    /// `spans` holds exactly `bytes`, after redaction.
+    fn append(&mut self, bytes: &[u8], spans: &[StyledSpan]) -> io::Result<()> {
         match self {
-            Self::Host(log) => log.append(bytes),
+            Self::Host(log) => log.append_styled(spans),
             Self::Run(log) => {
                 let result = log.append_durable(bytes);
                 if result.is_err() {
@@ -358,7 +359,8 @@ impl Writer {
         let clean = std::mem::replace(&mut self.pending, remainder);
         let bytes = &bytes[..complete];
         let offset = self.log.committed_offset();
-        self.log.append(bytes)?;
+        let spans = spans(&clean);
+        self.log.append(bytes, &spans)?;
         if let Some(logs) = &mut self.projections {
             let parts = self.pipeline.project(&clean, eof);
             for (index, (log, part)) in logs.iter_mut().zip(parts).enumerate() {
@@ -378,7 +380,6 @@ impl Writer {
         // Only successful durable appends reach any live/tail projection.
         if !bytes.is_empty() {
             self.line_start = bytes.last() == Some(&b'\n');
-            let spans = spans(&clean);
             self.styled_bytes = self.styled_bytes.saturating_add(bytes.len());
             let chunk = StyledChunk { offset, spans };
             self.styled.push_back(chunk);
@@ -463,7 +464,7 @@ mod tests {
                 "deliberately inverted canonical safety assertion"
             );
         }
-        // Live styles stay in memory only; the committed log is plain text.
+        // The committed log is plain text; its styles are read beside it.
         let live = output.take_styled_output();
         assert_eq!(live.through, read.bytes.len() as u64);
         assert_eq!(
@@ -490,6 +491,58 @@ mod tests {
         assert_eq!(output.capture_state(), CaptureState::Complete);
         assert!(output.feed(0, b"late", false).is_err());
         assert!(matches!(output.capture_state(), CaptureState::Truncated(_)));
+    }
+
+    /// A follower in another process reads colour through the log's path alone.
+    /// What it reads is the redacted text: a secret split by SGR codes or by
+    /// other controls is gone, and no control sequence survives.
+    #[test]
+    fn committed_colour_is_readable_after_redaction_without_any_control() {
+        use effigy_core::terminal_text::style::Color;
+        let home = effigy_test_support::short_tempdir("hc-").unwrap();
+        let path = home.path().join("app.log");
+        let output = CanonicalOutput::with_secrets(
+            MergedLog::prepare_test(&path).unwrap(),
+            vec![b"supersecret".to_vec()],
+            4096,
+            4096,
+        )
+        .unwrap();
+        output
+            .feed(
+                0,
+                b"\x1b[32mINFO\x1b[0m up \x1b[31msuper\x1b[1;33msec\x1b]0;title\x07ret\x1b[0m\n\
+                  \x1b[2J\x1b[H\x1b[3A\x1bPdcs\x1b\\\x1b[38;2;1;2;3mrgb\x1b[K\x1b]8;;http://x\x1b\\link\x1b[39m end\n",
+                false,
+            )
+            .unwrap();
+        output.finish().unwrap();
+
+        let plain = MergedLog::read_plain(&path, None, 0, 4096).unwrap();
+        assert_eq!(plain.bytes, b"INFO up [REDACTED]\nrgblink end\n");
+        let (read, spans) = MergedLog::read_styled(&path, None, 0, 4096).unwrap();
+        assert_eq!(read, plain);
+        let spans: Vec<_> = spans
+            .iter()
+            .map(|span| (span.text.as_str(), span.style))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                ("INFO", Style::default().fg(Color::Green)),
+                (" up [REDACTED]\n", Style::default()),
+                ("rgblink", Style::default().fg(Color::Rgb(1, 2, 3))),
+                (" end\n", Style::default()),
+            ]
+        );
+        // Nothing beside the log holds the secret, or text from the log.
+        for entry in std::fs::read_dir(home.path()).unwrap() {
+            let entry = entry.unwrap();
+            let bytes = std::fs::read(entry.path()).unwrap();
+            let holds = |needle: &[u8]| bytes.windows(needle.len()).any(|part| part == needle);
+            assert!(!holds(b"supersecret") && !holds(b"\x1b"));
+            assert!(entry.path() == path || !holds(b"INFO"));
+        }
     }
 
     #[test]

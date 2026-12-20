@@ -2,6 +2,8 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyEventKind};
 
+use effigy_ui::theme::{resolve_color_enabled, OutputMode};
+
 use super::config::{INPUT_POLL_WAIT, MAX_EVENTS_PER_TICK};
 use super::events::{drain_process_events, handle_key_event, KeyEventContext, LoopControl};
 use super::render::{main_areas, render_ui, RenderUiState};
@@ -13,6 +15,8 @@ pub(super) fn run_event_loop_with_control(
     options: MultiProcessTuiOptions,
     control: Option<&super::MultiProcessTuiControl<'_>>,
 ) -> Result<bool, MultiProcessTuiError> {
+    // This front end only runs on a terminal.
+    let color = resolve_color_enabled(OutputMode::from_env(), true);
     loop {
         if let Some(control) = control {
             if (control.poll)(runtime.supervisor.as_ref()).map_err(MultiProcessTuiError::Control)? {
@@ -99,6 +103,8 @@ pub(super) fn run_event_loop_with_control(
                     active_elapsed: active_view.active_elapsed,
                     active_restart_count: active_view.active_restart_count,
                     shell_cursor: active_view.shell_cursor,
+                    restart_pending: &runtime.state.restart_pending,
+                    color,
                 },
             )
         });
