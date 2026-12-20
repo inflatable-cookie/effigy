@@ -21,10 +21,73 @@ use std::time::Duration;
 use crate::runner::host_process::{HostLifecycleStatus, HostPaneIdentity, HostPaneObservation};
 use effigy_containers::{EffectiveContainerPolicy, HostProcessRestart};
 use effigy_core::managed_waits::{EntryPhase, EntryState};
+use effigy_kernel::custody::{FileIdentity, MergedLog, PlainLog, PlainRead};
+use effigy_kernel::run::LogRead;
 
-use super::output::Cursor;
+use super::output::{Cursor, Output, READ_MAX};
 /// How often a front end reads the host owner's lifecycle observation.
 const LISTENER_POLL: Duration = Duration::from_millis(250);
+/// The bytes an attach reads back from the end of a log it did not start.
+const ATTACH_TAIL: u64 = 8 * 1024;
+/// A writer mid-commit reports `WouldBlock`; a capture waits that out briefly.
+const CAPTURE_RETRY: Duration = Duration::from_millis(10);
+const CAPTURE_ATTEMPTS: u32 = 10;
+
+/// Where a host process's followed log starts reading (effigy#1405). The
+/// canonical log is append-only across runs, so a fresh bring-up must not
+/// start at byte zero, or every prior run's output replays into its tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runner) enum HostStart {
+    /// A bring-up that starts this process reads from the log's committed end
+    /// as it stood before the run's supervisor started. `None` when no
+    /// canonical log existed yet: the run creates it, and it reads from zero.
+    Fresh(Option<PlainLog>),
+    /// An attach to a log this session did not start: its bounded recent
+    /// tail, aligned to a line boundary.
+    Attach,
+}
+
+impl Default for HostStart {
+    /// A follower built without a pre-run capture attaches to the live tail.
+    fn default() -> Self {
+        Self::Attach
+    }
+}
+
+impl HostStart {
+    /// Captures the log's committed end. Callers take this before the run
+    /// starts, because the run's own output is what follows it.
+    fn capture(path: &Path) -> Self {
+        for _ in 0..CAPTURE_ATTEMPTS {
+            match MergedLog::identity(path) {
+                Ok(log) => return Self::Fresh(Some(log)),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(CAPTURE_RETRY)
+                }
+                Err(_) => break,
+            }
+        }
+        Self::Fresh(None)
+    }
+}
+
+/// Where an attach starts reading: the first complete line inside the last
+/// [`ATTACH_TAIL`] bytes, so a log of days of history shows only its recent
+/// lines. `window` holds the bytes from `from` (see [`attach_tail_start`]).
+fn attach_offset(from: u64, window: &[u8]) -> u64 {
+    if from == 0 {
+        return 0;
+    }
+    match window.iter().position(|byte| *byte == b'\n') {
+        Some(newline) => from + newline as u64 + 1,
+        None => from + window.len() as u64,
+    }
+}
+
+/// Where the bounded tail of a log with `length` committed bytes begins.
+fn attach_tail_start(length: u64) -> u64 {
+    length.saturating_sub(ATTACH_TAIL)
+}
 
 /// One environment host process, as a tab and as a followed log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +95,8 @@ pub(in crate::runner) struct HostProcessTab {
     pub(in crate::runner) name: String,
     pub(in crate::runner) identity: Option<HostPaneIdentity>,
     pub(in crate::runner) log: PathBuf,
+    /// Where this tab's reading starts: a bring-up's pre-run capture.
+    pub(in crate::runner) start: HostStart,
     /// The legacy reader path; new owners publish lifecycle observations in the journal.
     pub(in crate::runner) listener_state: Option<PathBuf>,
     pub(in crate::runner) restart: HostProcessRestart,
@@ -50,27 +115,32 @@ impl HostProcessTab {
         policy
             .host_processes
             .iter()
-            .map(|process| Self {
-                name: process.name.clone(),
-                identity: HostPaneIdentity::new(repo_root, policy, &process.name),
-                log: crate::runner::host_process::host_process_log_path(
+            .map(|process| {
+                // Captured here, before the session's run starts this process.
+                let log = crate::runner::host_process::host_process_log_path(
                     repo_root,
                     policy,
                     &process.name,
-                ),
-                listener_state: process.listener.as_ref().map(|_| {
-                    crate::runner::host_process::host_process_listener_state_path(
+                );
+                Self {
+                    name: process.name.clone(),
+                    identity: HostPaneIdentity::new(repo_root, policy, &process.name),
+                    start: HostStart::capture(&log),
+                    log,
+                    listener_state: process.listener.as_ref().map(|_| {
+                        crate::runner::host_process::host_process_listener_state_path(
+                            repo_root,
+                            policy,
+                            &process.name,
+                        )
+                    }),
+                    restart: process.restart,
+                    restart_delay_ms: process.restart_delay_ms,
+                    wait_ledger: crate::runner::managed_wait::WaitLedger::environment(
                         repo_root,
-                        policy,
-                        &process.name,
-                    )
-                }),
-                restart: process.restart,
-                restart_delay_ms: process.restart_delay_ms,
-                wait_ledger: crate::runner::managed_wait::WaitLedger::environment(
-                    repo_root,
-                    &policy.name,
-                ),
+                        &policy.name,
+                    ),
+                }
             })
             .collect()
     }
@@ -199,6 +269,12 @@ fn observed_status(tab: &HostProcessTab, view: &HostPaneObservation) -> HostStat
 pub(in crate::runner) struct HostFollower {
     pub(in crate::runner) tab: HostProcessTab,
     tail: Cursor,
+    /// The canonical file this follower last read. A replacement is a new
+    /// identity, and the canonical reader cuts over to byte zero for it.
+    identity: Option<FileIdentity>,
+    /// Whether the reading position is settled. A fresh capture settles at
+    /// construction; an attach settles at its first read.
+    positioned: bool,
     status: HostStatus,
     announced: bool,
     log_refused: bool,
@@ -218,9 +294,18 @@ pub(in crate::runner) struct HostFollower {
 
 impl HostFollower {
     pub(in crate::runner) fn new(tab: HostProcessTab) -> Self {
+        let (identity, offset, positioned) = match tab.start {
+            HostStart::Fresh(Some(log)) => (Some(log.identity), log.length, true),
+            HostStart::Fresh(None) => (None, 0, true),
+            HostStart::Attach => (None, 0, false),
+        };
+        let mut tail = Cursor::default();
+        tail.offset = offset;
         Self {
             tab,
-            tail: Cursor::default(),
+            tail,
+            identity,
+            positioned,
             status: HostStatus::Starting,
             announced: false,
             log_refused: false,
@@ -306,7 +391,7 @@ impl HostFollower {
         if let Some(status) = self.take_status_change(now) {
             poll.statuses.push(status);
         }
-        let (mut output, chunk) = match self.tail.host(&self.tab.log) {
+        let (mut output, chunk) = match self.read_log() {
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return poll,
             Err(_) => {
@@ -339,6 +424,54 @@ impl HostFollower {
         }
         poll
     }
+
+    /// Reads the next canonical bytes from this follower's position. The
+    /// canonical reader owns identity and replacement; no raw file is opened.
+    fn read_log(&mut self) -> std::io::Result<(Output, effigy_core::terminal_text::StyledChunk)> {
+        if !self.positioned {
+            self.position_attach()?;
+        }
+        let read = MergedLog::read_plain(&self.tab.log, self.identity, self.tail.offset, READ_MAX)?;
+        Ok(self.absorb(read))
+    }
+
+    /// Settles an attach at the first complete line of the log's bounded tail.
+    fn position_attach(&mut self) -> std::io::Result<()> {
+        let log = MergedLog::identity(&self.tab.log)?;
+        let from = attach_tail_start(log.length);
+        let window = MergedLog::read_plain(
+            &self.tab.log,
+            Some(log.identity),
+            from,
+            ATTACH_TAIL as usize,
+        )?;
+        // A file replaced since its identity was read starts over at byte zero.
+        self.tail.offset = if window.cutover {
+            0
+        } else {
+            attach_offset(window.from, &window.bytes)
+        };
+        self.identity = Some(window.log.identity);
+        self.positioned = true;
+        Ok(())
+    }
+
+    /// Applies one canonical read: the position moves to its end, and the
+    /// output is what the follower shows. A cutover restarts at byte zero.
+    fn absorb(&mut self, read: PlainRead) -> (Output, effigy_core::terminal_text::StyledChunk) {
+        self.identity = Some(read.log.identity);
+        let output = self.tail.consume(
+            &LogRead {
+                from: read.from,
+                bytes: read.bytes,
+                end: read.log.length,
+                truncated: false,
+            },
+            read.cutover,
+        );
+        let chunk = output.chunk();
+        (output, chunk)
+    }
 }
 
 /// One poll of a host process: log lines and status transitions, in order.
@@ -369,6 +502,7 @@ mod tests {
             name: "api".to_owned(),
             identity: None,
             log: PathBuf::from("/nonexistent/api.log"),
+            start: HostStart::Attach,
             listener_state,
             restart,
             restart_delay_ms: 100,
@@ -672,6 +806,140 @@ mod tests {
         assert!(
             follower.may_announce_started(),
             "a process with no wait is the one to announce"
+        );
+    }
+
+    /// A fresh bring-up reads from the committed end its log had before the
+    /// run started, so an earlier run's output never replays into its tab
+    /// (effigy#1405).
+    #[test]
+    fn a_fresh_bring_up_shows_only_its_own_run() {
+        let previous = FileIdentity {
+            device: 1,
+            inode: 7,
+        };
+        let mut tab = tab(HostProcessRestart::Never, None);
+        tab.start = HostStart::Fresh(Some(PlainLog {
+            identity: previous,
+            length: 12,
+        }));
+        let mut follower = HostFollower::new(tab);
+        assert_eq!(
+            (follower.tail.offset, follower.identity),
+            (12, Some(previous))
+        );
+
+        let (mut output, _) = follower.absorb(PlainRead {
+            log: PlainLog {
+                identity: previous,
+                length: 30,
+            },
+            from: 12,
+            bytes: b"api ready\n".to_vec(),
+            cutover: false,
+        });
+        assert_eq!(
+            (output.from, output.gap, output.replaced),
+            (12, false, false)
+        );
+        assert_eq!(output.text, "api ready\n");
+        assert_eq!(follower.tail.lines(&mut output, false), ["api ready"]);
+        assert_eq!(follower.tail.offset, 22);
+    }
+
+    /// A log the bring-up creates is followed from its first byte.
+    #[test]
+    fn a_fresh_bring_up_without_a_log_reads_from_byte_zero() {
+        let mut tab = tab(HostProcessRestart::Never, None);
+        tab.start = HostStart::Fresh(None);
+        let mut follower = HostFollower::new(tab);
+        assert_eq!((follower.tail.offset, follower.identity), (0, None));
+
+        let (mut output, _) = follower.absorb(PlainRead {
+            log: PlainLog {
+                identity: FileIdentity {
+                    device: 1,
+                    inode: 9,
+                },
+                length: 6,
+            },
+            from: 0,
+            bytes: b"first\n".to_vec(),
+            cutover: false,
+        });
+        assert_eq!(follower.tail.lines(&mut output, false), ["first"]);
+    }
+
+    /// A replaced log is a new identity: the reader cuts over to byte zero
+    /// and says so, rather than seeking into the new file at the old offset.
+    #[test]
+    fn a_replaced_log_cuts_over_to_byte_zero() {
+        let previous = FileIdentity {
+            device: 1,
+            inode: 7,
+        };
+        let replacement = FileIdentity {
+            device: 1,
+            inode: 8,
+        };
+        let mut tab = tab(HostProcessRestart::Never, None);
+        tab.start = HostStart::Fresh(Some(PlainLog {
+            identity: previous,
+            length: 12,
+        }));
+        let mut follower = HostFollower::new(tab);
+
+        let (mut output, _) = follower.absorb(PlainRead {
+            log: PlainLog {
+                identity: replacement,
+                length: 6,
+            },
+            from: 0,
+            bytes: b"fresh\n".to_vec(),
+            cutover: true,
+        });
+        assert!(output.replaced);
+        assert_eq!(output.from, 0);
+        assert_eq!(follower.tail.lines(&mut output, false), ["fresh"]);
+        assert_eq!(
+            (follower.tail.offset, follower.identity),
+            (6, Some(replacement))
+        );
+    }
+
+    /// An attach to a log it did not start begins at the first complete line
+    /// of its last few kilobytes, never at byte zero of a long history.
+    #[test]
+    fn an_attach_starts_at_a_bounded_line_aligned_tail() {
+        let length = 13 * 1024 * 1024;
+        let from = attach_tail_start(length);
+        assert_eq!(length - from, ATTACH_TAIL);
+        assert_eq!(attach_tail_start(ATTACH_TAIL), 0);
+
+        // The window begins mid-line; the attach starts at the line after it.
+        let window = b"ial line of the old run\nnew run line\nlast\n";
+        let offset = attach_offset(from, window);
+        assert_eq!(offset, from + 24);
+        assert_eq!(&window[(offset - from) as usize..], b"new run line\nlast\n");
+        assert_eq!(attach_offset(0, b"whole\nfile\n"), 0);
+        assert_eq!(attach_offset(500, b"partial"), 507);
+
+        let attached = HostFollower::new(tab(HostProcessRestart::Never, None));
+        assert!(!attached.positioned);
+        assert_eq!(HostStart::default(), HostStart::Attach);
+    }
+
+    /// A log without canonical provenance, or none at all, captures as absent:
+    /// the run that follows creates or refuses it, and nothing is replayed.
+    #[test]
+    fn a_capture_of_no_canonical_log_starts_at_byte_zero() {
+        let dir = tempfile::tempdir().expect("log dir");
+        let legacy = dir.path().join("api.log");
+        std::fs::write(&legacy, b"old run\n").expect("legacy log");
+        assert_eq!(HostStart::capture(&legacy), HostStart::Fresh(None));
+        assert_eq!(
+            HostStart::capture(&dir.path().join("absent.log")),
+            HostStart::Fresh(None)
         );
     }
 }

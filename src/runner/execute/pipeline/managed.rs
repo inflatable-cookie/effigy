@@ -2422,6 +2422,7 @@ working_dir = "/workspace"
             name: name.to_owned(),
             identity: None,
             log: std::path::PathBuf::from(format!("/repo/.effigy/{name}.log")),
+            start: Default::default(),
             listener_state: None,
             restart: HostProcessRestart::Never,
             restart_delay_ms: 0,

@@ -1,16 +1,13 @@
 //! Incremental consumption of verified canonical bytes. Presentation never
 //! advances a second offset or decodes producer terminal controls.
 use effigy_core::terminal_text::{Style, StyledChunk, StyledSpan};
-use effigy_kernel::custody::{FileIdentity, MergedLog};
 use effigy_kernel::run::LogRead;
-use std::path::Path;
 
 pub(super) const READ_MAX: usize = 64 * 1024;
 
 #[derive(Debug, Default)]
 pub(super) struct Cursor {
     pub(super) offset: u64,
-    identity: Option<FileIdentity>,
     partial: String,
     pub(super) failed: bool,
     warned: bool,
@@ -112,24 +109,6 @@ impl Cursor {
             lines.push(std::mem::take(&mut self.partial));
         }
         lines
-    }
-
-    /// The canonical reader owns identity/range verification and replacement;
-    /// no raw descriptor is opened by a follower.
-    pub(super) fn host(&mut self, path: &Path) -> std::io::Result<(Output, StyledChunk)> {
-        let read = MergedLog::read_plain(path, self.identity, self.offset, READ_MAX)?;
-        self.identity = Some(read.log.identity);
-        let output = self.consume(
-            &LogRead {
-                from: read.from,
-                bytes: read.bytes,
-                end: read.log.length,
-                truncated: false,
-            },
-            read.cutover,
-        );
-        let chunk = output.chunk();
-        Ok((output, chunk))
     }
 }
 
