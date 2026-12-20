@@ -1139,3 +1139,22 @@ fn stop_wait_timeout_reports_the_last_probe_and_process_state() {
         .contains("last control probe: Failed(\"connection reset\")"));
     assert!(timeout.to_string().contains("process running: yes"));
 }
+
+#[test]
+fn stop_wait_timeout_samples_process_when_the_first_probe_never_completes() {
+    let runtime = runtime().unwrap();
+    let timeout = runtime
+        .block_on(wait_for_stop_settled(
+            Duration::from_millis(10),
+            7,
+            "effigy",
+            || std::future::pending::<ControlProbe>(),
+            |_| true,
+        ))
+        .expect_err("a pending first probe should time out");
+
+    assert!(timeout
+        .to_string()
+        .contains("last control probe: not completed"));
+    assert!(timeout.to_string().contains("process running: yes"));
+}

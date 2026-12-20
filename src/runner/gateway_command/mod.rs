@@ -539,7 +539,7 @@ struct StopWaitTimeout {
     pid: u32,
     timeout: Duration,
     last_probe: Option<String>,
-    process_running: Option<bool>,
+    process_running: bool,
 }
 
 impl std::fmt::Display for StopWaitTimeout {
@@ -550,7 +550,7 @@ impl std::fmt::Display for StopWaitTimeout {
             self.pid,
             self.timeout,
             self.last_probe.as_deref().unwrap_or("not completed"),
-            self.process_running.map_or("unknown", |running| if running { "yes" } else { "no" })
+            if self.process_running { "yes" } else { "no" }
         )
     }
 }
@@ -567,7 +567,6 @@ where
     Fut: Future<Output = ControlProbe>,
 {
     let mut last_probe = None;
-    let mut last_process_running = None;
     if timeout(stop_timeout, async {
         loop {
             let probe = probe_after_stop().await;
@@ -577,18 +576,19 @@ where
                 break;
             }
             last_probe = Some(description);
-            last_process_running = Some(running);
             sleep(CONTROL_POLL).await;
         }
     })
     .await
     .is_err()
     {
+        // The last probe can still be awaiting a connect or handshake when the
+        // deadline expires, so sample liveness independently on this path.
         return Err(StopWaitTimeout {
             pid,
             timeout: stop_timeout,
             last_probe,
-            process_running: last_process_running,
+            process_running: process_is_running(pid),
         });
     }
     Ok(())
