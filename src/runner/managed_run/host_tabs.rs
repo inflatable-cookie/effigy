@@ -1015,6 +1015,35 @@ mod tests {
         }
     }
 
+    /// One started host through exit, restart, recovery, stop and failure:
+    /// its live entry state follows every observed transition, in order
+    /// (effigy#1413).
+    #[test]
+    fn live_state_follows_a_host_through_exit_restart_recovery_and_stop() {
+        let mut follower = HostFollower::new(tab(HostProcessRestart::Always, None));
+        follower.started = true;
+        follower.observed = true;
+        for (status, phase, detail) in [
+            (HostStatus::Exited(1), EntryPhase::Exited, Some("1")),
+            (HostStatus::Restarting, EntryPhase::Starting, None),
+            (
+                HostStatus::Ready("https://api.test".to_owned()),
+                EntryPhase::Ready,
+                None,
+            ),
+            (HostStatus::Stopped, EntryPhase::Exited, None),
+            (HostStatus::Failed, EntryPhase::Failed, None),
+            (HostStatus::Running, EntryPhase::Running, None),
+        ] {
+            follower.status = status.clone();
+            let state = follower
+                .live_entry_state("api")
+                .expect("a started host reports its live state");
+            assert_eq!(state.phase, phase, "{status:?}");
+            assert_eq!(state.detail.as_deref(), detail, "{status:?}");
+        }
+    }
+
     /// Before its start was announced a host reports no live state, a
     /// bring-up wait that holds the tab stays authoritative over it, and the
     /// no-observation `Unavailable` default is not an observed state

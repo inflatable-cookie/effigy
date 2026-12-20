@@ -371,26 +371,21 @@ fn accept_style(through: &mut u64, cursor: u64, start: u64, end: u64) -> bool {
     true
 }
 
-/// The event a host status adds to its tab, if any. A published wait is
+/// The log line a host status adds to its tab, if any. A published wait is
 /// not one: the tab shows it live in the tab bar and the pinned banner, and a
 /// line per wait change would split the build output around it (effigy#1407).
-/// A coded exit is a typed exit event, so the TUI records its exit state
-/// (success or failure glyph) exactly as for a workload (effigy#1413).
+/// A coded exit keeps its log line here; its tab glyph comes from the live
+/// entry state, which carries the code itself (effigy#1413).
 fn host_status_event(process: &str, status: &HostStatus) -> Option<ProcessEvent> {
-    match status {
-        HostStatus::Waiting(_) => None,
-        HostStatus::Exited(code) => Some(event(
-            process,
-            ProcessEventKind::Exit,
-            &format!("exit={code}"),
-        )),
-        _ => Some(ProcessEvent {
-            process: process.to_owned(),
-            kind: ProcessEventKind::Stdout,
-            payload: format!("[effigy] {}", status.line()),
-            chunk: None,
-        }),
+    if matches!(status, HostStatus::Waiting(_)) {
+        return None;
     }
+    Some(ProcessEvent {
+        process: process.to_owned(),
+        kind: ProcessEventKind::Stdout,
+        payload: format!("[effigy] {}", status.line()),
+        chunk: None,
+    })
 }
 
 fn event(process: &str, kind: ProcessEventKind, payload: &str) -> ProcessEvent {
@@ -955,9 +950,7 @@ mod host_status_event_tests {
         assert_eq!(host_status_event("api", &waiting), None);
     }
 
-    /// Lifecycle transitions still reach the tab's log as before, except a
-    /// coded exit, which arrives as the typed exit event a workload's exit
-    /// uses so the tab records success or failure (effigy#1413).
+    /// Lifecycle transitions still reach the tab's log as before.
     #[test]
     fn lifecycle_statuses_still_reach_the_tab_log() {
         assert_eq!(
@@ -982,23 +975,13 @@ mod host_status_event_tests {
             (HostStatus::Stopped, "[effigy] stopped"),
             (HostStatus::Restarting, "[effigy] restarting"),
             (HostStatus::Stopping, "[effigy] stopping"),
+            (HostStatus::Exited(0), "[effigy] exited 0"),
+            (HostStatus::Exited(2), "[effigy] exited 2"),
         ] {
             assert_eq!(
                 host_status_event("api", &status).map(|event| event.payload),
                 Some(payload.to_owned()),
                 "{status:?}"
-            );
-        }
-        for code in [0, 2] {
-            assert_eq!(
-                host_status_event("api", &HostStatus::Exited(code)),
-                Some(ProcessEvent {
-                    process: "api".to_owned(),
-                    kind: ProcessEventKind::Exit,
-                    payload: format!("exit={code}"),
-                    chunk: None,
-                }),
-                "exit={code}"
             );
         }
     }
