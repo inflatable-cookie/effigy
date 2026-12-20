@@ -6,7 +6,7 @@
 //! settles the run.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Write as _;
+use std::io::{BufRead, IsTerminal, Write as _};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,7 @@ use effigy_tui::multiprocess::{
 };
 
 use super::client::{Closed, Started, StopSender};
-use super::control::Addressed;
+use super::control::{Addressed, EnvironmentView};
 use super::engine::SETTLE_BUDGET;
 use super::host_tabs::{HostFollower, HostProcessTab, HostStatus};
 use super::output::{Cursor, READ_MAX};
@@ -595,6 +595,145 @@ fn stdin_hung_up() -> bool {
     ready > 0 && input.revents & (libc::POLLHUP | libc::POLLNVAL) != 0
 }
 
+/// The borrowed named environment this run left running, if any. A run only
+/// ever borrows a named persistent environment: the pipeline marks an
+/// environment borrowed only when it is not inline and its record is active
+/// and persistent, so `borrowed` here already excludes owned runs and
+/// inline environments with no named container to bring down.
+fn borrowed_environment_name(environment: Option<&EnvironmentView>) -> Option<String> {
+    let environment = environment?;
+    (environment.ownership == "borrowed" && !environment.name.is_empty())
+        .then(|| environment.name.clone())
+}
+
+/// Whether this exit followed a terminal hangup: the first routed signal
+/// was SIGHUP, or a SIGHUP is still pending. The TUI's poll drains routed
+/// signals as it runs, so the pending half alone would miss a hangup the
+/// poll already consumed; `interrupted_by` keeps the first signal.
+fn hung_up(interrupted_by: Option<i32>, received: &[i32]) -> bool {
+    interrupted_by == Some(libc::SIGHUP) || received.contains(&libc::SIGHUP)
+}
+
+fn terminal_hung_up() -> bool {
+    let received = task_engine::routed_signals()
+        .iter()
+        .map(|signal| signal.received)
+        .collect::<Vec<_>>();
+    hung_up(task_engine::interrupted_by(), &received)
+}
+
+/// Whether the operator may be asked at exit: prompting is allowed, both
+/// streams are terminals, and the terminal did not hang up. This is the
+/// same TTY gating as the container-shell exit prompt, plus the hangup
+/// exclusion: a closed terminal has nobody to answer.
+fn borrowed_exit_prompt_supported(
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+    prompt_allowed: bool,
+    hung_up: bool,
+) -> bool {
+    prompt_allowed && stdin_is_tty && stdout_is_tty && !hung_up
+}
+
+/// Ask whether to bring the borrowed environment down now, defaulting to
+/// leaving it running. Returns `None` without asking when prompting is not
+/// supported here.
+pub(in crate::runner) fn maybe_confirm_borrowed_environment_exit(
+    environment_name: &str,
+    hung_up: bool,
+) -> Result<Option<bool>, RunnerError> {
+    if !borrowed_exit_prompt_supported(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        crate::runner::interactive_prompt_allowed(false),
+        hung_up,
+    ) {
+        return Ok(None);
+    }
+
+    effigy_ui::steps::prompt_terminal_stdio(|stdin, stdout| {
+        confirm_borrowed_environment_exit_from_io(environment_name, stdin, stdout)
+    })
+    .map(Some)
+}
+
+/// Parse one exit-prompt answer: only an explicit `y`/`yes` brings the
+/// environment down. Empty input, EOF, `n`/`no` and anything unrecognised
+/// leave it running, so an ambiguous answer never tears a stack down.
+fn parse_borrowed_exit_answer(line: &str) -> bool {
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn confirm_borrowed_environment_exit_from_io<R: BufRead, W: std::io::Write>(
+    environment_name: &str,
+    input: &mut R,
+    output: &mut W,
+) -> Result<bool, RunnerError> {
+    output
+        .write_all(
+            format!(
+                "Environment '{environment_name}' was borrowed (persistent) and is still \
+                 running. Bring it down now? [y/N]: "
+            )
+            .as_bytes(),
+        )
+        .and_then(|()| output.flush())
+        .map_err(|error| {
+            RunnerError::task_invocation(format!(
+                "failed to render interactive borrowed-environment exit prompt: {error}"
+            ))
+        })?;
+
+    let mut line = String::new();
+    input.read_line(&mut line).map_err(|error| {
+        RunnerError::task_invocation(format!(
+            "failed to read interactive borrowed-environment exit input: {error}"
+        ))
+    })?;
+    Ok(parse_borrowed_exit_answer(&line))
+}
+
+fn borrowed_left_running_notice(environment_name: &str) -> String {
+    format!(
+        "environment '{environment_name}' was borrowed (persistent) and left running; \
+         run 'effigy container {environment_name} down' to stop it"
+    )
+}
+
+/// The exit output once the TUI has closed over a borrowed environment:
+/// bring it down when the operator said yes, otherwise name the running
+/// environment and the command that stops it. A failed bring-down is
+/// reported in the output with the same notice rather than failing an
+/// exit that already quit and settled cleanly. `prompt` and `bring_down`
+/// are only called when they apply: never for an owned run, and `prompt`
+/// never when `may_prompt` is false.
+fn borrowed_exit_output(
+    rendered: &str,
+    borrowed: Option<&str>,
+    may_prompt: bool,
+    prompt: impl FnOnce(&str) -> Result<bool, RunnerError>,
+    bring_down: impl FnOnce(&str) -> Result<String, RunnerError>,
+) -> Result<String, RunnerError> {
+    let Some(environment_name) = borrowed else {
+        return Ok(rendered.to_owned());
+    };
+    if may_prompt && prompt(environment_name)? {
+        return match bring_down(environment_name) {
+            Ok(down_output) if !down_output.is_empty() => Ok(format!("{rendered}\n{down_output}")),
+            Ok(_) => Ok(rendered.to_owned()),
+            Err(error) => Ok(format!(
+                "{rendered}\n[warn] failed to bring down borrowed environment \
+                 '{environment_name}': {error}\n{}",
+                borrowed_left_running_notice(environment_name)
+            )),
+        };
+    }
+    Ok(format!(
+        "{rendered}\n{}",
+        borrowed_left_running_notice(environment_name)
+    ))
+}
+
 /// Runs the TUI over a started run until it closes.
 /// The initial complete wait snapshot is in the admitted run's journal.
 pub(in crate::runner) fn attach_tui(
@@ -699,6 +838,7 @@ pub(in crate::runner) fn attach_tui(
         Some(&control),
     );
     drop(terminal);
+    let tui_rendered_ok = rendered.is_ok();
     ending.store(true, Ordering::Release);
     let closed = shared
         .lock()
@@ -713,9 +853,46 @@ pub(in crate::runner) fn attach_tui(
     }
     match closed.and_then(Closed::into_error) {
         Some(error) => Err(error),
-        None => Ok(Some(super::control::render(&super::control::status_view(
-            addressed,
-        )))),
+        None => {
+            let status = super::control::status_view(addressed);
+            let rendered_text = super::control::render(&status);
+            // Only a normal operator quit asks about a borrowed
+            // environment: a fatal TUI error already reported itself
+            // above, and a hangup has nobody to answer (it still gets
+            // the leave-running notice, without a prompt).
+            if !tui_rendered_ok {
+                return Ok(Some(rendered_text));
+            }
+            let borrowed = borrowed_environment_name(status.environment.as_ref());
+            let hung_up = terminal_hung_up();
+            let may_prompt = borrowed_exit_prompt_supported(
+                std::io::stdin().is_terminal(),
+                std::io::stdout().is_terminal(),
+                crate::runner::interactive_prompt_allowed(false),
+                hung_up,
+            );
+            let down_repo_root = repo_root.clone();
+            borrowed_exit_output(
+                &rendered_text,
+                borrowed.as_deref(),
+                may_prompt,
+                |environment_name| {
+                    Ok(
+                        maybe_confirm_borrowed_environment_exit(environment_name, hung_up)?
+                            .unwrap_or(false),
+                    )
+                },
+                |environment_name| {
+                    crate::runner::container_command::run_container_down_command(
+                        Some(down_repo_root.clone()),
+                        Some(environment_name),
+                        false,
+                        false,
+                    )
+                },
+            )
+            .map(Some)
+        }
     }
 }
 
@@ -788,5 +965,173 @@ mod host_status_event_tests {
             host_status_event("api", &HostStatus::Exited(2)).map(|event| event.payload),
             Some("[effigy] exited 2".to_owned())
         );
+    }
+}
+
+#[cfg(test)]
+mod borrowed_exit_tests {
+    use super::super::control::EnvironmentView;
+    use super::{
+        borrowed_environment_name, borrowed_exit_output, borrowed_exit_prompt_supported,
+        confirm_borrowed_environment_exit_from_io, hung_up, parse_borrowed_exit_answer,
+    };
+    use crate::runner::error::RunnerError;
+    use std::io::Cursor;
+
+    fn environment(name: &str, ownership: &'static str) -> EnvironmentView {
+        EnvironmentView {
+            name: name.to_owned(),
+            ownership,
+            state: "left running",
+        }
+    }
+
+    #[test]
+    fn prompt_parsing_accepts_only_explicit_yes() {
+        for answer in ["y\n", "yes\n", "Y\n", "YES\n", "  yes  \n"] {
+            assert!(parse_borrowed_exit_answer(answer), "{answer:?}");
+        }
+        // Empty, EOF, an explicit no and an ambiguous answer all leave the
+        // environment running: the default is No.
+        for answer in ["\n", "", "n\n", "no\n", "No\n", "maybe\n"] {
+            assert!(!parse_borrowed_exit_answer(answer), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn prompt_from_io_defaults_to_no_on_empty_and_eof() {
+        for (input, expected) in [
+            (Cursor::new(b"y\n".as_slice()), true),
+            (Cursor::new(b"yes\n".as_slice()), true),
+            (Cursor::new(b"\n".as_slice()), false),
+            (Cursor::new(b"".as_slice()), false),
+            (Cursor::new(b"n\n".as_slice()), false),
+        ] {
+            let mut output = Vec::new();
+            let mut input = input;
+            let confirmed =
+                confirm_borrowed_environment_exit_from_io("web", &mut input, &mut output)
+                    .expect("prompt reading");
+            assert_eq!(confirmed, expected);
+            let rendered = String::from_utf8(output).expect("utf8 prompt");
+            assert_eq!(
+                rendered,
+                "Environment 'web' was borrowed (persistent) and is still running. \
+                 Bring it down now? [y/N]: "
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_support_requires_allowed_tty_io_without_hangup() {
+        assert!(borrowed_exit_prompt_supported(true, true, true, false));
+        assert!(!borrowed_exit_prompt_supported(true, true, false, false));
+        assert!(!borrowed_exit_prompt_supported(false, true, true, false));
+        assert!(!borrowed_exit_prompt_supported(true, false, true, false));
+        assert!(!borrowed_exit_prompt_supported(true, true, true, true));
+    }
+
+    #[test]
+    fn hangup_is_the_first_signal_or_a_pending_sighup() {
+        assert!(hung_up(Some(libc::SIGHUP), &[]));
+        assert!(hung_up(Some(libc::SIGINT), &[libc::SIGHUP]));
+        assert!(hung_up(None, &[libc::SIGINT, libc::SIGHUP]));
+        assert!(!hung_up(Some(libc::SIGINT), &[libc::SIGINT]));
+        assert!(!hung_up(None, &[]));
+    }
+
+    #[test]
+    fn owned_environments_are_never_borrowed_candidates() {
+        assert_eq!(
+            borrowed_environment_name(Some(&environment("web", "owned"))),
+            None
+        );
+        assert_eq!(borrowed_environment_name(None), None);
+        assert_eq!(
+            borrowed_environment_name(Some(&environment("", "borrowed"))),
+            None
+        );
+        assert_eq!(
+            borrowed_environment_name(Some(&environment("web", "borrowed"))).as_deref(),
+            Some("web")
+        );
+    }
+
+    #[test]
+    fn owned_exit_output_is_unchanged_and_never_prompts() {
+        let output = borrowed_exit_output(
+            "status",
+            None,
+            true,
+            |_| panic!("an owned run must not prompt"),
+            |_| panic!("an owned run must not be brought down"),
+        )
+        .expect("owned exit");
+        assert_eq!(output, "status");
+    }
+
+    #[test]
+    fn non_interactive_exit_leaves_the_borrowed_notice_without_prompting() {
+        let output = borrowed_exit_output(
+            "status",
+            Some("web"),
+            false,
+            |_| panic!("a non-interactive run must not prompt"),
+            |_| panic!("a non-interactive run must not be brought down"),
+        )
+        .expect("non-interactive exit must not block");
+        assert_eq!(
+            output,
+            "status\nenvironment 'web' was borrowed (persistent) and left running; \
+             run 'effigy container web down' to stop it"
+        );
+    }
+
+    #[test]
+    fn declined_prompt_leaves_the_borrowed_notice() {
+        let output = borrowed_exit_output(
+            "status",
+            Some("web"),
+            true,
+            |name| {
+                assert_eq!(name, "web");
+                Ok(false)
+            },
+            |_| panic!("a declined prompt must not be brought down"),
+        )
+        .expect("declined exit");
+        assert!(output.contains("environment 'web' was borrowed (persistent) and left running"));
+        assert!(output.contains("run 'effigy container web down' to stop it"));
+    }
+
+    #[test]
+    fn accepted_prompt_includes_the_down_output() {
+        let output = borrowed_exit_output(
+            "status",
+            Some("web"),
+            true,
+            |_| Ok(true),
+            |name| {
+                assert_eq!(name, "web");
+                Ok("container `web` stopped".to_owned())
+            },
+        )
+        .expect("accepted exit");
+        assert_eq!(output, "status\ncontainer `web` stopped");
+    }
+
+    #[test]
+    fn a_failed_bring_down_warns_and_leaves_the_notice() {
+        let output = borrowed_exit_output(
+            "status",
+            Some("web"),
+            true,
+            |_| Ok(true),
+            |_| Err(RunnerError::task_invocation("compose refused")),
+        )
+        .expect("a failed bring-down reports in the exit output");
+        assert!(output.contains("[warn] failed to bring down borrowed environment 'web'"));
+        assert!(output.contains("compose refused"));
+        assert!(output.contains("environment 'web' was borrowed (persistent) and left running"));
     }
 }
