@@ -80,6 +80,13 @@ pub(super) fn maybe_run_in_process_sequence(
         };
     }
     if report.code != 0 {
+        // An intentional stop (SIGTERM/SIGINT, a run stop) is not a failure:
+        // settle silently with the step's own exit code so the caller exits
+        // 143/130 with the cancelled outcome and no failure banner. The step
+        // output was already relayed under custody.
+        if matches!(report.outcome, WorkloadOutcome::Cancelled { .. }) {
+            return Err(RunnerError::RunSettled { code: report.code });
+        }
         return Err(RunnerError::TaskCommandFailure {
             command: format!(
                 "{} step `{}`",
@@ -122,6 +129,9 @@ pub(super) fn run_in_process_sequence_steps(
     let report = run_steps(preflight, selection, env_schema, secrets, owner, run, tree)?;
     if report.code == 0 {
         Ok(())
+    } else if matches!(report.outcome, WorkloadOutcome::Cancelled { .. }) {
+        // As above: an intentional stop settles silently with its own code.
+        Err(RunnerError::RunSettled { code: report.code })
     } else {
         Err(RunnerError::TaskCommandFailure {
             command: format!(
@@ -422,6 +432,25 @@ struct SequenceReport {
     outcome: WorkloadOutcome,
 }
 
+/// How a finished step ends: success, a genuine failure to report, or an
+/// intentional stop the operator (or a supervisor) asked for.
+#[derive(Debug, PartialEq, Eq)]
+enum StepDisposition {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+fn step_disposition(code: i32, workload: &WorkloadOutcome) -> StepDisposition {
+    if matches!(workload, WorkloadOutcome::Cancelled { .. }) {
+        StepDisposition::Cancelled
+    } else if code == 0 {
+        StepDisposition::Succeeded
+    } else {
+        StepDisposition::Failed
+    }
+}
+
 fn run_steps(
     preflight: &ExecutionPreflight,
     selection: &TaskSelection<'_>,
@@ -710,7 +739,10 @@ fn run_steps(
                 (code, stdout, stderr, workload)
             }
         };
-        if code != 0 && !streams_output() {
+        let disposition = step_disposition(code, &workload);
+        // A cancelled step keeps no failed-step record: the stop was asked
+        // for, so its output is not failure evidence.
+        if disposition == StepDisposition::Failed && !streams_output() {
             // A step that captured its output keeps that capture; a step whose
             // output was relayed keeps what it relayed. Either way the record
             // holds the output this step produced, and a relayed record also
@@ -745,10 +777,16 @@ fn run_steps(
             }
         }
         let outcome_label = progress.strip_prefix("running ").unwrap_or(&progress);
-        if code == 0 {
-            step.succeed(&format!("{outcome_label} finished"));
-        } else {
-            step.fail(&format!("{outcome_label} failed with exit code {code}"));
+        match disposition {
+            StepDisposition::Succeeded => {
+                step.succeed(&format!("{outcome_label} finished"));
+            }
+            // An intentional stop ends the progress without a failure line:
+            // the run record carries the cancelled outcome and its code.
+            StepDisposition::Cancelled => step.finish_clear(),
+            StepDisposition::Failed => {
+                step.fail(&format!("{outcome_label} failed with exit code {code}"));
+            }
         }
         for warning in child.close(workload.clone()) {
             let _ = effigy_core::output_cap::write(
@@ -1650,6 +1688,64 @@ mod tests {
         assert_eq!(
             sequence_step_label("dev", 1, 1, Some("starting services")),
             "running dev: starting services"
+        );
+    }
+
+    #[test]
+    fn a_signal_stopped_step_is_cancelled_not_failed() {
+        use super::{step_disposition, StepDisposition};
+        use effigy_kernel::ctx::StopCause;
+        use effigy_kernel::outcome::WorkloadOutcome;
+        for (code, signal) in [(143, libc::SIGTERM), (130, libc::SIGINT)] {
+            assert_eq!(
+                step_disposition(
+                    code,
+                    &WorkloadOutcome::Cancelled {
+                        cause: StopCause::Signal(signal),
+                        signal: Some(signal),
+                    },
+                ),
+                StepDisposition::Cancelled,
+                "exit {code} from signal {signal}"
+            );
+        }
+        assert_eq!(
+            step_disposition(
+                1,
+                &WorkloadOutcome::Cancelled {
+                    cause: StopCause::Requested,
+                    signal: None,
+                },
+            ),
+            StepDisposition::Cancelled,
+            "a requested stop is cancelled even though its exit is forced to 1"
+        );
+    }
+
+    #[test]
+    fn a_genuine_step_failure_stays_failed() {
+        use super::{step_disposition, StepDisposition};
+        use effigy_kernel::outcome::WorkloadOutcome;
+        for code in [1, 2, 101] {
+            assert_eq!(
+                step_disposition(code, &WorkloadOutcome::Failed { code }),
+                StepDisposition::Failed,
+                "exit {code}"
+            );
+        }
+        assert_eq!(
+            step_disposition(
+                124,
+                &WorkloadOutcome::TimedOut {
+                    phase: "step".to_owned(),
+                },
+            ),
+            StepDisposition::Failed,
+            "a timeout is still reported as a failure"
+        );
+        assert_eq!(
+            step_disposition(0, &WorkloadOutcome::Succeeded),
+            StepDisposition::Succeeded
         );
     }
 
