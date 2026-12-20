@@ -137,13 +137,20 @@ impl RunSource {
             .filter(EntryState::holds_a_wait)
             .collect::<Vec<_>>();
         for (tab_name, host) in &shared.hosts {
-            let Some(state) = host.wait_state() else {
-                continue;
-            };
-            let mut state = state.clone();
+            // A published bring-up wait is authoritative while it holds the
+            // tab; after it settles, the observed live status is (effigy#1413).
             // The tab may be renamed beside a workload of the same name.
-            state.entry = tab_name.clone();
-            states.push(state);
+            let state = host
+                .wait_state()
+                .map(|state| {
+                    let mut state = state.clone();
+                    state.entry = tab_name.clone();
+                    state
+                })
+                .or_else(|| host.live_entry_state(tab_name));
+            if let Some(state) = state {
+                states.push(state);
+            }
         }
         states
     }
@@ -367,6 +374,8 @@ fn accept_style(through: &mut u64, cursor: u64, start: u64, end: u64) -> bool {
 /// The log line a host status adds to its tab, if any. A published wait is
 /// not one: the tab shows it live in the tab bar and the pinned banner, and a
 /// line per wait change would split the build output around it (effigy#1407).
+/// A coded exit keeps its log line here; its tab glyph comes from the live
+/// entry state, which carries the code itself (effigy#1413).
 fn host_status_event(process: &str, status: &HostStatus) -> Option<ProcessEvent> {
     if matches!(status, HostStatus::Waiting(_)) {
         return None;
@@ -961,10 +970,20 @@ mod host_status_event_tests {
             .map(|event| event.payload),
             Some("[effigy] not started — db failed".to_owned())
         );
-        assert_eq!(
-            host_status_event("api", &HostStatus::Exited(2)).map(|event| event.payload),
-            Some("[effigy] exited 2".to_owned())
-        );
+        for (status, payload) in [
+            (HostStatus::Failed, "[effigy] failed"),
+            (HostStatus::Stopped, "[effigy] stopped"),
+            (HostStatus::Restarting, "[effigy] restarting"),
+            (HostStatus::Stopping, "[effigy] stopping"),
+            (HostStatus::Exited(0), "[effigy] exited 0"),
+            (HostStatus::Exited(2), "[effigy] exited 2"),
+        ] {
+            assert_eq!(
+                host_status_event("api", &status).map(|event| event.payload),
+                Some(payload.to_owned()),
+                "{status:?}"
+            );
+        }
     }
 }
 

@@ -264,6 +264,28 @@ fn observed_status(tab: &HostProcessTab, view: &HostPaneObservation) -> HostStat
     }
 }
 
+/// The entry phase (and any detail) an observed post-startup status maps
+/// to for its tab (effigy#1413). Bring-up waits and log-follow notices are
+/// not live states: the wait ledger owns the first, and the second never
+/// becomes the stored status.
+fn live_entry_phase(status: &HostStatus) -> Option<(EntryPhase, Option<String>)> {
+    Some(match status {
+        HostStatus::Ready(_) => (EntryPhase::Ready, None),
+        HostStatus::Running => (EntryPhase::Running, None),
+        HostStatus::Starting | HostStatus::Restarting | HostStatus::Stopping => {
+            (EntryPhase::Starting, None)
+        }
+        HostStatus::Failed => (EntryPhase::Failed, None),
+        HostStatus::Exited(code) => (EntryPhase::Exited, Some(code.to_string())),
+        HostStatus::Stopped | HostStatus::Unavailable => (EntryPhase::Exited, None),
+        HostStatus::Waiting(_)
+        | HostStatus::NotStarted(_)
+        | HostStatus::LogReplaced
+        | HostStatus::LogUnavailable
+        | HostStatus::LogTruncated => return None,
+    })
+}
+
 /// One host process's followed log and status, as a front end renders it.
 #[derive(Debug)]
 pub(in crate::runner) struct HostFollower {
@@ -290,6 +312,13 @@ pub(in crate::runner) struct HostFollower {
     /// a process is starting while the bring-up has not reached it
     /// (effigy#458).
     evidence: bool,
+    /// Whether the owner journal has ever yielded a typed observation. The
+    /// no-observation default ([`HostStatus::Unavailable`]) must not read as
+    /// an observed unavailable owner (effigy#1413).
+    observed: bool,
+    /// When the current status was first observed, so a synthesized entry
+    /// state carries its own elapsed time.
+    status_since: std::time::Instant,
 }
 
 impl HostFollower {
@@ -313,6 +342,8 @@ impl HostFollower {
             next_poll: std::time::Instant::now(),
             wait: None,
             evidence: false,
+            observed: false,
+            status_since: std::time::Instant::now(),
         }
     }
 
@@ -347,6 +378,30 @@ impl HostFollower {
         })
     }
 
+    /// The entry state this process's observed status maps to, once it has
+    /// started and no bring-up wait holds its tab (effigy#1413). A tab whose
+    /// process later fails, exits, stops or restarts follows that transition
+    /// instead of keeping its first running glyph. `None` before the start
+    /// was announced, while a published wait is authoritative, and for a
+    /// no-observation `Unavailable` default that no owner observation backs.
+    pub(in crate::runner) fn live_entry_state(&self, entry: &str) -> Option<EntryState> {
+        if !self.started || self.wait_state().is_some() {
+            return None;
+        }
+        if matches!(self.status, HostStatus::Unavailable) && !self.observed {
+            return None;
+        }
+        let (phase, detail) = live_entry_phase(&self.status)?;
+        Some(EntryState {
+            entry: entry.to_owned(),
+            phase,
+            waiting_on: None,
+            not_started_because: None,
+            detail,
+            elapsed_ms: self.status_since.elapsed().as_millis() as u64,
+        })
+    }
+
     /// This follower's status line, and whether it changed since the last
     /// call. The first observed state reports; no record is not a start.
     fn take_status_change(&mut self, now: std::time::Instant) -> Option<HostStatus> {
@@ -376,18 +431,27 @@ impl HostFollower {
                 _ => None,
             })
         };
-        let status = waiting.unwrap_or_else(|| {
-            let observed = self
+        let observed = if waiting.is_none() {
+            let view = self
                 .tab
                 .identity
                 .as_ref()
                 .and_then(|identity| identity.read(self.tab.listener_state.as_deref()));
-            self.evidence |= observed.is_some();
+            self.evidence |= view.is_some();
+            self.observed |= view.is_some();
+            view
+        } else {
+            None
+        };
+        let status = waiting.unwrap_or_else(|| {
             observed
                 .map(|view| observed_status(&self.tab, &view))
                 .unwrap_or(HostStatus::Unavailable)
         });
         let changed = status != self.status;
+        if changed {
+            self.status_since = now;
+        }
         self.status = status;
         if !self.evidence || (self.announced && !changed) {
             return None;
@@ -914,6 +978,113 @@ mod tests {
         assert!(
             follower.may_announce_started(),
             "a process with no wait is the one to announce"
+        );
+    }
+
+    /// After a host process has started, every post-startup transition maps
+    /// to the tab state the TUI glyphs read (effigy#1413).
+    #[test]
+    fn a_started_hosts_live_transitions_map_to_its_tab_state() {
+        let mut follower = HostFollower::new(tab(HostProcessRestart::Never, None));
+        follower.started = true;
+        follower.observed = true;
+        for (status, phase, detail) in [
+            (
+                HostStatus::Ready("https://api.test".to_owned()),
+                EntryPhase::Ready,
+                None,
+            ),
+            (HostStatus::Running, EntryPhase::Running, None),
+            (HostStatus::Starting, EntryPhase::Starting, None),
+            (HostStatus::Restarting, EntryPhase::Starting, None),
+            (HostStatus::Stopping, EntryPhase::Starting, None),
+            (HostStatus::Failed, EntryPhase::Failed, None),
+            (HostStatus::Exited(0), EntryPhase::Exited, Some("0")),
+            (HostStatus::Exited(1), EntryPhase::Exited, Some("1")),
+            (HostStatus::Stopped, EntryPhase::Exited, None),
+            (HostStatus::Unavailable, EntryPhase::Exited, None),
+        ] {
+            follower.status = status.clone();
+            let state = follower
+                .live_entry_state("api")
+                .expect("a started host reports its live state");
+            assert_eq!(state.entry, "api");
+            assert_eq!(state.phase, phase, "{status:?}");
+            assert_eq!(state.detail.as_deref(), detail, "{status:?}");
+            assert_eq!(state.waiting_on, None, "{status:?} names no wait");
+        }
+    }
+
+    /// One started host through exit, restart, recovery, stop and failure:
+    /// its live entry state follows every observed transition, in order
+    /// (effigy#1413).
+    #[test]
+    fn live_state_follows_a_host_through_exit_restart_recovery_and_stop() {
+        let mut follower = HostFollower::new(tab(HostProcessRestart::Always, None));
+        follower.started = true;
+        follower.observed = true;
+        for (status, phase, detail) in [
+            (HostStatus::Exited(1), EntryPhase::Exited, Some("1")),
+            (HostStatus::Restarting, EntryPhase::Starting, None),
+            (
+                HostStatus::Ready("https://api.test".to_owned()),
+                EntryPhase::Ready,
+                None,
+            ),
+            (HostStatus::Stopped, EntryPhase::Exited, None),
+            (HostStatus::Failed, EntryPhase::Failed, None),
+            (HostStatus::Running, EntryPhase::Running, None),
+        ] {
+            follower.status = status.clone();
+            let state = follower
+                .live_entry_state("api")
+                .expect("a started host reports its live state");
+            assert_eq!(state.phase, phase, "{status:?}");
+            assert_eq!(state.detail.as_deref(), detail, "{status:?}");
+        }
+    }
+
+    /// Before its start was announced a host reports no live state, a
+    /// bring-up wait that holds the tab stays authoritative over it, and the
+    /// no-observation `Unavailable` default is not an observed state
+    /// (effigy#1413).
+    #[test]
+    fn live_state_waits_for_the_start_announcement_and_a_holding_wait() {
+        use effigy_core::managed_waits::{EntryPhase, WaitOn};
+        let mut follower = HostFollower::new(tab(HostProcessRestart::Never, None));
+        follower.observed = true;
+        follower.status = HostStatus::Failed;
+        assert_eq!(
+            follower.live_entry_state("api"),
+            None,
+            "not announced as started yet"
+        );
+
+        follower.started = true;
+        follower.wait = Some(EntryState {
+            entry: "api".to_owned(),
+            phase: EntryPhase::Starting,
+            waiting_on: Some(WaitOn::Probe {
+                probe: "GET / -> 200".to_owned(),
+            }),
+            not_started_because: None,
+            detail: None,
+            elapsed_ms: 12_000,
+        });
+        assert_eq!(
+            follower.live_entry_state("api"),
+            None,
+            "the bring-up wait holds the tab"
+        );
+        assert!(follower.wait_state().is_some());
+
+        follower.wait = None;
+        follower.observed = false;
+        follower.status = HostStatus::Unavailable;
+        assert_eq!(
+            follower.live_entry_state("api"),
+            None,
+            "no owner observation backs the unavailable default"
         );
     }
 

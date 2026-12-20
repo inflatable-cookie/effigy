@@ -85,7 +85,7 @@ fn tab_status(
             EntryPhase::Waiting | EntryPhase::Starting => (" ◌", Color::Yellow),
             EntryPhase::Failed => (" ✕", Color::Red),
             EntryPhase::NotStarted => (" ○", muted()),
-            EntryPhase::Exited => exit_glyph(exit.unwrap_or(ProcessExitState::Stopped)),
+            EntryPhase::Exited => exit_glyph(exited_state(entry)),
         });
     }
     if restarting {
@@ -99,6 +99,26 @@ fn tab_status(
         (_, Some(exit)) => Some(exit_glyph(exit)),
         (Some(ProcessStartupState::Running), None) => Some((" ●", Color::Green)),
         (None, None) => None,
+    }
+}
+
+/// The exit state an exited entry itself reports. The entry is authoritative
+/// for its tab (above), so its own code decides: `0` is a success, any other
+/// code a failure, and no code a stop. A recorded exit from an earlier
+/// attempt must not outlive the entry that replaces it (effigy#1413).
+fn exited_state(entry: &EntryState) -> ProcessExitState {
+    let code = entry.detail.as_deref().and_then(|detail| {
+        detail
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .parse::<i32>()
+            .ok()
+    });
+    match code {
+        Some(0) => ProcessExitState::Success,
+        Some(_) => ProcessExitState::Failure,
+        None => ProcessExitState::Stopped,
     }
 }
 
@@ -135,6 +155,13 @@ mod tests {
         }
     }
 
+    fn exited(detail: Option<&str>) -> EntryState {
+        EntryState {
+            detail: detail.map(str::to_owned),
+            ..entry(EntryPhase::Exited)
+        }
+    }
+
     #[test]
     fn each_state_has_a_compact_glyph_and_colour() {
         use EntryPhase as Phase;
@@ -148,14 +175,10 @@ mod tests {
             (Phase::Starting, None, glyph(" ◌", Color::Yellow)),
             (Phase::Failed, None, glyph(" ✕", Color::Red)),
             (Phase::NotStarted, None, glyph(" ○", muted())),
-            (Phase::Exited, None, glyph(" ○", muted())),
-            (Phase::Exited, Some(Exit::Failure), glyph(" ✕", Color::Red)),
-            (
-                Phase::Exited,
-                Some(Exit::Success),
-                glyph(" ✓", Color::Green),
-            ),
-            (Phase::Exited, Some(Exit::Stopped), glyph(" ○", muted())),
+            // An exited entry reports its own code: no code is a stop, even
+            // when an earlier attempt's recorded exit says otherwise.
+            (Phase::Exited, Some(Exit::Failure), glyph(" ○", muted())),
+            (Phase::Exited, Some(Exit::Success), glyph(" ○", muted())),
             // An entry that waits again is not its previous attempt's failure.
             (
                 Phase::Waiting,
@@ -205,6 +228,66 @@ mod tests {
                 "{startup:?} {exit:?} {restarting}"
             );
         }
+        // The entry's own code decides its glyph, in either detail spelling
+        // producers use (a bare code, or the wait ledger's parenthesized one).
+        for (detail, expected) in [
+            (Some("0"), glyph(" ✓", Color::Green)),
+            (Some("1"), glyph(" ✕", Color::Red)),
+            (Some("(2)"), glyph(" ✕", Color::Red)),
+            (None, glyph(" ○", muted())),
+        ] {
+            assert_eq!(
+                tab_status(
+                    Some(&exited(detail)),
+                    Some(Startup::Running),
+                    Some(Exit::Failure),
+                    false
+                ),
+                expected,
+                "{detail:?}"
+            );
+        }
+    }
+
+    /// A host that exits 1, restarts, recovers and later stops follows each
+    /// transition: the recorded failure from the first exit stays in
+    /// `exit_states` throughout, and no step may resurrect it (effigy#1413).
+    #[test]
+    fn a_live_sequence_never_resurrects_a_recorded_failure() {
+        use ProcessStartupState as Startup;
+        let recorded = Some(ProcessExitState::Failure);
+        let glyph =
+            |entry: &EntryState| tab_status(Some(entry), Some(Startup::Running), recorded, false);
+        assert_eq!(
+            glyph(&exited(Some("1"))),
+            Some((" ✕", Color::Red)),
+            "exited 1"
+        );
+        assert_eq!(
+            glyph(&entry(EntryPhase::Starting)),
+            Some((" ◌", Color::Yellow)),
+            "restarting"
+        );
+        assert_eq!(
+            glyph(&entry(EntryPhase::Ready)),
+            Some((" ●", Color::Green)),
+            "ready again"
+        );
+        assert_eq!(
+            glyph(&exited(None)),
+            Some((" ○", muted())),
+            "stopped after recovery"
+        );
+        assert_eq!(
+            glyph(&entry(EntryPhase::Failed)),
+            Some((" ✕", Color::Red)),
+            "failed"
+        );
+        assert_eq!(
+            glyph(&entry(EntryPhase::Running)),
+            Some((" ●", Color::Green)),
+            "running again"
+        );
     }
 
     #[test]
