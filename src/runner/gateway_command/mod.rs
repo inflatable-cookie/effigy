@@ -546,9 +546,9 @@ impl std::fmt::Display for StopWaitTimeout {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "Effigy host (PID {}) acknowledged stop but did not settle within {:?} (last control probe: {}; process running: {})",
+            "Effigy host (PID {}) acknowledged stop but did not settle within {}ms (last control probe: {}; process running: {})",
             self.pid,
-            self.timeout,
+            self.timeout.as_millis(),
             self.last_probe.as_deref().unwrap_or("not completed"),
             if self.process_running { "yes" } else { "no" }
         )
@@ -571,7 +571,7 @@ where
         loop {
             let probe = probe_after_stop().await;
             let running = process_is_running(pid);
-            let description = format!("{probe:?}");
+            let description = probe.to_string();
             if stop_settled(probe, pid, identity, running) {
                 break;
             }
@@ -607,6 +607,22 @@ enum ControlProbe {
     Failed(String),
 }
 
+impl std::fmt::Display for ControlProbe {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => formatter.write_str("control socket absent"),
+            Self::Refused => formatter.write_str("control socket refused connection"),
+            Self::Answered { pid, identity } => {
+                write!(
+                    formatter,
+                    "host answered with PID {pid} and identity {identity}"
+                )
+            }
+            Self::Failed(error) => write!(formatter, "probe failed: {error}"),
+        }
+    }
+}
+
 async fn probe_after_stop(paths: &Paths) -> ControlProbe {
     match Client::connect(&paths.control).await {
         Ok(mut client) => match read_status(&mut client).await {
@@ -619,7 +635,7 @@ async fn probe_after_stop(paths: &Paths) -> ControlProbe {
         Err(barge_gateway::Error::Io(error)) => match error.kind() {
             std::io::ErrorKind::NotFound => ControlProbe::Absent,
             std::io::ErrorKind::ConnectionRefused => ControlProbe::Refused,
-            _ => ControlProbe::Failed(format!("{:?}: {error}", error.kind())),
+            _ => ControlProbe::Failed(error.to_string()),
         },
         Err(error) => ControlProbe::Failed(error.to_string()),
     }
