@@ -83,6 +83,9 @@ impl Executable {
         }
         Ok(Self { path: path.into() })
     }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 /// The helper handshake protocol this binary speaks. A helper started from a
 /// different binary refuses a frame whose version differs. 2: a refused

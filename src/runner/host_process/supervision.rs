@@ -560,6 +560,35 @@ fn spawn_argv(run: &str) -> Vec<OsString> {
     ["/bin/sh", "-c", run].map(OsString::from).into()
 }
 
+/// The arguments of a `run` that is one `effigy` command and nothing else
+/// (`effigy ...` or `exec effigy ...`). `None` for anything a shell would have
+/// to interpret: that command is a user workload.
+fn direct_effigy_arguments(run: &str) -> Option<Vec<OsString>> {
+    let plain =
+        |character: char| character.is_ascii_alphanumeric() || " \t_-./:=@,+%".contains(character);
+    let run = run.trim();
+    if !run.chars().all(plain) {
+        return None;
+    }
+    let mut words = run.split_ascii_whitespace();
+    let mut program = words.next()?;
+    if program == "exec" {
+        program = words.next()?;
+    }
+    (program == "effigy").then(|| words.map(OsString::from).collect())
+}
+
+/// The session's passphrase for a host process whose `run` Effigy launches as
+/// its own child, with the arguments to launch it by. Any other command, and a
+/// session that holds no passphrase, gets nothing (contract 032).
+pub(super) fn host_session_grant(
+    run: &str,
+) -> Option<(Vec<OsString>, crate::runner::secret_session::ChildGrant)> {
+    let arguments = direct_effigy_arguments(run)?;
+    let grant = crate::runner::secret_session::take_passphrase_grant()?;
+    Some((arguments, grant))
+}
+
 /// One kernel generation: argv, cwd, complete environment, grace and
 /// terminal. Custody appends parsed, redacted output to the follower path.
 pub(super) fn spawn_generation(
@@ -571,9 +600,25 @@ pub(super) fn spawn_generation(
     listener: Option<&str>,
 ) -> Result<effigy_kernel::custody::OwnedProcess, effigy_kernel::custody::SpawnError> {
     use effigy_kernel::custody::{Custody, Lifetime, ProcessSpec, Terminal};
-    let (environment, provenance) =
+    let (mut environment, provenance) =
         environment.generation_with_provenance(spec, dependency_env, listener)?;
-    let argv = spawn_argv(&spec.run);
+    let mut argv = spawn_argv(&spec.run);
+    let mut handoff = None;
+    // With access to hand on, Effigy launches the command itself, so the grant
+    // reaches this binary and never a shell or a `PATH` lookup.
+    if let Some((arguments, grant)) = host_session_grant(&spec.run) {
+        let executable = crate::runner::task_engine::startup_executable().map_err(|error| {
+            effigy_kernel::custody::SpawnError::Refused(format!(
+                "host-process Effigy binary is unavailable ({error})"
+            ))
+        })?;
+        argv = std::iter::once(executable.path().as_os_str().to_owned())
+            .chain(arguments)
+            .collect();
+        let (key, value) = grant.env_entry();
+        environment.insert(key.into(), EnvValue::Plain(value.into()));
+        handoff = Some(grant.into_reader());
+    }
     // The kernel guard below stays the authority; this names the rule first.
     if let Some(refusal) =
         crate::runner::secret_environment::argv_refusal(&environment, &provenance, &argv)
@@ -592,7 +637,7 @@ pub(super) fn spawn_generation(
     let output = spec.output.clone().ok_or_else(|| {
         effigy_kernel::custody::SpawnError::Refused("host canonical writer is not installed".into())
     })?;
-    Custody::spawn_logged_auxiliary(run, process, cx, output)
+    Custody::spawn_logged_auxiliary_with_handoff(run, process, cx, output, handoff)
 }
 
 /// Schema facts and typed inputs captured once at the supervisor's child boundary.
@@ -726,5 +771,69 @@ fn wait_or_break(delay: Duration, stop: impl Fn() -> bool) {
             return;
         }
         std::thread::sleep(Duration::from_millis(100).min(delay));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn only_a_lone_effigy_command_is_effigys_own_to_launch() {
+        let arguments = |run| {
+            direct_effigy_arguments(run).map(|words| {
+                words
+                    .into_iter()
+                    .map(|word| word.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(arguments("effigy profile:api").unwrap(), ["profile:api"]);
+        assert_eq!(
+            arguments(" exec effigy api/serve --port=80 ").unwrap(),
+            ["api/serve", "--port=80"]
+        );
+        for run in [
+            "cd api && effigy profile:api",
+            "effigy profile:api; env",
+            "effigy profile:api | tee log",
+            "effigy profile:api > log",
+            "effigy profile:api\nenv",
+            "effigy task \"$EFFIGY_SECRET_PASSPHRASE\"",
+            "effigy task $(env)",
+            "MODE=x effigy profile:api",
+            "/tmp/effigy profile:api",
+            "exec ./effigy profile:api",
+            "python3 serve.py effigy",
+            "exec",
+            "",
+        ] {
+            assert_eq!(arguments(run), None, "{run:?}");
+        }
+    }
+
+    /// The grant a host process receives carries the passphrase and never the
+    /// local-dev marker; a user command receives none.
+    #[test]
+    fn a_host_process_grant_carries_only_the_passphrase() {
+        let _env = crate::contract_test_support::EnvGuard::set_many(&[
+            ("EFFIGY_TEST_SECRETS_PASSPHRASE", None),
+            (
+                "EFFIGY_SECRET_PASSPHRASE",
+                Some("vault-passphrase".to_owned()),
+            ),
+        ]);
+        crate::runner::secret_session::forget_session_passphrase_for_tests();
+        let _local_dev = crate::runner::secret_session::activate_local_dev_secret_access(true);
+
+        assert!(host_session_grant("env").is_none());
+        let (_, grant) = host_session_grant("effigy profile:api").expect("grant");
+        let mut frame = Vec::new();
+        std::fs::File::from(grant.into_reader())
+            .read_to_end(&mut frame)
+            .expect("read the grant");
+        assert_eq!(frame[9], 0, "no local-dev flag");
+        assert!(frame.ends_with(b"vault-passphrase"));
     }
 }

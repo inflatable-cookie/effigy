@@ -211,6 +211,39 @@ fn a_managed_session_uses_a_caller_supplied_passphrase() {
     assert_session_stopped(&mut session);
 }
 
+/// A locked run whose output a managed pane captures, with no source to answer
+/// from, fails at once and names both ways out (effigy#1414).
+#[test]
+fn a_locked_run_in_a_managed_pane_names_both_ways_out() {
+    let fixture = SessionFixture::new("effigy-session-secrets-pane-", "e1414.");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_effigy"));
+    command
+        .arg("--repo")
+        .arg(&fixture.root)
+        .arg("probe")
+        .env("HOME", fixture.home.path())
+        .env("NO_COLOR", "1")
+        .env(effigy_ui::steps::MANAGED_PANE_ENV, "1")
+        .stdin(Stdio::null());
+    for key in PASSHRASE_SOURCES {
+        command.env_remove(key);
+    }
+    let output = command.output_owned().expect("run the locked task");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{text}");
+    for needle in [
+        "captured by a managed pane",
+        "`effigy secrets unlock`",
+        "`EFFIGY_SECRET_PASSPHRASE`",
+    ] {
+        assert!(text.contains(needle), "missing {needle}: {text}");
+    }
+}
+
 /// A nested `effigy` started from user code is a top-level invocation: it does
 /// not inherit the session's access, so it asks for the passphrase itself
 /// (effigy#338). The session's own prompt is the only one Effigy answers.

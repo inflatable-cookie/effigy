@@ -264,7 +264,7 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
                     crate::runner::secret_session::read_local_dev_upgrade_passphrase(
                         optional_only,
                         "Vault passphrase (one-time local-dev setup): ",
-                        "local-dev container secrets need one passphrase unlock to create the unattended dev key, and secret input requires an interactive TTY\nnext: run `effigy secrets unlock` or `effigy dev` at an interactive terminal",
+                        "local-dev container secrets need one passphrase unlock to create the unattended dev key, and secret input requires an interactive TTY\nnext: run `effigy secrets unlock` or `effigy dev` at an interactive terminal, or set `EFFIGY_SECRET_PASSPHRASE` for the invocation",
                     )?
                 else {
                     return Ok(ResolvedContainerSecretRuntime::undelivered(
@@ -306,7 +306,7 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
             &vault_path,
             false,
             "Vault passphrase: ",
-            "container secrets require an unlocked vault passphrase and secret input requires an interactive TTY\nnext: run `effigy secrets unlock` at a terminal, or run `effigy dev` interactively",
+            "container secrets require an unlocked vault passphrase and secret input requires an interactive TTY\nnext: run `effigy secrets unlock` at a terminal, run `effigy dev` interactively, or set `EFFIGY_SECRET_PASSPHRASE` for the invocation",
         )? {
             Some(passphrase) => Some(crate::runner::secret_vault::read_effigy_vault_payload(
                 &vault_path,

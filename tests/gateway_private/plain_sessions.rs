@@ -153,6 +153,27 @@ impl PlainEnvironmentFixture {
         private_gateway: &Path,
         foreign_ca: &Path,
     ) -> Self {
+        let api_run = "printf 'api serving\\n'; echo $$ > \"$API_PID_FILE\"; exec sleep 60";
+        let worker_run = "printf 'worker up\\n'; echo $$ > \"$WORKER_PID_FILE\"; exec sleep 60";
+        Self::build_with(
+            fixture,
+            effects,
+            private_gateway,
+            foreign_ca,
+            api_run,
+            worker_run,
+        )
+    }
+
+    /// [`Self::build`] with the two host processes' own commands.
+    fn build_with(
+        fixture: &Path,
+        effects: &HostEffectSentinels,
+        private_gateway: &Path,
+        foreign_ca: &Path,
+        api_run: &str,
+        worker_run: &str,
+    ) -> Self {
         let docker_dir = std::env::split_paths(&effects.env_path)
             .next()
             .expect("sentinel PATH directory");
@@ -187,9 +208,8 @@ impl PlainEnvironmentFixture {
 [containers.web.host_processes.env]\nAPI_PID_FILE = {api_pid}\n\n\
 [[containers.web.host_processes]]\nname = \"worker\"\nrun = {worker_run}\nrestart = \"never\"\n\n\
 [containers.web.host_processes.env]\nWORKER_PID_FILE = {worker_pid}\n",
-            api_run = toml_quote("printf 'api serving\\n'; echo $$ > \"$API_PID_FILE\"; exec sleep 60"),
-            worker_run =
-                toml_quote("printf 'worker up\\n'; echo $$ > \"$WORKER_PID_FILE\"; exec sleep 60"),
+            api_run = toml_quote(api_run),
+            worker_run = toml_quote(worker_run),
             api_pid = toml_quote(&api_pid.display().to_string()),
             worker_pid = toml_quote(&worker_pid.display().to_string()),
         );
@@ -433,6 +453,149 @@ fn managed_plain_environment_session_shows_host_processes_and_stops_them() {
         &foreign_ca,
         &private_gateway,
         "plain environment",
+    );
+}
+
+/// effigy#1414: a headless session with only `EFFIGY_SECRET_PASSPHRASE` hands
+/// its access, through `up`, to the host process that is one `effigy` command.
+/// The other host process is a user workload and sees none of it.
+#[test]
+fn a_headless_session_passphrase_reaches_an_effigy_host_process_only() {
+    const PASSPHRASE: &str = "host-vault-passphrase";
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let foreign_ca = fixture.path().join("foreign-ca");
+    private_directory(&foreign_ca);
+    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let private_gateway = start_plain_environment_gateway(
+        fixture.path(),
+        &effects,
+        &foreign_ca,
+        &mut gateway_cleanup,
+        "host process passphrase",
+    );
+    let plain = PlainEnvironmentFixture::build_with(
+        fixture.path(),
+        &effects,
+        &private_gateway,
+        &foreign_ca,
+        "exec effigy probe",
+        "printf 'worker up\\n'; /usr/bin/env > worker-env; echo $$ > \"$WORKER_PID_FILE\"; exec sleep 60",
+    );
+    // `effigy` resolves on the fixture's PATH, as it would for an operator.
+    let bin = std::env::split_paths(&effects.env_path)
+        .next()
+        .expect("sentinel PATH directory");
+    std::os::unix::fs::symlink(EFFIGY, bin.join("effigy")).expect("effigy on PATH");
+    let manifest_path = plain.checkout.join("effigy.toml");
+    let mut manifest = fs::read_to_string(&manifest_path).expect("session manifest");
+    manifest.push_str(
+        r#"
+[tasks.probe]
+run_in = "host"
+secrets = "required"
+run = "/usr/bin/env > probe-env; echo $$ > \"$API_PID_FILE\"; exec sleep 60"
+
+[secrets]
+backend = "effigy-vault"
+
+[secrets.vault]
+path = ".effigy/secrets/local.vault"
+
+[secrets.keys.database_url]
+required = true
+targets = ["tasks"]
+"#,
+    );
+    fs::write(&manifest_path, manifest).expect("write session manifest");
+    let mut payload = effigy_secrets::VaultPlaintextPayload::empty();
+    payload.records.insert(
+        "database_url".to_owned(),
+        effigy_secrets::VaultSecretRecord::new(effigy_secrets::SecretValue::new(
+            "postgres://host-process-value",
+        )),
+    );
+    let vault = plain.checkout.join(".effigy/secrets/local.vault");
+    fs::create_dir_all(vault.parent().expect("vault parent")).expect("vault directory");
+    fs::write(
+        &vault,
+        payload
+            .encrypt_with_passphrase(PASSPHRASE)
+            .expect("encrypt vault")
+            .to_json_pretty()
+            .expect("serialize vault"),
+    )
+    .expect("write vault");
+
+    let mut cleanup = plain.cleanup();
+    let output_path = fixture.path().join("dev-headless.log");
+    let api_log = plain
+        .checkout
+        .join(".effigy/runtime/host-processes/web/api.log");
+    let report = || {
+        format!(
+            "stdout={} stderr={} api={}",
+            fs::read_to_string(&output_path).unwrap_or_default(),
+            fs::read_to_string(output_path.with_extension("err")).unwrap_or_default(),
+            fs::read_to_string(&api_log).unwrap_or_default(),
+        )
+    };
+    let dev = plain
+        .session(&cleanup, &output_path)
+        .env("EFFIGY_SECRET_PASSPHRASE", PASSPHRASE)
+        .stdin(Stdio::null())
+        .spawn_owned()
+        .expect("spawn managed session");
+
+    let worker_env = plain.checkout.join("worker-env");
+    let probe_env = plain.checkout.join("probe-env");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !(plain.api_pid.exists() && plain.worker_pid.exists()) {
+        assert!(
+            Instant::now() < deadline,
+            "the host processes never started: {}",
+            report()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let probe = fs::read_to_string(&probe_env).expect("probe environment");
+    assert!(
+        probe.contains("DATABASE_URL=postgres://host-process-value"),
+        "the nested task did not resolve its secret: {}",
+        report()
+    );
+    let worker = fs::read_to_string(&worker_env).expect("worker environment");
+    assert!(
+        !worker.contains("postgres://host-process-value"),
+        "a user host process received the secret"
+    );
+    for seen in [&probe, &worker, &report()] {
+        assert!(!seen.contains(PASSPHRASE), "the passphrase leaked: {seen}");
+    }
+    for environment in [&probe, &worker] {
+        for key in ["EFFIGY_SECRET_PASSPHRASE", "EFFIGY_INTERNAL_SECRET_GRANT"] {
+            assert!(!environment.contains(key), "`{key}` reached a workload");
+        }
+    }
+
+    let stop = run_fixture_cli(
+        "host process passphrase dev stop",
+        &mut plain.command(&cleanup, &["dev", "stop"]),
+    );
+    assert_success(stop);
+    let status = dev.wait_with_output().expect("wait for the session client");
+    assert!(status.status.success(), "session exit: {}", report());
+    for pid_file in [&plain.api_pid, &plain.worker_pid] {
+        assert_host_process_stopped(pid_file, &report);
+    }
+    cleanup.checkouts.clear();
+    stop_private_gateway(
+        &mut gateway_cleanup,
+        &effects,
+        &foreign_ca,
+        &private_gateway,
+        "host process passphrase",
     );
 }
 

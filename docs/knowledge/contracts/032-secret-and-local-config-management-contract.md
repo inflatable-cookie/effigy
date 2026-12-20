@@ -286,7 +286,8 @@ Injection rules:
 - the session's access reaches **Effigy's own child processes only**, and only
   through a one-shot inherited descriptor the child reads once at startup and
   closes (052 K12, 052 §5.7). Named children: the run's supervisor, the managed
-  environment `up`, and a nested Effigy step Effigy itself launches. It never
+  environment `up`, a nested Effigy step Effigy itself launches, and a host
+  process whose `run` is one Effigy command (below). It never
   reaches a command line, a rendered shell string, a spawn environment a
   workload inherits, or any later child of a workload; a process listing shows
   neither argv nor an environment value for it (effigy#338)
@@ -304,9 +305,16 @@ Injection rules:
   again; and `EFFIGY_INTERNAL_EXTERNAL_TASK_SOURCE_ISOLATION`, which makes a
   nested Effigy under an isolated external task source resolve no consumer
   secrets (effigy#341). A nested `effigy` started from user code (a shell tab, a
-  manifest `run` command, a seeded workspace task) is therefore a top-level
+  task's `run` command, a seeded workspace task) is therefore a top-level
   invocation: the local-dev key's own rules apply, or it asks once on its own
   terminal. It does not inherit the session's access
+- one manifest command is Effigy's own child: a host process whose `run` is a
+  single `effigy ...` or `exec effigy ...` command, with no quoting, expansion,
+  assignment, redirection or chaining (Q-007, effigy#1414). Effigy launches it
+  by argv with the running binary, never through a shell or a `PATH` lookup,
+  and hands its supervisor and then that child the passphrase by descriptor,
+  never the local-dev marker. Any other `run` gets nothing, and what that child
+  starts gets nothing
 - a command that runs inside a container never carries session access either:
   a container command string is not a descriptor handoff, so an Effigy process
   there resolves its own access

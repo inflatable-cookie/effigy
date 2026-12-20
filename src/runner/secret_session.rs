@@ -436,7 +436,10 @@ fn cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 /// This process's grant for one Effigy child, or `None` when it holds no
 /// session access. Used by every place Effigy starts its own child process.
 pub(in crate::runner) fn take_child_grant() -> Option<ChildGrant> {
-    let grant = Grant::current()?;
+    write_grant(Grant::current()?)
+}
+
+fn write_grant(grant: Grant) -> Option<ChildGrant> {
     let (reader, writer) = cloexec_pipe().ok()?;
     {
         let mut writer = std::fs::File::from(writer);
@@ -446,6 +449,16 @@ pub(in crate::runner) fn take_child_grant() -> Option<ChildGrant> {
     // The write end closes here: a child that reads a partial frame sees EOF
     // rather than waiting on a descriptor this process still holds.
     Some(ChildGrant { reader })
+}
+
+/// The passphrase alone, for a child that must not receive the local-dev
+/// marker: a host process's own `effigy` command is another task's session, and
+/// the local-dev key never reaches one (contract 032).
+pub(in crate::runner) fn take_passphrase_grant() -> Option<ChildGrant> {
+    write_grant(Grant {
+        passphrase: Some(session_passphrase()?),
+        local_dev: false,
+    })
 }
 
 /// Hand a grant to a plain `Command` child. The descriptor stays open until
