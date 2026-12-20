@@ -687,3 +687,36 @@ fn background_hosts_are_not_launch_barriers() {
         })
     );
 }
+
+/// A wait keeps its identity while its clock runs: elapsed time and a delay's
+/// countdown are not part of it, but its target, phase and attribution are.
+#[test]
+fn a_wait_keeps_its_identity_while_its_clock_runs() {
+    let probe = |probe: &str, elapsed_ms: u64| EntryState {
+        entry: "api".to_owned(),
+        phase: EntryPhase::Starting,
+        waiting_on: Some(WaitOn::Probe {
+            probe: probe.to_owned(),
+        }),
+        not_started_because: None,
+        detail: None,
+        elapsed_ms,
+    };
+    assert!(probe("GET / -> 200", 1_000).means_the_same_wait(&probe("GET / -> 200", 9_000)));
+    assert!(!probe("GET / -> 200", 1_000).means_the_same_wait(&probe("GET /x -> 200", 1_000)));
+
+    let delay = |remaining_ms: u64| EntryState {
+        entry: "api".to_owned(),
+        phase: EntryPhase::Waiting,
+        waiting_on: Some(WaitOn::Delay { remaining_ms }),
+        not_started_because: None,
+        detail: None,
+        elapsed_ms: 0,
+    };
+    assert!(delay(3_000).means_the_same_wait(&delay(1_000)));
+    let entry = |name: &str| EntryState {
+        entry: name.to_owned(),
+        ..delay(1_000)
+    };
+    assert!(!delay(1_000).means_the_same_wait(&entry("front")));
+}

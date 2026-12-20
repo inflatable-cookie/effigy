@@ -286,6 +286,24 @@ impl EntryState {
             && self.detail == other.detail
     }
 
+    /// Whether two reads name the same wait, for a front end that announces
+    /// each wait once. Elapsed time is excluded, and so is a delay's remaining
+    /// time: both tick on their own while the wait itself is unchanged. The
+    /// phase, what it waits on, and any failure attribution are compared.
+    pub fn means_the_same_wait(&self, other: &Self) -> bool {
+        fn fixed(wait: &Option<WaitOn>) -> Option<WaitOn> {
+            match wait {
+                Some(WaitOn::Delay { .. }) => Some(WaitOn::Delay { remaining_ms: 0 }),
+                other => other.clone(),
+            }
+        }
+        self.entry == other.entry
+            && self.phase == other.phase
+            && fixed(&self.waiting_on) == fixed(&other.waiting_on)
+            && self.not_started_because == other.not_started_because
+            && self.detail == other.detail
+    }
+
     /// The line a headless/text front end prints for this state, when it is a
     /// wait. `None` once the entry has started, or while it waits for nothing
     /// it can name yet, so a settled or empty wait never repeats.
