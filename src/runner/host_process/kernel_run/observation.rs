@@ -371,6 +371,20 @@ fn bind_lifecycle(
     Some(state)
 }
 
+/// The newest run of `resource`, closed or not.
+pub(super) fn latest_run_summary(
+    repo_root: &Path,
+    resource: &ResourceId,
+) -> Result<Option<RunSummary>, RunnerError> {
+    let Some((_, reader)) = observed_journal(observe_root(repo_root))? else {
+        return Ok(None);
+    };
+    Ok(
+        observed_value(history(&reader, resource, 1), "host run history")?
+            .and_then(|rows| rows.into_iter().next()),
+    )
+}
+
 /// The newest run of `resource` that has not closed.
 pub(super) fn latest_open_run(
     repo_root: &Path,

@@ -219,6 +219,111 @@ pub(in crate::runner::host_process) fn restart_selection(
 /// How long an Effigy-owned process may take to report its launch.
 const PLAIN_LAUNCH_BOUND: Duration = Duration::from_secs(30);
 
+/// Poll interval while a stopping predecessor drains its gate.
+const STOPPING_GATE_POLL: Duration = Duration::from_millis(50);
+
+/// Cap on waiting for a stopping predecessor to release its gate.
+const STOPPING_GATE_WAIT_CAP: Duration = Duration::from_secs(120);
+
+/// How long admission may wait for a predecessor that is already closing to
+/// release its gate: the process's declared shutdown grace plus the kernel's
+/// stop margin, capped (effigy#1404).
+fn stopping_gate_wait_bound(grace_secs: u64) -> Duration {
+    (Duration::from_secs(grace_secs.max(1)) + effigy_kernel::custody::STOP_MARGIN)
+        .min(STOPPING_GATE_WAIT_CAP)
+}
+
+/// Only a predecessor already closing may be waited on. A live holder
+/// (`Admitted`/`Starting`/`Active`) is refused at once, never waited on.
+fn holder_phase_allows_wait(phase: Phase) -> bool {
+    matches!(phase, Phase::Stopping | Phase::Closed)
+}
+
+/// Whether the gate's current holder is a predecessor that is already
+/// closing, verified through the kernel run store: the holder's own run when
+/// the gate names one, otherwise the resource's newest run. A newest run
+/// already `Closed` with the flock still held is the drain window after
+/// closure (effigy#567); no journal run at all is no evidence, so a held
+/// gate then is not waited on (effigy#1404).
+fn holder_is_stopping_or_finished(
+    repo_root: &Path,
+    resource: &ResourceId,
+    holder: &Observed<effigy_kernel::gate::HolderDiag>,
+) -> bool {
+    let holder_run = holder
+        .verified()
+        .and_then(|diag| diag.run.as_deref())
+        .and_then(|run| run.parse::<RunId>().ok());
+    if let Some(run) = holder_run {
+        return run_summary_of(repo_root, run)
+            .ok()
+            .flatten()
+            .is_some_and(|row| holder_phase_allows_wait(row.phase));
+    }
+    match latest_run_summary(repo_root, resource) {
+        Ok(Some(row)) => holder_phase_allows_wait(row.phase),
+        _ => false,
+    }
+}
+
+/// Whether an admission failure is the gate refusing this run.
+fn is_gate_refusal(error: &RunError) -> bool {
+    matches!(
+        error,
+        RunError::Gate(
+            effigy_kernel::gate::GateError::Busy { .. }
+                | effigy_kernel::gate::GateError::TimedOut { .. }
+        )
+    ) || (error.category() == effigy_kernel::human::Category::Refused
+        && error.to_string().contains("the gate was refused"))
+}
+
+/// What waiting on a stopping predecessor found.
+pub(in crate::runner::host_process) enum StoppingGateWait {
+    /// A stopping holder was observed and its gate then freed: retry.
+    FreedAfterWait,
+    /// The gate was already free at the first probe (the holder released
+    /// between the refusal and the probe): retry once.
+    FreedImmediately,
+    /// A live holder, no journal evidence, an unverifiable observation or
+    /// an expired bound: the original refusal stands.
+    Refused,
+}
+
+/// Waits, bounded by `bound`, for a stopping predecessor to finish closing
+/// and release its gate (effigy#1404).
+pub(in crate::runner::host_process) fn wait_for_stopping_predecessor_gate(
+    repo_root: &Path,
+    root: &effigy_kernel::root::StateRoot,
+    resource: &ResourceId,
+    bound: Duration,
+) -> StoppingGateWait {
+    let deadline = Instant::now() + bound;
+    let mut waited = false;
+    loop {
+        match Gate::probe(&observe(), root, resource) {
+            Observed::Verified(GateState::Free, _) | Observed::Absent(_) => {
+                return if waited {
+                    StoppingGateWait::FreedAfterWait
+                } else {
+                    StoppingGateWait::FreedImmediately
+                };
+            }
+            Observed::Verified(GateState::Held(holder), _) => {
+                if !holder_is_stopping_or_finished(repo_root, resource, &holder) {
+                    return StoppingGateWait::Refused;
+                }
+                waited = true;
+            }
+            _ => return StoppingGateWait::Refused,
+        }
+        if Instant::now() >= deadline {
+            return StoppingGateWait::Refused;
+        }
+        std::thread::sleep(STOPPING_GATE_POLL);
+    }
+}
+
 /// Starts (or replaces) the one plain, Effigy-owned process `policy` declares
 /// and detaches once its workload runs. It has no listener, dependency or
 /// activation wait of its own, so it publishes nothing beside the
@@ -625,6 +730,7 @@ impl host::HostActivation for KernelActivation<'_> {
         // is never blocked by a later readiness wait (effigy#390).
         let launch_cwd = spec.cwd.clone();
         let process_name = process.name.clone();
+        let grace_secs = process.shutdown_grace_secs;
         let cx = self.cx;
         let executable = self.executable;
         let state_root = self.state_root;
@@ -638,23 +744,62 @@ impl host::HostActivation for KernelActivation<'_> {
                     "host process `{process_name}` cannot create its temp directory ({error})"
                 ))
             })?;
-            effigy_kernel::supervise::start_engine_at(
+            let mut attempt = effigy_kernel::supervise::start_engine_at(
                 cx,
                 state_root,
                 effigy_kernel::supervise::EngineLaunch {
-                    payload,
-                    cwd: launch_cwd,
-                    env: environment,
+                    payload: payload.clone(),
+                    cwd: launch_cwd.clone(),
+                    env: environment.clone(),
                     handoff: None,
                 },
                 executable,
                 effigy_kernel::supervise::ClientMode::Owning,
-            )
-            .map_err(|error| {
-                RunnerError::task_invocation(format!(
-                    "host process `{process_name}` did not start its kernel run: {error}"
-                ))
-            })
+            );
+            let mut free_retry_used = false;
+            loop {
+                match attempt {
+                    Ok(client) => break Ok(client),
+                    Err(error) => {
+                        // A predecessor that is already stopping (or draining
+                        // its gate after closing) releases the gate seconds
+                        // later: wait boundedly for it, verified through the
+                        // journal, then retry admission. A live holder is
+                        // refused at once with this same error (effigy#1404).
+                        let retry = is_gate_refusal(&error)
+                            && match wait_for_stopping_predecessor_gate(
+                                repo_root,
+                                state_root,
+                                &resource,
+                                stopping_gate_wait_bound(grace_secs),
+                            ) {
+                                StoppingGateWait::FreedAfterWait => true,
+                                StoppingGateWait::FreedImmediately if !free_retry_used => {
+                                    free_retry_used = true;
+                                    true
+                                }
+                                _ => false,
+                            };
+                        if !retry {
+                            break Err(RunnerError::task_invocation(format!(
+                                "host process `{process_name}` did not start its kernel run: {error}"
+                            )));
+                        }
+                        attempt = effigy_kernel::supervise::start_engine_at(
+                            cx,
+                            state_root,
+                            effigy_kernel::supervise::EngineLaunch {
+                                payload: payload.clone(),
+                                cwd: launch_cwd.clone(),
+                                env: environment.clone(),
+                                handoff: None,
+                            },
+                            executable,
+                            effigy_kernel::supervise::ClientMode::Owning,
+                        );
+                    }
+                }
+            }
         };
         let mut client = match self.gate {
             ReplaceGate::Unheld => replace()?,
@@ -1059,4 +1204,49 @@ fn start_host_processes_inner(
     // releases the owning pipes after a successful detach; a dropped client is
     // the kernel's owner-loss stop.
     Ok(kernel.result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopping_gate_wait_bound_is_grace_plus_stop_margin_capped() {
+        assert_eq!(
+            stopping_gate_wait_bound(1),
+            Duration::from_secs(1) + effigy_kernel::custody::STOP_MARGIN
+        );
+        assert_eq!(
+            stopping_gate_wait_bound(0),
+            Duration::from_secs(1) + effigy_kernel::custody::STOP_MARGIN
+        );
+        assert_eq!(stopping_gate_wait_bound(3600), STOPPING_GATE_WAIT_CAP);
+    }
+
+    #[test]
+    fn only_a_gate_refusal_enters_the_stopping_wait() {
+        use effigy_kernel::human::Category;
+
+        assert!(is_gate_refusal(&RunError::reported(
+            Category::Refused,
+            "the gate was refused: `HostProcess:[]` is held by pid 1 of run 2; nothing ran"
+        )));
+        assert!(!is_gate_refusal(&RunError::reported(
+            Category::Refused,
+            "some other rule said no"
+        )));
+        assert!(!is_gate_refusal(&RunError::unavailable(
+            "the gate was still held after 5s"
+        )));
+        assert!(!is_gate_refusal(&RunError::refused("a rule")));
+    }
+
+    #[test]
+    fn only_a_closing_holder_may_be_waited_on() {
+        assert!(holder_phase_allows_wait(Phase::Stopping));
+        assert!(holder_phase_allows_wait(Phase::Closed));
+        assert!(!holder_phase_allows_wait(Phase::Admitted));
+        assert!(!holder_phase_allows_wait(Phase::Starting));
+        assert!(!holder_phase_allows_wait(Phase::Active));
+    }
 }

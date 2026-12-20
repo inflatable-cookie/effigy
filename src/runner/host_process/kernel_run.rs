@@ -58,6 +58,8 @@ pub(super) use activation::{
 pub(in crate::runner) use activation::{
     restart_host_processes_for_container, start_host_processes_in_activation,
 };
+#[cfg(test)]
+pub(super) use activation::{wait_for_stopping_predecessor_gate, StoppingGateWait};
 use endpoints::*;
 #[cfg(test)]
 pub(super) use observation::pane_listener;
