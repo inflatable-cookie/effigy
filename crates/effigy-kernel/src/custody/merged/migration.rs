@@ -25,7 +25,7 @@ fn refused(reason: &str) -> io::Error {
 fn io(error: impl std::fmt::Display) -> io::Error {
     std::io::Error::other(error.to_string())
 }
-fn names(path: &Path) -> io::Result<(DirFd, FileName, FileName, FileName)> {
+pub(super) fn names(path: &Path) -> io::Result<(DirFd, FileName, FileName, FileName)> {
     let parent = path.parent().ok_or_else(|| refused("log parent missing"))?;
     let name = FileName::new(
         path.file_name()
@@ -33,17 +33,22 @@ fn names(path: &Path) -> io::Result<(DirFd, FileName, FileName, FileName)> {
             .ok_or_else(|| refused("invalid log name"))?,
     )
     .map_err(io)?;
+    let (stage, ready) = (hidden(&name, "stage")?, hidden(&name, "ready")?);
+    Ok((
+        DirFd::walk(parent, Trust::Operator).map_err(io)?,
+        name,
+        stage,
+        ready,
+    ))
+}
+/// A private record this writer keeps beside the public log.
+pub(super) fn hidden(name: &FileName, record: &str) -> io::Result<FileName> {
     let hash = crate::id::Digest::of(name.as_str().as_bytes())
         .0
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    Ok((
-        DirFd::walk(parent, Trust::Operator).map_err(io)?,
-        name,
-        FileName::new(&format!(".{hash}.host-log-stage")).map_err(io)?,
-        FileName::new(&format!(".{hash}.host-log-ready")).map_err(io)?,
-    ))
+    FileName::new(&format!(".{hash}.host-log-{record}")).map_err(io)
 }
 fn record<T: serde::de::DeserializeOwned>(dir: &DirFd, name: &FileName) -> io::Result<Option<T>> {
     Ok(record_identity(dir, name)?.map(|(value, _)| value))

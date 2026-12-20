@@ -3,7 +3,7 @@ use crate::core::{LogEntry, LogEntryKind};
 use super::super::state::SessionState;
 use super::snapshot::ActiveSnapshot;
 use crate::multiprocess::render::panes::output::output_lines;
-use crate::terminal_text::{vt_screen_row_line, VtVisualLayout};
+use crate::terminal_text::{highlight_plain_line, vt_screen_row_line, VtVisualLayout};
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -428,6 +428,14 @@ fn build_plain_scroll_view(
             window: clamped..visible_end,
         },
     );
+    // Highlighting changes no widths, so only the lines on screen pay for it.
+    // A shell draws its own interactive screen.
+    if snapshot.name != "shell" {
+        window.lines = std::mem::take(&mut window.lines)
+            .into_iter()
+            .map(highlight_plain_line)
+            .collect();
+    }
     let render_scroll_offset = window
         .first_line_start
         .map(|line_start| clamped.saturating_sub(line_start))

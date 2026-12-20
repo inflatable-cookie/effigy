@@ -16,6 +16,46 @@ fn non_vt_view_clamps_scroll_offset() {
     assert!(!view.is_follow);
 }
 
+/// The path a managed tab takes: typed writer output in, rendered lines out.
+#[test]
+fn producer_colour_wins_and_only_plain_lines_are_highlighted() {
+    use effigy_core::terminal_text::{StyledChunk, StyledSpan};
+    use ratatui::style::{Color, Style};
+    let span = |text: &str, style| StyledSpan {
+        text: text.into(),
+        style,
+    };
+    let magenta = Style::default().fg(Color::Magenta);
+    for (process, highlighted) in [("api", true), ("shell", false)] {
+        let mut state =
+            crate::multiprocess::state::SessionState::new(vec![process.to_owned()], 40, 120, 500);
+        crate::terminal_text::ingest_styled_chunk(
+            state.logs.get_mut(process).unwrap(),
+            StyledChunk {
+                offset: 0,
+                spans: vec![
+                    span("vite", magenta),
+                    span(" ERROR styled\nERROR plain\n", Style::default()),
+                ],
+            },
+        );
+        let view = build_active_view_model(&mut state, 10, 80, false);
+        let lines = view.active_output_lines.unwrap();
+        let [.., styled, plain] = lines.as_slice() else {
+            panic!("two log lines");
+        };
+        assert_eq!(styled.spans[0].style, magenta);
+        assert_eq!(styled.spans[1].content, " ERROR styled");
+        assert_eq!(styled.spans[1].style, Style::default());
+        let expected = if highlighted {
+            Style::default().fg(Color::Red)
+        } else {
+            Style::default()
+        };
+        assert_eq!(plain.spans[0].style, expected, "{process}");
+    }
+}
+
 #[test]
 fn non_vt_follow_mode_tracks_end() {
     let mut state = state_with_logs(12);

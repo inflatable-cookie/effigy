@@ -1456,6 +1456,16 @@ def follow_log(repo: Path, container: str, process: str, out=sys.stdout, sleep=t
             legacy,
             "the operator's moved-aside file stays exactly as written"
         );
+        // The producer's colour crosses from its supervisor beside that text.
+        let (styled, spans) =
+            effigy_kernel::custody::MergedLog::read_styled(&path, None, 0, 64 * 1024).unwrap();
+        assert_eq!(styled.bytes, read.bytes);
+        let coloured: Vec<_> = spans
+            .iter()
+            .filter(|span| span.style != effigy_core::terminal_text::Style::default())
+            .map(|span| span.text.as_str())
+            .collect();
+        assert_eq!(coloured, ["ready"]);
         let script = r#"
 import io,json,sys
 from pathlib import Path
