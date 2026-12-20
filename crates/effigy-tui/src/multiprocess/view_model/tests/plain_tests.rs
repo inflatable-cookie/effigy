@@ -84,3 +84,40 @@ fn plain_follow_counts_wrapping_and_runtime_meta_and_keeps_up_one_line_from_bott
     assert!(view.render_scroll_offset < view.max_offset);
     assert_eq!(state.scroll_offset_for("api"), view.max_offset);
 }
+
+/// The pinned wait banner takes one row of the output window, so bottom-follow
+/// and the scroll ceiling stay exact beneath it, and the row returns once the
+/// wait clears (effigy#1407).
+#[test]
+fn a_pinned_wait_banner_takes_one_row_from_the_scroll_window() {
+    use crate::waits::{EntryPhase, EntryState, WaitOn};
+
+    let mut state = state_with_logs(20);
+    state.output_seen.insert("api".to_owned(), true);
+    state.follow_mode.insert("api".to_owned(), true);
+    let without = build_active_view_model(&mut state, 5, 80, false);
+    assert_eq!(without.max_offset, 16);
+
+    state.entry_waits.insert(
+        "api".to_owned(),
+        EntryState {
+            entry: "api".to_owned(),
+            phase: EntryPhase::Starting,
+            waiting_on: Some(WaitOn::Probe {
+                probe: "GET / -> 200".to_owned(),
+            }),
+            not_started_because: None,
+            detail: None,
+            elapsed_ms: 4_000,
+        },
+    );
+    let with_banner = build_active_view_model(&mut state, 5, 80, false);
+    assert_eq!(with_banner.max_offset, 17);
+    assert_eq!(with_banner.scroll_offset, 17);
+    assert_eq!(state.scroll_offset_for("api"), 17);
+    assert_eq!(with_banner.scrollbar_total, 18);
+
+    state.entry_waits.remove("api");
+    let cleared = build_active_view_model(&mut state, 5, 80, false);
+    assert_eq!(cleared.max_offset, 16);
+}

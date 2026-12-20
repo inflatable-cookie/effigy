@@ -207,10 +207,122 @@ struct TextFollower {
     /// The environment's host processes: `[name] [host] status` and
     /// `[name] line`, from the logs their own supervisors write.
     hosts: Vec<HostFollower>,
-    /// The last wait line printed for each entry, so a live wait is printed
-    /// when it advances and a settled one prints once (effigy#458).
-    waits: std::collections::BTreeMap<String, String>,
+    /// The wait last printed for each entry. A wait prints when it begins or
+    /// changes, not when its elapsed time ticks, and a settled entry prints
+    /// nothing (effigy#458, effigy#1407).
+    waits: std::collections::BTreeMap<String, EntryState>,
     wait_ledger: crate::runner::managed_wait::WaitLedger,
+}
+
+/// The headless wait lines for one read of the run's wait ledger. An entry's
+/// wait prints when it begins or changes; a refresh of the same wait, whose
+/// elapsed time has advanced, prints nothing. An entry that stops waiting is
+/// forgotten, so a later wait prints again (effigy#1407).
+fn wait_lines(
+    printed: &mut std::collections::BTreeMap<String, EntryState>,
+    states: impl IntoIterator<Item = EntryState>,
+) -> String {
+    let mut lines = String::new();
+    for state in states {
+        let Some(line) = state.headless_line() else {
+            printed.remove(&state.entry);
+            continue;
+        };
+        if printed
+            .get(&state.entry)
+            .is_some_and(|before| before.means_the_same_wait(&state))
+        {
+            continue;
+        }
+        lines.push_str(&line);
+        lines.push('\n');
+        printed.insert(state.entry.clone(), state);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod wait_line_tests {
+    use super::wait_lines;
+    use effigy_core::managed_waits::{EntryPhase, EntryState, WaitOn};
+    use std::collections::BTreeMap;
+
+    fn probing(probe: &str, elapsed_ms: u64) -> EntryState {
+        EntryState {
+            entry: "api".to_owned(),
+            phase: EntryPhase::Starting,
+            waiting_on: Some(WaitOn::Probe {
+                probe: probe.to_owned(),
+            }),
+            not_started_because: None,
+            detail: None,
+            elapsed_ms,
+        }
+    }
+
+    /// A probe refreshed every second prints its wait once, however far its
+    /// elapsed time has advanced. A new target prints again.
+    #[test]
+    fn a_refreshed_probe_prints_once_per_target() {
+        let mut printed = BTreeMap::new();
+        assert_eq!(
+            wait_lines(&mut printed, [probing("GET / -> 200", 12_000)]),
+            "[managed] api: waiting for GET / -> 200 (12s)\n"
+        );
+        for elapsed_ms in [13_000, 14_000, 15_000] {
+            assert_eq!(
+                wait_lines(&mut printed, [probing("GET / -> 200", elapsed_ms)]),
+                "",
+                "the same probe at {elapsed_ms}ms prints nothing"
+            );
+        }
+        assert_eq!(
+            wait_lines(&mut printed, [probing("GET /health/live -> 200", 15_000)]),
+            "[managed] api: waiting for GET /health/live -> 200 (15s)\n"
+        );
+    }
+
+    /// A delay counts down while it holds the entry; the countdown is one
+    /// wait.
+    #[test]
+    fn a_counting_down_delay_prints_once() {
+        let delay = |remaining_ms: u64, elapsed_ms: u64| EntryState {
+            entry: "api".to_owned(),
+            phase: EntryPhase::Waiting,
+            waiting_on: Some(WaitOn::Delay { remaining_ms }),
+            not_started_because: None,
+            detail: None,
+            elapsed_ms,
+        };
+        let mut printed = BTreeMap::new();
+        assert_eq!(
+            wait_lines(&mut printed, [delay(3_000, 0)]),
+            "[managed] api: scheduled delay: 3s remaining\n"
+        );
+        assert_eq!(wait_lines(&mut printed, [delay(2_000, 1_000)]), "");
+    }
+
+    /// A settled entry prints nothing and is forgotten, so a later wait for it
+    /// prints again.
+    #[test]
+    fn a_settled_entry_is_forgotten_and_a_new_wait_prints_again() {
+        let ready = EntryState {
+            phase: EntryPhase::Ready,
+            waiting_on: None,
+            ..probing("GET / -> 200", 0)
+        };
+        let mut printed = BTreeMap::new();
+        assert_eq!(
+            wait_lines(&mut printed, [probing("GET / -> 200", 1_000)]),
+            "[managed] api: waiting for GET / -> 200 (1s)\n"
+        );
+        assert_eq!(wait_lines(&mut printed, [ready]), "");
+        assert!(printed.is_empty());
+        assert_eq!(
+            wait_lines(&mut printed, [probing("GET / -> 200", 2_000)]),
+            "[managed] api: waiting for GET / -> 200 (2s)\n"
+        );
+    }
 }
 
 struct FollowedWorkload {
@@ -298,19 +410,7 @@ impl TextFollower {
     /// Prints the entries whose own wait changed: the same line the TUI tab
     /// shows, so the text and interactive planes never disagree.
     fn relay_waits(&mut self, states: impl IntoIterator<Item = EntryState>) {
-        let mut lines = String::new();
-        for state in states {
-            let Some(line) = state.headless_line() else {
-                self.waits.remove(&state.entry);
-                continue;
-            };
-            if self.waits.get(&state.entry) == Some(&line) {
-                continue;
-            }
-            self.waits.insert(state.entry.clone(), line.clone());
-            lines.push_str(&line);
-            lines.push('\n');
-        }
+        let lines = wait_lines(&mut self.waits, states);
         write_stream(self.text_stream, &lines);
     }
 

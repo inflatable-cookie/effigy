@@ -9,6 +9,7 @@ mod snapshot;
 #[cfg(test)]
 mod tests;
 
+use crate::multiprocess::render::panes::pinned_wait;
 use scroll::build_scroll_view;
 use snapshot::active_snapshot;
 
@@ -41,10 +42,21 @@ pub fn build_active_view_model(
         .map(|started| now.saturating_duration_since(started))
         .unwrap_or_default();
     let active_restart_count = snapshot.restart_count;
+    // The pinned wait banner takes the top row the renderer draws, so the
+    // scroll math sees one row fewer (effigy#1407).
+    let banner_rows = usize::from(
+        pinned_wait(
+            snapshot.output_seen,
+            &state.exit_states,
+            &snapshot.name,
+            state.entry_waits.get(&snapshot.name),
+        )
+        .is_some(),
+    );
     let scroll = build_scroll_view(
         state,
         &snapshot,
-        output_height,
+        output_height.saturating_sub(banner_rows),
         output_width,
         vt_emulator_enabled,
         active_elapsed,

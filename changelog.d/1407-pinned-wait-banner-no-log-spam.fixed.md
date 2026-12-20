@@ -1,0 +1,1 @@
+Managed TUI tabs no longer write a `[effigy] waiting for …` line into a process's build log every second while it waits for a readiness probe. A starting process that is already printing output now keeps its live wait on a pinned top row, and the output scrolls beneath it. Headless runs print each wait once when it begins or changes, not on every tick.
