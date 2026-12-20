@@ -868,6 +868,130 @@ mod tests {
         panic!("could not journal phase {phase} for run {run}");
     }
 
+    /// Rewrites the diagnostic body of the one gate flock this test process
+    /// holds so the probe names `run` as its holder, as a supervisor's own
+    /// admission body would.
+    fn rewrite_gate_holder_run(root: &effigy_kernel::root::StateRoot, run: &str) {
+        let mut stack = vec![root.path().join("gates")];
+        let mut candidates = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).expect("gates directory") {
+                let path = entry.expect("gate entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|ext| ext != "gate") {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(body) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if body.get("pid").and_then(|pid| pid.as_u64())
+                    == Some(u64::from(std::process::id()))
+                    && body.get("run").is_none_or(|value| value.is_null())
+                {
+                    candidates.push(path);
+                }
+            }
+        }
+        assert_eq!(
+            candidates.len(),
+            1,
+            "exactly one gate body is held by this test: {candidates:?}"
+        );
+        let body = serde_json::json!({"v": 1, "run": run, "pid": std::process::id()});
+        fs::write(&candidates[0], body.to_string()).expect("rewrite gate holder body");
+    }
+
+    /// Stages the gate-refusal shape both activation gate tests need: `app`
+    /// has closed (so the replace step's own stop returns at once) while
+    /// this test holds `app`'s gate flock naming `other`'s run as holder.
+    /// `other`'s journal phase is `Stopping` when `holder_stopping`, else
+    /// its live `Active`. Returns both policies, the two run ids and the
+    /// held gate guard.
+    #[allow(clippy::type_complexity)]
+    fn stage_gate_holder(
+        fixture: &Fixture,
+        holder_stopping: bool,
+    ) -> (
+        EffectiveContainerPolicy,
+        EffectiveContainerPolicy,
+        String,
+        String,
+        effigy_kernel::gate::GateGuard,
+    ) {
+        use effigy_kernel::ctx::{CancelToken, Deadline, EffectClass, OperationContext, Placement};
+        use effigy_kernel::gate::{Gate, Wait};
+
+        let sleep_in = |name: &str| {
+            let mut process = host_process(name, "exec /bin/sleep 120", HostProcessRestart::Never);
+            process.background = true;
+            process
+        };
+        let full = policy(&fixture.checkout, vec![sleep_in("app"), sleep_in("other")]);
+        let app_only = policy(&fixture.checkout, vec![sleep_in("app")]);
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &full, None)
+            .expect("both host processes start");
+        let status = super::kernel_run::host_process_status(&fixture.checkout, &full);
+        let run_of = |name: &str| {
+            status
+                .iter()
+                .find(|row| row.name == name)
+                .and_then(|row| row.run.clone())
+                .expect("recorded run")
+        };
+        let (app_run, other_run) = (run_of("app"), run_of("other"));
+        if holder_stopping {
+            set_run_phase(&fixture.checkout, &other_run, "stopping");
+        }
+        let app_resource =
+            super::kernel_run::host_process_resource(&full, "app").expect("app resource");
+        let stopped = super::kernel_run::stop_resource_run(
+            &fixture.checkout,
+            &full,
+            &app_resource,
+            "app",
+            "test",
+        )
+        .expect("app stop runs")
+        .expect("app had a run to stop");
+        assert!(
+            stopped.state != super::kernel_run::HostStopState::Failed,
+            "app predecessor stop: {stopped:?}"
+        );
+        let context = OperationContext::new(
+            Deadline::Open(effigy_kernel::ctx::OpenReason::DevServer),
+            CancelToken::default(),
+            effigy_kernel::ctx::Limits {
+                capture_tail: 64 * 1024,
+                log_rotate: 1 << 20,
+                log_keep: 3,
+                line_max: 64 * 1024,
+                queue_bytes: 1 << 20,
+                probe_concurrency: 1,
+            },
+            EffectClass::Mutate,
+            Placement::Host,
+        )
+        .effects()
+        .expect("mutate context");
+        let root = crate::runner::task_engine::checkout_effects_root(&fixture.checkout)
+            .expect("journal root");
+        let guard = Gate::acquire(
+            &context,
+            root,
+            std::slice::from_ref(&app_resource),
+            Wait::FailFast,
+        )
+        .expect("hold the app gate");
+        rewrite_gate_holder_run(root, &other_run);
+        (full, app_only, app_run, other_run, guard)
+    }
+
     fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !ready() {
@@ -1061,55 +1185,80 @@ mod tests {
         );
     }
 
-    /// A predecessor already in `Phase::Stopping` releases its gate seconds
-    /// later: a restart during that drain waits boundedly for the release
-    /// instead of being refused at once (effigy#1404). The child ignores
-    /// SIGTERM, so the stopping drain lasts its declared grace.
+    /// A predecessor already in `Phase::Stopping` releasing its gate within
+    /// the bound lets activation proceed. The refusal is staged past the
+    /// replace step's own stop (the predecessor has closed there), with the
+    /// journal showing the gate's holder `Stopping`, so only the new wait
+    /// in activation can carry the restart through: with that wait disabled
+    /// this activation is refused at once instead (effigy#1404).
     #[test]
     fn activation_waits_for_a_stopping_predecessor_gate() {
         let fixture = fixture();
-        let stopping_policy = |checkout: &Path| {
-            let mut app = host_process(
-                "app",
-                "trap '' TERM; exec /bin/sleep 120",
-                HostProcessRestart::Never,
-            );
-            app.background = true;
-            app.shutdown_grace_secs = 2;
-            policy(checkout, vec![app])
-        };
-        let policy = stopping_policy(&fixture.checkout);
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
-            .expect("host process starts");
-        let first = super::kernel_run::host_process_status(&fixture.checkout, &policy)[0]
-            .run
-            .clone();
-        set_run_phase(
-            &fixture.checkout,
-            first.as_deref().expect("recorded predecessor run"),
-            "stopping",
-        );
-        let stop_checkout = fixture.checkout.clone();
-        let stop_policy = stopping_policy(&fixture.checkout);
-        let stopper = thread::spawn(move || {
-            super::kernel_run::stop_host_processes_for_container(&stop_checkout, &stop_policy)
+        let (full, app_only, app_run, other_run, guard) = stage_gate_holder(&fixture, true);
+        let checkout = fixture.checkout.clone();
+        let (sent, done) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result =
+                super::kernel_run::start_host_processes_for_container(&checkout, &app_only, None);
+            let _ = sent.send(result.map(|_| ()).map_err(|error| error.to_string()));
         });
-        wait_until("the predecessor to reach Phase::Stopping", || {
-            super::kernel_run::host_process_status(&fixture.checkout, &policy)
-                .first()
-                .is_some_and(|status| status.phase == Some(effigy_kernel::run::Phase::Stopping))
-        });
-        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
-            .expect("activation proceeds once the stopping predecessor releases its gate");
-        let status = super::kernel_run::host_process_status(&fixture.checkout, &policy);
-        assert_eq!(status[0].state.as_str(), "running", "{status:?}");
-        assert_ne!(
-            status[0].run, first,
-            "a successor generation runs: {status:?}"
+        thread::sleep(Duration::from_secs(3));
+        assert!(
+            matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+            "activation is still waiting on the stopping predecessor's gate"
         );
-        let _ = stopper.join();
-        let report =
-            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
+        drop(guard);
+        let result = done
+            .recv_timeout(Duration::from_secs(30))
+            .expect("activation finished after the gate released");
+        result.expect("activation proceeds once the stopping predecessor releases its gate");
+        let status = super::kernel_run::host_process_status(&fixture.checkout, &full);
+        let app = status
+            .iter()
+            .find(|row| row.name == "app")
+            .expect("app status");
+        assert_eq!(app.state.as_str(), "running", "{status:?}");
+        assert_ne!(app.run.as_deref(), Some(app_run.as_str()), "{status:?}");
+        // Restore the holder's journalled phase so its supervisor settles
+        // cleanly at cleanup instead of tripping the settle-before-effects rule.
+        set_run_phase(&fixture.checkout, &other_run, "active");
+        let report = super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &full);
+        assert!(report.complete(), "cleanup stop: {report:?}");
+    }
+
+    /// A live holder at activation is refused immediately with the existing
+    /// error: no wait, no retry, well inside the wait bound (effigy#1404).
+    #[test]
+    fn activation_refuses_a_live_predecessor_gate_immediately() {
+        let fixture = fixture();
+        let (full, app_only, _app_run, _other_run, guard) = stage_gate_holder(&fixture, false);
+        let checkout = fixture.checkout.clone();
+        let (sent, done) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        thread::spawn(move || {
+            let result =
+                super::kernel_run::start_host_processes_for_container(&checkout, &app_only, None);
+            let _ = sent.send(result.map(|_| ()).map_err(|error| error.to_string()));
+        });
+        let result = done
+            .recv_timeout(Duration::from_secs(15))
+            .expect("activation refused promptly");
+        let error = result.expect_err("a live holder refuses activation");
+        assert!(
+            error.contains("did not start its kernel run"),
+            "the existing refusal frame stands: {error}"
+        );
+        assert!(
+            error.contains("the gate was refused"),
+            "the existing gate refusal stands: {error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the refusal is immediate, not the wait bound: {:?}",
+            started.elapsed()
+        );
+        drop(guard);
+        let report = super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &full);
         assert!(report.complete(), "cleanup stop: {report:?}");
     }
 
@@ -1163,7 +1312,10 @@ mod tests {
             &resource,
             Duration::from_secs(20),
         );
-        assert!(drained, "the stopping predecessor released its gate");
+        assert!(
+            matches!(drained, kernel_run::StoppingGateWait::FreedAfterWait),
+            "the stopping predecessor released its gate"
+        );
         assert!(
             started.elapsed() >= Duration::from_secs(1),
             "the wait observed the drain instead of returning at once: {:?}",
@@ -1193,7 +1345,10 @@ mod tests {
             &resource,
             Duration::from_secs(30),
         );
-        assert!(!drained, "a live holder must not be waited on");
+        assert!(
+            matches!(drained, kernel_run::StoppingGateWait::Refused),
+            "a live holder must not be waited on"
+        );
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "the refusal is immediate, not the bound: {:?}",

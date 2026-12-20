@@ -241,9 +241,10 @@ fn holder_phase_allows_wait(phase: Phase) -> bool {
 
 /// Whether the gate's current holder is a predecessor that is already
 /// closing, verified through the kernel run store: the holder's own run when
-/// the gate names one, otherwise the resource's newest open run. No open run
-/// means the journal shows nothing live, so a still-held flock is the drain
-/// window after closure (effigy#567).
+/// the gate names one, otherwise the resource's newest run. A newest run
+/// already `Closed` with the flock still held is the drain window after
+/// closure (effigy#567); no journal run at all is no evidence, so a held
+/// gate then is not waited on (effigy#1404).
 fn holder_is_stopping_or_finished(
     repo_root: &Path,
     resource: &ResourceId,
@@ -259,39 +260,65 @@ fn holder_is_stopping_or_finished(
             .flatten()
             .is_some_and(|row| holder_phase_allows_wait(row.phase));
     }
-    match latest_open_run(repo_root, resource) {
+    match latest_run_summary(repo_root, resource) {
         Ok(Some(row)) => holder_phase_allows_wait(row.phase),
-        Ok(None) => true,
-        Err(_) => false,
+        _ => false,
     }
 }
 
+/// Whether an admission failure is the gate refusing this run.
+fn is_gate_refusal(error: &RunError) -> bool {
+    matches!(
+        error,
+        RunError::Gate(
+            effigy_kernel::gate::GateError::Busy { .. }
+                | effigy_kernel::gate::GateError::TimedOut { .. }
+        )
+    ) || (error.category() == effigy_kernel::human::Category::Refused
+        && error.to_string().contains("the gate was refused"))
+}
+
+/// What waiting on a stopping predecessor found.
+pub(in crate::runner::host_process) enum StoppingGateWait {
+    /// A stopping holder was observed and its gate then freed: retry.
+    FreedAfterWait,
+    /// The gate was already free at the first probe (the holder released
+    /// between the refusal and the probe): retry once.
+    FreedImmediately,
+    /// A live holder, no journal evidence, an unverifiable observation or
+    /// an expired bound: the original refusal stands.
+    Refused,
+}
+
 /// Waits, bounded by `bound`, for a stopping predecessor to finish closing
-/// and release its gate. Returns `true` only when a stopping holder was
-/// observed and the gate then freed, so admission retries exactly once per
-/// drain; a live holder, an unverifiable observation or an expired bound
-/// returns `false` at once and the original refusal stands (effigy#1404).
+/// and release its gate (effigy#1404).
 pub(in crate::runner::host_process) fn wait_for_stopping_predecessor_gate(
     repo_root: &Path,
     root: &effigy_kernel::root::StateRoot,
     resource: &ResourceId,
     bound: Duration,
-) -> bool {
+) -> StoppingGateWait {
     let deadline = Instant::now() + bound;
     let mut waited = false;
     loop {
         match Gate::probe(&observe(), root, resource) {
-            Observed::Verified(GateState::Free, _) | Observed::Absent(_) => return waited,
+            Observed::Verified(GateState::Free, _) | Observed::Absent(_) => {
+                return if waited {
+                    StoppingGateWait::FreedAfterWait
+                } else {
+                    StoppingGateWait::FreedImmediately
+                };
+            }
             Observed::Verified(GateState::Held(holder), _) => {
                 if !holder_is_stopping_or_finished(repo_root, resource, &holder) {
-                    return false;
+                    return StoppingGateWait::Refused;
                 }
                 waited = true;
             }
-            _ => return false,
+            _ => return StoppingGateWait::Refused,
         }
         if Instant::now() >= deadline {
-            return false;
+            return StoppingGateWait::Refused;
         }
         std::thread::sleep(STOPPING_GATE_POLL);
     }
@@ -729,6 +756,7 @@ impl host::HostActivation for KernelActivation<'_> {
                 executable,
                 effigy_kernel::supervise::ClientMode::Owning,
             );
+            let mut free_retry_used = false;
             loop {
                 match attempt {
                     Ok(client) => break Ok(client),
@@ -738,12 +766,21 @@ impl host::HostActivation for KernelActivation<'_> {
                         // later: wait boundedly for it, verified through the
                         // journal, then retry admission. A live holder is
                         // refused at once with this same error (effigy#1404).
-                        if !wait_for_stopping_predecessor_gate(
-                            repo_root,
-                            state_root,
-                            &resource,
-                            stopping_gate_wait_bound(grace_secs),
-                        ) {
+                        let retry = is_gate_refusal(&error)
+                            && match wait_for_stopping_predecessor_gate(
+                                repo_root,
+                                state_root,
+                                &resource,
+                                stopping_gate_wait_bound(grace_secs),
+                            ) {
+                                StoppingGateWait::FreedAfterWait => true,
+                                StoppingGateWait::FreedImmediately if !free_retry_used => {
+                                    free_retry_used = true;
+                                    true
+                                }
+                                _ => false,
+                            };
+                        if !retry {
                             break Err(RunnerError::task_invocation(format!(
                                 "host process `{process_name}` did not start its kernel run: {error}"
                             )));
@@ -1184,6 +1221,24 @@ mod tests {
             Duration::from_secs(1) + effigy_kernel::custody::STOP_MARGIN
         );
         assert_eq!(stopping_gate_wait_bound(3600), STOPPING_GATE_WAIT_CAP);
+    }
+
+    #[test]
+    fn only_a_gate_refusal_enters_the_stopping_wait() {
+        use effigy_kernel::human::Category;
+
+        assert!(is_gate_refusal(&RunError::reported(
+            Category::Refused,
+            "the gate was refused: `HostProcess:[]` is held by pid 1 of run 2; nothing ran"
+        )));
+        assert!(!is_gate_refusal(&RunError::reported(
+            Category::Refused,
+            "some other rule said no"
+        )));
+        assert!(!is_gate_refusal(&RunError::unavailable(
+            "the gate was still held after 5s"
+        )));
+        assert!(!is_gate_refusal(&RunError::refused("a rule")));
     }
 
     #[test]
