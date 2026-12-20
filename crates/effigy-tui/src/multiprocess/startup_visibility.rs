@@ -28,7 +28,7 @@ fn managed_tui_startup_visibility_production_pty() {
     let delayed = FixtureWorkspace::new();
     let mut unrelated = FixtureChild::spawn("sleep", "30");
     let mut session = PtySession::spawn("delayed-cancel", delayed.path());
-    session.wait_for_or_panic("later [waiting]");
+    session.wait_for_or_panic("later ◌");
     assert!(!delayed.path().join("later.started").exists());
     session.wait_for_or_panic("first-output");
     assert!(!delayed.path().join("later.started").exists());
@@ -43,7 +43,7 @@ fn managed_tui_startup_visibility_production_pty() {
 
     let before = FixtureWorkspace::new();
     let mut session = PtySession::spawn("before-delay-cancel", before.path());
-    session.wait_for_or_panic("first [waiting]");
+    session.wait_for_or_panic("first ◌");
     session.wait_for_or_panic("startup: pending");
     assert!(!before.path().join("first.started").exists());
     session.send_key(b"\x03");
@@ -53,10 +53,10 @@ fn managed_tui_startup_visibility_production_pty() {
 
     let normal = FixtureWorkspace::new();
     let mut session = PtySession::spawn("normal", normal.path());
-    session.wait_for_or_panic("first [starting]");
-    session.wait_for_or_panic("first [running]");
-    session.wait_for_or_panic("second [starting]");
-    session.wait_for_or_panic("second [running]");
+    session.wait_for_or_panic("first ◌");
+    session.wait_for_or_panic("first ●");
+    session.wait_for_or_panic("second ◌");
+    session.wait_for_or_panic("second ●");
     session.wait_for_or_panic("first-output");
     session.send_key(b"\x1b[C");
     session.wait_for_or_panic("second-output");
@@ -69,7 +69,7 @@ fn managed_tui_startup_visibility_production_pty() {
     let failed = FixtureWorkspace::new();
     let mut unrelated = FixtureChild::spawn("sleep", "30");
     let mut session = PtySession::spawn("partial-failure", failed.path());
-    session.wait_for_or_panic("broken [failed]");
+    session.wait_for_or_panic("broken ✕");
     session.finish_successfully();
     wait_for_pid_to_exit(&failed.path().join("first.pid"));
     wait_for_pid_to_exit(&failed.path().join("descendant.pid"));
@@ -94,7 +94,7 @@ fn managed_tui_startup_visibility_production_pty() {
     // pass; the suite the stop ended is a stop, never a pass.
     let stopped_after_pass = FixtureWorkspace::new();
     let mut session = PtySession::spawn("controlled-stop-after-pass", stopped_after_pass.path());
-    session.wait_for_or_panic("slow [running]");
+    session.wait_for_or_panic("slow ●");
     wait_for_path(&stopped_after_pass.path().join("fast.done"));
     fs::write(stopped_after_pass.path().join("stop.requested"), "stop")
         .expect("request owner stop after a pass");
@@ -422,7 +422,7 @@ impl PtySession {
         assert!(
             self.wait_for(needle),
             "timed out waiting for {needle:?}; PTY output: {}",
-            self.output_text()
+            self.output_text(),
         );
     }
 

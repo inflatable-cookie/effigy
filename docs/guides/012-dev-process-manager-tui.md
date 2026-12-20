@@ -60,10 +60,12 @@ Plain/JSON readers do not interpret terminal controls.
 
 Lines without producer colour get light highlighting: dim timestamps and debug
 lines, red errors, yellow warnings, cyan or green info and ready words, and
-underlined URLs. Tabs use green for running or ready, yellow for waiting,
-starting or restarting, red for failed, and grey for stopped or not started. The
-selected tab is shown in reverse video. `NO_COLOR` or `EFFIGY_COLOR=never` turns
-all of this colour off; the selected tab stays marked.
+underlined URLs. Managed tabs use one compact, colour-coded glyph: green `●`
+for ready or running, yellow `◌` for waiting, starting or restarting, red `✕`
+for failure, green `✓` for a successful exit, and muted `○` for stopped, not
+started or neutral exits. The selected tab name is shown in reverse video;
+other names are muted. `NO_COLOR` or `EFFIGY_COLOR=never` turns colour off while
+keeping the glyphs and selected-tab mark.
 
 Effigy readers show only the committed extent. A failed or interrupted append
 stops capture and can refuse restart; preserve its files for operator recovery.
@@ -393,12 +395,13 @@ v0.14 is refused with its own stop command and never adopted.
 Headless runs never allocate an interactive TTY and never start shell-role
 tabs: shells belong to a terminal.
 
-Every tab says what its own entry waits for, from the resolved ordering graph
-rather than the tab bar: `front [waiting: api starting]` while the start order
-or a host process's `depends_on` blocks it, `waiting for environment
-(containers 3/4 healthy)` while the environment phase runs, `waiting for GET /
--> 200 (12s)` for a listener's declared readiness request, and `scheduled
-delay: 1.2s remaining` for the accepted legacy `start_after_ms`, which orders
+The active tab's output pane shows full wait details from the resolved ordering
+graph. Before output arrives it names the wait directly; while output streams,
+the pinned one-line wait banner keeps that detail visible. For example, it can
+show `waiting for environment (containers 3/4 healthy)` while the tab bar stays
+compact, or name a host process's `depends_on`, a listener's declared readiness
+request such as `waiting for GET / -> 200 (12s)`, or the accepted legacy
+`start_after_ms` delay as `scheduled delay: 1.2s remaining`. That delay orders
 nothing and therefore names no dependency.
 
 The environment's host processes are managed entries from the moment the run

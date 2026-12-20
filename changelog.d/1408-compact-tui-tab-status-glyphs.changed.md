@@ -1,0 +1,1 @@
+Managed TUI tabs now use compact colour-coded status glyphs for startup, running, failure and exit states, keeping multi-process tab bars readable while full wait details remain in the active output pane and pinned wait banner.

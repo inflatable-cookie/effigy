@@ -1568,10 +1568,7 @@ mod environment_tests {
             "the scheduler hold is not a dependency"
         );
         let presented = frame_of(&["api", "front", "admin", "jobs"], "jobs", during_api);
-        assert!(
-            presented.contains("jobs [waiting: api starting]"),
-            "{presented}"
-        );
+        assert!(presented.contains("jobs ◌"), "{presented}");
         assert!(
             presented.contains("waiting for api's launch (starting)"),
             "{presented}"
@@ -1974,12 +1971,9 @@ mod environment_tests {
         assert_eq!(jobs.waiting_on, None, "it waits for nothing");
         assert!(jobs.not_started_because.is_none());
         let presented = frame_of(&["api", "front", "admin", "jobs"], "jobs", &published);
+        assert!(presented.contains("front ○"), "{presented}");
         assert!(
-            presented.contains("front [not started: api failed]"),
-            "{presented}"
-        );
-        assert!(
-            presented.contains("jobs [ready]"),
+            presented.contains("jobs ●"),
             "the independent entry is not settled by another entry's withheld start: {presented}"
         );
         let views = wait_views(&checkout, publisher.run_id(), Some(ENVIRONMENT));
@@ -2220,10 +2214,7 @@ mod environment_tests {
         // The run's owner aborts before it starts the plan: the entries are
         // already terminal, so nothing spawns.
         let presented = frame(&checkout, &publisher, &["api", "front", "admin"], "front");
-        assert!(
-            presented.contains("front [not started: environment"),
-            "{presented}"
-        );
+        assert!(presented.contains("front ○"), "{presented}");
     }
 }
 

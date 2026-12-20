@@ -34,26 +34,22 @@ pub(super) fn render_tabs(frame: &mut Frame<'_>, area: ratatui::layout::Rect, ba
         .iter()
         .enumerate()
         .map(|(idx, name)| {
-            let (status, accent) = tab_status(
+            let status = tab_status(
                 entry_waits.get(name),
                 startup_states.get(name).copied(),
                 exit_states.get(name).copied(),
                 restart_pending.get(name).copied().unwrap_or(false),
             );
-            // The state's own colour marks its words, so the name is free to
-            // say which tab is selected. Reversing the terminal's own colours
-            // reads on a dark and on a light background alike.
+            // Keep every name's styling stable: selection is reversed, while
+            // the compact status glyph carries the process state colour.
             let name_style = if idx == active_index {
                 Style::default().add_modifier(Modifier::REVERSED)
             } else {
                 Style::default().fg(muted())
             };
             let mut spans = vec![Span::styled(name.clone(), name_style)];
-            match status {
-                Some(status) => spans.push(Span::styled(status, Style::default().fg(accent))),
-                // An exit is told by the tab's colour alone.
-                None if idx != active_index => spans[0].style = Style::default().fg(accent),
-                None => spans[0].style = name_style.fg(accent),
+            if let Some((glyph, color)) = status {
+                spans.push(Span::styled(glyph, Style::default().fg(color)));
             }
             if name == "shell" && shell_capture_mode {
                 spans.push(Span::styled(
@@ -74,47 +70,43 @@ pub(super) fn render_tabs(frame: &mut Frame<'_>, area: ratatui::layout::Rect, ba
     frame.render_widget(tabs, area);
 }
 
-/// What one tab says after its process's name, and the colour that says it again:
-/// green is up, yellow is on its way, red failed, muted is not running.
+/// A fixed-width status glyph and its state colour, when the tab has a state.
 fn tab_status(
     entry: Option<&EntryState>,
     startup: Option<ProcessStartupState>,
     exit: Option<ProcessExitState>,
     restarting: bool,
-) -> (Option<String>, Color) {
+) -> Option<(&'static str, Color)> {
     // The session's own entry state is authoritative: a waiting entry names
-    // what it waits for, and never shows a generic wait.
+    // what it waits for in the active pane, and never changes the tab glyph.
     if let Some(entry) = entry {
-        let color = match entry.phase {
-            EntryPhase::Running | EntryPhase::Ready => Color::Green,
-            EntryPhase::Waiting | EntryPhase::Starting => Color::Yellow,
-            EntryPhase::Failed => Color::Red,
-            EntryPhase::NotStarted => muted(),
-            EntryPhase::Exited => exit.map_or(muted(), exit_color),
-        };
-        let label = entry.tab_label();
-        let status = label.strip_prefix(&entry.entry).unwrap_or(&label);
-        return (Some(status.to_owned()), color);
+        return Some(match entry.phase {
+            EntryPhase::Running | EntryPhase::Ready => (" ●", Color::Green),
+            EntryPhase::Waiting | EntryPhase::Starting => (" ◌", Color::Yellow),
+            EntryPhase::Failed => (" ✕", Color::Red),
+            EntryPhase::NotStarted => (" ○", muted()),
+            EntryPhase::Exited => exit_glyph(exit.unwrap_or(ProcessExitState::Stopped)),
+        });
     }
-    let says = |status: &str, color| (Some(format!(" [{status}]")), color);
     if restarting {
-        return says("restarting", Color::Yellow);
+        return Some((" ◌", Color::Yellow));
     }
     match (startup, exit) {
-        (Some(ProcessStartupState::Waiting), _) => says("waiting", Color::Yellow),
-        (Some(ProcessStartupState::Starting), _) => says("starting", Color::Yellow),
-        (Some(ProcessStartupState::Failed), _) => says("failed", Color::Red),
-        (_, Some(exit)) => (None, exit_color(exit)),
-        (Some(ProcessStartupState::Running), None) => says("running", Color::Green),
-        (None, None) => (None, muted()),
+        (Some(ProcessStartupState::Waiting | ProcessStartupState::Starting), _) => {
+            Some((" ◌", Color::Yellow))
+        }
+        (Some(ProcessStartupState::Failed), _) => Some((" ✕", Color::Red)),
+        (_, Some(exit)) => Some(exit_glyph(exit)),
+        (Some(ProcessStartupState::Running), None) => Some((" ●", Color::Green)),
+        (None, None) => None,
     }
 }
 
-fn exit_color(exit: ProcessExitState) -> Color {
+fn exit_glyph(exit: ProcessExitState) -> (&'static str, Color) {
     match exit {
-        ProcessExitState::Success => Color::Green,
-        ProcessExitState::Failure => Color::Red,
-        ProcessExitState::Stopped => muted(),
+        ProcessExitState::Success => (" ✓", Color::Green),
+        ProcessExitState::Failure => (" ✕", Color::Red),
+        ProcessExitState::Stopped => (" ○", muted()),
     }
 }
 
@@ -144,29 +136,31 @@ mod tests {
     }
 
     #[test]
-    fn each_state_has_its_own_words_and_colour() {
+    fn each_state_has_a_compact_glyph_and_colour() {
         use EntryPhase as Phase;
         use ProcessExitState as Exit;
         use ProcessStartupState as Startup;
-        let says = |status: &str, color| (Some(format!(" [{status}]")), color);
+        let glyph = |status, color| Some((status, color));
         for (phase, exit, expected) in [
-            (Phase::Ready, None, says("ready", Color::Green)),
-            (Phase::Running, None, says("running", Color::Green)),
-            (Phase::Waiting, None, says("waiting", Color::Yellow)),
-            (Phase::Starting, None, says("starting", Color::Yellow)),
-            (Phase::Failed, None, says("failed", Color::Red)),
-            (Phase::NotStarted, None, says("not started", muted())),
-            (Phase::Exited, None, says("exited", muted())),
+            (Phase::Ready, None, glyph(" ●", Color::Green)),
+            (Phase::Running, None, glyph(" ●", Color::Green)),
+            (Phase::Waiting, None, glyph(" ◌", Color::Yellow)),
+            (Phase::Starting, None, glyph(" ◌", Color::Yellow)),
+            (Phase::Failed, None, glyph(" ✕", Color::Red)),
+            (Phase::NotStarted, None, glyph(" ○", muted())),
+            (Phase::Exited, None, glyph(" ○", muted())),
+            (Phase::Exited, Some(Exit::Failure), glyph(" ✕", Color::Red)),
             (
                 Phase::Exited,
-                Some(Exit::Failure),
-                says("exited", Color::Red),
+                Some(Exit::Success),
+                glyph(" ✓", Color::Green),
             ),
+            (Phase::Exited, Some(Exit::Stopped), glyph(" ○", muted())),
             // An entry that waits again is not its previous attempt's failure.
             (
                 Phase::Waiting,
                 Some(Exit::Failure),
-                says("waiting", Color::Yellow),
+                glyph(" ◌", Color::Yellow),
             ),
         ] {
             assert_eq!(
@@ -176,48 +170,33 @@ mod tests {
             );
         }
         for (startup, exit, restarting, expected) in [
-            (Startup::Running, None, false, says("running", Color::Green)),
-            (
-                Startup::Waiting,
-                None,
-                false,
-                says("waiting", Color::Yellow),
-            ),
-            (
-                Startup::Starting,
-                None,
-                false,
-                says("starting", Color::Yellow),
-            ),
-            (
-                Startup::Running,
-                None,
-                true,
-                says("restarting", Color::Yellow),
-            ),
+            (Startup::Running, None, false, glyph(" ●", Color::Green)),
+            (Startup::Waiting, None, false, glyph(" ◌", Color::Yellow)),
+            (Startup::Starting, None, false, glyph(" ◌", Color::Yellow)),
+            (Startup::Running, None, true, glyph(" ◌", Color::Yellow)),
             (
                 Startup::Failed,
                 Some(Exit::Failure),
                 false,
-                says("failed", Color::Red),
+                glyph(" ✕", Color::Red),
             ),
             (
                 Startup::Running,
                 Some(Exit::Failure),
                 false,
-                (None, Color::Red),
+                glyph(" ✕", Color::Red),
             ),
             (
                 Startup::Running,
                 Some(Exit::Success),
                 false,
-                (None, Color::Green),
+                glyph(" ✓", Color::Green),
             ),
             (
                 Startup::Running,
                 Some(Exit::Stopped),
                 false,
-                (None, muted()),
+                glyph(" ○", muted()),
             ),
         ] {
             assert_eq!(
@@ -259,9 +238,18 @@ mod tests {
                 let x = row[..row.find(text).expect(text)].chars().count();
                 &buffer[(x as u16, 1)]
             };
-            assert_eq!(cell("[running]").fg, Color::Green);
-            assert_eq!(cell("jobs").fg, Color::Red);
+            assert_eq!(cell("●").fg, Color::Green);
+            assert_eq!(cell("✕").fg, Color::Red);
             for (index, name) in names.iter().enumerate() {
+                assert_eq!(
+                    cell(name).fg,
+                    if index == active_index {
+                        Color::Reset
+                    } else {
+                        muted()
+                    },
+                    "{name} with tab {active_index} selected"
+                );
                 let modifier = cell(name).modifier;
                 assert_eq!(
                     modifier.contains(Modifier::REVERSED | Modifier::BOLD),
@@ -270,5 +258,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn eight_starting_tabs_keep_the_last_status_visible() {
+        let names = [
+            "api", "front", "admin", "jobs", "proxy", "assets", "shell", "db",
+        ]
+        .map(str::to_owned);
+        let startup = names
+            .iter()
+            .map(|name| (name.clone(), ProcessStartupState::Waiting))
+            .collect::<HashMap<_, _>>();
+        let mut terminal = Terminal::new(TestBackend::new(80, 3)).expect("test terminal");
+        terminal
+            .draw(|frame| {
+                render_tabs(
+                    frame,
+                    frame.area(),
+                    TabBar {
+                        process_names: &names,
+                        active_index: 0,
+                        shell_capture_mode: false,
+                        exit_states: &HashMap::new(),
+                        startup_states: &startup,
+                        entry_waits: &HashMap::new(),
+                        restart_pending: &HashMap::new(),
+                    },
+                );
+            })
+            .expect("the tab bar renders");
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..80).map(|x| buffer[(x, 1)].symbol()).collect();
+        assert!(
+            row.contains("db ◌"),
+            "the last startup tab is visible: {row}"
+        );
     }
 }

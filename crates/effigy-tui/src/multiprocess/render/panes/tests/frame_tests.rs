@@ -176,14 +176,7 @@ fn waiting_tabs_name_their_own_dependency_and_phase() {
             .any(|ch| matches!(ch, '│' | '─' | '┌' | '┐' | '└' | '┘'))),
         "output has no enclosing frame:\n{frame}"
     );
-    assert_tab_labels(
-        &frame,
-        &[
-            "api [waiting: environment]",
-            "front [waiting: environment]",
-            "admin [waiting: environment]",
-        ],
-    );
+    assert_tab_labels(&frame, &["api ◌", "front ◌", "admin ◌"]);
     assert!(
         frame.contains("waiting for environment (containers 3/4 healthy)"),
         "{frame}"
@@ -197,13 +190,7 @@ fn waiting_tabs_name_their_own_dependency_and_phase() {
     waits.environment_ready(now);
     waits.started("api", now);
     let frame = render_frame(&waits, "front", &startup, now + Duration::from_secs(2));
-    assert_tab_labels(
-        &frame,
-        &[
-            "front [waiting: api starting]",
-            "admin [waiting: api starting]",
-        ],
-    );
+    assert_tab_labels(&frame, &["front ◌", "admin ◌"]);
     assert!(frame.contains("waiting for api (starting)"), "{frame}");
     assert!(!frame.contains("waiting for environment"), "{frame}");
     assert_no_spinner_or_generic_wait(&frame);
@@ -241,7 +228,7 @@ fn probe_and_readiness_frames_name_the_reader_its_own_probe_and_release_the_depe
     ]);
 
     let frame = render_frame(&waits, "front", &startup, now + Duration::from_secs(1));
-    assert_tab_labels(&frame, &["api [starting]", "front [waiting: api starting]"]);
+    assert_tab_labels(&frame, &["api ◌", "front ◌"]);
     assert!(frame.contains("waiting for api (starting)"), "{frame}");
     assert_no_spinner_or_generic_wait(&frame);
 
@@ -249,15 +236,12 @@ fn probe_and_readiness_frames_name_the_reader_its_own_probe_and_release_the_depe
     // listener probe renders in production.
     waits.probing("api", listener_probe_label("/", 200), now);
     let frame = render_frame(&waits, "api", &startup, now + Duration::from_secs(12));
-    assert!(
-        frame.contains("api [starting: GET / -> 200 (12s)]"),
-        "{frame}"
-    );
+    assert!(frame.contains("api ◌"), "{frame}");
     assert!(frame.contains("waiting for GET / -> 200 (12s)"), "{frame}");
     assert_no_spinner_or_generic_wait(&frame);
     // The dependents did not borrow api's probe.
     let frame = render_frame(&waits, "admin", &startup, now + Duration::from_secs(12));
-    assert!(frame.contains("admin [waiting: api starting]"), "{frame}");
+    assert!(frame.contains("admin ◌"), "{frame}");
     assert!(
         frame.contains("waiting for api (starting) (12s)"),
         "admin's pane names api, not api's probe: {frame}"
@@ -279,10 +263,7 @@ fn probe_and_readiness_frames_name_the_reader_its_own_probe_and_release_the_depe
         ("admin".to_owned(), ProcessStartupState::Starting),
     ]);
     let frame = render_frame(&waits, "front", &running, now + Duration::from_secs(21));
-    assert_tab_labels(
-        &frame,
-        &["api [ready]", "front [starting]", "admin [starting]"],
-    );
+    assert_tab_labels(&frame, &["api ●", "front ◌", "admin ◌"]);
 }
 
 /// A failed prerequisite leaves every dependent terminal and attributed, in
@@ -301,14 +282,7 @@ fn a_failed_prerequisite_shows_not_started_with_attribution() {
         ("admin".to_owned(), ProcessStartupState::Waiting),
     ]);
     let frame = render_frame(&waits, "front", &startup, now + Duration::from_secs(5));
-    assert_tab_labels(
-        &frame,
-        &[
-            "api [failed]",
-            "front [not started: api failed]",
-            "admin [not started: api failed]",
-        ],
-    );
+    assert_tab_labels(&frame, &["api ✕", "front ○", "admin ○"]);
     assert!(
         frame.contains("not started — api failed (status 500)"),
         "{frame}"
@@ -347,7 +321,7 @@ fn a_legacy_delay_tab_names_the_delay() {
         &startup,
         now + Duration::from_secs(1),
     );
-    assert!(text.contains("jobs [waiting: 2s delay]"), "{text}");
+    assert!(text.contains("jobs ◌"), "{text}");
     assert!(text.contains("scheduled delay: 2s remaining"), "{text}");
     assert_no_spinner_or_generic_wait(&text);
 }
