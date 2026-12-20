@@ -244,7 +244,7 @@ fn wait_lines(
 #[cfg(test)]
 mod wait_line_tests {
     use super::wait_lines;
-    use effigy_core::managed_waits::{EntryPhase, EntryState, WaitOn};
+    use effigy_core::managed_waits::{Attribution, EntryPhase, EntryState, WaitOn};
     use std::collections::BTreeMap;
 
     fn probing(probe: &str, elapsed_ms: u64) -> EntryState {
@@ -321,6 +321,31 @@ mod wait_line_tests {
         assert_eq!(
             wait_lines(&mut printed, [probing("GET / -> 200", 2_000)]),
             "[managed] api: waiting for GET / -> 200 (2s)\n"
+        );
+    }
+
+    /// The same probe that stops being a wait and becomes a different phase
+    /// is a change, so its new line prints once.
+    #[test]
+    fn a_phase_change_on_the_same_probe_prints_again() {
+        let not_started = EntryState {
+            phase: EntryPhase::NotStarted,
+            waiting_on: None,
+            not_started_because: Some(Attribution::new("db", "failed (exit 1)")),
+            ..probing("GET / -> 200", 0)
+        };
+        let mut printed = BTreeMap::new();
+        assert_eq!(
+            wait_lines(&mut printed, [probing("GET / -> 200", 1_000)]),
+            "[managed] api: waiting for GET / -> 200 (1s)\n"
+        );
+        assert_eq!(
+            wait_lines(&mut printed, [probing("GET / -> 200", 2_000)]),
+            ""
+        );
+        assert_eq!(
+            wait_lines(&mut printed, [not_started]),
+            "[managed] api: not started — db failed (exit 1)\n"
         );
     }
 }
