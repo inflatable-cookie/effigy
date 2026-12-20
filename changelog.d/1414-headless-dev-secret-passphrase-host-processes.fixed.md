@@ -1,0 +1,1 @@
+A managed `dev` session now hands its vault passphrase, including one from `EFFIGY_SECRET_PASSPHRASE`, to environment host processes whose `run` is one `effigy ...` or `exec effigy ...` command, so headless `effigy dev --detach` no longer needs a prior `effigy secrets unlock`. Other host commands still receive no vault access, and the locked-vault errors now name both ways out.

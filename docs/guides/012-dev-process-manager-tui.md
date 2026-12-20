@@ -539,11 +539,13 @@ a handover asks the run to stop and waits for its settle. Use the task's
 When the checkout declares a built-in vault and that vault exists, a managed
 session resolves vault access **once, before any front end renders** — TUI,
 `--headless` or `--detach` — and everything it starts uses that access:
-the environment `up`, the run's supervisor, every workload, shell and
-lifecycle tab, host-process supervisors and their processes, and any nested
-`effigy` run inside them. A locked vault asks on the real terminal once,
-before the session takes the screen, instead of inside a tab; a nested run
-never asks. Nothing is persisted: the session does not seal a command
+the environment `up`, the run's supervisor, nested `effigy` steps Effigy
+launches itself, and environment host processes whose `run` is one Effigy
+command (`effigy ...` or `exec effigy ...`). A locked vault asks on the real
+terminal once, before the session takes the screen, instead of inside a tab.
+Your own commands never receive the passphrase: a shell tab, a `run` command,
+or a host process wrapped in a shell (`cd api && effigy ...`) resolves its own
+access. Nothing is persisted: the session does not seal a command
 credential, so the workaround of running `effigy secrets unlock` before the
 TUI is no longer needed for this.
 

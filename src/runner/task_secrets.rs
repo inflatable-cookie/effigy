@@ -394,7 +394,7 @@ fn read_task_secret_passphrase(
         vault_path,
         optional_only,
         "Vault passphrase: ",
-        "task secrets require an unlocked vault passphrase and secret input requires an interactive TTY\nnext: run `effigy secrets unlock` at a terminal",
+        "task secrets require an unlocked vault passphrase and secret input requires an interactive TTY\nnext: run `effigy secrets unlock` at a terminal, or set `EFFIGY_SECRET_PASSPHRASE` for the invocation",
     )
 }
 
@@ -404,7 +404,7 @@ fn read_local_dev_upgrade_passphrase(
     crate::runner::secret_session::read_local_dev_upgrade_passphrase(
         optional_only,
         "Vault passphrase (one-time local-dev setup): ",
-        "local-dev secrets need one passphrase unlock to create the unattended dev key, and secret input requires an interactive TTY\nnext: run `effigy secrets unlock` or `effigy dev` at an interactive terminal",
+        "local-dev secrets need one passphrase unlock to create the unattended dev key, and secret input requires an interactive TTY\nnext: run `effigy secrets unlock` or `effigy dev` at an interactive terminal, or set `EFFIGY_SECRET_PASSPHRASE` for the invocation",
     )
 }
 

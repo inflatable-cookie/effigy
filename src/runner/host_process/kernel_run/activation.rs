@@ -729,6 +729,7 @@ impl host::HostActivation for KernelActivation<'_> {
         // holds `Gate(Env)` for these two effects only, so a concurrent `down`
         // is never blocked by a later readiness wait (effigy#390).
         let launch_cwd = spec.cwd.clone();
+        let run_command = spec.run.clone();
         let process_name = process.name.clone();
         let grace_secs = process.shutdown_grace_secs;
         let cx = self.cx;
@@ -744,18 +745,32 @@ impl host::HostActivation for KernelActivation<'_> {
                     "host process `{process_name}` cannot create its temp directory ({error})"
                 ))
             })?;
-            let mut attempt = effigy_kernel::supervise::start_engine_at(
-                cx,
-                state_root,
-                effigy_kernel::supervise::EngineLaunch {
-                    payload: payload.clone(),
-                    cwd: launch_cwd.clone(),
-                    env: environment.clone(),
-                    handoff: None,
-                },
-                executable,
-                effigy_kernel::supervise::ClientMode::Owning,
-            );
+            // One launch per attempt: a supervisor reads its grant once, even
+            // one that is then refused its gate.
+            let start = || {
+                let mut env = environment.clone();
+                // The supervisor holds the session's passphrase only when this
+                // process's command is Effigy's own to launch (contract 032).
+                let handoff =
+                    host::supervision::host_session_grant(&run_command).map(|(_, grant)| {
+                        let (key, value) = grant.env_entry();
+                        env.push((key.into(), value.into()));
+                        std::sync::Arc::new(grant.into_reader())
+                    });
+                effigy_kernel::supervise::start_engine_at(
+                    cx,
+                    state_root,
+                    effigy_kernel::supervise::EngineLaunch {
+                        payload: payload.clone(),
+                        cwd: launch_cwd.clone(),
+                        env,
+                        handoff,
+                    },
+                    executable,
+                    effigy_kernel::supervise::ClientMode::Owning,
+                )
+            };
+            let mut attempt = start();
             let mut free_retry_used = false;
             loop {
                 match attempt {
@@ -785,18 +800,7 @@ impl host::HostActivation for KernelActivation<'_> {
                                 "host process `{process_name}` did not start its kernel run: {error}"
                             )));
                         }
-                        attempt = effigy_kernel::supervise::start_engine_at(
-                            cx,
-                            state_root,
-                            effigy_kernel::supervise::EngineLaunch {
-                                payload: payload.clone(),
-                                cwd: launch_cwd.clone(),
-                                env: environment.clone(),
-                                handoff: None,
-                            },
-                            executable,
-                            effigy_kernel::supervise::ClientMode::Owning,
-                        );
+                        attempt = start();
                     }
                 }
             }

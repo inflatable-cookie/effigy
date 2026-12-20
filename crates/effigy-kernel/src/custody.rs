@@ -799,6 +799,17 @@ impl Custody {
         cx: &EffectContext,
         output: CanonicalOutput,
     ) -> Result<OwnedProcess, SpawnError> {
+        Self::spawn_logged_auxiliary_with_handoff(run, spec, cx, output, None)
+    }
+    /// [`Self::spawn_logged_auxiliary`] for a child that also reads one
+    /// short-lived payload at [`HANDOFF_FD`].
+    pub fn spawn_logged_auxiliary_with_handoff(
+        run: &mut Run<'_>,
+        spec: ProcessSpec,
+        cx: &EffectContext,
+        output: CanonicalOutput,
+        handoff: Option<OwnedFd>,
+    ) -> Result<OwnedProcess, SpawnError> {
         if !matches!(spec.terminal, Terminal::None | Terminal::Pipe) {
             return Err(SpawnError::Refused(
                 "merged logs require captured pipes".into(),
@@ -821,7 +832,7 @@ impl Custody {
             None,
             crate::ctx::Capability::AdapterEffect,
             false,
-            None,
+            handoff,
             Some(output),
         )
     }
