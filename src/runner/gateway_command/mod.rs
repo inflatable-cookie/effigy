@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::Child;
@@ -521,34 +522,76 @@ async fn stop_effigy_host(paths: &Paths) -> Result<Option<u32>, GatewayClientErr
         .await
         .map_err(|error| GatewayClientError::new("stop the machine gateway", error))?;
     drop(client);
+    wait_for_stop_settled(
+        STOP_TIMEOUT,
+        status.pid,
+        &status.identity,
+        || probe_after_stop(paths),
+        effigy_process::process_is_running,
+    )
+    .await
+    .map_err(|error| GatewayClientError::new("stop the machine gateway", error))?;
+    Ok(Some(status.pid))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StopWaitTimeout {
+    pid: u32,
+    timeout: Duration,
+    last_probe: Option<String>,
+    process_running: Option<bool>,
+}
+
+impl std::fmt::Display for StopWaitTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Effigy host (PID {}) acknowledged stop but did not settle within {:?} (last control probe: {}; process running: {})",
+            self.pid,
+            self.timeout,
+            self.last_probe.as_deref().unwrap_or("not completed"),
+            self.process_running.map_or("unknown", |running| if running { "yes" } else { "no" })
+        )
+    }
+}
+
+async fn wait_for_stop_settled<F, Fut>(
+    stop_timeout: Duration,
+    pid: u32,
+    identity: &str,
+    mut probe_after_stop: F,
+    mut process_is_running: impl FnMut(u32) -> bool,
+) -> Result<(), StopWaitTimeout>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ControlProbe>,
+{
     let mut last_probe = None;
     let mut last_process_running = None;
-    timeout(STOP_TIMEOUT, async {
+    if timeout(stop_timeout, async {
         loop {
-            let probe = probe_after_stop(paths).await;
-            let running = effigy_process::process_is_running(status.pid);
-            last_probe = Some(format!("{probe:?}"));
-            last_process_running = Some(running);
-            if stop_settled(probe, status.pid, &status.identity, running) {
+            let probe = probe_after_stop().await;
+            let running = process_is_running(pid);
+            let description = format!("{probe:?}");
+            if stop_settled(probe, pid, identity, running) {
                 break;
             }
+            last_probe = Some(description);
+            last_process_running = Some(running);
             sleep(CONTROL_POLL).await;
         }
     })
     .await
-    .map_err(|_| {
-        GatewayClientError::new(
-            "stop the machine gateway",
-            format!(
-                    "Effigy host (PID {}) acknowledged stop but did not settle within {} seconds (last control probe: {}; process running: {})",
-                    status.pid,
-                    STOP_TIMEOUT.as_secs(),
-                    last_probe.as_deref().unwrap_or("not completed"),
-                    last_process_running.map_or("unknown", |running| if running { "yes" } else { "no" })
-            ),
-        )
-    })?;
-    Ok(Some(status.pid))
+    .is_err()
+    {
+        return Err(StopWaitTimeout {
+            pid,
+            timeout: stop_timeout,
+            last_probe,
+            process_running: last_process_running,
+        });
+    }
+    Ok(())
 }
 
 /// What one look at the control path found after Stop was acknowledged.

@@ -1119,3 +1119,23 @@ fn a_stop_settles_only_when_the_path_is_gone_or_another_host_answers() {
         false
     ));
 }
+
+#[test]
+fn stop_wait_timeout_reports_the_last_probe_and_process_state() {
+    let runtime = runtime().unwrap();
+    let timeout = runtime
+        .block_on(wait_for_stop_settled(
+            Duration::from_millis(10),
+            7,
+            "effigy",
+            || std::future::ready(ControlProbe::Failed("connection reset".to_owned())),
+            |_| true,
+        ))
+        .expect_err("a failed probe from a live host should time out");
+
+    assert!(timeout.to_string().contains("within 10ms"));
+    assert!(timeout
+        .to_string()
+        .contains("last control probe: Failed(\"connection reset\")"));
+    assert!(timeout.to_string().contains("process running: yes"));
+}
