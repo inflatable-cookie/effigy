@@ -1466,6 +1466,30 @@ def follow_log(repo: Path, container: str, process: str, out=sys.stdout, sleep=t
             .map(|span| span.text.as_str())
             .collect();
         assert_eq!(coloured, ["ready"]);
+        // The pane's own follower delivers that colour, unless it is disabled.
+        for (no_color, expected) in [(None, &["ready"][..]), (Some("1".into()), &[][..])] {
+            let _environment = crate::contract_test_support::EnvGuard::set_many(&[
+                ("NO_COLOR", no_color),
+                ("EFFIGY_COLOR", None),
+            ]);
+            let mut tab = crate::runner::managed_run::HostProcessTab::for_environment(
+                &fixture.checkout,
+                &policy,
+            )
+            .remove(0);
+            // Attach to the finished run instead of following a new one.
+            tab.start = Default::default();
+            let poll = crate::runner::managed_run::HostFollower::new(tab).poll();
+            let shown: Vec<_> = poll.styled.iter().flat_map(|chunk| &chunk.spans).collect();
+            let shown_text: String = shown.iter().map(|span| span.text.as_str()).collect();
+            assert_eq!(shown_text, text);
+            let coloured: Vec<_> = shown
+                .iter()
+                .filter(|span| span.style != effigy_core::terminal_text::Style::default())
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(coloured, expected);
+        }
         let script = r#"
 import io,json,sys
 from pathlib import Path
