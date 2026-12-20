@@ -611,7 +611,7 @@ fn borrowed_environment_name(environment: Option<&EnvironmentView>) -> Option<St
 /// signals as it runs, so the pending half alone would miss a hangup the
 /// poll already consumed; `interrupted_by` keeps the first signal.
 fn hung_up(interrupted_by: Option<i32>, received: &[i32]) -> bool {
-    interrupted_by == Some(libc::SIGHUP) || received.iter().any(|signal| *signal == libc::SIGHUP)
+    interrupted_by == Some(libc::SIGHUP) || received.contains(&libc::SIGHUP)
 }
 
 fn terminal_hung_up() -> bool {
