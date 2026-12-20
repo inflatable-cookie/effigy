@@ -137,13 +137,20 @@ impl RunSource {
             .filter(EntryState::holds_a_wait)
             .collect::<Vec<_>>();
         for (tab_name, host) in &shared.hosts {
-            let Some(state) = host.wait_state() else {
-                continue;
-            };
-            let mut state = state.clone();
+            // A published bring-up wait is authoritative while it holds the
+            // tab; after it settles, the observed live status is (effigy#1413).
             // The tab may be renamed beside a workload of the same name.
-            state.entry = tab_name.clone();
-            states.push(state);
+            let state = host
+                .wait_state()
+                .map(|state| {
+                    let mut state = state.clone();
+                    state.entry = tab_name.clone();
+                    state
+                })
+                .or_else(|| host.live_entry_state(tab_name));
+            if let Some(state) = state {
+                states.push(state);
+            }
         }
         states
     }
@@ -364,19 +371,26 @@ fn accept_style(through: &mut u64, cursor: u64, start: u64, end: u64) -> bool {
     true
 }
 
-/// The log line a host status adds to its tab, if any. A published wait is
+/// The event a host status adds to its tab, if any. A published wait is
 /// not one: the tab shows it live in the tab bar and the pinned banner, and a
 /// line per wait change would split the build output around it (effigy#1407).
+/// A coded exit is a typed exit event, so the TUI records its exit state
+/// (success or failure glyph) exactly as for a workload (effigy#1413).
 fn host_status_event(process: &str, status: &HostStatus) -> Option<ProcessEvent> {
-    if matches!(status, HostStatus::Waiting(_)) {
-        return None;
+    match status {
+        HostStatus::Waiting(_) => None,
+        HostStatus::Exited(code) => Some(event(
+            process,
+            ProcessEventKind::Exit,
+            &format!("exit={code}"),
+        )),
+        _ => Some(ProcessEvent {
+            process: process.to_owned(),
+            kind: ProcessEventKind::Stdout,
+            payload: format!("[effigy] {}", status.line()),
+            chunk: None,
+        }),
     }
-    Some(ProcessEvent {
-        process: process.to_owned(),
-        kind: ProcessEventKind::Stdout,
-        payload: format!("[effigy] {}", status.line()),
-        chunk: None,
-    })
 }
 
 fn event(process: &str, kind: ProcessEventKind, payload: &str) -> ProcessEvent {
@@ -941,7 +955,9 @@ mod host_status_event_tests {
         assert_eq!(host_status_event("api", &waiting), None);
     }
 
-    /// Lifecycle transitions still reach the tab's log as before.
+    /// Lifecycle transitions still reach the tab's log as before, except a
+    /// coded exit, which arrives as the typed exit event a workload's exit
+    /// uses so the tab records success or failure (effigy#1413).
     #[test]
     fn lifecycle_statuses_still_reach_the_tab_log() {
         assert_eq!(
@@ -961,10 +977,30 @@ mod host_status_event_tests {
             .map(|event| event.payload),
             Some("[effigy] not started — db failed".to_owned())
         );
-        assert_eq!(
-            host_status_event("api", &HostStatus::Exited(2)).map(|event| event.payload),
-            Some("[effigy] exited 2".to_owned())
-        );
+        for (status, payload) in [
+            (HostStatus::Failed, "[effigy] failed"),
+            (HostStatus::Stopped, "[effigy] stopped"),
+            (HostStatus::Restarting, "[effigy] restarting"),
+            (HostStatus::Stopping, "[effigy] stopping"),
+        ] {
+            assert_eq!(
+                host_status_event("api", &status).map(|event| event.payload),
+                Some(payload.to_owned()),
+                "{status:?}"
+            );
+        }
+        for code in [0, 2] {
+            assert_eq!(
+                host_status_event("api", &HostStatus::Exited(code)),
+                Some(ProcessEvent {
+                    process: "api".to_owned(),
+                    kind: ProcessEventKind::Exit,
+                    payload: format!("exit={code}"),
+                    chunk: None,
+                }),
+                "exit={code}"
+            );
+        }
     }
 }
 

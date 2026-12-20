@@ -1,0 +1,1 @@
+Managed TUI host-process tabs now follow the process after it starts: a later failure, non-zero exit, stop or restart loop replaces the running glyph with the matching failed, exited, stopped or starting mark, and a return to ready or running restores it, instead of staying green from the first start.
