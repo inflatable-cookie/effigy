@@ -81,11 +81,30 @@ pub(super) fn container_env(env: &BTreeMap<OsString, EnvValue>, ansi: bool) -> V
     }
 }
 
+/// `CLICOLOR=1` is how macOS and BSD say colour is welcome on a terminal, and
+/// Ghostty and cmux set it ambiently, so only an off value opts out here. A
+/// secret value cannot be read, so it keeps suppressing colour.
+fn clicolor_opts_out(env: &BTreeMap<OsString, EnvValue>) -> bool {
+    match env.get(OsStr::new("CLICOLOR")) {
+        None => false,
+        Some(EnvValue::Plain(value)) => ["0", "false", "no", "never"]
+            .into_iter()
+            .any(|off| value.eq_ignore_ascii_case(off)),
+        Some(EnvValue::Secret(_)) => true,
+    }
+}
+
+/// Any preference other than `CLICOLOR`, which is handled by `clicolor_opts_out`.
+fn explicit_preference(env: &BTreeMap<OsString, EnvValue>) -> bool {
+    PREFERENCES
+        .iter()
+        .any(|key| *key != "CLICOLOR" && env.contains_key(OsStr::new(key)))
+}
+
 fn should_apply(env: &BTreeMap<OsString, EnvValue>, ansi: bool) -> bool {
     ansi && !env.contains_key(OsStr::new("CI"))
-        && !PREFERENCES
-            .iter()
-            .any(|key| env.contains_key(OsStr::new(key)))
+        && !explicit_preference(env)
+        && !clicolor_opts_out(env)
         && !matches!(env.get(OsStr::new("TERM")), Some(EnvValue::Plain(term)) if term == "dumb")
         && !matches!(env.get(OsStr::new("TERM")), Some(EnvValue::Secret(_)))
 }
@@ -194,7 +213,6 @@ mod tests {
         for key in [
             "NO_COLOR",
             "CARGO_TERM_COLOR",
-            "CLICOLOR",
             "CLICOLOR_FORCE",
             "FORCE_COLOR",
             "EFFIGY_COLOR",
@@ -225,7 +243,6 @@ mod tests {
             "NO_COLOR",
             "EFFIGY_COLOR",
             "CARGO_TERM_COLOR",
-            "CLICOLOR",
             "CLICOLOR_FORCE",
             "FORCE_COLOR",
             "ANSI_COLORS_DISABLED",
@@ -237,5 +254,47 @@ mod tests {
         }
         let term = BTreeMap::from([("TERM".into(), EnvValue::Plain("dumb".into()))]);
         assert!(relayed_color(&term, true).is_empty());
+    }
+
+    #[test]
+    fn ambient_clicolor_one_still_applies_forced_colour() {
+        for value in ["1", "true", "yes"] {
+            let mut env = BTreeMap::new();
+            env.insert("CLICOLOR".into(), EnvValue::Plain(value.into()));
+            apply(&mut env, true);
+            for (key, expected) in FORCED_COLOR {
+                assert!(
+                    matches!(env.get(OsStr::new(key)), Some(EnvValue::Plain(v)) if v == expected),
+                    "{value} {key}"
+                );
+            }
+            assert_eq!(env.len(), 4, "{value}");
+
+            let mut ambient = BTreeMap::new();
+            ambient.insert("CLICOLOR".into(), EnvValue::Plain(value.into()));
+            let expected = [
+                "CARGO_TERM_COLOR=always".to_owned(),
+                "CLICOLOR_FORCE=1".to_owned(),
+                "FORCE_COLOR=1".to_owned(),
+            ];
+            assert_eq!(container_env(&ambient, true), expected, "{value}");
+            assert_eq!(
+                relayed_color(&ambient, true),
+                RELAYED_COLOR.to_vec(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambient_clicolor_off_still_suppresses_forced_colour() {
+        for value in ["0", "false", "no", "never", "NEVER"] {
+            let mut env = BTreeMap::new();
+            env.insert("CLICOLOR".into(), EnvValue::Plain(value.into()));
+            apply(&mut env, true);
+            assert_eq!(env.len(), 1, "{value}");
+            assert!(container_env(&env, true).is_empty(), "{value}");
+            assert!(relayed_color(&env, true).is_empty(), "{value}");
+        }
     }
 }
