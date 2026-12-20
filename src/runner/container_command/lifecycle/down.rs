@@ -157,7 +157,7 @@ fn validate_running_profile(
     )))
 }
 
-pub(in crate::runner::container_command) fn run_container_down_command(
+pub(in crate::runner) fn run_container_down_command(
     repo_override: Option<std::path::PathBuf>,
     name: Option<&str>,
     global: bool,

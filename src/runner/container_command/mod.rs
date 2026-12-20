@@ -12,9 +12,9 @@ use super::error::RunnerError;
 use cache::run_container_cache_command;
 use data::run_container_data_command;
 use lifecycle::{
-    run_container_down_command, run_container_down_project_command, run_container_logs_command,
-    run_container_reset_command, run_container_shell, run_container_stats_command,
-    run_container_status_command, run_container_up,
+    run_container_down_project_command, run_container_logs_command, run_container_reset_command,
+    run_container_shell, run_container_stats_command, run_container_status_command,
+    run_container_up,
 };
 use profile::run_container_profile_command;
 use volume::run_container_volume_command;
@@ -30,8 +30,9 @@ pub(in crate::runner) use gateway_registration::{
 pub(in crate::runner) use hosts::scoped_host_map;
 pub(in crate::runner) use lifecycle::{detached_recreate_args, verify_and_repair_detached_mounts};
 pub(in crate::runner) use lifecycle::{
-    release_managed_environment, run_container_exec_capture_with_credentials,
-    run_container_exec_operation_capture, run_container_exec_stream,
+    release_managed_environment, run_container_down_command,
+    run_container_exec_capture_with_credentials, run_container_exec_operation_capture,
+    run_container_exec_stream,
 };
 pub(in crate::runner) use liveness::{
     is_primary_service_running, is_primary_service_running_with_deadline,
