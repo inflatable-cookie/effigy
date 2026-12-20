@@ -1394,6 +1394,7 @@ mod environment_tests {
             identity: None,
             name: entry.to_owned(),
             log: std::path::PathBuf::from(format!("/nonexistent/{entry}.log")),
+            start: Default::default(),
             listener_state: None,
             restart: effigy_containers::HostProcessRestart::Never,
             restart_delay_ms: 0,
