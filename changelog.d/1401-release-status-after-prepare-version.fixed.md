@@ -1,1 +1,0 @@
-`effigy release status` no longer fails with `invalid --version` on an unfinished release Run that was started with `--version` once its `prepare` stage has committed the bumped version. Status now plans the candidate the same way a resume does, so it reports the paused Run instead of refusing the version the Run already cut.

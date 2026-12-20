@@ -6,6 +6,36 @@ During v0.x, MINOR bumps may include breaking changes.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-20
+
+### Added
+- Release identities can now ship as independent trains: `[release.identities.<name>]` accepts its own `changelog` (with `changelog.d/` beside it) and `sync_files`, and `--identity <name>` (repeatable) scopes `release status`, `release --plan` and `release run` to the named identities, which `resume` and `approve` keep.
+- Plain host processes can opt into `background = true` so independent later processes can start while their dependencies become ready.
+- Managed TUI tabs now show host processes' own colours, highlight timestamps, levels and URLs in plain log lines, and colour each tab by its process state. Logs stay plain redacted text, and `NO_COLOR` or `EFFIGY_COLOR=never` turns the colour off.
+- Exiting the managed TUI over a borrowed persistent environment now asks whether to bring it down now (default No); leaving it running prints the `effigy container <name> down` command that stops it.
+
+### Changed
+- Effigy no longer caches the `oxide pool describe --json` probe on disk: every Oxide route decision probes `oxide` directly and no `oxide-pool-probe-v1.json` cache file is read or written, now that Oxide answers the probe in milliseconds.
+- Repo-scoped volume prune reports counts of persistent and ownership-unverified skips and checks for newly attached volumes before removal.
+- Managed `effigy dev` host-process tabs now start at the log's committed end from before the new run, so a fresh session shows only its own output instead of replaying every earlier run into each service tab. An attach to a log the session did not start shows its recent tail, aligned to a line, rather than the file from byte zero. The canonical log files are not truncated or changed.
+- Managed TUI tabs now use compact colour-coded status glyphs for startup, running, failure and exit states, keeping multi-process tab bars readable while full wait details remain in the active output pane and pinned wait banner.
+
+### Removed
+- The `php-fpm` catalog no longer adds Composer mounts on its own, and its `mount_host_composer_home`, `mount_shared_composer_auth` and `mount_shared_composer_cache` params are gone (manifests that still set them load, but they do nothing). To keep a shared Composer home and cache, declare `{ shared_volume = "effigy-shared-composer-home", target = "/home/dev/.config/composer" }` and `{ shared_cache = "composer-cache", target = "/home/dev/.cache/composer" }` in the workspace `mounts`, or use a bundle that does.
+
+### Fixed
+- Ephemeral container host port bindings now detect and recover from unrelated host loopback listeners during container bring-up inside the reconciled apply (with its resolved secrets and custody) by recreating the colliding service with a host-verified free loopback port without `--force-recreate` (and with `--no-deps` on Docker; nerdctl leaves unchanged dependencies alone). Recovered bindings persist under `.effigy/runtime/port-recovery/` so subsequent ordinary applies (including task routes) keep the recovered port and gateway route intact until `container down` clears them or the source Compose binding changes, while explicit port collisions and gateway registration outside bring-up continue to refuse unrelated host listeners.
+- `effigy release status` no longer fails with `invalid --version` on an unfinished release Run that was started with `--version` once its `prepare` stage has committed the bumped version. Status now plans the candidate the same way a resume does, so it reports the paused Run instead of refusing the version the Run already cut.
+- Remote task preparation passes `cargo fetch --locked` only when the manifest's `Cargo.lock` is part of the uploaded tree. A library crate with a gitignored local lockfile no longer fails remote prepare with exit 101 (`--locked` refusing to create the lock file); Cargo fetches without `--locked` instead.
+- Restarting a host process while its previous generation is still stopping no longer fails with a gate refusal: activation now waits boundedly for a predecessor already in `Phase::Stopping` to finish closing and release its gate, then retries admission, while a live holder is still refused immediately.
+- Managed TUI tabs no longer write a `[effigy] waiting for …` line into a process's build log every second while it waits for a readiness probe. A starting process that is already printing output now keeps its live wait on a pinned top row, and the output scrolls beneath it. Headless runs print each wait once when it begins or changes, not on every tick.
+- A `run`-array step ended by an intentional stop (SIGTERM/SIGINT or a run stop) now ends quietly: no failed-step output record is retained, the step progress clears without a "failed with exit code 143" line, and the sequence settles with its signal exit code (143/130) and cancelled outcome instead of a failure banner. Genuine step failures keep their retained record and exit-code report unchanged. A step that exits 143 or 130 on its own is classified the same way, matching the run journal's existing signal-exit classification.
+- Managed TUI panes and host processes now get colour from Effigy when the ambient environment sets `CLICOLOR=1`, the default on macOS terminals such as Ghostty and cmux. Before, that ambient value suppressed the forced `CARGO_TERM_COLOR=always`, `CLICOLOR_FORCE=1` and `FORCE_COLOR=1`, so Cargo (including through `oxide`) printed plain output in piped panes. Only an explicit off value (`CLICOLOR=0`, `false`, `no` or `never`) and the other existing opt-outs now keep Effigy from forcing colour.
+- Headless runs print a managed entry's wait only when it begins or changes, and a phase change on the same probe, such as a readiness probe that becomes not started, prints its new line once. Ticking elapsed time on an unchanged wait stays quiet.
+- Managed TUI host-process tabs now follow the process after it starts: a later failure, non-zero exit, stop or restart loop replaces the running glyph with the matching failed, exited, stopped or starting mark, and a return to ready or running restores it, instead of staying green from the first start.
+- A managed `dev` session now hands its vault passphrase, including one from `EFFIGY_SECRET_PASSPHRASE`, to environment host processes whose `run` is one `effigy ...` or `exec effigy ...` command, so headless `effigy dev --detach` no longer needs a prior `effigy secrets unlock`. Other host commands still receive no vault access, and the locked-vault errors now name both ways out.
+- Gateway stop timeout errors now include the final control probe result and whether the host PID is still running, helping distinguish a live host from a socket that is closing.
+
 ## [0.19.2] - 2026-12-15
 
 ### Added

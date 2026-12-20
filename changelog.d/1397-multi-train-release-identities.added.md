@@ -1,1 +1,0 @@
-Release identities can now ship as independent trains: `[release.identities.<name>]` accepts its own `changelog` (with `changelog.d/` beside it) and `sync_files`, and `--identity <name>` (repeatable) scopes `release status`, `release --plan` and `release run` to the named identities, which `resume` and `approve` keep.

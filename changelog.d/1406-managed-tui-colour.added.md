@@ -1,1 +1,0 @@
-Managed TUI tabs now show host processes' own colours, highlight timestamps, levels and URLs in plain log lines, and colour each tab by its process state. Logs stay plain redacted text, and `NO_COLOR` or `EFFIGY_COLOR=never` turns the colour off.

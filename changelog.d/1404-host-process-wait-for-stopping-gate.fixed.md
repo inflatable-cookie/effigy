@@ -1,1 +1,0 @@
-Restarting a host process while its previous generation is still stopping no longer fails with a gate refusal: activation now waits boundedly for a predecessor already in `Phase::Stopping` to finish closing and release its gate, then retries admission, while a live holder is still refused immediately.

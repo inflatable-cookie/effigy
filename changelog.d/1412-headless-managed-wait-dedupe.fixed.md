@@ -1,1 +1,0 @@
-Headless runs print a managed entry's wait only when it begins or changes, and a phase change on the same probe, such as a readiness probe that becomes not started, prints its new line once. Ticking elapsed time on an unchanged wait stays quiet.

@@ -1,1 +1,0 @@
-Effigy no longer caches the `oxide pool describe --json` probe on disk: every Oxide route decision probes `oxide` directly and no `oxide-pool-probe-v1.json` cache file is read or written, now that Oxide answers the probe in milliseconds.
