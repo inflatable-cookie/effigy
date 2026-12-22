@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use effigy_catalog::volumes::{
@@ -11,6 +11,7 @@ use effigy_containers::{
         RuntimeInventoryProfile,
     },
     load_all_container_policies, ContainerVolumeGlobalEntry, VolumeDiscoveryFailure,
+    CHECKOUT_LABEL,
 };
 
 use super::volume_io::{
@@ -75,26 +76,92 @@ struct RuntimeInspectMount {
 pub(super) struct VolumeInventory {
     pub(super) entries: Vec<ContainerVolumeGlobalEntry>,
     pub(super) failures: Vec<VolumeDiscoveryFailure>,
+    pub(super) profiles: BTreeSet<String>,
+    pub(super) global_prune_candidates: BTreeMap<(String, String), MissingCheckout>,
     running_projects: BTreeSet<String>,
 }
 
 impl VolumeInventory {
-    pub(super) fn into_complete_entries(
-        self,
-    ) -> Result<Vec<ContainerVolumeGlobalEntry>, EffigyRuntimeError> {
-        if self.failures.is_empty() {
-            return Ok(self.entries);
-        }
-        let failures = self
-            .failures
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        Err(EffigyRuntimeError::task_invocation(format!(
-            "volume prune requires complete discovery:\n{}",
-            failures.join("\n")
-        )))
+    pub(super) fn endpoint_is_complete(&self, profile: &str) -> bool {
+        self.profiles.contains(profile) && !endpoint_failed(&self.failures, profile)
     }
+
+    pub(super) fn require_readable_endpoint(&self) -> Result<(), EffigyRuntimeError> {
+        if self
+            .profiles
+            .iter()
+            .any(|profile| self.endpoint_is_complete(profile))
+        {
+            Ok(())
+        } else {
+            Err(no_readable_endpoint(&self.failures))
+        }
+    }
+}
+
+pub(super) fn endpoint_failed(failures: &[VolumeDiscoveryFailure], profile: &str) -> bool {
+    failures.iter().any(|failure| {
+        failure.profile == profile
+            && failure.backend == backend_label(profile)
+            && !matches!(failure.stage, "profile-list" | "repo-ownership")
+    })
+}
+
+pub(super) fn no_readable_endpoint(failures: &[VolumeDiscoveryFailure]) -> EffigyRuntimeError {
+    let details = failures.iter().map(ToString::to_string).collect::<Vec<_>>();
+    EffigyRuntimeError::task_invocation(
+        std::iter::once("volume inventory could not read any target endpoint")
+            .chain(details.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+pub(super) fn container_discovery_failures(
+    running: &RunningComposeContainerInventory,
+) -> Vec<VolumeDiscoveryFailure> {
+    let mut failures = running
+        .failures
+        .iter()
+        .map(|failure| {
+            if failure.backend == "docker" {
+                discovery_failure(DOCKER_RUNTIME_PROFILE, "container-list", &failure.error)
+            } else {
+                VolumeDiscoveryFailure {
+                    backend: "containerd",
+                    profile: failure.profile.clone(),
+                    stage: if failure.profile == "profile-list"
+                        && !running
+                            .profiles
+                            .contains(&RuntimeInventoryProfile::Colima(failure.profile.clone()))
+                    {
+                        "profile-list"
+                    } else {
+                        "container-list"
+                    },
+                    error: failure.error.clone(),
+                }
+            }
+        })
+        .collect::<Vec<_>>();
+    if running.profiles.contains(&RuntimeInventoryProfile::Colima(
+        DOCKER_RUNTIME_PROFILE.to_owned(),
+    )) {
+        failures.push(VolumeDiscoveryFailure {
+            backend: "containerd",
+            profile: DOCKER_RUNTIME_PROFILE.to_owned(),
+            stage: "profile-list",
+            error: "profile name conflicts with the Docker endpoint".to_owned(),
+        });
+        // Container rows use the string endpoint key. A collision cannot
+        // provide unambiguous activity evidence for Docker either.
+        failures.push(discovery_failure(
+            DOCKER_RUNTIME_PROFILE,
+            "container-list",
+            "container inventory shares a profile name with Colima",
+        ));
+    }
+    failures
 }
 
 pub(super) fn collect_global_volume_entries<F>(
@@ -122,30 +189,15 @@ fn collect_volume_inventory<F>(
 where
     F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
 {
-    let mut inventory = VolumeInventory::default();
-    for failure in running.failures {
-        let (backend, profile, stage) = if failure.backend == "docker" {
-            (
-                "docker",
-                DOCKER_RUNTIME_PROFILE.to_owned(),
-                "container-list",
-            )
-        } else if failure.profile == "profile-list" {
-            ("containerd", failure.profile, "profile-list")
-        } else {
-            ("containerd", failure.profile, "container-list")
-        };
-        inventory.failures.push(VolumeDiscoveryFailure {
-            backend,
-            profile,
-            stage,
-            error: failure.error,
-        });
-    }
+    let mut inventory = VolumeInventory {
+        failures: container_discovery_failures(&running),
+        ..VolumeInventory::default()
+    };
 
     let mut ownership_cache = BTreeMap::new();
     let mut mounts_by_container = BTreeMap::new();
     let mut mounted_volumes = BTreeSet::new();
+    let mut running_projects = BTreeMap::<_, BTreeSet<_>>::new();
     let ambiguous_docker_profile = running.profiles.iter().any(
         |profile| matches!(profile, RuntimeInventoryProfile::Colima(name) if name == DOCKER_RUNTIME_PROFILE)
     );
@@ -153,6 +205,12 @@ where
         let profile = &row.profile;
         if ambiguous_docker_profile && profile == DOCKER_RUNTIME_PROFILE {
             continue;
+        }
+        if let Some(project) = &row.row.project_name {
+            running_projects
+                .entry(profile.clone())
+                .or_default()
+                .insert(project.clone());
         }
         let name = &row.row.container_name;
         match inspect_runtime_volume_mounts(cwd, profile, name, capture) {
@@ -183,13 +241,7 @@ where
         let profile = match &endpoint {
             RuntimeInventoryProfile::Docker => DOCKER_RUNTIME_PROFILE,
             RuntimeInventoryProfile::Colima(profile) if profile == DOCKER_RUNTIME_PROFILE => {
-                inventory.failures.push(VolumeDiscoveryFailure {
-                    backend: "containerd",
-                    profile: profile.clone(),
-                    stage: "profile-list",
-                    error: "profile name conflicts with the Docker endpoint".to_owned(),
-                });
-                continue;
+                continue
             }
             RuntimeInventoryProfile::Colima(profile) => profile,
         };
@@ -202,6 +254,7 @@ where
                 continue;
             }
         };
+        inventory.profiles.insert(profile.to_owned());
         let first_entry = inventory.entries.len();
         let mut missing_sizes = Vec::new();
         for chunk in names.chunks(VOLUME_BATCH_SIZE) {
@@ -253,7 +306,15 @@ where
                         .running_projects
                         .extend(entry.project_name.clone());
                 }
-                entry.in_use |= mounted_volumes.contains(&(profile.to_owned(), entry.name.clone()));
+                entry.in_use |= mounted_volumes.contains(&(profile.to_owned(), entry.name.clone()))
+                    || running_projects.get(profile).is_some_and(|projects| {
+                        [LABEL_PROJECT, LABEL_COMPOSE_PROJECT].iter().any(|label| {
+                            metadata
+                                .labels
+                                .get(*label)
+                                .is_some_and(|project| projects.contains(project))
+                        })
+                    });
                 if entry.persist != Some(true)
                     && !should_skip_legacy_noise_volume(
                         &entry.name,
@@ -266,7 +327,12 @@ where
                             .labels
                             .get(LABEL_VOLUME_NAME)
                             .unwrap_or(&entry.name);
-                        match orphan_reason(repo_root, logical_name, &mut ownership_cache) {
+                        match orphan_reason(
+                            repo_root,
+                            &entry.name,
+                            logical_name,
+                            &mut ownership_cache,
+                        ) {
                             Ok(reason) => {
                                 entry.orphaned = reason.is_some();
                                 entry.orphan_reason = reason;
@@ -276,6 +342,23 @@ where
                                 "repo-ownership",
                                 error,
                             )),
+                        }
+                    }
+                }
+                if entry.orphan_reason.as_deref() == Some("repo-missing") {
+                    match MissingCheckout::prove(&metadata) {
+                        Ok(checkout)
+                            if volume_is_explicitly_managed(&metadata)
+                                && explicitly_disposable(&metadata) =>
+                        {
+                            inventory
+                                .global_prune_candidates
+                                .insert((profile.to_owned(), entry.name.clone()), checkout);
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            entry.orphaned = false;
+                            entry.orphan_reason = None;
                         }
                     }
                 }
@@ -319,7 +402,7 @@ fn backend_label(profile: &str) -> &'static str {
     }
 }
 
-fn discovery_failure(
+pub(super) fn discovery_failure(
     profile: &str,
     stage: &'static str,
     error: impl ToString,
@@ -525,8 +608,8 @@ fn running_volume_ownership(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RuntimeVolumeMount {
-    name: String,
+pub(super) struct RuntimeVolumeMount {
+    pub(super) name: String,
     destination: String,
 }
 
@@ -542,7 +625,7 @@ fn volume_is_in_use(
         || ownership_hint.is_some_and(|hint| state.running_services.contains(&hint.service))
 }
 
-fn inspect_runtime_volume_mounts<F>(
+pub(super) fn inspect_runtime_volume_mounts<F>(
     cwd: &Path,
     profile: &str,
     container_name: &str,
@@ -763,6 +846,9 @@ impl DeclaredRepoVolumes {
                     mount_keys: BTreeSet::new(),
                 });
             for volume in policy.managed_volumes {
+                declared
+                    .runtime_names
+                    .insert(effigy_containers::compact_named_volume_name(&volume.name));
                 declared.runtime_names.insert(volume.name);
                 declared.mount_keys.insert(DeclaredMountKey {
                     service: volume.service,
@@ -840,17 +926,107 @@ impl DeclaredRepoVolumes {
     }
 }
 
+pub(super) fn explicitly_disposable(metadata: &RuntimeVolumeMetadata) -> bool {
+    metadata
+        .labels
+        .get(LABEL_PERSIST)
+        .is_some_and(|value| value.eq_ignore_ascii_case("false"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MissingCheckout {
+    repo_root: PathBuf,
+    checkout: Option<PathBuf>,
+}
+
+impl MissingCheckout {
+    pub(super) fn prove(metadata: &RuntimeVolumeMetadata) -> Result<Self, String> {
+        let repo_root = metadata.labels.get(LABEL_REPO_ROOT).ok_or_else(|| {
+            format!(
+                "volume `{}` has no `{LABEL_REPO_ROOT}` label",
+                metadata.name
+            )
+        })?;
+        let paths = Self {
+            repo_root: PathBuf::from(repo_root),
+            checkout: metadata.labels.get(CHECKOUT_LABEL).map(PathBuf::from),
+        };
+        paths.recheck(&metadata.name)?;
+        Ok(paths)
+    }
+
+    pub(super) fn recheck(&self, name: &str) -> Result<(), String> {
+        for path in std::iter::once(&self.repo_root).chain(self.checkout.as_ref()) {
+            match checkout_state(path) {
+                CheckoutState::Missing => {}
+                CheckoutState::Present => {
+                    return Err(format!(
+                        "volume `{name}` belongs to existing checkout `{}`",
+                        path.display()
+                    ))
+                }
+                CheckoutState::Unknown(reason) => {
+                    return Err(format!(
+                        "volume `{name}` checkout `{}` could not be resolved: {reason}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+enum CheckoutState {
+    Missing,
+    Present,
+    Unknown(String),
+}
+
+fn checkout_state(path: &Path) -> CheckoutState {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return CheckoutState::Unknown(
+            "checkout path must be absolute and contain no parent traversal".to_owned(),
+        );
+    }
+    // Check each ancestor when a lookup returns NotFound. A dangling symlink
+    // is present, and a missing descendant through it is not proof of absence.
+    let path: PathBuf = path.components().collect();
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) if ancestor == path => return CheckoutState::Present,
+            Ok(_) => {
+                return match ancestor.metadata() {
+                    Ok(metadata) if metadata.is_dir() => CheckoutState::Missing,
+                    Ok(_) => CheckoutState::Unknown(format!(
+                        "checkout ancestor `{}` is not a directory",
+                        ancestor.display()
+                    )),
+                    Err(error) => CheckoutState::Unknown(error.to_string()),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return CheckoutState::Unknown(error.to_string()),
+        }
+    }
+    CheckoutState::Unknown("could not resolve a checkout ancestor".to_owned())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RepoOwnershipState {
     RepoMissing,
-    ManifestMissing,
     Declared(BTreeSet<String>),
     Unresolved(String),
 }
 
 fn orphan_reason(
     repo_root: &str,
-    volume_name: &str,
+    runtime_name: &str,
+    logical_name: &str,
     ownership_cache: &mut BTreeMap<String, RepoOwnershipState>,
 ) -> Result<Option<String>, String> {
     let state = ownership_cache
@@ -858,10 +1034,9 @@ fn orphan_reason(
         .or_insert_with(|| load_repo_ownership(repo_root));
     Ok(match state {
         RepoOwnershipState::RepoMissing => Some("repo-missing".to_owned()),
-        RepoOwnershipState::ManifestMissing => Some("manifest-missing".to_owned()),
-        RepoOwnershipState::Declared(volumes) => {
-            (!volumes.contains(volume_name)).then(|| "no-longer-declared".to_owned())
-        }
+        RepoOwnershipState::Declared(volumes) => (!volumes.contains(runtime_name)
+            && !volumes.contains(logical_name))
+        .then(|| "no-longer-declared".to_owned()),
         RepoOwnershipState::Unresolved(error) => return Err(error.clone()),
     })
 }
@@ -873,16 +1048,16 @@ fn load_repo_ownership(repo_root: &str) -> RepoOwnershipState {
             "could not determine volume ownership for `{repo_root}`: {error}"
         ))
     };
-    match root.try_exists() {
-        Ok(true) => {}
-        Ok(false) => return RepoOwnershipState::RepoMissing,
-        Err(error) => return unresolved(&error),
+    match checkout_state(root) {
+        CheckoutState::Missing => return RepoOwnershipState::RepoMissing,
+        CheckoutState::Present => {}
+        CheckoutState::Unknown(reason) => return unresolved(&reason),
     }
     match effigy_core::repo_markers::task_manifest_path(root).metadata() {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return unresolved(&"the manifest path is not a file"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return RepoOwnershipState::ManifestMissing
+            return unresolved(&"checkout has no Effigy manifest")
         }
         Err(error) => return unresolved(&error),
     }
@@ -890,7 +1065,13 @@ fn load_repo_ownership(repo_root: &str) -> RepoOwnershipState {
         Ok(policies) => RepoOwnershipState::Declared(
             policies
                 .into_iter()
-                .flat_map(|policy| policy.managed_volumes.into_iter().map(|volume| volume.name))
+                .flat_map(|policy| policy.managed_volumes)
+                .flat_map(|volume| {
+                    [
+                        effigy_containers::compact_named_volume_name(&volume.name),
+                        volume.name,
+                    ]
+                })
                 .collect(),
         ),
         Err(error) => unresolved(&error),
@@ -925,6 +1106,71 @@ mod tests {
             stdout: stdout.into(),
             stderr: Vec::new(),
         }
+    }
+
+    #[test]
+    fn volume_inventory_does_not_report_a_declared_compact_mount_as_orphaned() {
+        let fixture = tempfile::tempdir().expect("inventory fixture");
+        std::fs::write(
+            fixture.path().join("effigy.toml"),
+            r#"
+[containers]
+default = "web"
+
+[containers.web]
+primary_service = "workspace"
+
+[containers.web.services.workspace]
+catalog = "workspace-rust-bun"
+working_subdir = "."
+"#,
+        )
+        .unwrap();
+        let policy = effigy_containers::load_all_container_policies(fixture.path())
+            .unwrap()
+            .remove(0);
+        let declared = &policy.managed_volumes[0].name;
+        let compact = effigy_containers::compact_named_volume_name(declared);
+        let stale = "efv-old-mount";
+        let inspect = json!([&compact, stale].map(|name| json!({
+            "Name": name,
+            "Labels": {
+                "com.effigy.managed": "true",
+                "com.effigy.project": policy.project_name,
+                "com.effigy.repo-root": fixture.path(),
+                "com.effigy.persist": "false",
+            },
+        })));
+        let running = RunningComposeContainerInventory {
+            profiles: vec![RuntimeInventoryProfile::Docker],
+            rows: vec![effigy_containers::exec::RunningComposeContainerProfiled {
+                profile: "docker".to_owned(),
+                row: effigy_containers::exec::RunningComposeContainer {
+                    container_name: "mounting-container".to_owned(),
+                    status: "Up 1 second".into(),
+                    ports: Vec::new(),
+                    project_name: None,
+                    working_dir: None,
+                    service: None,
+                    oneoff: false,
+                },
+            }],
+            ..Default::default()
+        };
+        let capture = |_: &Path, _: &str, command: &DockerCommand| match command.args[0].as_str() {
+            "inspect" => Ok(output(
+                json!([{"Mounts": [{"Type": "volume", "Name": compact, "Destination": "/cache"}]}])
+                    .to_string(),
+            )),
+            "volume" if command.args[1] == "ls" => Ok(output(format!("{compact}\n{stale}\n"))),
+            "volume" if command.args[1] == "inspect" => Ok(output(inspect.to_string())),
+            _ => panic!("unexpected fake command: {}", command.args.join(" ")),
+        };
+        let inventory = collect_volume_inventory(fixture.path(), true, running, &capture);
+        assert!(inventory.failures.is_empty(), "{:?}", inventory.failures);
+        assert_eq!(inventory.entries.len(), 1);
+        assert_eq!(inventory.entries[0].name, stale);
+        assert!(inventory.global_prune_candidates.is_empty());
     }
 
     #[test]
@@ -1019,9 +1265,9 @@ mod tests {
             assert_eq!(entry.profile, "effigy");
             assert_eq!(entry.backend, "containerd");
         }
-        let orphans = collect_volume_inventory(fixture.path(), true, running(), &capture)
-            .into_complete_entries()
-            .expect("complete orphan inventory");
+        let orphan_inventory = collect_volume_inventory(fixture.path(), true, running(), &capture);
+        assert!(orphan_inventory.failures.is_empty());
+        let orphans = orphan_inventory.entries;
         assert_eq!(orphans.len(), 1);
         assert_eq!(orphans[0].name, names[1]);
         assert_eq!(orphans[0].orphan_reason.as_deref(), Some("repo-missing"));
@@ -1104,11 +1350,11 @@ mod tests {
             .success_text
             .contains("[partial] 1 Effigy-managed volume"));
         let error = inventory
-            .into_complete_entries()
-            .expect_err("prune must refuse");
+            .require_readable_endpoint()
+            .expect_err("both endpoints failed");
         assert!(error
             .to_string()
-            .contains("volume prune requires complete discovery"));
+            .contains("could not read any target endpoint"));
     }
 
     #[test]

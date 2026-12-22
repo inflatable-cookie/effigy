@@ -1016,13 +1016,30 @@ only when Effigy's labels prove it: `com.effigy.managed=true`,
 such volumes; a same-named lookalike is reported and left alone, and data
 import and export refuse it. Transfer into a fresh volume applies Effigy's
 ownership labels before the runtime mounts it. A listing or inspection failure is an error,
-never an absence (contract 052 R3). The profile-wide cache prune has no single
-environment, so each candidate volume's own labels are the ownership evidence:
-the labelled project names the volume's owner and a discovered-running owning
-project is left intact. The inventory lists only Effigy's own `efv-` cache
-volumes and never reads a volume's contents or guesses its kind from a foreign
-name; a cache it cannot classify is reported as `unknown`. That classification
-is diagnostic and never admits removal (effigy#611).
+never an absence (contract 052 R3). Profile-wide cache prune additionally
+requires `com.effigy.persist=false` and an absolute `com.effigy.repo-root`
+whose absence can be verified. If `com.effigy.checkout` is also present, that
+path must be verifiably absent too. Cleanup keeps volumes with missing
+repo-root labels, relative or unreadable paths, or existing checkouts. A mount or a running
+container for the labelled project on that endpoint also protects the volume.
+The inventory lists Effigy's `efv-` candidates and reports a cache it cannot
+classify as `unknown`. Names and contents confer no removal authority.
+
+Global orphan prune requires a volume's own Effigy management, disposable
+persistence and missing checkout labels. An orphan list may also identify
+volumes a readable checkout no longer declares. It checks declarations under
+both their original and compact runtime names and keeps unresolved ownership
+out of the orphan classification.
+
+Global cache and volume cleanup and repo-scoped dormant cleanup evaluate
+container listing, mount inspection, volume listing and volume inspection on
+each endpoint. A failure in any of those probes prevents all removal on that
+endpoint. Partial cleanup exits 1 after processing readable endpoints and
+includes `complete: false`, `failures` and the removal report in JSON
+`error.details`. With no readable target, the command fails before removal.
+Global cache list targets one endpoint and exits 0 when it can read that
+endpoint, with `result.complete` and `result.failures` recording any gaps in
+discovery elsewhere.
 
 Repo-scoped `container volume prune --dormant` checks the volume's own
 `com.effigy.repo-root` and `com.effigy.checkout` labels on the endpoint that
@@ -1037,10 +1054,9 @@ Repo-scoped volume prune reports `persistent_skipped_count` and
 unverified volumes. These repo-only counts are separate from `skipped_count`:
 an in-use volume with unverified ownership is counted as unverified rather than
 included in `volumes` or `skipped_count`, to avoid exposing its identity. A
-`disappeared_skipped_count` records candidates absent from the recheck. Incomplete
-discovery or verification aborts the prune, which may already have removed earlier
-volumes. A non-forced runtime removal still decides whether a volume acquired
-after the recheck can be removed.
+`disappeared_skipped_count` records candidates absent from the recheck. Rechecks finish before removal begins, and an inspection failure
+protects all candidates on its endpoint. A non-forced runtime removal still
+decides whether a volume acquired after the recheck can be removed.
 
 The focused `test:containers:generations:cli` proof snapshots bytes and filesystem
 metadata around status, hosts, scope, plan, render and logs for a migrated `compose_file`

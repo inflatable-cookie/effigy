@@ -674,6 +674,12 @@ Use `cache` for disposable artifacts such as `target`, `node_modules`,
 `pnpm-store`, and Cargo caches. Use `volume` for repo-owned named volumes that
 have gone stale as the repo evolved.
 
+When Docker or a Colima profile is unavailable, cleanup can still remove
+eligible volumes on healthy endpoints. A partial prune exits 1 and names the
+skipped endpoint. With `--json`, read `error.details.failures` alongside the
+removal counts before retrying. Global cleanup preserves volumes owned by
+existing checkouts, including stopped stacks.
+
 ### Symptom: `cannot verify ownership of volume ...` after upgrading Effigy
 
 A named volume on the runtime either has no `com.effigy.repo-root` or

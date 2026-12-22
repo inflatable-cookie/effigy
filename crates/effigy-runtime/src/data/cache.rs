@@ -3,71 +3,111 @@ use std::path::Path;
 use std::process::Output;
 
 use effigy_catalog::volumes::{
-    list_all_volumes_command, parse_listed_volume_names, parse_volume_usage_bytes_map,
-    volume_usage_batch_command, DockerCommand,
+    parse_volume_usage_bytes_map, volume_usage_batch_command, DockerCommand, RuntimeVolumeMetadata,
 };
-use effigy_containers::ContainerCacheGlobalEntry;
+use effigy_containers::{
+    backend::DOCKER_RUNTIME_ENDPOINT,
+    exec::{RunningComposeContainerInventory, RuntimeInventoryProfile},
+    ContainerCacheGlobalEntry, VolumeDiscoveryFailure,
+};
 use effigy_core::repo;
 
 use super::planning::{
     collect_global_cache_entries_from_names, effigy_owned_project, is_effigy_cache_volume,
 };
-use super::volume_io::inspect_runtime_volume_metadata_batch_strict;
+use super::volume_io::{
+    inspect_runtime_volume_metadata_batch_strict, list_runtime_volume_names, VOLUME_BATCH_SIZE,
+};
+use super::volumes::{
+    container_discovery_failures, discovery_failure, endpoint_failed, explicitly_disposable,
+    inspect_runtime_volume_mounts, no_readable_endpoint, MissingCheckout,
+};
 use crate::read::discover_running_environments;
 use crate::EffigyRuntimeError;
 
-/// Deletion authority for one global cache candidate (contract 005). Name and
-/// content classification stay diagnostic; only the volume's own Effigy
-/// labels prove ownership, and a discovered-running owning project stays
-/// intact.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum GlobalCachePruneVerdict {
-    /// Effigy's labels prove ownership and the owning project is not
-    /// discovered running.
-    Removable,
-    /// Effigy's labels prove ownership, but the owning project is discovered
-    /// running.
-    OwnedInUse { project: String },
-    /// The labels do not prove Effigy ownership; reported and left alone.
-    Foreign(String),
-}
-
-/// The profile-wide cache inventory plus the per-candidate prune verdicts
-/// derived from complete runtime evidence.
 pub(super) struct GlobalCacheInventory {
-    /// Diagnostic cache-shaped entries; the report shape is unchanged.
     pub entries: Vec<ContainerCacheGlobalEntry>,
-    /// One verdict per listed candidate name.
-    pub verdicts: BTreeMap<String, GlobalCachePruneVerdict>,
+    pub metadata: BTreeMap<String, RuntimeVolumeMetadata>,
+    pub failures: Vec<VolumeDiscoveryFailure>,
 }
 
 pub(super) fn collect_global_cache_inventory<F>(
     cwd: &Path,
     profile: &str,
-    running_projects: &BTreeSet<String>,
+    running: RunningComposeContainerInventory,
     run_runtime_volume_capture: &F,
 ) -> Result<GlobalCacheInventory, EffigyRuntimeError>
 where
     F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
 {
-    let listed = run_runtime_volume_capture(cwd, profile, &list_all_volumes_command())?;
-    let names = parse_listed_volume_names(String::from_utf8_lossy(&listed.stdout).as_ref())
+    let mut failures = container_discovery_failures(&running);
+    let endpoint = if profile == DOCKER_RUNTIME_ENDPOINT {
+        RuntimeInventoryProfile::Docker
+    } else {
+        RuntimeInventoryProfile::Colima(profile.to_owned())
+    };
+    if endpoint_failed(&failures, profile) {
+        return Err(no_readable_endpoint(&failures));
+    }
+    if !running.profiles.contains(&endpoint) {
+        failures.push(discovery_failure(
+            profile,
+            "container-list",
+            "target endpoint was not observed",
+        ));
+        return Err(no_readable_endpoint(&failures));
+    }
+    let mut running_projects = BTreeSet::new();
+    let mut mounted_volumes = BTreeSet::new();
+    for row in running
+        .rows
+        .into_iter()
+        .filter(|row| row.profile == profile)
+    {
+        running_projects.extend(row.row.project_name);
+        match inspect_runtime_volume_mounts(
+            cwd,
+            profile,
+            &row.row.container_name,
+            run_runtime_volume_capture,
+        ) {
+            Ok(mounts) => mounted_volumes.extend(mounts.into_iter().map(|mount| mount.name)),
+            Err(error) => failures.push(discovery_failure(
+                profile,
+                "container-inspect",
+                format!("{}: {error}", row.row.container_name),
+            )),
+        }
+    }
+    if endpoint_failed(&failures, profile) {
+        return Err(no_readable_endpoint(&failures));
+    }
+    let names = list_runtime_volume_names(cwd, profile, run_runtime_volume_capture)
+        .map_err(|error| {
+            failures.push(discovery_failure(profile, "volume-list", error));
+            no_readable_endpoint(&failures)
+        })?
         .into_iter()
         .filter(|name| is_effigy_cache_volume(name))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect::<Vec<_>>();
-    // Deletion evidence must be complete: a failed or partial inspection is
-    // an error, never missing metadata that reads as removable (contract 005).
-    let metadata = inspect_runtime_volume_metadata_batch_strict(
-        cwd,
-        profile,
-        &names,
-        run_runtime_volume_capture,
-    )?
-    .into_iter()
-    .map(|entry| (entry.name.clone(), entry))
-    .collect::<BTreeMap<_, _>>();
+    let mut metadata = BTreeMap::new();
+    for chunk in names.chunks(VOLUME_BATCH_SIZE) {
+        let inspected = inspect_runtime_volume_metadata_batch_strict(
+            cwd,
+            profile,
+            chunk,
+            run_runtime_volume_capture,
+        )
+        .map_err(|error| {
+            failures.push(discovery_failure(profile, "volume-inspect", error));
+            no_readable_endpoint(&failures)
+        })?;
+        metadata.extend(
+            inspected
+                .into_iter()
+                .map(|entry| (entry.name.clone(), entry)),
+        );
+    }
     let missing_mount_points = metadata
         .values()
         .filter(|entry| entry.size_bytes.is_none())
@@ -87,57 +127,47 @@ where
         })
         .unwrap_or_default()
     };
-    let entries = collect_global_cache_entries_from_names(
+    let mut entries = collect_global_cache_entries_from_names(
         names,
-        running_projects,
+        &running_projects,
         &metadata,
         &usage_by_mount_point,
     );
-    let verdicts = entries
-        .iter()
-        .map(|cache| {
-            (
-                cache.name.clone(),
-                prune_verdict(&cache.name, &metadata, running_projects),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    Ok(GlobalCacheInventory { entries, verdicts })
-}
-
-/// The prune verdict for one listed candidate. Ownership comes only from the
-/// volume's own Effigy labels; activity comes only from the discovered
-/// running projects keyed by the labelled project.
-fn prune_verdict(
-    name: &str,
-    metadata_by_name: &BTreeMap<String, effigy_catalog::volumes::RuntimeVolumeMetadata>,
-    running_projects: &BTreeSet<String>,
-) -> GlobalCachePruneVerdict {
-    let Some(metadata) = metadata_by_name.get(name) else {
-        // Complete strict inspection records every listed candidate, so this
-        // is not reachable through the runtime path; unproven ownership is
-        // kept intact rather than treated as removable.
-        return GlobalCachePruneVerdict::Foreign(format!(
-            "volume `{name}` has no complete inspection record"
-        ));
-    };
-    match effigy_owned_project(name, metadata) {
-        Ok(project) if running_projects.contains(&project) => {
-            GlobalCachePruneVerdict::OwnedInUse { project }
-        }
-        Ok(_) => GlobalCachePruneVerdict::Removable,
-        Err(reason) => GlobalCachePruneVerdict::Foreign(reason),
+    for entry in &mut entries {
+        entry.in_use |= mounted_volumes.contains(&entry.name)
+            || [
+                effigy_containers::PROJECT_LABEL,
+                effigy_containers::COMPOSE_PROJECT_LABEL,
+            ]
+            .iter()
+            .any(|label| {
+                metadata[&entry.name]
+                    .labels
+                    .get(*label)
+                    .is_some_and(|project| running_projects.contains(project))
+            });
     }
+    failures.sort();
+    failures.dedup();
+    Ok(GlobalCacheInventory {
+        entries,
+        metadata,
+        failures,
+    })
 }
 
-/// The projects with discovered running environments: the authoritative
-/// activity evidence for global cache pruning. A discovery failure is an
-/// error, never an empty inventory (contract 052 R3: unknown grants nothing).
-pub fn discovered_running_projects() -> Result<BTreeSet<String>, EffigyRuntimeError> {
-    Ok(discover_running_environments()?
-        .into_iter()
-        .map(|environment| environment.policy.project_name)
-        .collect())
+pub(super) fn verify_cache_prune_checkout(
+    name: &str,
+    metadata: &RuntimeVolumeMetadata,
+) -> Result<(), String> {
+    effigy_owned_project(name, metadata)?;
+    if !explicitly_disposable(metadata) {
+        return Err(format!(
+            "volume `{name}` has no explicit `com.effigy.persist=false` label"
+        ));
+    }
+    MissingCheckout::prove(metadata)?;
+    Ok(())
 }
 
 pub(super) fn project_is_running(
