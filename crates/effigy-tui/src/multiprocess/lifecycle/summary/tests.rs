@@ -325,3 +325,27 @@ fn host_failure_is_named_with_its_own_output_and_quit_has_no_failure_section() {
     ];
     assert!(super::failure_output(&quit_entries, &logs).is_empty());
 }
+
+#[test]
+fn failed_workload_with_error_prefix_keeps_later_unindented_lines() {
+    let styled = |line: &str| LogEntry {
+        styles: Some(Vec::new()),
+        kind: LogEntryKind::Stdout,
+        line: format!("{line}\n"),
+    };
+    let logs = VecDeque::from([
+        styled("[error] connection refused"),
+        styled("Error: ECONNREFUSED 127.0.0.1:5432"),
+        styled("panic: failed to start server"),
+    ]);
+
+    let tail = failure_log_tail(&logs);
+    assert_eq!(
+        tail,
+        vec![
+            "[error] connection refused",
+            "Error: ECONNREFUSED 127.0.0.1:5432",
+            "panic: failed to start server",
+        ]
+    );
+}

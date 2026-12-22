@@ -284,17 +284,14 @@ impl Shared {
     /// written right before close reach the summary even without a trailing
     /// `OutputReady` event, then read until caught up (bounded).
     fn drain_all_logs(&mut self) {
-        const MAX_FINAL_PASSES: usize = 64;
-        for follower in self.followers.values_mut() {
-            follower.ready_through = None;
-        }
-        for _ in 0..MAX_FINAL_PASSES {
-            let before = self.queue.len();
-            self.read_logs();
-            if self.queue.len() == before {
-                break;
-            }
-        }
+        let root = &self.root;
+        let run = self.run;
+        drain_follower_logs(
+            &mut self.followers,
+            &self.styled_through,
+            &mut self.queue,
+            |sequence, stream, offset, max| read_run_log(root, run, sequence, stream, offset, max),
+        );
     }
 
     /// Unthrottled final status and log poll for every environment host process.
@@ -358,53 +355,83 @@ impl Shared {
     }
 
     fn read_logs(&mut self) {
-        for (name, follower) in &mut self.followers {
-            for (slot, stream) in [Stream::Stdout, Stream::Stderr].into_iter().enumerate() {
-                let max = readable_bytes(follower.ready_through, follower.cursors[slot].offset);
-                if max == 0 {
-                    continue;
-                }
-                let Observed::Verified(read, _) = read_run_log(
-                    &self.root,
-                    self.run,
-                    follower.sequence,
-                    stream,
-                    follower.cursors[slot].offset,
-                    max,
-                ) else {
-                    continue;
-                };
-                let mut output = follower.cursors[slot].consume(&read, false);
-                if output.truncated {
-                    self.queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] capture truncated: log append failed; inspect this run before restarting"));
-                }
-                if output.failed {
-                    self.queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] output follow stopped: invalid plain UTF-8 or control bytes; restart the producer"));
-                }
-                if output.gap {
-                    self.queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] output gap: older canonical bytes expired; resuming the retained log"));
-                }
-                // Bytes already sent as live styles keep their colour; only
-                // the rest of a followed log renders as plain text.
-                let covered = self.styled_through.get(name).copied().unwrap_or(0);
-                if let Some(cut) = covered.checked_sub(output.from).filter(|cut| *cut > 0) {
-                    let cut = cut as usize;
-                    if cut >= output.text.len() {
-                        continue;
-                    }
-                    output.text = output.text[cut..].to_owned();
-                    output.from = covered;
-                }
-                if output.text.is_empty() {
-                    continue;
-                }
-                let chunk = output.chunk();
-                self.queue.push_back(event(
-                    name,
-                    ProcessEventKind::Styled,
-                    &serde_json::to_string(&chunk).expect("typed style event"),
-                ));
+        let root = &self.root;
+        let run = self.run;
+        read_follower_logs(
+            &mut self.followers,
+            &self.styled_through,
+            &mut self.queue,
+            |sequence, stream, offset, max| read_run_log(root, run, sequence, stream, offset, max),
+        );
+    }
+}
+
+fn drain_follower_logs(
+    followers: &mut BTreeMap<String, Follower>,
+    styled_through: &BTreeMap<String, u64>,
+    queue: &mut VecDeque<ProcessEvent>,
+    mut read: impl FnMut(i64, Stream, u64, usize) -> Observed<effigy_kernel::run::LogRead>,
+) {
+    const MAX_FINAL_PASSES: usize = 64;
+    for follower in followers.values_mut() {
+        follower.ready_through = None;
+    }
+    for _ in 0..MAX_FINAL_PASSES {
+        let before = queue.len();
+        read_follower_logs(followers, styled_through, queue, &mut read);
+        if queue.len() == before {
+            break;
+        }
+    }
+}
+
+fn read_follower_logs(
+    followers: &mut BTreeMap<String, Follower>,
+    styled_through: &BTreeMap<String, u64>,
+    queue: &mut VecDeque<ProcessEvent>,
+    mut read: impl FnMut(i64, Stream, u64, usize) -> Observed<effigy_kernel::run::LogRead>,
+) {
+    for (name, follower) in followers {
+        for (slot, stream) in [Stream::Stdout, Stream::Stderr].into_iter().enumerate() {
+            let max = readable_bytes(follower.ready_through, follower.cursors[slot].offset);
+            if max == 0 {
+                continue;
             }
+            let Observed::Verified(log_read, _) =
+                read(follower.sequence, stream, follower.cursors[slot].offset, max)
+            else {
+                continue;
+            };
+            let mut output = follower.cursors[slot].consume(&log_read, false);
+            if output.truncated {
+                queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] capture truncated: log append failed; inspect this run before restarting"));
+            }
+            if output.failed {
+                queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] output follow stopped: invalid plain UTF-8 or control bytes; restart the producer"));
+            }
+            if output.gap {
+                queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] output gap: older canonical bytes expired; resuming the retained log"));
+            }
+            // Bytes already sent as live styles keep their colour; only
+            // the rest of a followed log renders as plain text.
+            let covered = styled_through.get(name).copied().unwrap_or(0);
+            if let Some(cut) = covered.checked_sub(output.from).filter(|cut| *cut > 0) {
+                let cut = cut as usize;
+                if cut >= output.text.len() {
+                    continue;
+                }
+                output.text = output.text[cut..].to_owned();
+                output.from = covered;
+            }
+            if output.text.is_empty() {
+                continue;
+            }
+            let chunk = output.chunk();
+            queue.push_back(event(
+                name,
+                ProcessEventKind::Styled,
+                &serde_json::to_string(&chunk).expect("typed style event"),
+            ));
         }
     }
 }
@@ -573,6 +600,7 @@ impl SessionProcesses for RunSource {
             &shared.exits,
             &host_failures,
             self.startup_tab.as_deref(),
+            shared.startup_finished,
             shared.closed.as_ref(),
         );
         drop(shared);
@@ -609,8 +637,9 @@ impl SessionProcesses for RunSource {
             let mut shared = self.shared();
             shared.pump();
             if shared.queue.len() > MAX_BUFFERED_EVENTS {
-                let excess = shared.queue.len() - MAX_BUFFERED_EVENTS;
-                shared.queue.drain(..excess);
+                // Keep the earliest events (which hold startup errors) and drop
+                // newer overflow during teardown.
+                shared.queue.truncate(MAX_BUFFERED_EVENTS);
             }
             if shared.socket_closed {
                 shared.drain_all_logs();
@@ -640,31 +669,43 @@ impl SessionProcesses for RunSource {
     }
 }
 
+/// Whether a closed error represents a failed start (including `health_wait`,
+/// which runs after `StartupFinished` is emitted).
+fn is_startup_failure(closed: &Closed) -> bool {
+    closed
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains(" did not start: "))
+}
+
 /// Build the session entry states reported in Process Results.
-/// When the run itself closed with an error, mark the output tab and any
-/// failed host process tabs as failed so their output is surfaced after the
-/// TUI closes. On a normal quit or Ctrl+C (`closed` without an error), do not
-/// mark them failed.
+/// When the run itself failed to start, mark the output tab and any failed
+/// host process tabs as failed so their output is surfaced after the TUI
+/// closes. A post-startup workload crash leaves the output tab unmarked, and a
+/// normal quit or Ctrl+C (`closed` without an error) marks neither failed.
 fn session_entry_states(
     exits: &BTreeMap<String, SessionEntryState>,
     host_failures: &[(String, (String, Option<i32>))],
     startup_tab: Option<&str>,
+    startup_finished: bool,
     closed: Option<&Closed>,
 ) -> Vec<(String, SessionEntryState)> {
     let mut entries = exits.clone();
     if let Some(closed) = closed {
         if closed.error.is_some() {
-            if let Some(tab) = startup_tab {
-                let detail = closed
-                    .code
-                    .map_or_else(|| "failed".to_owned(), |code| format!("exit={code}"));
-                entries.insert(
-                    tab.to_owned(),
-                    SessionEntryState::Failed {
-                        detail,
-                        exit: closed.code,
-                    },
-                );
+            if !startup_finished || is_startup_failure(closed) {
+                if let Some(tab) = startup_tab {
+                    let detail = closed
+                        .code
+                        .map_or_else(|| "failed".to_owned(), |code| format!("exit={code}"));
+                    entries.insert(
+                        tab.to_owned(),
+                        SessionEntryState::Failed {
+                            detail,
+                            exit: closed.code,
+                        },
+                    );
+                }
             }
             for (name, (detail, exit)) in host_failures {
                 entries.insert(
@@ -1299,12 +1340,12 @@ mod startup_failure_summary_tests {
         );
         let host_failures = vec![("api".to_owned(), ("failed".to_owned(), None))];
         let closed = Closed {
-            error: Some("managed task `dev` did not start".to_owned()),
+            error: Some("managed task `dev` (profile `default`) did not start: `up` exited 1".to_owned()),
             code: Some(1),
         };
 
         let states: BTreeMap<String, SessionEntryState> =
-            session_entry_states(&exits, &host_failures, Some("lifecycle"), Some(&closed))
+            session_entry_states(&exits, &host_failures, Some("lifecycle"), false, Some(&closed))
                 .into_iter()
                 .collect();
 
@@ -1347,7 +1388,7 @@ mod startup_failure_summary_tests {
 
         for closed in [None, Some(&clean_close)] {
             let states: BTreeMap<String, SessionEntryState> =
-                session_entry_states(&exits, &host_failures, Some("lifecycle"), closed)
+                session_entry_states(&exits, &host_failures, Some("lifecycle"), true, closed)
                     .into_iter()
                     .collect();
             assert!(!states.contains_key("lifecycle"));
@@ -1356,6 +1397,110 @@ mod startup_failure_summary_tests {
                 .values()
                 .all(|state| !matches!(state, SessionEntryState::Failed { .. })));
         }
+    }
+
+    #[test]
+    fn post_startup_workload_crash_does_not_mark_output_tab_failed() {
+        let mut exits = BTreeMap::new();
+        exits.insert(
+            "api".to_owned(),
+            SessionEntryState::Failed {
+                detail: "exit=1".to_owned(),
+                exit: Some(1),
+            },
+        );
+        let closed = Closed {
+            error: Some("managed task `dev` (profile `default`) exited non-zero: api".to_owned()),
+            code: Some(1),
+        };
+
+        let states: BTreeMap<String, SessionEntryState> =
+            session_entry_states(&exits, &[], Some("lifecycle"), true, Some(&closed))
+                .into_iter()
+                .collect();
+        assert!(
+            !states.contains_key("lifecycle"),
+            "output tab should not be marked failed for a post-startup workload crash"
+        );
+        assert!(matches!(
+            states.get("api"),
+            Some(SessionEntryState::Failed { .. })
+        ));
+
+        // A `health_wait` failure occurs after `StartupFinished` but carries
+        // ` did not start: `, so it still marks the output tab failed.
+        let health_closed = Closed {
+            error: Some(
+                "managed task `dev` (profile `default`) did not start: route not ready".to_owned(),
+            ),
+            code: None,
+        };
+        let health_states: BTreeMap<String, SessionEntryState> =
+            session_entry_states(&exits, &[], Some("lifecycle"), true, Some(&health_closed))
+                .into_iter()
+                .collect();
+        assert!(matches!(
+            health_states.get("lifecycle"),
+            Some(SessionEntryState::Failed { .. })
+        ));
+    }
+
+    #[test]
+    fn drain_follower_logs_reads_bytes_written_after_last_output_ready() {
+        use super::{drain_follower_logs, Follower};
+        use effigy_kernel::custody::Stream;
+        use effigy_kernel::observe::{Evidence, Observed};
+        use effigy_kernel::run::LogRead;
+        use std::collections::VecDeque;
+
+        let initial = b"[environment] starting\n";
+        let trailing = b"[error] late failure\n  Next: fix it\n";
+        let mut full = Vec::from(initial.as_slice());
+        full.extend_from_slice(trailing.as_slice());
+
+        let mut followers = BTreeMap::from([(
+            "api".to_owned(),
+            Follower {
+                sequence: 1,
+                cursors: Default::default(),
+                // Simulate missing `OutputReady` for the trailing bytes.
+                ready_through: Some(initial.len() as u64),
+            },
+        )]);
+        let styled_through = BTreeMap::from([("api".to_owned(), initial.len() as u64)]);
+        let mut queue = VecDeque::new();
+
+        drain_follower_logs(
+            &mut followers,
+            &styled_through,
+            &mut queue,
+            |_seq, stream, offset, max| {
+                let data = match stream {
+                    Stream::Stdout => full.as_slice(),
+                    Stream::Stderr => &[],
+                };
+                let start = (offset as usize).min(data.len());
+                let end = (start + max).min(data.len());
+                Observed::Verified(
+                    LogRead {
+                        from: offset,
+                        bytes: data[start..end].to_vec(),
+                        end: data.len() as u64,
+                        truncated: false,
+                    },
+                    Evidence::new("test-log".to_owned(), None).expect("evidence"),
+                )
+            },
+        );
+
+        let texts: String = queue
+            .iter()
+            .filter_map(|event| {
+                serde_json::from_str::<effigy_core::terminal_text::StyledChunk>(&event.payload).ok()
+            })
+            .flat_map(|chunk| chunk.spans.into_iter().map(|span| span.text))
+            .collect();
+        assert_eq!(texts, String::from_utf8_lossy(trailing));
     }
 
     #[test]

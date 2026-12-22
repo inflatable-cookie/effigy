@@ -94,19 +94,21 @@ fn failure_log_tail(logs: &VecDeque<LogEntry>) -> Vec<String> {
     if all_lines.is_empty() {
         return Vec::new();
     }
-    // Prefer output up through `[managed] startup failed:` so teardown lines
-    // that follow (such as long VirtioFS warnings) never bury the cause.
-    let scope = match all_lines
+    // Only apply `[error]`-block extraction and teardown scoping to the
+    // managed startup output log (marked by `[managed] startup failed:`).
+    // Workloads and host processes keep their trailing lines so app logs that
+    // prefix lines with `[error]` never lose later unindented failure text.
+    if let Some(idx) = all_lines
         .iter()
         .rposition(|line| line.trim_start().starts_with(STARTUP_FAILED_MARKER))
     {
-        Some(idx) => &all_lines[..=idx],
-        None => &all_lines[..],
-    };
-    if let Some(block) = extract_error_block(scope) {
-        return block;
+        let scope = &all_lines[..=idx];
+        if let Some(block) = extract_error_block(scope) {
+            return block;
+        }
+        return bounded_log_tail(scope, FAILURE_TAIL_LINES, FAILURE_TAIL_MAX_BYTES);
     }
-    bounded_log_tail(scope, FAILURE_TAIL_LINES, FAILURE_TAIL_MAX_BYTES)
+    bounded_log_tail(&all_lines, FAILURE_TAIL_LINES, FAILURE_TAIL_MAX_BYTES)
 }
 
 fn extract_log_lines(logs: &VecDeque<LogEntry>) -> Vec<String> {

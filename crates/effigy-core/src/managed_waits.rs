@@ -592,7 +592,6 @@ impl EntryWaits {
             environment.state = EntryPhase::Failed;
             environment.since = now;
         }
-        let detail = detail.strip_prefix("environment ").unwrap_or(detail);
         let dependents = self
             .order
             .entries()

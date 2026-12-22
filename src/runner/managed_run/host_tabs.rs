@@ -215,6 +215,27 @@ impl HostStatus {
     }
 }
 
+/// Map a host process's published wait and observed status to a failure
+/// summary. Exits caused by stop signals (`128 + signal` for HUP/INT/KILL/TERM)
+/// during teardown are not reported as failures.
+pub(in crate::runner) fn host_failed_detail(
+    wait: Option<&EntryState>,
+    status: &HostStatus,
+) -> Option<(String, Option<i32>)> {
+    if wait.is_some_and(|state| state.phase == EntryPhase::Failed) {
+        return Some(("failed".to_owned(), None));
+    }
+    match status {
+        HostStatus::Failed => Some(("failed".to_owned(), None)),
+        HostStatus::Exited(code)
+            if *code != 0 && !(*code > 128 && effigy_process::interrupted_signal(*code - 128)) =>
+        {
+            Some((format!("exit={code}"), Some(*code)))
+        }
+        _ => None,
+    }
+}
+
 /// Only typed owner/journal observations can change a pane's status.
 fn observed_status(tab: &HostProcessTab, view: &HostPaneObservation) -> HostStatus {
     use effigy_kernel::run::Phase;
@@ -480,19 +501,10 @@ impl HostFollower {
     }
 
     /// Failure summary `(detail, exit_code)` when this host process failed.
+    /// Exits caused by stop signals (128 + HUP/INT/KILL/TERM) during teardown
+    /// are not reported as failures.
     pub(in crate::runner) fn failed_detail(&self) -> Option<(String, Option<i32>)> {
-        if self
-            .wait
-            .as_ref()
-            .is_some_and(|state| state.phase == EntryPhase::Failed)
-        {
-            return Some(("failed".to_owned(), None));
-        }
-        match self.status {
-            HostStatus::Failed => Some(("failed".to_owned(), None)),
-            HostStatus::Exited(code) if code != 0 => Some((format!("exit={code}"), Some(code))),
-            _ => None,
-        }
+        host_failed_detail(self.wait.as_ref(), &self.status)
     }
 
     /// New complete log lines, each with the status it reports (if any), and
@@ -1263,6 +1275,38 @@ mod tests {
         assert_eq!(
             HostStart::capture(&dir.path().join("absent.log")),
             HostStart::Fresh(None)
+        );
+    }
+
+    #[test]
+    fn host_teardown_signal_exit_is_not_reported_as_failed() {
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGKILL, libc::SIGTERM] {
+            let code = 128 + signal;
+            assert_eq!(
+                super::host_failed_detail(None, &super::HostStatus::Exited(code)),
+                None,
+                "stop signal exit {code} must not be reported as failed"
+            );
+        }
+        assert_eq!(
+            super::host_failed_detail(None, &super::HostStatus::Exited(0)),
+            None
+        );
+        assert_eq!(
+            super::host_failed_detail(None, &super::HostStatus::Exited(2)),
+            Some(("exit=2".to_owned(), Some(2)))
+        );
+        // Crash signal (SIGSEGV = 11 -> 139) remains a failure.
+        assert_eq!(
+            super::host_failed_detail(None, &super::HostStatus::Exited(128 + libc::SIGSEGV)),
+            Some((
+                format!("exit={}", 128 + libc::SIGSEGV),
+                Some(128 + libc::SIGSEGV)
+            ))
+        );
+        assert_eq!(
+            super::host_failed_detail(None, &super::HostStatus::Failed),
+            Some(("failed".to_owned(), None))
         );
     }
 }

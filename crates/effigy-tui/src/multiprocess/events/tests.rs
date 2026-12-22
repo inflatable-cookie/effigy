@@ -130,3 +130,91 @@ fn fake_hybrid_progress_reaches_the_services_frame_during_startup() {
     assert!(after.contains("route published"), "{after}");
     println!("BEFORE SERVICES FRAME\n{before}\nAFTER SERVICES FRAME\n{after}");
 }
+
+#[test]
+fn drain_pending_events_reads_past_startup_transitions_into_logs() {
+    use super::drain_pending_events;
+    use crate::multiprocess::diagnostics::RuntimeDiagnostics;
+    use crate::multiprocess::state::SessionState;
+    use crate::multiprocess::{SessionEntryState, SessionProcesses};
+    use effigy_process::{ProcessEvent, ProcessEventKind, ProcessManagerError, ShutdownProgress};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct QueuedSource(Mutex<VecDeque<ProcessEvent>>);
+
+    impl SessionProcesses for QueuedSource {
+        fn next_event_timeout(&self, _timeout: Duration) -> Option<ProcessEvent> {
+            self.0.lock().unwrap().pop_front()
+        }
+        fn send_input(&self, _process: &str, _input: &str) -> Result<(), ProcessManagerError> {
+            Ok(())
+        }
+        fn terminate_process(&self, _process: &str) -> Result<(), ProcessManagerError> {
+            Ok(())
+        }
+        fn restart_process(&self, _process: &str) -> Result<(), ProcessManagerError> {
+            Ok(())
+        }
+        fn startup_finished(&self) -> bool {
+            false
+        }
+        fn cancel_startup(&self) {}
+        fn take_startup_error(&self) -> Option<ProcessManagerError> {
+            None
+        }
+        fn entry_states(&self) -> Vec<(String, SessionEntryState)> {
+            Vec::new()
+        }
+        fn terminate_all_graceful_with_progress(
+            &self,
+            _timeout: Duration,
+            _on_progress: &mut dyn FnMut(ShutdownProgress),
+        ) {
+        }
+    }
+
+    let styled = |process: &str, text: &str| ProcessEvent {
+        process: process.to_owned(),
+        kind: ProcessEventKind::Styled,
+        payload: serde_json::to_string(&effigy_core::terminal_text::StyledChunk {
+            offset: 0,
+            spans: vec![effigy_core::terminal_text::StyledSpan {
+                text: text.to_owned(),
+                style: effigy_core::terminal_text::Style::default(),
+            }],
+        })
+        .expect("styled chunk"),
+        chunk: None,
+    };
+
+    let source = QueuedSource(Mutex::new(VecDeque::from([
+        ProcessEvent {
+            process: "lifecycle".to_owned(),
+            kind: ProcessEventKind::Started,
+            payload: String::new(),
+            chunk: None,
+        },
+        styled("lifecycle", "[error] boom\n"),
+        ProcessEvent {
+            process: "lifecycle".to_owned(),
+            kind: ProcessEventKind::StartupFailed,
+            payload: String::new(),
+            chunk: None,
+        },
+        styled("lifecycle", "  Next: fix it\n"),
+    ])));
+    let mut state = SessionState::new(vec!["lifecycle".to_owned()], 40, 120, 500);
+    let mut diagnostics = RuntimeDiagnostics::from_env();
+
+    drain_pending_events(&source, &mut state, &mut diagnostics, false);
+
+    let joined: String = state
+        .logs_for("lifecycle")
+        .expect("lifecycle log")
+        .iter()
+        .map(|entry| entry.line.as_str())
+        .collect();
+    assert!(joined.contains("[error] boom"), "{joined}");
+    assert!(joined.contains("Next: fix it"), "{joined}");
+}
