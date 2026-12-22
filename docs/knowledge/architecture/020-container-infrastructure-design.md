@@ -479,7 +479,10 @@ volumes. `container cache list/prune` classifies those build caches;
 volumes, and global orphans. Global cache prune requires the volume's own
 Effigy ownership labels (`com.effigy.managed`, `com.effigy.project`,
 `com.effigy.volume-name`). Both global prune commands require an explicit
-disposable persistence label and a provably missing checkout. They protect
+disposable persistence label and a provably missing checkout. Paths under
+conventional mount roots require evidence that the checkout filesystem is
+available. Global prune warns when checkout ownership cannot be resolved.
+Both commands protect
 mounted volumes and volumes owned by a running project. Global orphan
 classification compares both original and compact names against the checkout's
 declarations. Explicit destructive operations require confirmation.
@@ -491,8 +494,9 @@ Colima forwards arguments through a VM command string. Container-list,
 mount-inspect, volume-list and volume-inspect failures protect the affected
 endpoint. List reports can retain rows from successful probes and mark gaps
 with `complete: false` and per-profile `failures`. Prune applies through the
-endpoints that supplied complete evidence and exits 1 if discovery was
-partial, with the effects and failures in JSON `error.details`.
+endpoints that supplied complete evidence. A failed removal stops further
+removals on that endpoint. Prune exits 1 for incomplete discovery or removal,
+with completed effects and endpoint failures in JSON `error.details`.
 
 ```sh
 effigy container cache list --global

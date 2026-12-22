@@ -1020,8 +1020,10 @@ never an absence (contract 052 R3). Profile-wide cache prune additionally
 requires `com.effigy.persist=false` and an absolute `com.effigy.repo-root`
 whose absence can be verified. If `com.effigy.checkout` is also present, that
 path must be verifiably absent too. Cleanup keeps volumes with missing
-repo-root labels, relative or unreadable paths, or existing checkouts. A mount or a running
-container for the labelled project on that endpoint also protects the volume.
+repo-root labels, relative or unreadable paths, or existing checkouts. An
+absent checkout under `/Volumes`, `/mnt`, `/media` or `/run/media` requires
+evidence of a mounted filesystem beneath that directory. A mounted volume or
+a running container for its labelled project also protects the volume.
 The inventory lists Effigy's `efv-` candidates and reports a cache it cannot
 classify as `unknown`. Names and contents confer no removal authority.
 
@@ -1034,9 +1036,13 @@ out of the orphan classification.
 Global cache and volume cleanup and repo-scoped dormant cleanup evaluate
 container listing, mount inspection, volume listing and volume inspection on
 each endpoint. A failure in any of those probes prevents all removal on that
-endpoint. Partial cleanup exits 1 after processing readable endpoints and
-includes `complete: false`, `failures` and the removal report in JSON
-`error.details`. With no readable target, the command fails before removal.
+endpoint. A failed removal stops further removals on its endpoint and is
+reported as `volume-remove`. Partial cleanup exits 1 after processing the
+other endpoints and includes `complete: false`, `failures` and the removal
+report in JSON `error.details`. With no readable target, the command fails
+before removal. Unresolved checkout ownership keeps the affected volume and
+is reported as a warning in global prune. Dormant prune uses its own checkout
+verification and reports unverified candidates by count.
 Global cache list targets one endpoint and exits 0 when it can read that
 endpoint, with `result.complete` and `result.failures` recording any gaps in
 discovery elsewhere.

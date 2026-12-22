@@ -676,9 +676,11 @@ have gone stale as the repo evolved.
 
 When Docker or a Colima profile is unavailable, cleanup can still remove
 eligible volumes on healthy endpoints. A partial prune exits 1 and names the
-skipped endpoint. With `--json`, read `error.details.failures` alongside the
-removal counts before retrying. Global cleanup preserves volumes owned by
-existing checkouts, including stopped stacks.
+failed endpoint. With `--json`, read `error.details.failures` alongside the
+removal counts before retrying. A `volume-remove` failure means the runtime
+refused a removal or became unavailable during cleanup. Global cleanup
+preserves volumes owned by existing checkouts, including stopped stacks, and
+keeps volumes on checkout drives it cannot confirm are mounted.
 
 ### Symptom: `cannot verify ownership of volume ...` after upgrading Effigy
 

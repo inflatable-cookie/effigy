@@ -76,6 +76,112 @@ fn volume_prune_skips_each_failed_endpoint_and_removes_only_proven_orphans() {
 }
 
 #[test]
+fn global_prunes_keep_volumes_when_the_checkout_mount_is_unavailable() {
+    let fixture = runtime_fixture();
+    let root = fixture.path();
+    // Use a fresh, absent mount name without creating anything at a host
+    // mount root. The fake runtime only supplies the checkout label.
+    let checkout = Path::new("/Volumes")
+        .join(root.file_name().unwrap())
+        .join("worktrees/checkout");
+    fs::write(root.join("colima-volumes"), "efv-offline\n").unwrap();
+    fs::write(root.join("docker-volumes"), "").unwrap();
+    write_volume(
+        root,
+        "colima",
+        "efv-offline",
+        json!({
+            "com.effigy.managed": "true",
+            "com.effigy.project": "offline-dev",
+            "com.effigy.volume-name": "efv-offline",
+            "com.effigy.persist": "false",
+            "com.effigy.repo-root": checkout,
+        }),
+    );
+    for (command, args) in [
+        ("volume", &["prune", "--global", "--orphans", "--yes"][..]),
+        ("cache", &["prune", "--global", "--yes"][..]),
+    ] {
+        let report = run_cleanup(root, command, args, 0);
+        assert_eq!(report["removed_count"], 0, "{report}");
+        assert_eq!(report["complete"], true, "{report}");
+        assert!(
+            report["warnings"]
+                .to_string()
+                .contains("checkout mount under `/Volumes` could not be confirmed"),
+            "{report}"
+        );
+    }
+    assert_removals(root, &[]);
+}
+
+#[test]
+fn global_volume_prune_preserves_effects_when_either_endpoint_refuses_removal() {
+    for (failed, profile, survivor) in [
+        ("colima", "effigy", "docker"),
+        ("docker", "docker", "colima"),
+    ] {
+        let fixture = runtime_fixture();
+        let root = fixture.path();
+        let failed_volume = format!("{failed}-cache");
+        let survivor_volume = format!("{survivor}-cache");
+        let skipped_volume = format!("{failed}-extra");
+        fs::write(root.join(format!("{failed}-failure")), "volume rm").unwrap();
+        fs::write(
+            root.join(format!("{failed}-volumes")),
+            format!("{failed_volume}\n{skipped_volume}\n"),
+        )
+        .unwrap();
+        for name in [&failed_volume, &skipped_volume] {
+            write_volume(
+                root,
+                failed,
+                name,
+                json!({
+                    "com.effigy.managed": "true",
+                    "com.effigy.persist": "false",
+                    "com.effigy.repo-root": root.join("removed-checkout"),
+                }),
+            );
+        }
+        let report = run_cleanup(
+            root,
+            "volume",
+            &["prune", "--global", "--orphans", "--yes"],
+            1,
+        );
+        assert_eq!(report["complete"], false, "{report}");
+        assert_eq!(report["removed_count"], 1, "{report}");
+        assert_eq!(report["skipped_count"], 2, "{report}");
+        let failure = &report["failures"][0];
+        assert_eq!(failure["profile"], profile, "{report}");
+        assert_eq!(failure["stage"], "volume-remove", "{report}");
+        assert!(
+            failure["error"].as_str().unwrap().contains(&failed_volume),
+            "{report}"
+        );
+        let rows = report["volumes"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row["name"] == survivor_volume && row["removed"] == true),
+            "{report}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row["name"] == failed_volume && row["removed"] == false),
+            "{report}"
+        );
+        assert_removals(
+            root,
+            &[
+                "colima nerdctl --profile effigy -- volume rm colima-cache",
+                "docker volume rm docker-cache",
+            ],
+        );
+    }
+}
+
+#[test]
 fn volume_and_cache_prune_fail_when_their_targets_cannot_be_read() {
     let fixture = runtime_fixture();
     let root = fixture.path();
@@ -136,11 +242,15 @@ fn global_cache_list_succeeds_on_its_target_and_partial_prune_keeps_live_checkou
 
 #[test]
 fn dormant_volume_prune_continues_on_the_checkout_verified_endpoint() {
-    let fixture = runtime_fixture();
-    let root = fixture.path().canonicalize().unwrap();
-    fs::write(
-        root.join("effigy.toml"),
-        r#"
+    for (probe, stage) in [
+        ("volume inspect", "volume-inspect"),
+        ("volume rm", "volume-remove"),
+    ] {
+        let fixture = runtime_fixture();
+        let root = fixture.path().canonicalize().unwrap();
+        fs::write(
+            root.join("effigy.toml"),
+            r#"
 [containers]
 default = "web"
 
@@ -152,37 +262,40 @@ primary_service = "workspace"
 catalog = "workspace-rust-bun"
 working_subdir = "."
 "#,
-    )
-    .unwrap();
-    fs::write(root.join("docker-failure"), "volume inspect").unwrap();
-    for provider in ["docker", "colima"] {
-        let name = format!("{provider}-stale");
-        fs::write(
-            root.join(format!("{provider}-volumes")),
-            format!("{name}\n"),
         )
         .unwrap();
-        write_volume(
-            &root,
-            provider,
-            &name,
-            json!({
-                "com.effigy.managed": "true",
-                "com.effigy.repo-root": root,
-                "com.effigy.project": "fixture-dev",
-                "com.effigy.service": "workspace",
-                "com.effigy.mount-target": "/old-cache",
-                "com.effigy.persist": "false",
-            }),
-        );
+        fs::write(root.join("docker-failure"), probe).unwrap();
+        for provider in ["docker", "colima"] {
+            let name = format!("{provider}-stale");
+            fs::write(
+                root.join(format!("{provider}-volumes")),
+                format!("{name}\n"),
+            )
+            .unwrap();
+            write_volume(
+                &root,
+                provider,
+                &name,
+                json!({
+                    "com.effigy.managed": "true",
+                    "com.effigy.repo-root": root,
+                    "com.effigy.project": "fixture-dev",
+                    "com.effigy.service": "workspace",
+                    "com.effigy.mount-target": "/old-cache",
+                    "com.effigy.persist": "false",
+                }),
+            );
+        }
+        let prune = run_cleanup(&root, "volume", &["prune", "--dormant", "--yes"], 1);
+        assert_eq!(prune["complete"], false, "{prune}");
+        assert_eq!(prune["removed_count"], 1, "{prune}");
+        assert_eq!(prune["failures"][0]["stage"], stage, "{prune}");
+        let mut expected = vec!["colima nerdctl --profile effigy -- volume rm colima-stale"];
+        if stage == "volume-remove" {
+            expected.push("docker volume rm docker-stale");
+        }
+        assert_removals(&root, &expected);
     }
-    let prune = run_cleanup(&root, "volume", &["prune", "--dormant", "--yes"], 1);
-    assert_eq!(prune["complete"], false, "{prune}");
-    assert_eq!(prune["removed_count"], 1, "{prune}");
-    assert_removals(
-        &root,
-        &["colima nerdctl --profile effigy -- volume rm colima-stale"],
-    );
 }
 
 fn seed_protected_volumes(root: &Path, provider: &str, disposable: &str) {

@@ -1,4 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -356,7 +358,14 @@ where
                                 .insert((profile.to_owned(), entry.name.clone()), checkout);
                         }
                         Ok(_) => {}
-                        Err(_) => {
+                        Err(error) => {
+                            if orphans_only {
+                                inventory.failures.push(discovery_failure(
+                                    profile,
+                                    "repo-ownership",
+                                    error,
+                                ));
+                            }
                             entry.orphaned = false;
                             entry.orphan_reason = None;
                         }
@@ -1001,7 +1010,9 @@ fn checkout_state(path: &Path) -> CheckoutState {
             Ok(_) if ancestor == path => return CheckoutState::Present,
             Ok(_) => {
                 return match ancestor.metadata() {
-                    Ok(metadata) if metadata.is_dir() => CheckoutState::Missing,
+                    Ok(metadata) if metadata.is_dir() => {
+                        missing_checkout_state(&path, ancestor, &metadata)
+                    }
                     Ok(_) => CheckoutState::Unknown(format!(
                         "checkout ancestor `{}` is not a directory",
                         ancestor.display()
@@ -1014,6 +1025,43 @@ fn checkout_state(path: &Path) -> CheckoutState {
         }
     }
     CheckoutState::Unknown("could not resolve a checkout ancestor".to_owned())
+}
+
+fn missing_checkout_state(
+    path: &Path,
+    ancestor: &Path,
+    metadata: &std::fs::Metadata,
+) -> CheckoutState {
+    let resolved = match ancestor.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(error) => return CheckoutState::Unknown(error.to_string()),
+    };
+    // Follow surviving aliases too. A mount directory can disappear when its
+    // drive detaches, or remain as an ordinary directory on the parent disk.
+    let resolved_path = resolved.join(path.strip_prefix(ancestor).expect("checkout ancestor"));
+    for mount_parent in ["/Volumes", "/mnt", "/media", "/run/media"].map(Path::new) {
+        if (path.starts_with(mount_parent) || resolved_path.starts_with(mount_parent))
+            && !checkout_mount_is_available(mount_parent, metadata)
+        {
+            return CheckoutState::Unknown(format!(
+                "checkout mount under `{}` could not be confirmed",
+                mount_parent.display()
+            ));
+        }
+    }
+    CheckoutState::Missing
+}
+
+#[cfg(unix)]
+fn checkout_mount_is_available(mount_parent: &Path, ancestor: &std::fs::Metadata) -> bool {
+    mount_parent
+        .metadata()
+        .is_ok_and(|parent| parent.dev() != ancestor.dev())
+}
+
+#[cfg(not(unix))]
+fn checkout_mount_is_available(_: &Path, _: &std::fs::Metadata) -> bool {
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

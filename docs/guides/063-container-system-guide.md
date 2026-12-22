@@ -1913,12 +1913,14 @@ Safety rules:
 - `--dormant` and `--global` are mutually exclusive
 - prune requires confirmation unless `--yes` is passed
 - prune requires complete container, mount and volume discovery on each
-  endpoint it cleans. If an endpoint is skipped, the command exits 1 and
-  reports the partial effects and failures in JSON `error.details`. If no
-  target endpoint can be read, the command fails before removing anything
+  endpoint it cleans. A failed removal stops further removals on that
+  endpoint. Partial prune exits 1 and reports completed removals and failures
+  in JSON `error.details`. If no target endpoint can be read, the command
+  fails before removing anything
 - global prune only removes explicitly disposable Effigy volumes whose
-  owning checkout is provably missing. Use `--dormant` for stale volumes
-  whose checkout still exists
+  owning checkout is provably missing. If the checkout drive cannot be
+  confirmed, prune keeps the volume and reports why. Use `--dormant` for
+  stale volumes whose checkout still exists
 - prune removes each volume from the endpoint that reported it, even when
   `EFFIGY_COMPOSE_BACKEND` names a different backend
 - persistent app data volumes are never included in orphan or dormant cleanup

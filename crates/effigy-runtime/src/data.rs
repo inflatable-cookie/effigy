@@ -38,7 +38,7 @@ use transfer::{resolve_managed_volume, validate_transfer_path};
 pub use volume_io::volume_identities;
 use volume_io::{hydrate_managed_volumes, run_volume_transfer};
 use volumes::{
-    collect_global_volume_entries, collect_repo_volume_entries, discovery_failure,
+    collect_global_volume_entries, collect_repo_volume_entries, discovery_failure, endpoint_failed,
     verify_repo_prune_volume,
 };
 
@@ -252,7 +252,11 @@ where
             cache_scope_label("profile-wide cache inventory", project_filter, kind_filter);
 
         let mut report = cache_list_global_report(&resolved_profile, &scope_label, &caches);
-        annotate_inventory_failures(&mut report, &inventory.failures);
+        annotate_inventory_failures(
+            &mut report,
+            &inventory.failures,
+            "Incomplete runtime discovery",
+        );
         Ok(render_container_report(report, output_json))
     })
 }
@@ -399,6 +403,7 @@ where
         });
         let mut entries = Vec::new();
         let mut warnings = Vec::new();
+        let mut failures = inventory.failures;
         for (index, cache) in caches.into_iter().enumerate() {
             let done = index as u64 + 1;
             let name = cache.name.clone();
@@ -407,7 +412,7 @@ where
             } else {
                 verify_cache_prune_checkout(&name, &inventory.metadata[&name])
             };
-            if let Err(reason) = &removal {
+            let removed = if let Err(reason) = &removal {
                 progress.update(|_| {
                     ProgressFrame::new(format!("skipping cache volume `{name}`"))
                         .count(Some((done, total)))
@@ -416,24 +421,24 @@ where
                 if !cache.in_use {
                     warnings.push(format!("left {reason}"));
                 }
+                false
             } else {
-                progress.update(|_| {
-                    ProgressFrame::new(format!("removing cache volume `{name}`"))
-                        .count(Some((done, total)))
-                });
-                run_runtime_volume_capture(cwd, &resolved_profile, &remove_volume_command(&name))?;
-                progress.update(|_| {
-                    ProgressFrame::new(format!("removing cache volume `{name}`"))
-                        .count(Some((done, total)))
-                        .event(Some(format!("removed `{name}`")))
-                });
-            }
+                remove_cleanup_volume(
+                    cwd,
+                    &resolved_profile,
+                    &name,
+                    &run_runtime_volume_capture,
+                    &mut failures,
+                    progress,
+                    (done, total),
+                )
+            };
             entries.push(ContainerCachePruneEntry {
                 name: cache.name,
                 kind: cache.kind,
                 size_bytes: cache.size_bytes,
                 project_name: cache.project_name,
-                removed: removal.is_ok(),
+                removed,
                 in_use: cache.in_use,
             });
         }
@@ -443,13 +448,14 @@ where
         let mut report = cache_prune_report(&scope_label, &entries);
         report.json["profile"] = resolved_profile.into();
         annotate_warning_lines(&mut report, &warnings);
-        render_cleanup_report(report, &inventory.failures, output_json)
+        render_cleanup_report(report, &failures, output_json)
     })
 }
 
 fn annotate_inventory_failures(
     report: &mut ContainerCommandReport,
     failures: &[VolumeDiscoveryFailure],
+    partial_message: &str,
 ) {
     report.json["complete"] = failures.is_empty().into();
     report.json["failures"] = serde_json::json!(failures);
@@ -459,7 +465,7 @@ fn annotate_inventory_failures(
             .map(|failure| format!("- {failure}"))
             .collect::<Vec<_>>();
         report.success_text = format!(
-            "[partial] Incomplete runtime discovery\n{}\n{}",
+            "[partial] {partial_message}\n{}\n{}",
             details.join("\n"),
             report.success_text
         );
@@ -471,7 +477,12 @@ fn render_cleanup_report(
     failures: &[VolumeDiscoveryFailure],
     output_json: bool,
 ) -> Result<String, EffigyRuntimeError> {
-    annotate_inventory_failures(&mut report, failures);
+    let failures = failures
+        .iter()
+        .filter(|failure| failure.stage != "repo-ownership")
+        .cloned()
+        .collect::<Vec<_>>();
+    annotate_inventory_failures(&mut report, &failures, "Volume cleanup incomplete");
     if failures.is_empty() {
         Ok(render_container_report(report, output_json))
     } else {
@@ -481,6 +492,46 @@ fn render_cleanup_report(
             output_json,
         })
     }
+}
+
+fn remove_cleanup_volume<F>(
+    cwd: &Path,
+    profile: &str,
+    name: &str,
+    capture: &F,
+    failures: &mut Vec<VolumeDiscoveryFailure>,
+    progress: &CacheVolumeProgress,
+    count: (u64, u64),
+) -> bool
+where
+    F: Fn(&Path, &str, &DockerCommand) -> Result<Output, EffigyRuntimeError>,
+{
+    if endpoint_failed(failures, profile) {
+        progress.update(|_| {
+            ProgressFrame::new(format!("skipping volume `{name}`"))
+                .count(Some(count))
+                .event(Some(format!("earlier removal failed on `{profile}`")))
+        });
+        return false;
+    }
+    progress.update(|_| ProgressFrame::new(format!("removing volume `{name}`")).count(Some(count)));
+    let (removed, event) = match capture(cwd, profile, &remove_volume_command(name)) {
+        Ok(_) => (true, format!("removed `{name}`")),
+        Err(error) => {
+            failures.push(discovery_failure(
+                profile,
+                "volume-remove",
+                format!("`{name}`: {error}"),
+            ));
+            (false, format!("removal failed for `{name}`"))
+        }
+    };
+    progress.update(|_| {
+        ProgressFrame::new(event.clone())
+            .count(Some(count))
+            .event(Some(event))
+    });
+    removed
 }
 
 pub fn run_container_volume_list<F>(
@@ -580,6 +631,12 @@ where
                 .waiting_for(PROBE_VOLUME_REMOVE)
         });
         let mut entries = Vec::new();
+        let mut failures = inventory.failures;
+        let mut warnings = failures
+            .iter()
+            .filter(|failure| failure.stage == "repo-ownership")
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
         for (index, (volume, checkout)) in volumes.into_iter().enumerate() {
             let done = index as u64 + 1;
             let name = volume.name.clone();
@@ -601,34 +658,36 @@ where
                 });
                 continue;
             }
-            if checkout.recheck(&name).is_err() {
-                continue;
-            }
-            progress.update(|_| {
-                ProgressFrame::new(format!("removing volume `{name}`")).count(Some((done, total)))
-            });
-            run_runtime_volume_capture(cwd, &volume.profile, &remove_volume_command(&name))?;
-            progress.update(|_| {
-                ProgressFrame::new(format!("removing volume `{name}`"))
-                    .count(Some((done, total)))
-                    .event(Some(format!("removed `{name}`")))
-            });
+            let removed = match checkout.recheck(&name) {
+                Ok(()) => remove_cleanup_volume(
+                    cwd,
+                    &volume.profile,
+                    &name,
+                    &run_runtime_volume_capture,
+                    &mut failures,
+                    progress,
+                    (done, total),
+                ),
+                Err(reason) => {
+                    warnings.push(format!("left {reason}"));
+                    false
+                }
+            };
             entries.push(ContainerVolumePruneEntry {
                 name: volume.name,
                 backend: volume.backend,
                 profile: volume.profile,
                 project_name: volume.project_name,
                 size_bytes: volume.size_bytes,
-                removed: true,
+                removed,
                 in_use: false,
                 orphan_reason: volume.orphan_reason,
             });
         }
-        render_cleanup_report(
-            volume_prune_report("global runtime volume inventory", "orphans", &entries),
-            &inventory.failures,
-            output_json,
-        )
+        let mut report =
+            volume_prune_report("global runtime volume inventory", "orphans", &entries);
+        annotate_warning_lines(&mut report, &warnings);
+        render_cleanup_report(report, &failures, output_json)
     })
 }
 
@@ -649,7 +708,10 @@ where
             collect_repo_volume_entries(repo_root, false, &run_runtime_volume_capture)?;
         inventory.require_readable_endpoint()?;
         let mut candidates = std::mem::take(&mut inventory.entries);
-        candidates.retain(|volume| volume.orphaned || volume.persist == Some(true));
+        // Check ownership of in-use rows for the anonymous skip count even
+        // when unresolved ownership kept them out of the orphan classification.
+        candidates
+            .retain(|volume| volume.orphaned || volume.persist == Some(true) || volume.in_use);
         let mut persistent_skipped = 0u64;
         let mut unverified_skipped = 0u64;
         let mut disappeared_skipped = 0u64;
@@ -661,7 +723,8 @@ where
             match verify_repo_prune_volume(repo_root, &volume, &run_runtime_volume_capture, true) {
                 Ok(false) => unverified_skipped += 1,
                 Ok(true) if volume.persist == Some(true) => persistent_skipped += 1,
-                Ok(true) => verified.push(volume),
+                Ok(true) if volume.orphaned => verified.push(volume),
+                Ok(true) => {}
                 Err(error) => inventory.failures.push(discovery_failure(
                     &volume.profile,
                     "volume-inspect",
@@ -752,22 +815,22 @@ where
                 });
                 continue;
             }
-            progress.update(|_| {
-                ProgressFrame::new(format!("removing volume `{name}`")).count(Some((done, total)))
-            });
-            run_runtime_volume_capture(repo_root, &volume.profile, &remove_volume_command(&name))?;
-            progress.update(|_| {
-                ProgressFrame::new(format!("removing volume `{name}`"))
-                    .count(Some((done, total)))
-                    .event(Some(format!("removed `{name}`")))
-            });
+            let removed = remove_cleanup_volume(
+                repo_root,
+                &volume.profile,
+                &name,
+                &run_runtime_volume_capture,
+                &mut inventory.failures,
+                progress,
+                (done, total),
+            );
             entries.push(ContainerVolumePruneEntry {
                 name: volume.name,
                 backend: volume.backend,
                 profile: volume.profile,
                 project_name: volume.project_name,
                 size_bytes: volume.size_bytes,
-                removed: true,
+                removed,
                 in_use: false,
                 orphan_reason: volume.orphan_reason,
             });
@@ -1456,11 +1519,9 @@ mod global_cache_prune_tests {
         assert!(commands.borrow().is_empty());
     }
 
-    /// A failed removal propagates the adapter error and is never reported as
-    /// removed; the real adapter already turns nonzero exits into errors, so
-    /// the fake models exactly that.
+    /// A failed removal leaves a partial report and is never counted as removed.
     #[test]
-    fn global_cache_prune_removal_failure_is_propagated_not_marked_removed() {
+    fn global_cache_prune_reports_removal_failure_without_counting_it_as_removed() {
         let mut runtime = FakeRuntime::standard();
         runtime.fail_removal_of = Some(OWNED_STOPPED);
         let removals = Rc::clone(&runtime.removals);
@@ -1474,10 +1535,16 @@ mod global_cache_prune_tests {
             |_cwd: &Path, _endpoint: &str, command: &DockerCommand| runtime.capture(command),
         )
         .expect_err("failed removal must propagate");
-        assert!(
-            error.to_string().contains("Remove volume"),
-            "error names the failed removal: {error}"
-        );
+        let EffigyRuntimeError::PartialVolumeCleanup { report, .. } = error else {
+            panic!("expected a partial cleanup report");
+        };
+        assert_eq!(report.json["removed_count"], 0);
+        assert_eq!(report.json["complete"], false);
+        assert_eq!(report.json["failures"][0]["stage"], "volume-remove");
+        assert!(report.json["failures"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains(OWNED_STOPPED));
         assert!(removals.borrow().is_empty());
     }
 
