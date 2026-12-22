@@ -2000,6 +2000,129 @@ working_dir = "/workspace"
     }
 
     #[test]
+    fn explicit_persistent_schema_declaration_supersedes_earlier_cache_discovery_in_both_service_orders(
+    ) {
+        for consumer_name in ["app", "zzreader"] {
+            let label = format!("explicit-persist-order-{consumer_name}");
+            crate::tests::with_temp_effigy_home(&label, |_home| {
+                let root = crate::tests::temp_repo(&label);
+                let consumer_frag = root.join("infra/dev/catalog/fixture-consumer");
+                let store_frag = root.join("infra/dev/catalog/fixture-zstore");
+                std::fs::create_dir_all(&consumer_frag).expect("mkdir consumer frag");
+                std::fs::create_dir_all(&store_frag).expect("mkdir store frag");
+                std::fs::write(
+                    consumer_frag.join("service.toml"),
+                    "[service]\nname = \"fixture-consumer\"\ncategory = \"runtime\"\n",
+                )
+                .expect("write consumer schema");
+                std::fs::write(
+                    consumer_frag.join("compose.fragment.yml"),
+                    r#"services:
+  {{ service_name }}:
+    image: alpine
+    volumes:
+      - {{ project_name }}-zstore-data:/workspace/target
+"#,
+                )
+                .expect("write consumer template");
+                std::fs::write(
+                    store_frag.join("service.toml"),
+                    r#"[service]
+name = "fixture-zstore"
+category = "database"
+
+[volumes.data]
+mount = "/srv/store/target"
+named = true
+persist = true
+"#,
+                )
+                .expect("write store schema");
+                std::fs::write(
+                    store_frag.join("compose.fragment.yml"),
+                    r#"services:
+  {{ service_name }}:
+    image: alpine
+    volumes:
+      - {{ project_name }}-zstore-data:/srv/store/target
+"#,
+                )
+                .expect("write store template");
+                std::fs::write(
+                    root.join("effigy.toml"),
+                    format!(
+                        r#"
+[containers]
+default = "web"
+
+[containers.web]
+primary_service = "{consumer_name}"
+
+[containers.web.services.{consumer_name}]
+catalog = "fixture-consumer"
+
+[containers.web.services.zstore]
+catalog = "fixture-zstore"
+
+[systems.dev]
+default_workspace = "{consumer_name}"
+
+[systems.dev.workspaces.{consumer_name}]
+container = "web"
+working_dir = "/workspace"
+"#
+                    ),
+                )
+                .expect("write manifest");
+
+                let policy = crate::tests::fixture_policy(&root, Some("web")).expect("policy");
+                let raw_name = format!("{}-zstore-data", policy.project_name);
+                let compact_name = compact_named_volume_name(&raw_name);
+                let managed = policy
+                    .managed_volumes
+                    .iter()
+                    .find(|volume| volume.name == raw_name)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "expected managed volume `{raw_name}` for consumer `{consumer_name}`"
+                        )
+                    });
+                assert!(
+                    managed.persist,
+                    "explicit persist=true must survive in managed inventory for consumer `{consumer_name}`"
+                );
+
+                let calls = root.join("calls");
+                let script = "  *' volume ls --quiet '*) ;;\n  *' volume create '*) ;;\n";
+                let bin = fake_runtime(&root, &calls, script);
+                let _guard = PathGuard::with_docker_bin(&bin);
+
+                admit_compose_volume_effect(&root, &policy, false, None)
+                    .expect("admission succeeds");
+
+                let calls_text = std::fs::read_to_string(&calls).expect("read calls");
+                let create_line = calls_text
+                    .lines()
+                    .find(|line| line.contains("volume create") && line.ends_with(&compact_name))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "expected volume create for `{compact_name}` (consumer `{consumer_name}`) in: {calls_text}"
+                        )
+                    });
+                assert!(
+                    create_line.contains(&format!("{PERSIST_LABEL}=true")),
+                    "explicit persist=true must win regardless of service order (`{consumer_name}`): {create_line}"
+                );
+                assert!(
+                    !create_line.contains(&format!("{PERSIST_LABEL}=false")),
+                    "explicit persist=true must never become false (`{consumer_name}`): {create_line}"
+                );
+                let _ = std::fs::remove_dir_all(root);
+            });
+        }
+    }
+
+    #[test]
     fn up_leaves_existing_unlabelled_volumes_untouched_and_succeeds() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();

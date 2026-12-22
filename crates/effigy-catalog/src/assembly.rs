@@ -198,9 +198,22 @@ impl ComposeAssembler {
                 }
                 let vol_name = format!("{project_name}-{name}-{vol_key}");
                 declared_names.insert(vol_name.clone());
-                if !seen_volume_names.insert(vol_name.clone()) {
+                if let Some(existing) = all_volumes
+                    .iter_mut()
+                    .find(|volume| volume.name == vol_name)
+                {
+                    // An explicit schema declaration supersedes earlier mount
+                    // discovery regardless of service sort order, while never
+                    // downgrading an already-persistent volume to disposable.
+                    existing.persist = existing.persist || vol_schema.persist;
+                    if !existing.persist_explicit {
+                        existing.persist_explicit = true;
+                        existing.service = name.clone();
+                        existing.mount = Some(vol_schema.mount.clone());
+                    }
                     continue;
                 }
+                seen_volume_names.insert(vol_name.clone());
                 all_volumes.push(VolumeInfo {
                     project_name: project_name.to_string(),
                     name: vol_name,
