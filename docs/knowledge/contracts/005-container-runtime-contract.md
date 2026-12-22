@@ -45,10 +45,30 @@ artifact-source choice. These values cross the cleared kernel environment; no
 arbitrary environment key or credential does. Paths must be absolute without
 parent traversal. A changed routing declaration refuses before publication.
 
+Before Compose applies on any bring-up path (including `container data
+pull-production`), volume-ownership admission pre-creates each absent
+checkout-owned named volume under its gate with both Effigy's ownership labels
+(`com.effigy.managed`, `com.effigy.project`, `com.effigy.service`,
+`com.effigy.volume-name` set to the actual runtime name, `com.effigy.persist`,
+`com.effigy.repo-root`, `com.effigy.checkout`, and `com.effigy.scope` /
+`com.effigy.mount-target` when applicable) and Compose's project and volume
+labels (`com.docker.compose.project`, `com.docker.compose.volume`). Because
+`nerdctl compose` drops per-volume `labels:`, pre-creation ensures newly created
+service volumes, compact `efv-` workspace caches, secondary-service volumes and
+state-mask volumes carry both label sets on nerdctl Compose as well as Docker
+Compose. `com.effigy.persist=false` is set only when the declaration or every
+mount target proves a disposable cache; anything uncertain is labelled
+`com.effigy.persist=true`. Existing volumes (including older volumes carrying
+only Compose's project label) are untouched — never relabelled, recreated,
+adopted or newly refused — and host-shared, external and `data_from` borrowed
+volumes keep their current owners and never receive this checkout's labels. A
+failed volume listing or create refuses before Compose runs and is never read as
+absence.
+
 Generated workspace state-mask volumes retain their checkout/scope ownership
 labels after name compaction and let Compose derive their physical names from
-its scoped project. Nerdctl omits custom volume labels, so its ordinary runtime
-ownership rule uses that project-prefixed name. An original mask declaration
+its scoped project, so pre-created masks carry full labels while legacy masks
+remain attributable by project-prefixed name. An original mask declaration
 with no remaining service reference is removed across the ordered overlays, so Compose creates
 one owned physical mask per target. Explicit borrowed/shared volumes retain
 their existing ownership semantics.
@@ -1727,9 +1747,11 @@ undeclared base is inferred; a manifest that needs a different apex declares
 `base_domain` explicitly. A declared value is never inferred or rewritten.
 
 Ownership is the runtime's own labels: `com.docker.compose.project=<project>`
-plus Effigy's checkout label (`com.effigy.checkout`, or `com.effigy.repo-root`
-for a volume the `data_from` path created) and, when a scope is selected, the
-`com.effigy.scope` token. Effigy keeps no record beside them: `effigy container
+plus Effigy's checkout labels (`com.effigy.checkout` and `com.effigy.repo-root`,
+written on pre-created checkout-owned and `data_from` volumes alongside
+`com.effigy.managed`, `com.effigy.project`, `com.effigy.volume-name`,
+`com.effigy.persist` and `com.docker.compose.volume`) and, when a scope is
+selected, the `com.effigy.scope` token. Effigy keeps no record beside them: `effigy container
 retire` asks the backend what carries those labels and deletes all of it, on
 every profile the runtime reports and on the configured endpoint except a
 stopped Colima profile, which is a warning: nothing on it runs and it cannot be

@@ -12,8 +12,8 @@ use effigy_catalog::volumes::{DockerCommand, ManagedVolume};
 use crate::policy::hosts::scope_token;
 use crate::policy::model::{ContainerPolicyError, EffectiveContainerPolicy};
 use crate::runtime::scope::{
-    COMPOSE_PROJECT_LABEL, MANAGED_LABEL, MOUNT_TARGET_LABEL, PERSIST_LABEL, PROJECT_LABEL,
-    REPO_ROOT_LABEL, SCOPE_LABEL, SERVICE_LABEL, VOLUME_NAME_LABEL,
+    CHECKOUT_LABEL, COMPOSE_PROJECT_LABEL, COMPOSE_VOLUME_LABEL, MANAGED_LABEL, MOUNT_TARGET_LABEL,
+    PERSIST_LABEL, PROJECT_LABEL, REPO_ROOT_LABEL, SCOPE_LABEL, SERVICE_LABEL, VOLUME_NAME_LABEL,
 };
 
 /// One peer environment whose services must stop before this environment's
@@ -121,7 +121,28 @@ pub(crate) fn workspace_data_volume_create_command(
         "--label".to_owned(),
         format!("{COMPOSE_PROJECT_LABEL}={}", proof.owner_project),
         "--label".to_owned(),
-        format!("com.docker.compose.volume={name}"),
+        format!("{COMPOSE_VOLUME_LABEL}={name}"),
+        name,
+    ]);
+    Ok(command)
+}
+
+/// Pre-create a checkout-owned named volume with both Effigy's ownership
+/// labels and Compose's project/volume labels before Compose applies, so
+/// nerdctl Compose (which drops per-volume `labels:`) and Docker Compose both
+/// mount a properly attributed volume.
+pub(crate) fn checkout_volume_create_command(
+    policy: &EffectiveContainerPolicy,
+    compose_key: &str,
+    volume: &ManagedVolume,
+) -> Result<DockerCommand, ContainerPolicyError> {
+    let mut command = managed_volume_create_command(policy, volume)?;
+    let name = command.args.pop().expect("volume name");
+    command.args.extend([
+        "--label".to_owned(),
+        format!("{COMPOSE_PROJECT_LABEL}={}", policy.project_name),
+        "--label".to_owned(),
+        format!("{COMPOSE_VOLUME_LABEL}={compose_key}"),
         name,
     ]);
     Ok(command)
@@ -151,6 +172,8 @@ fn volume_create_command(
     volume: &ManagedVolume,
     token: Option<&str>,
 ) -> DockerCommand {
+    let checkout = effigy_core::worktree_scope::checkout_root(repo_root);
+    let checkout = checkout.canonicalize().unwrap_or(checkout);
     let mut labels = vec![
         format!("{MANAGED_LABEL}=true"),
         format!("{PROJECT_LABEL}={project_name}"),
@@ -158,6 +181,7 @@ fn volume_create_command(
         format!("{VOLUME_NAME_LABEL}={}", volume.name),
         format!("{PERSIST_LABEL}={}", volume.persist),
         format!("{REPO_ROOT_LABEL}={}", repo_root.display()),
+        format!("{CHECKOUT_LABEL}={}", checkout.display()),
     ];
     if let Some(token) = token {
         labels.push(format!("{SCOPE_LABEL}={token}"));
