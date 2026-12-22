@@ -460,6 +460,41 @@ impl HostFollower {
         Some(self.status.clone())
     }
 
+    /// Final unthrottled status and log drain after the run closes, so a host
+    /// failure state and trailing output bytes reach the summary.
+    pub(in crate::runner) fn poll_final(&mut self) -> Vec<HostPoll> {
+        const MAX_FINAL_CHUNKS: usize = 64;
+        self.next_poll = std::time::Instant::now();
+        let mut polls = Vec::new();
+        for _ in 0..MAX_FINAL_CHUNKS {
+            let poll = self.poll();
+            let empty = poll.statuses.is_empty() && poll.styled.is_empty() && poll.lines.is_empty();
+            if !empty {
+                polls.push(poll);
+            }
+            if empty {
+                break;
+            }
+        }
+        polls
+    }
+
+    /// Failure summary `(detail, exit_code)` when this host process failed.
+    pub(in crate::runner) fn failed_detail(&self) -> Option<(String, Option<i32>)> {
+        if self
+            .wait
+            .as_ref()
+            .is_some_and(|state| state.phase == EntryPhase::Failed)
+        {
+            return Some(("failed".to_owned(), None));
+        }
+        match self.status {
+            HostStatus::Failed => Some(("failed".to_owned(), None)),
+            HostStatus::Exited(code) if code != 0 => Some((format!("exit={code}"), Some(code))),
+            _ => None,
+        }
+    }
+
     /// New complete log lines, each with the status it reports (if any), and
     /// the status changes the owner observation announced.
     pub(in crate::runner) fn poll(&mut self) -> HostPoll {

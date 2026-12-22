@@ -171,3 +171,157 @@ fn a_failed_entry_names_its_logs_and_a_stopped_entry_does_not() {
         vec![("failed", vec!["failure detail".to_owned()])]
     );
 }
+
+#[test]
+fn failure_log_tail_keeps_error_block_and_next_line_past_long_teardown() {
+    let styled = |line: &str| LogEntry {
+        styles: Some(Vec::new()),
+        kind: LogEntryKind::Stdout,
+        line: format!("{line}\n"),
+    };
+    let mut logs = VecDeque::from([
+        styled("[environment] starting `hybrid`: bringing it up"),
+        styled("[error] Host JavaScript dependencies have drifted"),
+        styled("  JavaScript dependencies for `apps/cream` disagree with `bun.lock`."),
+        styled("  Next: Run `bun install --frozen-lockfile` or `effigy bootstrap`"),
+        styled("[managed] startup failed: environment `hybrid` did not come up: `up` exited 1 after 1s"),
+    ]);
+    // Simulate a long Colima VirtioFS teardown warning (>5 KiB) after failure.
+    let warning = format!(
+        "[warn] Colima profile `dev` still has open VirtioFS handles: {}",
+        "path/to/residual/handle ".repeat(240)
+    );
+    logs.push_back(styled(&warning));
+    logs.push_back(styled(
+        "[managed] settled: workload Failed { code: 1 }, cleanup Complete",
+    ));
+
+    let tail = failure_log_tail(&logs);
+    let joined = tail.join("\n");
+    assert!(
+        joined.contains("[error] Host JavaScript dependencies have drifted"),
+        "missing error headline: {joined}"
+    );
+    assert!(
+        joined.contains("Next: Run `bun install --frozen-lockfile` or `effigy bootstrap`"),
+        "missing Next line: {joined}"
+    );
+    assert!(
+        !joined.contains("VirtioFS"),
+        "teardown warning should not be included in the error block: {joined}"
+    );
+}
+
+#[test]
+fn failure_log_tail_without_error_block_returns_bounded_tail_before_teardown() {
+    let styled = |line: &str| LogEntry {
+        styles: Some(Vec::new()),
+        kind: LogEntryKind::Stdout,
+        line: format!("{line}\n"),
+    };
+    let mut logs = VecDeque::new();
+    for idx in 0..40 {
+        logs.push_back(styled(&format!("up line {idx}")));
+    }
+    logs.push_back(styled(
+        "[managed] startup failed: environment `hybrid` did not come up: `up` exited 1 after 1s",
+    ));
+    let warning = format!(
+        "[warn] Colima profile `dev` still has open VirtioFS handles: {}",
+        "residual ".repeat(600)
+    );
+    logs.push_back(styled(&warning));
+
+    let tail = failure_log_tail(&logs);
+    let joined = tail.join("\n");
+    assert!(
+        tail.len() <= super::FAILURE_TAIL_LINES,
+        "tail exceeded line bound: {}",
+        tail.len()
+    );
+    assert!(
+        joined.len() <= 4096,
+        "tail exceeded byte bound: {}",
+        joined.len()
+    );
+    assert!(
+        joined.contains("up line 39"),
+        "missing final `up` line: {joined}"
+    );
+    assert!(
+        !joined.contains("VirtioFS"),
+        "teardown warning should not bury `up` tail: {joined}"
+    );
+}
+
+#[test]
+fn failure_log_tail_preserves_blank_lines_inside_human_error_block() {
+    let styled = |line: &str| LogEntry {
+        styles: Some(Vec::new()),
+        kind: LogEntryKind::Stdout,
+        line: format!("{line}\n"),
+    };
+    let logs = VecDeque::from([
+        styled("[error] Invalid effigy.toml"),
+        styled(""),
+        styled("  detail line"),
+        styled(""),
+        styled("  Next: Run `effigy doctor`"),
+        styled("[managed] startup failed: `up` exited 1"),
+    ]);
+
+    let tail = failure_log_tail(&logs);
+    assert_eq!(
+        tail,
+        vec![
+            "[error] Invalid effigy.toml",
+            "",
+            "  detail line",
+            "",
+            "  Next: Run `effigy doctor`",
+        ]
+    );
+}
+
+#[test]
+fn host_failure_is_named_with_its_own_output_and_quit_has_no_failure_section() {
+    let entries = vec![
+        SessionEntry {
+            name: "api".to_owned(),
+            state: SessionEntryState::Failed {
+                detail: "exit=2".to_owned(),
+                exit: Some(2),
+            },
+        },
+        SessionEntry {
+            name: "web".to_owned(),
+            state: SessionEntryState::NotStarted,
+        },
+    ];
+    let logs = HashMap::from([(
+        "api".to_owned(),
+        VecDeque::from([LogEntry {
+            styles: Some(Vec::new()),
+            kind: LogEntryKind::Stdout,
+            line: "address already in use\n".to_owned(),
+        }]),
+    )]);
+    assert_eq!(
+        super::failure_output(&entries, &logs),
+        vec![("api", vec!["address already in use".to_owned()])]
+    );
+
+    let quit_entries = vec![
+        SessionEntry {
+            name: "api".to_owned(),
+            state: SessionEntryState::Stopped {
+                detail: "signal=15".to_owned(),
+            },
+        },
+        SessionEntry {
+            name: "web".to_owned(),
+            state: SessionEntryState::Passed,
+        },
+    ];
+    assert!(super::failure_output(&quit_entries, &logs).is_empty());
+}

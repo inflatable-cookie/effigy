@@ -174,7 +174,9 @@ impl Attribution {
 
     /// `api failed (status 500)`.
     pub fn text(&self) -> String {
-        format!("{} {}", self.name, self.detail)
+        let prefix = format!("{} ", self.name);
+        let detail = self.detail.strip_prefix(&prefix).unwrap_or(&self.detail);
+        format!("{} {detail}", self.name)
     }
 }
 
@@ -590,6 +592,7 @@ impl EntryWaits {
             environment.state = EntryPhase::Failed;
             environment.since = now;
         }
+        let detail = detail.strip_prefix("environment ").unwrap_or(detail);
         let dependents = self
             .order
             .entries()

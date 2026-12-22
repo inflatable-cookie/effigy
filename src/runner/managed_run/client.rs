@@ -504,6 +504,15 @@ pub(in crate::runner) struct Closed {
 }
 
 impl Closed {
+    /// Append the full-log command to a failed close error without changing
+    /// its exit code.
+    pub(in crate::runner) fn with_logs_command(mut self, logs_command: &str) -> Self {
+        if let Some(error) = self.error.as_mut() {
+            error.push_str(&format!("\nnext: run `{logs_command}` for the full log"));
+        }
+        self
+    }
+
     /// The client's result: a failed run's error, exiting with the step's
     /// own code when one decided it (as v0.14 did).
     pub(in crate::runner) fn into_error(self) -> Option<RunnerError> {

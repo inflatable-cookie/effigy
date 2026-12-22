@@ -479,6 +479,19 @@ fn the_published_record_carries_waiting_on_and_not_started_because() {
         api.not_started_because,
         Some(Attribution::new("environment", "`up` exited 1 after 4s"))
     );
+    let mut waits_prefixed = EntryWaits::new(four_entry_order(), Some("app"), clock.at(0.0));
+    waits_prefixed.environment_failed(
+        "environment `hybrid` did not come up: `up` exited 1 after 1s",
+        clock.at(1.0),
+    );
+    let api_prefixed = waits_prefixed
+        .state("api", clock.at(2.0))
+        .expect("api's state");
+    assert_eq!(
+        api_prefixed.status_line(),
+        "not started — environment `hybrid` did not come up: `up` exited 1 after 1s",
+        "must not double `environment`"
+    );
     let record = serde_json::to_value(&api).expect("the record encodes");
     assert_eq!(record["entry"], "api");
     assert_eq!(record["phase"], "not_started");

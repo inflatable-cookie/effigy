@@ -32,6 +32,8 @@ pub(super) struct KeyEventContext<'a> {
     pub(super) max_offset: usize,
 }
 
+const MAX_FINAL_DRAIN_EVENTS: usize = 4096;
+
 pub(super) fn drain_process_events(
     supervisor: &dyn SessionProcesses,
     state: &mut SessionState,
@@ -49,74 +51,99 @@ pub(super) fn drain_process_events(
             break;
         };
         drained_events += 1;
-        let render_startup_state = match event_item.kind {
-            ProcessEventKind::Starting => {
-                state.record_startup_state(&event_item.process, ProcessStartupState::Starting);
-                true
-            }
-            ProcessEventKind::Started => {
-                if let Some(buffer) = state.logs.get_mut(&event_item.process) {
-                    crate::terminal_text::ingest_generation_boundary(buffer);
-                }
-                // It has started, so it no longer waits: the tab follows the
-                // process's own state from here (effigy#458).
-                state.entry_waits.remove(&event_item.process);
-                state.clear_restart_pending_for(&event_item.process);
-                state.record_startup_state(&event_item.process, ProcessStartupState::Running);
-                state.pending_startup = state.pending_startup.saturating_sub(1);
-                true
-            }
-            ProcessEventKind::StartupFailed => {
-                state.record_startup_state(&event_item.process, ProcessStartupState::Failed);
-                state.clear_restart_pending_for(&event_item.process);
-                state.exit_states.insert(
-                    event_item.process.clone(),
-                    crate::core::ProcessExitState::Failure,
-                );
-                state.set_footer_message(format!("{} failed to start", event_item.process));
-                state.startup_failed = true;
-                state.shutdown_requested = true;
-                state.pending_startup = state.pending_startup.saturating_sub(1);
-                true
-            }
-            _ => false,
-        };
-        if render_startup_state {
+        if apply_process_event(event_item, state, diagnostics, vt_emulator_enabled) {
             break;
         }
-        if !state.logs.contains_key(&event_item.process) {
-            continue;
-        }
-        match event_item.kind {
-            ProcessEventKind::Starting
-            | ProcessEventKind::Started
-            | ProcessEventKind::StartupFailed => {}
-            ProcessEventKind::StdoutChunk | ProcessEventKind::StderrChunk => {
-                handle_chunk_event(&event_item, state, diagnostics, vt_emulator_enabled)
-            }
-            ProcessEventKind::Styled => {
-                if let Ok(chunk) = serde_json::from_str::<effigy_core::terminal_text::StyledChunk>(
-                    &event_item.payload,
-                ) {
-                    if let Some(buffer) = state.logs.get_mut(&event_item.process) {
-                        crate::terminal_text::ingest_styled_chunk(buffer, chunk);
-                    }
-                    state.mark_process_received_output(&event_item.process);
-                }
-            }
-            ProcessEventKind::Stdout => {
-                if handle_stdout_event(&event_item, state, diagnostics, vt_emulator_enabled) {
-                    continue;
-                }
-            }
-            ProcessEventKind::Stderr => {
-                if handle_stderr_event(&event_item, state, diagnostics, vt_emulator_enabled) {
-                    continue;
-                }
-            }
-            ProcessEventKind::Exit => handle_exit_event(&event_item, state, diagnostics),
-        }
     }
+}
+
+/// Drain already-queued events after shutdown without blocking or breaking on
+/// startup transitions, so output written just before closing reaches the
+/// summary.
+pub(super) fn drain_pending_events(
+    supervisor: &dyn SessionProcesses,
+    state: &mut SessionState,
+    diagnostics: &mut RuntimeDiagnostics,
+    vt_emulator_enabled: bool,
+) {
+    for _ in 0..MAX_FINAL_DRAIN_EVENTS {
+        let Some(event_item) = supervisor.next_event_timeout(std::time::Duration::ZERO) else {
+            break;
+        };
+        apply_process_event(event_item, state, diagnostics, vt_emulator_enabled);
+    }
+}
+
+fn apply_process_event(
+    event_item: effigy_process::ProcessEvent,
+    state: &mut SessionState,
+    diagnostics: &mut RuntimeDiagnostics,
+    vt_emulator_enabled: bool,
+) -> bool {
+    let render_startup_state = match event_item.kind {
+        ProcessEventKind::Starting => {
+            state.record_startup_state(&event_item.process, ProcessStartupState::Starting);
+            true
+        }
+        ProcessEventKind::Started => {
+            if let Some(buffer) = state.logs.get_mut(&event_item.process) {
+                crate::terminal_text::ingest_generation_boundary(buffer);
+            }
+            // It has started, so it no longer waits: the tab follows the
+            // process's own state from here (effigy#458).
+            state.entry_waits.remove(&event_item.process);
+            state.clear_restart_pending_for(&event_item.process);
+            state.record_startup_state(&event_item.process, ProcessStartupState::Running);
+            state.pending_startup = state.pending_startup.saturating_sub(1);
+            true
+        }
+        ProcessEventKind::StartupFailed => {
+            state.record_startup_state(&event_item.process, ProcessStartupState::Failed);
+            state.clear_restart_pending_for(&event_item.process);
+            state.exit_states.insert(
+                event_item.process.clone(),
+                crate::core::ProcessExitState::Failure,
+            );
+            state.set_footer_message(format!("{} failed to start", event_item.process));
+            state.startup_failed = true;
+            state.shutdown_requested = true;
+            state.pending_startup = state.pending_startup.saturating_sub(1);
+            true
+        }
+        _ => false,
+    };
+    if render_startup_state {
+        return true;
+    }
+    if !state.logs.contains_key(&event_item.process) {
+        return false;
+    }
+    match event_item.kind {
+        ProcessEventKind::Starting
+        | ProcessEventKind::Started
+        | ProcessEventKind::StartupFailed => {}
+        ProcessEventKind::StdoutChunk | ProcessEventKind::StderrChunk => {
+            handle_chunk_event(&event_item, state, diagnostics, vt_emulator_enabled)
+        }
+        ProcessEventKind::Styled => {
+            if let Ok(chunk) = serde_json::from_str::<effigy_core::terminal_text::StyledChunk>(
+                &event_item.payload,
+            ) {
+                if let Some(buffer) = state.logs.get_mut(&event_item.process) {
+                    crate::terminal_text::ingest_styled_chunk(buffer, chunk);
+                }
+                state.mark_process_received_output(&event_item.process);
+            }
+        }
+        ProcessEventKind::Stdout => {
+            let _ = handle_stdout_event(&event_item, state, diagnostics, vt_emulator_enabled);
+        }
+        ProcessEventKind::Stderr => {
+            let _ = handle_stderr_event(&event_item, state, diagnostics, vt_emulator_enabled);
+        }
+        ProcessEventKind::Exit => handle_exit_event(&event_item, state, diagnostics),
+    }
+    false
 }
 
 fn should_stop_draining(started_at: Instant, drained_events: usize) -> bool {

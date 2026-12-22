@@ -12,6 +12,10 @@ use super::super::{MultiProcessTuiError, SessionEntry, SessionEntryState};
 use crate::core::{LogEntry, LogEntryKind};
 
 const FAILURE_TAIL_LINES: usize = 24;
+const FAILURE_TAIL_MAX_BYTES: usize = 4096;
+const FAILURE_ERROR_BLOCK_MAX_LINES: usize = 64;
+const FAILURE_ERROR_BLOCK_MAX_BYTES: usize = 8192;
+const STARTUP_FAILED_MARKER: &str = "[managed] startup failed:";
 
 pub(super) fn render_process_summary(
     entries: &[SessionEntry],
@@ -57,7 +61,11 @@ fn render_failure_output_section(
     for (name, tail) in failures {
         renderer.text(&format!("{name}:"))?;
         for line in tail {
-            renderer.text(&format!("  {line}"))?;
+            if line.is_empty() {
+                renderer.text("")?;
+            } else {
+                renderer.text(&format!("  {line}"))?;
+            }
         }
         renderer.text("")?;
     }
@@ -82,47 +90,154 @@ fn failure_output<'a>(
 }
 
 fn failure_log_tail(logs: &VecDeque<LogEntry>) -> Vec<String> {
-    if let Some(last) = logs.iter().rposition(|entry| entry.styles.is_some()) {
-        let mut first = last;
-        while first > 0 && logs[first - 1].styles.is_some() {
-            first -= 1;
-        }
-        let text: String = logs
-            .range(first..=last)
-            .map(|entry| entry.line.as_str())
-            .collect();
-        let mut start = text.len().saturating_sub(4096);
-        while !text.is_char_boundary(start) {
-            start += 1;
-        }
-        return vec![text[start..].to_owned()];
+    let all_lines = extract_log_lines(logs);
+    if all_lines.is_empty() {
+        return Vec::new();
     }
-    let mut lines = logs
+    // Prefer output up through `[managed] startup failed:` so teardown lines
+    // that follow (such as long VirtioFS warnings) never bury the cause.
+    let scope = match all_lines
         .iter()
-        .flat_map(|entry| match entry.kind {
-            LogEntryKind::Exit => Vec::new(),
-            LogEntryKind::Stdout if entry.styles.is_some() => entry
-                .line
-                .split_inclusive('\n')
-                .map(str::to_owned)
-                .collect(),
-            LogEntryKind::Stdout => normalized_log_lines("", &entry.line),
-            LogEntryKind::Stderr => normalized_log_lines("", &entry.line),
-        })
-        .filter(|line| !line.trim().is_empty())
-        .collect::<Vec<_>>();
-    if lines.len() > FAILURE_TAIL_LINES {
-        lines.drain(..lines.len() - FAILURE_TAIL_LINES);
+        .rposition(|line| line.trim_start().starts_with(STARTUP_FAILED_MARKER))
+    {
+        Some(idx) => &all_lines[..=idx],
+        None => &all_lines[..],
+    };
+    if let Some(block) = extract_error_block(scope) {
+        return block;
+    }
+    bounded_log_tail(scope, FAILURE_TAIL_LINES, FAILURE_TAIL_MAX_BYTES)
+}
+
+fn extract_log_lines(logs: &VecDeque<LogEntry>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for entry in logs {
+        if matches!(entry.kind, LogEntryKind::Exit) {
+            continue;
+        }
+        if entry.styles.is_some() {
+            let text = entry.line.strip_suffix('\n').unwrap_or(&entry.line);
+            for line in text.split('\n') {
+                lines.push(line.trim_end().to_owned());
+            }
+        } else {
+            for line in entry.line.lines() {
+                lines.push(line.trim_end().to_owned());
+            }
+        }
     }
     lines
 }
 
-fn normalized_log_lines(prefix: &str, line: &str) -> Vec<String> {
-    line.lines()
-        .map(str::trim_end)
-        .filter(|line| !line.is_empty())
-        .map(|line| format!("{prefix}{line}"))
-        .collect()
+fn is_next_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("Next:") || trimmed.starts_with("next:")
+}
+
+fn is_error_continuation(line: &str) -> bool {
+    !line.trim().is_empty()
+        && (line.starts_with(' ') || line.starts_with('\t') || is_next_line(line))
+}
+
+fn extract_error_block(lines: &[String]) -> Option<Vec<String>> {
+    let start = lines.iter().rposition(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("[error] ") || trimmed == "[error]"
+    })?;
+    let mut block = vec![lines[start].clone()];
+    let mut index = start + 1;
+    while index < lines.len() {
+        if lines[index].trim().is_empty() {
+            let mut lookahead = index + 1;
+            while lookahead < lines.len() && lines[lookahead].trim().is_empty() {
+                lookahead += 1;
+            }
+            if lookahead < lines.len() && is_error_continuation(&lines[lookahead]) {
+                block.push(String::new());
+                index = lookahead;
+                continue;
+            }
+            break;
+        }
+        if is_error_continuation(&lines[index]) {
+            block.push(lines[index].clone());
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    Some(bound_error_block(block))
+}
+
+fn bound_error_block(block: Vec<String>) -> Vec<String> {
+    let total_bytes: usize = block.iter().map(|line| line.len() + 1).sum();
+    if block.len() <= FAILURE_ERROR_BLOCK_MAX_LINES && total_bytes <= FAILURE_ERROR_BLOCK_MAX_BYTES
+    {
+        return block;
+    }
+    let next_line = block.iter().rev().find(|line| is_next_line(line)).cloned();
+    let reserve = next_line.as_ref().map_or(0, |line| line.len() + 6);
+    let byte_limit = FAILURE_ERROR_BLOCK_MAX_BYTES.saturating_sub(reserve);
+    let line_limit = FAILURE_ERROR_BLOCK_MAX_LINES.saturating_sub(usize::from(next_line.is_some()));
+    let mut out = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut truncated = false;
+    for line in &block {
+        let cost = line.len() + 1;
+        if out.len() >= line_limit || (!out.is_empty() && used_bytes + cost > byte_limit) {
+            truncated = true;
+            break;
+        }
+        if cost > byte_limit && out.is_empty() {
+            let mut end = byte_limit;
+            while !line.is_char_boundary(end) {
+                end = end.saturating_sub(1);
+            }
+            out.push(line[..end].to_owned());
+            truncated = true;
+            break;
+        }
+        used_bytes += cost;
+        out.push(line.clone());
+    }
+    if truncated {
+        if let Some(next) = next_line {
+            if !out.iter().any(|line| line == &next) {
+                out.push("  …".to_owned());
+                out.push(next);
+            }
+        }
+    }
+    out
+}
+
+fn bounded_log_tail(lines: &[String], max_lines: usize, max_bytes: usize) -> Vec<String> {
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let start = non_empty.len().saturating_sub(max_lines);
+    let slice = &non_empty[start..];
+    let mut kept: Vec<String> = Vec::new();
+    let mut used_bytes = 0usize;
+    for line in slice.iter().rev() {
+        let cost = line.len() + usize::from(!kept.is_empty());
+        if used_bytes + cost > max_bytes {
+            if kept.is_empty() {
+                let mut offset = line.len().saturating_sub(max_bytes);
+                while !line.is_char_boundary(offset) {
+                    offset += 1;
+                }
+                kept.push(line[offset..].to_owned());
+            }
+            break;
+        }
+        used_bytes += cost;
+        kept.push((*line).to_owned());
+    }
+    kept.reverse();
+    kept
 }
 
 fn render_diagnostics_section(

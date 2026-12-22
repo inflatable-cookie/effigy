@@ -78,6 +78,7 @@ struct Shared {
     styled_through: BTreeMap<String, u64>,
     startup_finished: bool,
     closed: Option<Closed>,
+    socket_closed: bool,
     stop: StopSender,
 }
 
@@ -171,105 +172,158 @@ impl RunSource {
 impl Shared {
     /// One turn: supervisor events, then new log bytes for every tab.
     fn pump(&mut self) {
-        let op =
-            task_engine::reading_context(Deadline::At(Instant::now() + Duration::from_millis(5)));
-        loop {
-            match self.client.event(&op) {
-                Ok(Event::Engine(bytes)) => match wire::decode::<EngineEvent>(&bytes) {
-                    Some(EngineEvent::Started { process, sequence }) => {
-                        self.followers.insert(
-                            process.clone(),
-                            Follower {
-                                sequence,
-                                cursors: Default::default(),
-                                ready_through: Some(0),
-                            },
-                        );
-                        self.exits.remove(&process);
-                        // A restart writes a fresh log from offset zero, so no
-                        // earlier style coverage applies to it.
-                        self.styled_through.remove(&process);
-                        self.queue
-                            .push_back(event(&process, ProcessEventKind::Started, ""));
-                    }
-                    Some(EngineEvent::Exited { process, code }) => {
-                        // The final read includes bytes committed after the last poll.
-                        if let Some(follower) = self.followers.get_mut(&process) {
-                            follower.ready_through = None;
+        if !self.socket_closed {
+            let op = task_engine::reading_context(Deadline::At(
+                Instant::now() + Duration::from_millis(5),
+            ));
+            loop {
+                match self.client.event(&op) {
+                    Ok(Event::Engine(bytes)) => match wire::decode::<EngineEvent>(&bytes) {
+                        Some(EngineEvent::Started { process, sequence }) => {
+                            self.followers.insert(
+                                process.clone(),
+                                Follower {
+                                    sequence,
+                                    cursors: Default::default(),
+                                    ready_through: Some(0),
+                                },
+                            );
+                            self.exits.remove(&process);
+                            // A restart writes a fresh log from offset zero, so no
+                            // earlier style coverage applies to it.
+                            self.styled_through.remove(&process);
+                            self.queue
+                                .push_back(event(&process, ProcessEventKind::Started, ""));
                         }
-                        self.read_logs();
-                        let payload = format!("exit={code}");
-                        self.exits
-                            .insert(process.clone(), SessionEntryState::from_exit_code(code));
-                        self.queue
-                            .push_back(event(&process, ProcessEventKind::Exit, &payload));
-                    }
-                    Some(EngineEvent::Styled { process, chunk }) => {
-                        let end = chunk.offset
-                            + chunk
-                                .spans
-                                .iter()
-                                .map(|span| span.text.len() as u64)
-                                .sum::<u64>();
-                        let cursor = self
-                            .followers
-                            .get(&process)
-                            .map(|follower| follower.cursors[0].offset)
-                            .unwrap_or(0);
-                        let through = self.styled_through.entry(process.clone()).or_insert(0);
-                        if !accept_style(through, cursor, chunk.offset, end) {
-                            continue;
+                        Some(EngineEvent::Exited { process, code }) => {
+                            // The final read includes bytes committed after the last poll.
+                            if let Some(follower) = self.followers.get_mut(&process) {
+                                follower.ready_through = None;
+                            }
+                            self.read_logs();
+                            let payload = format!("exit={code}");
+                            self.exits
+                                .insert(process.clone(), SessionEntryState::from_exit_code(code));
+                            self.queue
+                                .push_back(event(&process, ProcessEventKind::Exit, &payload));
                         }
-                        self.queue.push_back(event(
-                            &process,
-                            ProcessEventKind::Styled,
-                            &serde_json::to_string(&chunk).expect("typed style event"),
-                        ));
-                    }
-                    Some(EngineEvent::OutputReady { process, through }) => {
-                        if let Some(follower) = self.followers.get_mut(&process) {
-                            if let Some(ready) = &mut follower.ready_through {
-                                *ready = (*ready).max(through);
+                        Some(EngineEvent::Styled { process, chunk }) => {
+                            let end = chunk.offset
+                                + chunk
+                                    .spans
+                                    .iter()
+                                    .map(|span| span.text.len() as u64)
+                                    .sum::<u64>();
+                            let cursor = self
+                                .followers
+                                .get(&process)
+                                .map(|follower| follower.cursors[0].offset)
+                                .unwrap_or(0);
+                            let through =
+                                self.styled_through.entry(process.clone()).or_insert(0);
+                            if !accept_style(through, cursor, chunk.offset, end) {
+                                continue;
+                            }
+                            self.queue.push_back(event(
+                                &process,
+                                ProcessEventKind::Styled,
+                                &serde_json::to_string(&chunk).expect("typed style event"),
+                            ));
+                        }
+                        Some(EngineEvent::OutputReady { process, through }) => {
+                            if let Some(follower) = self.followers.get_mut(&process) {
+                                if let Some(ready) = &mut follower.ready_through {
+                                    *ready = (*ready).max(through);
+                                }
                             }
                         }
+                        Some(EngineEvent::WaitsChanged) => {}
+                        Some(EngineEvent::StartupFinished) => self.startup_finished = true,
+                        Some(EngineEvent::Outcome { error, code }) => {
+                            self.closed = Some(Closed { error, code });
+                        }
+                        _ => {}
+                    },
+                    Ok(Event::Closed { .. }) => {
+                        self.startup_finished = true;
+                        self.socket_closed = true;
+                        if self.closed.is_none() {
+                            self.closed = Some(Closed {
+                                error: None,
+                                code: None,
+                            });
+                        }
+                        break;
                     }
-                    Some(EngineEvent::WaitsChanged) => {}
-                    Some(EngineEvent::StartupFinished) => self.startup_finished = true,
-                    Some(EngineEvent::Outcome { error, code }) => {
-                        self.closed = Some(Closed { error, code });
+                    Ok(Event::Active) => self.startup_finished = true,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        self.startup_finished = true;
+                        self.socket_closed = true;
+                        if self.closed.is_none() {
+                            self.closed = Some(Closed {
+                                error: Some(format!(
+                                    "the supervisor of run {} exited before reporting; its \
+                                     sentinel settles the run",
+                                    self.run
+                                )),
+                                code: None,
+                            });
+                        }
+                        break;
                     }
-                    _ => {}
-                },
-                Ok(Event::Closed { .. }) => {
-                    self.startup_finished = true;
-                    if self.closed.is_none() {
-                        self.closed = Some(Closed {
-                            error: None,
-                            code: None,
-                        });
-                    }
+                    Err(_) => break,
                 }
-                Ok(Event::Active) => self.startup_finished = true,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    self.startup_finished = true;
-                    if self.closed.is_none() {
-                        self.closed = Some(Closed {
-                            error: Some(format!(
-                                "the supervisor of run {} exited before reporting; its \
-                                 sentinel settles the run",
-                                self.run
-                            )),
-                            code: None,
-                        });
-                    }
-                    break;
-                }
-                Err(_) => break,
             }
         }
         self.read_logs();
         self.poll_host_processes();
+    }
+
+    /// Final drain after the run closes: clear `ready_through` caps so bytes
+    /// written right before close reach the summary even without a trailing
+    /// `OutputReady` event, then read until caught up (bounded).
+    fn drain_all_logs(&mut self) {
+        const MAX_FINAL_PASSES: usize = 64;
+        for follower in self.followers.values_mut() {
+            follower.ready_through = None;
+        }
+        for _ in 0..MAX_FINAL_PASSES {
+            let before = self.queue.len();
+            self.read_logs();
+            if self.queue.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// Unthrottled final status and log poll for every environment host process.
+    fn poll_host_processes_final(&mut self) {
+        let names = self.hosts.keys().cloned().collect::<Vec<_>>();
+        for name in names {
+            let Some(host) = self.hosts.get_mut(&name) else {
+                continue;
+            };
+            let polls = host.poll_final();
+            if host.may_announce_started() && !host.announce_started() {
+                self.queue
+                    .push_back(event(&name, ProcessEventKind::Started, ""));
+            }
+            for poll in polls {
+                for status in poll.statuses {
+                    if let Some(line) = host_status_event(&name, &status) {
+                        self.queue.push_back(line);
+                    }
+                }
+                for chunk in poll.styled {
+                    self.queue.push_back(event(
+                        &name,
+                        ProcessEventKind::Styled,
+                        &serde_json::to_string(&chunk).expect("typed host style event"),
+                    ));
+                }
+            }
+        }
     }
 
     /// One status/log poll per environment host process. A tab starts with its
@@ -509,12 +563,19 @@ impl SessionProcesses for RunSource {
     fn entry_states(&self) -> Vec<(String, SessionEntryState)> {
         // The run's own engine reports an entry's exit as the typed code it
         // recorded; the shell processes this client supervises report theirs.
-        let mut entries = self
-            .shared()
-            .exits
+        let shared = self.shared();
+        let host_failures = shared
+            .hosts
             .iter()
-            .map(|(name, state)| (name.clone(), state.clone()))
+            .filter_map(|(name, host)| host.failed_detail().map(|detail| (name.clone(), detail)))
             .collect::<Vec<_>>();
+        let mut entries = session_entry_states(
+            &shared.exits,
+            &host_failures,
+            self.startup_tab.as_deref(),
+            shared.closed.as_ref(),
+        );
+        drop(shared);
         if let Some(shells) = &self.shells {
             entries.extend(shells.entry_states());
         }
@@ -528,6 +589,7 @@ impl SessionProcesses for RunSource {
         timeout: Duration,
         on_progress: &mut dyn FnMut(ShutdownProgress),
     ) {
+        const MAX_BUFFERED_EVENTS: usize = 4096;
         self.ending.store(true, Ordering::Release);
         if let Some(shells) = &self.shells {
             shells.terminate_all_graceful(timeout);
@@ -541,14 +603,33 @@ impl SessionProcesses for RunSource {
             }
         }
         on_progress(ShutdownProgress::Waiting);
-        let deadline = Instant::now() + SETTLE_BUDGET + Duration::from_secs(30);
-        while Instant::now() < deadline {
+        let settle_deadline = Instant::now() + SETTLE_BUDGET + Duration::from_secs(30);
+        let mut close_grace_deadline: Option<Instant> = None;
+        loop {
             let mut shared = self.shared();
-            if shared.closed.is_some() {
+            shared.pump();
+            if shared.queue.len() > MAX_BUFFERED_EVENTS {
+                let excess = shared.queue.len() - MAX_BUFFERED_EVENTS;
+                shared.queue.drain(..excess);
+            }
+            if shared.socket_closed {
+                shared.drain_all_logs();
+                shared.poll_host_processes_final();
                 break;
             }
-            shared.pump();
-            shared.queue.clear();
+            if shared.closed.is_some() {
+                let deadline = *close_grace_deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+                if Instant::now() >= deadline {
+                    shared.drain_all_logs();
+                    shared.poll_host_processes_final();
+                    break;
+                }
+            } else if Instant::now() >= settle_deadline {
+                shared.drain_all_logs();
+                shared.poll_host_processes_final();
+                break;
+            }
             drop(shared);
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -557,6 +638,46 @@ impl SessionProcesses for RunSource {
             forced: 0,
         });
     }
+}
+
+/// Build the session entry states reported in Process Results.
+/// When the run itself closed with an error, mark the output tab and any
+/// failed host process tabs as failed so their output is surfaced after the
+/// TUI closes. On a normal quit or Ctrl+C (`closed` without an error), do not
+/// mark them failed.
+fn session_entry_states(
+    exits: &BTreeMap<String, SessionEntryState>,
+    host_failures: &[(String, (String, Option<i32>))],
+    startup_tab: Option<&str>,
+    closed: Option<&Closed>,
+) -> Vec<(String, SessionEntryState)> {
+    let mut entries = exits.clone();
+    if let Some(closed) = closed {
+        if closed.error.is_some() {
+            if let Some(tab) = startup_tab {
+                let detail = closed
+                    .code
+                    .map_or_else(|| "failed".to_owned(), |code| format!("exit={code}"));
+                entries.insert(
+                    tab.to_owned(),
+                    SessionEntryState::Failed {
+                        detail,
+                        exit: closed.code,
+                    },
+                );
+            }
+            for (name, (detail, exit)) in host_failures {
+                entries.insert(
+                    name.clone(),
+                    SessionEntryState::Failed {
+                        detail: detail.clone(),
+                        exit: *exit,
+                    },
+                );
+            }
+        }
+    }
+    entries.into_iter().collect()
 }
 
 /// How long a closed terminal may go unnoticed by the TUI's own loop.
@@ -790,6 +911,7 @@ pub(in crate::runner) fn attach_tui(
         styled_through: BTreeMap::new(),
         startup_finished: false,
         closed: None,
+        socket_closed: false,
         stop: StopSender::new(),
     }));
     let shell_names = shells.iter().map(|shell| shell.name.clone()).collect();
@@ -860,7 +982,11 @@ pub(in crate::runner) fn attach_tui(
         // The terminal may be gone (client death): never panic writing.
         let _ = writeln!(std::io::stderr(), "warning: managed TUI: {error}");
     }
-    match closed.and_then(Closed::into_error) {
+    let logs_command = addressed.logs_command();
+    match closed
+        .map(|closed| closed.with_logs_command(&logs_command))
+        .and_then(Closed::into_error)
+    {
         Some(error) => Err(error),
         None => {
             let status = super::control::status_view(addressed);
@@ -1152,5 +1278,103 @@ mod borrowed_exit_tests {
         assert!(output.contains("[warn] failed to bring down borrowed environment 'web'"));
         assert!(output.contains("compose refused"));
         assert!(output.contains("environment 'web' was borrowed (persistent) and left running"));
+    }
+}
+
+#[cfg(test)]
+mod startup_failure_summary_tests {
+    use super::super::client::Closed;
+    use super::session_entry_states;
+    use effigy_tui::multiprocess::SessionEntryState;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn failed_start_marks_output_tab_and_failed_host_process() {
+        let mut exits = BTreeMap::new();
+        exits.insert(
+            "worker".to_owned(),
+            SessionEntryState::Stopped {
+                detail: "signal=15".to_owned(),
+            },
+        );
+        let host_failures = vec![("api".to_owned(), ("failed".to_owned(), None))];
+        let closed = Closed {
+            error: Some("managed task `dev` did not start".to_owned()),
+            code: Some(1),
+        };
+
+        let states: BTreeMap<String, SessionEntryState> =
+            session_entry_states(&exits, &host_failures, Some("lifecycle"), Some(&closed))
+                .into_iter()
+                .collect();
+
+        assert_eq!(
+            states.get("lifecycle"),
+            Some(&SessionEntryState::Failed {
+                detail: "exit=1".to_owned(),
+                exit: Some(1),
+            })
+        );
+        assert_eq!(
+            states.get("api"),
+            Some(&SessionEntryState::Failed {
+                detail: "failed".to_owned(),
+                exit: None,
+            })
+        );
+        assert_eq!(
+            states.get("worker"),
+            Some(&SessionEntryState::Stopped {
+                detail: "signal=15".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn operator_quit_marks_neither_output_tab_nor_host_process_failed() {
+        let mut exits = BTreeMap::new();
+        exits.insert(
+            "worker".to_owned(),
+            SessionEntryState::Stopped {
+                detail: "signal=15".to_owned(),
+            },
+        );
+        let host_failures = vec![("api".to_owned(), ("exit=1".to_owned(), Some(1)))];
+        let clean_close = Closed {
+            error: None,
+            code: None,
+        };
+
+        for closed in [None, Some(&clean_close)] {
+            let states: BTreeMap<String, SessionEntryState> =
+                session_entry_states(&exits, &host_failures, Some("lifecycle"), closed)
+                    .into_iter()
+                    .collect();
+            assert!(!states.contains_key("lifecycle"));
+            assert!(!states.contains_key("api"));
+            assert!(states
+                .values()
+                .all(|state| !matches!(state, SessionEntryState::Failed { .. })));
+        }
+    }
+
+    #[test]
+    fn logs_command_suffix_preserves_exit_code() {
+        let error = Closed {
+            error: Some("startup failed".to_owned()),
+            code: Some(7),
+        }
+        .with_logs_command("effigy dev logs --profile admin")
+        .into_error()
+        .expect("error");
+
+        match error {
+            crate::runner::error::RunnerError::RunControl { code, detail, .. } => {
+                assert_eq!(code, 7);
+                assert!(detail.contains("startup failed"));
+                assert!(detail.ends_with("next: run `effigy dev logs --profile admin` for the full log"));
+            }
+            other => panic!("expected RunControl preserving exit code, got {other}"),
+        }
     }
 }
