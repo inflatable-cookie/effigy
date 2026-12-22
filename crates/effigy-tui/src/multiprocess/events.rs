@@ -126,9 +126,9 @@ fn apply_process_event(
             handle_chunk_event(&event_item, state, diagnostics, vt_emulator_enabled)
         }
         ProcessEventKind::Styled => {
-            if let Ok(chunk) = serde_json::from_str::<effigy_core::terminal_text::StyledChunk>(
-                &event_item.payload,
-            ) {
+            if let Ok(chunk) =
+                serde_json::from_str::<effigy_core::terminal_text::StyledChunk>(&event_item.payload)
+            {
                 if let Some(buffer) = state.logs.get_mut(&event_item.process) {
                     crate::terminal_text::ingest_styled_chunk(buffer, chunk);
                 }

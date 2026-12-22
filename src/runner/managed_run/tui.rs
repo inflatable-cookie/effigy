@@ -219,8 +219,7 @@ impl Shared {
                                 .get(&process)
                                 .map(|follower| follower.cursors[0].offset)
                                 .unwrap_or(0);
-                            let through =
-                                self.styled_through.entry(process.clone()).or_insert(0);
+                            let through = self.styled_through.entry(process.clone()).or_insert(0);
                             if !accept_style(through, cursor, chunk.offset, end) {
                                 continue;
                             }
@@ -397,9 +396,12 @@ fn read_follower_logs(
             if max == 0 {
                 continue;
             }
-            let Observed::Verified(log_read, _) =
-                read(follower.sequence, stream, follower.cursors[slot].offset, max)
-            else {
+            let Observed::Verified(log_read, _) = read(
+                follower.sequence,
+                stream,
+                follower.cursors[slot].offset,
+                max,
+            ) else {
                 continue;
             };
             let mut output = follower.cursors[slot].consume(&log_read, false);
@@ -410,7 +412,11 @@ fn read_follower_logs(
                 queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] output follow stopped: invalid plain UTF-8 or control bytes; restart the producer"));
             }
             if output.gap {
-                queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] output gap: older canonical bytes expired; resuming the retained log"));
+                queue.push_back(event(
+                    name,
+                    ProcessEventKind::Stdout,
+                    "[effigy] output gap: older canonical bytes expired; resuming the retained log",
+                ));
             }
             // Bytes already sent as live styles keep their colour; only
             // the rest of a followed log renders as plain text.
@@ -1340,14 +1346,21 @@ mod startup_failure_summary_tests {
         );
         let host_failures = vec![("api".to_owned(), ("failed".to_owned(), None))];
         let closed = Closed {
-            error: Some("managed task `dev` (profile `default`) did not start: `up` exited 1".to_owned()),
+            error: Some(
+                "managed task `dev` (profile `default`) did not start: `up` exited 1".to_owned(),
+            ),
             code: Some(1),
         };
 
-        let states: BTreeMap<String, SessionEntryState> =
-            session_entry_states(&exits, &host_failures, Some("lifecycle"), false, Some(&closed))
-                .into_iter()
-                .collect();
+        let states: BTreeMap<String, SessionEntryState> = session_entry_states(
+            &exits,
+            &host_failures,
+            Some("lifecycle"),
+            false,
+            Some(&closed),
+        )
+        .into_iter()
+        .collect();
 
         assert_eq!(
             states.get("lifecycle"),
@@ -1517,7 +1530,8 @@ mod startup_failure_summary_tests {
             crate::runner::error::RunnerError::RunControl { code, detail, .. } => {
                 assert_eq!(code, 7);
                 assert!(detail.contains("startup failed"));
-                assert!(detail.ends_with("next: run `effigy dev logs --profile admin` for the full log"));
+                assert!(detail
+                    .ends_with("next: run `effigy dev logs --profile admin` for the full log"));
             }
             other => panic!("expected RunControl preserving exit code, got {other}"),
         }
