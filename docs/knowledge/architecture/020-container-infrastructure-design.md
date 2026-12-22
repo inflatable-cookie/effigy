@@ -476,23 +476,27 @@ Cache and persistent volume cleanup are separate. Generated Compose can put
 Rust `target`, `node_modules`, and pnpm store paths on disposable named
 volumes. `container cache list/prune` classifies those build caches;
 `container volume list/prune` handles named volume ownership, dormant repo
-volumes, and global orphans. The global cache prune deletes only volumes
-whose own Effigy labels prove ownership (`com.effigy.managed`,
-`com.effigy.project`, `com.effigy.volume-name`) whose labelled project is
-not running; name and content classification stay diagnostic, lookalikes and
-unlabelled legacy volumes are reported and left intact, and failed listing,
-inspection or discovery is an error, never absence. Persistent application
-data is never swept as a dormant or orphan cache. Explicit destructive
-operations require confirmation.
+volumes, and global orphans. Global cache prune requires the volume's own
+Effigy ownership labels (`com.effigy.managed`, `com.effigy.project`,
+`com.effigy.volume-name`). Both global prune commands require an explicit
+disposable persistence label and a provably missing checkout. Paths under
+conventional mount roots require evidence that the checkout filesystem is
+available. Global prune warns when checkout ownership cannot be resolved.
+Both commands protect
+mounted volumes and volumes owned by a running project. Global orphan
+classification compares both original and compact names against the checkout's
+declarations. Explicit destructive operations require confirmation.
 
 Global volume inventory uses the observed Docker endpoint and running Colima
-containerd profiles. It lists names, then inspects labels in bounded batches
-because Colima forwards arguments through a VM command string. The v1 report
-marks incomplete discovery with `complete: false` and per-profile `failures`
-while keeping rows from successful batches. Volume prune requires a complete
-inventory of those endpoints and removes a volume through the endpoint that
-reported it. Persistent volumes are visible in the full list and excluded
-from orphan and dormant classification.
+containerd profiles. Cache inventory targets the configured profile or Docker
+endpoint. The collectors inspect named volumes in bounded batches because
+Colima forwards arguments through a VM command string. Container-list,
+mount-inspect, volume-list and volume-inspect failures protect the affected
+endpoint. List reports can retain rows from successful probes and mark gaps
+with `complete: false` and per-profile `failures`. Prune applies through the
+endpoints that supplied complete evidence. A failed removal stops further
+removals on that endpoint. Prune exits 1 for incomplete discovery or removal,
+with completed effects and endpoint failures in JSON `error.details`.
 
 ```sh
 effigy container cache list --global

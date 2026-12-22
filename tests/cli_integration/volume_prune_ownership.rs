@@ -163,7 +163,10 @@ fn global_volume_prune_can_remove_an_orphan_from_a_missing_checkout() {
     let fixture = VolumeFixture::new();
     fixture.volume(
         "foreign-orphan",
-        json!({"com.effigy.repo-root": fixture.root().join("deleted-checkout")}),
+        json!({
+            "com.effigy.repo-root": fixture.root().join("deleted-checkout"),
+            "com.effigy.persist": "false",
+        }),
     );
 
     let report = fixture.run(&["prune", "--global", "--orphans", "--yes"]);

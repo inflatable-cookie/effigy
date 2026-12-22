@@ -1826,10 +1826,12 @@ former `--kind` filter. Missing per-volume sizes keep `size_complete` false
 instead of pretending the total is complete.
 `cache prune` deletes only volumes whose own Effigy labels prove ownership
 (`com.effigy.managed=true`, `com.effigy.project`, `com.effigy.volume-name`)
-whose labelled project is not running: cache-like names never authorize deletion, a lookalike or unlabelled legacy
-volume is reported as a warning and left alone, and a failed listing,
-inspection or running-project discovery is an error rather than an empty or
-removable inventory.
+whose labelled project is stopped. Global cache prune also requires
+`com.effigy.persist=false` and a provably missing checkout at the volume's
+absolute `com.effigy.repo-root`. It keeps mounted volumes, lookalikes,
+persistent volumes and volumes whose checkout still exists or cannot be
+resolved. Global cache list exits 0 when it reads its configured endpoint and
+reports discovery failures on other endpoints as a partial inventory.
 
 Cache volume names include the container workspace path, so moving a mount from
 `/var/www/html` to `/var/www/inventors` gives a fresh `node_modules` volume
@@ -1910,7 +1912,15 @@ Safety rules:
 - `--orphans` is only valid with `--global`
 - `--dormant` and `--global` are mutually exclusive
 - prune requires confirmation unless `--yes` is passed
-- prune requires complete discovery
+- prune requires complete container, mount and volume discovery on each
+  endpoint it cleans. A failed removal stops further removals on that
+  endpoint. Partial prune exits 1 and reports completed removals and failures
+  in JSON `error.details`. If no target endpoint can be read, the command
+  fails before removing anything
+- global prune only removes explicitly disposable Effigy volumes whose
+  owning checkout is provably missing. If the checkout drive cannot be
+  confirmed, prune keeps the volume and reports why. Use `--dormant` for
+  stale volumes whose checkout still exists
 - prune removes each volume from the endpoint that reported it, even when
   `EFFIGY_COMPOSE_BACKEND` names a different backend
 - persistent app data volumes are never included in orphan or dormant cleanup

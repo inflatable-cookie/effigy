@@ -11,7 +11,8 @@ use effigy_manifest::{
 use crate::{ContainerPolicyError, EffectiveContainerPolicy};
 
 mod compose_rewrite;
-pub(crate) use compose_rewrite::{compact_named_volume_name, merge_volume_definition};
+pub use compose_rewrite::compact_named_volume_name;
+pub(crate) use compose_rewrite::merge_volume_definition;
 mod data_volumes;
 pub(crate) use data_volumes::{prove_workspace_data_volumes, WorkspaceDataVolume};
 mod host_integration;

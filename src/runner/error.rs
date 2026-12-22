@@ -1307,6 +1307,17 @@ impl From<EffigyRuntimeError> for RunnerError {
             EffigyRuntimeError::Cwd(error) => Self::Cwd(error),
             EffigyRuntimeError::Ui(message) => Self::Ui(message),
             EffigyRuntimeError::TaskInvocation(message) => Self::TaskInvocation(message),
+            EffigyRuntimeError::PartialVolumeCleanup {
+                report,
+                output_json,
+            } => {
+                let human = effigy_ui::HumanError::new("volume cleanup was partial");
+                if output_json {
+                    Self::structured_json(report.json, true, human, None)
+                } else {
+                    Self::structured_text(report.success_text, human, None)
+                }
+            }
             EffigyRuntimeError::Unavailable { capability, detail } => {
                 Self::environment_unavailable(capability.label(), detail)
             }

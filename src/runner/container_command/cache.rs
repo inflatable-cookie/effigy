@@ -1,6 +1,6 @@
 use effigy_runtime::data::{
-    discovered_running_projects, run_container_cache_list, run_container_cache_list_all,
-    run_container_cache_list_under_path, run_container_cache_prune, run_container_cache_prune_all,
+    run_container_cache_list, run_container_cache_list_all, run_container_cache_list_under_path,
+    run_container_cache_prune, run_container_cache_prune_all,
 };
 
 use crate::runner::command_context::{active_invocation_cwd, resolve_active_command_context};
@@ -9,6 +9,15 @@ use crate::runner::error::RunnerError;
 use super::data::maybe_confirm_destructive_container_action;
 use super::runtime_volume_capture;
 use super::support::{resolve_repo_root_or_invocation_cwd_scope, ContainerRepoScope};
+
+fn inventory_volume_capture(
+    cwd: &std::path::Path,
+    profile: &str,
+    command: &effigy_catalog::volumes::DockerCommand,
+) -> Result<std::process::Output, effigy_runtime::EffigyRuntimeError> {
+    super::support::run_inventory_volume_capture(cwd, profile, command)
+        .map_err(super::runtime_error_from_runner)
+}
 
 pub(super) fn run_container_cache_command(
     repo_override: Option<std::path::PathBuf>,
@@ -34,8 +43,8 @@ pub(super) fn run_container_cache_command(
                 project.as_deref(),
                 kind.as_deref(),
                 output_json,
-                discovered_running_projects,
-                runtime_volume_capture,
+                effigy_containers::exec::discover_running_compose_containers,
+                inventory_volume_capture,
             )
             .map_err(Into::into)
         }
@@ -66,8 +75,8 @@ pub(super) fn run_container_cache_command(
                 project.as_deref(),
                 kind.as_deref(),
                 output_json,
-                discovered_running_projects,
-                runtime_volume_capture,
+                effigy_containers::exec::discover_running_compose_containers,
+                inventory_volume_capture,
             )
             .map_err(Into::into)
         }

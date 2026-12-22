@@ -756,7 +756,8 @@ fn compact_workspace_named_volume_mounts(
     renamed
 }
 
-pub(crate) fn compact_named_volume_name(source: &str) -> String {
+/// Compute the runtime name used for a compacted workspace volume source.
+pub fn compact_named_volume_name(source: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source.hash(&mut hasher);
     format!("efv-{:016x}", hasher.finish())

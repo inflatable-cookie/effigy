@@ -1,0 +1,1 @@
+Isolate container volume discovery failures to the affected runtime endpoint, report completed removals when another endpoint fails, and keep global prune from removing volumes whose checkout still exists or cannot be verified missing, including when its drive is unavailable. Orphan inventory now recognizes declared volumes mounted under their compact runtime names.

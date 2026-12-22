@@ -28,6 +28,10 @@ pub enum EffigyRuntimeError {
     Cwd(std::io::Error),
     Ui(String),
     TaskInvocation(String),
+    PartialVolumeCleanup {
+        report: Box<effigy_containers::ContainerCommandReport>,
+        output_json: bool,
+    },
     /// The environment cannot supply `capability`; `detail` carries the
     /// observation that refused. Kept apart from [`Self::TaskInvocation`], which
     /// is a refusal a caller can fix by changing the request.
@@ -61,6 +65,7 @@ impl std::fmt::Display for EffigyRuntimeError {
             Self::Ui(message) | Self::TaskInvocation(message) => {
                 write!(f, "{message}")
             }
+            Self::PartialVolumeCleanup { report, .. } => write!(f, "{}", report.success_text),
             Self::Unavailable { capability, detail } => {
                 write!(f, "{} unavailable: {detail}", capability.label())
             }
