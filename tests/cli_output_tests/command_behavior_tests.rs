@@ -3187,10 +3187,12 @@ fn install_fake_container_runtime(
     let shell_quote = |value: &std::path::Path| {
         format!("'{}'", value.display().to_string().replace('\'', "'\\''"))
     };
+    let fixture_volumes = canonical_root.join(".fake-created-volumes");
     let fixture_context = format!(
-        "set -eu\nfixture_checkout={}\nfixture_inspect={}\n",
+        "set -eu\nfixture_checkout={}\nfixture_inspect={}\nfixture_volumes={}\n",
         shell_quote(&canonical_root),
-        shell_quote(&fixture_inspect)
+        shell_quote(&fixture_inspect),
+        shell_quote(&fixture_volumes)
     );
 
     write_executable(
@@ -3502,11 +3504,51 @@ case "$*" in
         case "$*" in
           *" volume ls --quiet")
             printf '%s\n' fixture-web-dev-app-node-modules fixture-web-dev-app-pnpm-store fixture-web-dev-db-data
+            if [ -d "$fixture_volumes" ]; then
+              for vol_file in "$fixture_volumes"/*; do
+                [ -f "$vol_file" ] || continue
+                printf '%s\n' "${vol_file##*/}"
+              done
+            fi
             ;;
           *" volume ls "*)
             printf "fixture-web-dev-app-node-modules\tlocal\t\n"
             printf "fixture-web-dev-app-pnpm-store\tlocal\t\n"
             printf "fixture-web-dev-db-data\tlocal\t\n"
+            if [ -d "$fixture_volumes" ]; then
+              for vol_file in "$fixture_volumes"/*; do
+                [ -f "$vol_file" ] || continue
+                printf "%s\tlocal\t\n" "${vol_file##*/}"
+              done
+            fi
+            ;;
+          *" volume create "*)
+            mkdir -p "$fixture_volumes"
+            labels_json=''
+            label_sep=''
+            expect_label=0
+            vol_name=''
+            for arg in "$@"; do
+              if [ "$expect_label" -eq 1 ]; then
+                lkey="${arg%%=*}"
+                lval="${arg#*=}"
+                labels_json="${labels_json}${label_sep}\"${lkey}\":\"${lval}\""
+                label_sep=','
+                expect_label=0
+                continue
+              fi
+              case "$arg" in
+                --label)
+                  expect_label=1
+                  ;;
+                *)
+                  vol_name="$arg"
+                  ;;
+              esac
+            done
+            if [ -n "$vol_name" ]; then
+              printf '{"Name":"%s","Labels":{%s},"Mountpoint":"/var/lib/docker/volumes/%s/_data","UsageData":{"Size":0}}' "$vol_name" "$labels_json" "$vol_name" > "$fixture_volumes/$vol_name"
+            fi
             ;;
           *" volume inspect "*)
             printf '['
@@ -3516,7 +3558,14 @@ case "$*" in
                 fixture-web-dev-db-data) size=4096 ;;
                 fixture-web-dev-app-node-modules) size=1024 ;;
                 fixture-web-dev-app-pnpm-store) size=2048 ;;
-                *) continue ;;
+                *)
+                  if [ -f "$fixture_volumes/$arg" ]; then
+                    printf '%s' "$separator"
+                    /bin/cat "$fixture_volumes/$arg"
+                    separator=','
+                  fi
+                  continue
+                  ;;
               esac
               printf '%s{"Name":"%s","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"%s"},"Mountpoint":"/var/lib/docker/volumes/%s/_data","UsageData":{"Size":%s}}' "$separator" "$arg" "$arg" "$arg" "$size"
               separator=','
@@ -3557,22 +3606,75 @@ for arg in "$@"; do
   esac
 done
 if [ "${1:-}" = "volume" ] && [ "${2:-}" = "ls" ]; then
-  printf "fixture-web-dev-app-node-modules\tlocal\t\n"
-  printf "fixture-web-dev-db-data\tlocal\t\n"
+  if [ "${3:-}" = "--quiet" ]; then
+    printf "fixture-web-dev-app-node-modules\n"
+    printf "fixture-web-dev-db-data\n"
+    if [ -d "$fixture_volumes" ]; then
+      for vol_file in "$fixture_volumes"/*; do
+        [ -f "$vol_file" ] || continue
+        printf "%s\n" "${vol_file##*/}"
+      done
+    fi
+  else
+    printf "fixture-web-dev-app-node-modules\tlocal\t\n"
+    printf "fixture-web-dev-db-data\tlocal\t\n"
+    if [ -d "$fixture_volumes" ]; then
+      for vol_file in "$fixture_volumes"/*; do
+        [ -f "$vol_file" ] || continue
+        printf "%s\tlocal\t\n" "${vol_file##*/}"
+      done
+    fi
+  fi
+  exit 0
+fi
+if [ "${1:-}" = "volume" ] && [ "${2:-}" = "create" ]; then
+  mkdir -p "$fixture_volumes"
+  labels_json=''
+  label_sep=''
+  expect_label=0
+  vol_name=''
+  for arg in "$@"; do
+    if [ "$expect_label" -eq 1 ]; then
+      lkey="${arg%%=*}"
+      lval="${arg#*=}"
+      labels_json="${labels_json}${label_sep}\"${lkey}\":\"${lval}\""
+      label_sep=','
+      expect_label=0
+      continue
+    fi
+    case "$arg" in
+      --label) expect_label=1 ;;
+      *) vol_name="$arg" ;;
+    esac
+  done
+  if [ -n "$vol_name" ]; then
+    printf '{"Name":"%s","Labels":{%s},"Mountpoint":"/var/lib/docker/volumes/%s/_data","UsageData":{"Size":0}}' "$vol_name" "$labels_json" "$vol_name" > "$fixture_volumes/$vol_name"
+  fi
   exit 0
 fi
 if [ "${1:-}" = "volume" ] && [ "${2:-}" = "inspect" ]; then
-  case "${3:-}" in
-    fixture-web-dev-db-data)
-      printf '[{"Name":"fixture-web-dev-db-data","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"fixture-web-dev-db-data"},"Mountpoint":"/var/lib/docker/volumes/fixture-web-dev-db-data/_data","UsageData":{"Size":4096}}]\n'
-      ;;
-    fixture-web-dev-app-node-modules)
-      printf '[{"Name":"fixture-web-dev-app-node-modules","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"fixture-web-dev-app-node-modules"},"Mountpoint":"/var/lib/docker/volumes/fixture-web-dev-app-node-modules/_data","UsageData":{"Size":1024}}]\n'
-      ;;
-    *)
-      printf "[]\n"
-      ;;
-  esac
+  printf '['
+  separator=''
+  for arg in "$@"; do
+    case "$arg" in
+      fixture-web-dev-db-data)
+        printf '%s{"Name":"fixture-web-dev-db-data","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"fixture-web-dev-db-data"},"Mountpoint":"/var/lib/docker/volumes/fixture-web-dev-db-data/_data","UsageData":{"Size":4096}}' "$separator"
+        separator=','
+        ;;
+      fixture-web-dev-app-node-modules)
+        printf '%s{"Name":"fixture-web-dev-app-node-modules","Labels":{"com.effigy.managed":"true","com.effigy.project":"fixture-web-dev","com.effigy.volume-name":"fixture-web-dev-app-node-modules"},"Mountpoint":"/var/lib/docker/volumes/fixture-web-dev-app-node-modules/_data","UsageData":{"Size":1024}}' "$separator"
+        separator=','
+        ;;
+      *)
+        if [ -f "$fixture_volumes/$arg" ]; then
+          printf '%s' "$separator"
+          /bin/cat "$fixture_volumes/$arg"
+          separator=','
+        fi
+        ;;
+    esac
+  done
+  printf ']\n'
   exit 0
 fi
 case "$subcmd" in

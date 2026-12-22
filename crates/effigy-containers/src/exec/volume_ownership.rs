@@ -327,11 +327,11 @@ fn compose_volumes(
             && !workspace_data_names.contains(name.as_str())
             && is_ordinary_local_volume_definition(&definition)
         {
-            if let Some(mounts) = mounts_by_key.get(key).filter(|mounts| !mounts.is_empty()) {
-                let creatable =
-                    build_creatable_checkout_volume(policy, key, &name, &definition, mounts);
-                volumes.creatable.insert(name, creatable);
-            }
+            let empty_mounts = BTreeSet::new();
+            let mounts = mounts_by_key.get(key).unwrap_or(&empty_mounts);
+            let creatable =
+                build_creatable_checkout_volume(policy, key, &name, &definition, mounts);
+            volumes.creatable.insert(name, creatable);
         }
     }
     for (name, proof) in workspace_data_volumes(policy) {
@@ -532,8 +532,10 @@ fn build_creatable_checkout_volume(
     }
 }
 
-/// Set `com.effigy.persist=false` only when the declaration or every mount
-/// target proves a disposable cache. Anything uncertain is `persist=true`.
+/// Set `com.effigy.persist=false` only when an explicit declaration or every
+/// effective mount target proves a disposable cache. Anything uncertain (or an
+/// inferred `persist = false` contradicted by any mount target) is
+/// `persist=true`.
 fn resolve_checkout_volume_persist(
     def_labels: &BTreeMap<String, String>,
     matched_managed: &[&ManagedVolume],
@@ -548,8 +550,8 @@ fn resolve_checkout_volume_persist(
         }
         return true;
     }
-    if !matched_managed.is_empty() {
-        return matched_managed.iter().any(|volume| volume.persist);
+    if matched_managed.iter().any(|volume| volume.persist) {
+        return true;
     }
     if mounts.is_empty() {
         return true;
@@ -1685,8 +1687,8 @@ mounts = [
 volumes:
   '{compact_cache}':
     name: {compact_cache}
-  demo-app-node-modules:
-    name: demo-app-node-modules
+  unmounted-extra:
+    name: unmounted-extra
   db-data: {{}}
 "#
             ),
@@ -1695,17 +1697,37 @@ volumes:
 
         let calls = root.join("calls");
         let applied = root.join("applied");
-        let script = format!(
-            "  *' volume ls --quiet '*) ;;\n  *' volume create '*) ;;\n  *' up --detach '*) : > '{}' ;;\n",
-            applied.display()
-        );
-        let bin = fake_runtime(&root, &calls, &script);
-        let _guard = PathGuard::with_docker_bin(&bin);
-        let home = tempfile::tempdir().unwrap();
+        let store = root.join("volume-store");
+        std::fs::create_dir(&store).unwrap();
         let mut policy = crate::policy::model::test_policy(&root);
         policy.primary_service = "app".to_owned();
         policy.compose_files = vec![compose];
         let db_runtime_name = format!("{}_db-data", policy.project_name);
+        // Model nerdctl 2.3.1's up behavior: `volume create` records whatever
+        // labels were passed; `up --detach` creates every absent non-external
+        // project volume with Compose-only labels (no Effigy labels).
+        let script = format!(
+            r#"  *' volume ls --quiet '*) for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done ;;
+  *' volume create '*)
+    for name do :; done
+    printf '%s\n' "$*" > '{store}'/"$name"
+    ;;
+  *' up --detach '*)
+    for vol in '{compact_cache}' 'unmounted-extra' '{db_runtime_name}'; do
+      if [ ! -f '{store}'/"$vol" ]; then
+        printf 'compose-only com.docker.compose.project={project} com.docker.compose.volume=%s %s\n' "$vol" "$vol" > '{store}'/"$vol"
+      fi
+    done
+    : > '{applied}'
+    ;;
+"#,
+            store = store.display(),
+            applied = applied.display(),
+            project = policy.project_name,
+        );
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+        let home = tempfile::tempdir().unwrap();
 
         crate::policy_support::with_test_effigy_home(home.path(), || {
             crate::exec::compose_ops::run_compose_up_with_env_owner(
@@ -1792,10 +1814,189 @@ volumes:
             );
         }
 
+        // Every volume in the runtime store after `up` — including any
+        // unmounted top-level project volume nerdctl would create — must carry
+        // Effigy ownership labels rather than Compose-only fallback labels.
+        for entry in std::fs::read_dir(&store).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let record = std::fs::read_to_string(entry.path()).unwrap();
+            assert!(
+                !record.starts_with("compose-only"),
+                "nerdctl created unlabelled volume `{name}`: {record}"
+            );
+            assert!(
+                record.contains(&format!("{MANAGED_LABEL}=true"))
+                    && record.contains(&format!("{VOLUME_NAME_LABEL}={name}"))
+                    && record.contains(&format!("{COMPOSE_PROJECT_LABEL}={}", policy.project_name)),
+                "volume `{name}` missing required labels: {record}"
+            );
+        }
+        let unmounted = std::fs::read_to_string(store.join("unmounted-extra")).unwrap();
         assert!(
-            !calls.contains("demo-app-node-modules"),
-            "unmounted pre-compaction key is never created: {calls}"
+            unmounted.contains(&format!("{PERSIST_LABEL}=true")),
+            "unmounted top-level volume must default to persistent: {unmounted}"
         );
+    }
+
+    #[test]
+    fn generated_catalog_mixed_use_volume_and_compacted_cache_are_labelled_safely() {
+        crate::tests::with_temp_effigy_home("catalog-mixed-use", |_home| {
+            let root = crate::tests::temp_repo("catalog-mixed-use");
+            // Local catalog fragments: `app` auto-discovers two cache-like
+            // mounts (`shared-cache:/workspace/target` and
+            // `pure-cache:/workspace/node_modules`); `sidecar` mounts
+            // `shared-cache:/var/app/state` in the same generated catalog.
+            let app_frag = root.join("infra/dev/catalog/fixture-app");
+            let sidecar_frag = root.join("infra/dev/catalog/fixture-sidecar");
+            std::fs::create_dir_all(&app_frag).expect("mkdir app frag");
+            std::fs::create_dir_all(&sidecar_frag).expect("mkdir sidecar frag");
+            std::fs::write(
+                app_frag.join("service.toml"),
+                "[service]\nname = \"fixture-app\"\ncategory = \"runtime\"\n",
+            )
+            .expect("write app schema");
+            std::fs::write(
+                app_frag.join("compose.fragment.yml"),
+                r#"services:
+  {{ service_name }}:
+    image: alpine
+    volumes:
+      - {{ project_name }}-shared-cache:/workspace/target
+      - {{ project_name }}-pure-cache:/workspace/node_modules
+"#,
+            )
+            .expect("write app template");
+            std::fs::write(
+                sidecar_frag.join("service.toml"),
+                "[service]\nname = \"fixture-sidecar\"\ncategory = \"runtime\"\n",
+            )
+            .expect("write sidecar schema");
+            std::fs::write(
+                sidecar_frag.join("compose.fragment.yml"),
+                r#"services:
+  {{ service_name }}:
+    image: alpine
+    volumes:
+      - {{ project_name }}-shared-cache:/var/app/state
+"#,
+            )
+            .expect("write sidecar template");
+            std::fs::write(
+                root.join("effigy.toml"),
+                r#"
+[containers]
+default = "web"
+
+[containers.web]
+primary_service = "app"
+
+[containers.web.services.app]
+catalog = "fixture-app"
+
+[containers.web.services.sidecar]
+catalog = "fixture-sidecar"
+
+[systems.dev]
+default_workspace = "app"
+
+[systems.dev.workspaces.app]
+container = "web"
+working_dir = "/workspace"
+"#,
+            )
+            .expect("write manifest");
+
+            let mut policy = crate::tests::fixture_policy(&root, Some("web")).expect("policy");
+            let shared_raw = format!("{}-shared-cache", policy.project_name);
+            let pure_raw = format!("{}-pure-cache", policy.project_name);
+            let shared_compact = compact_named_volume_name(&shared_raw);
+            let pure_compact = compact_named_volume_name(&pure_raw);
+
+            // Compaction must drop obsolete pre-compaction definitions so
+            // nerdctl never creates unused unlabelled duplicates.
+            let rendered_yaml = policy
+                .read_compose(&policy.compose_files[0])
+                .expect("read rendered compose");
+            let rendered_doc: Value = serde_yaml::from_str(&rendered_yaml).expect("parse rendered");
+            for compact in [&shared_compact, &pure_compact] {
+                assert!(
+                    rendered_doc["volumes"].get(compact).is_some(),
+                    "compacted volume `{compact}` is declared"
+                );
+            }
+            for raw in [&shared_raw, &pure_raw] {
+                assert!(
+                    rendered_doc["volumes"].get(raw).is_none(),
+                    "obsolete pre-compaction definition `{raw}` must be dropped from rendered compose"
+                );
+            }
+
+            // First check: `shared-cache` (mixed-use in catalog) is persistent,
+            // while `pure-cache` (cache-only in catalog) is disposable.
+            let calls = root.join("calls");
+            let script = "  *' volume ls --quiet '*) ;;\n  *' volume create '*) ;;\n";
+            let bin = fake_runtime(&root, &calls, script);
+            let _guard = PathGuard::with_docker_bin(&bin);
+
+            admit_compose_volume_effect(&root, &policy, false, None)
+                .expect("admission succeeds for generated catalog");
+
+            let calls_text = std::fs::read_to_string(&calls).expect("read calls");
+            let shared_create = calls_text
+                .lines()
+                .find(|line| line.contains("volume create") && line.ends_with(&shared_compact))
+                .unwrap_or_else(|| {
+                    panic!("expected create for `{shared_compact}` in: {calls_text}")
+                });
+            assert!(
+                shared_create.contains(&format!("{PERSIST_LABEL}=true")),
+                "mixed-use generated-catalog volume must be persistent: {shared_create}"
+            );
+            let pure_create = calls_text
+                .lines()
+                .find(|line| line.contains("volume create") && line.ends_with(&pure_compact))
+                .unwrap_or_else(|| panic!("expected create for `{pure_compact}` in: {calls_text}"));
+            assert!(
+                pure_create.contains(&format!("{PERSIST_LABEL}=false")),
+                "cache-only generated-catalog volume stays disposable: {pure_create}"
+            );
+
+            // Second check: an overlay mounting the auto-discovered `pure-cache`
+            // at `/var/app/state` also upgrades it to `persist=true`, proving
+            // inferred catalog metadata never overrides a non-cache mount.
+            let overlay = root.join("mixed-use-overlay.yml");
+            std::fs::write(
+                &overlay,
+                format!(
+                    r#"services:
+  extra:
+    image: alpine
+    volumes:
+      - '{pure_compact}:/var/app/state'
+"#
+                ),
+            )
+            .expect("write overlay");
+            policy.compose_files.push(overlay);
+            std::fs::write(&calls, "").expect("reset calls");
+
+            admit_compose_volume_effect(&root, &policy, false, None)
+                .expect("admission succeeds with mixed-use overlay");
+
+            let overlay_calls = std::fs::read_to_string(&calls).expect("read calls");
+            let upgraded_create = overlay_calls
+                .lines()
+                .find(|line| line.contains("volume create") && line.ends_with(&pure_compact))
+                .unwrap_or_else(|| {
+                    panic!("expected create for `{pure_compact}` in: {overlay_calls}")
+                });
+            assert!(
+                upgraded_create.contains(&format!("{PERSIST_LABEL}=true")),
+                "inferred cache mounted at non-cache target in overlay must be persistent: {upgraded_create}"
+            );
+            let _ = std::fs::remove_dir_all(root);
+        });
     }
 
     #[test]
