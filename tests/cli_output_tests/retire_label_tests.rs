@@ -1404,6 +1404,132 @@ fn retire_worktree_removes_current_and_older_token_stacks_and_databases_but_leav
 }
 
 #[test]
+fn retire_worktree_retires_marked_ephemeral_clone_and_leaves_primary() {
+    let fixture = Fixture::new("effigy-retire-worktree-ephemeral-clone-");
+    let clone_token = "cccccccccccccccccccccccccccccccc";
+    let clone = fixture.root().join("ephemeral-clone");
+    fs::create_dir_all(clone.join(".git")).expect("clone .git");
+    fs::write(
+        clone.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n[effigy]\n\truntimeScope = ephemeral\n",
+    )
+    .expect("ephemeral git config");
+    fs::write(clone.join(".git/effigy-runtime-scope"), clone_token).expect("clone scope token");
+    fs::write(clone.join("effigy.toml"), MANIFEST).expect("clone manifest");
+    let clone_path = clone
+        .canonicalize()
+        .expect("canonical clone")
+        .display()
+        .to_string();
+    let primary_path = fixture.checkout();
+
+    append(
+        &fixture.state.join("containers"),
+        &format!("clone-web-1|app-ec-cccccccccccc|{clone_path}||{clone_token}"),
+    );
+    append(
+        &fixture.state.join("volumes"),
+        &format!(
+            "app-ec-cccccccccccc-db-data|app-ec-cccccccccccc|{clone_path}||{clone_token}|true"
+        ),
+    );
+    append(
+        &fixture.state.join("volumes"),
+        &format!("app-primary-db-data|app-primary|{primary_path}|||true"),
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "--repo"])
+        .arg(&clone)
+        .args(["container", "retire", "--worktree", "--yes"])
+        .env("NO_COLOR", "1")
+        .env("HOME", &fixture.home)
+        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+        .env("EFFIGY_COMPOSE_BACKEND", "docker")
+        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+        .env("PATH", &fixture.path)
+        .output_owned()
+        .expect("run retire --worktree in marked ephemeral clone");
+    let (ok, body) = report(&output);
+    assert!(ok, "{body}");
+    assert_eq!(body["outcome"], "retired", "{body}");
+    let removed = names(&body["removed"]);
+    assert!(removed.contains(&"clone-web-1".to_owned()), "{removed:?}");
+    assert!(
+        removed.contains(&"app-ec-cccccccccccc-db-data".to_owned()),
+        "{removed:?}"
+    );
+    assert_eq!(
+        fixture.state_lines("volumes"),
+        vec![format!(
+            "app-primary-db-data|app-primary|{primary_path}|||true"
+        )]
+    );
+}
+
+#[test]
+fn in_checkout_retire_removes_manifest_rendered_compact_cache_and_keeps_unproduced_compact_volume()
+{
+    let fixture = Fixture::new("effigy-retire-rendered-compact-");
+    let project = "demo-compact-dev";
+    let manifest = r#"
+[containers]
+default = "stack"
+
+[containers.stack]
+project_name = "demo-compact-dev"
+primary_service = "workspace"
+working_dir = "/workspace-root/demo"
+
+[containers.stack.services.workspace]
+catalog = "workspace-rust-bun"
+working_subdir = "demo"
+isolated_dirs = ["node_modules"]
+
+[systems.dev]
+container = "stack"
+working_dir = "/workspace-root/demo"
+user = "dev"
+home = "/home/dev"
+"#;
+    fs::write(fixture.root().join("effigy.toml"), manifest).expect("write manifest");
+
+    let rendered_compact =
+        effigy_containers::with_test_effigy_home(&fixture.home.join(".effigy"), || {
+            let policies = effigy_containers::load_all_container_policies(fixture.root())
+                .expect("load container policies");
+            let policy = policies
+                .iter()
+                .find(|policy| policy.project_name == project)
+                .expect("demo-compact-dev policy");
+            let ownership = effigy_containers::exec::rendered_volume_ownership(policy)
+                .expect("rendered volume ownership");
+            ownership
+                .owned
+                .into_iter()
+                .find(|name| name.starts_with("efv-"))
+                .expect("rendered compact cache volume")
+        });
+    let unproduced_compact = "efv-unproduced-legacy-0000";
+
+    // Seed both compact volumes with only the Compose project label (no Effigy
+    // checkout label), plus no running container so checkout_render_info's real
+    // manifest render path must discover the project and exact compact volume.
+    fixture.project_volume(&rendered_compact, project);
+    fixture.project_volume(unproduced_compact, project);
+
+    let (ok, body) = fixture.retire(&["container", "retire", "--yes"]);
+    assert!(ok, "{body}");
+    let removed = names(&body["removed"]);
+    assert_eq!(removed, vec![rendered_compact.clone()], "{body}");
+    assert_eq!(
+        fixture.state_lines("volumes"),
+        vec![format!("{unproduced_compact}|{project}|||false")],
+        "unproduced compact volume must stay untouched"
+    );
+}
+
+#[test]
 fn retire_help_lists_worktree_flag() {
     let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
         .args(["container", "retire", "--help"])
@@ -1417,40 +1543,86 @@ fn retire_help_lists_worktree_flag() {
 
 #[test]
 fn endpoint_listing_failure_is_never_treated_as_empty() {
-    let fixture = Fixture::new("effigy-retire-endpoint-fail-");
-    fs::write(fixture.state.join("fail-volume-ls"), "1").expect("fail-volume-ls marker");
+    for (marker, expect_incomplete_inventory) in [("fail-ps", true), ("fail-volume-ls", false)] {
+        let fixture = Fixture::new(&format!("effigy-retire-endpoint-{marker}-"));
+        fs::write(fixture.state.join(marker), "1").expect("failure marker");
+        let wt = setup_linked_worktree(
+            fixture.root(),
+            "wt-endpoint-fail",
+            Some("99999999999999999999999999999999"),
+        );
+        fs::write(wt.join("effigy.toml"), MANIFEST).expect("manifest");
 
-    let (ok, report_retire) = fixture.retire(&["container", "retire", "--yes"]);
-    assert!(
-        !ok,
-        "retire must fail when an endpoint fails to list: {report_retire}"
-    );
+        let run_case = |repo: &Path, args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+                .args(["--json", "--repo"])
+                .arg(repo)
+                .args(args)
+                .env("NO_COLOR", "1")
+                .env("HOME", &fixture.home)
+                .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+                .env("EFFIGY_COMPOSE_BACKEND", "docker")
+                .env("DOCKER_HOST", "tcp://127.0.0.1:2375")
+                .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+                .env("PATH", &fixture.path)
+                .output_owned()
+                .expect("run retire with failing endpoint");
+            report(&output)
+        };
 
-    let (ok, report_dead) = fixture.retire(&["container", "retire", "--dead", "--yes"]);
-    assert!(
-        !ok,
-        "retire --dead must fail when an endpoint fails to list: {report_dead}"
-    );
+        let (ok, report_retire) = run_case(fixture.root(), &["container", "retire", "--yes"]);
+        assert!(
+            !ok,
+            "{marker}: retire must fail when an endpoint fails to list: {report_retire}"
+        );
+        assert_ne!(report_retire["ok"], true, "{marker}: {report_retire}");
+        assert_ne!(
+            report_retire["idempotent"], true,
+            "{marker}: {report_retire}"
+        );
+        if expect_incomplete_inventory {
+            assert!(
+                report_retire
+                    .to_string()
+                    .contains("runtime inventory is incomplete"),
+                "{marker}: {report_retire}"
+            );
+        }
 
-    let wt = setup_linked_worktree(
-        fixture.root(),
-        "wt-endpoint-fail",
-        Some("99999999999999999999999999999999"),
-    );
-    fs::write(wt.join("effigy.toml"), MANIFEST).expect("manifest");
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .args(["--json", "--repo"])
-        .arg(&wt)
-        .args(["container", "retire", "--worktree", "--yes"])
-        .env("NO_COLOR", "1")
-        .env("HOME", &fixture.home)
-        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
-        .env("EFFIGY_COMPOSE_BACKEND", "docker")
-        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
-        .env("PATH", &fixture.path)
-        .output_owned()
-        .expect("run retire --worktree with failing endpoint");
-    let (ok, body) = report(&output);
-    assert!(!ok, "retire --worktree must fail non-zero: {body}");
-    assert_eq!(body["outcome"], "incomplete", "{body}");
+        let (ok, report_dead) =
+            run_case(fixture.root(), &["container", "retire", "--dead", "--yes"]);
+        assert!(
+            !ok,
+            "{marker}: retire --dead must fail when an endpoint fails to list: {report_dead}"
+        );
+        assert_ne!(report_dead["ok"], true, "{marker}: {report_dead}");
+        assert_ne!(report_dead["idempotent"], true, "{marker}: {report_dead}");
+        if expect_incomplete_inventory {
+            assert!(
+                report_dead
+                    .to_string()
+                    .contains("runtime inventory is incomplete"),
+                "{marker}: {report_dead}"
+            );
+        }
+
+        let (ok, body_worktree) = run_case(&wt, &["container", "retire", "--worktree", "--yes"]);
+        assert!(
+            !ok,
+            "{marker}: retire --worktree must fail non-zero: {body_worktree}"
+        );
+        assert_eq!(body_worktree["ok"], false, "{marker}: {body_worktree}");
+        assert_eq!(
+            body_worktree["outcome"], "incomplete",
+            "{marker}: {body_worktree}"
+        );
+        if expect_incomplete_inventory {
+            assert!(
+                body_worktree["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("runtime inventory is incomplete")),
+                "{marker}: {body_worktree}"
+            );
+        }
+    }
 }
