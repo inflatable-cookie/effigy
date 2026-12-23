@@ -320,9 +320,9 @@ fn run_session(
     let summary_result = shutdown_and_render_summary(
         &mut runtime.terminal,
         runtime.supervisor.as_ref(),
-        &runtime.state.logs,
-        &runtime.state.process_started_at,
-        &runtime.diagnostics,
+        &mut runtime.state,
+        &mut runtime.diagnostics,
+        runtime.vt_emulator_enabled,
     );
 
     let after_shutdown =

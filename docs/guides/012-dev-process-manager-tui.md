@@ -383,6 +383,15 @@ run:
   that client stops and settles the run, and the client exits non-zero when
   the settle leaves residue. A second interrupt within two seconds escalates
   the stop.
+- When a TUI session ends because startup failed (for example, the environment
+  `up` step exited non-zero, a host process failed, or a readiness check
+  failed), the client drains final output before rendering the summary, marks
+  the output tab (and any failing host process tab) as failed in Process
+  Results, prints the environment's `[error]` block (including its `Next:`
+  line) or a bounded tail of its output before teardown lines in Failure
+  Output, and ends with `next:` pointing to `effigy <task> logs`
+  (adding `--profile <name>` for a non-default profile). A normal quit (`q`) or
+  `Ctrl+C` prints no Failure Output section.
 - `--detach` returns once every workload has started, before `health_wait`
   routes have answered (`status` and `logs lifecycle` show them). The run
   keeps going until `effigy dev stop`. Killing a detaching client before that point stops
@@ -501,7 +510,9 @@ effigy dev stop admin
 
 `status` reports the run, its environment and each started process with PID,
 state and exit code, then every entry that has not started with the prerequisite
-or probe it waits for. `--json` prints `effigy.managed.status.v1`: each process
+or probe it waits for; when multiple entries share the same failure cause,
+`status` prints that cause once and lists `effigy <task> logs` (with
+`--profile <name>` when non-default) in `next`. `--json` prints `effigy.managed.status.v1`: each process
 carries `waiting_on` when it is starting against a named wait, and the additive
 `waits` list carries `scope` (`workload`, `host` or `environment`), `phase`,
 `waiting_on` (`kind`, and `name`/`phase`, `healthy`/`total`, `probe` or

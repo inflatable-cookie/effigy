@@ -155,6 +155,14 @@ impl Addressed<'_> {
                 .to_owned()
         }
     }
+
+    pub(in crate::runner) fn logs_command(&self) -> String {
+        if self.profile == effigy_managed::DEFAULT_MANAGED_PROFILE {
+            format!("effigy {} logs", self.task)
+        } else {
+            format!("effigy {} logs --profile {}", self.task, self.profile)
+        }
+    }
 }
 
 /// A managed run is long-lived: a stop it was asked for is its normal end,
@@ -249,9 +257,13 @@ pub(in crate::runner) fn status_view(addressed: &Addressed<'_>) -> ManagedStatus
         status.waits = wait_views(&addressed.target.root, id, environment_name.as_deref());
     }
     status.next = match status.state.as_str() {
-        "running" | "stopping" => vec![addressed.command("logs"), addressed.command("stop")],
+        "running" | "stopping" => vec![addressed.logs_command(), addressed.command("stop")],
         "interrupted" => vec![addressed.command("stop")],
         "not-recorded" => vec![format!("effigy {}", addressed.task)],
+        "failed" | "failed-cleanup" => vec![
+            addressed.logs_command(),
+            format!("effigy {} --headless", addressed.task),
+        ],
         _ => vec![format!("effigy {} --headless", addressed.task)],
     };
     status
@@ -388,13 +400,45 @@ pub(in crate::runner) fn render(status: &ManagedStatus) -> String {
         }
         lines.push(line);
     }
+    // When multiple `not started` entries share the same attribution (for
+    // example, every workload blocked by a failed environment), print the
+    // cause once instead of repeating it on every entry.
+    let mut cause_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut shared_causes: Vec<String> = Vec::new();
     for wait in &status.waits {
-        lines.push(format!(
-            "  {:<12} {} ({})",
-            wait.state.entry,
-            wait.state.status_line(),
-            wait.scope
-        ));
+        if wait.state.phase == effigy_core::managed_waits::EntryPhase::NotStarted {
+            if let Some(attr) = &wait.state.not_started_because {
+                let text = attr.text();
+                let count = cause_counts.entry(text.clone()).or_insert(0);
+                *count += 1;
+                if *count == 2 {
+                    shared_causes.push(text);
+                }
+            }
+        }
+    }
+    for cause in &shared_causes {
+        lines.push(format!("  cause        {cause}"));
+    }
+    for wait in &status.waits {
+        let line = if wait.state.phase == effigy_core::managed_waits::EntryPhase::NotStarted
+            && wait
+                .state
+                .not_started_because
+                .as_ref()
+                .is_some_and(|attr| cause_counts.get(&attr.text()).copied().unwrap_or(0) > 1)
+        {
+            format!("  {:<12} not started ({})", wait.state.entry, wait.scope)
+        } else {
+            format!(
+                "  {:<12} {} ({})",
+                wait.state.entry,
+                wait.state.status_line(),
+                wait.scope
+            )
+        };
+        lines.push(line);
     }
     for residue in &status.residue {
         lines.push(format!("  residue: {residue}"));
@@ -1024,5 +1068,78 @@ mod tests {
         environment.publish_hosts(&hosts);
         let status = status_view(&addressed);
         assert!(status.waits.is_empty(), "{:?}", status.waits);
+    }
+
+    #[test]
+    fn failed_status_shows_shared_cause_once_and_lists_logs_command_in_next() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let repo = dir.path();
+        let mut target = target(repo);
+        target.profile = Some("admin".to_owned());
+        let run = task_engine::TaskRun::begin(task_engine::TaskRunRequest {
+            target: &target,
+            lock_wait_ms: 0,
+            custody: false,
+            scratch: false,
+            managed_run_token: None,
+            args: &[],
+            key: None,
+            admission: None,
+            cwd: None,
+        })
+        .expect("managed run");
+        let task = WaitPublisher::from_run(&run, Some("hybrid")).expect("wait publisher");
+        let cause = effigy_core::managed_waits::Attribution::new(
+            "environment",
+            "`hybrid` did not come up: `up` exited 1 after 1s",
+        );
+        task.publish(&EntryState {
+            entry: "api".to_owned(),
+            phase: EntryPhase::NotStarted,
+            waiting_on: None,
+            not_started_because: Some(cause.clone()),
+            detail: None,
+            elapsed_ms: 0,
+        });
+        task.publish(&EntryState {
+            entry: "web".to_owned(),
+            phase: EntryPhase::NotStarted,
+            waiting_on: None,
+            not_started_because: Some(cause),
+            detail: None,
+            elapsed_ms: 0,
+        });
+        let _ = run.close(effigy_kernel::outcome::WorkloadOutcome::Failed { code: 1 });
+
+        let addressed = Addressed {
+            target: &target,
+            task: "dev",
+            profile: "admin",
+        };
+        let status = status_view(&addressed);
+        assert_eq!(status.state, "failed");
+        assert!(
+            status
+                .next
+                .iter()
+                .any(|item| item == "effigy dev logs --profile admin"),
+            "next should include the profile-specific logs command: {:?}",
+            status.next
+        );
+        let rendered = render(&status);
+        let cause_text = "environment `hybrid` did not come up: `up` exited 1 after 1s";
+        assert_eq!(
+            rendered.matches(cause_text).count(),
+            1,
+            "shared cause should appear once:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("environment environment"),
+            "must not double `environment`:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("effigy dev logs --profile admin"),
+            "rendered status should include the logs command:\n{rendered}"
+        );
     }
 }

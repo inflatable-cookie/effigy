@@ -78,6 +78,7 @@ struct Shared {
     styled_through: BTreeMap<String, u64>,
     startup_finished: bool,
     closed: Option<Closed>,
+    socket_closed: bool,
     stop: StopSender,
 }
 
@@ -171,105 +172,154 @@ impl RunSource {
 impl Shared {
     /// One turn: supervisor events, then new log bytes for every tab.
     fn pump(&mut self) {
-        let op =
-            task_engine::reading_context(Deadline::At(Instant::now() + Duration::from_millis(5)));
-        loop {
-            match self.client.event(&op) {
-                Ok(Event::Engine(bytes)) => match wire::decode::<EngineEvent>(&bytes) {
-                    Some(EngineEvent::Started { process, sequence }) => {
-                        self.followers.insert(
-                            process.clone(),
-                            Follower {
-                                sequence,
-                                cursors: Default::default(),
-                                ready_through: Some(0),
-                            },
-                        );
-                        self.exits.remove(&process);
-                        // A restart writes a fresh log from offset zero, so no
-                        // earlier style coverage applies to it.
-                        self.styled_through.remove(&process);
-                        self.queue
-                            .push_back(event(&process, ProcessEventKind::Started, ""));
-                    }
-                    Some(EngineEvent::Exited { process, code }) => {
-                        // The final read includes bytes committed after the last poll.
-                        if let Some(follower) = self.followers.get_mut(&process) {
-                            follower.ready_through = None;
+        if !self.socket_closed {
+            let op = task_engine::reading_context(Deadline::At(
+                Instant::now() + Duration::from_millis(5),
+            ));
+            loop {
+                match self.client.event(&op) {
+                    Ok(Event::Engine(bytes)) => match wire::decode::<EngineEvent>(&bytes) {
+                        Some(EngineEvent::Started { process, sequence }) => {
+                            self.followers.insert(
+                                process.clone(),
+                                Follower {
+                                    sequence,
+                                    cursors: Default::default(),
+                                    ready_through: Some(0),
+                                },
+                            );
+                            self.exits.remove(&process);
+                            // A restart writes a fresh log from offset zero, so no
+                            // earlier style coverage applies to it.
+                            self.styled_through.remove(&process);
+                            self.queue
+                                .push_back(event(&process, ProcessEventKind::Started, ""));
                         }
-                        self.read_logs();
-                        let payload = format!("exit={code}");
-                        self.exits
-                            .insert(process.clone(), SessionEntryState::from_exit_code(code));
-                        self.queue
-                            .push_back(event(&process, ProcessEventKind::Exit, &payload));
-                    }
-                    Some(EngineEvent::Styled { process, chunk }) => {
-                        let end = chunk.offset
-                            + chunk
-                                .spans
-                                .iter()
-                                .map(|span| span.text.len() as u64)
-                                .sum::<u64>();
-                        let cursor = self
-                            .followers
-                            .get(&process)
-                            .map(|follower| follower.cursors[0].offset)
-                            .unwrap_or(0);
-                        let through = self.styled_through.entry(process.clone()).or_insert(0);
-                        if !accept_style(through, cursor, chunk.offset, end) {
-                            continue;
+                        Some(EngineEvent::Exited { process, code }) => {
+                            // The final read includes bytes committed after the last poll.
+                            if let Some(follower) = self.followers.get_mut(&process) {
+                                follower.ready_through = None;
+                            }
+                            self.read_logs();
+                            let payload = format!("exit={code}");
+                            self.exits
+                                .insert(process.clone(), SessionEntryState::from_exit_code(code));
+                            self.queue
+                                .push_back(event(&process, ProcessEventKind::Exit, &payload));
                         }
-                        self.queue.push_back(event(
-                            &process,
-                            ProcessEventKind::Styled,
-                            &serde_json::to_string(&chunk).expect("typed style event"),
-                        ));
-                    }
-                    Some(EngineEvent::OutputReady { process, through }) => {
-                        if let Some(follower) = self.followers.get_mut(&process) {
-                            if let Some(ready) = &mut follower.ready_through {
-                                *ready = (*ready).max(through);
+                        Some(EngineEvent::Styled { process, chunk }) => {
+                            let end = chunk.offset
+                                + chunk
+                                    .spans
+                                    .iter()
+                                    .map(|span| span.text.len() as u64)
+                                    .sum::<u64>();
+                            let cursor = self
+                                .followers
+                                .get(&process)
+                                .map(|follower| follower.cursors[0].offset)
+                                .unwrap_or(0);
+                            let through = self.styled_through.entry(process.clone()).or_insert(0);
+                            if !accept_style(through, cursor, chunk.offset, end) {
+                                continue;
+                            }
+                            self.queue.push_back(event(
+                                &process,
+                                ProcessEventKind::Styled,
+                                &serde_json::to_string(&chunk).expect("typed style event"),
+                            ));
+                        }
+                        Some(EngineEvent::OutputReady { process, through }) => {
+                            if let Some(follower) = self.followers.get_mut(&process) {
+                                if let Some(ready) = &mut follower.ready_through {
+                                    *ready = (*ready).max(through);
+                                }
                             }
                         }
+                        Some(EngineEvent::WaitsChanged) => {}
+                        Some(EngineEvent::StartupFinished) => self.startup_finished = true,
+                        Some(EngineEvent::Outcome { error, code }) => {
+                            self.closed = Some(Closed { error, code });
+                        }
+                        _ => {}
+                    },
+                    Ok(Event::Closed { .. }) => {
+                        self.startup_finished = true;
+                        self.socket_closed = true;
+                        if self.closed.is_none() {
+                            self.closed = Some(Closed {
+                                error: None,
+                                code: None,
+                            });
+                        }
+                        break;
                     }
-                    Some(EngineEvent::WaitsChanged) => {}
-                    Some(EngineEvent::StartupFinished) => self.startup_finished = true,
-                    Some(EngineEvent::Outcome { error, code }) => {
-                        self.closed = Some(Closed { error, code });
+                    Ok(Event::Active) => self.startup_finished = true,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        self.startup_finished = true;
+                        self.socket_closed = true;
+                        if self.closed.is_none() {
+                            self.closed = Some(Closed {
+                                error: Some(format!(
+                                    "the supervisor of run {} exited before reporting; its \
+                                     sentinel settles the run",
+                                    self.run
+                                )),
+                                code: None,
+                            });
+                        }
+                        break;
                     }
-                    _ => {}
-                },
-                Ok(Event::Closed { .. }) => {
-                    self.startup_finished = true;
-                    if self.closed.is_none() {
-                        self.closed = Some(Closed {
-                            error: None,
-                            code: None,
-                        });
-                    }
+                    Err(_) => break,
                 }
-                Ok(Event::Active) => self.startup_finished = true,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    self.startup_finished = true;
-                    if self.closed.is_none() {
-                        self.closed = Some(Closed {
-                            error: Some(format!(
-                                "the supervisor of run {} exited before reporting; its \
-                                 sentinel settles the run",
-                                self.run
-                            )),
-                            code: None,
-                        });
-                    }
-                    break;
-                }
-                Err(_) => break,
             }
         }
         self.read_logs();
         self.poll_host_processes();
+    }
+
+    /// Final drain after the run closes: clear `ready_through` caps so bytes
+    /// written right before close reach the summary even without a trailing
+    /// `OutputReady` event, then read until caught up (bounded).
+    fn drain_all_logs(&mut self) {
+        let root = &self.root;
+        let run = self.run;
+        drain_follower_logs(
+            &mut self.followers,
+            &self.styled_through,
+            &mut self.queue,
+            |sequence, stream, offset, max| read_run_log(root, run, sequence, stream, offset, max),
+        );
+    }
+
+    /// Unthrottled final status and log poll for every environment host process.
+    fn poll_host_processes_final(&mut self) {
+        let names = self.hosts.keys().cloned().collect::<Vec<_>>();
+        for name in names {
+            let Some(host) = self.hosts.get_mut(&name) else {
+                continue;
+            };
+            let polls = host.poll_final();
+            if host.may_announce_started() && !host.announce_started() {
+                self.queue
+                    .push_back(event(&name, ProcessEventKind::Started, ""));
+            }
+            for poll in polls {
+                for status in poll.statuses {
+                    if let Some(line) = host_status_event(&name, &status) {
+                        self.queue.push_back(line);
+                    }
+                }
+                for chunk in poll.styled {
+                    self.queue.push_back(event(
+                        &name,
+                        ProcessEventKind::Styled,
+                        &serde_json::to_string(&chunk).expect("typed host style event"),
+                    ));
+                }
+            }
+        }
     }
 
     /// One status/log poll per environment host process. A tab starts with its
@@ -304,53 +354,90 @@ impl Shared {
     }
 
     fn read_logs(&mut self) {
-        for (name, follower) in &mut self.followers {
-            for (slot, stream) in [Stream::Stdout, Stream::Stderr].into_iter().enumerate() {
-                let max = readable_bytes(follower.ready_through, follower.cursors[slot].offset);
-                if max == 0 {
-                    continue;
-                }
-                let Observed::Verified(read, _) = read_run_log(
-                    &self.root,
-                    self.run,
-                    follower.sequence,
-                    stream,
-                    follower.cursors[slot].offset,
-                    max,
-                ) else {
-                    continue;
-                };
-                let mut output = follower.cursors[slot].consume(&read, false);
-                if output.truncated {
-                    self.queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] capture truncated: log append failed; inspect this run before restarting"));
-                }
-                if output.failed {
-                    self.queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] output follow stopped: invalid plain UTF-8 or control bytes; restart the producer"));
-                }
-                if output.gap {
-                    self.queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] output gap: older canonical bytes expired; resuming the retained log"));
-                }
-                // Bytes already sent as live styles keep their colour; only
-                // the rest of a followed log renders as plain text.
-                let covered = self.styled_through.get(name).copied().unwrap_or(0);
-                if let Some(cut) = covered.checked_sub(output.from).filter(|cut| *cut > 0) {
-                    let cut = cut as usize;
-                    if cut >= output.text.len() {
-                        continue;
-                    }
-                    output.text = output.text[cut..].to_owned();
-                    output.from = covered;
-                }
-                if output.text.is_empty() {
-                    continue;
-                }
-                let chunk = output.chunk();
-                self.queue.push_back(event(
+        let root = &self.root;
+        let run = self.run;
+        read_follower_logs(
+            &mut self.followers,
+            &self.styled_through,
+            &mut self.queue,
+            |sequence, stream, offset, max| read_run_log(root, run, sequence, stream, offset, max),
+        );
+    }
+}
+
+fn drain_follower_logs(
+    followers: &mut BTreeMap<String, Follower>,
+    styled_through: &BTreeMap<String, u64>,
+    queue: &mut VecDeque<ProcessEvent>,
+    mut read: impl FnMut(i64, Stream, u64, usize) -> Observed<effigy_kernel::run::LogRead>,
+) {
+    const MAX_FINAL_PASSES: usize = 64;
+    for follower in followers.values_mut() {
+        follower.ready_through = None;
+    }
+    for _ in 0..MAX_FINAL_PASSES {
+        let before = queue.len();
+        read_follower_logs(followers, styled_through, queue, &mut read);
+        if queue.len() == before {
+            break;
+        }
+    }
+}
+
+fn read_follower_logs(
+    followers: &mut BTreeMap<String, Follower>,
+    styled_through: &BTreeMap<String, u64>,
+    queue: &mut VecDeque<ProcessEvent>,
+    mut read: impl FnMut(i64, Stream, u64, usize) -> Observed<effigy_kernel::run::LogRead>,
+) {
+    for (name, follower) in followers {
+        for (slot, stream) in [Stream::Stdout, Stream::Stderr].into_iter().enumerate() {
+            let max = readable_bytes(follower.ready_through, follower.cursors[slot].offset);
+            if max == 0 {
+                continue;
+            }
+            let Observed::Verified(log_read, _) = read(
+                follower.sequence,
+                stream,
+                follower.cursors[slot].offset,
+                max,
+            ) else {
+                continue;
+            };
+            let mut output = follower.cursors[slot].consume(&log_read, false);
+            if output.truncated {
+                queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] capture truncated: log append failed; inspect this run before restarting"));
+            }
+            if output.failed {
+                queue.push_back(event(name, ProcessEventKind::Stdout, "[effigy] output follow stopped: invalid plain UTF-8 or control bytes; restart the producer"));
+            }
+            if output.gap {
+                queue.push_back(event(
                     name,
-                    ProcessEventKind::Styled,
-                    &serde_json::to_string(&chunk).expect("typed style event"),
+                    ProcessEventKind::Stdout,
+                    "[effigy] output gap: older canonical bytes expired; resuming the retained log",
                 ));
             }
+            // Bytes already sent as live styles keep their colour; only
+            // the rest of a followed log renders as plain text.
+            let covered = styled_through.get(name).copied().unwrap_or(0);
+            if let Some(cut) = covered.checked_sub(output.from).filter(|cut| *cut > 0) {
+                let cut = cut as usize;
+                if cut >= output.text.len() {
+                    continue;
+                }
+                output.text = output.text[cut..].to_owned();
+                output.from = covered;
+            }
+            if output.text.is_empty() {
+                continue;
+            }
+            let chunk = output.chunk();
+            queue.push_back(event(
+                name,
+                ProcessEventKind::Styled,
+                &serde_json::to_string(&chunk).expect("typed style event"),
+            ));
         }
     }
 }
@@ -509,12 +596,20 @@ impl SessionProcesses for RunSource {
     fn entry_states(&self) -> Vec<(String, SessionEntryState)> {
         // The run's own engine reports an entry's exit as the typed code it
         // recorded; the shell processes this client supervises report theirs.
-        let mut entries = self
-            .shared()
-            .exits
+        let shared = self.shared();
+        let host_failures = shared
+            .hosts
             .iter()
-            .map(|(name, state)| (name.clone(), state.clone()))
+            .filter_map(|(name, host)| host.failed_detail().map(|detail| (name.clone(), detail)))
             .collect::<Vec<_>>();
+        let mut entries = session_entry_states(
+            &shared.exits,
+            &host_failures,
+            self.startup_tab.as_deref(),
+            shared.startup_finished,
+            shared.closed.as_ref(),
+        );
+        drop(shared);
         if let Some(shells) = &self.shells {
             entries.extend(shells.entry_states());
         }
@@ -528,6 +623,7 @@ impl SessionProcesses for RunSource {
         timeout: Duration,
         on_progress: &mut dyn FnMut(ShutdownProgress),
     ) {
+        const MAX_BUFFERED_EVENTS: usize = 4096;
         self.ending.store(true, Ordering::Release);
         if let Some(shells) = &self.shells {
             shells.terminate_all_graceful(timeout);
@@ -541,14 +637,34 @@ impl SessionProcesses for RunSource {
             }
         }
         on_progress(ShutdownProgress::Waiting);
-        let deadline = Instant::now() + SETTLE_BUDGET + Duration::from_secs(30);
-        while Instant::now() < deadline {
+        let settle_deadline = Instant::now() + SETTLE_BUDGET + Duration::from_secs(30);
+        let mut close_grace_deadline: Option<Instant> = None;
+        loop {
             let mut shared = self.shared();
-            if shared.closed.is_some() {
+            shared.pump();
+            if shared.queue.len() > MAX_BUFFERED_EVENTS {
+                // Keep the earliest events (which hold startup errors) and drop
+                // newer overflow during teardown.
+                shared.queue.truncate(MAX_BUFFERED_EVENTS);
+            }
+            if shared.socket_closed {
+                shared.drain_all_logs();
+                shared.poll_host_processes_final();
                 break;
             }
-            shared.pump();
-            shared.queue.clear();
+            if shared.closed.is_some() {
+                let deadline = *close_grace_deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+                if Instant::now() >= deadline {
+                    shared.drain_all_logs();
+                    shared.poll_host_processes_final();
+                    break;
+                }
+            } else if Instant::now() >= settle_deadline {
+                shared.drain_all_logs();
+                shared.poll_host_processes_final();
+                break;
+            }
             drop(shared);
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -557,6 +673,58 @@ impl SessionProcesses for RunSource {
             forced: 0,
         });
     }
+}
+
+/// Whether a closed error represents a failed start (including `health_wait`,
+/// which runs after `StartupFinished` is emitted).
+fn is_startup_failure(closed: &Closed) -> bool {
+    closed
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains(" did not start: "))
+}
+
+/// Build the session entry states reported in Process Results.
+/// When the run itself failed to start, mark the output tab and any failed
+/// host process tabs as failed so their output is surfaced after the TUI
+/// closes. A post-startup workload crash leaves the output tab unmarked, and a
+/// normal quit or Ctrl+C (`closed` without an error) marks neither failed.
+fn session_entry_states(
+    exits: &BTreeMap<String, SessionEntryState>,
+    host_failures: &[(String, (String, Option<i32>))],
+    startup_tab: Option<&str>,
+    startup_finished: bool,
+    closed: Option<&Closed>,
+) -> Vec<(String, SessionEntryState)> {
+    let mut entries = exits.clone();
+    if let Some(closed) = closed {
+        if closed.error.is_some() {
+            if !startup_finished || is_startup_failure(closed) {
+                if let Some(tab) = startup_tab {
+                    let detail = closed
+                        .code
+                        .map_or_else(|| "failed".to_owned(), |code| format!("exit={code}"));
+                    entries.insert(
+                        tab.to_owned(),
+                        SessionEntryState::Failed {
+                            detail,
+                            exit: closed.code,
+                        },
+                    );
+                }
+            }
+            for (name, (detail, exit)) in host_failures {
+                entries.insert(
+                    name.clone(),
+                    SessionEntryState::Failed {
+                        detail: detail.clone(),
+                        exit: *exit,
+                    },
+                );
+            }
+        }
+    }
+    entries.into_iter().collect()
 }
 
 /// How long a closed terminal may go unnoticed by the TUI's own loop.
@@ -790,6 +958,7 @@ pub(in crate::runner) fn attach_tui(
         styled_through: BTreeMap::new(),
         startup_finished: false,
         closed: None,
+        socket_closed: false,
         stop: StopSender::new(),
     }));
     let shell_names = shells.iter().map(|shell| shell.name.clone()).collect();
@@ -860,7 +1029,11 @@ pub(in crate::runner) fn attach_tui(
         // The terminal may be gone (client death): never panic writing.
         let _ = writeln!(std::io::stderr(), "warning: managed TUI: {error}");
     }
-    match closed.and_then(Closed::into_error) {
+    let logs_command = addressed.logs_command();
+    match closed
+        .map(|closed| closed.with_logs_command(&logs_command))
+        .and_then(Closed::into_error)
+    {
         Some(error) => Err(error),
         None => {
             let status = super::control::status_view(addressed);
@@ -1152,5 +1325,215 @@ mod borrowed_exit_tests {
         assert!(output.contains("[warn] failed to bring down borrowed environment 'web'"));
         assert!(output.contains("compose refused"));
         assert!(output.contains("environment 'web' was borrowed (persistent) and left running"));
+    }
+}
+
+#[cfg(test)]
+mod startup_failure_summary_tests {
+    use super::super::client::Closed;
+    use super::session_entry_states;
+    use effigy_tui::multiprocess::SessionEntryState;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn failed_start_marks_output_tab_and_failed_host_process() {
+        let mut exits = BTreeMap::new();
+        exits.insert(
+            "worker".to_owned(),
+            SessionEntryState::Stopped {
+                detail: "signal=15".to_owned(),
+            },
+        );
+        let host_failures = vec![("api".to_owned(), ("failed".to_owned(), None))];
+        let closed = Closed {
+            error: Some(
+                "managed task `dev` (profile `default`) did not start: `up` exited 1".to_owned(),
+            ),
+            code: Some(1),
+        };
+
+        let states: BTreeMap<String, SessionEntryState> = session_entry_states(
+            &exits,
+            &host_failures,
+            Some("lifecycle"),
+            false,
+            Some(&closed),
+        )
+        .into_iter()
+        .collect();
+
+        assert_eq!(
+            states.get("lifecycle"),
+            Some(&SessionEntryState::Failed {
+                detail: "exit=1".to_owned(),
+                exit: Some(1),
+            })
+        );
+        assert_eq!(
+            states.get("api"),
+            Some(&SessionEntryState::Failed {
+                detail: "failed".to_owned(),
+                exit: None,
+            })
+        );
+        assert_eq!(
+            states.get("worker"),
+            Some(&SessionEntryState::Stopped {
+                detail: "signal=15".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn operator_quit_marks_neither_output_tab_nor_host_process_failed() {
+        let mut exits = BTreeMap::new();
+        exits.insert(
+            "worker".to_owned(),
+            SessionEntryState::Stopped {
+                detail: "signal=15".to_owned(),
+            },
+        );
+        let host_failures = vec![("api".to_owned(), ("exit=1".to_owned(), Some(1)))];
+        let clean_close = Closed {
+            error: None,
+            code: None,
+        };
+
+        for closed in [None, Some(&clean_close)] {
+            let states: BTreeMap<String, SessionEntryState> =
+                session_entry_states(&exits, &host_failures, Some("lifecycle"), true, closed)
+                    .into_iter()
+                    .collect();
+            assert!(!states.contains_key("lifecycle"));
+            assert!(!states.contains_key("api"));
+            assert!(states
+                .values()
+                .all(|state| !matches!(state, SessionEntryState::Failed { .. })));
+        }
+    }
+
+    #[test]
+    fn post_startup_workload_crash_does_not_mark_output_tab_failed() {
+        let mut exits = BTreeMap::new();
+        exits.insert(
+            "api".to_owned(),
+            SessionEntryState::Failed {
+                detail: "exit=1".to_owned(),
+                exit: Some(1),
+            },
+        );
+        let closed = Closed {
+            error: Some("managed task `dev` (profile `default`) exited non-zero: api".to_owned()),
+            code: Some(1),
+        };
+
+        let states: BTreeMap<String, SessionEntryState> =
+            session_entry_states(&exits, &[], Some("lifecycle"), true, Some(&closed))
+                .into_iter()
+                .collect();
+        assert!(
+            !states.contains_key("lifecycle"),
+            "output tab should not be marked failed for a post-startup workload crash"
+        );
+        assert!(matches!(
+            states.get("api"),
+            Some(SessionEntryState::Failed { .. })
+        ));
+
+        // A `health_wait` failure occurs after `StartupFinished` but carries
+        // ` did not start: `, so it still marks the output tab failed.
+        let health_closed = Closed {
+            error: Some(
+                "managed task `dev` (profile `default`) did not start: route not ready".to_owned(),
+            ),
+            code: None,
+        };
+        let health_states: BTreeMap<String, SessionEntryState> =
+            session_entry_states(&exits, &[], Some("lifecycle"), true, Some(&health_closed))
+                .into_iter()
+                .collect();
+        assert!(matches!(
+            health_states.get("lifecycle"),
+            Some(SessionEntryState::Failed { .. })
+        ));
+    }
+
+    #[test]
+    fn drain_follower_logs_reads_bytes_written_after_last_output_ready() {
+        use super::{drain_follower_logs, Follower};
+        use effigy_kernel::custody::Stream;
+        use effigy_kernel::observe::{Evidence, Observed};
+        use effigy_kernel::run::LogRead;
+        use std::collections::VecDeque;
+
+        let initial = b"[environment] starting\n";
+        let trailing = b"[error] late failure\n  Next: fix it\n";
+        let mut full = Vec::from(initial.as_slice());
+        full.extend_from_slice(trailing.as_slice());
+
+        let mut followers = BTreeMap::from([(
+            "api".to_owned(),
+            Follower {
+                sequence: 1,
+                cursors: Default::default(),
+                // Simulate missing `OutputReady` for the trailing bytes.
+                ready_through: Some(initial.len() as u64),
+            },
+        )]);
+        let styled_through = BTreeMap::from([("api".to_owned(), initial.len() as u64)]);
+        let mut queue = VecDeque::new();
+
+        drain_follower_logs(
+            &mut followers,
+            &styled_through,
+            &mut queue,
+            |_seq, stream, offset, max| {
+                let data = match stream {
+                    Stream::Stdout => full.as_slice(),
+                    Stream::Stderr => &[],
+                };
+                let start = (offset as usize).min(data.len());
+                let end = (start + max).min(data.len());
+                Observed::Verified(
+                    LogRead {
+                        from: offset,
+                        bytes: data[start..end].to_vec(),
+                        end: data.len() as u64,
+                        truncated: false,
+                    },
+                    Evidence::new("test-log".to_owned(), None).expect("evidence"),
+                )
+            },
+        );
+
+        let texts: String = queue
+            .iter()
+            .filter_map(|event| {
+                serde_json::from_str::<effigy_core::terminal_text::StyledChunk>(&event.payload).ok()
+            })
+            .flat_map(|chunk| chunk.spans.into_iter().map(|span| span.text))
+            .collect();
+        assert_eq!(texts, String::from_utf8_lossy(trailing));
+    }
+
+    #[test]
+    fn logs_command_suffix_preserves_exit_code() {
+        let error = Closed {
+            error: Some("startup failed".to_owned()),
+            code: Some(7),
+        }
+        .with_logs_command("effigy dev logs --profile admin")
+        .into_error()
+        .expect("error");
+
+        match error {
+            crate::runner::error::RunnerError::RunControl { code, detail, .. } => {
+                assert_eq!(code, 7);
+                assert!(detail.contains("startup failed"));
+                assert!(detail
+                    .ends_with("next: run `effigy dev logs --profile admin` for the full log"));
+            }
+            other => panic!("expected RunControl preserving exit code, got {other}"),
+        }
     }
 }

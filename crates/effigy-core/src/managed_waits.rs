@@ -174,7 +174,9 @@ impl Attribution {
 
     /// `api failed (status 500)`.
     pub fn text(&self) -> String {
-        format!("{} {}", self.name, self.detail)
+        let prefix = format!("{} ", self.name);
+        let detail = self.detail.strip_prefix(&prefix).unwrap_or(&self.detail);
+        format!("{} {detail}", self.name)
     }
 }
 
