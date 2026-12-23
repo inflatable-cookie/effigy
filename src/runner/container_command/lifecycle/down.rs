@@ -6,7 +6,7 @@ use crate::runner::container_command::profile_inventory::{
 };
 use crate::runner::container_command::retire::{finish, release_gateway, retire_owned, same_path};
 use crate::runner::container_command::support::{
-    resolve_repo_root_or_invocation_cwd_scope, ContainerRepoScope,
+    resolve_repo_root_or_invocation_cwd_scope, AnonymousVolumes, ContainerRepoScope,
 };
 use crate::runner::container_command::{closeout, deregister_runtime_gateway_routes, RunnerError};
 use crate::runner::environment;
@@ -105,7 +105,7 @@ pub(in crate::runner) fn teardown_project_on_profile(
     let mut outcome = if selected.is_empty() {
         RetireOutcome::default()
     } else {
-        retire_owned(&cwd, &selected, false)?
+        retire_owned(&cwd, &selected, false, AnonymousVolumes::Keep)?
     };
 
     if checkouts.is_empty() {

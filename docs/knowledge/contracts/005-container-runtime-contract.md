@@ -1772,14 +1772,26 @@ labels onto a named volume: it leaves `com.docker.compose.project` and the name
 Compose gave the volume, `<project>-<volume>` (`<project>_<volume>` on Docker
 Compose). That name, found through the checkout's own project names, is the
 volume's ownership proof, so `retire --yes` removes those volumes instead of
-reporting them as unlabelled. A volume of a project whose containers are
+reporting them as unlabelled. In-checkout `retire` also claims a compact
+`efv-<hash>` volume when its Compose project label names one of this checkout's
+projects and its exact name is one this checkout's own Compose render produces;
+an `efv-` prefix plus a project label alone is not enough because earlier
+releases let Compose create host-shared volumes under compact names with one
+project's label. Host-shared, external and borrowed volumes, and projects two
+checkouts share, are never claimed. A volume of a project whose containers are
 already gone is still found, because the checkout's manifest names its
-projects. `retire --keep-data` keeps every labelled
-volume, names which ones are named data (`com.effigy.persist=true`) and lists
-them; without it retirement removes them with the rest of the stack. What the
-backend still lists afterwards is named with the runtime's own error and
-retirement exits non-zero; a resource already gone is removed, not a failure,
-so it never reports a clean result while an owned resource survives.
+projects. Without `--keep-data`, `retire` removes a container's anonymous
+image-declared volumes alongside the container (`rm -f -v`); `down`, idle stop,
+handover and every other caller of the shared removal helper keep `rm -f`
+without `-v`. `retire --keep-data` keeps every labelled volume (naming which
+ones are persistent `com.effigy.persist=true` data volumes) and keeps anonymous
+container volumes (reporting `anonymous_volumes_kept: true` and a text line
+saying so); without `--keep-data` retirement removes them with the rest of the
+stack. What the backend still lists afterwards is named with the runtime's own
+error and retirement exits non-zero; a resource already gone is removed, not a
+failure, so it never reports a clean result while an owned resource survives.
+An endpoint that fails to list is never treated as empty, and retirement does
+not report a clean result for it.
 Retirement also releases the checkout's gateway routes by checkout path alone,
 which frees its loopback address with them. Its certificates stay as a cache
 the daemon prunes by age. A second retire with nothing left is success and
@@ -1792,13 +1804,57 @@ release.
 
 Retirement does not accept a container environment name. `container <NAME>
 retire` fails before checkout resolution, inventory, confirmation, or mutation,
-including when `--scope` or `--yes` is supplied. `container retire` retires the
-current checkout; `container retire --scope <TOKEN>` restricts it to one scope
-token of that checkout. For a checkout whose path is gone, `container retire
---dead` groups the labelled resources by checkout path and retires the groups
-whose path no longer exists, from any live checkout. Dead means the path is
-missing: an unreadable or relative path label is reported under `unknown` and
-never guessed about. Retirement never recreates a checkout path.
+including when `--scope`, `--worktree` or `--yes` is supplied. `container retire`
+retires the current checkout; `container retire --scope <TOKEN>` restricts it to
+one scope token of that checkout.
+
+`container retire --worktree` is the cleanup entrypoint for tools that remove
+worktrees. It acts only when the checkout has its own runtime scope (a linked
+worktree or a marked ephemeral clone) and does not share the primary checkout's
+runtime identity (`share_runtime_identity = true`). In any other checkout
+(primary checkout, unmarked clone, shared-identity worktree), or one with no
+Effigy manifest, it removes nothing, says why, and exits 0 without contacting
+any runtime. If the scope or manifest cannot be read, it removes nothing and
+exits non-zero. When it acts, it deletes the worktree's databases with the rest
+of its stack (leaving the primary checkout's database untouched), and because
+worktree paths are reused (nucleus#2161) while each worktree gets a new scope
+token, it also retires resources labelled with this worktree's exact path and
+an older scope token and reports them. A scoped worktree with no scope token of
+its own returns `nothing_to_retire` without contacting a runtime; it never
+waits on a runtime for a no-op and never starts a stopped Colima profile. With
+`--json`, `--worktree` adds `outcome` and `reason` to `effigy.container.retire.v1`:
+`retired`, `nothing_to_retire`, `not_applicable` (not a scoped worktree,
+shared-identity worktree, or no manifest), or `incomplete`. The first three
+exit 0 and `incomplete` exits non-zero. `effigy container retire --help` lists
+`--worktree`, which callers such as Nucleus use to detect support for both
+`--worktree` and the `--dead` guards below. Operator rulings (Tom, 2026-12-22):
+a removed worktree's databases are deleted with it, "as long as the main
+database isn't touched"; and Nucleus runs Effigy's cleanup when it removes a
+worktree ("Yes definitely, we need to stop it building up like this").
+
+For a checkout whose path is gone, `container retire --dead` groups the
+labelled resources by checkout path and retires the groups whose path no longer
+exists, safely unattended from any directory (including on a schedule) while
+other worktrees are being created or used. `retire --dead` claims compact
+volumes by Effigy's ownership labels only; unlabelled compact volumes carrying
+a missing checkout's Compose project label are reported under `kept` as
+unproven and not removed. `retire --dead` removes persistent volumes
+(`com.effigy.persist=true`) only for a group whose labels carry a runtime scope
+token; persistent volumes with no scope token are kept and reported so a
+primary checkout's database is never removed automatically. Dead means the path
+is missing on an available mount: `retire --dead` reuses the unavailable-drive
+check from effigy#1418 (`effigy_runtime::data::checkout_state`), treating an
+unreadable or relative path label or a missing path under an unmounted
+conventional mount root (`/Volumes`, `/mnt`, `/media`, `/run/media`) as
+`unknown` rather than dead so unplugging a drive cannot make a live checkout
+look gone. Limit: a drive mounted outside those conventional roots (for example
+`/data`) can still read as a missing checkout when detached. To stay safe
+against concurrent worktree creation and moves, `retire --dead` checks the path
+again immediately before deleting each group and again immediately before
+releasing its gateway routes (skipping what is left and reporting it if the
+path reappeared), and treats any resource whose scope token also appears on
+resources under an existing (or unknown) path as live so a moved worktree keeps
+its volumes. Retirement never recreates a checkout path.
 
 Resolving, discovering, planning, or reporting container policy does not
 register runtime ownership, and no activation writes ownership state either.

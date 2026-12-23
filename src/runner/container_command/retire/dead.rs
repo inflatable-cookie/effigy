@@ -2,37 +2,32 @@
 //!
 //! The runtime's labels alone name the checkout and scope of every resource, so
 //! a deleted worktree's stack is found, retired and reported without any local
-//! record. Dead means the checkout path is missing; an unreadable path is
-//! reported and never guessed about.
+//! record. Dead means the checkout path is missing on an available mount; an
+//! unreadable path or detached external volume is reported and never guessed
+//! about.
 
-use std::path::{Component, Path};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use effigy_runtime::data::{checkout_state, CheckoutState};
 
 use super::*;
 
 const DEAD_RETIRE_SCHEMA: &str = "effigy.container.retire-dead.v1";
 const NO_DEAD_STACKS: &str = "[ok] no dead checkout stacks found";
 
-/// Whether a labelled checkout path is still on disk.
-enum PathState {
-    Present,
-    Missing,
-    Unknown(String),
-}
+const UNSCOPED_PERSISTENT_KEPT: &str =
+    "persistent volume has no runtime scope token; kept by `retire --dead`";
+const MOVED_WORKTREE_KEPT: &str = "scope token is still live under an existing checkout path; kept";
+const PATH_REAPPEARED_BEFORE_DELETE_KEPT: &str =
+    "checkout path reappeared before deletion; skipped";
+const PATH_REAPPEARED_BEFORE_GATEWAY: &str =
+    "checkout path reappeared before gateway route release; routes kept";
+const PATH_UNKNOWN_BEFORE_GATEWAY: &str =
+    "checkout path became unreadable before gateway route release; routes kept";
 
-fn path_state(label: &str) -> PathState {
-    let path = Path::new(label);
-    if !path.is_absolute()
-        || !path
-            .components()
-            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
-    {
-        return PathState::Unknown("the checkout label is not an absolute path".to_owned());
-    }
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => PathState::Present,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PathState::Missing,
-        Err(error) => PathState::Unknown(error.to_string()),
-    }
+fn path_state(label: &str) -> CheckoutState {
+    checkout_state(Path::new(label))
 }
 
 /// One dead checkout's retirement in both shapes this command reports: its
@@ -44,15 +39,27 @@ struct DeadScope {
 }
 
 impl DeadScope {
-    fn new(checkout: &str, ok: bool, outcome: &RetireOutcome, gateway_error: Option<&str>) -> Self {
+    fn new(
+        checkout: &str,
+        ok: bool,
+        outcome: &RetireOutcome,
+        gateway_error: Option<&str>,
+        notice: Option<&str>,
+    ) -> Self {
         let report = retire_report(Some(checkout), outcome);
         let mut text = report.success_text;
+        if let Some(notice) = notice {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!("[info] {checkout}: {notice}"));
+        }
         if let Some(error) = gateway_error {
             text.push_str(&format!(
                 "\n[error] gateway routes for {checkout} were not released: {error}"
             ));
         }
-        let json = match gateway_error {
+        let mut json = match gateway_error {
             Some(error) => serde_json::json!({
                 "checkout": checkout,
                 "ok": false,
@@ -65,6 +72,9 @@ impl DeadScope {
                 "report": report.json,
             }),
         };
+        if let Some(notice) = notice {
+            json["notice"] = serde_json::json!(notice);
+        }
         Self { json, text }
     }
 }
@@ -88,6 +98,74 @@ fn render_dead_retirement(scopes: &[DeadScope], unknown: &[String]) -> String {
     blocks.join("\n\n")
 }
 
+/// Filter a dead group's resources against `--dead` safety guards:
+/// - A resource whose scope token (or project via a live scope token) still
+///   appears under a present or unknown checkout path is live (a moved
+///   worktree keeps its token).
+/// - A persistent volume (`com.effigy.persist=true`) is removed only when its
+///   group and labels carry a runtime scope token.
+fn partition_dead_group_resources(
+    group: &Group,
+    live_tokens: &BTreeSet<String>,
+    live_projects: &BTreeSet<String>,
+) -> (Vec<OwnedResource>, Vec<KeptResource>) {
+    let mut to_retire = Vec::new();
+    let mut kept = Vec::new();
+    for resource in &group.resources {
+        let resource_token = group.resource_scopes.get(resource);
+        let token_is_live = resource_token.is_some_and(|token| live_tokens.contains(token));
+        let project_is_live = resource_token.is_none()
+            && group
+                .resource_projects
+                .get(resource)
+                .is_some_and(|project| live_projects.contains(project));
+        if token_is_live || project_is_live {
+            kept.push(KeptResource {
+                resource: resource.clone(),
+                reason: MOVED_WORKTREE_KEPT,
+            });
+            continue;
+        }
+        if resource.kind == ResourceKind::Volume
+            && resource.persist
+            && (group.scopes.is_empty() || resource_token.is_none())
+        {
+            kept.push(KeptResource {
+                resource: resource.clone(),
+                reason: UNSCOPED_PERSISTENT_KEPT,
+            });
+            continue;
+        }
+        to_retire.push(resource.clone());
+    }
+    (to_retire, kept)
+}
+
+fn live_scope_tokens_and_projects(
+    inventory: &Inventory,
+    check_path: &mut dyn FnMut(&str) -> CheckoutState,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut live_tokens = BTreeSet::new();
+    let mut live_projects = BTreeSet::new();
+    for entry in &inventory.labelled {
+        let Some(token) = entry
+            .scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+        else {
+            continue;
+        };
+        if !matches!(check_path(&entry.checkout), CheckoutState::Missing) {
+            live_tokens.insert(token.to_owned());
+            if let Some(project) = &entry.project {
+                live_projects.insert(project.clone());
+            }
+        }
+    }
+    (live_tokens, live_projects)
+}
+
 pub(super) fn run(
     repo_override: Option<PathBuf>,
     keep_data: bool,
@@ -102,13 +180,42 @@ pub(super) fn run(
         None => crate::runner::command_context::active_invocation_cwd()?,
     };
     let inventory = Inventory::read(&caller)?;
+    let anonymous = if keep_data {
+        AnonymousVolumes::Keep
+    } else {
+        AnonymousVolumes::Remove
+    };
+    run_with_ops(
+        &inventory,
+        keep_data,
+        yes,
+        output_json,
+        &mut path_state,
+        &mut |resources, keep_data| retire_owned(&caller, resources, keep_data, anonymous),
+        &mut |inv, outcome| return_retired_leases(inv, outcome),
+        &mut release_gateway,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_ops(
+    inventory: &Inventory,
+    keep_data: bool,
+    yes: bool,
+    output_json: bool,
+    check_path: &mut dyn FnMut(&str) -> CheckoutState,
+    retire_fn: &mut dyn FnMut(&[OwnedResource], bool) -> Result<RetireOutcome, RunnerError>,
+    return_leases_fn: &mut dyn FnMut(&Inventory, &RetireOutcome),
+    release_gateway_fn: &mut dyn FnMut(&str) -> Result<GatewayRelease, RunnerError>,
+) -> Result<String, RunnerError> {
+    let (live_tokens, live_projects) = live_scope_tokens_and_projects(inventory, check_path);
     let mut dead = Vec::new();
     let mut unknown = Vec::new();
     for group in inventory.groups() {
-        match path_state(&group.checkout) {
-            PathState::Missing => dead.push(group),
-            PathState::Present => {}
-            PathState::Unknown(reason) => unknown.push(format!("{}: {reason}", group.checkout)),
+        match check_path(&group.checkout) {
+            CheckoutState::Missing => dead.push(group),
+            CheckoutState::Present => {}
+            CheckoutState::Unknown(reason) => unknown.push(format!("{}: {reason}", group.checkout)),
         }
     }
     if !dead.is_empty() {
@@ -126,12 +233,93 @@ pub(super) fn run(
     let mut failed = false;
     let mut human = effigy_ui::HumanError::new("retirement of dead checkouts did not complete");
     for group in dead {
-        let mut outcome = retire_owned(&caller, &group.resources, keep_data)?;
-        return_retired_leases(&inventory, &outcome);
+        // Re-check immediately before deleting this group: a new worktree may
+        // have been created at the same path since listing.
+        match check_path(&group.checkout) {
+            CheckoutState::Present => {
+                let mut outcome = RetireOutcome::default();
+                for resource in &group.resources {
+                    outcome.kept.push(KeptResource {
+                        resource: resource.clone(),
+                        reason: PATH_REAPPEARED_BEFORE_DELETE_KEPT,
+                    });
+                }
+                scopes.push(DeadScope::new(
+                    &group.checkout,
+                    true,
+                    &outcome,
+                    None,
+                    Some(PATH_REAPPEARED_BEFORE_DELETE_KEPT),
+                ));
+                continue;
+            }
+            CheckoutState::Unknown(reason) => {
+                unknown.push(format!("{}: {reason}", group.checkout));
+                continue;
+            }
+            CheckoutState::Missing => {}
+        }
+
+        let (to_retire, mut guard_kept) =
+            partition_dead_group_resources(&group, &live_tokens, &live_projects);
+        let mut outcome = if to_retire.is_empty() {
+            RetireOutcome::default()
+        } else {
+            retire_fn(&to_retire, keep_data)?
+        };
+        return_leases_fn(inventory, &outcome);
+        outcome.kept.splice(0..0, guard_kept.drain(..));
         outcome
             .kept
             .extend(inventory.unlabelled_kept(&group.projects));
-        let release = release_gateway(&group.checkout);
+        outcome.kept.extend(
+            group
+                .unproven_compact_volumes
+                .iter()
+                .map(|resource| KeptResource {
+                    resource: resource.clone(),
+                    reason: UNPROVEN_COMPACT_KEPT,
+                }),
+        );
+
+        // Re-check immediately before releasing gateway routes: routes are
+        // keyed by path, so a new worktree at this path must keep its routes.
+        match check_path(&group.checkout) {
+            CheckoutState::Present => {
+                let ok = outcome.ok();
+                for failure in &outcome.failed {
+                    human = human.evidence(&failure.error);
+                }
+                failed |= !ok;
+                scopes.push(DeadScope::new(
+                    &group.checkout,
+                    ok,
+                    &outcome,
+                    None,
+                    Some(PATH_REAPPEARED_BEFORE_GATEWAY),
+                ));
+                continue;
+            }
+            CheckoutState::Unknown(reason) => {
+                unknown.push(format!("{}: {reason}", group.checkout));
+                let ok = outcome.ok();
+                for failure in &outcome.failed {
+                    human = human.evidence(&failure.error);
+                }
+                failed |= !ok;
+                scopes.push(DeadScope::new(
+                    &group.checkout,
+                    ok,
+                    &outcome,
+                    None,
+                    Some(PATH_UNKNOWN_BEFORE_GATEWAY),
+                ));
+                continue;
+            }
+            CheckoutState::Missing => {}
+        }
+
+        let release = release_gateway_fn(&group.checkout);
         match release {
             Ok(gateway) => outcome.gateway = gateway,
             Err(error) => {
@@ -143,6 +331,7 @@ pub(super) fn run(
                     false,
                     &outcome,
                     Some(&error),
+                    None,
                 ));
                 continue;
             }
@@ -152,7 +341,7 @@ pub(super) fn run(
             human = human.evidence(&failure.error);
         }
         failed |= !ok;
-        scopes.push(DeadScope::new(&group.checkout, ok, &outcome, None));
+        scopes.push(DeadScope::new(&group.checkout, ok, &outcome, None, None));
     }
     let value = serde_json::json!({
         "schema": DEAD_RETIRE_SCHEMA,
@@ -211,19 +400,31 @@ mod tests {
         std::fs::create_dir(&live).expect("live checkout");
         assert!(matches!(
             path_state(&live.display().to_string()),
-            PathState::Present
+            CheckoutState::Present
         ));
         assert!(matches!(
             path_state(&temp.path().join("gone").display().to_string()),
-            PathState::Missing
+            CheckoutState::Missing
         ));
     }
 
     #[test]
     fn a_relative_or_unnormalised_label_is_unknown() {
-        assert!(matches!(path_state("relative/path"), PathState::Unknown(_)));
-        assert!(matches!(path_state("/a/../b"), PathState::Unknown(_)));
-        assert!(matches!(path_state(""), PathState::Unknown(_)));
+        assert!(matches!(
+            path_state("relative/path"),
+            CheckoutState::Unknown(_)
+        ));
+        assert!(matches!(path_state("/a/../b"), CheckoutState::Unknown(_)));
+        assert!(matches!(path_state(""), CheckoutState::Unknown(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_path_under_an_unmounted_conventional_volume_is_unknown() {
+        assert!(matches!(
+            path_state("/Volumes/effigy-definitely-unmounted-drive-1420/checkout"),
+            CheckoutState::Unknown(_)
+        ));
     }
 
     #[test]
@@ -236,8 +437,8 @@ mod tests {
     #[test]
     fn a_human_run_names_each_retired_checkout_in_its_own_block() {
         let scopes = vec![
-            DeadScope::new("/w/gone", true, &retired("gone-web-1"), None),
-            DeadScope::new("/w/also-gone", true, &retired("also-web-1"), None),
+            DeadScope::new("/w/gone", true, &retired("gone-web-1"), None, None),
+            DeadScope::new("/w/also-gone", true, &retired("also-web-1"), None, None),
         ];
         let text = render_dead_retirement(&scopes, &[]);
         let blocks = text.split("\n\n").collect::<Vec<_>>();
@@ -251,7 +452,7 @@ mod tests {
 
     #[test]
     fn a_human_run_keeps_its_json_scopes_schema_unchanged() {
-        let scope = DeadScope::new("/w/gone", true, &retired("gone-web-1"), None);
+        let scope = DeadScope::new("/w/gone", true, &retired("gone-web-1"), None, None);
         assert_eq!(scope.json["checkout"], "/w/gone");
         assert_eq!(scope.json["ok"], true);
         assert_eq!(scope.json["report"]["schema"], "effigy.container.retire.v1");
@@ -266,6 +467,7 @@ mod tests {
             false,
             &retired("gone-web-1"),
             Some("gateway is not running"),
+            None,
         );
         let text = render_dead_retirement(std::slice::from_ref(&scope), &[]);
         assert!(
@@ -304,7 +506,7 @@ mod tests {
 
     #[test]
     fn a_human_run_keeps_retired_blocks_and_unreadable_labels_together() {
-        let scope = DeadScope::new("/w/gone", true, &retired("gone-web-1"), None);
+        let scope = DeadScope::new("/w/gone", true, &retired("gone-web-1"), None, None);
         let unknown = vec!["relative/path: the checkout label is not an absolute path".to_owned()];
         let text = render_dead_retirement(std::slice::from_ref(&scope), &unknown);
         let blocks = text.split("\n\n").collect::<Vec<_>>();
@@ -316,5 +518,280 @@ mod tests {
         );
         assert!(!text.contains(NO_DEAD_STACKS), "{text}");
         assert_human(&text);
+    }
+
+    fn labelled_entry(
+        checkout: &str,
+        scope: Option<&str>,
+        project: &str,
+        kind: ResourceKind,
+        name: &str,
+        persist: bool,
+    ) -> Labelled {
+        Labelled {
+            checkout: checkout.to_owned(),
+            scope: scope.map(str::to_owned),
+            project: Some(project.to_owned()),
+            resource: OwnedResource {
+                kind,
+                name: name.to_owned(),
+                profile: "effigy".to_owned(),
+                persist,
+            },
+        }
+    }
+
+    #[test]
+    fn dead_retire_keeps_persistent_volumes_without_scope_token_and_removes_scoped_ones() {
+        let inventory = Inventory {
+            labelled: vec![
+                labelled_entry(
+                    "/w/primary-gone",
+                    None,
+                    "app-primary",
+                    ResourceKind::Container,
+                    "primary-web-1",
+                    false,
+                ),
+                labelled_entry(
+                    "/w/primary-gone",
+                    None,
+                    "app-primary",
+                    ResourceKind::Volume,
+                    "app-primary-db-data",
+                    true,
+                ),
+                labelled_entry(
+                    "/w/wt-gone",
+                    Some("aaaa"),
+                    "app-wt-aaaa",
+                    ResourceKind::Volume,
+                    "app-wt-aaaa-db-data",
+                    true,
+                ),
+            ],
+            unlabelled: Vec::new(),
+            by_project: Vec::new(),
+        };
+        let mut retired_names = Vec::new();
+        let output = run_with_ops(
+            &inventory,
+            false,
+            true,
+            true,
+            &mut |_| CheckoutState::Missing,
+            &mut |resources, _| {
+                retired_names.extend(resources.iter().map(|r| r.name.clone()));
+                Ok(RetireOutcome {
+                    removed: resources.to_vec(),
+                    ..RetireOutcome::default()
+                })
+            },
+            &mut |_, _| {},
+            &mut |_| Ok(GatewayRelease::default()),
+        )
+        .expect("dead retire succeeds");
+        assert!(
+            !retired_names.contains(&"app-primary-db-data".to_owned()),
+            "unscoped persistent volume must never be removed: {retired_names:?}"
+        );
+        assert!(
+            retired_names.contains(&"app-wt-aaaa-db-data".to_owned()),
+            "scoped persistent volume must be removed: {retired_names:?}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&output).expect("json");
+        let primary = json["scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|scope| scope["checkout"] == "/w/primary-gone")
+            .expect("primary scope");
+        assert_eq!(primary["report"]["kept"][0]["name"], "app-primary-db-data");
+        assert_eq!(
+            primary["report"]["kept"][0]["reason"],
+            UNSCOPED_PERSISTENT_KEPT
+        );
+    }
+
+    #[test]
+    fn dead_retire_skips_group_when_path_reappears_before_deletion() {
+        let inventory = Inventory {
+            labelled: vec![labelled_entry(
+                "/w/recreated",
+                Some("aaaa"),
+                "app-wt-aaaa",
+                ResourceKind::Container,
+                "wt-web-1",
+                false,
+            )],
+            unlabelled: Vec::new(),
+            by_project: Vec::new(),
+        };
+        let mut checks = 0usize;
+        let mut retired_calls = 0usize;
+        let mut gateway_calls = 0usize;
+        let output = run_with_ops(
+            &inventory,
+            false,
+            true,
+            true,
+            &mut |_| {
+                checks += 1;
+                // Call 1: live_scope_tokens_and_projects -> Missing
+                // Call 2: initial group classification -> Missing
+                // Call 3: pre-delete re-check -> Present!
+                if checks <= 2 {
+                    CheckoutState::Missing
+                } else {
+                    CheckoutState::Present
+                }
+            },
+            &mut |_, _| {
+                retired_calls += 1;
+                Ok(RetireOutcome::default())
+            },
+            &mut |_, _| {},
+            &mut |_| {
+                gateway_calls += 1;
+                Ok(GatewayRelease::default())
+            },
+        )
+        .expect("dead retire succeeds");
+        assert_eq!(
+            retired_calls, 0,
+            "deletion must be skipped when path reappears"
+        );
+        assert_eq!(
+            gateway_calls, 0,
+            "gateway release must be skipped when path reappears"
+        );
+        let json: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(json["scopes"][0]["report"]["kept"][0]["name"], "wt-web-1");
+        assert_eq!(
+            json["scopes"][0]["notice"],
+            PATH_REAPPEARED_BEFORE_DELETE_KEPT
+        );
+    }
+
+    #[test]
+    fn dead_retire_keeps_gateway_routes_when_path_reappears_after_deletion() {
+        let inventory = Inventory {
+            labelled: vec![labelled_entry(
+                "/w/recreated",
+                Some("aaaa"),
+                "app-wt-aaaa",
+                ResourceKind::Container,
+                "wt-web-1",
+                false,
+            )],
+            unlabelled: Vec::new(),
+            by_project: Vec::new(),
+        };
+        let mut checks = 0usize;
+        let mut retired_calls = 0usize;
+        let mut gateway_calls = 0usize;
+        let output = run_with_ops(
+            &inventory,
+            false,
+            true,
+            true,
+            &mut |_| {
+                checks += 1;
+                // Call 1: live_scope_tokens_and_projects -> Missing
+                // Call 2: initial group classification -> Missing
+                // Call 3: pre-delete re-check -> Missing
+                // Call 4: pre-gateway re-check -> Present!
+                if checks <= 3 {
+                    CheckoutState::Missing
+                } else {
+                    CheckoutState::Present
+                }
+            },
+            &mut |resources, _| {
+                retired_calls += 1;
+                Ok(RetireOutcome {
+                    removed: resources.to_vec(),
+                    ..RetireOutcome::default()
+                })
+            },
+            &mut |_, _| {},
+            &mut |_| {
+                gateway_calls += 1;
+                Ok(GatewayRelease::default())
+            },
+        )
+        .expect("dead retire succeeds");
+        assert_eq!(retired_calls, 1);
+        assert_eq!(
+            gateway_calls, 0,
+            "gateway routes must be kept when path reappears before route release"
+        );
+        let json: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(json["scopes"][0]["notice"], PATH_REAPPEARED_BEFORE_GATEWAY);
+    }
+
+    #[test]
+    fn dead_retire_keeps_moved_worktree_volumes_whose_scope_token_is_live_elsewhere() {
+        let inventory = Inventory {
+            labelled: vec![
+                // Old path (missing) carries moved token `moved111`
+                labelled_entry(
+                    "/w/old-location",
+                    Some("moved111"),
+                    "app-wt-moved111",
+                    ResourceKind::Volume,
+                    "app-wt-moved111-db-data",
+                    true,
+                ),
+                // New path (present) carries the same token `moved111`
+                labelled_entry(
+                    "/w/new-location",
+                    Some("moved111"),
+                    "app-wt-moved111",
+                    ResourceKind::Container,
+                    "moved-web-1",
+                    false,
+                ),
+            ],
+            unlabelled: Vec::new(),
+            by_project: Vec::new(),
+        };
+        let mut retired_names = Vec::new();
+        let output = run_with_ops(
+            &inventory,
+            false,
+            true,
+            true,
+            &mut |path| {
+                if path == "/w/new-location" {
+                    CheckoutState::Present
+                } else {
+                    CheckoutState::Missing
+                }
+            },
+            &mut |resources, _| {
+                retired_names.extend(resources.iter().map(|r| r.name.clone()));
+                Ok(RetireOutcome {
+                    removed: resources.to_vec(),
+                    ..RetireOutcome::default()
+                })
+            },
+            &mut |_, _| {},
+            &mut |_| Ok(GatewayRelease::default()),
+        )
+        .expect("dead retire succeeds");
+        assert!(
+            retired_names.is_empty(),
+            "moved worktree volumes must not be deleted: {retired_names:?}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&output).expect("json");
+        assert_eq!(
+            json["scopes"][0]["report"]["kept"][0]["name"],
+            "app-wt-moved111-db-data"
+        );
+        assert_eq!(
+            json["scopes"][0]["report"]["kept"][0]["reason"],
+            MOVED_WORKTREE_KEPT
+        );
     }
 }

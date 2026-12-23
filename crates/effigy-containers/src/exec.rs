@@ -22,8 +22,8 @@ mod process;
 mod retained;
 mod volume_ownership;
 pub use volume_ownership::{
-    ensure_borrowed_data_volumes, remove_managed_reset_volumes, verify_compose_volume_reuse,
-    verify_reset_volumes,
+    ensure_borrowed_data_volumes, remove_managed_reset_volumes, rendered_volume_ownership,
+    verify_compose_volume_reuse, verify_reset_volumes, RenderedVolumeOwnership,
 };
 #[cfg(all(test, unix))]
 #[path = "exec/retained_tests.rs"]

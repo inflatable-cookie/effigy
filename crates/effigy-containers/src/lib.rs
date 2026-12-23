@@ -66,10 +66,10 @@ pub use report::{
     down_noop_report, down_report, hosts_report, logs_report, reset_report, retire_report,
     stats_global_report, status_global_report, status_report, up_detached_report,
     volume_list_report, volume_prune_report, workspace_extra_mount_decision_lines,
-    ContainerCacheGlobalEntry, ContainerCachePruneEntry, ContainerCacheVolumeEntry,
-    ContainerCommandReport, ContainerDataHookResult, ContainerDataTransferAction,
-    ContainerDataVolumeEntry, ContainerServiceHealth, ContainerStatsAllEntry,
-    ContainerStatsService, ContainerStatusAllEntry, ContainerStatusService,
+    worktree_retire_report, ContainerCacheGlobalEntry, ContainerCachePruneEntry,
+    ContainerCacheVolumeEntry, ContainerCommandReport, ContainerDataHookResult,
+    ContainerDataTransferAction, ContainerDataVolumeEntry, ContainerServiceHealth,
+    ContainerStatsAllEntry, ContainerStatsService, ContainerStatusAllEntry, ContainerStatusService,
     ContainerVolumeGlobalEntry, ContainerVolumePruneEntry, VolumeDiscoveryFailure,
 };
 pub use workspace::{compact_named_volume_name, resolve_operator_workspace_for_container};
@@ -88,7 +88,7 @@ pub use runtime::dns::colima_profile_mount_inotify;
 pub use runtime::dns::observed_runtime_gateway_address as runtime_gateway_observation;
 pub use runtime::retire::{
     unique_resources, FailedResource, GatewayRelease, KeptResource, OwnedResource, ResourceKind,
-    RetireOutcome,
+    RetireOutcome, WorktreeRetireOutcome,
 };
 pub use runtime::scope::{
     named_volume_belongs_to, verify_volume_checkout_labels, CHECKOUT_LABEL, COMPOSE_PROJECT_LABEL,

@@ -1583,6 +1583,7 @@ pub fn retire_report(
         "gateway": {
             "routes": outcome.gateway.routes,
         },
+        "anonymous_volumes_kept": outcome.anonymous_volumes_kept,
     });
     let mut lines = Vec::new();
     if let Some(checkout) = checkout {
@@ -1606,6 +1607,9 @@ pub fn retire_report(
             kept.resource.name,
             kept.reason
         ));
+    }
+    if outcome.anonymous_volumes_kept {
+        lines.push("kept anonymous container volumes (`--keep-data`)".to_owned());
     }
     if !outcome.gateway.routes.is_empty() {
         lines.push(format!(
@@ -1632,6 +1636,43 @@ pub fn retire_report(
         json,
         success_text: lines.join("\n"),
     }
+}
+
+pub fn worktree_retire_report(
+    checkout: Option<&str>,
+    outcome: &crate::RetireOutcome,
+    worktree_outcome: crate::WorktreeRetireOutcome,
+    reason: &str,
+) -> ContainerCommandReport {
+    let mut report = retire_report(checkout, outcome);
+    report.json["ok"] = json!(worktree_outcome.is_ok());
+    report.json["outcome"] = json!(worktree_outcome.as_str());
+    report.json["reason"] = json!(reason);
+
+    let mut lines = Vec::new();
+    if let Some(checkout) = checkout {
+        lines.push(format!("checkout: {checkout}"));
+    }
+    match worktree_outcome {
+        crate::WorktreeRetireOutcome::NotApplicable => {
+            lines.push(format!("[ok] not applicable: {reason}"));
+            report.success_text = lines.join("\n");
+        }
+        crate::WorktreeRetireOutcome::NothingToRetire => {
+            lines.push(format!("[ok] nothing to retire: {reason}"));
+            report.success_text = lines.join("\n");
+        }
+        crate::WorktreeRetireOutcome::Incomplete => {
+            let mut text = report.success_text;
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!("[error] incomplete: {reason}"));
+            report.success_text = text;
+        }
+        crate::WorktreeRetireOutcome::Retired => {}
+    }
+    report
 }
 
 fn resource_json(resource: &crate::OwnedResource) -> JsonValue {

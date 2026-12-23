@@ -79,6 +79,30 @@ pub struct GatewayRelease {
     pub routes: Vec<String>,
 }
 
+/// Machine-readable outcome of `effigy container retire --worktree`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeRetireOutcome {
+    Retired,
+    NothingToRetire,
+    NotApplicable,
+    Incomplete,
+}
+
+impl WorktreeRetireOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Retired => "retired",
+            Self::NothingToRetire => "nothing_to_retire",
+            Self::NotApplicable => "not_applicable",
+            Self::Incomplete => "incomplete",
+        }
+    }
+
+    pub fn is_ok(self) -> bool {
+        !matches!(self, Self::Incomplete)
+    }
+}
+
 /// Everything one retirement did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetireOutcome {
@@ -86,6 +110,8 @@ pub struct RetireOutcome {
     pub kept: Vec<KeptResource>,
     pub failed: Vec<FailedResource>,
     pub gateway: GatewayRelease,
+    /// Anonymous container volumes were preserved by `--keep-data`.
+    pub anonymous_volumes_kept: bool,
 }
 
 impl RetireOutcome {

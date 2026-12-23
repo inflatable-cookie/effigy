@@ -50,6 +50,93 @@ pub(super) fn admit_compose_volume_effect(
     check_compose_volumes(repo_root, policy, remove, true, deadline)
 }
 
+/// Volume names produced by one container policy's Compose render, split
+/// between checkout-owned volumes and volumes checkout retirement must never
+/// claim (host-shared, external, or borrowed).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RenderedVolumeOwnership {
+    pub owned: BTreeSet<String>,
+    pub excluded: BTreeSet<String>,
+}
+
+/// Resolve the exact runtime volume names this policy's own Compose render
+/// produces, without contacting any container runtime.
+pub fn rendered_volume_ownership(
+    policy: &EffectiveContainerPolicy,
+) -> Result<RenderedVolumeOwnership, ContainerExecError> {
+    let mut definitions = serde_yaml::Mapping::new();
+    for path in &policy.compose_files {
+        let content = policy.read_compose(path).map_err(refusal)?;
+        let document: Value = serde_yaml::from_str(&content).map_err(refusal)?;
+        let Some(volumes) = document.get("volumes").filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let volumes = volumes
+            .as_mapping()
+            .ok_or_else(|| refusal("expected a Compose volumes mapping"))?;
+        for (key, volume) in volumes {
+            crate::workspace::merge_volume_definition(
+                definitions.entry(key.clone()).or_insert(Value::Null),
+                volume,
+            );
+        }
+    }
+    let borrowed_workspace_data = workspace_data_volumes(policy)
+        .filter(|(_, proof)| proof.borrowed)
+        .map(|(name, _)| name.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut result = RenderedVolumeOwnership::default();
+    if let Some(render) = &policy.render {
+        result
+            .excluded
+            .extend(render.shared_named_volumes.iter().cloned());
+    }
+    result
+        .excluded
+        .extend(policy.borrowed_volumes.iter().map(|v| v.name.clone()));
+    result.excluded.extend(
+        borrowed_workspace_data
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
+
+    for (key, definition) in definitions {
+        let key = key
+            .as_str()
+            .ok_or_else(|| refusal("expected a Compose volume key"))?;
+        let external = definition
+            .get("external")
+            .is_some_and(|flag| matches!(flag, Value::Bool(true) | Value::Mapping(_)));
+        let explicit_name = definition
+            .get("name")
+            .or_else(|| definition.get("external").and_then(|ext| ext.get("name")));
+        let name = match explicit_name {
+            Some(name) => name
+                .as_str()
+                .ok_or_else(|| refusal(format!("volume `{key}` has an unresolved Compose name")))?
+                .to_owned(),
+            None if external => key.to_owned(),
+            None => format!("{}_{key}", policy.project_name),
+        };
+        if !valid_volume_name(&name) {
+            return Err(refusal(format!(
+                "volume `{key}` has an unresolved Compose name `{name}`"
+            )));
+        }
+        let borrowed = policy
+            .borrowed_volumes
+            .iter()
+            .any(|volume| volume.name == name)
+            || borrowed_workspace_data.contains(name.as_str());
+        if external || policy.is_host_shared_volume(&name) || borrowed {
+            result.excluded.insert(name);
+        } else {
+            result.owned.insert(name);
+        }
+    }
+    Ok(result)
+}
+
 /// The volumes Compose declares for this environment, split by who owns them.
 #[derive(Default)]
 struct ComposeVolumes {
@@ -2421,5 +2508,55 @@ volumes:
                 );
             }
         }
+    }
+
+    #[test]
+    fn rendered_volume_ownership_separates_owned_compact_from_shared_external_and_borrowed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let compose = root.join("compose.yml");
+        let compact_cache = compact_named_volume_name("demo-app-node-modules");
+        let shared_compact = compact_named_volume_name("effigy-shared-composer-home");
+        std::fs::write(
+            &compose,
+            format!(
+                "services:\n  app:\n    image: alpine\nvolumes:\n  cache:\n    name: {compact_cache}\n  db:\n    name: demo-app-db-data\n  shared_cache:\n    name: {shared_compact}\n    external: true\n  ext:\n    name: corp-external-vol\n    external: true\n  borrowed:\n    name: owner-db-data\n    external: true\n"
+            ),
+        )
+        .expect("write compose");
+        let mut policy = crate::policy::model::test_policy(&root);
+        policy.compose_files = vec![compose];
+        policy.borrowed_volumes.push(ManagedVolume {
+            name: "owner-db-data".to_owned(),
+            service: "db".to_owned(),
+            persist: true,
+            size_bytes: None,
+            mount_point: None,
+            mount_target: Some("/var/lib/postgresql/data".to_owned()),
+        });
+        let ownership = rendered_volume_ownership(&policy).expect("rendered volume ownership");
+        assert!(ownership.owned.contains(&compact_cache), "{ownership:?}");
+        assert!(
+            ownership.owned.contains("demo-app-db-data"),
+            "{ownership:?}"
+        );
+        assert!(!ownership.owned.contains(&shared_compact), "{ownership:?}");
+        assert!(
+            !ownership.owned.contains("corp-external-vol"),
+            "{ownership:?}"
+        );
+        assert!(!ownership.owned.contains("owner-db-data"), "{ownership:?}");
+        assert!(
+            ownership.excluded.contains(&shared_compact),
+            "{ownership:?}"
+        );
+        assert!(
+            ownership.excluded.contains("corp-external-vol"),
+            "{ownership:?}"
+        );
+        assert!(
+            ownership.excluded.contains("owner-db-data"),
+            "{ownership:?}"
+        );
     }
 }

@@ -176,6 +176,7 @@ effigy container migrate <NAME>
 effigy container hosts
 effigy container scope [--repo <PATH>] [--json]
 effigy container retire --yes
+effigy container retire --worktree --yes --json
 effigy container retire --dead --yes
 effigy container cache list --global
 effigy container volume list --dormant
@@ -199,7 +200,7 @@ Useful flags:
 - `--json` returns machine-readable payloads for non-interactive paths
 - `down --project <PROJECT> --profile <PROFILE> [--volumes]` tears one project's stack down on one Colima profile from any directory, with no checkout or `effigy.toml`. It removes the project's Effigy-labelled containers and its Compose networks, then (with `--volumes`) its volumes, including persistent ones. It reads only the named profile: a stopped or unreachable profile is an error, never started, and unlabelled or other projects' resources are never touched. Routes of a removed checkout are withdrawn once no container on the profile still belongs to it
 - `hosts` prints the effective HTTP and TCP host map for this checkout
-- `retire --yes` removes every container, volume and network the backend labels for this checkout; `--keep-data` keeps the volumes and lists them, and `--dead` retires a stack whose checkout path is gone
+- `retire --yes` removes every container, volume (including rendered compact `efv-` caches and container anonymous volumes) and network the backend labels for this checkout; `--keep-data` keeps named and anonymous volumes and lists them, `--worktree` safely retires only a runtime-scoped worktree or marked ephemeral clone (with additive JSON `outcome`: `retired`, `nothing_to_retire`, `not_applicable`, or `incomplete`), and `--dead` retires stacks whose checkout path is gone
 
 ### Bounded finite command capture
 
@@ -925,12 +926,15 @@ names. `effigy container hosts --json` is the machine-readable map for
 public URLs, origins, cookie scope, WebAuthn and test selectors, and
 reports scope kind `worktree` or `ephemeral-clone`. Listener-only routes
 appear there with their declared and effective names. Effigy does not
-rewrite application configuration. `effigy container retire --yes
-effigy container retire --dead --yes` removes
+rewrite application configuration. `effigy container retire --yes`,
+`effigy container retire --worktree --yes --json` and
+`effigy container retire --dead --yes` remove
 that stack's containers (running, stopped, or Created), networks, mutable
-volumes, isolated routes and ports, by the backend's own
+volumes, compact caches, anonymous container volumes (unless `--keep-data` is
+passed), isolated routes and ports, by the backend's own
 `com.docker.compose.project` plus `com.effigy.checkout` and
-`com.effigy.scope` labels. Shared services, external volumes, shared-identity routes and every volume
+`com.effigy.scope` labels. Shared services, host-shared volumes, external
+volumes, borrowed volumes, shared-identity routes and every volume
 retained by `--keep-data` stay.
 Nothing is recorded beside those labels: there is no
 `.effigy/state/runtime-scopes/` journal, no checkout generation and no custody
@@ -945,6 +949,18 @@ by domain:
 `down` and retirement keep them, and the gateway daemon removes a certificate
 no route names once it is seven days old.
 
+Tools removing a worktree (such as Nucleus) should run
+`effigy container retire --worktree --yes --json`. It acts only in a linked
+worktree or marked ephemeral clone that has an Effigy manifest and does not set
+`share_runtime_identity = true`, deleting that worktree's databases along with
+any older-token leftovers at the same path while leaving the primary checkout's
+database untouched. In any primary checkout, unmarked clone, shared-identity
+worktree, or directory without an Effigy manifest it returns `not_applicable`
+and exits 0 without contacting any runtime; a scoped worktree with no scope
+token yet returns `nothing_to_retire` and exits 0 without contacting any
+runtime. Unreadable scope metadata or incomplete removal returns `incomplete`
+and exits non-zero.
+
 Archive callers that need the identity before the checkout disappears should
 run `effigy container scope --json`. It reports the absolute checkout path,
 scope kind and full generation token without loading a container policy or
@@ -953,28 +969,35 @@ runtime returns its scope kind and a null token; Prepare establishes the token
 in its private Git directory. A primary checkout or unmarked clone returns kind
 `none` and a null token. Persist the token before archive and use
 `effigy container retire --scope <token> --yes` while its checkout exists.
-After deletion, use `container retire --dead` from a live checkout.
+After deletion, use `container retire --dead` from any directory.
 
 Paseo worktree archive should call retire from `paseo.json`
 `worktree.teardown` before the checkout disappears. After the directory is
-gone, run `effigy container retire --dead --yes` from a live checkout (or name
-one with `--repo`). Bootstrap has no teardown of its own: environments own reset and retirement, so worker
+gone, run `effigy container retire --dead --yes` from any directory (or name a
+checkout with `--repo`). Bootstrap has no teardown of its own: environments own reset and retirement, so worker
 scopes are retired exactly as above. A failed retire must stay non-zero so the
 leftovers stay visible and archive does not swallow residue.
 
 Worktrees removed without running their teardown (for example Queue task
 checkouts) leave their stacks behind. `effigy container retire --dead` groups
 the backend's Effigy ownership labels by checkout path and retires the groups
-whose path is missing. A relative or unreadable path label is reported under
-`unknown` and never guessed about; a live path's stack is left alone. Without a
+whose path is missing on an available mount. It removes labelled compact caches
+and keeps unlabelled ones with an unproven reason, removes persistent volumes
+only for groups carrying a runtime scope token, treats paths under unmounted
+conventional drive roots (`/Volumes`, `/mnt`, `/media`, `/run/media`) as
+`unknown` rather than dead, re-checks each path before deletion and again
+before releasing gateway routes, and keeps volumes whose scope token is still
+live under another existing path (a moved worktree). A relative or unreadable
+path label is reported under `unknown` and never guessed about; a live path's
+stack is left alone. Without a
 terminal or `--yes` it refuses and prints the stacks it would retire. Each stack
 is retired independently: one that cannot be fully retired is named with the
 runtime's error and makes the command exit non-zero. `--json` reports every
 stack in one `effigy.container.retire-dead.v1` document. To prune on a host schedule, run
-it periodically, for example from cron:
+it periodically from any directory, for example from cron:
 
 ```text
-0 4 * * * /usr/local/bin/effigy container retire --repo /path/to/live/checkout --dead --yes
+0 4 * * * /usr/local/bin/effigy container retire --dead --yes
 ```
 
 Older stacks lacking verifiable generation and custody labels remain unknown.

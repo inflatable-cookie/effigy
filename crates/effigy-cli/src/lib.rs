@@ -596,6 +596,9 @@ pub enum ContainerSubcommand {
         scope: Option<String>,
         /// Retire every labelled stack whose checkout no longer exists.
         dead: bool,
+        /// Retire only when this checkout is a runtime-scoped worktree or
+        /// marked ephemeral clone that does not share the primary identity.
+        worktree: bool,
         /// Keep named data volumes and list them.
         keep_data: bool,
         yes: bool,
