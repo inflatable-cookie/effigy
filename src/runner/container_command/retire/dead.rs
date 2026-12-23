@@ -197,6 +197,10 @@ pub(super) fn run(
     )
 }
 
+type RetireResourcesFn<'a> =
+    &'a mut dyn FnMut(&[OwnedResource], bool) -> Result<RetireOutcome, RunnerError>;
+type GatewayReleaseFn<'a> = &'a mut dyn FnMut(&str) -> Result<GatewayRelease, RunnerError>;
+
 #[allow(clippy::too_many_arguments)]
 fn run_with_ops(
     inventory: &Inventory,
@@ -204,9 +208,9 @@ fn run_with_ops(
     yes: bool,
     output_json: bool,
     check_path: &mut dyn FnMut(&str) -> CheckoutState,
-    retire_fn: &mut dyn FnMut(&[OwnedResource], bool) -> Result<RetireOutcome, RunnerError>,
+    retire_fn: RetireResourcesFn<'_>,
     return_leases_fn: &mut dyn FnMut(&Inventory, &RetireOutcome),
-    release_gateway_fn: &mut dyn FnMut(&str) -> Result<GatewayRelease, RunnerError>,
+    release_gateway_fn: GatewayReleaseFn<'_>,
 ) -> Result<String, RunnerError> {
     let (live_tokens, live_projects) = live_scope_tokens_and_projects(inventory, check_path);
     let mut dead = Vec::new();

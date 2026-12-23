@@ -319,8 +319,10 @@ pub(super) fn run_container_retire_worktree(
                 );
             }
         };
-        let mut outcome = RetireOutcome::default();
-        outcome.gateway = gateway;
+        let outcome = RetireOutcome {
+            gateway,
+            ..RetireOutcome::default()
+        };
         return if outcome.gateway.routes.is_empty() {
             finish_worktree(
                 Some(&checkout_label),
