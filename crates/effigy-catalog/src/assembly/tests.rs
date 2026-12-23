@@ -96,6 +96,7 @@ fn build_compose_document_with_volumes() {
         name: "test-data".to_string(),
         named: true,
         persist: true,
+        persist_explicit: true,
         service: "db".to_string(),
         mount: Some("/var/lib/mysql".to_string()),
     }];

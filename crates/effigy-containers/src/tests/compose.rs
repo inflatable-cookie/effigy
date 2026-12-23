@@ -2525,14 +2525,14 @@ volumes:
         "rewritten compose: {rewritten}"
     );
     assert!(
-        rewritten.contains("efi-iso-")
+        rewritten.contains("efv-")
             && rewritten.contains(":/workspace-root/poodle/node_modules"),
-        "rewritten compose should overlay poodle node_modules isolation with a named volume: {rewritten}"
+        "rewritten compose should overlay poodle node_modules isolation with a compacted named volume: {rewritten}"
     );
     assert!(
-        rewritten.contains("efi-iso-")
+        rewritten.contains("efv-")
             && rewritten.contains(":/workspace-root/poodle/.svelte-kit"),
-        "rewritten compose should overlay poodle .svelte-kit isolation with a named volume: {rewritten}"
+        "rewritten compose should overlay poodle .svelte-kit isolation with a compacted named volume: {rewritten}"
     );
     assert!(
         !rewritten.contains("../../../:/workspace-root"),
@@ -2543,8 +2543,8 @@ volumes:
         "rewritten compose should preserve and compact named volumes: {rewritten}"
     );
     assert!(
-        rewritten.contains("name: efi-iso-"),
-        "rewritten compose should declare poodle node_modules isolation volume: {rewritten}"
+        !rewritten.contains("name: efi-iso-"),
+        "rewritten compose should drop obsolete pre-compaction efi-iso definitions: {rewritten}"
     );
     assert!(
         !rewritten.contains("user: dev"),

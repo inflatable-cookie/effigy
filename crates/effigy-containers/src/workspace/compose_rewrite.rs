@@ -185,6 +185,7 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
         .expect("a defining file exists");
     let rewrite_dir = repo_root.join(".effigy").join("runtime").join("compose");
     let mut rendered_host_shared_volumes = std::collections::BTreeSet::new();
+    let mut compacted_originals = std::collections::BTreeSet::new();
     let mut rewritten = Vec::with_capacity(documents.len());
 
     for (index, (source_compose, compose_dir, mut parsed)) in documents.into_iter().enumerate() {
@@ -246,6 +247,11 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
             &mask_names,
             data_volumes,
         );
+        for original in renamed.keys() {
+            if !host_shared_sources.contains(original) {
+                compacted_originals.insert(original.clone());
+            }
+        }
         for source in &host_shared_sources {
             // Compaction renames the mount to the compact platform name and
             // keeps the input's own definition beside it, so one shared volume
@@ -266,9 +272,10 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
         };
         rewritten.push((rewrite_path, parsed));
     }
-    // Compaction rewrites references across services. Keep an original mask
-    // definition only when a service in some overlay still references it;
-    // otherwise Compose creates an unused duplicate volume.
+    // Compaction rewrites references across services. Keep an original mask or
+    // compacted checkout volume definition only when a service in some overlay
+    // still references it; otherwise Compose (including nerdctl, which creates
+    // every top-level non-external volume) creates an unused duplicate volume.
     let referenced = rewritten
         .iter()
         .flat_map(|(_, document)| {
@@ -293,8 +300,10 @@ pub(super) fn rewrite_workspace_mounts_for_direct_compose(
             .and_then(serde_yaml::Value::as_mapping_mut)
         {
             volumes.retain(|name, _| {
-                name.as_str()
-                    .is_none_or(|name| !mask_names.contains(name) || referenced.contains(name))
+                name.as_str().is_none_or(|name| {
+                    (!mask_names.contains(name) && !compacted_originals.contains(name))
+                        || referenced.contains(name)
+                })
             });
         }
         let rendered = serde_yaml::to_string(&document).map_err(|error| {

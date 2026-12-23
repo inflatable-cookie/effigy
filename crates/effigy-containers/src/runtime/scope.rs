@@ -21,6 +21,7 @@ pub const CHECKOUT_LABEL: &str = "com.effigy.checkout";
 /// (effigy#377).
 pub const SHARED_RENDER_LABEL: &str = "com.effigy.shared-render";
 pub const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
+pub const COMPOSE_VOLUME_LABEL: &str = "com.docker.compose.volume";
 
 pub use barge_containers::environment::named_volume_belongs_to;
 

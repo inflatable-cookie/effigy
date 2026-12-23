@@ -99,7 +99,10 @@ fn workspace_data_from_managed_lifecycle_checks_source_and_keeps_borrowed_data()
         "{calls}"
     );
     assert!(
-        !calls.contains("volume create") && !calls.contains("volume rm"),
+        !calls
+            .lines()
+            .any(|line| line.contains("volume create") && line.ends_with(name))
+            && !calls.contains("volume rm"),
         "{calls}"
     );
     assert!(!fixture.state.join("running-hybrid-project").exists());
@@ -273,7 +276,15 @@ const FAKE_DOCKER: &str = r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$FAKE_STATE/calls"
 case " $* " in
-  *' volume ls --quiet '*) [ ! -f "$FAKE_STATE/volume" ] || echo workspace-project-db-data; exit 0 ;;
+  *' volume ls --quiet '*)
+    [ ! -f "$FAKE_STATE/volume" ] || echo workspace-project-db-data
+    if [ -d "$FAKE_STATE/created-volumes" ]; then
+      for vol_file in "$FAKE_STATE/created-volumes"/*; do
+        [ -f "$vol_file" ] || continue
+        printf '%s\n' "${vol_file##*/}"
+      done
+    fi
+    exit 0 ;;
   *' volume ls '*)
     for arg in "$@"; do
       case "$arg" in
@@ -284,12 +295,67 @@ case " $* " in
           if [ -f "$FAKE_STATE/volume" ] && grep -Fq "\"$key\":\"$value\"" "$FAKE_STATE/volume"; then
             echo workspace-project-db-data
           fi
+          if [ -d "$FAKE_STATE/created-volumes" ]; then
+            for vol_file in "$FAKE_STATE/created-volumes"/*; do
+              [ -f "$vol_file" ] || continue
+              if grep -Fq "\"$key\":\"$value\"" "$vol_file"; then
+                printf '%s\n' "${vol_file##*/}"
+              fi
+            done
+          fi
           ;;
       esac
     done
     exit 0 ;;
-  *' volume inspect '*) cat "$FAKE_STATE/volume"; exit 0 ;;
-  *' volume create '*|*' volume rm '*) exit 70 ;;
+  *' volume inspect '*)
+    printf '['
+    sep=''
+    for arg in "$@"; do
+      case "$arg" in
+        workspace-project-db-data)
+          if [ -f "$FAKE_STATE/volume" ]; then
+            body=$(sed 's/^\[//; s/\]$//' "$FAKE_STATE/volume")
+            printf '%s%s' "$sep" "$body"
+            sep=','
+          fi
+          ;;
+        *)
+          if [ -f "$FAKE_STATE/created-volumes/$arg" ]; then
+            printf '%s' "$sep"
+            cat "$FAKE_STATE/created-volumes/$arg"
+            sep=','
+          fi
+          ;;
+      esac
+    done
+    printf ']\n'
+    exit 0 ;;
+  *' volume create '*)
+    mkdir -p "$FAKE_STATE/created-volumes"
+    labels_json=''
+    label_sep=''
+    expect_label=0
+    vol_name=''
+    for arg in "$@"; do
+      if [ "$expect_label" -eq 1 ]; then
+        lkey="${arg%%=*}"
+        lval="${arg#*=}"
+        labels_json="${labels_json}${label_sep}\"${lkey}\":\"${lval}\""
+        label_sep=','
+        expect_label=0
+        continue
+      fi
+      case "$arg" in
+        --label) expect_label=1 ;;
+        *) vol_name="$arg" ;;
+      esac
+    done
+    case "$vol_name" in
+      workspace-project-db-data|'') exit 70 ;;
+    esac
+    printf '{"Name":"%s","Driver":"local","Options":null,"Labels":{%s},"Mountpoint":"/var/lib/docker/volumes/%s/_data"}' "$vol_name" "$labels_json" "$vol_name" > "$FAKE_STATE/created-volumes/$vol_name"
+    exit 0 ;;
+  *' volume rm '*) exit 70 ;;
 esac
 project='' subcmd='' previous='' last=''
 for arg in "$@"; do

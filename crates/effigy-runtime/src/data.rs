@@ -13,7 +13,6 @@ use std::process::Output;
 use effigy_catalog::volumes::{
     remove_volume_command, DockerCommand, ManagedVolume, VolumeIdentity,
 };
-use effigy_containers::ContainerAction;
 use effigy_containers::{
     annotate_workspace_extra_mount_decisions, cache_list_global_report, cache_list_report,
     cache_prune_report, data_list_report, data_transfer_report,
@@ -995,13 +994,27 @@ where
         .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
     validate_compose_backend_runtime(repo_root, &policy)
         .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    let plan = crate::container_manager::compose_up_invocation_plan(
+    let up_request = effigy_containers::exec::ComposeUpRequest {
+        detached: true,
+        build: true,
+        remove_orphans: true,
+        force_recreate: false,
+        no_deps: false,
+        services: Vec::new(),
+        compose_files_override: None,
+    };
+    effigy_containers::exec::run_compose_up_with_env_owner(
         repo_root,
         &policy,
-        ContainerAction::Activate,
+        &up_request,
         "docker compose up",
-    )?;
-    crate::signals::run_compose_plan_capture(&plan)?;
+        &[],
+        None,
+        &mut |_| {},
+        None,
+        None,
+    )
+    .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
     // The stack is started, so the runtime can be told to keep it up without
     // racing Compose's create/start (effigy#383).
     effigy_containers::policy::restart::apply_after_start(
@@ -1635,5 +1648,128 @@ mod global_cache_prune_tests {
             .expect("owned running cache listed");
         assert_eq!(owned_running["in_use"], true);
         assert_eq!(owned_running["project_name"], RUNNING_PROJECT);
+    }
+
+    #[test]
+    fn uncertain_persistent_volume_is_not_removed_by_global_cache_prune() {
+        let fixture = tempfile::tempdir().expect("fixture");
+        let missing = fixture.path().join("removed-checkout");
+        let uncertain = "efv-uncertain01";
+        let labels = label_object(&[
+            ("com.effigy.managed", "true"),
+            ("com.effigy.project", STOPPED_PROJECT),
+            ("com.effigy.volume-name", uncertain),
+            ("com.effigy.service", "app"),
+            ("com.effigy.mount-target", "/var/app/custom-state"),
+            ("com.effigy.persist", "true"),
+            ("com.effigy.repo-root", missing.to_str().unwrap()),
+            ("com.effigy.checkout", missing.to_str().unwrap()),
+            ("com.docker.compose.project", STOPPED_PROJECT),
+            ("com.docker.compose.volume", uncertain),
+        ]);
+        let runtime = FakeRuntime {
+            _fixture: fixture,
+            listing: vec![uncertain.to_owned()],
+            inspect_fragments: InspectFragments::from([(
+                uncertain,
+                inspect_entry(uncertain, &labels),
+            )]),
+            inspect_result: None,
+            removals: Rc::new(RefCell::new(Vec::new())),
+            inspect_requests: Rc::new(RefCell::new(Vec::new())),
+            commands: Rc::new(RefCell::new(Vec::new())),
+            fail_removal_of: None,
+        };
+
+        let rendered = run_container_cache_prune_all(
+            Path::new("/tmp"),
+            Some("test-profile"),
+            None,
+            None,
+            true,
+            || RunningComposeContainerInventory {
+                profiles: vec![RuntimeInventoryProfile::Colima("test-profile".to_owned())],
+                ..Default::default()
+            },
+            |_, _, command| runtime.capture(command),
+        )
+        .expect("global cache prune skips persistent volume");
+
+        let report = prune_report(&rendered);
+        assert!(runtime.removals.borrow().is_empty(), "{report}");
+        assert_eq!(
+            cache_entries(&report),
+            vec![(uncertain.to_owned(), false, false)]
+        );
+        assert!(
+            warning_lines(&report)
+                .iter()
+                .any(|line| line.contains("com.effigy.persist=false")),
+            "warnings: {:?}",
+            warning_lines(&report)
+        );
+    }
+
+    #[test]
+    fn labelled_cache_of_live_stopped_checkout_survives_global_cache_prune() {
+        let live_checkout = tempfile::tempdir().expect("live checkout");
+        let root = live_checkout.path().canonicalize().expect("canonical root");
+        std::fs::write(
+            root.join("effigy.toml"),
+            "[containers]\ndefault = \"web\"\n[containers.web]\nprimary_service = \"app\"\n",
+        )
+        .expect("write manifest");
+        let cache = "efv-livecache01";
+        let root_str = root.to_str().expect("utf-8 root");
+        let labels = label_object(&[
+            ("com.effigy.managed", "true"),
+            ("com.effigy.project", STOPPED_PROJECT),
+            ("com.effigy.volume-name", cache),
+            ("com.effigy.service", "app"),
+            ("com.effigy.mount-target", "/var/www/html/node_modules"),
+            ("com.effigy.persist", "false"),
+            ("com.effigy.repo-root", root_str),
+            ("com.effigy.checkout", root_str),
+            ("com.docker.compose.project", STOPPED_PROJECT),
+            ("com.docker.compose.volume", cache),
+        ]);
+        let runtime = FakeRuntime {
+            _fixture: live_checkout,
+            listing: vec![cache.to_owned()],
+            inspect_fragments: InspectFragments::from([(cache, inspect_entry(cache, &labels))]),
+            inspect_result: None,
+            removals: Rc::new(RefCell::new(Vec::new())),
+            inspect_requests: Rc::new(RefCell::new(Vec::new())),
+            commands: Rc::new(RefCell::new(Vec::new())),
+            fail_removal_of: None,
+        };
+
+        let rendered = run_container_cache_prune_all(
+            Path::new("/tmp"),
+            Some("test-profile"),
+            None,
+            None,
+            true,
+            || RunningComposeContainerInventory {
+                profiles: vec![RuntimeInventoryProfile::Colima("test-profile".to_owned())],
+                ..Default::default()
+            },
+            |_, _, command| runtime.capture(command),
+        )
+        .expect("global cache prune protects live stopped checkout");
+
+        let report = prune_report(&rendered);
+        assert!(runtime.removals.borrow().is_empty(), "{report}");
+        assert_eq!(
+            cache_entries(&report),
+            vec![(cache.to_owned(), false, false)]
+        );
+        assert!(
+            warning_lines(&report)
+                .iter()
+                .any(|line| line.contains("belongs to existing checkout")),
+            "warnings: {:?}",
+            warning_lines(&report)
+        );
     }
 }

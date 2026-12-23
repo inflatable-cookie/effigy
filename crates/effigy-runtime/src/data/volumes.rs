@@ -1763,4 +1763,91 @@ working_subdir = "."
         assert!(!reconciled.orphaned);
         assert_eq!(reconciled.orphan_reason, None);
     }
+
+    #[test]
+    fn labelled_cache_of_live_stopped_checkout_and_uncertain_persistent_volume_survive_global_orphan_prune(
+    ) {
+        let live_checkout = tempfile::tempdir().expect("live checkout");
+        let root = live_checkout.path().canonicalize().expect("canonical root");
+        std::fs::write(
+            root.join("effigy.toml"),
+            r#"
+[containers]
+default = "web"
+
+[containers.web]
+primary_service = "workspace"
+
+[containers.web.services.workspace]
+catalog = "workspace-rust-bun"
+working_subdir = "."
+"#,
+        )
+        .expect("write manifest");
+        let missing_checkout = root.join("deleted-checkout");
+        let live_cache = "efv-livecache01";
+        let uncertain_persistent = "efv-uncertain01";
+        let inspect = json!([
+            {
+                "Name": live_cache,
+                "Labels": {
+                    "com.effigy.managed": "true",
+                    "com.effigy.project": "live-web",
+                    "com.effigy.volume-name": live_cache,
+                    "com.effigy.service": "workspace",
+                    "com.effigy.mount-target": "/workspace/node_modules",
+                    "com.effigy.persist": "false",
+                    "com.effigy.repo-root": root,
+                    "com.effigy.checkout": root,
+                    "com.docker.compose.project": "live-web",
+                    "com.docker.compose.volume": live_cache,
+                }
+            },
+            {
+                "Name": uncertain_persistent,
+                "Labels": {
+                    "com.effigy.managed": "true",
+                    "com.effigy.project": "gone-web",
+                    "com.effigy.volume-name": uncertain_persistent,
+                    "com.effigy.service": "workspace",
+                    "com.effigy.mount-target": "/var/app/custom-state",
+                    "com.effigy.persist": "true",
+                    "com.effigy.repo-root": missing_checkout,
+                    "com.effigy.checkout": missing_checkout,
+                    "com.docker.compose.project": "gone-web",
+                    "com.docker.compose.volume": uncertain_persistent,
+                }
+            }
+        ]);
+        // Stopped checkout: running inventory has the endpoint but zero running containers.
+        let running = RunningComposeContainerInventory {
+            profiles: vec![RuntimeInventoryProfile::Colima("effigy".to_owned())],
+            rows: Vec::new(),
+            ..Default::default()
+        };
+        let capture = |_: &Path, _: &str, command: &DockerCommand| match (
+            command.args[0].as_str(),
+            command.args.get(1).map(String::as_str),
+        ) {
+            ("volume", Some("ls")) => Ok(output(format!("{live_cache}\n{uncertain_persistent}\n"))),
+            ("volume", Some("inspect")) => Ok(output(inspect.to_string())),
+            _ => panic!("unexpected fake command: {}", command.args.join(" ")),
+        };
+
+        let inventory = collect_volume_inventory(&root, true, running, &capture);
+        assert!(inventory.failures.is_empty(), "{:?}", inventory.failures);
+        assert!(
+            inventory.global_prune_candidates.is_empty(),
+            "neither live-checkout cache nor persistent volume may enter global orphan prune: {:?}",
+            inventory.global_prune_candidates.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !inventory
+                .entries
+                .iter()
+                .any(|entry| entry.name == uncertain_persistent),
+            "uncertain persistent volume is not reported as orphaned: {:?}",
+            inventory.entries
+        );
+    }
 }

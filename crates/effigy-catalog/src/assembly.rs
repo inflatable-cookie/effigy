@@ -71,6 +71,10 @@ pub struct VolumeInfo {
     /// Whether this volume should persist across resets.
     pub persist: bool,
 
+    /// Whether `persist` came from an explicit schema declaration rather than
+    /// mount-target inference during auto-discovery.
+    pub persist_explicit: bool,
+
     /// Which service declared it.
     pub service: String,
 
@@ -194,14 +198,28 @@ impl ComposeAssembler {
                 }
                 let vol_name = format!("{project_name}-{name}-{vol_key}");
                 declared_names.insert(vol_name.clone());
-                if !seen_volume_names.insert(vol_name.clone()) {
+                if let Some(existing) = all_volumes
+                    .iter_mut()
+                    .find(|volume| volume.name == vol_name)
+                {
+                    // An explicit schema declaration supersedes earlier mount
+                    // discovery regardless of service sort order, while never
+                    // downgrading an already-persistent volume to disposable.
+                    existing.persist = existing.persist || vol_schema.persist;
+                    if !existing.persist_explicit {
+                        existing.persist_explicit = true;
+                        existing.service = name.clone();
+                        existing.mount = Some(vol_schema.mount.clone());
+                    }
                     continue;
                 }
+                seen_volume_names.insert(vol_name.clone());
                 all_volumes.push(VolumeInfo {
                     project_name: project_name.to_string(),
                     name: vol_name,
                     named: true,
                     persist: vol_schema.persist,
+                    persist_explicit: true,
                     service: name.clone(),
                     mount: Some(vol_schema.mount.clone()),
                 });
@@ -214,14 +232,22 @@ impl ComposeAssembler {
             // needing a static schema entry per occurrence.
             for discovered in Self::discover_named_volume_references(&service_def, &declared_names)
             {
-                if !seen_volume_names.insert(discovered.name.clone()) {
+                if let Some(existing) = all_volumes
+                    .iter_mut()
+                    .find(|volume| volume.name == discovered.name)
+                {
+                    if !existing.persist_explicit && discovered_volume_persist(&discovered.mount) {
+                        existing.persist = true;
+                    }
                     continue;
                 }
+                seen_volume_names.insert(discovered.name.clone());
                 all_volumes.push(VolumeInfo {
                     project_name: project_name.to_string(),
                     name: discovered.name,
                     named: true,
                     persist: discovered_volume_persist(&discovered.mount),
+                    persist_explicit: false,
                     service: name.clone(),
                     mount: Some(discovered.mount),
                 });
@@ -379,10 +405,12 @@ impl ComposeAssembler {
                     YamlValue::String("com.effigy.volume-name".to_string()),
                     YamlValue::String(vol.name.clone()),
                 );
-                labels.insert(
-                    YamlValue::String("com.effigy.persist".to_string()),
-                    YamlValue::String(if vol.persist { "true" } else { "false" }.to_string()),
-                );
+                if vol.persist_explicit || vol.persist {
+                    labels.insert(
+                        YamlValue::String("com.effigy.persist".to_string()),
+                        YamlValue::String(if vol.persist { "true" } else { "false" }.to_string()),
+                    );
+                }
                 if let Some(mount) = &vol.mount {
                     labels.insert(
                         YamlValue::String("com.effigy.mount-target".to_string()),

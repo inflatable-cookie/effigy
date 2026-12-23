@@ -472,7 +472,15 @@ missing or ambiguous targets. Secret values stay out of reports, and a
 credential travels by name only
 ([contract 005](../contracts/005-container-runtime-contract.md#shared-data-targets-data-seed-data-dump)).
 
-Cache and persistent volume cleanup are separate. Generated Compose can put
+Cache and persistent volume cleanup are separate. Before Compose applies on any
+bring-up path, volume-ownership admission pre-creates absent checkout-owned
+named volumes (service volumes, compact `efv-` workspace caches and
+secondary-service mounts) under its gate with both Effigy's ownership labels
+and Compose's project/volume labels, because `nerdctl compose` drops per-volume
+`labels:`. Only volumes whose declaration or mount targets prove a disposable
+cache receive `com.effigy.persist=false`; anything uncertain is labelled
+persistent, and existing, external, host-shared and `data_from` borrowed
+volumes are left untouched. Generated Compose can put
 Rust `target`, `node_modules`, and pnpm store paths on disposable named
 volumes. `container cache list/prune` classifies those build caches;
 `container volume list/prune` handles named volume ownership, dormant repo
