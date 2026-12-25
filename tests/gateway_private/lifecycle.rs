@@ -228,6 +228,141 @@ fn private_gateway_keeps_a_route_whose_target_is_down() {
     parse_json_success(run_gateway(&root, "down", &effects, None, &[]));
 }
 
+/// The retry inside `private_gateway_http_response` is what absorbs the
+/// macos-latest scheduling stall, so a proof must force a transport failure
+/// and then a recovery: with the retry loop removed this probe fails on its
+/// first attempt. The failure is forced by the server's connection order,
+/// not by timing: it holds the first connection open without answering
+/// until the probe abandons it at the attempt deadline, then answers the
+/// next connection. Descheduling the test thread cannot skip the failure,
+/// because the server only advances when connections arrive; the attempt
+/// count assertion proves the recovery arrived on a second connection.
+#[test]
+fn private_gateway_http_response_retries_until_a_transport_failure_recovers() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = Arc::clone(&attempts);
+    let server = thread::spawn(move || {
+        let server_deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < server_deadline {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            stream.set_nonblocking(false).unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let attempt = server_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                // Hold the first connection without answering until the
+                // probe's attempt deadline abandons it (read reaches EOF).
+                let mut sink = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut sink) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
+                continue;
+            }
+            // Read the request header before answering, mirroring
+            // `respond_upstream`, so the close carries no unread data.
+            let mut request = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n")
+                && request.len() < 16 * 1024
+            {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => request.extend_from_slice(&chunk[..count]),
+                }
+            }
+            let body = "recovered-on-retry";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            break;
+        }
+    });
+
+    let response = private_gateway_http_response(address)
+        .expect("probe retries after the first connection fails");
+    assert!(response.contains("recovered-on-retry"), "{response}");
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "probe recovered without retrying a failed first connection"
+    );
+    server.join().expect("recovery server thread");
+}
+
+/// A socket read timeout is an inactivity limit each successful read
+/// restarts, so a peer trickling one byte per window would keep a
+/// `read_to_end` attempt alive indefinitely. The probe re-arms its read
+/// timeout from the time remaining, so it gives up at its 5 s overall
+/// deadline instead: three attempts bounded at 2 s, 2 s, and the remaining
+/// 1 s include no completed response.
+#[test]
+fn private_gateway_http_response_stops_at_its_deadline_when_the_peer_trickles() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let thread_stopped = Arc::clone(&stopped);
+    let server = thread::spawn(move || {
+        while !thread_stopped.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    // Trickle well inside any inactivity window until the
+                    // probe drops the connection at its deadline, which
+                    // fails the next write.
+                    while !thread_stopped.load(Ordering::Relaxed) {
+                        if stream.write_all(b"x").is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let response = private_gateway_http_response(address);
+    let elapsed = started.elapsed();
+    stopped.store(true, Ordering::Relaxed);
+    server.join().expect("trickling peer thread");
+
+    assert!(
+        response.is_none(),
+        "trickled partial response: {response:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(10),
+        "probe stopped after {elapsed:?}, outside its bounded retries"
+    );
+}
+
 #[test]
 fn private_gateway_prunes_an_orphan_certificate_and_keeps_a_routed_one() {
     let fixture = managed_host_fixture();
