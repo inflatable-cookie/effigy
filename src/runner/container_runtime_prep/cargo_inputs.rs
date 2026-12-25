@@ -227,7 +227,6 @@ mod tests {
                 .unwrap()
                 > fs::metadata(artifact).unwrap().modified().unwrap()
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -241,7 +240,6 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -322,7 +320,6 @@ mod tests {
                 OsString::from("lib.rs"),
             ]
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     /// A Cargo input is named by its own bytes. Decoding the name lossily would

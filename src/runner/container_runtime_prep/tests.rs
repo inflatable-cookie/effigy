@@ -13,10 +13,10 @@ use effigy_containers::{EffectiveComposeSource, EffectiveContainerPolicy, Effect
 use effigy_runtime_plan::{RuntimeActivationRoute, RuntimeCleanupResult, RuntimeLeasePolicy};
 use std::ffi::OsString;
 use std::fs;
+use std::ops::Deref;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) fn test_policy(compose_file: PathBuf) -> EffectiveContainerPolicy {
     EffectiveContainerPolicy {
@@ -63,17 +63,36 @@ pub(super) fn test_policy(compose_file: PathBuf) -> EffectiveContainerPolicy {
     }
 }
 
-pub(super) fn temp_test_dir(label: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock should be after unix epoch")
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "effigy-runtime-prep-{label}-{}-{stamp}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).expect("create temp test dir");
-    dir
+/// RAII fixture directory: dropping it (including on panic) removes the
+/// temporary directory, so tests never leave stray directories under `TMPDIR`.
+pub(super) struct TempTestDir(tempfile::TempDir);
+
+impl TempTestDir {
+    pub(super) fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Deref for TempTestDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.path()
+    }
+}
+
+impl AsRef<Path> for TempTestDir {
+    fn as_ref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+pub(super) fn temp_test_dir(label: &str) -> TempTestDir {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("effigy-runtime-prep-{label}-"))
+        .tempdir()
+        .expect("create temp test dir");
+    TempTestDir(dir)
 }
 
 #[test]
@@ -123,7 +142,6 @@ services:
         "expected outside-repo mount target to stay untouched"
     );
 
-    let _ = fs::remove_dir_all(&repo_root);
     let _ = fs::remove_dir_all(&outside_dir);
 }
 
@@ -158,8 +176,6 @@ fn prepare_host_bind_mount_dirs_leaves_an_existing_file_mount_source_alone() {
         "fixture certificate",
         "preparation leaves the existing file contents alone"
     );
-
-    let _ = fs::remove_dir_all(&repo_root);
 }
 #[test]
 fn prepare_host_bind_mount_dirs_creates_named_volume_targets_under_repo_binds() {
@@ -205,14 +221,15 @@ services:
         !outside_target.exists(),
         "an unrelated bind target stays untouched"
     );
-
-    let _ = fs::remove_dir_all(&fixture_root);
 }
 
 #[test]
 fn candidate_host_mount_paths_maps_named_volume_targets_through_repo_bind() {
     let repo_root = temp_test_dir("candidate-targets");
-    let bind_roots = vec![(repo_root.clone(), "/workspace-root/demo".to_owned())];
+    let bind_roots = vec![(
+        repo_root.path().to_path_buf(),
+        "/workspace-root/demo".to_owned(),
+    )];
 
     let candidates = candidate_host_mount_paths(
         &repo_root,
@@ -221,8 +238,6 @@ fn candidate_host_mount_paths_maps_named_volume_targets_through_repo_bind() {
     );
 
     assert_eq!(candidates, vec![repo_root.join("acme-api/target")]);
-
-    let _ = fs::remove_dir_all(&repo_root);
 }
 
 #[cfg(unix)]
@@ -282,8 +297,6 @@ services:
             & 0o777,
         0o666
     );
-
-    let _ = fs::remove_dir_all(&repo_root);
 }
 
 #[test]
@@ -299,8 +312,6 @@ fn prepare_host_bind_mount_dirs_refuses_a_compose_input_it_cannot_read() {
         message.contains(&missing.display().to_string()) && message.contains("re-run"),
         "the error names the input and what to do: {message}"
     );
-
-    let _ = fs::remove_dir_all(&repo_root);
 }
 
 #[test]
@@ -317,8 +328,6 @@ fn prepare_host_bind_mount_dirs_refuses_a_compose_input_it_cannot_parse() {
         message.contains(&compose_file.display().to_string()) && message.contains("not valid YAML"),
         "the error names the input and its defect: {message}"
     );
-
-    let _ = fs::remove_dir_all(&repo_root);
 }
 
 #[test]
@@ -350,8 +359,6 @@ fn prepare_host_bind_mount_dirs_reports_a_directory_it_cannot_create() {
             .contains(&runtime_dir.display().to_string()),
         "the error names the path: {error}"
     );
-
-    let _ = fs::remove_dir_all(&repo_root);
 }
 
 #[cfg(unix)]
@@ -390,9 +397,6 @@ fn prepare_host_bind_mount_dirs_never_widens_through_a_runtime_data_symlink() {
         0o600,
         "a link inside the runtime data tree must not widen its target"
     );
-
-    let _ = fs::remove_dir_all(&repo_root);
-    let _ = fs::remove_dir_all(&outside);
 }
 
 #[test]
