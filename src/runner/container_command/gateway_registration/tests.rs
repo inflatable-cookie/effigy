@@ -3124,6 +3124,14 @@ fn ephemeral_gateway_port_recovery_preserves_prior_allocations_across_retries() 
         let busy_silo =
             std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind silo");
         let busy_silo_port = busy_silo.local_addr().expect("addr").port();
+        // Silo's initial advertisement must name a port this fixture knows
+        // is free, not a hardcoded one another host process may hold
+        // (effigy#1425): reserve an OS-assigned port while both busy
+        // listeners are held (so it differs from theirs), then release it.
+        let initial_silo_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind silo");
+        let initial_silo_port = initial_silo_listener.local_addr().expect("addr").port();
+        drop(initial_silo_listener);
 
         let mut policy = test_policy();
         policy.repo_root = repo.path().to_path_buf();
@@ -3167,7 +3175,7 @@ fn ephemeral_gateway_port_recovery_preserves_prior_allocations_across_retries() 
             RunningComposeContainer {
                 container_name: format!("{}-silo-1", policy.project_name),
                 status: "Up 2 seconds".into(),
-                ports: vec!["127.0.0.1:49200->9000/tcp".into()],
+                ports: vec![format!("127.0.0.1:{initial_silo_port}->9000/tcp").into()],
                 project_name: Some(policy.project_name.clone()),
                 working_dir: None,
                 service: Some("silo".to_owned()),
@@ -3326,6 +3334,14 @@ fn two_separate_ephemeral_port_recoveries_preserve_earlier_pins_and_drop_stale_o
         let busy_silo =
             std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind silo");
         let busy_silo_port = busy_silo.local_addr().expect("addr").port();
+        // Same fixture-controlled free initial silo port as
+        // `ephemeral_gateway_port_recovery_preserves_prior_allocations_across_retries`
+        // (effigy#1425): reserve an OS-assigned port while both busy
+        // listeners are held, then release it.
+        let initial_silo_listener =
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind silo");
+        let initial_silo_port = initial_silo_listener.local_addr().expect("addr").port();
+        drop(initial_silo_listener);
 
         let mut policy = test_policy();
         policy.repo_root = repo.path().to_path_buf();
@@ -3380,7 +3396,7 @@ fn two_separate_ephemeral_port_recoveries_preserve_earlier_pins_and_drop_stale_o
             RunningComposeContainer {
                 container_name: format!("{}-silo-1", policy.project_name),
                 status: "Up 2 seconds".into(),
-                ports: vec!["127.0.0.1:49200->9000/tcp".into()],
+                ports: vec![format!("127.0.0.1:{initial_silo_port}->9000/tcp").into()],
                 project_name: Some(policy.project_name.clone()),
                 working_dir: None,
                 service: Some("silo".to_owned()),
