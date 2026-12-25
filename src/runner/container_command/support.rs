@@ -49,7 +49,7 @@ pub(super) use report_annotations::{
 };
 pub(super) use runtime_commands::{
     remove_named_batch, remove_reset_volumes, run_inventory_volume_capture,
-    run_runtime_volume_capture, stop_and_remove_containers,
+    run_runtime_volume_capture, stop_and_remove_containers_with_volumes, AnonymousVolumes,
 };
 pub(in crate::runner) use runtime_identity::validate_running_container_runtime_match;
 pub(super) use runtime_identity::{

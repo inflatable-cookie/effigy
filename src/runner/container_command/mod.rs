@@ -357,6 +357,7 @@ fn run_container_with(
             name,
             scope,
             dead,
+            worktree,
             keep_data,
             yes,
         } => {
@@ -368,6 +369,14 @@ fn run_container_with(
                 }
                 retire::run_container_retire_dead(
                     args.repo_override.clone(),
+                    keep_data,
+                    yes,
+                    args.output_json,
+                )
+            } else if worktree {
+                retire::run_container_retire_worktree(
+                    args.repo_override.clone(),
+                    name.as_deref(),
                     keep_data,
                     yes,
                     args.output_json,

@@ -986,13 +986,14 @@ impl MissingCheckout {
     }
 }
 
-enum CheckoutState {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckoutState {
     Missing,
     Present,
     Unknown(String),
 }
 
-fn checkout_state(path: &Path) -> CheckoutState {
+pub fn checkout_state(path: &Path) -> CheckoutState {
     if !path.is_absolute()
         || path
             .components()

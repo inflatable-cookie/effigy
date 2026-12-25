@@ -21,15 +21,33 @@ use crate::runner::container_command::RunnerError;
 /// runs under the Barge lease wait, so a stack must not wait out the default.
 const STOP_GRACE_SECONDS: &str = "2";
 
+/// Whether container removal also drops anonymous image-declared volumes
+/// (`rm -f -v`). Only checkout retirement removes anonymous volumes (and only
+/// without `--keep-data`); `down`, idle stop, handover and every other caller
+/// keep them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::runner::container_command) enum AnonymousVolumes {
+    Keep,
+    Remove,
+}
+
+fn container_remove_args(anonymous: AnonymousVolumes) -> &'static [&'static str] {
+    match anonymous {
+        AnonymousVolumes::Keep => &["rm", "-f"],
+        AnonymousVolumes::Remove => &["rm", "-f", "-v"],
+    }
+}
+
 /// Stop a container, then remove it (effigy#376). A forced remove of a running
 /// container is a kill the runtime's restart manager undoes for the
 /// `restart: unless-stopped` policy `up` asked the runtime for; an explicit stop is
 /// recorded as a user stop, so the removal holds. A stop that finds nothing
 /// running is not a failure.
-pub(in crate::runner::container_command) fn stop_and_remove_container(
+fn stop_and_remove_container_with_volumes(
     cwd: &Path,
     profile: &str,
     name: &str,
+    anonymous: AnonymousVolumes,
 ) -> Result<(), RunnerError> {
     let stop = DockerCommand {
         program: "docker".to_owned(),
@@ -44,27 +62,33 @@ pub(in crate::runner::container_command) fn stop_and_remove_container(
     let _ = run_runtime_volume_capture(cwd, profile, &stop);
     let remove = DockerCommand {
         program: "docker".to_owned(),
-        args: vec!["rm".to_owned(), "-f".to_owned(), name.to_owned()],
+        args: container_remove_args(anonymous)
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .chain(std::iter::once(name.to_owned()))
+            .collect(),
         description: format!("remove owned container {name}"),
     };
     run_runtime_volume_capture(cwd, profile, &remove).map(|_| ())
 }
 
 /// Stop and remove several containers of one profile, each under the effigy#376
-/// rule. One `stop` and one `rm -f` cover the batch, so the runtime stops them
-/// concurrently; the stop still runs before the removal, so no
-/// `restart: unless-stopped` container is revived. When the batched removal is
-/// refused, every container is retried on its own, so each one that still fails
-/// carries its own runtime reason and its removed siblings are not masked.
-/// Returns the containers that could not be removed, each with its error.
-pub(in crate::runner::container_command) fn stop_and_remove_containers(
+/// rule. One `stop` and one `rm -f` (or `rm -f -v` when removing anonymous
+/// volumes) cover the batch, so the runtime stops them concurrently; the stop
+/// still runs before the removal, so no `restart: unless-stopped` container is
+/// revived. When the batched removal is refused, every container is retried on
+/// its own, so each one that still fails carries its own runtime reason and its
+/// removed siblings are not masked. Returns the containers that could not be
+/// removed, each with its error.
+pub(in crate::runner::container_command) fn stop_and_remove_containers_with_volumes(
     cwd: &Path,
     profile: &str,
     names: &[String],
+    anonymous: AnonymousVolumes,
 ) -> Vec<(String, RunnerError)> {
     match names {
         [] => Vec::new(),
-        [name] => stop_and_remove_container(cwd, profile, name)
+        [name] => stop_and_remove_container_with_volumes(cwd, profile, name, anonymous)
             .err()
             .map(|error| vec![(name.clone(), error)])
             .unwrap_or_default(),
@@ -83,9 +107,9 @@ pub(in crate::runner::container_command) fn stop_and_remove_containers(
             let _ = run_runtime_volume_capture(cwd, profile, &stop);
             let remove = |names: &[String]| DockerCommand {
                 program: "docker".to_owned(),
-                args: ["rm", "-f"]
-                    .into_iter()
-                    .map(str::to_owned)
+                args: container_remove_args(anonymous)
+                    .iter()
+                    .map(|arg| (*arg).to_owned())
                     .chain(names.iter().cloned())
                     .collect(),
                 description: format!("remove {} owned containers", names.len()),

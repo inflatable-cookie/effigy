@@ -88,10 +88,7 @@ impl Fixture {
     /// A volume exactly as `nerdctl compose` leaves one: its Compose project
     /// label and the name Compose gave it, with no Effigy label at all.
     pub(super) fn project_volume(&self, name: &str, project: &str) {
-        append(
-            &self.state.join("volumes"),
-            &format!("{name}|{project}|||false"),
-        );
+        append(&self.state.join("volumes"), &format!("{name}|{project}|||"));
     }
 
     pub(super) fn network(&self, name: &str, project: &str) {
@@ -108,7 +105,7 @@ impl Fixture {
 
     /// A volume with no label at all, as a foreign tool left it.
     pub(super) fn unlabelled_volume(&self, name: &str) {
-        append(&self.state.join("volumes"), &format!("{name}|||||false"));
+        append(&self.state.join("volumes"), &format!("{name}|||||"));
     }
 
     /// One `colima list --json` row: a profile and its VM status, with the
@@ -261,7 +258,7 @@ printf '%s %s\n' "{program}" "$*" >> "$state/calls.log"
 case "{program}" in
   colima)
     case "${{1:-}}" in
-      list) if [ -f "$state/colima" ]; then cat "$state/colima"; else printf '[]\n'; fi ;;
+      list) if [ -f "$state/colima" ]; then cat "$state/colima"; fi ;;
       status) printf 'Running\n' ;;
       ssh) printf 'worker:containerd\n' ;;
       nerdctl)
@@ -284,12 +281,24 @@ esac
 contains() {{ printf '%s' "$1" | grep -q -- "$2"; }}
 case "$*" in
   "ps -a "*)
+    if [ -f "$state/fail-ps" ]; then
+      printf 'daemon unreachable\n' >&2
+      exit 1
+    fi
     awk -F'|' -v profile="${{EFFIGY_TEST_RUNTIME_PROFILE:-}}" 'NF && ($9 == profile) {{ print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $8 }}' "$state/containers" 2>/dev/null
     ;;
   "ps --all"*|"ps -a"|"version"*|"info"*)
+    if [ -f "$state/fail-ps" ]; then
+      printf 'daemon unreachable\n' >&2
+      exit 1
+    fi
     exit 0
     ;;
   "volume ls"*)
+    if [ -f "$state/fail-volume-ls" ]; then
+      printf 'volume listing failed\n' >&2
+      exit 1
+    fi
     cut -d'|' -f1 "$state/volumes" 2>/dev/null
     ;;
   "volume inspect "*)
@@ -305,11 +314,16 @@ case "$*" in
       scope=$(printf '%s' "$line" | cut -d'|' -f5)
       persist=$(printf '%s' "$line" | cut -d'|' -f6)
       labels=""
-      [ -n "$project" ] && labels="$labels,\"com.effigy.project\":\"$project\",\"com.docker.compose.project\":\"$project\""
+      if [ -n "$project" ]; then
+        labels="$labels,\"com.docker.compose.project\":\"$project\""
+        if [ -n "$checkout$repo" ]; then
+          labels="$labels,\"com.effigy.project\":\"$project\""
+        fi
+      fi
       [ -n "$checkout" ] && labels="$labels,\"com.effigy.checkout\":\"$checkout\""
       [ -n "$repo" ] && labels="$labels,\"com.effigy.repo-root\":\"$repo\""
       [ -n "$scope" ] && labels="$labels,\"com.effigy.scope\":\"$scope\""
-      labels="$labels,\"com.effigy.persist\":\"$persist\""
+      [ -n "$persist" ] && labels="$labels,\"com.effigy.persist\":\"$persist\""
       [ $first -eq 0 ] && printf ','
       first=0
       printf '{{"Name":"%s","Labels":{{%s}}}}' "$name" "$(printf '%s' "$labels" | sed 's/^,//')"
@@ -339,9 +353,15 @@ case "$*" in
     done
     ;;
   "rm -f "*)
-    # `rm -f <name>...`: each name is removed or refused on its own, and a
+    # `rm -f [-v] <name>...`: each name is removed or refused on its own, and a
     # refusal fails the command after the others have gone, as the runtime does.
+    # `-v` also drops anonymous volumes associated with the removed containers.
     shift 2
+    remove_anon=0
+    if [ "${{1:-}}" = "-v" ]; then
+      remove_anon=1
+      shift
+    fi
     status=0
     for name in "$@"; do
       # A kill of a running `restart: unless-stopped` container is an exit the
@@ -357,6 +377,10 @@ case "$*" in
       fi
       grep -v "^$name|" "$state/containers" > "$state/containers.tmp" 2>/dev/null || true
       mv "$state/containers.tmp" "$state/containers" 2>/dev/null || true
+      if [ "$remove_anon" -eq 1 ] && [ -f "$state/anon_volumes" ]; then
+        grep -v "^$name|" "$state/anon_volumes" > "$state/anon_volumes.tmp" 2>/dev/null || true
+        mv "$state/anon_volumes.tmp" "$state/anon_volumes" 2>/dev/null || true
+      fi
     done
     exit $status
     ;;
@@ -572,6 +596,139 @@ fn dead_retire_removes_only_the_stacks_whose_checkout_is_gone() {
     fs::remove_dir_all(&dead_checkout).ok();
 }
 
+fn assert_dead_retire_keeps_primary_database(fixture: &Fixture, checkout: &Path) {
+    let project = "app-primary";
+    let database = "app-primary-mysql-data";
+    fixture.project_volume(database, project);
+    append(
+        &fixture.state.join("volumes"),
+        "app-primary-cache|app-primary||||false",
+    );
+
+    let (ok, report) = fixture.retire(&["container", "retire", "--dead", "--yes"]);
+    assert!(ok, "{report}");
+    let scope = &report["scopes"][0];
+    assert_eq!(scope["checkout"], checkout.display().to_string());
+    assert_eq!(
+        fixture.state_lines("volumes"),
+        vec![format!("{database}|{project}|||")],
+        "{report}"
+    );
+    let kept = &scope["report"]["kept"][0];
+    assert_eq!(kept["name"], database, "{report}");
+    assert!(
+        kept["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("scoped Compose project")),
+        "{report}"
+    );
+    assert!(fixture.state_lines("containers").is_empty(), "{report}");
+}
+
+#[test]
+fn dead_retire_keeps_a_missing_primarys_compose_only_database() {
+    let fixture = Fixture::new("effigy-retire-dead-primary-db-");
+    let dead = fixture.root().join("gone");
+    append(
+        &fixture.state.join("containers"),
+        &format!("primary-web|app-primary|{}||", dead.display()),
+    );
+    assert_dead_retire_keeps_primary_database(&fixture, &dead);
+}
+
+#[test]
+fn dead_retire_keeps_a_missing_primarys_database_in_a_group_with_a_scope_token() {
+    let fixture = Fixture::new("effigy-retire-dead-mixed-db-");
+    let dead = fixture.root().join("gone");
+    let token = "dddddddddddddddddddddddddddddddd";
+    append(
+        &fixture.state.join("containers"),
+        &format!(
+            "primary-web|app-primary|{dead}||\nscoped-web|app-wt-dddddddddddd|{dead}||{token}",
+            dead = dead.display()
+        ),
+    );
+    assert_dead_retire_keeps_primary_database(&fixture, &dead);
+}
+
+#[test]
+fn dead_retire_keeps_a_primary_database_named_by_a_missing_shared_identity_worktree() {
+    let fixture = Fixture::new("effigy-retire-dead-shared-identity-db-");
+    let dead = fixture.root().join("gone");
+    append(
+        &fixture.state.join("containers"),
+        &format!(
+            "worktree-web|app-primary|{}||dddddddddddddddddddddddddddddddd",
+            dead.display()
+        ),
+    );
+    assert_dead_retire_keeps_primary_database(&fixture, &dead);
+}
+
+#[test]
+fn dead_retire_removes_a_missing_worktrees_scoped_compose_only_database() {
+    let fixture = Fixture::new("effigy-retire-dead-scoped-db-");
+    let dead = fixture.root().join("gone");
+    let project = "app-wt-dddddddddddd";
+    let database = "app-wt-dddddddddddd-mysql-data";
+    append(
+        &fixture.state.join("containers"),
+        &format!(
+            "scoped-web|{project}|{}||dddddddddddddddddddddddddddddddd",
+            dead.display()
+        ),
+    );
+    fixture.project_volume(database, project);
+
+    let (ok, report) = fixture.retire(&["container", "retire", "--dead", "--yes"]);
+    assert!(ok, "{report}");
+    assert!(names(&report["scopes"][0]["report"]["removed"]).contains(&database.to_owned()));
+    assert!(fixture.state_lines("volumes").is_empty(), "{report}");
+}
+
+#[test]
+fn dead_retire_only_removes_anonymous_volumes_with_scoped_containers() {
+    let fixture = Fixture::new("effigy-retire-dead-anonymous-");
+    let dead = fixture.root().join("gone");
+    let token = "dddddddddddddddddddddddddddddddd";
+    append(
+        &fixture.state.join("containers"),
+        &format!(
+            "primary-web|app-primary|{dead}||\nscoped-web|app-wt-dddddddddddd|{dead}||{token}",
+            dead = dead.display()
+        ),
+    );
+    append(
+        &fixture.state.join("anon_volumes"),
+        "primary-web|primary-anon-db\nscoped-web|scoped-anon-db",
+    );
+
+    let output = fixture.run_human(&["container", "retire", "--dead", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
+    let calls = fixture.state_lines("calls.log");
+    assert!(
+        calls.iter().any(|call| call == "docker rm -f primary-web"),
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "docker rm -f -v scoped-web"),
+        "{calls:?}"
+    );
+    assert!(fixture.state_lines("containers").is_empty());
+    assert_eq!(
+        fixture.state_lines("anon_volumes"),
+        vec!["primary-web|primary-anon-db"]
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("kept anonymous container volumes"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("no runtime scope token"), "{stdout}");
+}
+
 #[test]
 fn dead_retire_renders_human_text_without_json_and_keeps_the_schema_with_it() {
     let fixture = Fixture::new("effigy-retire-dead-human-text-");
@@ -766,8 +923,8 @@ fn a_volume_carrying_only_its_compose_project_label_is_retired_by_name() {
     assert_eq!(
         fixture.state_lines("volumes"),
         vec![
-            "c2raed464-elsewhere|c2raed464-other|||false".to_owned(),
-            format!("efv-51bb06807c269fec|{project}|||false"),
+            "c2raed464-elsewhere|c2raed464-other|||".to_owned(),
+            format!("efv-51bb06807c269fec|{project}|||"),
         ]
     );
 }
@@ -870,7 +1027,7 @@ fn retire_stops_before_removing_so_unless_stopped_never_resurrects() {
         .unwrap_or_else(|| panic!("no batched stop: {calls:?}"));
     let remove = calls
         .iter()
-        .position(|call| call == "docker rm -f mail-1 web-1")
+        .position(|call| call == "docker rm -f -v mail-1 web-1")
         .unwrap_or_else(|| panic!("no batched removal: {calls:?}"));
     assert!(stop < remove, "both are stopped before either is removed");
 }
@@ -911,7 +1068,7 @@ fn teardown_batches_each_phase_per_profile_and_lists_each_kind_once() {
 
     let calls = teardown_calls(&fixture);
     let stop = position_of(&calls, "docker stop -t 2 db-1 web-1");
-    let remove = position_of(&calls, "docker rm -f db-1 web-1");
+    let remove = position_of(&calls, "docker rm -f -v db-1 web-1");
     let networks = position_of(
         &calls,
         "docker network rm app-web-wt-555555555555_default app-web-wt-555555555555_jobs",
@@ -937,7 +1094,7 @@ fn teardown_batches_each_phase_per_profile_and_lists_each_kind_once() {
     assert_eq!(
         calls
             .iter()
-            .filter(|call| call.starts_with("docker rm -f "))
+            .filter(|call| call.starts_with("docker rm -f -v "))
             .count(),
         1,
         "{calls:?}"
@@ -1045,12 +1202,575 @@ fn an_unremovable_container_in_a_batch_fails_alone_with_its_own_reason() {
     );
     let calls = teardown_calls(&fixture);
     position_of(&calls, "docker stop -t 2 db-1 web-1");
-    position_of(&calls, "docker rm -f db-1 web-1");
+    position_of(&calls, "docker rm -f -v db-1 web-1");
     // The retry removes the refused container alone, without another stop.
-    position_of(&calls, "docker rm -f web-1");
+    position_of(&calls, "docker rm -f -v web-1");
     let stops = calls
         .iter()
         .filter(|call| call.starts_with("docker stop "))
         .count();
     assert_eq!(stops, 1, "the batched stop is the only stop: {calls:?}");
+}
+
+fn setup_linked_worktree(root: &Path, name: &str, token: Option<&str>) -> PathBuf {
+    let wt = root.join(name);
+    let gitdir = root.join(format!("primary/.git/worktrees/{name}"));
+    fs::create_dir_all(&wt).expect("worktree dir");
+    fs::create_dir_all(&gitdir).expect("worktree gitdir");
+    fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).expect("gitdir file");
+    fs::write(gitdir.join("commondir"), "../..\n").expect("commondir");
+    if let Some(token) = token {
+        fs::write(gitdir.join("effigy-runtime-scope"), token).expect("scope token");
+    }
+    wt
+}
+
+#[test]
+fn anonymous_volumes_go_with_plain_retire_and_stay_with_keep_data_and_down() {
+    let fixture = Fixture::new("effigy-retire-anon-");
+    let scope = "88888888888888888888888888888888";
+    let project = "app-web-wt-888888888888";
+
+    // 1. Plain retire removes anonymous volumes (`rm -f -v`).
+    fixture.container("web-1", project, scope);
+    append(&fixture.state.join("anon_volumes"), "web-1|anon-vol-1");
+    let (ok, body) = fixture.retire(&["container", "retire", "--yes"]);
+    assert!(ok, "{body}");
+    assert_eq!(body["anonymous_volumes_kept"], false);
+    assert!(
+        fixture.state_lines("anon_volumes").is_empty(),
+        "plain retire must remove anonymous volumes"
+    );
+
+    // 2. `--keep-data` keeps anonymous volumes (`rm -f` without `-v`) and says so.
+    fixture.container("web-2", project, scope);
+    append(&fixture.state.join("anon_volumes"), "web-2|anon-vol-2");
+    let output = fixture.run_human(&["container", "retire", "--keep-data", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("kept anonymous container volumes (`--keep-data`)"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fixture.state_lines("anon_volumes"),
+        vec!["web-2|anon-vol-2".to_owned()],
+        "--keep-data must preserve anonymous volumes"
+    );
+    let calls = fixture.state_lines("calls.log");
+    assert!(
+        calls.iter().any(|call| call == "docker rm -f web-2"),
+        "--keep-data must call `rm -f` without `-v`: {calls:?}"
+    );
+
+    // 3. `down --project` keeps anonymous volumes (`rm -f` without `-v`).
+    fixture.colima_profile("effigy", "Running");
+    append(
+        &fixture.state.join("containers"),
+        &format!(
+            "web-3|{project}|{}||{scope}||true||effigy",
+            fixture.checkout()
+        ),
+    );
+    append(&fixture.state.join("anon_volumes"), "web-3|anon-vol-3");
+    let output = fixture.run_with_colima(&[
+        "container",
+        "down",
+        "--project",
+        project,
+        "--profile",
+        "effigy",
+    ]);
+    let (ok, body) = report(&output);
+    assert!(ok, "{body}");
+    assert_eq!(body["anonymous_volumes_kept"], false);
+    assert!(
+        fixture
+            .state_lines("anon_volumes")
+            .contains(&"web-3|anon-vol-3".to_owned()),
+        "`down --project` must preserve anonymous volumes"
+    );
+}
+
+#[test]
+fn retire_worktree_guards_primary_unmarked_shared_identity_and_unreadable_scope() {
+    let fixture = Fixture::new("effigy-retire-worktree-guards-");
+
+    // 1. Primary checkout (`.git` directory, no ephemeral marker) -> not_applicable, exit 0, no runtime contact.
+    let primary = fixture.root().join("primary-checkout");
+    fs::create_dir_all(primary.join(".git")).expect("primary .git");
+    fs::write(primary.join("effigy.toml"), MANIFEST).expect("primary manifest");
+    fixture.volume("primary-db-data", "app-primary", "", true);
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "--repo"])
+        .arg(&primary)
+        .args(["container", "retire", "--worktree", "--yes"])
+        .env("NO_COLOR", "1")
+        .env("HOME", &fixture.home)
+        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+        .env("EFFIGY_COMPOSE_BACKEND", "docker")
+        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+        .env("PATH", &fixture.path)
+        .output_owned()
+        .expect("run retire --worktree in primary");
+    let (ok, body) = report(&output);
+    assert!(ok, "primary must exit 0: {body}");
+    assert_eq!(body["outcome"], "not_applicable", "{body}");
+    assert!(
+        fixture.state_lines("calls.log").is_empty(),
+        "no-op must not contact any runtime"
+    );
+    assert_eq!(fixture.state_lines("volumes").len(), 1);
+
+    // 2. Unmarked clone -> not_applicable, exit 0, no runtime contact.
+    let unmarked = fixture.root().join("unmarked-clone");
+    fs::create_dir_all(unmarked.join(".git")).expect("unmarked .git");
+    fs::write(
+        unmarked.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n",
+    )
+    .expect("unmarked git config");
+    fs::write(unmarked.join("effigy.toml"), MANIFEST).expect("unmarked manifest");
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "--repo"])
+        .arg(&unmarked)
+        .args(["container", "retire", "--worktree", "--yes"])
+        .env("NO_COLOR", "1")
+        .env("HOME", &fixture.home)
+        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+        .env("EFFIGY_COMPOSE_BACKEND", "docker")
+        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+        .env("PATH", &fixture.path)
+        .output_owned()
+        .expect("run retire --worktree in unmarked clone");
+    let (ok, body) = report(&output);
+    assert!(ok, "unmarked clone must exit 0: {body}");
+    assert_eq!(body["outcome"], "not_applicable", "{body}");
+    assert!(fixture.state_lines("calls.log").is_empty());
+
+    // 3. Linked worktree with no Effigy manifest -> not_applicable, exit 0, no runtime contact.
+    let no_manifest = setup_linked_worktree(
+        fixture.root(),
+        "wt-no-manifest",
+        Some("11111111111111111111111111111111"),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "--repo"])
+        .arg(&no_manifest)
+        .args(["container", "retire", "--worktree", "--yes"])
+        .env("NO_COLOR", "1")
+        .env("HOME", &fixture.home)
+        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+        .env("EFFIGY_COMPOSE_BACKEND", "docker")
+        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+        .env("PATH", &fixture.path)
+        .output_owned()
+        .expect("run retire --worktree without manifest");
+    let (ok, body) = report(&output);
+    assert!(ok, "missing manifest must exit 0: {body}");
+    assert_eq!(body["outcome"], "not_applicable", "{body}");
+    assert!(fixture.state_lines("calls.log").is_empty());
+
+    // 4. Linked worktree with `share_runtime_identity = true` -> not_applicable, exit 0, no runtime contact.
+    let shared_wt = setup_linked_worktree(
+        fixture.root(),
+        "wt-shared-id",
+        Some("22222222222222222222222222222222"),
+    );
+    fs::write(
+        shared_wt.join("effigy.toml"),
+        "[containers.web]\nprimary_service = \"app\"\nshare_runtime_identity = true\n",
+    )
+    .expect("shared-id manifest");
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "--repo"])
+        .arg(&shared_wt)
+        .args(["container", "retire", "--worktree", "--yes"])
+        .env("NO_COLOR", "1")
+        .env("HOME", &fixture.home)
+        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+        .env("EFFIGY_COMPOSE_BACKEND", "docker")
+        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+        .env("PATH", &fixture.path)
+        .output_owned()
+        .expect("run retire --worktree with share_runtime_identity");
+    let (ok, body) = report(&output);
+    assert!(ok, "share_runtime_identity must exit 0: {body}");
+    assert_eq!(body["outcome"], "not_applicable", "{body}");
+    assert!(fixture.state_lines("calls.log").is_empty());
+    assert_eq!(fixture.state_lines("volumes").len(), 1);
+
+    // 5. Linked worktree with no scope token yet -> nothing_to_retire, exit 0, no runtime contact.
+    let no_token_wt = setup_linked_worktree(fixture.root(), "wt-no-token", None);
+    fs::write(no_token_wt.join("effigy.toml"), MANIFEST).expect("manifest");
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "--repo"])
+        .arg(&no_token_wt)
+        .args(["container", "retire", "--worktree", "--yes"])
+        .env("NO_COLOR", "1")
+        .env("HOME", &fixture.home)
+        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+        .env("EFFIGY_COMPOSE_BACKEND", "docker")
+        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+        .env("PATH", &fixture.path)
+        .output_owned()
+        .expect("run retire --worktree without token");
+    let (ok, body) = report(&output);
+    assert!(ok, "worktree without token must exit 0: {body}");
+    assert_eq!(body["outcome"], "nothing_to_retire", "{body}");
+    assert!(fixture.state_lines("calls.log").is_empty());
+
+    // 6. Unreadable / invalid worktree scope -> incomplete, exit non-zero, no runtime contact.
+    let broken_wt = fixture.root().join("wt-broken");
+    fs::create_dir_all(&broken_wt).expect("broken wt");
+    fs::write(
+        broken_wt.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            fixture.root().join("missing-gitdir").display()
+        ),
+    )
+    .expect("broken gitdir");
+    fs::write(broken_wt.join("effigy.toml"), MANIFEST).expect("manifest");
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "--repo"])
+        .arg(&broken_wt)
+        .args(["container", "retire", "--worktree", "--yes"])
+        .env("NO_COLOR", "1")
+        .env("HOME", &fixture.home)
+        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+        .env("EFFIGY_COMPOSE_BACKEND", "docker")
+        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+        .env("PATH", &fixture.path)
+        .output_owned()
+        .expect("run retire --worktree with broken scope");
+    let (ok, body) = report(&output);
+    assert!(!ok, "unreadable scope must exit non-zero: {body}");
+    assert_eq!(body["outcome"], "incomplete", "{body}");
+    assert!(fixture.state_lines("calls.log").is_empty());
+}
+
+#[test]
+fn retire_worktree_removes_current_and_older_token_stacks_and_databases_but_leaves_primary() {
+    let fixture = Fixture::new("effigy-retire-worktree-reused-path-");
+    let old_token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let new_token = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let wt = setup_linked_worktree(fixture.root(), "wt-reused", Some(new_token));
+    fs::write(wt.join("effigy.toml"), MANIFEST).expect("manifest");
+    let wt_path = wt
+        .canonicalize()
+        .expect("canonical wt")
+        .display()
+        .to_string();
+    let primary_path = fixture.checkout();
+
+    // Current worktree stack + database.
+    append(
+        &fixture.state.join("containers"),
+        &format!("new-web-1|app-wt-bbbbbbbbbbbb|{wt_path}||{new_token}"),
+    );
+    append(
+        &fixture.state.join("volumes"),
+        &format!("app-wt-bbbbbbbbbbbb-db-data|app-wt-bbbbbbbbbbbb|{wt_path}||{new_token}|true"),
+    );
+    // Older token stack + database at the exact same worktree path.
+    append(
+        &fixture.state.join("containers"),
+        &format!("old-web-1|app-wt-aaaaaaaaaaaa|{wt_path}||{old_token}"),
+    );
+    append(
+        &fixture.state.join("volumes"),
+        &format!("app-wt-aaaaaaaaaaaa-db-data|app-wt-aaaaaaaaaaaa|{wt_path}||{old_token}|true"),
+    );
+    // This old worktree stack once used a primary project that now has no
+    // labelled resources of its own. Its Compose-only database must stay.
+    append(
+        &fixture.state.join("containers"),
+        &format!("shared-web-1|app-shared-primary|{wt_path}||{old_token}"),
+    );
+    fixture.project_volume("app-shared-primary-mysql-data", "app-shared-primary");
+    fixture.project_volume("app-wt-bbbbbbbbbbbb-mysql-data", "app-wt-bbbbbbbbbbbb");
+    // Primary checkout stack + database (must never be touched).
+    append(
+        &fixture.state.join("containers"),
+        &format!("primary-web-1|app-primary|{primary_path}||"),
+    );
+    append(
+        &fixture.state.join("volumes"),
+        &format!("app-primary-db-data|app-primary|{primary_path}|||true"),
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "--repo"])
+        .arg(&wt)
+        .args(["container", "retire", "--worktree", "--yes"])
+        .env("NO_COLOR", "1")
+        .env("HOME", &fixture.home)
+        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+        .env("EFFIGY_COMPOSE_BACKEND", "docker")
+        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+        .env("PATH", &fixture.path)
+        .output_owned()
+        .expect("run retire --worktree");
+    let (ok, body) = report(&output);
+    assert!(ok, "{body}");
+    assert_eq!(body["outcome"], "retired", "{body}");
+    let removed = names(&body["removed"]);
+    assert!(removed.contains(&"new-web-1".to_owned()), "{removed:?}");
+    assert!(removed.contains(&"old-web-1".to_owned()), "{removed:?}");
+    assert!(
+        removed.contains(&"app-wt-bbbbbbbbbbbb-db-data".to_owned()),
+        "{removed:?}"
+    );
+    assert!(
+        removed.contains(&"app-wt-bbbbbbbbbbbb-mysql-data".to_owned()),
+        "{removed:?}"
+    );
+    assert!(
+        removed.contains(&"app-wt-aaaaaaaaaaaa-db-data".to_owned()),
+        "{removed:?}"
+    );
+    assert!(
+        !removed.contains(&"primary-web-1".to_owned()),
+        "{removed:?}"
+    );
+    assert!(
+        !removed.contains(&"app-primary-db-data".to_owned()),
+        "{removed:?}"
+    );
+    assert_eq!(
+        fixture.state_lines("containers"),
+        vec![format!("primary-web-1|app-primary|{primary_path}||")]
+    );
+    assert_eq!(
+        fixture.state_lines("volumes"),
+        vec![
+            "app-shared-primary-mysql-data|app-shared-primary|||".to_owned(),
+            format!("app-primary-db-data|app-primary|{primary_path}|||true"),
+        ]
+    );
+}
+
+#[test]
+fn retire_worktree_retires_marked_ephemeral_clone_and_leaves_primary() {
+    let fixture = Fixture::new("effigy-retire-worktree-ephemeral-clone-");
+    let clone_token = "cccccccccccccccccccccccccccccccc";
+    let clone = fixture.root().join("ephemeral-clone");
+    fs::create_dir_all(clone.join(".git")).expect("clone .git");
+    fs::write(
+        clone.join(".git/config"),
+        "[core]\n\trepositoryformatversion = 0\n[effigy]\n\truntimeScope = ephemeral\n",
+    )
+    .expect("ephemeral git config");
+    fs::write(clone.join(".git/effigy-runtime-scope"), clone_token).expect("clone scope token");
+    fs::write(clone.join("effigy.toml"), MANIFEST).expect("clone manifest");
+    let clone_path = clone
+        .canonicalize()
+        .expect("canonical clone")
+        .display()
+        .to_string();
+    let primary_path = fixture.checkout();
+
+    append(
+        &fixture.state.join("containers"),
+        &format!("clone-web-1|app-ec-cccccccccccc|{clone_path}||{clone_token}"),
+    );
+    append(
+        &fixture.state.join("volumes"),
+        &format!(
+            "app-ec-cccccccccccc-db-data|app-ec-cccccccccccc|{clone_path}||{clone_token}|true"
+        ),
+    );
+    append(
+        &fixture.state.join("volumes"),
+        &format!("app-primary-db-data|app-primary|{primary_path}|||true"),
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["--json", "--repo"])
+        .arg(&clone)
+        .args(["container", "retire", "--worktree", "--yes"])
+        .env("NO_COLOR", "1")
+        .env("HOME", &fixture.home)
+        .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+        .env("EFFIGY_COMPOSE_BACKEND", "docker")
+        .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+        .env("PATH", &fixture.path)
+        .output_owned()
+        .expect("run retire --worktree in marked ephemeral clone");
+    let (ok, body) = report(&output);
+    assert!(ok, "{body}");
+    assert_eq!(body["outcome"], "retired", "{body}");
+    let removed = names(&body["removed"]);
+    assert!(removed.contains(&"clone-web-1".to_owned()), "{removed:?}");
+    assert!(
+        removed.contains(&"app-ec-cccccccccccc-db-data".to_owned()),
+        "{removed:?}"
+    );
+    assert_eq!(
+        fixture.state_lines("volumes"),
+        vec![format!(
+            "app-primary-db-data|app-primary|{primary_path}|||true"
+        )]
+    );
+}
+
+#[test]
+fn in_checkout_retire_removes_manifest_rendered_compact_cache_and_keeps_unproduced_compact_volume()
+{
+    let fixture = Fixture::new("effigy-retire-rendered-compact-");
+    let project = "demo-compact-dev";
+    let manifest = r#"
+[containers]
+default = "stack"
+
+[containers.stack]
+project_name = "demo-compact-dev"
+primary_service = "workspace"
+working_dir = "/workspace-root/demo"
+
+[containers.stack.services.workspace]
+catalog = "workspace-rust-bun"
+working_subdir = "demo"
+isolated_dirs = ["node_modules"]
+
+[systems.dev]
+container = "stack"
+working_dir = "/workspace-root/demo"
+user = "dev"
+home = "/home/dev"
+"#;
+    fs::write(fixture.root().join("effigy.toml"), manifest).expect("write manifest");
+
+    let rendered_compact =
+        effigy_containers::with_test_effigy_home(&fixture.home.join(".effigy"), || {
+            let policies = effigy_containers::load_all_container_policies(fixture.root())
+                .expect("load container policies");
+            let policy = policies
+                .iter()
+                .find(|policy| policy.project_name == project)
+                .expect("demo-compact-dev policy");
+            let ownership = effigy_containers::exec::rendered_volume_ownership(policy)
+                .expect("rendered volume ownership");
+            ownership
+                .owned
+                .into_iter()
+                .find(|name| name.starts_with("efv-"))
+                .expect("rendered compact cache volume")
+        });
+    let unproduced_compact = "efv-unproduced-legacy-0000";
+
+    // Seed both compact volumes with only the Compose project label (no Effigy
+    // checkout label), plus no running container so checkout_render_info's real
+    // manifest render path must discover the project and exact compact volume.
+    fixture.project_volume(&rendered_compact, project);
+    fixture.project_volume(unproduced_compact, project);
+
+    let (ok, body) = fixture.retire(&["container", "retire", "--yes"]);
+    assert!(ok, "{body}");
+    let removed = names(&body["removed"]);
+    assert_eq!(removed, vec![rendered_compact.clone()], "{body}");
+    assert_eq!(
+        fixture.state_lines("volumes"),
+        vec![format!("{unproduced_compact}|{project}|||")],
+        "unproduced compact volume must stay untouched"
+    );
+}
+
+#[test]
+fn retire_help_lists_worktree_flag() {
+    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["container", "retire", "--help"])
+        .env("NO_COLOR", "1")
+        .output_owned()
+        .expect("run retire --help");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("--worktree"), "{stdout}");
+}
+
+#[test]
+fn endpoint_listing_failure_is_never_treated_as_empty() {
+    for (marker, expect_incomplete_inventory) in [("fail-ps", true), ("fail-volume-ls", false)] {
+        let fixture = Fixture::new(&format!("effigy-retire-endpoint-{marker}-"));
+        fs::write(fixture.state.join(marker), "1").expect("failure marker");
+        let wt = setup_linked_worktree(
+            fixture.root(),
+            "wt-endpoint-fail",
+            Some("99999999999999999999999999999999"),
+        );
+        fs::write(wt.join("effigy.toml"), MANIFEST).expect("manifest");
+
+        let run_case = |repo: &Path, args: &[&str]| {
+            let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
+                .args(["--json", "--repo"])
+                .arg(repo)
+                .args(args)
+                .env("NO_COLOR", "1")
+                .env("HOME", &fixture.home)
+                .env("EFFIGY_TEST_CONTAINERS_HOME", fixture.home.join(".effigy"))
+                .env("EFFIGY_COMPOSE_BACKEND", "docker")
+                .env("DOCKER_HOST", "tcp://127.0.0.1:2375")
+                .env("EFFIGY_TEST_RUNTIME_STATE", &fixture.state)
+                .env("PATH", &fixture.path)
+                .output_owned()
+                .expect("run retire with failing endpoint");
+            report(&output)
+        };
+
+        let (ok, report_retire) = run_case(fixture.root(), &["container", "retire", "--yes"]);
+        assert!(
+            !ok,
+            "{marker}: retire must fail when an endpoint fails to list: {report_retire}"
+        );
+        assert_ne!(report_retire["ok"], true, "{marker}: {report_retire}");
+        assert_ne!(
+            report_retire["idempotent"], true,
+            "{marker}: {report_retire}"
+        );
+        if expect_incomplete_inventory {
+            assert!(
+                report_retire
+                    .to_string()
+                    .contains("runtime inventory is incomplete"),
+                "{marker}: {report_retire}"
+            );
+        }
+
+        let (ok, report_dead) =
+            run_case(fixture.root(), &["container", "retire", "--dead", "--yes"]);
+        assert!(
+            !ok,
+            "{marker}: retire --dead must fail when an endpoint fails to list: {report_dead}"
+        );
+        assert_ne!(report_dead["ok"], true, "{marker}: {report_dead}");
+        assert_ne!(report_dead["idempotent"], true, "{marker}: {report_dead}");
+        if expect_incomplete_inventory {
+            assert!(
+                report_dead
+                    .to_string()
+                    .contains("runtime inventory is incomplete"),
+                "{marker}: {report_dead}"
+            );
+        }
+
+        let (ok, body_worktree) = run_case(&wt, &["container", "retire", "--worktree", "--yes"]);
+        assert!(
+            !ok,
+            "{marker}: retire --worktree must fail non-zero: {body_worktree}"
+        );
+        assert_eq!(body_worktree["ok"], false, "{marker}: {body_worktree}");
+        assert_eq!(
+            body_worktree["outcome"], "incomplete",
+            "{marker}: {body_worktree}"
+        );
+        if expect_incomplete_inventory {
+            assert!(
+                body_worktree["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("runtime inventory is incomplete")),
+                "{marker}: {body_worktree}"
+            );
+        }
+    }
 }

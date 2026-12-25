@@ -93,6 +93,13 @@ impl EffectiveContainerPolicy {
             .as_ref()
             .is_some_and(|render| render.shared_named_volumes.contains(name))
     }
+
+    /// Host-shared named volumes declared by this render.
+    pub fn host_shared_volumes(&self) -> impl Iterator<Item = &str> {
+        self.render
+            .iter()
+            .flat_map(|render| render.shared_named_volumes.iter().map(String::as_str))
+    }
 }
 
 /// Coalescing window, in milliseconds, applied when `debounce_ms` is omitted.

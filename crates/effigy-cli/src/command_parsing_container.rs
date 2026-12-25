@@ -441,6 +441,7 @@ where
     let mut common = CommonArgs::default();
     let mut yes = false;
     let mut dead = false;
+    let mut worktree = false;
     let mut keep_data = false;
     let mut scope: Option<String> = None;
 
@@ -448,6 +449,7 @@ where
         match arg.as_str() {
             "--yes" => yes = true,
             "--dead" => dead = true,
+            "--worktree" => worktree = true,
             "--keep-data" => keep_data = true,
             "--scope" => {
                 scope = Some(next_required_value(
@@ -473,11 +475,24 @@ where
         ));
     }
 
+    if dead && worktree {
+        return Err(CliParseError::InvalidArguments(
+            "`effigy container retire --worktree` retires the current scoped worktree; it cannot be combined with `--dead`".to_owned(),
+        ));
+    }
+
+    if worktree && scope.is_some() {
+        return Err(CliParseError::InvalidArguments(
+            "`effigy container retire --worktree` resolves the worktree's own scope; it cannot be combined with `--scope`".to_owned(),
+        ));
+    }
+
     Ok(Command::Container(ContainerArgs {
         subcommand: ContainerSubcommand::Retire {
             name,
             scope,
             dead,
+            worktree,
             keep_data,
             yes,
         },

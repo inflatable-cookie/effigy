@@ -36,6 +36,7 @@ use report::{
 use transfer::{resolve_managed_volume, validate_transfer_path};
 pub use volume_io::volume_identities;
 use volume_io::{hydrate_managed_volumes, run_volume_transfer};
+pub use volumes::{checkout_state, CheckoutState};
 use volumes::{
     collect_global_volume_entries, collect_repo_volume_entries, discovery_failure, endpoint_failed,
     verify_repo_prune_volume,

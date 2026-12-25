@@ -16,14 +16,17 @@ use crate::runner::gateway_client::{
 };
 use effigy_catalog::volumes::{parse_listed_resource_names, DockerCommand};
 use effigy_containers::{
-    retire_report, FailedResource, GatewayRelease, KeptResource, OwnedResource, ResourceKind,
-    RetireOutcome,
+    retire_report, worktree_retire_report, FailedResource, GatewayRelease, KeptResource,
+    OwnedResource, ResourceKind, RetireOutcome, WorktreeRetireOutcome,
 };
 
 use super::barge_lifecycle;
 use super::data::maybe_confirm_destructive_container_action;
 use super::profile_inventory::{list_containers, list_networks, list_volumes};
-use super::support::{remove_named_batch, run_runtime_volume_capture, stop_and_remove_containers};
+use super::support::{
+    remove_named_batch, run_runtime_volume_capture, stop_and_remove_containers_with_volumes,
+    AnonymousVolumes,
+};
 use super::{render_container_report, RunnerError};
 use crate::runner::command_context::resolve_active_command_context;
 
@@ -35,6 +38,21 @@ const UNLABELLED_KEPT: &str =
     "not labelled as this checkout's; `effigy container down` then `up` relabels it";
 const DATA_KEPT: &str = "named data volume (`com.effigy.persist=true`), kept by `--keep-data`";
 const REQUESTED_KEPT: &str = "kept by `--keep-data`";
+pub(super) const UNPROVEN_COMPACT_KEPT: &str =
+    "compact volume carries no Effigy ownership label; ownership is unproven";
+
+/// Rendered project and volume ownership resolved from a checkout's manifest,
+/// without contacting any container runtime.
+#[derive(Debug, Default, Clone)]
+pub(super) struct CheckoutRenderInfo {
+    pub projects: Vec<String>,
+    /// Exact runtime volume names produced by this checkout's own Compose
+    /// render for each project (never host-shared, external, or borrowed).
+    pub rendered_owned_volumes: BTreeMap<String, BTreeSet<String>>,
+    /// Host-shared, external, and borrowed volume names this checkout must
+    /// never claim.
+    pub excluded_volumes: BTreeSet<String>,
+}
 
 pub(super) fn run_container_retire(
     repo_override: Option<PathBuf>,
@@ -52,8 +70,8 @@ pub(super) fn run_container_retire(
     let checkout = retire_checkout(repo_override)?;
     let checkout_label = checkout.display().to_string();
     let inventory = Inventory::read(&checkout)?;
-    let declared = checkout_projects(&checkout);
-    let owned = inventory.owned_by(&checkout_label, scope, &declared);
+    let render_info = checkout_render_info(&checkout);
+    let owned = inventory.owned_by(&checkout_label, scope, &render_info, false);
     let mut kept = inventory.unlabelled_kept(&owned.projects);
     if owned.resources.is_empty() && kept.is_empty() {
         if scope.is_none() {
@@ -74,7 +92,12 @@ pub(super) fn run_container_retire(
         )?;
     }
     crate::runner::fs_relay::stop_checkout_stack_relays(&checkout, &owned.projects, None);
-    let mut outcome = retire_owned(&checkout, &owned.resources, keep_data)?;
+    let anonymous = if keep_data {
+        AnonymousVolumes::Keep
+    } else {
+        AnonymousVolumes::Remove
+    };
+    let mut outcome = retire_owned(&checkout, &owned.resources, keep_data, anonymous)?;
     return_retired_leases(&inventory, &outcome);
     if outcome.failed.is_empty() {
         let projects = if let Some(scope) = scope {
@@ -95,6 +118,351 @@ pub(super) fn run_container_retire(
     outcome.kept.splice(0..0, kept.drain(..));
     outcome.gateway = release_gateway(&checkout_label)?;
     finish(outcome, Some(&checkout_label), output_json)
+}
+
+/// Retire a runtime-scoped worktree or marked ephemeral clone, for callers
+/// removing a worktree. Never acts on primary checkouts, unmarked clones,
+/// checkouts without an Effigy manifest, or checkouts sharing the primary's
+/// runtime identity. Finishes no-ops without contacting any container runtime.
+pub(super) fn run_container_retire_worktree(
+    repo_override: Option<PathBuf>,
+    name: Option<&str>,
+    keep_data: bool,
+    yes: bool,
+    output_json: bool,
+) -> Result<String, RunnerError> {
+    if name.is_some() {
+        return Err(RunnerError::task_invocation(
+            NAMED_CONTAINER_RETIRE_ERROR.to_owned(),
+        ));
+    }
+
+    let raw_dir = match repo_override {
+        Some(path) => path,
+        None => match crate::runner::command_context::active_invocation_cwd() {
+            Ok(dir) => dir,
+            Err(error) => {
+                return finish_worktree(
+                    None,
+                    RetireOutcome::default(),
+                    WorktreeRetireOutcome::Incomplete,
+                    &error.to_string(),
+                    output_json,
+                );
+            }
+        },
+    };
+    let canonical_dir = match std::fs::canonicalize(&raw_dir) {
+        Ok(path) => path,
+        Err(error) => {
+            let label = raw_dir.display().to_string();
+            return finish_worktree(
+                Some(&label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::Incomplete,
+                &format!("cannot resolve checkout path `{label}`: {error}"),
+                output_json,
+            );
+        }
+    };
+    let checkout = effigy_core::worktree_scope::checkout_root(&canonical_dir);
+    let checkout = std::fs::canonicalize(&checkout).unwrap_or(checkout);
+    let checkout_label = checkout.display().to_string();
+
+    // 1. Resolve runtime scope: unreadable scope fails non-zero; unscoped
+    //    checkouts (primary or unmarked clone) exit 0 with `not_applicable`
+    //    without touching any runtime.
+    match effigy_core::worktree_scope::resolve(&checkout) {
+        Err(error) => {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::Incomplete,
+                &format!("cannot read runtime scope: {error}"),
+                output_json,
+            );
+        }
+        Ok(None) => {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::NotApplicable,
+                "checkout is not a runtime-scoped worktree or marked ephemeral clone",
+                output_json,
+            );
+        }
+        Ok(Some(_)) => {}
+    }
+
+    // 2. Check manifest presence and `share_runtime_identity = true`.
+    let manifest_path = effigy_core::repo_markers::task_manifest_path(&checkout);
+    match manifest_path.metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::Incomplete,
+                "Effigy manifest path is not a regular file",
+                output_json,
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::NotApplicable,
+                "checkout has no Effigy manifest",
+                output_json,
+            );
+        }
+        Err(error) => {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::Incomplete,
+                &format!("cannot inspect Effigy manifest: {error}"),
+                output_json,
+            );
+        }
+    }
+    let manifest = match effigy_manifest::load_task_manifest(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::Incomplete,
+                &format!("cannot read Effigy manifest: {error}"),
+                output_json,
+            );
+        }
+    };
+    let shares_primary_identity = manifest.containers.as_ref().is_some_and(|containers| {
+        containers
+            .environments
+            .values()
+            .any(|env| env.share_runtime_identity)
+    });
+    if shares_primary_identity {
+        return finish_worktree(
+            Some(&checkout_label),
+            RetireOutcome::default(),
+            WorktreeRetireOutcome::NotApplicable,
+            "checkout shares the primary runtime identity (`share_runtime_identity = true`)",
+            output_json,
+        );
+    }
+
+    // 3. Read this worktree's own scope token. A worktree with no token of its
+    //    own returns `nothing_to_retire` without contacting a runtime.
+    match effigy_core::worktree_scope::load_scoped(&checkout) {
+        Err(error) => {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::Incomplete,
+                &format!("cannot read runtime scope token: {error}"),
+                output_json,
+            );
+        }
+        Ok(None) => {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::NothingToRetire,
+                "worktree has no runtime scope token; nothing to retire",
+                output_json,
+            );
+        }
+        Ok(Some(_)) => {}
+    }
+
+    // 4. Retire resources labelled for this worktree's exact path (both its
+    //    current token and any older token from a previous worktree at the same
+    //    path), plus rendered compact/project volumes of its own projects.
+    let inventory = match Inventory::read(&checkout) {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::Incomplete,
+                &error.to_string(),
+                output_json,
+            );
+        }
+    };
+    let render_info = checkout_render_info(&checkout);
+    let owned = inventory.owned_by(&checkout_label, None, &render_info, true);
+    let mut kept = inventory.unlabelled_kept(&owned.projects);
+
+    if owned.resources.is_empty() && kept.is_empty() {
+        if let Err(error) = cleanup_retired_secrets(&checkout, None) {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::Incomplete,
+                &error.to_string(),
+                output_json,
+            );
+        }
+        let gateway = match release_gateway(&checkout_label) {
+            Ok(gateway) => gateway,
+            Err(error) => {
+                return finish_worktree(
+                    Some(&checkout_label),
+                    RetireOutcome::default(),
+                    WorktreeRetireOutcome::Incomplete,
+                    &error.to_string(),
+                    output_json,
+                );
+            }
+        };
+        let outcome = RetireOutcome {
+            gateway,
+            ..RetireOutcome::default()
+        };
+        return if outcome.gateway.routes.is_empty() {
+            finish_worktree(
+                Some(&checkout_label),
+                outcome,
+                WorktreeRetireOutcome::NothingToRetire,
+                "no owned runtime resources or gateway routes found for this worktree",
+                output_json,
+            )
+        } else {
+            finish_worktree(
+                Some(&checkout_label),
+                outcome,
+                WorktreeRetireOutcome::Retired,
+                "released worktree gateway routes",
+                output_json,
+            )
+        };
+    }
+
+    if !owned.resources.is_empty() {
+        if let Err(error) = maybe_confirm_destructive_container_action(
+            "effigy container retire --worktree",
+            "Remove every container, volume and network labelled for this worktree, then release its gateway routes.",
+            output_json,
+            yes,
+        ) {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::Incomplete,
+                &error.to_string(),
+                output_json,
+            );
+        }
+    }
+
+    crate::runner::fs_relay::stop_checkout_stack_relays(&checkout, &owned.projects, None);
+    let anonymous = if keep_data {
+        AnonymousVolumes::Keep
+    } else {
+        AnonymousVolumes::Remove
+    };
+    let mut outcome = match retire_owned(&checkout, &owned.resources, keep_data, anonymous) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return finish_worktree(
+                Some(&checkout_label),
+                RetireOutcome::default(),
+                WorktreeRetireOutcome::Incomplete,
+                &error.to_string(),
+                output_json,
+            );
+        }
+    };
+    return_retired_leases(&inventory, &outcome);
+    if outcome.failed.is_empty() {
+        if let Err(error) = cleanup_retired_secrets(&checkout, Some(&owned.projects)) {
+            return finish_worktree(
+                Some(&checkout_label),
+                outcome,
+                WorktreeRetireOutcome::Incomplete,
+                &error.to_string(),
+                output_json,
+            );
+        }
+    }
+    outcome.kept.splice(0..0, kept.drain(..));
+    match release_gateway(&checkout_label) {
+        Ok(gateway) => outcome.gateway = gateway,
+        Err(error) => {
+            return finish_worktree(
+                Some(&checkout_label),
+                outcome,
+                WorktreeRetireOutcome::Incomplete,
+                &error.to_string(),
+                output_json,
+            );
+        }
+    }
+
+    if !outcome.ok() {
+        let reason = outcome
+            .failed
+            .iter()
+            .map(|failure| failure.error.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        finish_worktree(
+            Some(&checkout_label),
+            outcome,
+            WorktreeRetireOutcome::Incomplete,
+            &reason,
+            output_json,
+        )
+    } else if outcome.removed.is_empty() && outcome.gateway.routes.is_empty() {
+        finish_worktree(
+            Some(&checkout_label),
+            outcome,
+            WorktreeRetireOutcome::NothingToRetire,
+            "no owned runtime resources were removed",
+            output_json,
+        )
+    } else {
+        finish_worktree(
+            Some(&checkout_label),
+            outcome,
+            WorktreeRetireOutcome::Retired,
+            "retired worktree runtime resources",
+            output_json,
+        )
+    }
+}
+
+fn finish_worktree(
+    checkout: Option<&str>,
+    outcome: RetireOutcome,
+    worktree_outcome: WorktreeRetireOutcome,
+    reason: &str,
+    output_json: bool,
+) -> Result<String, RunnerError> {
+    let report = worktree_retire_report(checkout, &outcome, worktree_outcome, reason);
+    if worktree_outcome.is_ok() {
+        Ok(render_container_report(report, output_json))
+    } else if output_json {
+        let human = outcome.failed.iter().fold(
+            effigy_ui::HumanError::new("worktree container retirement did not complete")
+                .evidence(reason),
+            |human, failure| human.evidence(&failure.error),
+        );
+        Err(RunnerError::structured_json(
+            report.json,
+            false,
+            human,
+            None,
+        ))
+    } else {
+        Err(RunnerError::task_invocation(render_container_report(
+            report, false,
+        )))
+    }
 }
 
 fn cleanup_retired_secrets(
@@ -179,6 +547,21 @@ pub(super) struct Labelled {
     pub resource: OwnedResource,
 }
 
+impl Labelled {
+    fn scope_token(&self) -> Option<&str> {
+        self.scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+    }
+}
+
+#[derive(Debug)]
+struct VolumeLabels {
+    compose_project: Option<String>,
+    explicitly_disposable: bool,
+}
+
 /// Everything the queried backends carry, read once.
 #[derive(Debug, Default)]
 pub(super) struct Inventory {
@@ -190,6 +573,7 @@ pub(super) struct Inventory {
     /// they name. `nerdctl compose` leaves a named volume with nothing else, so
     /// the project plus the `<project>-<volume>` name is its ownership proof.
     pub by_project: Vec<(String, OwnedResource)>,
+    volume_labels: BTreeMap<OwnedResource, VolumeLabels>,
 }
 
 /// The resources this checkout owns, and every project name they name.
@@ -204,10 +588,11 @@ impl Inventory {
     /// labels, networks by the project label of the objects that name them.
     pub(super) fn read(cwd: &Path) -> Result<Self, RunnerError> {
         let cwd = observation_cwd(cwd);
-        let profiles = query_profiles();
+        let profiles = query_profiles()?;
         let mut labelled = Vec::new();
         let mut unlabelled = Vec::new();
         let mut by_project = Vec::new();
+        let mut volume_labels = BTreeMap::new();
         let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for profile in &profiles {
             for row in list_containers(&cwd, profile)? {
@@ -217,7 +602,7 @@ impl Inventory {
                             owners
                                 .entry(project.clone())
                                 .or_default()
-                                .insert(checkout.clone());
+                                .insert(trim_path(&checkout));
                         }
                         labelled.push(Labelled {
                             checkout,
@@ -235,24 +620,32 @@ impl Inventory {
                 }
             }
             for row in list_volumes(&cwd, profile)? {
+                let resource = row.resource(profile);
+                volume_labels.insert(
+                    resource.clone(),
+                    VolumeLabels {
+                        compose_project: row.compose_project.clone(),
+                        explicitly_disposable: row.explicitly_disposable,
+                    },
+                );
                 match row.owner_path() {
                     Some(checkout) => {
                         if let Some(project) = &row.project {
                             owners
                                 .entry(project.clone())
                                 .or_default()
-                                .insert(checkout.clone());
+                                .insert(trim_path(&checkout));
                         }
                         labelled.push(Labelled {
                             checkout,
                             scope: row.scope.clone(),
                             project: row.project.clone(),
-                            resource: row.resource(profile),
+                            resource,
                         });
                     }
                     None => {
                         if let Some(project) = row.project.clone() {
-                            by_project.push((project, row.resource(profile)));
+                            by_project.push((project, resource));
                         }
                     }
                 }
@@ -288,24 +681,66 @@ impl Inventory {
             labelled,
             unlabelled,
             by_project,
+            volume_labels,
         })
+    }
+
+    /// Projects whose labelled resources belong to two or more distinct
+    /// checkouts. Neither checkout may claim shared-project volumes.
+    pub(super) fn shared_projects(&self) -> BTreeSet<String> {
+        let mut owners: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for entry in &self.labelled {
+            let Some(project) = entry.project.as_deref() else {
+                continue;
+            };
+            let checkouts = owners.entry(project).or_default();
+            if !checkouts
+                .iter()
+                .any(|existing| same_path(existing, &entry.checkout))
+            {
+                checkouts.push(&entry.checkout);
+            }
+        }
+        owners
+            .into_iter()
+            .filter_map(|(project, checkouts)| (checkouts.len() > 1).then(|| project.to_owned()))
+            .collect()
     }
 
     /// The resources of one checkout path, optionally of one scope.
     ///
-    /// `declared` are the checkout's own Compose project names, resolved from
-    /// its manifest, so a stack whose containers are already gone still gives
-    /// up its project-labelled volumes and networks.
+    /// `render_info` carries the checkout's own Compose project names, its
+    /// rendered checkout-owned volume names (including compact `efv-` caches),
+    /// and its excluded (host-shared, external, borrowed) volume names.
+    /// When `require_scope_token` is true (used by `--worktree`), only
+    /// containers and volumes require a non-empty `com.effigy.scope` token
+    /// (current or older generation at this path). Volumes with only Compose
+    /// labels must name a project scoped to one of those tokens.
     pub(super) fn owned_by(
         &self,
         checkout: &str,
         scope: Option<&str>,
-        declared: &[String],
+        render_info: &CheckoutRenderInfo,
+        require_scope_token: bool,
     ) -> Owned {
         let wanted = checkout;
+        let shared = self.shared_projects();
         let mut owned = Owned::default();
+        let mut scopes = BTreeSet::new();
         for entry in &self.labelled {
             if !same_path(&entry.checkout, wanted) {
+                continue;
+            }
+            if require_scope_token {
+                scopes.extend(entry.scope_token().map(str::to_owned));
+            }
+            if entry.resource.kind == ResourceKind::Volume
+                && (render_info.excluded_volumes.contains(&entry.resource.name)
+                    || entry
+                        .project
+                        .as_deref()
+                        .is_some_and(|project| shared.contains(project)))
+            {
                 continue;
             }
             if let Some(scope) = scope {
@@ -318,32 +753,72 @@ impl Inventory {
                 {
                     continue;
                 }
+            } else if require_scope_token
+                && matches!(
+                    entry.resource.kind,
+                    ResourceKind::Container | ResourceKind::Volume
+                )
+                && entry.scope_token().is_none()
+            {
+                continue;
             }
             if let Some(project) = &entry.project {
                 owned.projects.insert(project.clone());
             }
             owned.resources.push(entry.resource.clone());
         }
-        owned.projects.extend(declared.iter().cloned());
-        self.claim_named_volumes(&mut owned);
+        owned.projects.extend(
+            render_info
+                .projects
+                .iter()
+                .filter(|project| !shared.contains(project.as_str()))
+                .cloned(),
+        );
+        self.claim_named_volumes(
+            &mut owned,
+            render_info,
+            &shared,
+            require_scope_token.then_some(&scopes),
+        );
         owned.resources = effigy_containers::unique_resources(owned.resources);
         owned
     }
 
-    /// Volumes whose only label is their Compose project, claimed by the name
-    /// Compose gave them.
-    fn claim_named_volumes(&self, owned: &mut Owned) {
+    /// Volumes whose only label is their Compose project, claimed either by
+    /// the `<project>-<volume>` / `<project>_<volume>` name Compose gave them
+    /// or by an exact match against this checkout's own rendered volume names
+    /// (which covers compact `efv-<hash>` caches). Host-shared, external,
+    /// borrowed, and shared-project volumes are never claimed.
+    fn claim_named_volumes(
+        &self,
+        owned: &mut Owned,
+        render_info: &CheckoutRenderInfo,
+        shared_projects: &BTreeSet<String>,
+        scopes: Option<&BTreeSet<String>>,
+    ) {
         let projects = owned.projects.iter().cloned().collect::<Vec<_>>();
         for (project, resource) in &self.by_project {
-            if !owned.projects.contains(project)
-                || !effigy_containers::named_volume_belongs_to(&resource.name, project)
+            if shared_projects.contains(project)
+                || !owned.projects.contains(project)
+                || render_info.excluded_volumes.contains(&resource.name)
+                || scopes.is_some_and(|scopes| {
+                    !self.volume_labels.get(resource).is_some_and(|labels| {
+                        labels.compose_project.as_deref() == Some(project)
+                            && project_has_scope(project, scopes)
+                    })
+                })
             {
                 continue;
             }
-            if owns_longest_project(&resource.name, &projects) != Some(project.as_str()) {
-                continue;
+            let by_name = effigy_containers::named_volume_belongs_to(&resource.name, project)
+                && owns_longest_project(&resource.name, &projects) == Some(project.as_str());
+            let by_render = render_info
+                .rendered_owned_volumes
+                .get(project)
+                .is_some_and(|names| names.contains(&resource.name));
+            if by_name || by_render {
+                owned.resources.push(resource.clone());
             }
-            owned.resources.push(resource.clone());
         }
     }
 
@@ -399,9 +874,21 @@ impl Inventory {
             group.resources.push(entry.resource.clone());
             if let Some(project) = &entry.project {
                 group.projects.insert(project.clone());
+                group
+                    .resource_projects
+                    .insert(entry.resource.clone(), project.clone());
+            }
+            if let Some(scope) = entry.scope_token() {
+                group.scopes.insert(scope.to_owned());
+                group
+                    .resource_scopes
+                    .insert(entry.resource.clone(), scope.to_owned());
             }
         }
-        // A project-labelled volume joins the one group that names its project.
+        // A project-labelled volume joins the one group that names its project
+        // only by `<project>-<volume>` / `<project>_<volume>`. An unlabelled
+        // compact (`efv-`) volume of a missing checkout has unproven ownership:
+        // it is reported as kept, never claimed or removed.
         for (project, resource) in &self.by_project {
             let naming = groups
                 .values()
@@ -411,18 +898,43 @@ impl Inventory {
             let [owner] = naming.as_slice() else {
                 continue;
             };
-            if !effigy_containers::named_volume_belongs_to(&resource.name, project) {
+            let Some(group) = groups.get_mut(owner) else {
                 continue;
-            }
-            if let Some(group) = groups.get_mut(owner) {
+            };
+            if effigy_containers::named_volume_belongs_to(&resource.name, project) {
+                group
+                    .resource_projects
+                    .insert(resource.clone(), project.clone());
                 group.resources.push(resource.clone());
+            } else if resource.name.starts_with("efv-") {
+                group.unproven_compact_volumes.push(resource.clone());
             }
         }
         for group in groups.values_mut() {
             group.resources = effigy_containers::unique_resources(group.resources.clone());
+            group.unproven_compact_volumes =
+                effigy_containers::unique_resources(group.unproven_compact_volumes.clone());
         }
         groups.into_values().collect()
     }
+}
+
+/// A scoped project ends in the tag and token prefix emitted by the renderer.
+fn project_has_scope(project: &str, scopes: &BTreeSet<String>) -> bool {
+    let Some((base, prefix)) = project.rsplit_once('-') else {
+        return false;
+    };
+    let Some((_, tag)) = base.rsplit_once('-') else {
+        return false;
+    };
+    effigy_core::worktree_scope::PROJECT_TAGS.contains(&tag)
+        && prefix.len() == 12
+        && prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && scopes.iter().any(|token| {
+            token
+                .get(..12)
+                .is_some_and(|token_prefix| token_prefix.eq_ignore_ascii_case(prefix))
+        })
 }
 
 /// One checkout path's labelled resources.
@@ -431,16 +943,29 @@ pub(super) struct Group {
     pub checkout: String,
     pub projects: BTreeSet<String>,
     pub resources: Vec<OwnedResource>,
+    /// Non-empty `com.effigy.scope` tokens seen on this group's labelled
+    /// resources. Empty for a primary checkout or unmarked clone.
+    pub scopes: BTreeSet<String>,
+    /// The `com.effigy.scope` token carried by each labelled resource, if any.
+    pub resource_scopes: BTreeMap<OwnedResource, String>,
+    /// The project name associated with each resource, if known.
+    pub resource_projects: BTreeMap<OwnedResource, String>,
+    /// Unlabelled compact (`efv-`) volumes carrying this group's exclusive
+    /// Compose project label; reported as kept and unproven in `--dead`.
+    pub unproven_compact_volumes: Vec<OwnedResource>,
 }
 
 /// Profiles to query: every profile the runtime reports a container for, plus
 /// the configured endpoint. A stopped profile publishes nothing and cannot be
 /// read without starting its VM, so it is named in a warning and left out
-/// instead of failing the retirement (effigy#376).
-pub(super) fn query_profiles() -> Vec<String> {
+/// instead of failing the retirement (effigy#376). Any other endpoint listing
+/// failure is an error: a failing endpoint is never treated as empty.
+pub(super) fn query_profiles() -> Result<Vec<String>, RunnerError> {
     let inventory = effigy_containers::exec::discover_compose_containers_all_states();
     if let Some(summary) = inventory.incomplete_failure_summary() {
-        eprintln!("[warn] runtime inventory is incomplete: {summary}");
+        return Err(RunnerError::task_invocation(format!(
+            "runtime inventory is incomplete: {summary}"
+        )));
     }
     let stopped = inventory.stopped_profiles();
     for profile in &stopped {
@@ -448,17 +973,21 @@ pub(super) fn query_profiles() -> Vec<String> {
             "[warn] Colima profile `{profile}` is stopped; anything it holds cannot be seen or retired until it starts"
         );
     }
-    let running_profiles =
-        effigy_containers::exec::running_colima_profiles(Path::new(".")).unwrap_or_default();
-    queried_profiles(
+    let discovered_profiles = inventory.profiles.iter().map(|profile| match profile {
+        effigy_containers::exec::RuntimeInventoryProfile::Docker => {
+            effigy_containers::backend::DOCKER_RUNTIME_ENDPOINT
+        }
+        effigy_containers::exec::RuntimeInventoryProfile::Colima(name) => name.as_str(),
+    });
+    Ok(queried_profiles(
         &effigy_containers::backend::global_endpoint(None),
         inventory
             .rows
             .iter()
             .map(|row| row.profile.as_str())
-            .chain(running_profiles.iter().map(String::as_str)),
+            .chain(discovered_profiles),
         &stopped,
-    )
+    ))
 }
 
 /// [`query_profiles`]' decision, apart from the runtime it reads.
@@ -509,21 +1038,45 @@ fn network_project(name: &str, projects: &[String]) -> Option<String> {
         .cloned()
 }
 
-/// The checkout's own Compose project names, resolved from its manifest. A
+/// The checkout's own Compose project names and rendered volume ownership,
+/// resolved from its manifest without contacting a container runtime. A
 /// manifest that cannot be resolved is a warning: the labels still identify
-/// everything except a Compose network or a project-labelled volume of a stack
-/// whose containers are already gone.
-pub(super) fn checkout_projects(checkout: &Path) -> Vec<String> {
+/// everything except a Compose network or a project-labelled/compact volume of
+/// a stack whose containers are already gone.
+pub(super) fn checkout_render_info(checkout: &Path) -> CheckoutRenderInfo {
     match effigy_containers::load_all_container_policies(checkout) {
-        Ok(policies) => policies
-            .into_iter()
-            .map(|policy| policy.project_name)
-            .collect(),
+        Ok(policies) => {
+            let mut info = CheckoutRenderInfo::default();
+            for policy in policies {
+                let project = policy.project_name.clone();
+                info.projects.push(project.clone());
+                match effigy_containers::exec::rendered_volume_ownership(&policy) {
+                    Ok(ownership) => {
+                        info.rendered_owned_volumes
+                            .entry(project)
+                            .or_default()
+                            .extend(ownership.owned);
+                        info.excluded_volumes.extend(ownership.excluded);
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[warn] cannot resolve rendered volumes for `{}` ({error}); unlabelled compact volumes of this project will not be claimed",
+                            policy.name
+                        );
+                        info.excluded_volumes
+                            .extend(policy.host_shared_volumes().map(str::to_owned));
+                        info.excluded_volumes
+                            .extend(policy.borrowed_volumes.iter().map(|v| v.name.clone()));
+                    }
+                }
+            }
+            info
+        }
         Err(error) => {
             eprintln!(
                 "[warn] cannot resolve this checkout's container projects ({error}); a project-labelled volume or network of a stack with no containers left cannot be retired"
             );
-            Vec::new()
+            CheckoutRenderInfo::default()
         }
     }
 }
@@ -547,6 +1100,36 @@ pub(super) fn retire_owned(
     checkout: &Path,
     owned: &[OwnedResource],
     keep_data: bool,
+    anonymous: AnonymousVolumes,
+) -> Result<RetireOutcome, RunnerError> {
+    retire_resources(
+        checkout,
+        owned,
+        keep_data,
+        RetireAnonymous::Uniform(anonymous),
+    )
+}
+
+enum RetireAnonymous<'a> {
+    Uniform(AnonymousVolumes),
+    ScopedOnly(&'a BTreeMap<OwnedResource, String>),
+}
+
+impl RetireAnonymous<'_> {
+    fn for_container(&self, resource: &OwnedResource) -> AnonymousVolumes {
+        match self {
+            Self::Uniform(anonymous) => *anonymous,
+            Self::ScopedOnly(scopes) if scopes.contains_key(resource) => AnonymousVolumes::Remove,
+            Self::ScopedOnly(_) => AnonymousVolumes::Keep,
+        }
+    }
+}
+
+fn retire_resources(
+    checkout: &Path,
+    owned: &[OwnedResource],
+    keep_data: bool,
+    anonymous: RetireAnonymous<'_>,
 ) -> Result<RetireOutcome, RunnerError> {
     let cwd = observation_cwd(checkout);
     let keeps = |resource: &OwnedResource| keep_data && resource.kind == ResourceKind::Volume;
@@ -555,9 +1138,18 @@ pub(super) fn retire_owned(
         .filter(|resource| !keeps(resource))
         .cloned()
         .collect::<Vec<_>>();
-    let errors = delete_in_phases(&cwd, &attempted);
+    let errors = delete_in_phases(&cwd, &attempted, &anonymous);
     let remaining = still_there(&cwd, &attempted)?;
-    let mut outcome = RetireOutcome::default();
+    let keeps_anonymous = attempted.iter().any(|resource| {
+        resource.kind == ResourceKind::Container
+            && anonymous.for_container(resource) == AnonymousVolumes::Keep
+    });
+    let kept_for_unscoped = keeps_anonymous && matches!(anonymous, RetireAnonymous::ScopedOnly(_));
+    let mut outcome = RetireOutcome {
+        anonymous_volumes_kept: keeps_anonymous && (keep_data || kept_for_unscoped),
+        anonymous_volumes_kept_for_unscoped_containers: kept_for_unscoped,
+        ..RetireOutcome::default()
+    };
     for resource in owned {
         if keeps(resource) {
             outcome.kept.push(KeptResource {
@@ -584,24 +1176,33 @@ pub(super) fn retire_owned(
 }
 
 /// Delete `resources` in dependency order: containers, networks, then volumes.
-/// Each phase issues one batch per profile. Returns the reason of every
-/// resource a batch, or its one-at-a-time retry, could not remove.
-fn delete_in_phases(cwd: &Path, resources: &[OwnedResource]) -> BTreeMap<OwnedResource, String> {
+/// Each phase batches by profile and, for containers, by anonymous-volume
+/// policy. Returns the reason for each resource the backend could not remove.
+fn delete_in_phases(
+    cwd: &Path,
+    resources: &[OwnedResource],
+    anonymous: &RetireAnonymous<'_>,
+) -> BTreeMap<OwnedResource, String> {
     let mut errors = BTreeMap::new();
     for kind in [
         ResourceKind::Container,
         ResourceKind::Network,
         ResourceKind::Volume,
     ] {
-        let mut by_profile: BTreeMap<&str, Vec<&OwnedResource>> = BTreeMap::new();
+        let mut batches: BTreeMap<(&str, AnonymousVolumes), Vec<&OwnedResource>> = BTreeMap::new();
         for resource in resources.iter().filter(|resource| resource.kind == kind) {
-            by_profile
-                .entry(resource.profile.as_str())
+            let policy = if kind == ResourceKind::Container {
+                anonymous.for_container(resource)
+            } else {
+                AnonymousVolumes::Keep
+            };
+            batches
+                .entry((resource.profile.as_str(), policy))
                 .or_default()
                 .push(resource);
         }
-        for (profile, batch) in by_profile {
-            errors.extend(delete_batch(cwd, profile, kind, &batch));
+        for ((profile, policy), batch) in batches {
+            errors.extend(delete_batch(cwd, profile, kind, &batch, policy));
         }
     }
     errors
@@ -613,6 +1214,7 @@ fn delete_batch(
     profile: &str,
     kind: ResourceKind,
     batch: &[&OwnedResource],
+    anonymous: AnonymousVolumes,
 ) -> Vec<(OwnedResource, String)> {
     let names = batch
         .iter()
@@ -620,7 +1222,9 @@ fn delete_batch(
         .collect::<Vec<_>>();
     let failures = match kind {
         // The stop-then-remove order is the container-removal rule (effigy#376).
-        ResourceKind::Container => stop_and_remove_containers(cwd, profile, &names),
+        ResourceKind::Container => {
+            stop_and_remove_containers_with_volumes(cwd, profile, &names, anonymous)
+        }
         ResourceKind::Network => remove_named_batch(cwd, profile, &["network", "rm"], &names),
         ResourceKind::Volume => remove_named_batch(cwd, profile, &["volume", "rm"], &names),
     };
@@ -821,7 +1425,7 @@ mod tests {
         let inventory = Inventory {
             labelled: vec![gone, removed_sibling, standing, legacy],
             unlabelled: vec![("legacy".to_owned(), kept_unlabelled)],
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
 
         assert_eq!(
@@ -853,19 +1457,20 @@ mod tests {
                 labelled("/w/two", "aaaa", "app-two", "web"),
             ],
             unlabelled: Vec::new(),
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
-        let owned = inventory.owned_by("/w/one", None, &[]);
+        let empty = CheckoutRenderInfo::default();
+        let owned = inventory.owned_by("/w/one", None, &empty, false);
         assert_eq!(owned.resources.len(), 2);
         assert_eq!(
             owned.projects,
             BTreeSet::from(["app-one".to_owned(), "app-one-b".to_owned()])
         );
-        let scoped = inventory.owned_by("/w/one/", Some("bbbb"), &[]);
+        let scoped = inventory.owned_by("/w/one/", Some("bbbb"), &empty, false);
         assert_eq!(scoped.resources.len(), 1);
         assert_eq!(scoped.resources[0].name, "jobs");
         assert!(inventory
-            .owned_by("/w/three", None, &[])
+            .owned_by("/w/three", None, &empty, false)
             .resources
             .is_empty());
     }
@@ -874,7 +1479,6 @@ mod tests {
     fn unlabelled_lookalikes_are_reported_not_owned() {
         let inventory = Inventory {
             labelled: vec![labelled("/w/one", "aaaa", "app-one", "web")],
-            by_project: Vec::new(),
             unlabelled: vec![(
                 "app-one".to_owned(),
                 OwnedResource {
@@ -884,8 +1488,9 @@ mod tests {
                     persist: false,
                 },
             )],
+            ..Inventory::default()
         };
-        let owned = inventory.owned_by("/w/one", None, &[]);
+        let owned = inventory.owned_by("/w/one", None, &CheckoutRenderInfo::default(), false);
         assert_eq!(owned.resources.len(), 1);
         let kept = inventory.unlabelled_kept(&owned.projects);
         assert_eq!(kept.len(), 1);
@@ -906,28 +1511,87 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_labelled_only_by_its_compose_project_is_owned_by_its_name() {
+    fn a_volume_labelled_only_by_its_compose_project_is_owned_by_its_name_or_exact_render() {
         // Exactly what `nerdctl compose` leaves behind: the named volume has
-        // its Compose project label and the name `<project>-<volume>`.
+        // its Compose project label and the name `<project>-<volume>`, or a
+        // compact `efv-<hash>` name that this checkout's render produces.
         let inventory = Inventory {
             labelled: vec![labelled("/w/one", "aaaa", "c2raed464", "web-1")],
             unlabelled: Vec::new(),
             by_project: vec![
                 project_volume("c2raed464", "c2raed464-cache-data"),
-                project_volume("c2raed464", "efv-1234"),
+                project_volume("c2raed464", "efv-rendered-cache"),
+                project_volume("c2raed464", "efv-unproduced-legacy"),
                 project_volume("other", "other-cache-data"),
             ],
+            ..Inventory::default()
         };
-        let owned = inventory.owned_by("/w/one", None, &[]);
+        let render_info = CheckoutRenderInfo {
+            projects: vec!["c2raed464".to_owned()],
+            rendered_owned_volumes: BTreeMap::from([(
+                "c2raed464".to_owned(),
+                BTreeSet::from(["efv-rendered-cache".to_owned()]),
+            )]),
+            excluded_volumes: BTreeSet::new(),
+        };
+        let owned = inventory.owned_by("/w/one", None, &render_info, false);
         let volumes = owned
             .resources
             .iter()
             .filter(|resource| resource.kind == ResourceKind::Volume)
             .map(|resource| resource.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(volumes, vec!["c2raed464-cache-data"]);
-        // It is owned, not "kept as unlabelled".
+        assert_eq!(volumes, vec!["c2raed464-cache-data", "efv-rendered-cache"]);
+        // Neither the owned volumes nor the unproduced compact volume are
+        // reported as unlabelled containers.
         assert!(inventory.unlabelled_kept(&owned.projects).is_empty());
+    }
+
+    #[test]
+    fn host_shared_external_borrowed_and_shared_project_volumes_are_never_claimed() {
+        let inventory = Inventory {
+            labelled: vec![
+                labelled("/w/one", "aaaa", "app-one", "web-1"),
+                labelled("/w/one", "aaaa", "shared-proj", "shared-web-1"),
+                labelled("/w/two", "bbbb", "shared-proj", "shared-web-2"),
+            ],
+            unlabelled: Vec::new(),
+            by_project: vec![
+                project_volume("app-one", "efv-host-shared"),
+                project_volume("app-one", "external-vol"),
+                project_volume("app-one", "borrowed-db"),
+                project_volume("app-one", "efv-owned-cache"),
+                project_volume("shared-proj", "shared-proj-cache"),
+                project_volume("shared-proj", "efv-shared-proj-cache"),
+            ],
+            ..Inventory::default()
+        };
+        let render_info = CheckoutRenderInfo {
+            projects: vec!["app-one".to_owned(), "shared-proj".to_owned()],
+            rendered_owned_volumes: BTreeMap::from([
+                (
+                    "app-one".to_owned(),
+                    BTreeSet::from(["efv-owned-cache".to_owned()]),
+                ),
+                (
+                    "shared-proj".to_owned(),
+                    BTreeSet::from(["efv-shared-proj-cache".to_owned()]),
+                ),
+            ]),
+            excluded_volumes: BTreeSet::from([
+                "efv-host-shared".to_owned(),
+                "external-vol".to_owned(),
+                "borrowed-db".to_owned(),
+            ]),
+        };
+        let owned = inventory.owned_by("/w/one", None, &render_info, false);
+        let volumes = owned
+            .resources
+            .iter()
+            .filter(|resource| resource.kind == ResourceKind::Volume)
+            .map(|resource| resource.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(volumes, vec!["efv-owned-cache"]);
     }
 
     #[test]
@@ -936,9 +1600,17 @@ mod tests {
             labelled: Vec::new(),
             unlabelled: Vec::new(),
             by_project: vec![project_volume("c2raed464", "c2raed464-cache-data")],
+            ..Inventory::default()
         };
-        assert!(inventory.owned_by("/w/one", None, &[]).resources.is_empty());
-        let owned = inventory.owned_by("/w/one", None, &["c2raed464".to_owned()]);
+        assert!(inventory
+            .owned_by("/w/one", None, &CheckoutRenderInfo::default(), false)
+            .resources
+            .is_empty());
+        let render_info = CheckoutRenderInfo {
+            projects: vec!["c2raed464".to_owned()],
+            ..CheckoutRenderInfo::default()
+        };
+        let owned = inventory.owned_by("/w/one", None, &render_info, false);
         assert_eq!(owned.resources.len(), 1);
         assert_eq!(owned.resources[0].name, "c2raed464-cache-data");
     }
@@ -952,6 +1624,7 @@ mod tests {
             ],
             unlabelled: Vec::new(),
             by_project: vec![project_volume("shared", "shared-cache-data")],
+            ..Inventory::default()
         };
         for group in inventory.groups() {
             assert!(
@@ -965,14 +1638,19 @@ mod tests {
     }
 
     #[test]
-    fn a_dead_group_claims_the_project_labelled_volume_of_its_stack() {
+    fn a_dead_group_claims_labelled_compact_and_reports_unlabelled_compact_as_unproven() {
+        let mut labelled_compact = labelled(
+            "/w/gone",
+            "aaaa",
+            "app-dev-wt-aaaaaaaaaaaa",
+            "efv-labelled-cache",
+        );
+        labelled_compact.resource.kind = ResourceKind::Volume;
         let inventory = Inventory {
-            labelled: vec![labelled(
-                "/w/gone",
-                "aaaa",
-                "app-dev-wt-aaaaaaaaaaaa",
-                "web-1",
-            )],
+            labelled: vec![
+                labelled("/w/gone", "aaaa", "app-dev-wt-aaaaaaaaaaaa", "web-1"),
+                labelled_compact,
+            ],
             unlabelled: Vec::new(),
             by_project: vec![
                 project_volume(
@@ -981,6 +1659,7 @@ mod tests {
                 ),
                 project_volume("app-dev-wt-aaaaaaaaaaaa", "efv-9999"),
             ],
+            ..Inventory::default()
         };
         let groups = inventory.groups();
         assert_eq!(groups.len(), 1);
@@ -990,7 +1669,39 @@ mod tests {
             .filter(|resource| resource.kind == ResourceKind::Volume)
             .map(|resource| resource.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["app-dev-wt-aaaaaaaaaaaa-cache-data"]);
+        assert_eq!(
+            names,
+            vec!["app-dev-wt-aaaaaaaaaaaa-cache-data", "efv-labelled-cache"]
+        );
+        let unproven = groups[0]
+            .unproven_compact_volumes
+            .iter()
+            .map(|resource| resource.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(unproven, vec!["efv-9999"]);
+    }
+
+    #[test]
+    fn worktree_require_scope_token_selects_current_and_older_tokens_at_same_path() {
+        let mut unscoped_primary = labelled("/w/wt", "unused", "app-primary", "primary-db");
+        unscoped_primary.scope = None;
+        let inventory = Inventory {
+            labelled: vec![
+                labelled("/w/wt", "oldtoken", "app-wt-old", "old-web-1"),
+                labelled("/w/wt", "newtoken", "app-wt-new", "new-web-1"),
+                labelled("/w/primary", "other", "app-primary", "primary-web-1"),
+                unscoped_primary,
+            ],
+            unlabelled: Vec::new(),
+            ..Inventory::default()
+        };
+        let owned = inventory.owned_by("/w/wt", None, &CheckoutRenderInfo::default(), true);
+        let names = owned
+            .resources
+            .iter()
+            .map(|resource| resource.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["new-web-1", "old-web-1"]);
     }
 
     #[test]
@@ -1002,7 +1713,7 @@ mod tests {
                 labelled("/w/two", "bbbb", "app-two", "web"),
             ],
             unlabelled: Vec::new(),
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
         let groups = inventory.groups();
         assert_eq!(groups.len(), 2);
