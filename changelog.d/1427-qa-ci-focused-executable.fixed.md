@@ -1,0 +1,1 @@
+`qa:ci:local`, `qa:ci:fast` and `test:ci:fixtures` now prepare this checkout's `effigy` binary through `scripts/focused-executable.sh` before their workspace nextest run, so they succeed on a fresh checkout without a manual `oxide build --bin effigy` beforehand.
