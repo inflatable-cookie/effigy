@@ -228,6 +228,90 @@ fn private_gateway_keeps_a_route_whose_target_is_down() {
     parse_json_success(run_gateway(&root, "down", &effects, None, &[]));
 }
 
+/// The retry inside `private_gateway_http_response` is what absorbs the
+/// macos-latest scheduling stall, so a proof must force a transport failure
+/// and then a recovery: with the retry loop removed this probe fails on its
+/// first attempt. The port is reserved and dropped first, so attempts before
+/// the recovery thread rebinds it get connection refused at once (a refused
+/// connect does not wait out the attempt window), and only a later attempt
+/// can succeed.
+#[test]
+fn private_gateway_http_response_retries_until_a_transport_failure_recovers() {
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = probe.local_addr().unwrap();
+    drop(probe);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        let listener = TcpListener::bind(address).expect("rebind the recovered upstream");
+        let _upstream = Upstream::from_listener(listener, "recovered-after-refusal");
+        // Stay up until the probe has recovered, then drop the upstream.
+        let _ = done_rx.recv_timeout(Duration::from_secs(10));
+    });
+
+    let response =
+        private_gateway_http_response(address).expect("probe retries until the upstream recovers");
+    assert!(response.contains("recovered-after-refusal"), "{response}");
+    done_tx.send(()).unwrap();
+    server.join().expect("recovery upstream thread");
+}
+
+/// A socket read timeout is an inactivity limit each successful read
+/// restarts, so a peer trickling one byte per window would keep a
+/// `read_to_end` attempt alive indefinitely. The probe re-arms its read
+/// timeout from the time remaining, so it gives up at its 5 s overall
+/// deadline instead: three attempts bounded at 2 s, 2 s, and the remaining
+/// 1 s include no completed response.
+#[test]
+fn private_gateway_http_response_stops_at_its_deadline_when_the_peer_trickles() {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let thread_stopped = Arc::clone(&stopped);
+    let server = thread::spawn(move || {
+        while !thread_stopped.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    // Trickle well inside any inactivity window until the
+                    // probe drops the connection at its deadline, which
+                    // fails the next write.
+                    while !thread_stopped.load(Ordering::Relaxed) {
+                        if stream.write_all(b"x").is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let response = private_gateway_http_response(address);
+    let elapsed = started.elapsed();
+    stopped.store(true, Ordering::Relaxed);
+    server.join().expect("trickling peer thread");
+
+    assert!(
+        response.is_none(),
+        "trickled partial response: {response:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(10),
+        "probe stopped after {elapsed:?}, outside its bounded retries"
+    );
+}
+
 #[test]
 fn private_gateway_prunes_an_orphan_certificate_and_keeps_a_routed_one() {
     let fixture = managed_host_fixture();

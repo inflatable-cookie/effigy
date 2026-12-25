@@ -438,6 +438,13 @@ pub(crate) fn spawn_private_gateway_daemon(
 /// retry: a received response returns at once, so a wrong status still
 /// reaches the caller's assertion unchanged. The request is a `GET /`, so
 /// retrying it has no side effect to duplicate.
+///
+/// The deadline is enforced while reading, not only between attempts: a
+/// socket read timeout is an inactivity limit that each successful read
+/// restarts, so `read_to_end` under one fixed timeout lets a peer that
+/// trickles a byte before every window keep the attempt alive past the
+/// bound. Each read instead re-arms the timeout from the time remaining
+/// until the attempt deadline, and reading stops when that time expires.
 #[cfg(unix)]
 pub(crate) fn private_gateway_http_response(address: SocketAddr) -> Option<String> {
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -446,11 +453,12 @@ pub(crate) fn private_gateway_http_response(address: SocketAddr) -> Option<Strin
         if remaining.is_zero() {
             return None;
         }
-        let attempt = remaining.min(Duration::from_secs(2));
-        if let Some(response) = private_gateway_http_attempt(address, attempt) {
+        let attempt_deadline = Instant::now() + remaining.min(Duration::from_secs(2));
+        if let Some(response) = private_gateway_http_attempt(address, attempt_deadline) {
             return Some(response);
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return None;
         }
         thread::sleep(Duration::from_millis(25).min(remaining));
@@ -458,15 +466,30 @@ pub(crate) fn private_gateway_http_response(address: SocketAddr) -> Option<Strin
 }
 
 #[cfg(unix)]
-fn private_gateway_http_attempt(address: SocketAddr, timeout: Duration) -> Option<String> {
-    let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
+fn private_gateway_http_attempt(address: SocketAddr, attempt_deadline: Instant) -> Option<String> {
+    let remaining = attempt_deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let mut stream = TcpStream::connect_timeout(&address, remaining).ok()?;
+    stream.set_write_timeout(Some(remaining)).ok()?;
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .ok()?;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response).ok()?;
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let remaining = attempt_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        stream.set_read_timeout(Some(remaining)).ok()?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => response.extend_from_slice(&chunk[..count]),
+            Err(_) => return None,
+        }
+    }
     Some(String::from_utf8_lossy(&response).into_owned())
 }
 
