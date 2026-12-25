@@ -2330,6 +2330,49 @@ fn idle_anchor_retires_itself_once_its_group_closes_within_a_bounded_deadline() 
     }
 }
 
+/// Member signalling walks `live_pids` in order, so the leader must come
+/// first: Darwin inventories newest members first, and terming a waited-on
+/// child before its shell leader lets the leader run its next command before
+/// its own TERM lands (effigy#1426).
+#[test]
+fn live_pids_lists_the_group_leader_first() {
+    let home = home();
+    let cx = cx();
+    let spec = ProcessSpec {
+        argv: vec!["/bin/sh".into(), "-c".into(), "/bin/sleep 40 & wait".into()],
+        cwd: home.path().into(),
+        env: BTreeMap::new(),
+        grace: Duration::from_millis(10),
+        lifetime: Lifetime::Finite(Duration::from_secs(60)),
+        terminal: Terminal::None,
+        label: "leader first proof".into(),
+    };
+    let image = crate::supervise::anchor::Image::prepare(&executable()).unwrap();
+    let mut child =
+        spawn::Blocked::fork(&spec, "leader-first", cx.operation(), &image, None, None).unwrap();
+    let leader = fixture_identity(child.pid);
+    let anchor = fixture_identity(child.anchor.unwrap());
+    let mut fixture = AnchorFixture(vec![leader.clone(), anchor.clone()]);
+    child.go().unwrap();
+    child.executed(cx.operation()).unwrap();
+    let members = || platform::live_pids(child.pid).unwrap_or_default();
+    wait(|| {
+        members()
+            .iter()
+            .any(|pid| *pid != leader.pid && *pid != anchor.pid)
+    });
+    for pid in members() {
+        if pid != leader.pid && pid != anchor.pid {
+            fixture.0.push(fixture_identity(pid));
+        }
+    }
+    assert_eq!(
+        members().first(),
+        Some(&leader.pid),
+        "the group leader is signalled before any descendant"
+    );
+}
+
 /// The whole eligible workload group is one session, its anchor included, so a
 /// nested task session or a harness census of its own session never has to
 /// account for a custody helper of a run it did not start. The routes that owe

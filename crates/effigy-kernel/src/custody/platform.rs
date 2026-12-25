@@ -617,13 +617,22 @@ pub(crate) fn classify_round(
 }
 
 pub(crate) fn live_pids(pgid: u32) -> io::Result<Vec<u32>> {
-    Ok(group_membership(pgid)?
+    let mut pids: Vec<u32> = group_membership(pgid)?
         .into_iter()
         .filter_map(|row| match row {
             MembershipRow::Live(identity) => Some(identity.pid),
             MembershipRow::NotLive(_) | MembershipRow::Unproven(_) => None,
         })
-        .collect())
+        .collect();
+    // The leader (pid == pgid) comes first. Darwin's inventory lists newest
+    // members first, so signalling in inventory order terms a waited-on child
+    // before its shell leader; the leader then runs its next command before
+    // its own TERM lands (effigy#1426).
+    if let Some(leader) = pids.iter().position(|pid| *pid == pgid) {
+        let pid = pids.remove(leader);
+        pids.insert(0, pid);
+    }
+    Ok(pids)
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn group_pids(_pgid: u32) -> io::Result<Vec<u32>> {

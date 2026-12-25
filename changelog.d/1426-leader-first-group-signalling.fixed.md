@@ -1,0 +1,1 @@
+A deadline or stop that terms a task's process group now signals the group leader before its descendants. On macOS the group inventory lists newest members first, so a shell leader could previously be termed after the child it was waiting on and run its next command past the deadline; the leader now receives SIGTERM first and exits with its group.
