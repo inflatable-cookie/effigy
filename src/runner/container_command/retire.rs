@@ -547,6 +547,21 @@ pub(super) struct Labelled {
     pub resource: OwnedResource,
 }
 
+impl Labelled {
+    fn scope_token(&self) -> Option<&str> {
+        self.scope
+            .as_deref()
+            .map(str::trim)
+            .filter(|scope| !scope.is_empty())
+    }
+}
+
+#[derive(Debug)]
+struct VolumeLabels {
+    compose_project: Option<String>,
+    explicitly_disposable: bool,
+}
+
 /// Everything the queried backends carry, read once.
 #[derive(Debug, Default)]
 pub(super) struct Inventory {
@@ -558,6 +573,7 @@ pub(super) struct Inventory {
     /// they name. `nerdctl compose` leaves a named volume with nothing else, so
     /// the project plus the `<project>-<volume>` name is its ownership proof.
     pub by_project: Vec<(String, OwnedResource)>,
+    volume_labels: BTreeMap<OwnedResource, VolumeLabels>,
 }
 
 /// The resources this checkout owns, and every project name they name.
@@ -576,6 +592,7 @@ impl Inventory {
         let mut labelled = Vec::new();
         let mut unlabelled = Vec::new();
         let mut by_project = Vec::new();
+        let mut volume_labels = BTreeMap::new();
         let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for profile in &profiles {
             for row in list_containers(&cwd, profile)? {
@@ -603,6 +620,14 @@ impl Inventory {
                 }
             }
             for row in list_volumes(&cwd, profile)? {
+                let resource = row.resource(profile);
+                volume_labels.insert(
+                    resource.clone(),
+                    VolumeLabels {
+                        compose_project: row.compose_project.clone(),
+                        explicitly_disposable: row.explicitly_disposable,
+                    },
+                );
                 match row.owner_path() {
                     Some(checkout) => {
                         if let Some(project) = &row.project {
@@ -615,12 +640,12 @@ impl Inventory {
                             checkout,
                             scope: row.scope.clone(),
                             project: row.project.clone(),
-                            resource: row.resource(profile),
+                            resource,
                         });
                     }
                     None => {
                         if let Some(project) = row.project.clone() {
-                            by_project.push((project, row.resource(profile)));
+                            by_project.push((project, resource));
                         }
                     }
                 }
@@ -656,6 +681,7 @@ impl Inventory {
             labelled,
             unlabelled,
             by_project,
+            volume_labels,
         })
     }
 
@@ -687,8 +713,9 @@ impl Inventory {
     /// rendered checkout-owned volume names (including compact `efv-` caches),
     /// and its excluded (host-shared, external, borrowed) volume names.
     /// When `require_scope_token` is true (used by `--worktree`), only
-    /// containers and volumes carrying a non-empty `com.effigy.scope` token
-    /// (current or older generation at this path) are selected.
+    /// containers and volumes require a non-empty `com.effigy.scope` token
+    /// (current or older generation at this path). Volumes with only Compose
+    /// labels must name a project scoped to one of those tokens.
     pub(super) fn owned_by(
         &self,
         checkout: &str,
@@ -699,9 +726,13 @@ impl Inventory {
         let wanted = checkout;
         let shared = self.shared_projects();
         let mut owned = Owned::default();
+        let mut scopes = BTreeSet::new();
         for entry in &self.labelled {
             if !same_path(&entry.checkout, wanted) {
                 continue;
+            }
+            if require_scope_token {
+                scopes.extend(entry.scope_token().map(str::to_owned));
             }
             if entry.resource.kind == ResourceKind::Volume
                 && (render_info.excluded_volumes.contains(&entry.resource.name)
@@ -727,11 +758,7 @@ impl Inventory {
                     entry.resource.kind,
                     ResourceKind::Container | ResourceKind::Volume
                 )
-                && entry
-                    .scope
-                    .as_deref()
-                    .map(str::trim)
-                    .is_none_or(str::is_empty)
+                && entry.scope_token().is_none()
             {
                 continue;
             }
@@ -747,7 +774,12 @@ impl Inventory {
                 .filter(|project| !shared.contains(project.as_str()))
                 .cloned(),
         );
-        self.claim_named_volumes(&mut owned, render_info, &shared);
+        self.claim_named_volumes(
+            &mut owned,
+            render_info,
+            &shared,
+            require_scope_token.then_some(&scopes),
+        );
         owned.resources = effigy_containers::unique_resources(owned.resources);
         owned
     }
@@ -762,12 +794,19 @@ impl Inventory {
         owned: &mut Owned,
         render_info: &CheckoutRenderInfo,
         shared_projects: &BTreeSet<String>,
+        scopes: Option<&BTreeSet<String>>,
     ) {
         let projects = owned.projects.iter().cloned().collect::<Vec<_>>();
         for (project, resource) in &self.by_project {
             if shared_projects.contains(project)
                 || !owned.projects.contains(project)
                 || render_info.excluded_volumes.contains(&resource.name)
+                || scopes.is_some_and(|scopes| {
+                    !self.volume_labels.get(resource).is_some_and(|labels| {
+                        labels.compose_project.as_deref() == Some(project)
+                            && project_has_scope(project, scopes)
+                    })
+                })
             {
                 continue;
             }
@@ -839,12 +878,7 @@ impl Inventory {
                     .resource_projects
                     .insert(entry.resource.clone(), project.clone());
             }
-            if let Some(scope) = entry
-                .scope
-                .as_deref()
-                .map(str::trim)
-                .filter(|scope| !scope.is_empty())
-            {
+            if let Some(scope) = entry.scope_token() {
                 group.scopes.insert(scope.to_owned());
                 group
                     .resource_scopes
@@ -883,6 +917,24 @@ impl Inventory {
         }
         groups.into_values().collect()
     }
+}
+
+/// A scoped project ends in the tag and token prefix emitted by the renderer.
+fn project_has_scope(project: &str, scopes: &BTreeSet<String>) -> bool {
+    let Some((base, prefix)) = project.rsplit_once('-') else {
+        return false;
+    };
+    let Some((_, tag)) = base.rsplit_once('-') else {
+        return false;
+    };
+    effigy_core::worktree_scope::PROJECT_TAGS.contains(&tag)
+        && prefix.len() == 12
+        && prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && scopes.iter().any(|token| {
+            token
+                .get(..12)
+                .is_some_and(|token_prefix| token_prefix.eq_ignore_ascii_case(prefix))
+        })
 }
 
 /// One checkout path's labelled resources.
@@ -1050,6 +1102,35 @@ pub(super) fn retire_owned(
     keep_data: bool,
     anonymous: AnonymousVolumes,
 ) -> Result<RetireOutcome, RunnerError> {
+    retire_resources(
+        checkout,
+        owned,
+        keep_data,
+        RetireAnonymous::Uniform(anonymous),
+    )
+}
+
+enum RetireAnonymous<'a> {
+    Uniform(AnonymousVolumes),
+    ScopedOnly(&'a BTreeMap<OwnedResource, String>),
+}
+
+impl RetireAnonymous<'_> {
+    fn for_container(&self, resource: &OwnedResource) -> AnonymousVolumes {
+        match self {
+            Self::Uniform(anonymous) => *anonymous,
+            Self::ScopedOnly(scopes) if scopes.contains_key(resource) => AnonymousVolumes::Remove,
+            Self::ScopedOnly(_) => AnonymousVolumes::Keep,
+        }
+    }
+}
+
+fn retire_resources(
+    checkout: &Path,
+    owned: &[OwnedResource],
+    keep_data: bool,
+    anonymous: RetireAnonymous<'_>,
+) -> Result<RetireOutcome, RunnerError> {
     let cwd = observation_cwd(checkout);
     let keeps = |resource: &OwnedResource| keep_data && resource.kind == ResourceKind::Volume;
     let attempted = owned
@@ -1057,15 +1138,16 @@ pub(super) fn retire_owned(
         .filter(|resource| !keeps(resource))
         .cloned()
         .collect::<Vec<_>>();
-    let has_attempted_container = attempted
-        .iter()
-        .any(|resource| resource.kind == ResourceKind::Container);
-    let errors = delete_in_phases(&cwd, &attempted, anonymous);
+    let errors = delete_in_phases(&cwd, &attempted, &anonymous);
     let remaining = still_there(&cwd, &attempted)?;
+    let keeps_anonymous = attempted.iter().any(|resource| {
+        resource.kind == ResourceKind::Container
+            && anonymous.for_container(resource) == AnonymousVolumes::Keep
+    });
+    let kept_for_unscoped = keeps_anonymous && matches!(anonymous, RetireAnonymous::ScopedOnly(_));
     let mut outcome = RetireOutcome {
-        anonymous_volumes_kept: keep_data
-            && has_attempted_container
-            && anonymous == AnonymousVolumes::Keep,
+        anonymous_volumes_kept: keeps_anonymous && (keep_data || kept_for_unscoped),
+        anonymous_volumes_kept_for_unscoped_containers: kept_for_unscoped,
         ..RetireOutcome::default()
     };
     for resource in owned {
@@ -1094,12 +1176,12 @@ pub(super) fn retire_owned(
 }
 
 /// Delete `resources` in dependency order: containers, networks, then volumes.
-/// Each phase issues one batch per profile. Returns the reason of every
-/// resource a batch, or its one-at-a-time retry, could not remove.
+/// Each phase batches by profile and, for containers, by anonymous-volume
+/// policy. Returns the reason for each resource the backend could not remove.
 fn delete_in_phases(
     cwd: &Path,
     resources: &[OwnedResource],
-    anonymous: AnonymousVolumes,
+    anonymous: &RetireAnonymous<'_>,
 ) -> BTreeMap<OwnedResource, String> {
     let mut errors = BTreeMap::new();
     for kind in [
@@ -1107,15 +1189,20 @@ fn delete_in_phases(
         ResourceKind::Network,
         ResourceKind::Volume,
     ] {
-        let mut by_profile: BTreeMap<&str, Vec<&OwnedResource>> = BTreeMap::new();
+        let mut batches: BTreeMap<(&str, AnonymousVolumes), Vec<&OwnedResource>> = BTreeMap::new();
         for resource in resources.iter().filter(|resource| resource.kind == kind) {
-            by_profile
-                .entry(resource.profile.as_str())
+            let policy = if kind == ResourceKind::Container {
+                anonymous.for_container(resource)
+            } else {
+                AnonymousVolumes::Keep
+            };
+            batches
+                .entry((resource.profile.as_str(), policy))
                 .or_default()
                 .push(resource);
         }
-        for (profile, batch) in by_profile {
-            errors.extend(delete_batch(cwd, profile, kind, &batch, anonymous));
+        for ((profile, policy), batch) in batches {
+            errors.extend(delete_batch(cwd, profile, kind, &batch, policy));
         }
     }
     errors
@@ -1338,7 +1425,7 @@ mod tests {
         let inventory = Inventory {
             labelled: vec![gone, removed_sibling, standing, legacy],
             unlabelled: vec![("legacy".to_owned(), kept_unlabelled)],
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
 
         assert_eq!(
@@ -1370,7 +1457,7 @@ mod tests {
                 labelled("/w/two", "aaaa", "app-two", "web"),
             ],
             unlabelled: Vec::new(),
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
         let empty = CheckoutRenderInfo::default();
         let owned = inventory.owned_by("/w/one", None, &empty, false);
@@ -1392,7 +1479,6 @@ mod tests {
     fn unlabelled_lookalikes_are_reported_not_owned() {
         let inventory = Inventory {
             labelled: vec![labelled("/w/one", "aaaa", "app-one", "web")],
-            by_project: Vec::new(),
             unlabelled: vec![(
                 "app-one".to_owned(),
                 OwnedResource {
@@ -1402,6 +1488,7 @@ mod tests {
                     persist: false,
                 },
             )],
+            ..Inventory::default()
         };
         let owned = inventory.owned_by("/w/one", None, &CheckoutRenderInfo::default(), false);
         assert_eq!(owned.resources.len(), 1);
@@ -1437,6 +1524,7 @@ mod tests {
                 project_volume("c2raed464", "efv-unproduced-legacy"),
                 project_volume("other", "other-cache-data"),
             ],
+            ..Inventory::default()
         };
         let render_info = CheckoutRenderInfo {
             projects: vec!["c2raed464".to_owned()],
@@ -1476,6 +1564,7 @@ mod tests {
                 project_volume("shared-proj", "shared-proj-cache"),
                 project_volume("shared-proj", "efv-shared-proj-cache"),
             ],
+            ..Inventory::default()
         };
         let render_info = CheckoutRenderInfo {
             projects: vec!["app-one".to_owned(), "shared-proj".to_owned()],
@@ -1511,6 +1600,7 @@ mod tests {
             labelled: Vec::new(),
             unlabelled: Vec::new(),
             by_project: vec![project_volume("c2raed464", "c2raed464-cache-data")],
+            ..Inventory::default()
         };
         assert!(inventory
             .owned_by("/w/one", None, &CheckoutRenderInfo::default(), false)
@@ -1534,6 +1624,7 @@ mod tests {
             ],
             unlabelled: Vec::new(),
             by_project: vec![project_volume("shared", "shared-cache-data")],
+            ..Inventory::default()
         };
         for group in inventory.groups() {
             assert!(
@@ -1568,6 +1659,7 @@ mod tests {
                 ),
                 project_volume("app-dev-wt-aaaaaaaaaaaa", "efv-9999"),
             ],
+            ..Inventory::default()
         };
         let groups = inventory.groups();
         assert_eq!(groups.len(), 1);
@@ -1601,7 +1693,7 @@ mod tests {
                 unscoped_primary,
             ],
             unlabelled: Vec::new(),
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
         let owned = inventory.owned_by("/w/wt", None, &CheckoutRenderInfo::default(), true);
         let names = owned
@@ -1621,7 +1713,7 @@ mod tests {
                 labelled("/w/two", "bbbb", "app-two", "web"),
             ],
             unlabelled: Vec::new(),
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
         let groups = inventory.groups();
         assert_eq!(groups.len(), 2);

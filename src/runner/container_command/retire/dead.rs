@@ -18,6 +18,8 @@ const NO_DEAD_STACKS: &str = "[ok] no dead checkout stacks found";
 
 const UNSCOPED_PERSISTENT_KEPT: &str =
     "persistent volume has no runtime scope token; kept by `retire --dead`";
+const UNSCOPED_UNPROVEN_VOLUME_KEPT: &str =
+    "volume has no runtime scope token, scoped Compose project, or explicit `com.effigy.persist=false` label; kept by `retire --dead`";
 const MOVED_WORKTREE_KEPT: &str = "scope token is still live under an existing checkout path; kept";
 const PATH_REAPPEARED_BEFORE_DELETE_KEPT: &str =
     "checkout path reappeared before deletion; skipped";
@@ -102,9 +104,10 @@ fn render_dead_retirement(scopes: &[DeadScope], unknown: &[String]) -> String {
 /// - A resource whose scope token (or project via a live scope token) still
 ///   appears under a present or unknown checkout path is live (a moved
 ///   worktree keeps its token).
-/// - A persistent volume (`com.effigy.persist=true`) is removed only when its
-///   group and labels carry a runtime scope token.
+/// - A volume without its own scope token needs either an explicit disposable
+///   label or a Compose project scoped to a token on the group's resources.
 fn partition_dead_group_resources(
+    inventory: &Inventory,
     group: &Group,
     live_tokens: &BTreeSet<String>,
     live_projects: &BTreeSet<String>,
@@ -127,12 +130,22 @@ fn partition_dead_group_resources(
             continue;
         }
         if resource.kind == ResourceKind::Volume
-            && resource.persist
-            && (group.scopes.is_empty() || resource_token.is_none())
+            && resource_token.is_none()
+            && !inventory.volume_labels.get(resource).is_some_and(|labels| {
+                labels.explicitly_disposable
+                    || labels
+                        .compose_project
+                        .as_deref()
+                        .is_some_and(|project| project_has_scope(project, &group.scopes))
+            })
         {
             kept.push(KeptResource {
                 resource: resource.clone(),
-                reason: UNSCOPED_PERSISTENT_KEPT,
+                reason: if resource.persist {
+                    UNSCOPED_PERSISTENT_KEPT
+                } else {
+                    UNSCOPED_UNPROVEN_VOLUME_KEPT
+                },
             });
             continue;
         }
@@ -148,12 +161,7 @@ fn live_scope_tokens_and_projects(
     let mut live_tokens = BTreeSet::new();
     let mut live_projects = BTreeSet::new();
     for entry in &inventory.labelled {
-        let Some(token) = entry
-            .scope
-            .as_deref()
-            .map(str::trim)
-            .filter(|scope| !scope.is_empty())
-        else {
+        let Some(token) = entry.scope_token() else {
             continue;
         };
         if !matches!(check_path(&entry.checkout), CheckoutState::Missing) {
@@ -180,25 +188,25 @@ pub(super) fn run(
         None => crate::runner::command_context::active_invocation_cwd()?,
     };
     let inventory = Inventory::read(&caller)?;
-    let anonymous = if keep_data {
-        AnonymousVolumes::Keep
-    } else {
-        AnonymousVolumes::Remove
-    };
     run_with_ops(
         &inventory,
         keep_data,
         yes,
         output_json,
         &mut path_state,
-        &mut |resources, keep_data| retire_owned(&caller, resources, keep_data, anonymous),
+        &mut |resources, keep_data, anonymous| {
+            retire_resources(&caller, resources, keep_data, anonymous)
+        },
         &mut |inv, outcome| return_retired_leases(inv, outcome),
         &mut release_gateway,
     )
 }
 
-type RetireResourcesFn<'a> =
-    &'a mut dyn FnMut(&[OwnedResource], bool) -> Result<RetireOutcome, RunnerError>;
+type RetireResourcesFn<'a> = &'a mut dyn FnMut(
+    &[OwnedResource],
+    bool,
+    RetireAnonymous<'_>,
+) -> Result<RetireOutcome, RunnerError>;
 type GatewayReleaseFn<'a> = &'a mut dyn FnMut(&str) -> Result<GatewayRelease, RunnerError>;
 
 #[allow(clippy::too_many_arguments)]
@@ -265,11 +273,16 @@ fn run_with_ops(
         }
 
         let (to_retire, mut guard_kept) =
-            partition_dead_group_resources(&group, &live_tokens, &live_projects);
+            partition_dead_group_resources(inventory, &group, &live_tokens, &live_projects);
         let mut outcome = if to_retire.is_empty() {
             RetireOutcome::default()
         } else {
-            retire_fn(&to_retire, keep_data)?
+            let anonymous = if keep_data {
+                RetireAnonymous::Uniform(AnonymousVolumes::Keep)
+            } else {
+                RetireAnonymous::ScopedOnly(&group.resource_scopes)
+            };
+            retire_fn(&to_retire, keep_data, anonymous)?
         };
         return_leases_fn(inventory, &outcome);
         outcome.kept.splice(0..0, guard_kept.drain(..));
@@ -575,7 +588,7 @@ mod tests {
                 ),
             ],
             unlabelled: Vec::new(),
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
         let mut retired_names = Vec::new();
         let output = run_with_ops(
@@ -584,7 +597,7 @@ mod tests {
             true,
             true,
             &mut |_| CheckoutState::Missing,
-            &mut |resources, _| {
+            &mut |resources, _, _| {
                 retired_names.extend(resources.iter().map(|r| r.name.clone()));
                 Ok(RetireOutcome {
                     removed: resources.to_vec(),
@@ -629,7 +642,7 @@ mod tests {
                 false,
             )],
             unlabelled: Vec::new(),
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
         let mut checks = 0usize;
         let mut retired_calls = 0usize;
@@ -650,7 +663,7 @@ mod tests {
                     CheckoutState::Present
                 }
             },
-            &mut |_, _| {
+            &mut |_, _, _| {
                 retired_calls += 1;
                 Ok(RetireOutcome::default())
             },
@@ -689,7 +702,7 @@ mod tests {
                 false,
             )],
             unlabelled: Vec::new(),
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
         let mut checks = 0usize;
         let mut retired_calls = 0usize;
@@ -711,7 +724,7 @@ mod tests {
                     CheckoutState::Present
                 }
             },
-            &mut |resources, _| {
+            &mut |resources, _, _| {
                 retired_calls += 1;
                 Ok(RetireOutcome {
                     removed: resources.to_vec(),
@@ -758,7 +771,7 @@ mod tests {
                 ),
             ],
             unlabelled: Vec::new(),
-            by_project: Vec::new(),
+            ..Inventory::default()
         };
         let mut retired_names = Vec::new();
         let output = run_with_ops(
@@ -773,7 +786,7 @@ mod tests {
                     CheckoutState::Missing
                 }
             },
-            &mut |resources, _| {
+            &mut |resources, _, _| {
                 retired_names.extend(resources.iter().map(|r| r.name.clone()));
                 Ok(RetireOutcome {
                     removed: resources.to_vec(),

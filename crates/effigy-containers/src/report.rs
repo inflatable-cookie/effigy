@@ -1608,7 +1608,12 @@ pub fn retire_report(
             kept.reason
         ));
     }
-    if outcome.anonymous_volumes_kept {
+    if outcome.anonymous_volumes_kept_for_unscoped_containers {
+        lines.push(
+            "kept anonymous container volumes for containers with no runtime scope token"
+                .to_owned(),
+        );
+    } else if outcome.anonymous_volumes_kept {
         lines.push("kept anonymous container volumes (`--keep-data`)".to_owned());
     }
     if !outcome.gateway.routes.is_empty() {

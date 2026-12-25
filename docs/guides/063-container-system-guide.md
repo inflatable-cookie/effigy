@@ -930,8 +930,8 @@ rewrite application configuration. `effigy container retire --yes`,
 `effigy container retire --worktree --yes --json` and
 `effigy container retire --dead --yes` remove
 that stack's containers (running, stopped, or Created), networks, mutable
-volumes, compact caches, anonymous container volumes (unless `--keep-data` is
-passed), isolated routes and ports, by the backend's own
+volumes, compact caches, eligible anonymous container volumes, isolated
+routes and ports, by the backend's own
 `com.docker.compose.project` plus `com.effigy.checkout` and
 `com.effigy.scope` labels. Shared services, host-shared volumes, external
 volumes, borrowed volumes, shared-identity routes and every volume
@@ -954,7 +954,10 @@ Tools removing a worktree (such as Nucleus) should run
 worktree or marked ephemeral clone that has an Effigy manifest and does not set
 `share_runtime_identity = true`, deleting that worktree's databases along with
 any older-token leftovers at the same path while leaving the primary checkout's
-database untouched. In any primary checkout, unmarked clone, shared-identity
+database untouched. A volume with only a Compose project label must name a
+project ending in `-wt-<prefix>` or `-ec-<prefix>`, with the first 12
+characters of a runtime scope token on a resource labelled for this path.
+In any primary checkout, unmarked clone, shared-identity
 worktree, or directory without an Effigy manifest it returns `not_applicable`
 and exits 0 without contacting any runtime; a scoped worktree with no scope
 token yet returns `nothing_to_retire` and exits 0 without contacting any
@@ -982,8 +985,13 @@ Worktrees removed without running their teardown (for example Queue task
 checkouts) leave their stacks behind. `effigy container retire --dead` groups
 the backend's Effigy ownership labels by checkout path and retires the groups
 whose path is missing on an available mount. It removes labelled compact caches
-and keeps unlabelled ones with an unproven reason, removes persistent volumes
-only for groups carrying a runtime scope token, treats paths under unmounted
+and keeps unlabelled ones with a reason. It keeps and reports named volumes
+that lack a token of their own unless they carry `com.effigy.persist=false` or
+their Compose project has the scoped suffix described above for a token in
+the group. It also keeps and reports anonymous volumes of unscoped containers.
+`--keep-data` keeps named and anonymous volumes for all forms of retirement.
+
+`--dead` treats paths under unmounted
 conventional drive roots (`/Volumes`, `/mnt`, `/media`, `/run/media`) as
 `unknown` rather than dead, re-checks each path before deletion and again
 before releasing gateway routes, and keeps volumes whose scope token is still

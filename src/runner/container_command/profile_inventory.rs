@@ -13,8 +13,8 @@ use effigy_catalog::volumes::{
     parse_listed_resource_names, DockerCommand,
 };
 use effigy_containers::{
-    OwnedResource, ResourceKind, CHECKOUT_LABEL, COMPOSE_PROJECT_LABEL, PROJECT_LABEL,
-    REPO_ROOT_LABEL, SCOPE_LABEL,
+    OwnedResource, ResourceKind, CHECKOUT_LABEL, COMPOSE_PROJECT_LABEL, PERSIST_LABEL,
+    PROJECT_LABEL, REPO_ROOT_LABEL, SCOPE_LABEL,
 };
 
 use super::support::run_runtime_volume_capture;
@@ -111,10 +111,12 @@ pub(in crate::runner::container_command) fn list_containers(
 pub(in crate::runner) struct VolumeRow {
     pub(in crate::runner) name: String,
     pub(in crate::runner) project: Option<String>,
+    pub(in crate::runner::container_command) compose_project: Option<String>,
     pub(in crate::runner::container_command) checkout: Option<String>,
     pub(in crate::runner::container_command) repo_root: Option<String>,
     pub(in crate::runner::container_command) scope: Option<String>,
-    pub(in crate::runner::container_command) persist: bool,
+    persist: bool,
+    pub(in crate::runner::container_command) explicitly_disposable: bool,
     pub(in crate::runner::container_command) managed: bool,
 }
 
@@ -171,10 +173,15 @@ pub(in crate::runner) fn list_volumes(
             rows.push(VolumeRow {
                 name: entry.name,
                 project: label(PROJECT_LABEL).or_else(|| label(COMPOSE_PROJECT_LABEL)),
+                compose_project: label(COMPOSE_PROJECT_LABEL),
                 checkout: label(CHECKOUT_LABEL),
                 repo_root: label(REPO_ROOT_LABEL),
                 scope: label(SCOPE_LABEL),
                 persist: OwnedResource::labels_mark_persistent(&entry.labels),
+                explicitly_disposable: entry
+                    .labels
+                    .get(PERSIST_LABEL)
+                    .is_some_and(|value| value.eq_ignore_ascii_case("false")),
                 managed: label(MANAGED_LABEL)
                     .is_some_and(|value| value.eq_ignore_ascii_case("true")),
             });

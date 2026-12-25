@@ -1786,8 +1786,7 @@ handover and every other caller of the shared removal helper keep `rm -f`
 without `-v`. `retire --keep-data` keeps every labelled volume (naming which
 ones are persistent `com.effigy.persist=true` data volumes) and keeps anonymous
 container volumes (reporting `anonymous_volumes_kept: true` and a text line
-saying so); without `--keep-data` retirement removes them with the rest of the
-stack. What the backend still lists afterwards is named with the runtime's own
+saying so). What the backend still lists afterwards is named with the runtime's own
 error and retirement exits non-zero; a resource already gone is removed, not a
 failure, so it never reports a clean result while an owned resource survives.
 An endpoint that fails to list is never treated as empty, and retirement does
@@ -1797,10 +1796,9 @@ which frees its loopback address with them. Its certificates stay as a cache
 the daemon prunes by age. A second retire with nothing left is success and
 reports `idempotent: true`.
 
-A container, volume or network of one of this checkout's Compose projects that
-carries no Effigy checkout label is reported under `kept` and left alone, never
-adopted: run `effigy container down` and `up` to relabel a stack from an earlier
-release.
+Retirement reports containers of this checkout's Compose projects under
+`kept` when they lack an Effigy checkout label. Run `effigy container down`
+and `up` to relabel a stack from an earlier release.
 
 Retirement does not accept a container environment name. `container <NAME>
 retire` fails before checkout resolution, inventory, confirmation, or mutation,
@@ -1819,9 +1817,12 @@ exits non-zero. When it acts, it deletes the worktree's databases with the rest
 of its stack (leaving the primary checkout's database untouched), and because
 worktree paths are reused (nucleus#2161) while each worktree gets a new scope
 token, it also retires resources labelled with this worktree's exact path and
-an older scope token and reports them. A scoped worktree with no scope token of
-its own returns `nothing_to_retire` without contacting a runtime; it never
-waits on a runtime for a no-op and never starts a stopped Colima profile. With
+an older scope token and reports them. It claims volumes without checkout
+ownership labels only when their Compose project ends in `-wt-<prefix>` or
+`-ec-<prefix>`, where `<prefix>` is the first 12 characters of a runtime scope
+token on a resource labelled for this worktree path. A scoped worktree with no
+scope token of its own returns `nothing_to_retire` without contacting a runtime.
+This command never waits on a runtime for a no-op or starts a stopped Colima profile. With
 `--json`, `--worktree` adds `outcome` and `reason` to `effigy.container.retire.v1`:
 `retired`, `nothing_to_retire`, `not_applicable` (not a scoped worktree,
 shared-identity worktree, or no manifest), or `incomplete`. The first three
@@ -1838,12 +1839,19 @@ exists, safely unattended from any directory (including on a schedule) while
 other worktrees are being created or used. `retire --dead` claims compact
 volumes by Effigy's ownership labels only; unlabelled compact volumes carrying
 a missing checkout's Compose project label are reported under `kept` as
-unproven and not removed. `retire --dead` removes persistent volumes
-(`com.effigy.persist=true`) only for a group whose labels carry a runtime scope
-token; persistent volumes with no scope token are kept and reported so a
-primary checkout's database is never removed automatically. Dead means the path
-is missing on an available mount: `retire --dead` reuses the unavailable-drive
-check from effigy#1418 (`effigy_runtime::data::checkout_state`), treating an
+unproven and not removed. A missing `com.effigy.persist` label leaves
+persistence unknown. For an otherwise eligible volume with no scope token of
+its own, `--dead` requires either an explicit `com.effigy.persist=false` label
+or a Compose project ending in `-wt-<prefix>` or `-ec-<prefix>`, where
+`<prefix>` is the first 12 characters of a token on the group's own labelled
+resources. It reports volumes kept by this guard with a reason. Without
+`--keep-data`, `--dead` uses `rm -f -v` only for containers that carry a scope
+token. It removes unscoped containers with `rm -f` and reports that it kept
+their anonymous volumes, including `anonymous_volumes_kept: true` in JSON.
+
+A dead checkout's path is missing on an available mount. `retire --dead`
+reuses the unavailable-drive check from effigy#1418
+(`effigy_runtime::data::checkout_state`), treating an
 unreadable or relative path label or a missing path under an unmounted
 conventional mount root (`/Volumes`, `/mnt`, `/media`, `/run/media`) as
 `unknown` rather than dead so unplugging a drive cannot make a live checkout

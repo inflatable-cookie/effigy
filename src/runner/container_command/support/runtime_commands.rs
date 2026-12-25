@@ -25,7 +25,7 @@ const STOP_GRACE_SECONDS: &str = "2";
 /// (`rm -f -v`). Only checkout retirement removes anonymous volumes (and only
 /// without `--keep-data`); `down`, idle stop, handover and every other caller
 /// keep them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::runner::container_command) enum AnonymousVolumes {
     Keep,
     Remove,

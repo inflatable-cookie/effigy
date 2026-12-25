@@ -88,10 +88,7 @@ impl Fixture {
     /// A volume exactly as `nerdctl compose` leaves one: its Compose project
     /// label and the name Compose gave it, with no Effigy label at all.
     pub(super) fn project_volume(&self, name: &str, project: &str) {
-        append(
-            &self.state.join("volumes"),
-            &format!("{name}|{project}|||false"),
-        );
+        append(&self.state.join("volumes"), &format!("{name}|{project}|||"));
     }
 
     pub(super) fn network(&self, name: &str, project: &str) {
@@ -108,7 +105,7 @@ impl Fixture {
 
     /// A volume with no label at all, as a foreign tool left it.
     pub(super) fn unlabelled_volume(&self, name: &str) {
-        append(&self.state.join("volumes"), &format!("{name}|||||false"));
+        append(&self.state.join("volumes"), &format!("{name}|||||"));
     }
 
     /// One `colima list --json` row: a profile and its VM status, with the
@@ -317,11 +314,16 @@ case "$*" in
       scope=$(printf '%s' "$line" | cut -d'|' -f5)
       persist=$(printf '%s' "$line" | cut -d'|' -f6)
       labels=""
-      [ -n "$project" ] && labels="$labels,\"com.effigy.project\":\"$project\",\"com.docker.compose.project\":\"$project\""
+      if [ -n "$project" ]; then
+        labels="$labels,\"com.docker.compose.project\":\"$project\""
+        if [ -n "$checkout$repo" ]; then
+          labels="$labels,\"com.effigy.project\":\"$project\""
+        fi
+      fi
       [ -n "$checkout" ] && labels="$labels,\"com.effigy.checkout\":\"$checkout\""
       [ -n "$repo" ] && labels="$labels,\"com.effigy.repo-root\":\"$repo\""
       [ -n "$scope" ] && labels="$labels,\"com.effigy.scope\":\"$scope\""
-      labels="$labels,\"com.effigy.persist\":\"$persist\""
+      [ -n "$persist" ] && labels="$labels,\"com.effigy.persist\":\"$persist\""
       [ $first -eq 0 ] && printf ','
       first=0
       printf '{{"Name":"%s","Labels":{{%s}}}}' "$name" "$(printf '%s' "$labels" | sed 's/^,//')"
@@ -594,6 +596,139 @@ fn dead_retire_removes_only_the_stacks_whose_checkout_is_gone() {
     fs::remove_dir_all(&dead_checkout).ok();
 }
 
+fn assert_dead_retire_keeps_primary_database(fixture: &Fixture, checkout: &Path) {
+    let project = "app-primary";
+    let database = "app-primary-mysql-data";
+    fixture.project_volume(database, project);
+    append(
+        &fixture.state.join("volumes"),
+        "app-primary-cache|app-primary||||false",
+    );
+
+    let (ok, report) = fixture.retire(&["container", "retire", "--dead", "--yes"]);
+    assert!(ok, "{report}");
+    let scope = &report["scopes"][0];
+    assert_eq!(scope["checkout"], checkout.display().to_string());
+    assert_eq!(
+        fixture.state_lines("volumes"),
+        vec![format!("{database}|{project}|||")],
+        "{report}"
+    );
+    let kept = &scope["report"]["kept"][0];
+    assert_eq!(kept["name"], database, "{report}");
+    assert!(
+        kept["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("scoped Compose project")),
+        "{report}"
+    );
+    assert!(fixture.state_lines("containers").is_empty(), "{report}");
+}
+
+#[test]
+fn dead_retire_keeps_a_missing_primarys_compose_only_database() {
+    let fixture = Fixture::new("effigy-retire-dead-primary-db-");
+    let dead = fixture.root().join("gone");
+    append(
+        &fixture.state.join("containers"),
+        &format!("primary-web|app-primary|{}||", dead.display()),
+    );
+    assert_dead_retire_keeps_primary_database(&fixture, &dead);
+}
+
+#[test]
+fn dead_retire_keeps_a_missing_primarys_database_in_a_group_with_a_scope_token() {
+    let fixture = Fixture::new("effigy-retire-dead-mixed-db-");
+    let dead = fixture.root().join("gone");
+    let token = "dddddddddddddddddddddddddddddddd";
+    append(
+        &fixture.state.join("containers"),
+        &format!(
+            "primary-web|app-primary|{dead}||\nscoped-web|app-wt-dddddddddddd|{dead}||{token}",
+            dead = dead.display()
+        ),
+    );
+    assert_dead_retire_keeps_primary_database(&fixture, &dead);
+}
+
+#[test]
+fn dead_retire_keeps_a_primary_database_named_by_a_missing_shared_identity_worktree() {
+    let fixture = Fixture::new("effigy-retire-dead-shared-identity-db-");
+    let dead = fixture.root().join("gone");
+    append(
+        &fixture.state.join("containers"),
+        &format!(
+            "worktree-web|app-primary|{}||dddddddddddddddddddddddddddddddd",
+            dead.display()
+        ),
+    );
+    assert_dead_retire_keeps_primary_database(&fixture, &dead);
+}
+
+#[test]
+fn dead_retire_removes_a_missing_worktrees_scoped_compose_only_database() {
+    let fixture = Fixture::new("effigy-retire-dead-scoped-db-");
+    let dead = fixture.root().join("gone");
+    let project = "app-wt-dddddddddddd";
+    let database = "app-wt-dddddddddddd-mysql-data";
+    append(
+        &fixture.state.join("containers"),
+        &format!(
+            "scoped-web|{project}|{}||dddddddddddddddddddddddddddddddd",
+            dead.display()
+        ),
+    );
+    fixture.project_volume(database, project);
+
+    let (ok, report) = fixture.retire(&["container", "retire", "--dead", "--yes"]);
+    assert!(ok, "{report}");
+    assert!(names(&report["scopes"][0]["report"]["removed"]).contains(&database.to_owned()));
+    assert!(fixture.state_lines("volumes").is_empty(), "{report}");
+}
+
+#[test]
+fn dead_retire_only_removes_anonymous_volumes_with_scoped_containers() {
+    let fixture = Fixture::new("effigy-retire-dead-anonymous-");
+    let dead = fixture.root().join("gone");
+    let token = "dddddddddddddddddddddddddddddddd";
+    append(
+        &fixture.state.join("containers"),
+        &format!(
+            "primary-web|app-primary|{dead}||\nscoped-web|app-wt-dddddddddddd|{dead}||{token}",
+            dead = dead.display()
+        ),
+    );
+    append(
+        &fixture.state.join("anon_volumes"),
+        "primary-web|primary-anon-db\nscoped-web|scoped-anon-db",
+    );
+
+    let output = fixture.run_human(&["container", "retire", "--dead", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
+    let calls = fixture.state_lines("calls.log");
+    assert!(
+        calls.iter().any(|call| call == "docker rm -f primary-web"),
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "docker rm -f -v scoped-web"),
+        "{calls:?}"
+    );
+    assert!(fixture.state_lines("containers").is_empty());
+    assert_eq!(
+        fixture.state_lines("anon_volumes"),
+        vec!["primary-web|primary-anon-db"]
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("kept anonymous container volumes"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("no runtime scope token"), "{stdout}");
+}
+
 #[test]
 fn dead_retire_renders_human_text_without_json_and_keeps_the_schema_with_it() {
     let fixture = Fixture::new("effigy-retire-dead-human-text-");
@@ -788,8 +923,8 @@ fn a_volume_carrying_only_its_compose_project_label_is_retired_by_name() {
     assert_eq!(
         fixture.state_lines("volumes"),
         vec![
-            "c2raed464-elsewhere|c2raed464-other|||false".to_owned(),
-            format!("efv-51bb06807c269fec|{project}|||false"),
+            "c2raed464-elsewhere|c2raed464-other|||".to_owned(),
+            format!("efv-51bb06807c269fec|{project}|||"),
         ]
     );
 }
@@ -1347,6 +1482,14 @@ fn retire_worktree_removes_current_and_older_token_stacks_and_databases_but_leav
         &fixture.state.join("volumes"),
         &format!("app-wt-aaaaaaaaaaaa-db-data|app-wt-aaaaaaaaaaaa|{wt_path}||{old_token}|true"),
     );
+    // This old worktree stack once used a primary project that now has no
+    // labelled resources of its own. Its Compose-only database must stay.
+    append(
+        &fixture.state.join("containers"),
+        &format!("shared-web-1|app-shared-primary|{wt_path}||{old_token}"),
+    );
+    fixture.project_volume("app-shared-primary-mysql-data", "app-shared-primary");
+    fixture.project_volume("app-wt-bbbbbbbbbbbb-mysql-data", "app-wt-bbbbbbbbbbbb");
     // Primary checkout stack + database (must never be touched).
     append(
         &fixture.state.join("containers"),
@@ -1380,6 +1523,10 @@ fn retire_worktree_removes_current_and_older_token_stacks_and_databases_but_leav
         "{removed:?}"
     );
     assert!(
+        removed.contains(&"app-wt-bbbbbbbbbbbb-mysql-data".to_owned()),
+        "{removed:?}"
+    );
+    assert!(
         removed.contains(&"app-wt-aaaaaaaaaaaa-db-data".to_owned()),
         "{removed:?}"
     );
@@ -1397,9 +1544,10 @@ fn retire_worktree_removes_current_and_older_token_stacks_and_databases_but_leav
     );
     assert_eq!(
         fixture.state_lines("volumes"),
-        vec![format!(
-            "app-primary-db-data|app-primary|{primary_path}|||true"
-        )]
+        vec![
+            "app-shared-primary-mysql-data|app-shared-primary|||".to_owned(),
+            format!("app-primary-db-data|app-primary|{primary_path}|||true"),
+        ]
     );
 }
 
@@ -1524,7 +1672,7 @@ home = "/home/dev"
     assert_eq!(removed, vec![rendered_compact.clone()], "{body}");
     assert_eq!(
         fixture.state_lines("volumes"),
-        vec![format!("{unproduced_compact}|{project}|||false")],
+        vec![format!("{unproduced_compact}|{project}|||")],
         "unproduced compact volume must stay untouched"
     );
 }

@@ -112,6 +112,7 @@ pub struct RetireOutcome {
     pub gateway: GatewayRelease,
     /// Anonymous container volumes were preserved by `--keep-data`.
     pub anonymous_volumes_kept: bool,
+    pub anonymous_volumes_kept_for_unscoped_containers: bool,
 }
 
 impl RetireOutcome {
