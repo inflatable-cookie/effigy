@@ -226,7 +226,10 @@ services:
 #[test]
 fn candidate_host_mount_paths_maps_named_volume_targets_through_repo_bind() {
     let repo_root = temp_test_dir("candidate-targets");
-    let bind_roots = vec![(repo_root.path().to_path_buf(), "/workspace-root/demo".to_owned())];
+    let bind_roots = vec![(
+        repo_root.path().to_path_buf(),
+        "/workspace-root/demo".to_owned(),
+    )];
 
     let candidates = candidate_host_mount_paths(
         &repo_root,
