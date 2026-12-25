@@ -171,8 +171,6 @@ mod tests {
             .contains("does not match selected checkout"));
         assert_eq!(fs::read_dir(&first).unwrap().count(), 0);
         assert_eq!(fs::read_dir(&sibling).unwrap().count(), 0);
-        fs::remove_dir_all(first).unwrap();
-        fs::remove_dir_all(sibling).unwrap();
     }
 
     /// The probe plan is the invocation the prep executor is handed. It must
@@ -238,6 +236,5 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
