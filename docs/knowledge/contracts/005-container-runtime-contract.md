@@ -957,9 +957,14 @@ Reset then drops only the selected environment's object references through kerne
 `Objects::reset`; physical reclamation is kernel retention's responsibility.
 Sibling environment references survive.
 
-After a Colima stack teardown, Effigy asks the guest to sync and drop unused
-dentry and inode caches. The cache command starts from `/` on both the host and
-guest so Colima's working-directory forwarding does not reopen the checkout.
+After a Colima stack teardown, Effigy asks the guest to sync and drop its page,
+dentry and inode caches (`echo 3 > /proc/sys/vm/drop_caches`). A render file the
+guest read stays pinned by the guest page cache until that cache is dropped:
+clearing only dentries and inodes (`echo 2`) leaves the host Virtualization
+process holding descriptors for the file and its parent directories under each
+`.effigy/state/objects/<digest>` generation (effigy#1429). The cache command
+starts from `/` on both the host and guest so Colima's working-directory
+forwarding does not reopen the checkout.
 On macOS, a bounded check looks for open checkout descriptors in the
 Virtualization service identified by the profile's Lima disk. Confirmed
 survivors warn on stderr with the PID, a count, sample paths and the recovery

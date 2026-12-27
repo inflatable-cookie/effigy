@@ -156,6 +156,34 @@ fn prepare_for_exec_observed_reports_whether_render_was_reused() {
     });
 }
 #[test]
+fn repeated_prepare_reuses_an_unchanged_object_generation() {
+    let (_fixture, checkout, home) = fixture();
+    crate::with_test_effigy_home(&home, || {
+        let first = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
+        let digest = first.render.as_ref().unwrap().closure.digest().to_owned();
+        let path = first.render.as_ref().unwrap().path.clone();
+        // `container up` and `container down` both publish the selected
+        // environment's render. Unchanged inputs must reuse the one
+        // content-addressed generation instead of adding another directory
+        // for the guest to cache (effigy#1429).
+        for _ in 0..2 {
+            let next = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
+            let render = next.render.as_ref().unwrap();
+            assert_eq!(render.closure.digest(), digest);
+            assert_eq!(render.path, path);
+        }
+        let generations: Vec<_> = std::fs::read_dir(checkout.join(".effigy/state/objects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            generations.len(),
+            1,
+            "unchanged renders reuse one generation: {generations:?}"
+        );
+    });
+}
+#[test]
 fn a_render_generation_matches_across_state_home_paths() {
     let (fixture, checkout, home) = fixture();
     let other_home = fixture.path().join("other-home/.effigy");
