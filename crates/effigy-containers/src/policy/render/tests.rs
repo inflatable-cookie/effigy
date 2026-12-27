@@ -156,6 +156,59 @@ fn prepare_for_exec_observed_reports_whether_render_was_reused() {
     });
 }
 #[test]
+fn repeated_prepare_reuses_an_unchanged_object_generation() {
+    let (_fixture, checkout, home) = fixture();
+    crate::with_test_effigy_home(&home, || {
+        let first = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
+        let digest = first.render.as_ref().unwrap().closure.digest().to_owned();
+        let path = first.render.as_ref().unwrap().path.clone();
+        // `container up` and `container down` both publish the selected
+        // environment's render. Unchanged inputs must reuse the one
+        // content-addressed generation instead of adding another directory
+        // for the guest to cache (effigy#1429).
+        for _ in 0..2 {
+            let next = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
+            let render = next.render.as_ref().unwrap();
+            assert_eq!(render.closure.digest(), digest);
+            assert_eq!(render.path, path);
+        }
+        let generations: Vec<_> = std::fs::read_dir(checkout.join(".effigy/state/objects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            generations.len(),
+            1,
+            "unchanged renders reuse one generation: {generations:?}"
+        );
+    });
+}
+#[test]
+fn isolated_checkouts_publish_distinct_object_generations() {
+    let (_first_fixture, first_checkout, first_home) = fixture();
+    let (_second_fixture, second_checkout, second_home) = fixture();
+    let first = crate::with_test_effigy_home(&first_home, || {
+        crate::tests::fixture_prepared_policy(&first_checkout, Some("one")).unwrap()
+    });
+    let second = crate::with_test_effigy_home(&second_home, || {
+        crate::tests::fixture_prepared_policy(&second_checkout, Some("one")).unwrap()
+    });
+    let first_render = first.render.as_ref().unwrap();
+    let second_render = second.render.as_ref().unwrap();
+    assert_ne!(
+        first_render.closure.digest(),
+        second_render.closure.digest(),
+        "the closure records the checkout root, so isolated checkouts get distinct generations"
+    );
+    assert_ne!(first_render.path, second_render.path);
+    assert!(first_render
+        .path
+        .starts_with(first_checkout.join(".effigy/state/objects")));
+    assert!(second_render
+        .path
+        .starts_with(second_checkout.join(".effigy/state/objects")));
+}
+#[test]
 fn a_render_generation_matches_across_state_home_paths() {
     let (fixture, checkout, home) = fixture();
     let other_home = fixture.path().join("other-home/.effigy");
