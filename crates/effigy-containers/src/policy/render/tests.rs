@@ -184,6 +184,31 @@ fn repeated_prepare_reuses_an_unchanged_object_generation() {
     });
 }
 #[test]
+fn isolated_checkouts_publish_distinct_object_generations() {
+    let (_first_fixture, first_checkout, first_home) = fixture();
+    let (_second_fixture, second_checkout, second_home) = fixture();
+    let first = crate::with_test_effigy_home(&first_home, || {
+        crate::tests::fixture_prepared_policy(&first_checkout, Some("one")).unwrap()
+    });
+    let second = crate::with_test_effigy_home(&second_home, || {
+        crate::tests::fixture_prepared_policy(&second_checkout, Some("one")).unwrap()
+    });
+    let first_render = first.render.as_ref().unwrap();
+    let second_render = second.render.as_ref().unwrap();
+    assert_ne!(
+        first_render.closure.digest(),
+        second_render.closure.digest(),
+        "the closure records the checkout root, so isolated checkouts get distinct generations"
+    );
+    assert_ne!(first_render.path, second_render.path);
+    assert!(first_render
+        .path
+        .starts_with(first_checkout.join(".effigy/state/objects")));
+    assert!(second_render
+        .path
+        .starts_with(second_checkout.join(".effigy/state/objects")));
+}
+#[test]
 fn a_render_generation_matches_across_state_home_paths() {
     let (fixture, checkout, home) = fixture();
     let other_home = fixture.path().join("other-home/.effigy");
