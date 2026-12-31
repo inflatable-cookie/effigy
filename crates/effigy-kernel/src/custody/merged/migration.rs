@@ -12,6 +12,7 @@ use std::path::Path;
 
 use super::atomic::publish;
 pub use super::atomic::FileIdentity;
+use super::unsettled::Unsettled;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Provenance {
@@ -309,6 +310,26 @@ pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<A
         let file = trusted(&dir, &name, &proof)?;
         let live_identity = FileIdentity::of(&fs::fstat(file.as_raw_fd())?);
         let _lock = super::atomic::FileLock::exclusive(trusted(&dir, &name, &proof)?)?;
+        // An unsettled extent below the published one was never acknowledged or
+        // shown. Give it a durable record first, so recovery can be interrupted.
+        if super::atomic::pending_extent(&dir, &ready, live_identity).is_ok_and(|at| at.is_none()) {
+            if let Some(boundary) = super::unsettled::extent(&dir, &name, live_identity)?
+                .filter(|boundary| *boundary < proof.committed)
+            {
+                super::atomic::begin_append(
+                    &dir,
+                    &ready,
+                    live_identity,
+                    boundary,
+                    super::atomic::PENDING_UNACKNOWLEDGED,
+                )
+                .map_err(|error| {
+                    refused(format!(
+                        "its unsettled append could not be recovered ({error}), and no output was discarded"
+                    ))
+                })?;
+            }
+        }
         let pending = super::atomic::pending_append(&dir, &ready, live_identity)
             .map_err(|error| refused(format!("its pending append record is unusable ({error})")))?;
         if let Some(pending) = pending {
@@ -401,6 +422,7 @@ pub(super) struct Commit {
     name: FileName,
     proof: Provenance,
     record_identity: FileIdentity,
+    unsettled: Unsettled,
 }
 impl Commit {
     pub(super) fn lock(&self) -> io::Result<super::atomic::FileLock> {
@@ -420,28 +442,37 @@ impl Commit {
             ));
         }
         proof.canonical.device = FileIdentity::of(&live_stat).device;
+        let unsettled = Unsettled::open(&dir, &name, proof.canonical)?;
         Ok(Self {
             dir,
             ready,
             name,
             proof,
             record_identity,
+            unsettled,
         })
     }
     pub(super) fn extent(&self) -> u64 {
         self.proof.committed
     }
     pub(super) fn begin(&self) -> io::Result<()> {
+        self.begin_at(self.proof.committed)
+    }
+    fn begin_at(&self, committed: u64) -> io::Result<()> {
         super::atomic::begin_append(
             &self.dir,
             &self.ready,
             self.proof.canonical,
-            self.proof.committed,
+            committed,
             super::atomic::PENDING_UNACKNOWLEDGED,
         )
     }
-    /// Publish `extent`, or fail with readers still at the previous one. The
-    /// caller holds the log's lock, so nobody reads in between.
+    /// Publish `extent`, or fail with readers still at the previous one.
+    ///
+    /// Removing the pending record is visible before it is durable. The
+    /// unsettled mark bounds readers across that gap, so clearing it, once the
+    /// removal is synced, is what acknowledges the append. A writer that fails
+    /// or dies anywhere earlier leaves a bound behind without another step.
     pub(super) fn publish(&mut self, extent: u64) -> io::Result<()> {
         if self
             .dir
@@ -463,22 +494,20 @@ impl Commit {
         )?;
         let previous = std::mem::replace(&mut self.proof, proof).committed;
         crate::fault_point!(CaptureCommitAfterPublish)?;
-        if super::atomic::finish_append(&self.dir, &self.ready)? {
-            return Ok(());
+        self.unsettled.mark(previous)?;
+        let settled = match super::atomic::finish_append(&self.dir, &self.ready) {
+            Ok(true) => self.unsettled.clear(),
+            Ok(false) => Err(io::Error::other(
+                "the removal of the pending append record could not be synced",
+            )),
+            Err(error) => Err(error),
+        };
+        if settled.is_err() {
+            // The mark already holds readers and the next admission on this
+            // boot. The record says the same after a reboot, if it can be kept.
+            let _ = self.begin_at(previous);
         }
-        // A crash could bring the pending record back after this extent was
-        // acknowledged, and recovery would then take acknowledged output away.
-        // Put it back now, so the append fails here and after a reboot alike.
-        super::atomic::begin_append(
-            &self.dir,
-            &self.ready,
-            self.proof.canonical,
-            previous,
-            super::atomic::PENDING_UNACKNOWLEDGED,
-        )?;
-        Err(io::Error::other(
-            "the removal of the pending append record could not be synced",
-        ))
+        settled
     }
     /// Forget the retained files once the log durably names them.
     pub(super) fn retained_named(&mut self) -> io::Result<()> {
@@ -533,8 +562,13 @@ fn readable(path: &Path) -> io::Result<(DirFd, FileName, File, PlainLog)> {
         return Err(refused("canonical read identity changed"));
     }
     let live_identity = FileIdentity::of(&stat);
-    let committed = super::atomic::pending_extent(&dir, &ready, live_identity)?
-        .map_or(proof.committed, |before| before.min(proof.committed));
+    let committed = [
+        super::atomic::pending_extent(&dir, &ready, live_identity)?,
+        super::unsettled::extent(&dir, &name, live_identity)?,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(proof.committed, u64::min);
     let log = PlainLog {
         identity: live_identity,
         length: committed,

@@ -2,6 +2,7 @@
 pub(crate) mod atomic;
 mod migration;
 mod styles;
+mod unsettled;
 use effigy_core::terminal_text::StyledSpan;
 pub use migration::{FileIdentity, PlainLog, PlainRead, RecoveredAppend, RetainedBytes};
 use std::fs::File;
@@ -439,5 +440,67 @@ mod tests {
         assert!(log.append(b"late").is_err());
         drop(log);
         restart_recovers(&path, b"acknowledged\n", b"uncertain\n");
+    }
+    /// Fails or kills the writer after its pending record is unlinked, with no
+    /// record put back, and proves the append stays invisible until the next
+    /// admission retains it.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_pending_removal_that_never_settles_is_bounded_without_restoring_the_record() {
+        use crate::fault::{self, Fault, Point};
+        use std::os::unix::fs::PermissionsExt;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                fault::hook(None);
+                fault::arm(None);
+            }
+        }
+        for killed in [false, true] {
+            let home = effigy_test_support::short_tempdir("mk-").unwrap();
+            let path = home.path().join("app.log");
+            let mut log = MergedLog::prepare_test(&path).unwrap();
+            log.append(b"acknowledged\n").unwrap();
+            let directory = home.path().to_owned();
+            let mode = move |mode| {
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            let read_only = mode.clone();
+            let _reset = Reset;
+            fault::arm_point(Point::CapturePendingSync, Fault::Enospc);
+            fault::hook(Some(Box::new(move |at| {
+                if at == Point::CapturePendingSync {
+                    if killed {
+                        // Unwinding runs none of the writer's later steps.
+                        std::panic::panic_any("writer killed");
+                    }
+                    read_only(0o500); // no record can be put back
+                }
+            })));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                log.append(b"never settled\n")
+            }));
+            mode(0o700);
+            assert_eq!(result.is_err(), killed);
+            assert!(!result.is_ok_and(|append| append.is_ok()));
+            fault::hook(None);
+            fault::arm(None);
+            drop(log);
+            assert!(
+                !std::fs::read_dir(home.path()).unwrap().any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".pending")),
+                "the scenario needs the record to be gone"
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    MergedLog::read_plain(&path, None, 0, 4096).unwrap().bytes,
+                    b"acknowledged\n"
+                );
+            }
+            restart_recovers(&path, b"acknowledged\n", b"never settled\n");
+        }
     }
 }

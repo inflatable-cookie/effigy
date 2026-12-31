@@ -1621,9 +1621,16 @@ Host canonical reads use the existing nonblocking kernel file-lock boundary.
 Writer lock acquisition
 is bounded to 500 ms; a stalled reader cannot hold cleanup indefinitely.
 A host append is acknowledged only once its pending record's removal is synced.
-If that sync fails, the writer puts the record back while it still holds the
-log's lock, reports the append as failed and stops capture, so no reader sees an
-extent that a reboot could revoke. Its pending records carry version 2 to say so.
+The unlink is visible before that sync, so the writer first marks the previous
+extent in an unsynced `.host-log-unsettled` file and clears the mark after the
+sync; clearing it is the acknowledgement. Readers and the next admission honour
+that mark on the boot that wrote it. A writer that fails or dies in between
+therefore leaves readers at the previous extent with nothing left to restore,
+and admission recovers the append like any other. Another boot ignores the mark:
+what it reads is already on disk, so a missing pending record is a durable
+commit. After a failed sync the writer also tries to put the record back, so a
+reboot agrees; if storage refuses that too, the disk decides on the next boot.
+Host pending records carry version 2.
 A version 1 record from an older writer proves nothing about an extent published
 after it, so recovery refuses that one combination instead of cutting it back.
 A managed journal, which no later run reopens, still acknowledges bytes whose
