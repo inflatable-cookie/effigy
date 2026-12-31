@@ -183,6 +183,9 @@ pub(in crate::runner) struct HostProcessStatus {
     pub log: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
+    /// The same failure repeating on the restart backoff (effigy#1437).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<host::StatusFailure>,
 }
 
 /// Panes and status observe the same owner run and typed lifecycle snapshot.
@@ -203,6 +206,8 @@ struct HostRunObservation {
     run: RunSummary,
     pid: Option<u32>,
     last_exit: Option<i32>,
+    /// The failure streak of a supervisor that is still retrying.
+    failure: Option<host::FailureStreak>,
     pane: HostPaneObservation,
 }
 
@@ -266,10 +271,19 @@ impl HostPaneIdentity {
             Observed::Verified(GateState::Free, _) => false,
             _ => return Err("host owner observation is unknown".to_owned()),
         };
+        let mut failure = None;
         let lifecycle = match lifecycle_from_effects(effects)
             .map_err(|_| "host lifecycle snapshot is unreadable")?
         {
             Some(state) => {
+                // A streak is a claim about the next retry: only a supervisor
+                // that is still alive makes it.
+                if state.status == host::HostLifecycleStatus::Failed
+                    && live
+                    && run.phase != Phase::Closed
+                {
+                    failure = state.failure.clone();
+                }
                 // A malformed or stale current observation is unknown, never missing.
                 let state = owner_observation(state, live && run.phase != Phase::Closed);
                 Some(
@@ -295,6 +309,7 @@ impl HostPaneIdentity {
         Ok(Some(HostRunObservation {
             pid,
             last_exit,
+            failure,
             pane: HostPaneObservation {
                 lifecycle,
                 phase: run.phase,
@@ -499,6 +514,7 @@ pub(in crate::runner) fn host_process_status(
                 state: HostProcessState::Unknown,
                 phase: None,
                 diagnostic: None,
+                failure: None,
                 pid: None,
                 last_exit: None,
                 listener: None,
@@ -536,6 +552,9 @@ pub(in crate::runner) fn host_process_status(
                     row.phase = Some(run.phase);
                     row.pid = observed.pid;
                     row.last_exit = observed.last_exit;
+                    row.failure = observed
+                        .failure
+                        .map(|streak| streak.status(&hp.name, &policy.name));
                     row.listener = hp
                         .listener
                         .as_ref()

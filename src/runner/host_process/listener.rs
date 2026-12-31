@@ -37,6 +37,9 @@ pub(super) struct HostGeneration<'a> {
     /// one: the observation that made the refusal terminal.
     pub(super) observed_status: Option<u16>,
     pub(super) probe: Option<ListenerProbeState>,
+    /// The streak this failed generation joins, published with its own
+    /// `failed` record (effigy#1437).
+    pub(super) failure: Option<FailureStreak>,
 }
 
 impl<'a> HostGeneration<'a> {
@@ -55,6 +58,7 @@ impl<'a> HostGeneration<'a> {
             diagnostic: None,
             observed_status: None,
             probe: None,
+            failure: None,
         }
     }
 
@@ -91,6 +95,7 @@ impl<'a> HostGeneration<'a> {
             diagnostic: self.diagnostic.clone(),
             observed_status: self.observed_status,
             probe: self.probe,
+            failure: self.failure.clone(),
         }
     }
 
@@ -160,17 +165,17 @@ pub(super) fn terminal_listener_state(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn supervise_managed_host_listener(
+pub(super) fn supervise_managed_host_listener<'a>(
     run: &mut effigy_kernel::run::Run<'_>,
     cx: &effigy_kernel::ctx::EffectContext,
     session: &EngineSession,
-    spec: &HostProcessRuntimeSpec,
+    spec: &'a HostProcessRuntimeSpec,
     environment: &HostEnvironment,
     supervisor_pid: u32,
     watch: Option<&effigy_kernel::supervise::OwnerWatch>,
     active: &mut bool,
     last: &mut Option<CustodyStop>,
-) -> Result<GenerationEnd, RunnerError> {
+) -> Result<GenerationEnd<'a>, RunnerError> {
     let listener = spec.listener.as_ref().ok_or_else(|| {
         RunnerError::task_invocation("managed listener supervisor has no listener declaration")
     })?;
@@ -204,12 +209,7 @@ pub(super) fn supervise_managed_host_listener(
         return Ok(GenerationEnd::Stopped);
     };
     if let Err(error) = reserved_port_is_free(&listener.bind) {
-        return finish_failed_generation(
-            run,
-            &mut state,
-            spec.process_name.as_str(),
-            error.to_string(),
-        );
+        return finish_failed_generation(state, spec.process_name.as_str(), error.to_string());
     }
     let mut child = match spawn_generation(
         run,
@@ -222,8 +222,7 @@ pub(super) fn supervise_managed_host_listener(
         Ok(child) => child,
         Err(error) => {
             return finish_failed_generation(
-                run,
-                &mut state,
+                state,
                 spec.process_name.as_str(),
                 format!("managed listener could not start: {error}"),
             )
@@ -251,18 +250,17 @@ pub(super) fn supervise_managed_host_listener(
         let stopped = matches!(error, ListenerStartupFailure::Stopped);
         let observed_status = error.observed_status();
         *last = Some(stop_generation(run, spec, &mut child, true));
-        append_log_line(
-            spec.output.as_ref(),
-            &format!("[effigy host-process] listener failed: {error}"),
-        );
+        let line = format!("[effigy host-process] listener failed: {error}");
         if stopped {
+            append_log_line(spec.output.as_ref(), &line);
             write_terminal_listener_state(run, spec, supervisor_pid)?;
             return Ok(GenerationEnd::Stopped);
         }
         state.diagnostic = Some(error.to_string());
         state.observed_status = observed_status;
-        state.write(run, HostLifecycleStatus::Failed)?;
-        return Ok(GenerationEnd::Exited(1));
+        // The supervisor writes the failed record and logs this line, or
+        // counts it when it repeats.
+        return Ok(GenerationEnd::failed(1, error.to_string(), line, state));
     }
 
     // A dependency may have been replaced while this generation was becoming
@@ -280,8 +278,7 @@ pub(super) fn supervise_managed_host_listener(
     if let Err(error) = active_paths(spec.gateway_root.as_deref()) {
         *last = Some(stop_generation(run, spec, &mut child, true));
         return finish_failed_generation(
-            run,
-            &mut state,
+            state,
             spec.process_name.as_str(),
             format!("listener route preparation failed: {error}"),
         );
@@ -299,8 +296,7 @@ pub(super) fn supervise_managed_host_listener(
         *last = Some(stop_generation(run, spec, &mut child, true));
         state.route_owner = None;
         return finish_failed_generation(
-            run,
-            &mut state,
+            state,
             spec.process_name.as_str(),
             format!("route publication failed: {error}"),
         );
@@ -417,21 +413,17 @@ pub(super) fn supervise_managed_host_listener(
     })
 }
 
-/// Record one generation that failed before it could serve, and report the
-/// generation as a failed exit so the declared restart policy applies.
-fn finish_failed_generation(
-    run: &mut effigy_kernel::run::Run<'_>,
-    state: &mut HostGeneration<'_>,
+/// Report one generation that failed before it could serve as a failed exit,
+/// so the declared restart policy applies. The supervisor writes its failed
+/// record, which carries the repeat count (effigy#1437).
+fn finish_failed_generation<'a>(
+    mut state: HostGeneration<'a>,
     process_name: &str,
     message: String,
-) -> Result<GenerationEnd, RunnerError> {
-    append_log_line(
-        state.spec.output.as_ref(),
-        &format!("[effigy host-process] listener `{process_name}` failed: {message}"),
-    );
-    state.diagnostic = Some(message);
-    state.write(run, HostLifecycleStatus::Failed)?;
-    Ok(GenerationEnd::Exited(1))
+) -> Result<GenerationEnd<'a>, RunnerError> {
+    let line = format!("[effigy host-process] listener `{process_name}` failed: {message}");
+    state.diagnostic = Some(message.clone());
+    Ok(GenerationEnd::failed(1, message, line, state))
 }
 
 /// A reserved port that already answers belongs to another process. This is
