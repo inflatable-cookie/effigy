@@ -972,6 +972,12 @@ fn hash_shared_service_identity(
         key.hash(hasher);
         value.to_string().hash(hasher);
     }
+    // An explicit `shm_size` changes the render, so it is part of the
+    // identity; an unset one hashes nothing, keeping the pinned v0.14.1 name.
+    if let Some(shm_size) = &service.shm_size {
+        "shm_size".hash(hasher);
+        shm_size.hash(hasher);
+    }
 }
 
 fn shared_service_project_name(service: &ManifestContainerServiceConfig) -> String {
@@ -1582,6 +1588,23 @@ mod tests {
             .map(|path| path.join(".effigy"));
 
         assert_ne!(Some(actual), real_home);
+    }
+
+    /// An explicit `shm_size` changes the shared render, so it changes the
+    /// shared project name; leaving it unset keeps the pinned name.
+    #[test]
+    fn shared_service_project_name_follows_an_explicit_shm_size() {
+        let service = |value: serde_json::Value| -> ManifestContainerServiceConfig {
+            serde_json::from_value(value).expect("shared postgres service")
+        };
+        let plain = service(serde_json::json!({"catalog": "postgres", "shared": true}));
+        let sized =
+            service(serde_json::json!({"catalog": "postgres", "shared": true, "shm_size": "1g"}));
+        let resized =
+            service(serde_json::json!({"catalog": "postgres", "shared": true, "shm_size": "512m"}));
+        let names = [&plain, &sized, &resized].map(|s| shared_service_project_name(s));
+        assert_ne!(names[0], names[1]);
+        assert_ne!(names[1], names[2]);
     }
 
     /// The shared service's Compose project name is pinned: an existing
