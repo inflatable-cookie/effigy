@@ -91,6 +91,7 @@ impl<'a> HostGeneration<'a> {
             diagnostic: self.diagnostic.clone(),
             observed_status: self.observed_status,
             probe: self.probe,
+            failure: None,
         }
     }
 
@@ -251,18 +252,21 @@ pub(super) fn supervise_managed_host_listener(
         let stopped = matches!(error, ListenerStartupFailure::Stopped);
         let observed_status = error.observed_status();
         *last = Some(stop_generation(run, spec, &mut child, true));
-        append_log_line(
-            spec.output.as_ref(),
-            &format!("[effigy host-process] listener failed: {error}"),
-        );
+        let line = format!("[effigy host-process] listener failed: {error}");
         if stopped {
+            append_log_line(spec.output.as_ref(), &line);
             write_terminal_listener_state(run, spec, supervisor_pid)?;
             return Ok(GenerationEnd::Stopped);
         }
         state.diagnostic = Some(error.to_string());
         state.observed_status = observed_status;
         state.write(run, HostLifecycleStatus::Failed)?;
-        return Ok(GenerationEnd::Exited(1));
+        // The supervisor logs this line, or counts it when it repeats.
+        return Ok(GenerationEnd::Failed {
+            code: 1,
+            cause: error.to_string(),
+            line,
+        });
     }
 
     // A dependency may have been replaced while this generation was becoming
@@ -425,13 +429,14 @@ fn finish_failed_generation(
     process_name: &str,
     message: String,
 ) -> Result<GenerationEnd, RunnerError> {
-    append_log_line(
-        state.spec.output.as_ref(),
-        &format!("[effigy host-process] listener `{process_name}` failed: {message}"),
-    );
-    state.diagnostic = Some(message);
+    let line = format!("[effigy host-process] listener `{process_name}` failed: {message}");
+    state.diagnostic = Some(message.clone());
     state.write(run, HostLifecycleStatus::Failed)?;
-    Ok(GenerationEnd::Exited(1))
+    Ok(GenerationEnd::Failed {
+        code: 1,
+        cause: message,
+        line,
+    })
 }
 
 /// A reserved port that already answers belongs to another process. This is

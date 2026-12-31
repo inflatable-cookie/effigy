@@ -258,6 +258,14 @@ pub(super) enum GenerationEnd {
     Stopped,
     /// The process ended by itself with `code`.
     Exited(i32),
+    /// The generation failed before it could serve, ending as `code`. `line`
+    /// is the full block its first occurrence logs; a repeat of the same
+    /// `cause` is counted instead (effigy#1437).
+    Failed {
+        code: i32,
+        cause: String,
+        line: String,
+    },
     /// A dependency's endpoint generation changed: replace regardless of the
     /// declared restart policy, as dependents always have.
     DependencyChanged,
@@ -282,6 +290,8 @@ fn supervise_generations(
     // A crash-looping child waits longer after each replacement generation, so
     // no restart limit is needed to keep it from spinning (effigy#341).
     let mut backoff = Duration::ZERO;
+    // The same failure repeating is logged once, then counted (effigy#1437).
+    let mut failures = FailureTracker::default();
     loop {
         if stop_requested(run, watch, spec) {
             break;
@@ -312,34 +322,61 @@ fn supervise_generations(
             )?
         };
         // A generation that ran for longer than the backoff cap was healthy:
-        // the next replacement starts from the declared delay again.
+        // the next replacement starts from the declared delay again, and a
+        // failure after it is a new one.
         if generation_started.elapsed() >= RESTART_BACKOFF_CAP {
             backoff = Duration::ZERO;
+            if matches!(end, GenerationEnd::Exited(_)) {
+                failures.reset();
+            }
         }
-        match end {
+        let (code, failure) = match end {
             GenerationEnd::Stopped => break,
             GenerationEnd::DependencyChanged => {
+                failures.reset();
                 wait_or_break(Duration::from_millis(spec.restart_delay_ms), || {
                     stop_requested(run, watch, spec)
                 });
+                continue;
             }
-            GenerationEnd::Exited(code) => {
-                if !spec.restart.restarts_after(code) {
-                    if spec.listener.is_some() {
-                        write_terminal_listener_state(run, spec, supervisor_pid)?;
-                    }
-                    outcome = Some(if code == 0 {
-                        WorkloadOutcome::Succeeded
-                    } else {
-                        WorkloadOutcome::Failed { code }
-                    });
-                    break;
-                }
-                wait_or_break(restart_backoff(&mut backoff, spec.restart_delay_ms), || {
-                    stop_requested(run, watch, spec)
-                });
+            GenerationEnd::Exited(code) => (
+                code,
+                (code != 0).then(|| FailureNote {
+                    cause: format!("exited with code {code}"),
+                    line: None,
+                }),
+            ),
+            GenerationEnd::Failed { code, cause, line } => (
+                code,
+                Some(FailureNote {
+                    cause,
+                    line: Some(line),
+                }),
+            ),
+        };
+        if !spec.restart.restarts_after(code) {
+            // Nothing retries, so the failure's full block is the only report.
+            if let Some(line) = failure.and_then(|note| note.line) {
+                append_log_line(spec.output.as_ref(), &line);
             }
+            if spec.listener.is_some() {
+                write_terminal_listener_state(run, spec, supervisor_pid)?;
+            }
+            outcome = Some(if code == 0 {
+                WorkloadOutcome::Succeeded
+            } else {
+                WorkloadOutcome::Failed { code }
+            });
+            break;
         }
+        let delay = restart_backoff(&mut backoff, spec.restart_delay_ms);
+        match failure {
+            Some(note) => {
+                note_failure(run, spec, supervisor_pid, &mut failures, &note, delay)?;
+            }
+            None => failures.reset(),
+        }
+        wait_or_break(delay, || stop_requested(run, watch, spec));
     }
     Ok((outcome, last))
 }
@@ -451,14 +488,14 @@ fn supervise_plain_host_process(
             // is unchanged.
             state.diagnostic = Some(error.to_string());
             state.write(run, HostLifecycleStatus::Failed)?;
-            append_log_line(
-                spec.output.as_ref(),
-                &format!(
+            return Ok(GenerationEnd::Failed {
+                code: 127,
+                cause: error.to_string(),
+                line: format!(
                     "[effigy host-process] failed to spawn `{}`: {error}",
                     spec.run
                 ),
-            );
-            return Ok(GenerationEnd::Exited(127));
+            });
         }
     };
     state.custody_nonce = Some(child.identity().nonce.clone());

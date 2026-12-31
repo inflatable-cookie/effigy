@@ -471,6 +471,19 @@ declared readiness and then detaches; that wait has no deadline of its own, so
 an app that compiles for minutes before it binds does not fail the `up`. If the
 bring-up is interrupted, the kernel stops what it started.
 
+A host process that fails keeps being replaced on its restart backoff (the
+declared delay, doubling to a 30-second cap, with no attempt limit), so a
+failure that clears by itself, such as macOS refusing access to a drive until
+it is granted, recovers without a new `up`. When the same failure repeats, the
+log keeps its first full block and then one summary line on the second
+occurrence and every tenth after it, naming the cause, the attempt count, when
+it began, the next retry and `effigy container <env> restart <process>` to retry
+at once. A different cause, or a generation that starts cleanly, begins a new
+count. `effigy container status` appends the same facts to the process's row,
+and `status --json` carries them under `host_processes[].failure`
+(`cause`, `attempts`, `since`, `next_retry`, `retry`) while the supervisor is
+still retrying.
+
 Before any host process starts, Effigy also checks the JavaScript install
 behind the process's package root against the checkout's lock, when the
 manifest declares `[package_manager].js` and the lock is the text Bun lock or

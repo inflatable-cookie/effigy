@@ -37,6 +37,7 @@ use effigy_kernel::supervise::EngineSession;
 mod configuration;
 mod dependencies;
 mod dependency_drift;
+mod failure_streak;
 mod fs_relay;
 mod kernel_run;
 mod listener;
@@ -47,6 +48,8 @@ mod temp;
 use configuration::*;
 pub(in crate::runner) use configuration::{validate_host_process_preflight, write_private_json};
 use dependencies::*;
+use failure_streak::{note_failure, FailureNote, FailureTracker};
+pub(in crate::runner) use failure_streak::{FailureStreak, StatusFailure};
 use listener::*;
 #[cfg(test)]
 pub(in crate::runner) use listener_wait::take_listener_progress;
@@ -238,6 +241,10 @@ struct HostLifecycleObservation {
     /// Latest supervisor probe, independent of whether a route was published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     probe: Option<ListenerProbeState>,
+    /// The same failure repeating on the restart backoff, from its second
+    /// occurrence (effigy#1437).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failure: Option<FailureStreak>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1153,6 +1160,62 @@ mod tests {
             "a stop during backoff is taken, not refused: {report:?}"
         );
         assert!(group_members(pid).is_empty(), "the leader is closed");
+    }
+
+    /// A generation that cannot even spawn keeps retrying on its backoff, but
+    /// the log keeps one full block, then counts the repeats, and status names
+    /// the cause, the count and the command that retries now (effigy#1437).
+    #[test]
+    fn host_process_repeating_launch_failure_is_summarised_not_repeated() {
+        let fixture = fixture();
+        fs::create_dir(fixture.checkout.join("gone")).expect("the process's cwd");
+        // The first generation removes its own working directory, so every
+        // replacement fails to launch in the same way.
+        let mut crashing = host_process(
+            "crash",
+            "cd .. && rmdir gone && exit 3",
+            HostProcessRestart::Always,
+        );
+        crashing.cwd = PathBuf::from("gone");
+        let policy = policy(&fixture.checkout, vec![crashing]);
+        super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+            .expect("the host process starts");
+        let log = host_process_dir_for_policy(&fixture.checkout, &policy).join("crash.log");
+        let status = || super::kernel_run::host_process_status(&fixture.checkout, &policy);
+        wait_until("the launch failure to repeat", || {
+            status()[0]
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.attempts >= 4)
+        });
+        let text = fs::read_to_string(&log).expect("process log");
+        let after = status();
+        let failure = after[0].failure.as_ref().expect("the streak in status");
+        assert_eq!(failure.retry, "effigy container web restart crash");
+        assert!(!failure.cause.is_empty(), "{failure:?}");
+        let row = failure.text();
+        assert!(
+            row.contains("failing the same way") && row.contains("next retry"),
+            "{row}"
+        );
+        assert_eq!(
+            text.matches("failed to spawn").count(),
+            1,
+            "the full block is logged once: {text}"
+        );
+        let summaries = text.matches("failed the same way").count();
+        assert!(
+            (1..=1 + failure.attempts as usize / 10).contains(&summaries),
+            "repeats are counted, not repeated ({summaries} summaries for {} attempts): {text}",
+            failure.attempts
+        );
+        assert!(
+            text.contains("retry now: effigy container web restart crash"),
+            "{text}"
+        );
+        let report =
+            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
+        assert!(report.complete(), "{report:?}");
     }
 
     /// A process that exits by itself is recorded with its exit and its last

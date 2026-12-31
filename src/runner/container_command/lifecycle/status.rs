@@ -168,6 +168,9 @@ pub(super) fn annotate_host_process_status(
         if let Some(diagnostic) = &row.diagnostic {
             text.push_str(&format!(": {diagnostic}"));
         }
+        if let Some(failure) = &row.failure {
+            text.push_str(&format!("; {}", failure.text()));
+        }
     }
     annotate_gateway_route_status(text, gateway_routes, false)
 }
