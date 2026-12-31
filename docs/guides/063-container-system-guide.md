@@ -478,11 +478,14 @@ it is granted, recovers without a new `up`. When the same failure repeats, the
 log keeps its first full block and then one summary line on the second
 occurrence and every tenth after it, naming the cause, the attempt count, when
 it began, the next retry and `effigy container <env> restart <process>` to retry
-at once. A different cause, or a generation that starts cleanly, begins a new
-count. `effigy container status` appends the same facts to the process's row,
-and `status --json` carries them under `host_processes[].failure`
-(`cause`, `attempts`, `since`, `next_retry`, `retry`) while the supervisor is
-still retrying.
+at once. A different cause (another exit code or HTTP status counts as one), a
+clean exit, a dependency-driven replacement, or a generation that ran for at
+least the 30-second cap begins a new count. `effigy container status` appends
+the same facts to the process's row, and `status --json` carries them under
+`host_processes[].failure` (`cause`, `attempts`, `since`, `next_retry`,
+`retry`) from the second occurrence, while the supervisor is still retrying a
+launch, listener startup or route failure. Repeated non-zero exits of a running
+process are counted in the log only.
 
 Before any host process starts, Effigy also checks the JavaScript install
 behind the process's package root against the checkout's lock, when the

@@ -11,9 +11,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-use super::{kernel_run, HostLifecycleStatus};
-use crate::runner::error::RunnerError;
-
 /// The longest cause a summary or status row repeats.
 const CAUSE_MAX_CHARS: usize = 240;
 /// After the second occurrence the log counts again every this many attempts.
@@ -107,22 +104,34 @@ fn one_line(cause: &str) -> String {
     cut
 }
 
-/// What makes two failures the same: the cause with its numbers (pids,
-/// generations, timings) blanked, so only the words are compared.
+/// What makes two failures the same: the cause with its incidental numbers
+/// (pids, generations, ports, timings) blanked, so only the words are compared.
+/// A number that names the failure, an exit code or an HTTP status, is kept: a
+/// listener that answered 503 and then 404 has changed its cause.
 fn fingerprint(cause: &str) -> String {
+    const KEPT: [&str; 3] = ["code ", "HTTP ", "status "];
     let mut print = String::with_capacity(cause.len());
-    let mut in_digits = false;
+    let mut digits = String::new();
+    let flush = |print: &mut String, digits: &mut String| {
+        if digits.is_empty() {
+            return;
+        }
+        if KEPT.iter().any(|name| print.ends_with(name)) {
+            print.push_str(digits);
+        } else {
+            print.push('#');
+        }
+        digits.clear();
+    };
     for character in cause.chars() {
         if character.is_ascii_digit() {
-            if !in_digits {
-                print.push('#');
-            }
-            in_digits = true;
+            digits.push(character);
         } else {
+            flush(&mut print, &mut digits);
             print.push(character);
-            in_digits = false;
         }
     }
+    flush(&mut print, &mut digits);
     print
 }
 
@@ -146,9 +155,14 @@ pub(super) struct FailureTracker {
 impl FailureTracker {
     /// Records one failed generation that will be retried after `retry_in`.
     /// A different cause starts a new streak.
-    pub(super) fn record(&mut self, cause: &str, now: SystemTime, retry_in: Duration) -> Recorded {
-        let cause = one_line(cause);
-        let print = fingerprint(&cause);
+    pub(super) fn record(
+        &mut self,
+        note: &FailureNote,
+        now: SystemTime,
+        retry_in: Duration,
+    ) -> Recorded {
+        let cause = one_line(&note.cause);
+        let print = note.key.clone();
         let now_unix = unix(now);
         let next_retry_unix = now_unix.saturating_add(retry_in.as_secs_f64().ceil() as u64);
         let streak = match &mut self.streak {
@@ -184,26 +198,42 @@ impl FailureTracker {
     }
 }
 
-/// What a failed generation that will be retried hands the tracker. `line` is
-/// the full block logged for the first occurrence; a plain exit has none, as
-/// its own lines are already in the log.
+/// What a failed generation hands the tracker. `key` is what makes two
+/// failures the same; `line` is the full block logged for the first
+/// occurrence, and a plain exit has none, as its own lines are in the log.
 pub(super) struct FailureNote {
-    pub(super) cause: String,
+    key: String,
+    cause: String,
     pub(super) line: Option<String>,
 }
 
-/// Records one retried failure: logs its first full block or a repeat's
-/// summary, and publishes the streak on the lifecycle record from the second
-/// occurrence, so `container status` reports it.
-pub(super) fn note_failure(
-    run: &mut effigy_kernel::run::Run<'_>,
+impl FailureNote {
+    /// A generation that failed before it could serve.
+    pub(super) fn launch(cause: &str, line: String) -> Self {
+        Self {
+            key: fingerprint(&one_line(cause)),
+            cause: cause.to_owned(),
+            line: Some(line),
+        }
+    }
+
+    /// A generation that ended with a non-zero `code`: each code is its own cause.
+    pub(super) fn exit(code: i32) -> Self {
+        Self {
+            key: format!("exit:{code}"),
+            cause: format!("exited with code {code}"),
+            line: None,
+        }
+    }
+}
+
+/// Logs what one retried failure asks for: its first full block, or a repeat's
+/// summary.
+pub(super) fn log_recorded(
     spec: &super::HostProcessRuntimeSpec,
-    supervisor_pid: u32,
-    tracker: &mut FailureTracker,
     note: &FailureNote,
-    retry_in: Duration,
-) -> Result<(), RunnerError> {
-    let recorded = tracker.record(&note.cause, SystemTime::now(), retry_in);
+    recorded: &Recorded,
+) {
     if recorded.full_block {
         if let Some(line) = &note.line {
             super::append_log_line(spec.output.as_ref(), line);
@@ -217,33 +247,6 @@ pub(super) fn note_failure(
                 .summary_line(&spec.process_name, &spec.environment),
         );
     }
-    if recorded.streak.attempts >= 2 {
-        publish_streak(run, supervisor_pid, &recorded.streak)?;
-    }
-    Ok(())
-}
-
-/// Adds the streak to this supervisor's own failed record. Any other record
-/// (a newer generation, a stop) is left as it is.
-fn publish_streak(
-    run: &mut effigy_kernel::run::Run<'_>,
-    supervisor_pid: u32,
-    streak: &FailureStreak,
-) -> Result<(), RunnerError> {
-    let effects = run
-        .effects()
-        .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
-    let Some(mut state) = kernel_run::lifecycle_from_effects(&effects)? else {
-        return Ok(());
-    };
-    if state.status != HostLifecycleStatus::Failed
-        || state.supervisor_pid != supervisor_pid
-        || state.failure.as_ref() == Some(streak)
-    {
-        return Ok(());
-    }
-    state.failure = Some(streak.clone());
-    kernel_run::publish_lifecycle(run, &state)
 }
 
 #[cfg(test)]
@@ -254,16 +257,20 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(seconds)
     }
 
+    fn launch(cause: &str) -> FailureNote {
+        FailureNote::launch(cause, String::new())
+    }
+
     const TCC: &str = "managed listener could not start: Operation not permitted (os error 1) for /Volumes/Stash/api";
 
     #[test]
     fn identical_failures_count_up_from_the_first() {
         let mut tracker = FailureTracker::default();
-        let first = tracker.record(TCC, at(1_000), Duration::from_secs(30));
+        let first = tracker.record(&launch(TCC), at(1_000), Duration::from_secs(30));
         assert!(first.full_block && !first.summarise);
         assert_eq!(first.streak.attempts, 1);
 
-        let second = tracker.record(TCC, at(1_030), Duration::from_secs(30));
+        let second = tracker.record(&launch(TCC), at(1_030), Duration::from_secs(30));
         assert!(!second.full_block && second.summarise);
         assert_eq!(second.streak.attempts, 2);
         assert_eq!(
@@ -275,8 +282,11 @@ mod tests {
         // Attempts 3 to 9 are counted but not logged; the tenth is.
         let logged: Vec<u32> = (3..=20)
             .filter_map(|attempt| {
-                let recorded =
-                    tracker.record(TCC, at(1_000 + 30 * attempt), Duration::from_secs(30));
+                let recorded = tracker.record(
+                    &launch(TCC),
+                    at(1_000 + 30 * attempt),
+                    Duration::from_secs(30),
+                );
                 assert_eq!(recorded.streak.attempts, attempt as u32);
                 assert!(!recorded.full_block);
                 recorded.summarise.then_some(recorded.streak.attempts)
@@ -289,12 +299,12 @@ mod tests {
     fn numbers_in_a_cause_do_not_make_it_a_different_failure() {
         let mut tracker = FailureTracker::default();
         tracker.record(
-            "exited with code 1 after 12ms (pid 4410)",
+            &launch("exited with code 1 after 12ms (pid 4410)"),
             at(0),
             Duration::ZERO,
         );
         let again = tracker.record(
-            "exited with code 1 after 9ms (pid 77)",
+            &launch("exited with code 1 after 9ms (pid 77)"),
             at(5),
             Duration::ZERO,
         );
@@ -302,12 +312,51 @@ mod tests {
     }
 
     #[test]
+    fn a_different_exit_code_or_http_status_is_a_different_failure() {
+        let mut tracker = FailureTracker::default();
+        let exit = |code| FailureNote::exit(code);
+        tracker.record(&exit(1), at(0), Duration::ZERO);
+        assert_eq!(
+            tracker
+                .record(&exit(1), at(1), Duration::ZERO)
+                .streak
+                .attempts,
+            2
+        );
+        let killed = tracker.record(&exit(137), at(2), Duration::ZERO);
+        assert_eq!(killed.streak.attempts, 1, "137 is not the failure 1 was");
+        assert_eq!(killed.streak.cause, "exited with code 137");
+
+        let refused = |status| {
+            launch(&format!(
+                "managed listener at 127.0.0.1:4000 answered /health with HTTP {status} where 200 is required"
+            ))
+        };
+        tracker.reset();
+        tracker.record(&refused(503), at(10), Duration::ZERO);
+        assert_eq!(
+            tracker
+                .record(&refused(503), at(11), Duration::ZERO)
+                .streak
+                .attempts,
+            2
+        );
+        assert_eq!(
+            tracker
+                .record(&refused(404), at(12), Duration::ZERO)
+                .streak
+                .attempts,
+            1
+        );
+    }
+
+    #[test]
     fn a_changed_cause_starts_a_new_streak() {
         let mut tracker = FailureTracker::default();
-        tracker.record(TCC, at(100), Duration::from_secs(30));
-        tracker.record(TCC, at(130), Duration::from_secs(30));
+        tracker.record(&launch(TCC), at(100), Duration::from_secs(30));
+        tracker.record(&launch(TCC), at(130), Duration::from_secs(30));
         let changed = tracker.record(
-            "managed listener could not start: No such file or directory (os error 2)",
+            &launch("managed listener could not start: No such file or directory (os error 2)"),
             at(160),
             Duration::from_secs(30),
         );
@@ -319,10 +368,10 @@ mod tests {
     #[test]
     fn a_clean_start_resets_the_streak() {
         let mut tracker = FailureTracker::default();
-        tracker.record(TCC, at(100), Duration::from_secs(30));
-        tracker.record(TCC, at(130), Duration::from_secs(30));
+        tracker.record(&launch(TCC), at(100), Duration::from_secs(30));
+        tracker.record(&launch(TCC), at(130), Duration::from_secs(30));
         tracker.reset();
-        let after = tracker.record(TCC, at(500), Duration::from_secs(30));
+        let after = tracker.record(&launch(TCC), at(500), Duration::from_secs(30));
         assert!(after.full_block, "the failure is new again: {after:?}");
         assert_eq!(after.streak.since_unix, 500);
     }

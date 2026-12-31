@@ -48,7 +48,7 @@ mod temp;
 use configuration::*;
 pub(in crate::runner) use configuration::{validate_host_process_preflight, write_private_json};
 use dependencies::*;
-use failure_streak::{note_failure, FailureNote, FailureTracker};
+use failure_streak::{log_recorded, FailureNote, FailureTracker};
 pub(in crate::runner) use failure_streak::{FailureStreak, StatusFailure};
 use listener::*;
 #[cfg(test)]

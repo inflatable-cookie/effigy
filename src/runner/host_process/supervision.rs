@@ -253,22 +253,40 @@ fn stop_report_path_for(spec: &HostProcessRuntimeSpec) -> PathBuf {
 }
 
 /// What one supervisor generation ended with.
-pub(super) enum GenerationEnd {
+pub(super) enum GenerationEnd<'a> {
     /// A stop was requested; the supervisor settles.
     Stopped,
     /// The process ended by itself with `code`.
     Exited(i32),
     /// The generation failed before it could serve, ending as `code`. `line`
     /// is the full block its first occurrence logs; a repeat of the same
-    /// `cause` is counted instead (effigy#1437).
+    /// `cause` is counted instead (effigy#1437). `state` is its failed record,
+    /// which the supervisor writes once it knows the repeat count.
     Failed {
         code: i32,
         cause: String,
         line: String,
+        state: Box<HostGeneration<'a>>,
     },
     /// A dependency's endpoint generation changed: replace regardless of the
     /// declared restart policy, as dependents always have.
     DependencyChanged,
+}
+
+impl<'a> GenerationEnd<'a> {
+    pub(super) fn failed(
+        code: i32,
+        cause: String,
+        line: String,
+        state: HostGeneration<'a>,
+    ) -> Self {
+        Self::Failed {
+            code,
+            cause,
+            line,
+            state: Box::new(state),
+        }
+    }
 }
 
 /// One supervisor's generations. `None` means a stop was requested; `Some`
@@ -330,7 +348,7 @@ fn supervise_generations(
                 failures.reset();
             }
         }
-        let (code, failure) = match end {
+        let (code, failure, failed) = match end {
             GenerationEnd::Stopped => break,
             GenerationEnd::DependencyChanged => {
                 failures.reset();
@@ -339,23 +357,21 @@ fn supervise_generations(
                 });
                 continue;
             }
-            GenerationEnd::Exited(code) => (
+            GenerationEnd::Exited(code) => {
+                ((code), (code != 0).then(|| FailureNote::exit(code)), None)
+            }
+            GenerationEnd::Failed {
                 code,
-                (code != 0).then(|| FailureNote {
-                    cause: format!("exited with code {code}"),
-                    line: None,
-                }),
-            ),
-            GenerationEnd::Failed { code, cause, line } => (
-                code,
-                Some(FailureNote {
-                    cause,
-                    line: Some(line),
-                }),
-            ),
+                cause,
+                line,
+                state,
+            } => (code, Some(FailureNote::launch(&cause, line)), Some(state)),
         };
         if !spec.restart.restarts_after(code) {
             // Nothing retries, so the failure's full block is the only report.
+            if let Some(state) = &failed {
+                state.write(run, HostLifecycleStatus::Failed)?;
+            }
             if let Some(line) = failure.and_then(|note| note.line) {
                 append_log_line(spec.output.as_ref(), &line);
             }
@@ -372,7 +388,15 @@ fn supervise_generations(
         let delay = restart_backoff(&mut backoff, spec.restart_delay_ms);
         match failure {
             Some(note) => {
-                note_failure(run, spec, supervisor_pid, &mut failures, &note, delay)?;
+                let recorded = failures.record(&note, std::time::SystemTime::now(), delay);
+                // A repeat's failed record carries its streak, so status never
+                // sees the failure without it.
+                if let Some(mut state) = failed {
+                    state.failure =
+                        (recorded.streak.attempts >= 2).then(|| recorded.streak.clone());
+                    state.write(run, HostLifecycleStatus::Failed)?;
+                }
+                log_recorded(spec, &note, &recorded);
             }
             None => failures.reset(),
         }
@@ -456,16 +480,16 @@ pub(super) fn stop_requested(
 
 /// The plain (non-listener) generation loop: spawn, wait, stop or restart.
 #[allow(clippy::too_many_arguments)]
-fn supervise_plain_host_process(
+fn supervise_plain_host_process<'a>(
     run: &mut Run<'_>,
     cx: &effigy_kernel::ctx::EffectContext,
     session: &EngineSession,
-    spec: &HostProcessRuntimeSpec,
+    spec: &'a HostProcessRuntimeSpec,
     environment: &HostEnvironment,
     watch: Option<&effigy_kernel::supervise::OwnerWatch>,
     active: &mut bool,
     last: &mut Option<CustodyStop>,
-) -> Result<GenerationEnd, RunnerError> {
+) -> Result<GenerationEnd<'a>, RunnerError> {
     let mut state = HostGeneration::new(spec, std::process::id(), &spec.runtime_generation);
     state.write(run, HostLifecycleStatus::Starting)?;
     let dependencies = {
@@ -487,15 +511,15 @@ fn supervise_plain_host_process(
             // (effigy#574). The plain exit record the restart policy reads
             // is unchanged.
             state.diagnostic = Some(error.to_string());
-            state.write(run, HostLifecycleStatus::Failed)?;
-            return Ok(GenerationEnd::Failed {
-                code: 127,
-                cause: error.to_string(),
-                line: format!(
+            return Ok(GenerationEnd::failed(
+                127,
+                error.to_string(),
+                format!(
                     "[effigy host-process] failed to spawn `{}`: {error}",
                     spec.run
                 ),
-            });
+                state,
+            ));
         }
     };
     state.custody_nonce = Some(child.identity().nonce.clone());
