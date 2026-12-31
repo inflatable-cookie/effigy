@@ -1601,8 +1601,18 @@ unacknowledged plain suffix. Effigy readers never expose that suffix. Host and
 managed journal writers publish a durable committed extent after syncing data.
 A synced pending record
 retains the prior extent until publication completes; a failed or interrupted
-append bounds reads to that prior extent and refuses a host restart for explicit
-operator recovery. Managed journal reads cap the first observed extent by the
+append bounds reads to that prior extent. The next host admission recovers it
+(effigy#1432). Holding the owner gate after predecessor settlement proves the
+writer dead, on this boot or an earlier one; a live owner refuses admission
+before its log is touched. Under the log's exclusive lock, recovery syncs every
+byte past the prior extent into a private `.unacknowledged.<run>` record beside
+the log, cuts the log back to that extent on the same inode, then removes the
+pending record. An interrupted recovery repeats, readers never see past the
+extent, and the new run's log names the retained record. Effigy never deletes
+that record. Damaged or contradictory records, missing committed bytes and a
+failed recovery still refuse. That refusal names the log and its records and
+says to move them aside together; it never carries the generic advice to retry.
+Managed journal reads cap the first observed extent by the
 current extent and any pending append's prior boundary, retaining the verified
 guard identity. They serve committed bytes while the writer syncs, including
 the final drain, without waiting for its lock or exposing an uncommitted suffix.
@@ -1611,7 +1621,9 @@ Writer lock acquisition
 is bounded to 500 ms; a stalled reader cannot hold cleanup indefinitely.
 Failure syncing removal of a pending record after data and extent are durable
 does not uncommit those bytes: capture reports truncation and stops further
-appends, while recovery may require handling a resurrected pending record.
+appends. A pending record resurrected by a later crash looks the same as a crash
+before acknowledgement, so recovery then moves that one window to the retained
+record instead of exposing it.
 Managed front ends share one verified-output cursor for offsets, gaps, cutovers,
 UTF-8 boundaries and bounded partial lines. Host followers read through canonical
 provenance directly; text prefixes, CLI logs and pane style events adapt those

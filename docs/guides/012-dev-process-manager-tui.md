@@ -68,7 +68,11 @@ other names are muted. `NO_COLOR` or `EFFIGY_COLOR=never` turns colour off while
 keeping the glyphs and selected-tab mark.
 
 Effigy readers show only the committed extent. A failed or interrupted append
-stops capture and can refuse restart; preserve its files for operator recovery.
+stops capture. The next start, including one after a reboot, continues the log
+from its committed text and keeps the unfinished bytes in a private file beside
+it; the log names that file, and you can delete it once you don't need it. If the
+log or its records are damaged, the start is refused and lists the files to move
+aside together before starting again.
 Underlay and direct file reads are presentation-only: they can show a safe line
 awaiting sync that is later lost on crash, and acknowledge no durability.
 

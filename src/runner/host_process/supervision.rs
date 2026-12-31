@@ -136,8 +136,21 @@ pub(in crate::runner) fn supervise(mut session: EngineSession) -> Result<(), Run
     // Admission retains Gate(HostProcess) after every predecessor settled.
     spec.run_id = Some(run.id());
     // Publish a fresh canonical inode before the client can follow this run.
-    let log = effigy_kernel::custody::MergedLog::prepare(&mut run, &spec.log_file)
-        .map_err(|error| RunError::step_failed("host log legacy cutover", error))?;
+    let log =
+        effigy_kernel::custody::MergedLog::prepare(&mut run, &spec.log_file).map_err(|error| {
+            match error {
+                // Starting again meets this log unchanged, so its own sentence
+                // replaces the category's advice to retry (effigy#1432).
+                effigy_kernel::custody::SpawnError::Refused(reason) => {
+                    let message =
+                        format!("host process `{}` was refused: {reason}", spec.process_name);
+                    session.refused_message(Category::Refused, message.clone());
+                    RunError::reported(Category::Refused, message)
+                }
+                error => RunError::step_failed("host log admission", error),
+            }
+        })?;
+    let recovered = log.recovered().map(recovered_append_line);
     let environment = HostEnvironment::resolve(&spec)
         .map_err(|error| RunError::step_failed("host output environment provenance", error))?;
     let classified = environment
@@ -147,6 +160,9 @@ pub(in crate::runner) fn supervise(mut session: EngineSession) -> Result<(), Run
         effigy_kernel::custody::CanonicalOutput::new(log, &classified, cx.operation().limits())
             .map_err(|error| RunError::step_failed("host canonical output", error))?;
     spec.output = Some(output.clone());
+    if let Some(line) = recovered {
+        append_log_line(spec.output.as_ref(), &line);
+    }
     session.admitted(&mut run)?;
     let supervisor_pid = std::process::id();
     let watch = session.owner_watch().ok();
@@ -759,6 +775,17 @@ pub(super) fn append_log_line(
         // custody/stop receipts and the supervisor's final failed outcome.
         eprintln!("host canonical output failed; no message was acknowledged");
     }
+}
+
+/// What the log itself says about output its interrupted writer never committed.
+fn recovered_append_line(recovered: &effigy_kernel::custody::RecoveredAppend) -> String {
+    let kept = match &recovered.retained {
+        Some((name, bytes)) => {
+            format!("{bytes} uncommitted bytes were kept out of this log, in `{name}` beside it")
+        }
+        None => "it had written nothing".to_owned(),
+    };
+    format!("[effigy host-process] an earlier run was interrupted while writing this log; {kept}")
 }
 
 /// The replacement wait after one ended generation. A stop request ends it at

@@ -56,6 +56,7 @@ points! {
     CaptureCommitAfterPublish,
     CapturePendingRemoval,
     CapturePendingSync,
+    CaptureRecoveryTruncate,
     CaptureSetupAfterStdout,
     CaptureSetupBeforeThread,
     LogRead,

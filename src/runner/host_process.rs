@@ -1652,6 +1652,125 @@ os.execv('/bin/sleep', ['sleep', '60'])
         assert!(rows[0].listener.is_none(), "{rows:?}");
     }
 
+    /// Leaves `log` as a reboot in the middle of an append does: a pending
+    /// record written under another device number, and bytes past the extent.
+    /// Returns the pending record's path.
+    fn interrupt_append(log: &Path, suffix: &[u8]) -> PathBuf {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let digest = effigy_kernel::id::Digest::of(log.file_name().unwrap().as_encoded_bytes());
+        let ready = log.with_file_name(format!(".{}.host-log-ready", digest.hex()));
+        let record = read_json(&ready);
+        let mut identity = record["canonical"].clone();
+        identity["device"] = (identity["device"].as_u64().unwrap() + 1).into();
+        let pending = PathBuf::from(format!("{}.pending", ready.display()));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&pending)
+            .unwrap()
+            .write_all(
+                &serde_json::to_vec(&serde_json::json!({
+                    "version": 1, "identity": identity, "committed": record["committed"],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(log)
+            .unwrap()
+            .write_all(suffix)
+            .unwrap();
+        pending
+    }
+
+    /// A reboot that interrupted one process's log append costs the next start
+    /// nothing: every process comes back, and the log says what was kept aside
+    /// (effigy#1432).
+    #[test]
+    fn a_start_recovers_the_log_append_a_reboot_interrupted() {
+        let fixture = fixture();
+        let policy = policy(
+            &fixture.checkout,
+            vec![
+                host_process(
+                    "api",
+                    "echo api-up; exec /bin/sleep 120",
+                    HostProcessRestart::Never,
+                ),
+                host_process(
+                    "jobs",
+                    "echo jobs-up; exec /bin/sleep 120",
+                    HostProcessRestart::Never,
+                ),
+            ],
+        );
+        struct Stop<'a>(&'a Path, &'a EffectiveContainerPolicy);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                let _ = super::kernel_run::stop_host_processes_for_container(self.0, self.1);
+            }
+        }
+        let _guard = Stop(&fixture.checkout, &policy);
+        let start = || {
+            super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
+        };
+        let log = host_process_dir_for_policy(&fixture.checkout, &policy).join("jobs.log");
+        let text = || {
+            effigy_kernel::custody::MergedLog::read_plain(&log, None, 0, 64 * 1024)
+                .map(|read| String::from_utf8(read.bytes).unwrap())
+                .unwrap_or_default()
+        };
+        start().expect("first start");
+        wait_until("the first output", || text().contains("jobs-up"));
+        super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
+        let committed = text();
+
+        let pending = interrupt_append(&log, b"never acknowledged\n");
+        start().expect("the interrupted append is recovered");
+        wait_until("the second output", || {
+            text().matches("jobs-up").count() == 2
+        });
+        let recovered = text();
+        assert!(recovered.starts_with(&committed), "{recovered}");
+        assert!(!recovered.contains("never acknowledged"), "{recovered}");
+        assert!(!pending.exists());
+        let kept = recovered
+            .split('`')
+            .find(|name| name.contains(".unacknowledged."))
+            .expect("the log names the file that keeps the bytes");
+        assert_eq!(
+            fs::read(log.with_file_name(kept)).unwrap(),
+            b"never acknowledged\n"
+        );
+        let live = super::kernel_run::host_process_status(&fixture.checkout, &policy);
+        assert!(
+            live.iter().all(|row| row.state.as_str() == "running"),
+            "{live:?}"
+        );
+        super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
+
+        // A record recovery cannot read still refuses, and says what to do.
+        let pending = interrupt_append(&log, b"");
+        fs::write(&pending, b"{torn").unwrap();
+        let refused = start()
+            .expect_err("an unusable record is refused")
+            .to_string();
+        for named in [
+            "`jobs`",
+            log.to_str().unwrap(),
+            pending.file_name().unwrap().to_str().unwrap(),
+            "restarting unchanged fails the same way",
+        ] {
+            assert!(refused.contains(named), "missing {named}: {refused}");
+        }
+        for advice in ["retry", "try again"] {
+            assert!(!refused.contains(advice), "{refused}");
+        }
+    }
+
     /// Test-only transcription of the Underlay profile follower's import
     /// contract: `scripts/dev/profile_env.py` (`LOG_RESTART_MARKER`,
     /// `_file_identity`, `host_process_log`, `follow_log`), copied verbatim.
@@ -3447,9 +3566,8 @@ while True:
             .first()
             .and_then(|status| status.pid)
             .expect("custody receipt names the child group");
-        // This fixture isolates route succession. A kill inside durable append
-        // must instead refuse restart for operator recovery (covered by the
-        // kernel fault harness); never clear that pending barrier here.
+        // This fixture isolates route succession, so it kills the owner at a
+        // committed boundary. Recovering an interrupted append has its own test.
         let state_path = listener_state(&policy);
         let supervisor = read_json(&state_path)["supervisor_pid"].as_u64().unwrap() as i32;
         let log = host_process_dir_for_policy(&fixture.checkout, &policy).join("app.log");
@@ -3497,8 +3615,7 @@ while True:
         );
 
         // No `down`: the same checkout path replaces its own route on the next
-        // start after a committed-boundary crash. Interrupted appends remain
-        // an explicit operator-recovery refusal, not automatic route recovery.
+        // start after a committed-boundary crash.
         super::kernel_run::start_host_processes_for_container(&fixture.checkout, &policy, None)
             .expect("a successor run replaces the route its predecessor left");
         let successor = published_owner(domain);

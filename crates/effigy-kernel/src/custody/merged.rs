@@ -3,7 +3,7 @@ pub(crate) mod atomic;
 mod migration;
 mod styles;
 use effigy_core::terminal_text::StyledSpan;
-pub use migration::{FileIdentity, PlainLog, PlainRead};
+pub use migration::{FileIdentity, PlainLog, PlainRead, RecoveredAppend};
 use std::fs::File;
 #[cfg(test)]
 use std::fs::OpenOptions;
@@ -20,6 +20,7 @@ pub struct MergedLog {
     committed: u64,
     commit: migration::Commit,
     styles: styles::Styles,
+    recovered: Option<RecoveredAppend>,
 }
 
 impl MergedLog {
@@ -28,7 +29,10 @@ impl MergedLog {
 
     /// Admit the canonical log under a newly admitted host owner. Run
     /// admission proves predecessor settlement and retains the owner gate. A
-    /// path holding another writer's bytes is refused, never converted.
+    /// path holding another writer's bytes is refused, never converted. That
+    /// same proof makes an append left unfinished here a dead writer's, so it
+    /// is recovered; see [`recovered`](Self::recovered). `SpawnError::Refused`
+    /// is a condition that restarting unchanged cannot clear.
     pub fn prepare(run: &mut crate::run::Run<'_>, path: &Path) -> Result<Self, super::SpawnError> {
         run.verify_custody()?;
         if run.fence().resource.kind() != crate::id::ResourceKind::HostProcess
@@ -47,12 +51,27 @@ impl MergedLog {
             settlement: crate::run::Settlement::Retain,
             required: false,
         })?;
-        let file = migration::prepare(path, owner, &run.id().to_string())?;
-        let log = Self::from_file(path, file)?;
+        let admitted = migration::prepare(path, owner, &run.id().to_string()).map_err(|error| {
+            match migration::refusal(path, &error) {
+                Some(reason) => super::SpawnError::Refused(reason),
+                None => super::SpawnError::Io(error),
+            }
+        })?;
+        let log = Self::from_file(path, admitted)?;
         let identity = Self::identity(path)?;
         run.applied(
             &ticket,
-            serde_json::json!({"version":1,"canonical":identity.identity}),
+            match &log.recovered {
+                None => serde_json::json!({"version":1,"canonical":identity.identity}),
+                Some(recovered) => serde_json::json!({
+                    "version": 1,
+                    "canonical": identity.identity,
+                    "recovered": {
+                        "committed": recovered.committed,
+                        "retained": recovered.retained.as_ref().map(|(name, _)| name),
+                    },
+                }),
+            },
         )?;
         Ok(log)
     }
@@ -60,10 +79,15 @@ impl MergedLog {
     /// Open only a previously published canonical identity, never a legacy file.
     #[cfg(test)]
     fn open(path: &Path) -> io::Result<Self> {
-        Self::from_file(path, migration::open(path)?)
+        let admitted = migration::Admitted {
+            file: migration::open(path)?,
+            recovered: None,
+        };
+        Self::from_file(path, admitted)
     }
 
-    fn from_file(path: &Path, file: File) -> io::Result<Self> {
+    fn from_file(path: &Path, admitted: migration::Admitted) -> io::Result<Self> {
+        let migration::Admitted { file, recovered } = admitted;
         let commit = migration::Commit::open(path, &file)?;
         let committed = commit.extent();
         Ok(Self {
@@ -72,6 +96,7 @@ impl MergedLog {
             failed: false,
             committed,
             commit,
+            recovered,
         })
     }
 
@@ -83,6 +108,11 @@ impl MergedLog {
             std::fs::rename(path, path.with_extension("test-legacy"))?;
         }
         Self::from_file(path, migration::prepare(path, Self::TEST_OWNER, "test")?)
+    }
+
+    /// The unfinished append this admission recovered from a dead writer.
+    pub fn recovered(&self) -> Option<&RecoveredAppend> {
+        self.recovered.as_ref()
     }
 
     /// Read-only canonical provenance and snapshot extent.
@@ -266,11 +296,12 @@ mod tests {
                 MergedLog::read_plain(&path, None, 0, 4096).unwrap().bytes,
                 b"before\n"
             );
-            let retained = std::fs::read(&path).unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"before\nvalid but unacknowledged\n"
+            );
             drop(log);
-            // Restart the same writer with its canonical file still in place.
-            assert!(migration::prepare(&path, MergedLog::TEST_OWNER, "restart").is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), retained);
+            restart_recovers(&path, b"before\n", b"valid but unacknowledged\n");
         }
         let home = effigy_test_support::short_tempdir("mt-").unwrap();
         let path = home.path().join("app.log");
@@ -289,8 +320,69 @@ mod tests {
             .bytes
             .is_empty());
         drop(log);
-        assert!(migration::prepare(&path, MergedLog::TEST_OWNER, "restart").is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), torn);
+        restart_recovers(&path, b"", &torn);
+    }
+    /// The next owner starts at the committed extent, the bytes past it stay in
+    /// a private file, and its first append follows the committed text.
+    #[cfg(feature = "fault-injection")]
+    fn restart_recovers(path: &Path, committed: &[u8], unacknowledged: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        let admitted = migration::prepare(path, MergedLog::TEST_OWNER, "restart").unwrap();
+        let mut log = MergedLog::from_file(path, admitted).unwrap();
+        let recovered = log.recovered().unwrap().clone();
+        assert_eq!(recovered.committed, committed.len() as u64);
+        let (name, length) = recovered.retained.unwrap();
+        let kept = path.with_file_name(name);
+        assert_eq!(length, unacknowledged.len() as u64);
+        assert_eq!(std::fs::read(&kept).unwrap(), unacknowledged);
+        assert_eq!(
+            std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(path).unwrap(), committed);
+        log.append(b"after\n").unwrap();
+        assert_eq!(
+            MergedLog::read_plain(path, None, 0, 4096).unwrap().bytes,
+            [committed, b"after\n"].concat()
+        );
+    }
+    /// Recovery that stops part way loses nothing, and the next start finishes.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn an_interrupted_recovery_keeps_every_byte_and_is_finished_by_the_next_start() {
+        use crate::fault::{self, Fault, Point};
+        for point in [Point::CaptureRecoveryTruncate, Point::CapturePendingRemoval] {
+            let home = effigy_test_support::short_tempdir("mr-").unwrap();
+            let path = home.path().join("app.log");
+            let mut log = MergedLog::prepare_test(&path).unwrap();
+            log.append(b"before\n").unwrap();
+            // The extent is published but its pending record survives.
+            fault::arm_point(Point::CaptureCommitAfterPublish, Fault::Enospc);
+            assert!(log.append(b"window\n").is_err());
+            drop(log);
+            fault::arm_point(point, Fault::Enospc);
+            let error = migration::prepare(&path, MergedLog::TEST_OWNER, "first").unwrap_err();
+            assert!(fault::fired());
+            fault::arm(None);
+            let reason = migration::refusal(&path, &error).unwrap();
+            assert!(reason.contains("could not be recovered"), "{reason}");
+            let kept = reason
+                .split('`')
+                .find(|name| name.ends_with(".unacknowledged.first"))
+                .unwrap();
+            assert_eq!(
+                std::fs::read(path.with_file_name(kept)).unwrap(),
+                b"window\n"
+            );
+            assert_eq!(
+                MergedLog::read_plain(&path, None, 0, 4096).unwrap().bytes,
+                b"before\n"
+            );
+            let admitted = migration::prepare(&path, MergedLog::TEST_OWNER, "second").unwrap();
+            let mut log = MergedLog::from_file(&path, admitted).unwrap();
+            log.append(b"after\n").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"before\nafter\n");
+        }
     }
     #[cfg(feature = "fault-injection")]
     #[test]

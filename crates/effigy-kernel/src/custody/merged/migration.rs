@@ -1,7 +1,8 @@
 //! The canonical host log's admission. The caller holds the admitted
 //! host-process gate, so no predecessor can still own this path. A log without
 //! this writer's provenance is never read, renamed or overwritten: the writer
-//! refuses and leaves it for its operator to move aside once.
+//! refuses and leaves it for its operator to move aside once. An append that
+//! writer left unfinished is settled here, before the next writer opens.
 use crate::fs::{self, DirFd, FileName, Trust};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -19,8 +20,61 @@ struct Provenance {
     canonical: FileIdentity,
     committed: u64,
 }
-fn refused(reason: &str) -> io::Error {
-    io::Error::other(format!("host log admission refused: {reason}; retain the named data and repair the ownership/identity condition before restarting"))
+/// A condition a plain restart meets again, as opposed to a busy lock or a
+/// failed syscall. [`refusal`] turns it into its operator's sentence.
+#[derive(Debug)]
+struct Refusal(String);
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "host log admission refused: {}; retain the named data and repair the ownership/identity condition before restarting", self.0)
+    }
+}
+impl std::error::Error for Refusal {}
+fn refused(reason: impl Into<String>) -> io::Error {
+    io::Error::other(Refusal(reason.into()))
+}
+/// The operator's sentence for a refused admission: the log, every private
+/// record beside it and the one step that clears it. `None` for an error that
+/// may pass by itself.
+pub(super) fn refusal(path: &Path, error: &io::Error) -> Option<String> {
+    let Refusal(reason) = error.get_ref()?.downcast_ref()?;
+    let mut sentence = format!("host log `{}` cannot be used: {reason}", path.display());
+    let records = records(path);
+    if records.is_empty() {
+        sentence.push_str("; restarting unchanged fails the same way");
+        return Some(sentence);
+    }
+    let shown = records
+        .iter()
+        .take(RECORDS_SHOWN)
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    sentence.push_str(&format!("; its records in the same directory: {shown}"));
+    if let Some(more) = records.len().checked_sub(RECORDS_SHOWN).filter(|n| *n > 0) {
+        sentence.push_str(&format!(" and {more} more"));
+    }
+    sentence.push_str("; restarting unchanged fails the same way: move the log and all of these records aside together, keep them, then start again with a fresh log");
+    Some(sentence)
+}
+/// Records one refusal names, so the sentence fits a relayed event.
+const RECORDS_SHOWN: usize = 8;
+const ENTRIES_MAX: usize = 4096;
+fn records(path: &Path) -> Vec<String> {
+    let found = || -> io::Result<Vec<String>> {
+        let (dir, name, _, _) = names(path)?;
+        let prefix = hidden(&name, "")?;
+        let mut records: Vec<_> = dir
+            .list(ENTRIES_MAX)
+            .map_err(io)?
+            .into_iter()
+            .filter_map(|entry| entry.into_string().ok())
+            .filter(|entry| entry.starts_with(prefix.as_str()))
+            .collect();
+        records.sort_unstable();
+        Ok(records)
+    };
+    found().unwrap_or_default()
 }
 fn io(error: impl std::fmt::Display) -> io::Error {
     std::io::Error::other(error.to_string())
@@ -113,11 +167,103 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
     trusted(&dir, &name, &proof)
 }
 
+/// An append its dead writer never finished, as the next admission settled it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredAppend {
+    /// Where the log ends again: the boundary readers already enforced.
+    pub committed: u64,
+    /// The private file, beside the log, that keeps the bytes past that
+    /// boundary, and their count. `None` when the append had written nothing.
+    pub retained: Option<(String, u64)>,
+}
+/// An admitted canonical log, positioned at its committed extent.
+#[derive(Debug)]
+pub(super) struct Admitted {
+    pub(super) file: File,
+    pub(super) recovered: Option<RecoveredAppend>,
+}
+
+/// Settle the append `pending` describes. The caller proves its writer dead by
+/// holding the owner gate, and holds the log's exclusive lock.
+///
+/// The bytes past the boundary are copied and synced before the log is cut
+/// back, and the pending record goes last: until then readers stay at the same
+/// boundary, and an interruption here simply recovers again. A pending record
+/// can outlive its own commit, which looks the same as a crash before the
+/// append was acknowledged, so that window is retained rather than exposed.
+fn recover_append(
+    dir: &DirFd,
+    ready: &FileName,
+    file: &File,
+    (mut proof, record): (Provenance, FileIdentity),
+    boundary: u64,
+    nonce: &str,
+) -> io::Result<RecoveredAppend> {
+    let length = file.metadata()?.len();
+    if boundary > proof.committed || length < proof.committed {
+        return Err(refused(format!(
+            "an interrupted append is pending at byte {boundary}, but the log holds {length} bytes and records {} committed, so committed output is missing",
+            proof.committed
+        )));
+    }
+    let retained = if length > boundary {
+        let name = ready
+            .with_suffix(&format!(".unacknowledged.{nonce}"))
+            .map_err(io)?;
+        retain_suffix(dir, &name, file, boundary, length)?;
+        Some((name.as_str().to_owned(), length - boundary))
+    } else {
+        None
+    };
+    if proof.committed > boundary {
+        proof.committed = boundary;
+        proof.canonical = FileIdentity::of(&fs::fstat(file.as_raw_fd())?);
+        publish(dir, ready, &proof, nonce, Some(record))?;
+    }
+    crate::fault_point!(CaptureRecoveryTruncate)?;
+    file.set_len(boundary)?;
+    file.sync_all()?;
+    if !super::atomic::finish_append(dir, ready)? {
+        return Err(io::Error::other("its removal could not be synced"));
+    }
+    Ok(RecoveredAppend {
+        committed: boundary,
+        retained,
+    })
+}
+fn retain_suffix(dir: &DirFd, name: &FileName, log: &File, from: u64, to: u64) -> io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let (mut copy, _) = dir
+        .open_file(
+            name,
+            libc::O_WRONLY | libc::O_EXCL,
+            Some(0o600),
+            Trust::Private,
+        )
+        .map_err(io)?
+        .ok_or_else(|| io::Error::other("retained append creation missing"))?;
+    let written = (|| {
+        fs::fchmod(&copy, 0o600)?;
+        let mut log = log;
+        log.seek(SeekFrom::Start(from))?;
+        if std::io::copy(&mut log.take(to - from), &mut copy)? != to - from {
+            return Err(io::Error::other("the log changed while it was retained"));
+        }
+        copy.sync_all()?;
+        dir.sync().map_err(io)
+    })();
+    if written.is_err() {
+        // This call created the partial copy; the log still holds every byte.
+        let _ = dir.remove(name, false);
+    }
+    written
+}
+
 /// Admit this writer's canonical log, or refuse and leave any other content
-/// untouched. `nonce` names the ready publication's staging file.
-pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<File> {
+/// untouched. `nonce` names this admission's own private files.
+pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<Admitted> {
     let (dir, name, stage, ready) = names(path)?;
-    if let Some(proof) = record::<Provenance>(&dir, &ready)? {
+    if let Some((proof, record)) = record_identity::<Provenance>(&dir, &ready)? {
         if proof.owner != owner {
             return Err(refused("canonical provenance belongs to another owner"));
         }
@@ -140,15 +286,32 @@ pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<F
         let file = trusted(&dir, &name, &proof)?;
         let live_identity = FileIdentity::of(&fs::fstat(file.as_raw_fd())?);
         let _lock = super::atomic::FileLock::exclusive(trusted(&dir, &name, &proof)?)?;
-        if super::atomic::pending_extent(&dir, &ready, live_identity)?.is_some() {
-            return Err(refused("a failed or interrupted append remains pending; preserve the log and pending record for operator recovery"));
+        let pending = super::atomic::pending_extent(&dir, &ready, live_identity)
+            .map_err(|error| refused(format!("its pending append record is unusable ({error})")))?;
+        if let Some(boundary) = pending {
+            let recovered =
+                recover_append(&dir, &ready, &file, (proof, record), boundary, nonce).map_err(
+                    |error| match error.get_ref() {
+                        Some(inner) if inner.is::<Refusal>() => error,
+                        _ => refused(format!(
+                            "its interrupted append could not be recovered ({error}), and no output was discarded"
+                        )),
+                    },
+                )?;
+            return Ok(Admitted {
+                file,
+                recovered: Some(recovered),
+            });
         }
         if file.metadata()?.len() != proof.committed {
-            return Err(refused("canonical log has a torn or unacknowledged suffix; producer refused, preserve the file for operator recovery"));
+            return Err(refused("canonical log has a torn or unacknowledged suffix and no pending append explains it"));
         }
         file.sync_all()?;
         dir.sync().map_err(io)?;
-        return Ok(file);
+        return Ok(Admitted {
+            file,
+            recovered: None,
+        });
     }
     // No provenance: whatever holds this name came from another writer. It is
     // never served as canonical and never removed automatically.
@@ -156,6 +319,9 @@ pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<F
         return Err(refused(
             "the log at this path was written by an older Effigy; move it aside once and restart, because untrusted old content is never served",
         ));
+    }
+    if dir.entry(&stage).map_err(io)?.is_some() {
+        return Err(refused("an earlier first start was interrupted"));
     }
     let (file, stat) = dir
         .open_file(
@@ -194,7 +360,10 @@ pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<F
         ));
     }
     dir.sync().map_err(io)?;
-    Ok(file)
+    Ok(Admitted {
+        file,
+        recovered: None,
+    })
 }
 
 /// Durable extent publication. This is writer commit metadata, never terminal
@@ -403,11 +572,11 @@ mod tests {
         // Once the operator moves it aside the same path admits a canonical
         // log, and a second start reopens that one.
         std::fs::rename(&path, home.path().join("legacy-app.log")).unwrap();
-        let mut canonical = prepare(&path, [3; 32], "fresh").unwrap();
+        let mut canonical = prepare(&path, [3; 32], "fresh").unwrap().file;
         write_committed(&path, &mut canonical, b"safe\n");
         assert_eq!(std::fs::read(&path).unwrap(), b"safe\n");
         assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
-        let again = prepare(&path, [3; 32], "restart").unwrap();
+        let again = prepare(&path, [3; 32], "restart").unwrap().file;
         assert_eq!(
             again.metadata().unwrap().ino(),
             canonical.metadata().unwrap().ino()
@@ -446,7 +615,7 @@ mod tests {
         .unwrap();
         assert!(dir.entry(&name).unwrap().is_none());
         drop(file);
-        let mut recovered = prepare(&path, [3; 32], "restart").unwrap();
+        let mut recovered = prepare(&path, [3; 32], "restart").unwrap().file;
         let recovered_stat = crate::fs::fstat(recovered.as_raw_fd()).unwrap();
         assert_eq!(FileIdentity::of(&recovered_stat), canonical);
         write_committed(&path, &mut recovered, b"safe\n");
@@ -467,7 +636,7 @@ mod tests {
     fn reboot_renumbered_device_is_admitted_and_refreshed_on_commit() {
         let home = effigy_test_support::short_tempdir("lb-").unwrap();
         let path = home.path().join("app.log");
-        let mut writer = prepare(&path, [3; 32], "first").unwrap();
+        let mut writer = prepare(&path, [3; 32], "first").unwrap().file;
         write_committed(&path, &mut writer, b"before\n");
         drop(writer);
         let live = live_identity(&path);
@@ -485,7 +654,7 @@ mod tests {
                 .canonical,
             old
         );
-        let mut writer = prepare(&path, [3; 32], "restart").unwrap();
+        let mut writer = prepare(&path, [3; 32], "restart").unwrap().file;
         let commit = Commit::open(&path, &writer).unwrap();
         assert_eq!(commit.proof.canonical, live);
         drop(commit);
@@ -502,7 +671,7 @@ mod tests {
     fn persisted_inode_change_is_still_refused() {
         let home = effigy_test_support::short_tempdir("li-").unwrap();
         let path = home.path().join("app.log");
-        let mut writer = prepare(&path, [3; 32], "first").unwrap();
+        let mut writer = prepare(&path, [3; 32], "first").unwrap().file;
         write_committed(&path, &mut writer, b"before\n");
         drop(writer);
         let live = live_identity(&path);
@@ -517,27 +686,110 @@ mod tests {
         assert!(read(&path, None, 0, 4096).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
     }
-    #[test]
-    fn pre_reboot_pending_append_is_still_detected_and_refused() {
-        let home = effigy_test_support::short_tempdir("lp-").unwrap();
-        let path = home.path().join("app.log");
-        let mut writer = prepare(&path, [3; 32], "first").unwrap();
-        write_committed(&path, &mut writer, b"before\n");
-        drop(writer);
-        let live = live_identity(&path);
+    /// A log whose writer committed `before\n`, then left `suffix` behind a
+    /// pending record from another boot, where the device had another number.
+    fn interrupted_before_reboot(path: &Path, suffix: &[u8]) -> (DirFd, FileName) {
+        let mut writer = prepare(path, [3; 32], "first").unwrap().file;
+        write_committed(path, &mut writer, b"before\n");
+        let live = live_identity(path);
         let old = FileIdentity {
             device: live.device.wrapping_add(1),
             inode: live.inode,
         };
-        let (dir, _, _, ready) = names(&path).unwrap();
-        crate::custody::merged::atomic::begin_append(&dir, &ready, old, 7).unwrap();
+        rewrite_ready_identity(path, old);
+        let (dir, _, _, ready) = names(path).unwrap();
+        super::super::atomic::begin_append(&dir, &ready, old, 7).unwrap();
+        writer.write_all(suffix).unwrap();
+        (dir, ready)
+    }
+    #[test]
+    fn pre_reboot_pending_append_is_recovered_at_its_committed_extent() {
+        for suffix in [&b"never acknowledged\n"[..], b"\xc3", b""] {
+            let home = effigy_test_support::short_tempdir("lp-").unwrap();
+            let path = home.path().join("app.log");
+            let (dir, ready) = interrupted_before_reboot(&path, suffix);
+            let live = live_identity(&path);
+            // Readers hold the boundary before the restart as well as after it.
+            assert_eq!(read(&path, None, 0, 4096).unwrap().bytes, b"before\n");
+            let admitted = prepare(&path, [3; 32], "restart").unwrap();
+            let recovered = admitted.recovered.unwrap();
+            assert_eq!(recovered.committed, 7);
+            match recovered.retained {
+                Some((name, length)) => {
+                    assert_eq!(length, suffix.len() as u64);
+                    let kept = home.path().join(name);
+                    assert_eq!(std::fs::read(&kept).unwrap(), suffix);
+                    assert_eq!(std::fs::metadata(&kept).unwrap().mode() & 0o777, 0o600);
+                }
+                None => assert!(suffix.is_empty()),
+            }
+            assert_eq!(
+                super::super::atomic::pending_extent(&dir, &ready, live).unwrap(),
+                None
+            );
+            // The same inode continues, so a follower keeps its offset.
+            let mut writer = admitted.file;
+            write_committed(&path, &mut writer, b"after\n");
+            let next = read(&path, Some(live), 7, 4096).unwrap();
+            assert!(!next.cutover);
+            assert_eq!(next.bytes, b"after\n");
+            // Recovery happens once.
+            assert!(prepare(&path, [3; 32], "again")
+                .unwrap()
+                .recovered
+                .is_none());
+        }
+    }
+    #[test]
+    fn a_held_log_lock_leaves_a_pending_append_untouched() {
+        let home = effigy_test_support::short_tempdir("ll-").unwrap();
+        let path = home.path().join("app.log");
+        let (dir, ready) = interrupted_before_reboot(&path, b"in flight\n");
+        let _writer =
+            super::super::atomic::FileLock::exclusive(File::open(&path).unwrap()).unwrap();
+        let error = prepare(&path, [3; 32], "restart").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        // A busy lock can clear by itself, so it is not a refusal.
+        assert!(refusal(&path, &error).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), b"before\nin flight\n");
         assert_eq!(
-            crate::custody::merged::atomic::pending_extent(&dir, &ready, live).unwrap(),
+            super::super::atomic::pending_extent(&dir, &ready, live_identity(&path)).unwrap(),
             Some(7)
         );
-        let error = prepare(&path, [3; 32], "restart").unwrap_err().to_string();
-        assert!(error.contains("pending"), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
+    }
+    #[test]
+    fn an_unrecoverable_append_names_the_log_and_every_record_to_move() {
+        for damage in ["pending record", "committed bytes"] {
+            let home = effigy_test_support::short_tempdir("ln-").unwrap();
+            let path = home.path().join("app.log");
+            let (_, ready) = interrupted_before_reboot(&path, b"suffix\n");
+            let pending = format!("{}.pending", ready.as_str());
+            if damage == "pending record" {
+                std::fs::write(home.path().join(&pending), b"{torn").unwrap();
+            } else {
+                File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(3)
+                    .unwrap();
+            }
+            let log = std::fs::read(&path).unwrap();
+            let error = prepare(&path, [3; 32], "restart").unwrap_err();
+            let reason = refusal(&path, &error).unwrap();
+            for named in [path.to_str().unwrap(), ready.as_str(), &pending] {
+                assert!(reason.contains(&format!("`{named}`")), "{reason}");
+            }
+            assert!(reason.contains("fails the same way"), "{reason}");
+            assert_eq!(std::fs::read(&path).unwrap(), log);
+            // The step it names works.
+            let aside = home.path().join("aside");
+            std::fs::create_dir(&aside).unwrap();
+            for name in ["app.log", ready.as_str(), &pending] {
+                std::fs::rename(home.path().join(name), aside.join(name)).unwrap();
+            }
+            assert!(prepare(&path, [3; 32], "fresh").is_ok());
+        }
     }
     #[test]
     fn direct_reader_resets_on_new_inode_even_when_new_file_is_larger() {
@@ -551,7 +803,7 @@ mod tests {
         };
         assert!(read(&path, Some(old_identity), old.len(), 64 * 1024).is_err());
         std::fs::rename(&path, home.path().join("moved-aside")).unwrap();
-        let mut writer = prepare(&path, [3; 32], "cutover").unwrap();
+        let mut writer = prepare(&path, [3; 32], "cutover").unwrap().file;
         let safe = "safe output\n".repeat(100);
         write_committed(&path, &mut writer, safe.as_bytes());
         let result = read(&path, Some(old_identity), old.len(), 64 * 1024).unwrap();
@@ -590,7 +842,7 @@ mod tests {
     fn replacement_and_foreign_owner_are_left_untouched() {
         let home = effigy_test_support::short_tempdir("lm-").unwrap();
         let path = home.path().join("app.log");
-        let file = prepare(&path, [3; 32], "first").unwrap();
+        let file = prepare(&path, [3; 32], "first").unwrap().file;
         drop(file);
         assert!(prepare(&path, [4; 32], "other").is_err());
         let replacement = home.path().join("replacement");
