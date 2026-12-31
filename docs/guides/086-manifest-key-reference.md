@@ -744,6 +744,7 @@ At `containers.<name>.services.<name>`.
 | `catalog` (required) | string |  |
 | `config` | string |  |
 | `shared` | boolean |  |
+| `shm_size` | string | Size of the service's `/dev/shm`, as a Compose byte value such as `256m` or `1g`. Overrides any catalog default. Rendered as the service's `shm_size`. |
 | `variant` | string |  |
 | `<name>` | any value | Further keys are passed through. |
 

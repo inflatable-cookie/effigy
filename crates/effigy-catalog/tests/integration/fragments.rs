@@ -145,6 +145,7 @@ fn assemble_php_mariadb_redis_stack() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "app".to_string(),
             catalog: "php-fpm".to_string(),
             params: {
@@ -167,6 +168,7 @@ fn assemble_php_mariadb_redis_stack() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "db".to_string(),
             catalog: "mariadb".to_string(),
             params: {
@@ -181,6 +183,7 @@ fn assemble_php_mariadb_redis_stack() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "cache".to_string(),
             catalog: "redis".to_string(),
             params: HashMap::new(),
@@ -292,6 +295,7 @@ fn php_fpm_installs_configured_composer_global_packages() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "app".to_string(),
         catalog: "php-fpm".to_string(),
         params: {
@@ -341,6 +345,7 @@ fn php_fpm_supports_node_globals_and_pnpm_tooling() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "app".to_string(),
         catalog: "php-fpm".to_string(),
         params: {
@@ -444,6 +449,7 @@ fn php_fpm_supports_explicit_php_app_style_service_params() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "app".to_string(),
         catalog: "php-fpm".to_string(),
         params: {
@@ -573,6 +579,7 @@ fn php_fpm_publishes_host_ports_when_requested() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "app".to_string(),
         catalog: "php-fpm".to_string(),
         params: {
@@ -675,6 +682,7 @@ fn missing_required_param_error() {
     let resolver = CatalogResolver::new(Some(project.path().to_path_buf()));
     let assembler = ComposeAssembler::new(resolver);
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "keyed".to_string(),
         catalog: "needs-key".to_string(),
         params: HashMap::new(),
@@ -703,6 +711,7 @@ fn invalid_variant_error() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "web".to_string(),
         catalog: "nginx".to_string(),
         params: HashMap::new(),

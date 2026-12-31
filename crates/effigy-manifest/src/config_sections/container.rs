@@ -586,9 +586,46 @@ pub struct ManifestContainerServiceConfig {
     pub config: Option<String>,
     #[serde(default)]
     pub shared: Option<bool>,
+    /// Size of the service's `/dev/shm`, as a Compose byte value such as
+    /// `256m` or `1g`. Overrides any catalog default. Rendered as the
+    /// service's `shm_size`.
+    #[serde(default, deserialize_with = "deserialize_shm_size")]
+    pub shm_size: Option<String>,
     #[serde(flatten)]
     #[schemars(with = "BTreeMap<String, serde_json::Value>")]
     pub params: BTreeMap<String, toml::Value>,
+}
+
+/// Whether `value` is a Compose byte value: digits with an optional
+/// `b`, `k`/`kb`, `m`/`mb` or `g`/`gb` unit (case-insensitive).
+pub fn is_valid_shm_size(value: &str) -> bool {
+    let digits = value.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    let unit = &value[digits..];
+    if unit.is_empty() {
+        return true;
+    }
+    matches!(
+        unit.to_ascii_lowercase().as_str(),
+        "b" | "k" | "kb" | "m" | "mb" | "g" | "gb"
+    )
+}
+
+fn deserialize_shm_size<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = <Option<String> as serde::Deserialize>::deserialize(deserializer)?;
+    if let Some(raw) = value.as_deref() {
+        if !is_valid_shm_size(raw) {
+            return Err(serde::de::Error::custom(format!(
+                "`shm_size` must be a Compose byte value such as `256m` or `1g`; found `{raw}`"
+            )));
+        }
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]

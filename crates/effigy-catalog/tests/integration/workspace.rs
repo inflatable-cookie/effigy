@@ -92,6 +92,7 @@ fn workspace_rust_bun_assembles_with_defaults() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "workspace".to_string(),
         catalog: "workspace-rust-bun".to_string(),
         params: HashMap::new(),
@@ -166,6 +167,7 @@ fn workspace_rust_bun_publishes_host_ports_when_requested() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "workspace".to_string(),
         catalog: "workspace-rust-bun".to_string(),
         params: {
@@ -226,6 +228,7 @@ fn workspace_rust_bun_passes_chromium_browser_runtime_build_arg() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "workspace".to_string(),
         catalog: "workspace-rust-bun".to_string(),
         params: {
@@ -272,6 +275,7 @@ fn workspace_rust_bun_forwards_unknown_browser_runtime_to_build() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "workspace".to_string(),
         catalog: "workspace-rust-bun".to_string(),
         params: {
@@ -310,6 +314,7 @@ fn workspace_rust_bun_emits_named_volumes_for_subproject_dirs() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "workspace".to_string(),
         catalog: "workspace-rust-bun".to_string(),
         params: {
@@ -396,6 +401,7 @@ fn workspace_app_style_stack_assembles_with_bundled_fragments_only() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "workspace".to_string(),
             catalog: "workspace-rust-bun".to_string(),
             params: {
@@ -418,6 +424,7 @@ fn workspace_app_style_stack_assembles_with_bundled_fragments_only() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "postgres".to_string(),
             catalog: "postgres".to_string(),
             params: {
@@ -436,6 +443,7 @@ fn workspace_app_style_stack_assembles_with_bundled_fragments_only() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "dbgate".to_string(),
             catalog: "dbgate".to_string(),
             params: {
@@ -450,6 +458,7 @@ fn workspace_app_style_stack_assembles_with_bundled_fragments_only() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "mailpit".to_string(),
             catalog: "mailpit".to_string(),
             params: HashMap::new(),
@@ -457,6 +466,7 @@ fn workspace_app_style_stack_assembles_with_bundled_fragments_only() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "silo".to_string(),
             catalog: "silo".to_string(),
             params: HashMap::new(),
@@ -565,6 +575,7 @@ fn end_to_end_php_stack_assembles_every_service_asset() {
     // Simulate a real PHP client project with the full service stack.
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "app".to_string(),
             catalog: "php-fpm".to_string(),
             params: {
@@ -607,6 +618,7 @@ fn end_to_end_php_stack_assembles_every_service_asset() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "web".to_string(),
             catalog: "nginx".to_string(),
             params: {
@@ -633,6 +645,7 @@ fn end_to_end_php_stack_assembles_every_service_asset() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "db".to_string(),
             catalog: "mariadb".to_string(),
             params: {
@@ -655,6 +668,7 @@ fn end_to_end_php_stack_assembles_every_service_asset() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "cache".to_string(),
             catalog: "redis".to_string(),
             params: HashMap::new(),
@@ -662,6 +676,7 @@ fn end_to_end_php_stack_assembles_every_service_asset() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "sessions".to_string(),
             catalog: "memcached".to_string(),
             params: {

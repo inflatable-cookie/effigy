@@ -759,6 +759,7 @@ fn build_service_declarations(
             }
 
             Ok(ServiceDeclaration {
+                shm_size: service.shm_size.clone(),
                 name: name.clone(),
                 catalog: service.catalog.clone(),
                 params,
@@ -826,6 +827,7 @@ fn resolve_shared_service_bindings(
         let shared_project_name = shared_service_project_name(service);
         let output_dir = shared_service_output_dir(&shared_project_name)?;
         let declaration = ServiceDeclaration {
+            shm_size: service.shm_size.clone(),
             name: service_name.clone(),
             catalog: service.catalog.clone(),
             params: service
@@ -2236,6 +2238,46 @@ version = "16"
         for key in ["init", "stop_signal", "stop_grace_period"] {
             assert!(!document.services["db"].extra.contains_key(key), "{key}");
         }
+    }
+
+    #[test]
+    fn generated_compose_sizes_shared_memory_for_postgres_and_honours_an_override() {
+        let _lock = crate::test_env_lock();
+        let repo = tempfile::tempdir().expect("private checkout");
+        let root = repo.path().canonicalize().expect("canonical checkout");
+        std::fs::write(
+            root.join("effigy.toml"),
+            r#"
+[containers.web]
+primary_service = "app"
+working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "workspace-rust-bun"
+
+[containers.web.services.db]
+catalog = "postgres"
+
+[containers.web.services.big]
+catalog = "postgres"
+shm_size = "1g"
+"#,
+        )
+        .expect("manifest");
+        let policy = crate::load_container_policy(&root, Some("web")).expect("policy");
+        let yaml = policy
+            .read_compose(&policy.compose_files[0])
+            .expect("compose");
+        let document = GeneratedComposeDocument::parse("web", "test", &yaml).expect("compose YAML");
+        assert_eq!(
+            document.services["db"].extra["shm_size"].as_str(),
+            Some("256m")
+        );
+        assert_eq!(
+            document.services["big"].extra["shm_size"].as_str(),
+            Some("1g")
+        );
+        assert!(!document.services["app"].extra.contains_key("shm_size"));
     }
 
     #[test]

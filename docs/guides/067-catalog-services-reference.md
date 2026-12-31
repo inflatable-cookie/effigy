@@ -25,6 +25,10 @@ database = "my_app"
 catalog = "redis"
 ```
 
+Any service can also set `shm_size` (a Compose byte value such as `256m` or
+`1g`) to size its `/dev/shm`. It overrides the catalog's own default and is
+rendered as the service's `shm_size`. A malformed value fails manifest load.
+
 Systems don't declare services: a `[systems.<name>.workspaces.<ws>]` binds to
 a container with `container = "<env>"`, and the catalog services live under
 that `[containers.<env>.services.*]`. (`ManifestSystemConfig` rejects a
@@ -186,6 +190,9 @@ PostgreSQL database server.
 - Exposed port: `5432`.
 - Volume: persistent data volume at `/var/lib/postgresql/data`.
 - Healthcheck: `pg_isready -U postgres`.
+- Shared memory: `shm_size: 256m` by default, because the runtime's 64 MB
+  `/dev/shm` makes parallel queries fail with "could not resize shared memory
+  segment". Set `shm_size` on the service to change it.
 - Shell target: yes (`/bin/bash`).
 - Gateway: eligible for TCP DNS alias + loopback IP allocation when the
   containing environment declares `[containers.<name>.dns]`.

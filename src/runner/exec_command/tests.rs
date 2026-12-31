@@ -656,6 +656,7 @@ fn build_alias_table_renders_service_param_templates() {
                 variant: None,
                 config: None,
                 shared: None,
+                shm_size: None,
                 params: [
                     (
                         "database".to_owned(),

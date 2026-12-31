@@ -36,6 +36,10 @@ pub struct ServiceDeclaration {
 
     /// Explicit config file path (overrides variant).
     pub config: Option<PathBuf>,
+
+    /// Explicit `/dev/shm` size (Compose byte value); overrides the
+    /// fragment's own `shm_size`.
+    pub shm_size: Option<String>,
 }
 
 /// Result of compose assembly — the generated compose file and metadata.
@@ -169,7 +173,16 @@ impl ComposeAssembler {
                     .render(&fragment.compose_template, &ctx, &fragment.name)?;
 
             // Parse the rendered YAML and extract the service definition.
-            let service_def = Self::extract_service_definition(&rendered, name, &fragment.name)?;
+            let mut service_def =
+                Self::extract_service_definition(&rendered, name, &fragment.name)?;
+            if let (Some(shm_size), Some(mapping)) =
+                (decl.shm_size.as_deref(), service_def.as_mapping_mut())
+            {
+                mapping.insert(
+                    YamlValue::String("shm_size".to_owned()),
+                    YamlValue::String(shm_size.to_owned()),
+                );
+            }
             merged_services.insert(YamlValue::String(name.clone()), service_def.clone());
 
             // Collect Dockerfiles.

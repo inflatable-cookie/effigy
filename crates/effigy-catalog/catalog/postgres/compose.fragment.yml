@@ -1,6 +1,10 @@
 services:
   {{ service_name }}:
     image: postgres:{{ version }}-alpine
+    # Container runtimes default /dev/shm to 64 MB, which parallel queries
+    # exhaust ("could not resize shared memory segment"). Override with
+    # `shm_size` on the service in effigy.toml.
+    shm_size: 256m
     environment:
       POSTGRES_DB: "{{ database }}"
       POSTGRES_PASSWORD: "{{ password }}"

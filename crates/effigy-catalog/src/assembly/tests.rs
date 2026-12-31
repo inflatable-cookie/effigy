@@ -15,6 +15,7 @@ default = [3306]
 
     let mut fragments = IndexMap::new();
     let decl = ServiceDeclaration {
+        shm_size: None,
         name: "db".to_string(),
         catalog: "mariadb".to_string(),
         params: HashMap::new(),
@@ -193,6 +194,7 @@ fn qualified_catalog_names_resolve_siblings_and_normalize_database_params() {
 
     let mut fragments = IndexMap::new();
     let db_decl = ServiceDeclaration {
+        shm_size: None,
         name: "db".to_string(),
         catalog: "baseline/mariadb".to_string(),
         params: HashMap::from([(
@@ -206,6 +208,7 @@ fn qualified_catalog_names_resolve_siblings_and_normalize_database_params() {
         config: None,
     };
     let pg_decl = ServiceDeclaration {
+        shm_size: None,
         name: "pg".to_string(),
         catalog: "acme/postgres".to_string(),
         params: HashMap::from([(
@@ -216,6 +219,7 @@ fn qualified_catalog_names_resolve_siblings_and_normalize_database_params() {
         config: None,
     };
     let php_decl = ServiceDeclaration {
+        shm_size: None,
         name: "app".to_string(),
         catalog: "baseline/php-fpm".to_string(),
         params: HashMap::new(),
@@ -255,6 +259,7 @@ fn qualified_catalog_names_resolve_siblings_and_normalize_database_params() {
         .assemble(
             &[
                 ServiceDeclaration {
+                    shm_size: None,
                     name: "php".to_string(),
                     catalog: "baseline/php-fpm".to_string(),
                     params: HashMap::new(),
@@ -262,6 +267,7 @@ fn qualified_catalog_names_resolve_siblings_and_normalize_database_params() {
                     config: None,
                 },
                 ServiceDeclaration {
+                    shm_size: None,
                     name: "db".to_string(),
                     catalog: "baseline/mariadb".to_string(),
                     params: HashMap::from([(
@@ -272,6 +278,7 @@ fn qualified_catalog_names_resolve_siblings_and_normalize_database_params() {
                     config: None,
                 },
                 ServiceDeclaration {
+                    shm_size: None,
                     name: "web".to_string(),
                     catalog: "baseline/nginx".to_string(),
                     params: HashMap::new(),
@@ -327,6 +334,7 @@ fn directory_backed_non_conf_variant_preserves_stem_and_extension_selectors() {
         let assembled = assembler
             .assemble(
                 &[ServiceDeclaration {
+                    shm_size: None,
                     name: "db".to_string(),
                     catalog: "project/db".to_string(),
                     params: HashMap::new(),
@@ -351,6 +359,7 @@ fn directory_backed_non_conf_variant_preserves_stem_and_extension_selectors() {
     let assembled = assembler
         .assemble(
             &[ServiceDeclaration {
+                shm_size: None,
                 name: "db".to_string(),
                 catalog: "project/db".to_string(),
                 params: HashMap::new(),
@@ -376,6 +385,7 @@ fn directory_backed_non_conf_variant_preserves_stem_and_extension_selectors() {
     let err = assembler
         .assemble(
             &[ServiceDeclaration {
+                shm_size: None,
                 name: "db".to_string(),
                 catalog: "project/db".to_string(),
                 params: HashMap::new(),
@@ -420,6 +430,7 @@ fn dotted_conf_filenames_do_not_alias_default_or_prefix_selectors() {
     let no_variant = assembler
         .assemble(
             &[ServiceDeclaration {
+                shm_size: None,
                 name: "db".to_string(),
                 catalog: "project/db".to_string(),
                 params: HashMap::new(),
@@ -443,6 +454,7 @@ fn dotted_conf_filenames_do_not_alias_default_or_prefix_selectors() {
     let staging = assembler
         .assemble(
             &[ServiceDeclaration {
+                shm_size: None,
                 name: "db".to_string(),
                 catalog: "project/db".to_string(),
                 params: HashMap::new(),
@@ -464,6 +476,7 @@ fn dotted_conf_filenames_do_not_alias_default_or_prefix_selectors() {
     let prod_v1 = assembler
         .assemble(
             &[ServiceDeclaration {
+                shm_size: None,
                 name: "db".to_string(),
                 catalog: "project/db".to_string(),
                 params: HashMap::new(),
@@ -486,6 +499,7 @@ fn dotted_conf_filenames_do_not_alias_default_or_prefix_selectors() {
     let prod_err = assembler
         .assemble(
             &[ServiceDeclaration {
+                shm_size: None,
                 name: "db".to_string(),
                 catalog: "project/db".to_string(),
                 params: HashMap::new(),
