@@ -14,6 +14,7 @@ pub(in crate::runner) fn run_container_reset_adapter(
     keep_data: bool,
     wipe_data: bool,
     yes: bool,
+    no_vm_cache_drop: bool,
     output_json: bool,
 ) -> Result<String, RunnerError> {
     let policy = load_container_policy(repo_root, name)?;
@@ -23,6 +24,7 @@ pub(in crate::runner) fn run_container_reset_adapter(
         name,
         keep_data,
         wipe_data,
+        no_vm_cache_drop,
         output_json,
         deregister_runtime_gateway_routes,
         |repo_root, policy, classification| {
@@ -40,6 +42,7 @@ pub(in crate::runner) fn run_container_reset_command(
     keep_data: bool,
     wipe_data: bool,
     yes: bool,
+    no_vm_cache_drop: bool,
     output_json: bool,
 ) -> Result<String, RunnerError> {
     let context = resolve_active_command_context(repo_override)?;
@@ -49,6 +52,7 @@ pub(in crate::runner) fn run_container_reset_command(
         keep_data,
         wipe_data,
         yes,
+        no_vm_cache_drop,
         output_json,
     )
 }

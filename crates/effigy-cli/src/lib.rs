@@ -530,6 +530,9 @@ pub enum ContainerSubcommand {
         /// `--volumes`, valid only with `--project` and `--profile`: also remove
         /// the project's volumes, including persistent ones.
         volumes: bool,
+        /// `--no-vm-cache-drop`: skip the post-teardown Colima guest
+        /// `drop_caches` call.
+        no_vm_cache_drop: bool,
     },
     Status {
         name: Option<String>,
@@ -566,6 +569,9 @@ pub enum ContainerSubcommand {
         keep_data: bool,
         wipe_data: bool,
         yes: bool,
+        /// `--no-vm-cache-drop`: skip the post-teardown Colima guest
+        /// `drop_caches` call.
+        no_vm_cache_drop: bool,
     },
     Cache {
         name: Option<String>,

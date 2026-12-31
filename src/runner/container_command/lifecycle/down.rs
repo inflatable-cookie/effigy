@@ -161,6 +161,7 @@ pub(in crate::runner) fn run_container_down_command(
     repo_override: Option<std::path::PathBuf>,
     name: Option<&str>,
     global: bool,
+    no_vm_cache_drop: bool,
     output_json: bool,
 ) -> Result<String, RunnerError> {
     if global {
@@ -170,6 +171,7 @@ pub(in crate::runner) fn run_container_down_command(
             ));
         }
         return run_container_down_all_with_hook(
+            no_vm_cache_drop,
             output_json,
             deregister_runtime_gateway_routes,
             environment::stop_hook(Operation::Down),
@@ -179,12 +181,13 @@ pub(in crate::runner) fn run_container_down_command(
 
     match resolve_repo_root_or_invocation_cwd_scope(repo_override)? {
         ContainerRepoScope::RepoRoot(repo_root) => {
-            run_container_down_adapter(&repo_root, name, output_json)
+            run_container_down_adapter(&repo_root, name, no_vm_cache_drop, output_json)
         }
         ContainerRepoScope::InvocationCwd(cwd) => {
             let rendered = run_container_down_under_path_with_hook(
                 &cwd,
                 name,
+                no_vm_cache_drop,
                 output_json,
                 deregister_runtime_gateway_routes,
                 environment::stop_hook(Operation::Down),
@@ -223,12 +226,14 @@ pub(super) fn lifecycle_cleanup_failed_container_up(
 pub(super) fn run_container_down_adapter(
     repo_root: &Path,
     name: Option<&str>,
+    no_vm_cache_drop: bool,
     output_json: bool,
 ) -> Result<String, RunnerError> {
     load_container_policy(repo_root, name)?;
     let rendered = run_container_down(
         repo_root,
         name,
+        no_vm_cache_drop,
         output_json,
         deregister_runtime_gateway_routes,
         environment::stop_hook(Operation::Down),
@@ -254,6 +259,7 @@ pub(in crate::runner) fn release_managed_environment(
     run_container_down(
         repo_root,
         name,
+        false,
         false,
         deregister_runtime_gateway_routes,
         environment::stop_hook_exempting(Operation::Down, Some(run)),

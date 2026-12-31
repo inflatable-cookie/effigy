@@ -457,6 +457,7 @@ fn execute_handover(
             repo_root,
             Some(&target.environment),
             false,
+            false,
             deregister_gateway_routes,
             environment::stop_hook(Operation::Handover),
         )
@@ -708,6 +709,7 @@ domain = "switch.test"
             effigy_runtime::write::run_container_down(
                 &fixture.repo_root,
                 Some("stack"),
+                false,
                 false,
                 |policy| {
                     deregister_gateway_routes_for_container(policy).map_err(|error| {

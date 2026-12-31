@@ -118,6 +118,7 @@ where
     let mut project: Option<String> = None;
     let mut profile: Option<String> = None;
     let mut volumes = false;
+    let mut no_vm_cache_drop = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -140,6 +141,7 @@ where
                 )?)
             }
             "--volumes" => volumes = true,
+            "--no-vm-cache-drop" => no_vm_cache_drop = true,
             other => shared_flag_arm!(other, &mut args, common, HelpTopic::Container),
         }
     }
@@ -175,6 +177,7 @@ where
                 project,
                 profile,
                 volumes,
+                no_vm_cache_drop,
             },
             repo_override: common.repo_override,
             output_json: common.output_json,
@@ -189,6 +192,7 @@ where
             project: None,
             profile: None,
             volumes: false,
+            no_vm_cache_drop,
         },
         repo_override: common.repo_override,
         output_json: common.output_json,
@@ -312,12 +316,14 @@ where
     let mut keep_data = false;
     let mut wipe_data = false;
     let mut yes = false;
+    let mut no_vm_cache_drop = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--keep-data" => keep_data = true,
             "--wipe-data" => wipe_data = true,
             "--yes" => yes = true,
+            "--no-vm-cache-drop" => no_vm_cache_drop = true,
             other => shared_flag_arm!(other, &mut args, common, HelpTopic::Container),
         }
     }
@@ -334,6 +340,7 @@ where
             keep_data,
             wipe_data,
             yes,
+            no_vm_cache_drop,
         },
         repo_override: common.repo_override,
         output_json: common.output_json,
@@ -1537,6 +1544,7 @@ mod down_project_tests {
                 project: Some("acme-web".to_owned()),
                 profile: Some("work".to_owned()),
                 volumes: true,
+                no_vm_cache_drop: false,
             }
         );
     }
@@ -1688,5 +1696,112 @@ mod prune_tests {
             missing_profile.to_string().contains("--profile"),
             "{missing_profile}"
         );
+    }
+}
+
+#[cfg(test)]
+mod no_vm_cache_drop_tests {
+    use crate::{parse_command, Command, ContainerSubcommand};
+
+    fn parse(args: &[&str]) -> Command {
+        parse_command(args.iter().copied().map(str::to_owned)).expect("command parses")
+    }
+
+    #[test]
+    fn container_down_parses_no_vm_cache_drop_flag() {
+        for (argv, expected_name, expected_global, expected_flag) in [
+            (&["container", "down"][..], None, false, false),
+            (
+                &["container", "down", "--no-vm-cache-drop"],
+                None,
+                false,
+                true,
+            ),
+            (
+                &["container", "web", "down", "--no-vm-cache-drop"],
+                Some("web"),
+                false,
+                true,
+            ),
+            (
+                &["container", "down", "--global", "--no-vm-cache-drop"],
+                None,
+                true,
+                true,
+            ),
+        ] {
+            let Command::Container(container) = parse(argv) else {
+                panic!("expected container command for {argv:?}");
+            };
+            assert!(
+                matches!(
+                    container.subcommand,
+                    ContainerSubcommand::Down {
+                        ref name,
+                        global,
+                        no_vm_cache_drop,
+                        ..
+                    } if name.as_deref() == expected_name
+                        && global == expected_global
+                        && no_vm_cache_drop == expected_flag
+                ),
+                "unexpected parse for {argv:?}: {:?}",
+                container.subcommand
+            );
+        }
+    }
+
+    #[test]
+    fn container_down_project_accepts_no_vm_cache_drop_flag() {
+        let Command::Container(container) = parse(&[
+            "container",
+            "down",
+            "--project",
+            "acme-web",
+            "--profile",
+            "work",
+            "--no-vm-cache-drop",
+        ]) else {
+            panic!("expected container command");
+        };
+        assert_eq!(
+            container.subcommand,
+            ContainerSubcommand::Down {
+                name: None,
+                system: None,
+                global: false,
+                project: Some("acme-web".to_owned()),
+                profile: Some("work".to_owned()),
+                volumes: false,
+                no_vm_cache_drop: true,
+            }
+        );
+    }
+
+    #[test]
+    fn container_reset_parses_no_vm_cache_drop_flag() {
+        for (argv, expected_flag) in [
+            (&["container", "web", "reset"][..], false),
+            (&["container", "web", "reset", "--no-vm-cache-drop"], true),
+            (
+                &["container", "reset", "--keep-data", "--no-vm-cache-drop"],
+                true,
+            ),
+        ] {
+            let Command::Container(container) = parse(argv) else {
+                panic!("expected container command for {argv:?}");
+            };
+            assert!(
+                matches!(
+                    container.subcommand,
+                    ContainerSubcommand::Reset {
+                        no_vm_cache_drop,
+                        ..
+                    } if no_vm_cache_drop == expected_flag
+                ),
+                "unexpected parse for {argv:?}: {:?}",
+                container.subcommand
+            );
+        }
     }
 }

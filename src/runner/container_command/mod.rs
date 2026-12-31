@@ -169,6 +169,7 @@ fn run_container_with(
             project: Some(project),
             profile: Some(profile),
             volumes,
+            no_vm_cache_drop: _,
         } => run_container_down_project_command(&profile, &project, volumes, args.output_json),
         ContainerSubcommand::Down {
             name,
@@ -177,6 +178,7 @@ fn run_container_with(
             project: None,
             profile: None,
             volumes: false,
+            no_vm_cache_drop,
         } => {
             let name = resolve_selected_container_name(
                 &args.repo_override,
@@ -188,6 +190,7 @@ fn run_container_with(
                 args.repo_override.clone(),
                 name.as_deref(),
                 false,
+                no_vm_cache_drop,
                 args.output_json,
             )
         }
@@ -198,10 +201,12 @@ fn run_container_with(
             project: None,
             profile: None,
             volumes: false,
+            no_vm_cache_drop,
         } => run_container_down_command(
             args.repo_override.clone(),
             name.as_deref(),
             true,
+            no_vm_cache_drop,
             args.output_json,
         ),
         ContainerSubcommand::Down { .. } => Err(RunnerError::task_invocation(
@@ -309,12 +314,14 @@ fn run_container_with(
             keep_data,
             wipe_data,
             yes,
+            no_vm_cache_drop,
         } => run_container_reset_command(
             args.repo_override.clone(),
             name.as_deref(),
             keep_data,
             wipe_data,
             yes,
+            no_vm_cache_drop,
             args.output_json,
         ),
         ContainerSubcommand::Data { name, subcommand } => run_container_data_command(
@@ -478,6 +485,7 @@ mod tests {
                     project: None,
                     profile: None,
                     volumes: false,
+                    no_vm_cache_drop: false,
                 },
             ),
             (

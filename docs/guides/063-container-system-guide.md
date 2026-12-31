@@ -156,8 +156,8 @@ Common commands:
 ```sh
 effigy container up
 effigy container <NAME> up
-effigy container down
-effigy container <NAME> down
+effigy container down [--no-vm-cache-drop]
+effigy container <NAME> down [--no-vm-cache-drop]
 effigy container status --global
 effigy container stats --global
 effigy container <NAME> status
@@ -171,7 +171,7 @@ effigy container <NAME> data list
 effigy container <NAME> data export <VOLUME> <PATH>
 effigy container <NAME> data import <VOLUME> <PATH>
 effigy container <NAME> data pull-production
-effigy container <NAME> reset --keep-data
+effigy container <NAME> reset --keep-data [--no-vm-cache-drop]
 effigy container migrate <NAME>
 effigy container hosts
 effigy container scope [--repo <PATH>] [--json]
@@ -1371,6 +1371,13 @@ client follows diagnostics until the run settles.
   were never assigned (a first start that failed) is torn down with a
   teardown-only interpolation value, so its cleanup succeeds; `up` and
   `prepare` still fail closed on that render
+- pass `--no-vm-cache-drop` to `effigy container down` (including `<NAME> down`
+  and `down --global`) or `effigy container reset` to skip the post-teardown
+  Colima guest `drop_caches` call while leaving container stop, gateway route
+  removal, lease release, and volume handling unchanged. Use this on a shared
+  Colima VM when another workload or benchmark depends on a warm guest page
+  cache. `down --project --profile` never runs the guest cache drop; omitting
+  the flag preserves the default cache drop
 
 Cross-project views:
 

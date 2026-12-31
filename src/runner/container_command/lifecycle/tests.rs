@@ -1013,6 +1013,7 @@ primary_service = "app"
         true,
         true,
         false,
+        false,
         |_| panic!("conflicting flags must not reconcile shared services"),
         |_, _, _| panic!("conflicting flags must not apply"),
         |_, _, _| panic!("conflicting flags must not enter a transition"),
@@ -1286,7 +1287,7 @@ fn global_container_down_is_one_stop_transition_per_environment() {
         let fixture = FakeDownFixture::new();
         let policy = fixture.policy();
         crate::contract_test_support::with_cwd(&fixture.parent, || {
-            run_container_down_command(None, None, global, false)
+            run_container_down_command(None, None, global, false, false)
         })
         .expect("down succeeds");
         fixture.assert_stopped(&policy);
@@ -1767,7 +1768,7 @@ fn container_down_of_a_never_prepared_environment_is_a_noop() {
     let fixture = UnpreparedDownFixture::new();
 
     let text = crate::contract_test_support::with_cwd(&fixture.repo_root, || {
-        run_container_down_command(None, None, false, false)
+        run_container_down_command(None, None, false, false, false)
     })
     .expect("down of a never-prepared environment succeeds");
     assert!(
@@ -1786,7 +1787,7 @@ fn container_down_of_a_never_prepared_environment_is_a_noop() {
     );
 
     let json = crate::contract_test_support::with_cwd(&fixture.repo_root, || {
-        run_container_down_command(None, None, false, true)
+        run_container_down_command(None, None, false, false, true)
     })
     .expect("the JSON no-op succeeds");
     let payload: serde_json::Value = serde_json::from_str(&json).expect("JSON payload");

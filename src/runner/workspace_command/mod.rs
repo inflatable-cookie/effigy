@@ -389,6 +389,7 @@ pub(super) fn cleanup_workspace_session(
             project: None,
             profile: None,
             volumes: false,
+            no_vm_cache_drop: false,
         },
         repo_override,
         output_json: false,
