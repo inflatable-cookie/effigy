@@ -518,11 +518,11 @@ fn primary_service_exec_readiness(
 mod tests {
     use std::path::Path;
 
+    use super::assemble_status_services;
     use super::{
         classify_exec_probe_result, primary_service_exec_readiness,
         should_probe_primary_service_exec,
     };
-    use super::assemble_status_services;
     use effigy_containers::exec::{ContainerExecError, RunningComposeContainer};
 
     #[test]
