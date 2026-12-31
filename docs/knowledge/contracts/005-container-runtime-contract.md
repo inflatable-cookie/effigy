@@ -253,6 +253,13 @@ Exited owned containers); known-stopped is `runtime_running: false` with
 `services: []`. An unavailable or unparsable runtime observation fails the
 command with envelope `error.kind=unavailable` and grants nothing.
 
+`runtime_running` reports the backend (the Colima profile or Docker daemon), not
+the stack. The `primary_service_exec_ready` probe, and its "runtime state may be
+drifted" warning, run only when the stack's own project has a running
+non-one-off container. A stack that was never started, or was cleanly stopped,
+reports no probe even while the backend or a shared-service sibling is up; a
+partially up stack still probes.
+
 ## Optional workspace mounts at creation
 
 The operator-authorized Acowtancy feedback on 2026-10-11 requests that optional
