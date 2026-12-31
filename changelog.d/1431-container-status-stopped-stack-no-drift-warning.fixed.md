@@ -1,0 +1,1 @@
+`effigy container status` no longer reports a never-started or cleanly stopped stack as "not exec-ready; runtime state may be drifted" just because the shared Colima profile or a shared-service sibling is running; the exec-readiness probe now runs only when the stack's own containers are running.

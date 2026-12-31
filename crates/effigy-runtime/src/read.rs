@@ -12,7 +12,7 @@ use effigy_containers::{
         compose_status_is_running, list_compose_containers_for_policy_including_stopped,
         list_compose_containers_for_project_including_stopped, observe_runtime_backend,
         run_compose_exec_for_policy, runtime_backend_is_running, selected_backend_label,
-        ContainerExecError, RuntimeObservation,
+        ContainerExecError, RunningComposeContainer, RuntimeObservation,
     },
     health::probe_health_status,
     health::readiness::{inspect_project_health, ServiceHealth},
@@ -79,10 +79,10 @@ pub fn run_container_status(
         },
         None,
     )?;
-    let mut services = if runtime_running {
+    let (mut services, stack_running) = if runtime_running {
         discover_running_services_for_policy(repo_root, &policy)?
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
     if runtime_running {
         annotate_service_health(repo_root, &policy, &mut services);
@@ -101,7 +101,7 @@ pub fn run_container_status(
         None
     };
     let (primary_service_exec_ready, primary_service_exec_warning) =
-        if should_probe_primary_service_exec(runtime_running, &services) {
+        if should_probe_primary_service_exec(runtime_running, stack_running) {
             probe_primary_service_exec_ready(repo_root, &policy, name)?
         } else {
             (None, None)
@@ -421,30 +421,48 @@ fn container_service_health(health: &ServiceHealth) -> ContainerServiceHealth {
 fn discover_running_services_for_policy(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
-) -> Result<Vec<ContainerStatusService>, EffigyRuntimeError> {
-    let mut rows = list_compose_containers_for_policy_including_stopped(repo_root, policy)
+) -> Result<(Vec<ContainerStatusService>, bool), EffigyRuntimeError> {
+    let own = list_compose_containers_for_policy_including_stopped(repo_root, policy)
         .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    for shared in &policy.shared_services {
-        rows.extend(
+    let mut shared = Vec::new();
+    for service in &policy.shared_services {
+        shared.extend(
             list_compose_containers_for_project_including_stopped(
                 repo_root,
                 policy,
-                &shared.project_name,
+                &service.project_name,
             )
             .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?,
         );
     }
-    Ok(rows.iter().map(report::service_status).collect())
+    Ok(assemble_status_services(&own, &shared))
 }
 
-fn should_probe_primary_service_exec(
-    runtime_running: bool,
-    services: &[ContainerStatusService],
-) -> bool {
-    runtime_running
-        && services
-            .iter()
-            .any(|service| compose_status_is_running(&service.status))
+/// The stack's service rows, plus whether the stack's own project has a
+/// running container. Shared-service rows are listed for the operator but say
+/// nothing about this stack: a shared sibling that is up must not make a
+/// never-started stack look drifted.
+fn assemble_status_services(
+    own: &[RunningComposeContainer],
+    shared: &[RunningComposeContainer],
+) -> (Vec<ContainerStatusService>, bool) {
+    let stack_running = own
+        .iter()
+        .any(|row| !row.oneoff && compose_status_is_running(&row.status.to_string()));
+    let services = own
+        .iter()
+        .chain(shared)
+        .map(report::service_status)
+        .collect();
+    (services, stack_running)
+}
+
+/// `runtime_running` only says the backend (the Colima VM) is up. The exec
+/// probe is for a stack whose own containers are running, where a failed exec
+/// means drift; a stack that was never started or was cleanly stopped is
+/// simply stopped.
+fn should_probe_primary_service_exec(runtime_running: bool, stack_running: bool) -> bool {
+    runtime_running && stack_running
 }
 
 fn probe_primary_service_exec_ready(
@@ -504,7 +522,8 @@ mod tests {
         classify_exec_probe_result, primary_service_exec_readiness,
         should_probe_primary_service_exec,
     };
-    use effigy_containers::{exec::ContainerExecError, ContainerStatusService};
+    use super::assemble_status_services;
+    use effigy_containers::exec::{ContainerExecError, RunningComposeContainer};
 
     #[test]
     fn primary_service_exec_readiness_reports_ready_state_without_warning() {
@@ -540,26 +559,59 @@ mod tests {
         assert!(!exec_ready);
     }
 
+    fn row(project: &str, service: &str, status: &str, oneoff: bool) -> RunningComposeContainer {
+        RunningComposeContainer {
+            container_name: format!("{project}-{service}-1"),
+            status: status.into(),
+            ports: Vec::new(),
+            project_name: Some(project.to_owned()),
+            working_dir: None,
+            service: Some(service.to_owned()),
+            oneoff,
+        }
+    }
+
     #[test]
-    fn primary_service_exec_readiness_skips_stopped_stack() {
-        assert!(!should_probe_primary_service_exec(true, &[]));
+    fn exec_probe_needs_the_backend_and_a_running_stack() {
+        assert!(should_probe_primary_service_exec(true, true));
+        assert!(!should_probe_primary_service_exec(true, false));
+        assert!(!should_probe_primary_service_exec(false, true));
+    }
 
-        let services = [ContainerStatusService {
-            name: "app".to_owned(),
-            container_name: "acme-app-1".to_owned(),
-            status: "Up".to_owned(),
-            ports: Vec::new(),
-            health: None,
-        }];
-        assert!(should_probe_primary_service_exec(true, &services));
+    #[test]
+    fn never_started_stack_is_not_running_while_the_backend_is() {
+        let (services, stack_running) = assemble_status_services(&[], &[]);
+        assert!(services.is_empty());
+        assert!(!stack_running);
+    }
 
-        let exited = [ContainerStatusService {
-            name: "postgres".to_owned(),
-            container_name: "acme-postgres-1".to_owned(),
-            status: "Exited (255) 2 minutes ago".to_owned(),
-            ports: Vec::new(),
-            health: None,
-        }];
-        assert!(!should_probe_primary_service_exec(true, &exited));
+    #[test]
+    fn running_shared_sibling_does_not_make_an_unstarted_stack_drifted() {
+        let shared = [row("shared-db", "managed-db", "Up", false)];
+        let (services, stack_running) = assemble_status_services(&[], &shared);
+        assert_eq!(services.len(), 1, "the shared row is still listed");
+        assert!(!stack_running);
+    }
+
+    #[test]
+    fn exited_and_oneoff_rows_do_not_make_a_stack_running() {
+        let own = [
+            row("acme", "postgres", "Exited (255) 2 minutes ago", false),
+            row("acme", "app", "Up", true),
+        ];
+        let (_, stack_running) = assemble_status_services(&own, &[]);
+        assert!(!stack_running);
+    }
+
+    #[test]
+    fn partially_up_stack_keeps_drift_detection() {
+        let own = [
+            row("acme", "postgres", "Up", false),
+            row("acme", "app", "Exited (1) 1 minute ago", false),
+        ];
+        let (services, stack_running) = assemble_status_services(&own, &[]);
+        assert_eq!(services.len(), 2);
+        assert!(stack_running);
+        assert!(should_probe_primary_service_exec(true, stack_running));
     }
 }
