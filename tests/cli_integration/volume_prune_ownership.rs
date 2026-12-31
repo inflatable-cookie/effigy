@@ -275,7 +275,7 @@ const FAKE_COLIMA: &str = r#"#!/bin/sh
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 set -eu
 case "$*" in
-    'ps --format '*)
+    'ps --all --format '*|'ps --format '*)
         if [ -f "$VOLUME_FIXTURE/seen-ps" ] && [ -f "$VOLUME_FIXTURE/fail-recheck" ]; then exit 1; fi
         if [ -f "$VOLUME_FIXTURE/seen-ps" ] && [ -f "$VOLUME_FIXTURE/disappear" ]; then rm "$VOLUME_FIXTURE/volumes/late-cache"; fi
         if [ -f "$VOLUME_FIXTURE/initial-mount" ]; then
