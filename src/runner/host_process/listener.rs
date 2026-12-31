@@ -136,15 +136,23 @@ pub(super) fn write_terminal_listener_state(
     run: &mut effigy_kernel::run::Run<'_>,
     spec: &HostProcessRuntimeSpec,
     supervisor_pid: u32,
+    stop_reason: Option<&str>,
 ) -> Result<(), RunnerError> {
     let effects = run
         .effects()
         .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
-    let state = terminal_listener_state(
+    let mut state = terminal_listener_state(
         spec,
         supervisor_pid,
         kernel_run::lifecycle_from_effects(&effects)?,
     );
+    // A fresh `stopped` record names the stop it observed, so a waiting caller
+    // reports the branch rather than a bare status.
+    if let (HostLifecycleStatus::Stopped, Some(reason), None) =
+        (state.status, stop_reason, state.diagnostic.as_ref())
+    {
+        state.diagnostic = Some(format!("the supervisor stopped because {reason}"));
+    }
     kernel_run::publish_lifecycle(run, &state)
 }
 
@@ -186,11 +194,11 @@ pub(super) fn supervise_managed_host_listener<'a>(
     #[cfg(debug_assertions)]
     hold_start_publication();
 
-    if stop_requested(run, watch, spec) {
+    if let Some(reason) = stop_reason(run, watch, spec) {
         // This generation has not published `starting` yet. Settlement of a
         // withheld start walks this path while a retrying supervisor is still
         // in admission, and must not blank a prior `failed` record.
-        write_terminal_listener_state(run, spec, supervisor_pid)?;
+        write_terminal_listener_state(run, spec, supervisor_pid, Some(&reason))?;
         return Ok(GenerationEnd::Stopped);
     }
     // Publish this activation's record before waiting on dependencies or
@@ -204,7 +212,7 @@ pub(super) fn supervise_managed_host_listener<'a>(
         wait_for_dependency_environment(spec, &mut stop)?
     };
     let Some((dependency_env, dependency_generations)) = dependencies else {
-        write_terminal_listener_state(run, spec, supervisor_pid)?;
+        write_terminal_listener_state(run, spec, supervisor_pid, None)?;
 
         return Ok(GenerationEnd::Stopped);
     };
@@ -241,19 +249,22 @@ pub(super) fn supervise_managed_host_listener<'a>(
     );
 
     let ready = {
-        let mut stop = |run: &effigy_kernel::run::Run<'_>| stop_requested(run, watch, spec);
+        let mut stop = |run: &effigy_kernel::run::Run<'_>| stop_reason(run, watch, spec);
         wait_for_ready_listener(
             run, address, listener, &log_path, &mut stop, &mut child, &mut state,
         )
     };
     if let Err(error) = ready {
-        let stopped = matches!(error, ListenerStartupFailure::Stopped);
+        let stopped = match &error {
+            ListenerStartupFailure::Stopped(reason) => Some(reason.clone()),
+            _ => None,
+        };
         let observed_status = error.observed_status();
         *last = Some(stop_generation(run, spec, &mut child, true));
         let line = format!("[effigy host-process] listener failed: {error}");
-        if stopped {
+        if let Some(reason) = stopped {
             append_log_line(spec.output.as_ref(), &line);
-            write_terminal_listener_state(run, spec, supervisor_pid)?;
+            write_terminal_listener_state(run, spec, supervisor_pid, Some(&reason))?;
             return Ok(GenerationEnd::Stopped);
         }
         state.diagnostic = Some(error.to_string());
@@ -268,8 +279,8 @@ pub(super) fn supervise_managed_host_listener<'a>(
     if dependency_transition(spec, &dependency_generations)? {
         state.write(run, HostLifecycleStatus::Unavailable)?;
         *last = Some(stop_generation(run, spec, &mut child, true));
-        if stop_requested(run, watch, spec) {
-            write_terminal_listener_state(run, spec, supervisor_pid)?;
+        if let Some(reason) = stop_reason(run, watch, spec) {
+            write_terminal_listener_state(run, spec, supervisor_pid, Some(&reason))?;
 
             return Ok(GenerationEnd::Stopped);
         }
@@ -314,12 +325,14 @@ pub(super) fn supervise_managed_host_listener<'a>(
     // A miss only withdraws it; nothing restarts the child on a probe miss.
     let mut liveness = ListenerLiveness::new(address);
     let mut stopping = false;
+    let mut stop_cause = None;
     let exit = loop {
         if let effigy_kernel::observe::Observed::Verified(exit, _) = child.poll() {
             break Some(exit.code);
         }
-        if stop_requested(run, watch, spec) {
+        if let Some(reason) = stop_reason(run, watch, spec) {
             stopping = true;
+            stop_cause = Some(reason);
             break None;
         }
         if dependency_transition(spec, &dependency_generations)? {
@@ -386,7 +399,7 @@ pub(super) fn supervise_managed_host_listener<'a>(
     state.write(run, HostLifecycleStatus::Unavailable)?;
     *last = Some(stop_generation(run, spec, &mut child, stopping));
     if stopping {
-        write_terminal_listener_state(run, spec, supervisor_pid)?;
+        write_terminal_listener_state(run, spec, supervisor_pid, stop_cause.as_deref())?;
         return Ok(GenerationEnd::Stopped);
     }
 
@@ -456,7 +469,7 @@ fn wait_for_ready_listener(
     address: SocketAddr,
     config: &EffectiveManagedHostListener,
     log_path: &Path,
-    stop: &mut dyn FnMut(&effigy_kernel::run::Run<'_>) -> bool,
+    stop: &mut dyn FnMut(&effigy_kernel::run::Run<'_>) -> Option<String>,
     child: &mut effigy_kernel::custody::OwnedProcess,
     state: &mut HostGeneration<'_>,
 ) -> Result<(), ListenerStartupFailure> {
@@ -465,8 +478,8 @@ fn wait_for_ready_listener(
     let mut answered_at = None;
     let mut next_progress = started + listener_progress_interval();
     loop {
-        if stop(run) {
-            return Err(ListenerStartupFailure::Stopped);
+        if let Some(reason) = stop(run) {
+            return Err(ListenerStartupFailure::Stopped(reason));
         }
         if let effigy_kernel::observe::Observed::Verified(exit, _) = child.poll() {
             return Err(RunnerError::task_invocation(if exit.code == 0 {
@@ -631,7 +644,8 @@ impl ListenerLiveness {
 /// Keeps a diagnostic observation at the point it is seen, then passes the
 /// original verification error through unchanged.
 enum ListenerStartupFailure {
-    Stopped,
+    /// The stop request or routed signal that ended the wait, in one line.
+    Stopped(String),
     Failed(RunnerError),
     /// The listener answered the readiness request with a definite, different
     /// status. That observation, not the budget, ends the wait.
@@ -652,7 +666,7 @@ impl ListenerStartupFailure {
     pub(super) fn observed_status(&self) -> Option<u16> {
         match self {
             Self::StatusMismatch { status, .. } => *status,
-            Self::Stopped | Self::Failed(_) => None,
+            Self::Stopped(_) | Self::Failed(_) => None,
         }
     }
 }
@@ -660,9 +674,10 @@ impl ListenerStartupFailure {
 impl std::fmt::Display for ListenerStartupFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Stopped => {
-                formatter.write_str("managed listener startup was stopped before readiness")
-            }
+            Self::Stopped(reason) => write!(
+                formatter,
+                "managed listener startup was stopped before readiness: {reason}"
+            ),
             Self::Failed(error) | Self::StatusMismatch { error, .. } => error.fmt(formatter),
         }
     }

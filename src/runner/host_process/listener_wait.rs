@@ -320,8 +320,13 @@ impl ListenerReadiness {
                     }
                 }
                 HostLifecycleStatus::Stopped => {
+                    let reason = state
+                        .diagnostic
+                        .as_deref()
+                        .map(|reason| format!(": {reason}"))
+                        .unwrap_or_default();
                     return Err(RunnerError::task_invocation(format!(
-                        "managed host listener `{process_name}` was stopped before readiness"
+                        "managed host listener `{process_name}` was stopped before readiness{reason}"
                     )));
                 }
                 HostLifecycleStatus::OwnerGone => {

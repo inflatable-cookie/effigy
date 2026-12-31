@@ -494,6 +494,33 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    /// A supervisor that stopped names the branch it observed, so a caller's
+    /// failure says which stop ended the listener instead of a bare status.
+    #[test]
+    fn listener_wait_names_the_stop_branch_in_its_stopped_error() {
+        let dir = tempfile::tempdir().expect("listener fixture");
+        let path = dir.path().join("app.listener.json");
+        let mut state = published_listener_state("activation", "stopped");
+        state["diagnostic"] = serde_json::json!(
+            "the supervisor stopped because its stop requests could not be read: database is locked"
+        );
+        write_private_json(&path, &state).expect("terminal listener state");
+        let error = match wait_for_listener_state(
+            None,
+            &path,
+            "app",
+            "fixture|web|app",
+            &dir.path().join("routes.json"),
+            Some(Instant::now() + Duration::from_secs(1)),
+            |_| {},
+        ) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a terminal stopped generation cannot become ready"),
+        };
+        assert!(error.contains("stopped before readiness"), "{error}");
+        assert!(error.contains("database is locked"), "{error}");
+    }
+
     #[test]
     fn a_plain_launch_uses_the_journal_when_the_best_effort_event_is_lost() {
         let observation = |status: &str| {

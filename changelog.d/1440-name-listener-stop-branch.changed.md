@@ -1,0 +1,1 @@
+When a managed host listener stops before it becomes ready, its failure now names the stop that ended it: an unreadable stop-request record, a recorded stop or escalation, a routed interrupt, the output log failing, or the owning client being lost before detach. Previously the failure said only that the listener was stopped.
