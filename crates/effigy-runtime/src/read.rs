@@ -448,7 +448,7 @@ fn assemble_status_services(
 ) -> (Vec<ContainerStatusService>, bool) {
     let stack_running = own
         .iter()
-        .any(|row| !row.oneoff && compose_status_is_running(&row.status.to_string()));
+        .any(|row| !row.oneoff && compose_status_is_running(row.status.as_ref()));
     let services = own
         .iter()
         .chain(shared)
