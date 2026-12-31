@@ -1557,6 +1557,7 @@ impl RemoteStateProbe for TargetCapabilities {
             labels: Vec::new(),
             run_capabilities: self.0.get(machine).cloned().unwrap_or_default(),
             run_images: Vec::new(),
+            native_refusal: None,
         }
     }
 }
