@@ -974,10 +974,9 @@ working hypothesis for the residual host descriptors under each
 page-cache pages pin the inode, so the guest never sends FUSE FORGET for the
 render files Compose read and the host Virtualization process retains their
 descriptors and parent-directory descriptors. The pinned `barge-containers`
-rev still runs `echo 2`; this requirement is met only when Barge's cache-drop
-script uses `3` and Effigy advances the pin. Confirm with the repro
-(`host-test-db-exec` with a Barge build using `echo 3`) that the host `lsof`
-handle count stays flat.
+rev (`27c8d4f4`) runs `echo 3`, which meets this requirement. The repro
+(`host-test-db-exec`) still needs to confirm that the host `lsof` handle count
+stays flat.
 On macOS, a bounded check looks for open checkout descriptors in the
 Virtualization service identified by the profile's Lima disk. Confirmed
 survivors warn on stderr with the PID, a count, sample paths and the recovery
