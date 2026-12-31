@@ -494,6 +494,41 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
+    /// The supervisor's terminal record carries the stop it observed, and a
+    /// previous failed generation keeps its own diagnostic instead.
+    #[test]
+    fn a_stop_reason_reaches_the_published_stopped_record_only() {
+        let pid = std::process::id();
+        let spec = terminal_state_spec(PathBuf::new());
+        let stopped = super::listener::terminal_listener_state_for_stop(
+            &spec,
+            pid,
+            None,
+            Some("its stop requests could not be read: database is locked"),
+        );
+        let stopped = serde_json::to_value(stopped).unwrap();
+        assert_eq!(stopped["status"], "stopped", "{stopped}");
+        assert_eq!(
+            stopped["diagnostic"],
+            "the supervisor stopped because its stop requests could not be read: database is locked",
+            "{stopped}"
+        );
+
+        let mut failed = published_listener_state("runtime", "failed");
+        failed["supervisor_pid"] = serde_json::json!(pid);
+        failed["diagnostic"] = serde_json::json!("the earlier failure");
+        let previous = serde_json::from_value(failed).unwrap();
+        let state = serde_json::to_value(super::listener::terminal_listener_state_for_stop(
+            &spec,
+            pid,
+            Some(previous),
+            Some("a stop request was recorded"),
+        ))
+        .unwrap();
+        assert_eq!(state["status"], "failed", "{state}");
+        assert_eq!(state["diagnostic"], "the earlier failure", "{state}");
+    }
+
     /// A supervisor that stopped names the branch it observed, so a caller's
     /// failure says which stop ended the listener instead of a bare status.
     #[test]

@@ -141,19 +141,32 @@ pub(super) fn write_terminal_listener_state(
     let effects = run
         .effects()
         .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
-    let mut state = terminal_listener_state(
+    let state = terminal_listener_state_for_stop(
         spec,
         supervisor_pid,
         kernel_run::lifecycle_from_effects(&effects)?,
+        stop_reason,
     );
-    // A fresh `stopped` record names the stop it observed, so a waiting caller
-    // reports the branch rather than a bare status.
+    kernel_run::publish_lifecycle(run, &state)
+}
+
+/// The terminal record for a generation whose stop named `stop_reason`. A
+/// fresh `stopped` record carries that reason, so a waiting caller reports the
+/// branch rather than a bare status. A previous `failed` record keeps its own
+/// diagnostic, as [`terminal_listener_state`] does.
+pub(super) fn terminal_listener_state_for_stop(
+    spec: &HostProcessRuntimeSpec,
+    supervisor_pid: u32,
+    previous: Option<HostLifecycleObservation>,
+    stop_reason: Option<&str>,
+) -> HostLifecycleObservation {
+    let mut state = terminal_listener_state(spec, supervisor_pid, previous);
     if let (HostLifecycleStatus::Stopped, Some(reason), None) =
         (state.status, stop_reason, state.diagnostic.as_ref())
     {
         state.diagnostic = Some(format!("the supervisor stopped because {reason}"));
     }
-    kernel_run::publish_lifecycle(run, &state)
+    state
 }
 
 pub(super) fn terminal_listener_state(
@@ -207,12 +220,18 @@ pub(super) fn supervise_managed_host_listener<'a>(
     let generation = random_token()?;
     let mut state = HostGeneration::new(spec, supervisor_pid, &generation);
     state.write(run, HostLifecycleStatus::Starting)?;
+    // The wait polls its stop check at the top of every pass, so the last
+    // reason it records is the stop that ended it.
+    let mut dependency_stop = None;
     let dependencies = {
-        let mut stop = || stop_requested(run, watch, spec);
+        let mut stop = || {
+            dependency_stop = stop_reason(run, watch, spec);
+            dependency_stop.is_some()
+        };
         wait_for_dependency_environment(spec, &mut stop)?
     };
     let Some((dependency_env, dependency_generations)) = dependencies else {
-        write_terminal_listener_state(run, spec, supervisor_pid, None)?;
+        write_terminal_listener_state(run, spec, supervisor_pid, dependency_stop.as_deref())?;
 
         return Ok(GenerationEnd::Stopped);
     };
