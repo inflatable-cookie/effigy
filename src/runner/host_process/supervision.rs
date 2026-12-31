@@ -376,7 +376,7 @@ fn supervise_generations(
                 append_log_line(spec.output.as_ref(), &line);
             }
             if spec.listener.is_some() {
-                write_terminal_listener_state(run, spec, supervisor_pid)?;
+                write_terminal_listener_state(run, spec, supervisor_pid, None)?;
             }
             outcome = Some(if code == 0 {
                 WorkloadOutcome::Succeeded
@@ -442,40 +442,59 @@ pub(super) fn stop_requested(
     watch: Option<&effigy_kernel::supervise::OwnerWatch>,
     spec: &HostProcessRuntimeSpec,
 ) -> bool {
+    stop_reason(run, watch, spec).is_some()
+}
+
+/// The branch that makes this generation stop, named in one line so a
+/// withdrawn listener's failure says which stop it observed. `None` means no
+/// stop is pending.
+pub(super) fn stop_reason(
+    run: &Run<'_>,
+    watch: Option<&effigy_kernel::supervise::OwnerWatch>,
+    spec: &HostProcessRuntimeSpec,
+) -> Option<String> {
     if spec
         .output
         .as_ref()
         .is_some_and(|output| output.is_failed())
     {
-        return true;
+        return Some("its output log failed".to_owned());
     }
     if !crate::runner::task_engine::routed_signals().is_empty() {
-        return true;
+        return Some("an interrupt was routed to the supervisor".to_owned());
     }
     let requests = match run.requests() {
         Ok(requests) => requests,
         Err(error) => {
+            let reason = format!("its stop requests could not be read: {error}");
             append_log_line(
                 spec.output.as_ref(),
-                &format!("[effigy host-process] stop requests unavailable: {error}; stopping"),
+                &format!("[effigy host-process] {reason}; stopping"),
             );
-            return true;
+            return Some(reason);
         }
     };
-    if requests.iter().any(|request| {
-        matches!(
-            request.action,
-            effigy_kernel::run::RequestAction::Stop | effigy_kernel::run::RequestAction::Escalate
-        )
-    }) {
-        return true;
+    if requests
+        .iter()
+        .any(|request| matches!(request.action, effigy_kernel::run::RequestAction::Stop))
+    {
+        return Some("a stop request was recorded".to_owned());
+    }
+    if requests
+        .iter()
+        .any(|request| matches!(request.action, effigy_kernel::run::RequestAction::Escalate))
+    {
+        return Some("an escalation request was recorded".to_owned());
     }
     // A detach request precedes the owning pipe's close, so EOF after it is
     // the detached run, not a lost owner.
     let detached = requests
         .iter()
         .any(|request| matches!(request.action, effigy_kernel::run::RequestAction::Detach));
-    !detached && watch.is_some_and(effigy_kernel::supervise::OwnerWatch::lost)
+    if !detached && watch.is_some_and(effigy_kernel::supervise::OwnerWatch::lost) {
+        return Some("its owning client was lost before it detached".to_owned());
+    }
+    None
 }
 
 /// The plain (non-listener) generation loop: spawn, wait, stop or restart.
