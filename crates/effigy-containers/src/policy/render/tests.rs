@@ -869,9 +869,16 @@ catalog = "workspace-rust-bun"
             .as_str()
             .expect("the Dockerfile content is rendered");
         assert!(
-            inline.starts_with("ARG RUST_VERSION=1.91\nFROM rust:$${RUST_VERSION}-bookworm\n"),
+            inline.contains(
+                "ARG RUST_VERSION=1.91\n# Debian Trixie ships Git 2.47.3, which succeeds on offline missing-object\n"
+            ),
             "the rendered content starts with the escaped catalog Dockerfile head: {:?}",
-            inline.lines().take(3).collect::<Vec<_>>()
+            inline.lines().take(5).collect::<Vec<_>>()
+        );
+        assert!(
+            inline.contains("\nFROM rust:$${RUST_VERSION}-trixie\n"),
+            "the rendered content uses the escaped Trixie base image: {:?}",
+            inline.lines().take(5).collect::<Vec<_>>()
         );
         assert!(
             inline.trim_end().ends_with("CMD [\"sleep\", \"infinity\"]"),
@@ -879,7 +886,7 @@ catalog = "workspace-rust-bun"
         );
         assert_eq!(
             inline.lines().count(),
-            230,
+            233,
             "the catalog Dockerfile is inlined whole, not truncated or extended"
         );
         assert!(
