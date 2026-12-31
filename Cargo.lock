@@ -184,7 +184,7 @@ dependencies = [
 [[package]]
 name = "barge"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=09c12abda27f9333f08ad06bcbd3d05ee4de970c#09c12abda27f9333f08ad06bcbd3d05ee4de970c"
+source = "git+https://github.com/inflatable-cookie/barge?rev=27c8d4f4426fad31be8d0467f493519404f2a20e#27c8d4f4426fad31be8d0467f493519404f2a20e"
 dependencies = [
  "libc",
  "plist",
@@ -195,7 +195,7 @@ dependencies = [
 [[package]]
 name = "barge-containers"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=09c12abda27f9333f08ad06bcbd3d05ee4de970c#09c12abda27f9333f08ad06bcbd3d05ee4de970c"
+source = "git+https://github.com/inflatable-cookie/barge?rev=27c8d4f4426fad31be8d0467f493519404f2a20e#27c8d4f4426fad31be8d0467f493519404f2a20e"
 dependencies = [
  "barge",
  "getrandom 0.4.3",
@@ -210,7 +210,7 @@ dependencies = [
 [[package]]
 name = "barge-gateway"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=09c12abda27f9333f08ad06bcbd3d05ee4de970c#09c12abda27f9333f08ad06bcbd3d05ee4de970c"
+source = "git+https://github.com/inflatable-cookie/barge?rev=27c8d4f4426fad31be8d0467f493519404f2a20e#27c8d4f4426fad31be8d0467f493519404f2a20e"
 dependencies = [
  "hickory-proto",
  "http-body-util",
@@ -233,7 +233,7 @@ dependencies = [
 [[package]]
 name = "barge-machine"
 version = "0.1.0"
-source = "git+https://github.com/inflatable-cookie/barge?rev=09c12abda27f9333f08ad06bcbd3d05ee4de970c#09c12abda27f9333f08ad06bcbd3d05ee4de970c"
+source = "git+https://github.com/inflatable-cookie/barge?rev=27c8d4f4426fad31be8d0467f493519404f2a20e#27c8d4f4426fad31be8d0467f493519404f2a20e"
 dependencies = [
  "barge",
  "chacha20poly1305 0.10.1",
