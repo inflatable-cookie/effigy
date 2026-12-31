@@ -184,7 +184,7 @@ exec sleep 120
 
     fn down(&self) {
         with_cwd(&self.repo, || {
-            run_container_down_command(Some(self.repo.clone()), None, false, false)
+            run_container_down_command(Some(self.repo.clone()), None, false, false, false)
         })
         .expect("container down");
     }

@@ -1070,6 +1070,7 @@ pub(in crate::runner) fn attach_tui(
                         Some(environment_name),
                         false,
                         false,
+                        false,
                     )
                 },
             )

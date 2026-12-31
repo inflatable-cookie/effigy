@@ -965,7 +965,14 @@ Reset then drops only the selected environment's object references through kerne
 Sibling environment references survive.
 
 After a Colima stack teardown, Effigy asks the guest to sync and drop its
-caches. The cache command starts from `/` on both the host and guest so
+caches unless the caller passes `--no-vm-cache-drop` to `effigy container down`
+(including `<NAME> down` and `down --global`) or `effigy container reset`.
+When `--no-vm-cache-drop` is set, container stop, gateway route removal, lease
+release, and volume handling proceed normally while the guest `drop_caches` call
+(and its `virtiofs_release` timing phase) is skipped so other workloads on the
+shared Colima VM keep their page cache warm. `down --project --profile` does not
+run the guest cache drop in any mode. When omitted, the default cache drop stays
+unchanged. The cache command starts from `/` on both the host and guest so
 Colima's working-directory forwarding does not reopen the checkout. The guest
 cache drop must clear page cache, dentries and inodes (write `3` to
 `/proc/sys/vm/drop_caches`), not only dentries and inodes (write `2`). The

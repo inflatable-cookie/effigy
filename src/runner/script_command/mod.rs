@@ -214,6 +214,7 @@ fn host_callbacks() -> HostCallbacks {
                     project: None,
                     profile: None,
                     volumes: false,
+                    no_vm_cache_drop: false,
                 },
             )
             .map_err(|error| nested_error::nested_message(&error))

@@ -40,6 +40,7 @@ use report::{
 pub fn run_container_down<F, T>(
     repo_root: &Path,
     name: Option<&str>,
+    no_vm_cache_drop: bool,
     output_json: bool,
     deregister_gateway_routes: F,
     transition: T,
@@ -115,9 +116,11 @@ where
             {
                 eprintln!("{note}");
             }
-            effigy_containers::exec::release_colima_virtiofs_references_after_teardown(
-                repo_root, &policy,
-            );
+            if !no_vm_cache_drop {
+                effigy_containers::exec::release_colima_virtiofs_references_after_teardown(
+                    repo_root, &policy,
+                );
+            }
         }
         removed_gateway_domains.set(deregister_gateway_routes(&policy)?);
         Ok(())
@@ -151,6 +154,7 @@ where
     F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
 {
     run_container_down_all_with_hook(
+        false,
         output_json,
         deregister_gateway_routes,
         |_repo_root, _policy, effect| {
@@ -160,6 +164,7 @@ where
 }
 
 pub fn run_container_down_all_with_hook<F, T>(
+    no_vm_cache_drop: bool,
     output_json: bool,
     deregister_gateway_routes: F,
     transition: T,
@@ -171,6 +176,7 @@ where
     let environments = discover_running_environments()?;
     run_container_down_environments(
         environments,
+        no_vm_cache_drop,
         output_json,
         deregister_gateway_routes,
         transition,
@@ -180,6 +186,7 @@ where
 pub fn run_container_down_under_path_with_hook<F, T>(
     scope_root: &Path,
     name: Option<&str>,
+    no_vm_cache_drop: bool,
     output_json: bool,
     deregister_gateway_routes: F,
     transition: T,
@@ -192,6 +199,7 @@ where
         filter_running_environments_for_scope(discover_running_environments()?, scope_root, name);
     run_container_down_environments(
         environments,
+        no_vm_cache_drop,
         output_json,
         deregister_gateway_routes,
         transition,
@@ -203,6 +211,7 @@ where
 /// host-side teardown before the backend effect.
 fn run_container_down_environments<F, T>(
     environments: Vec<crate::read::DiscoveredRunningEnvironment>,
+    no_vm_cache_drop: bool,
     output_json: bool,
     deregister_gateway_routes: F,
     transition: T,
@@ -223,9 +232,11 @@ where
         transition(repo_root, &policy, &|_| {
             if prepared {
                 run_shutdown_compose(repo_root, &policy)?;
-                effigy_containers::exec::release_colima_virtiofs_references_after_teardown(
-                    repo_root, &policy,
-                );
+                if !no_vm_cache_drop {
+                    effigy_containers::exec::release_colima_virtiofs_references_after_teardown(
+                        repo_root, &policy,
+                    );
+                }
             }
             removed_gateway_domains.set(deregister_gateway_routes(&policy)?);
             Ok(())
@@ -272,6 +283,7 @@ pub fn run_container_reset<FDeregister, FRemoveVolumes, T>(
     name: Option<&str>,
     _keep_data: bool,
     wipe_data: bool,
+    no_vm_cache_drop: bool,
     output_json: bool,
     deregister_gateway_routes: FDeregister,
     remove_reset_volumes: FRemoveVolumes,
@@ -344,9 +356,11 @@ where
                     }
                     _ => Ok(()),
                 };
-                effigy_containers::exec::release_colima_virtiofs_references_after_teardown(
-                    repo_root, &policy,
-                );
+                if !no_vm_cache_drop {
+                    effigy_containers::exec::release_colima_virtiofs_references_after_teardown(
+                        repo_root, &policy,
+                    );
+                }
                 volume_cleanup?;
             }
             removed_gateway_domains.set(deregister_gateway_routes(&policy)?);
@@ -533,5 +547,229 @@ mod tests {
             single.contains("[warn] web is still present after the teardown"),
             "{single}"
         );
+    }
+
+    #[cfg(unix)]
+    mod vm_cache_drop_tests {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::sync::{Mutex, OnceLock};
+
+        use super::super::{run_container_down, run_container_reset};
+        use effigy_ui::steps::ProgressSource;
+
+        fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            LOCK.get_or_init(|| Mutex::new(())).lock().expect("lock")
+        }
+
+        struct FakeColimaRepo {
+            _lock: std::sync::MutexGuard<'static, ()>,
+            previous: Vec<(&'static str, Option<OsString>)>,
+            _temp: tempfile::TempDir,
+            root: PathBuf,
+            calls: PathBuf,
+        }
+
+        impl FakeColimaRepo {
+            fn install() -> Self {
+                let lock = env_lock();
+                let temp = tempfile::tempdir().expect("tempdir");
+                let root = temp.path().join("repo");
+                std::fs::create_dir_all(&root).expect("mkdir repo");
+                std::fs::write(
+                    root.join("effigy.toml"),
+                    "\
+[containers]
+default = \"web\"
+
+[containers.web]
+driver = \"colima\"
+profile = \"effigy\"
+primary_service = \"cache\"
+
+[containers.web.services.cache]
+catalog = \"redis\"
+",
+                )
+                .expect("write manifest");
+
+                let home = temp.path().join("home");
+                std::fs::create_dir_all(home.join(".colima")).expect("mkdir colima home");
+                let state = temp.path().join("state");
+                std::fs::create_dir_all(&state).expect("mkdir state");
+                let calls = temp.path().join("colima-calls.log");
+                let bin_dir = temp.path().join("bin");
+                std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
+                let colima = bin_dir.join("colima");
+                let script = format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  list) printf '%s\\n' '{{\"name\":\"effigy\",\"status\":\"Running\",\"runtime\":\"containerd\"}}' ;;\n  status) printf '%s\\n' 'colima is running (fake)' ;;\n  nerdctl)\n    case \"$*\" in\n      *'ps --all'*) printf '%s\\n' 'fake-container-id' ;;\n    esac\n    ;;\n  *) exit 0 ;;\nesac\n",
+                    calls.display()
+                );
+                std::fs::write(&colima, script).expect("write fake colima");
+                std::fs::set_permissions(&colima, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod fake colima");
+
+                let path = format!(
+                    "{}:{}",
+                    bin_dir.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                );
+                let vars: [(&'static str, Option<OsString>); 7] = [
+                    ("PATH", Some(OsString::from(path))),
+                    ("EFFIGY_COMPOSE_BACKEND", Some(OsString::from("colima"))),
+                    (
+                        "EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK",
+                        Some(OsString::from("1")),
+                    ),
+                    ("HOME", Some(home.as_os_str().to_owned())),
+                    (
+                        "COLIMA_HOME",
+                        Some(home.join(".colima").as_os_str().to_owned()),
+                    ),
+                    ("LIMA_HOME", Some(home.join("_lima").as_os_str().to_owned())),
+                    ("EFFIGY_STATE_ROOT", Some(state.as_os_str().to_owned())),
+                ];
+                let previous = vars
+                    .iter()
+                    .map(|(key, _)| (*key, std::env::var_os(key)))
+                    .collect();
+                for (key, value) in &vars {
+                    match value {
+                        Some(value) => unsafe {
+                            std::env::set_var(key, value);
+                        },
+                        None => unsafe {
+                            std::env::remove_var(key);
+                        },
+                    }
+                }
+                Self {
+                    _lock: lock,
+                    previous,
+                    _temp: temp,
+                    root,
+                    calls,
+                }
+            }
+
+            fn calls(&self) -> Vec<String> {
+                std::fs::read_to_string(&self.calls)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            }
+
+            fn drop_cache_calls(&self) -> Vec<String> {
+                self.calls()
+                    .into_iter()
+                    .filter(|line| line.contains("drop_caches"))
+                    .collect()
+            }
+        }
+
+        impl Drop for FakeColimaRepo {
+            fn drop(&mut self) {
+                for (key, value) in self.previous.drain(..) {
+                    match value {
+                        Some(value) => unsafe {
+                            std::env::set_var(key, value);
+                        },
+                        None => unsafe {
+                            std::env::remove_var(key);
+                        },
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn container_down_runs_vm_cache_drop_by_default_and_skips_when_opted_out() {
+            for (no_vm_cache_drop, expected_drops) in [(false, 1), (true, 0)] {
+                let env = FakeColimaRepo::install();
+                // Pre-prepare the environment so `down` is not treated as a never-prepared no-op.
+                let policy = effigy_containers::load_container_policy(&env.root, Some("web"))
+                    .expect("load policy");
+                effigy_containers::policy::render::prepare(&policy).expect("prepare");
+
+                let deregistered = std::cell::Cell::new(false);
+                run_container_down(
+                    &env.root,
+                    Some("web"),
+                    no_vm_cache_drop,
+                    false,
+                    |_| {
+                        deregistered.set(true);
+                        Ok(Vec::new())
+                    },
+                    |_, _, effect| effect(&ProgressSource::waiting_for("the test backend to stop")),
+                )
+                .expect("down succeeds");
+
+                let calls = env.calls();
+                assert!(
+                    calls.iter().any(|call| call.contains("down")),
+                    "no_vm_cache_drop={no_vm_cache_drop}: expected compose down call in {calls:?}"
+                );
+                assert!(
+                    deregistered.get(),
+                    "no_vm_cache_drop={no_vm_cache_drop}: gateway route deregistration must still run"
+                );
+                assert_eq!(
+                    env.drop_cache_calls().len(),
+                    expected_drops,
+                    "no_vm_cache_drop={no_vm_cache_drop}: unexpected drop_caches calls in {calls:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn container_reset_runs_vm_cache_drop_by_default_and_skips_when_opted_out() {
+            for (no_vm_cache_drop, expected_drops) in [(false, 1), (true, 0)] {
+                let env = FakeColimaRepo::install();
+                let deregistered = std::cell::Cell::new(false);
+                let volumes_removed = std::cell::Cell::new(false);
+
+                run_container_reset(
+                    &env.root,
+                    Some("web"),
+                    false,
+                    false,
+                    no_vm_cache_drop,
+                    false,
+                    |_| {
+                        deregistered.set(true);
+                        Ok(Vec::new())
+                    },
+                    |_, _, _| {
+                        volumes_removed.set(true);
+                        Ok(())
+                    },
+                    |_, _, effect| effect(&ProgressSource::waiting_for("the test backend to stop")),
+                )
+                .expect("reset succeeds");
+
+                let calls = env.calls();
+                assert!(
+                    calls.iter().any(|call| call.contains("down")),
+                    "no_vm_cache_drop={no_vm_cache_drop}: expected compose down call in {calls:?}"
+                );
+                assert!(
+                    volumes_removed.get(),
+                    "no_vm_cache_drop={no_vm_cache_drop}: volume cleanup must still run"
+                );
+                assert!(
+                    deregistered.get(),
+                    "no_vm_cache_drop={no_vm_cache_drop}: gateway route deregistration must still run"
+                );
+                assert_eq!(
+                    env.drop_cache_calls().len(),
+                    expected_drops,
+                    "no_vm_cache_drop={no_vm_cache_drop}: unexpected drop_caches calls in {calls:?}"
+                );
+            }
+        }
     }
 }
