@@ -76,6 +76,72 @@ fn volume_prune_skips_each_failed_endpoint_and_removes_only_proven_orphans() {
 }
 
 #[test]
+fn stopped_container_mount_is_protected_without_blocking_other_volumes() {
+    let fixture = runtime_fixture();
+    let root = fixture.path();
+    fs::write(
+        root.join("docker-ps"),
+        "stopped\tExited (0) 1 hour ago\t\t\t\t\t\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("docker-mounts"),
+        r#"[{"Mounts":[{"Type":"volume","Name":"docker-cache","Destination":"/cache"}]}]"#,
+    )
+    .unwrap();
+    let report = run_volume(root, &["prune", "--global", "--orphans", "--yes"]);
+    assert_eq!(report["removed_count"], 1, "{report}");
+    assert!(
+        report["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"] == "docker-cache" && v["in_use"] == true && v["removed"] == false),
+        "{report}"
+    );
+    assert_removals(
+        root,
+        &["colima nerdctl --profile effigy -- volume rm colima-cache"],
+    );
+}
+
+#[test]
+fn in_use_removal_refusal_does_not_block_later_volumes() {
+    let fixture = runtime_fixture();
+    let root = fixture.path();
+    fs::write(root.join("docker-volumes"), "docker-cache\ndocker-extra\n").unwrap();
+    fs::write(root.join("docker-in-use"), "docker-cache").unwrap();
+    for name in ["docker-cache", "docker-extra"] {
+        write_volume(
+            root,
+            "docker",
+            name,
+            json!({
+                "com.effigy.managed": "true",
+                "com.effigy.persist": "false",
+                "com.effigy.repo-root": root.join("removed-checkout"),
+            }),
+        );
+    }
+    let report = run_cleanup(
+        root,
+        "volume",
+        &["prune", "--global", "--orphans", "--yes"],
+        1,
+    );
+    assert_eq!(report["removed_count"], 2, "{report}");
+    assert_eq!(report["failures"][0]["stage"], "volume-in-use", "{report}");
+    assert_removals(
+        root,
+        &[
+            "colima nerdctl --profile effigy -- volume rm colima-cache",
+            "docker volume rm docker-cache",
+            "docker volume rm docker-extra",
+        ],
+    );
+}
+
+#[test]
 fn global_prunes_keep_volumes_when_the_checkout_mount_is_unavailable() {
     let fixture = runtime_fixture();
     let root = fixture.path();
@@ -504,7 +570,7 @@ if [ -f "$failure" ]; then
     esac
 fi
 case "$*" in
-    'ps --format '*)
+    'ps --all --format '*|'ps --format '*)
         if [ -f "$VOLUME_FIXTURE/$provider-ps" ]; then cat "$VOLUME_FIXTURE/$provider-ps"; fi ;;
     'inspect '*)
         if [ -f "$VOLUME_FIXTURE/$provider-mounts" ]; then
@@ -532,7 +598,11 @@ case "$*" in
             done
             printf ']'
         fi ;;
-    'volume rm '*) exit 0 ;;
+    'volume rm '*)
+        if [ -f "$VOLUME_FIXTURE/$provider-in-use" ] && [ "$3" = "$(cat "$VOLUME_FIXTURE/$provider-in-use")" ]; then
+            printf 'Error response from daemon: remove %s: volume is in use\n' "$3" >&2; exit 1
+        fi
+        exit 0 ;;
     *) printf 'unexpected %s call: %s\n' "$provider" "$*" >&2; exit 1 ;;
 esac
 "#;
