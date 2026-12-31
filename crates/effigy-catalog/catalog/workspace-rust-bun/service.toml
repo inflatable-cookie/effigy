@@ -5,7 +5,7 @@ description = "Long-running Rust + Bun dev workspace container — used as a she
 [params.rust_version]
 type = "string"
 default = "1.91"
-description = "Rust toolchain version (used as the `rust:<version>-bookworm` base image tag)"
+description = "Rust toolchain version (used as the `rust:<version>-trixie` base image tag)"
 
 [params.bun_version]
 type = "string"
@@ -15,7 +15,7 @@ description = "Bun version to install (e.g. '1.3.14'), pinned by default. The Do
 [params.browser_runtime]
 type = "string"
 default = "none"
-description = "Optional Chromium system-library layer. Default `none` leaves the ordinary Rust/Bun image unchanged. `chromium` installs Debian Bookworm runtime libraries and a basic font set as root at image build. Unknown values fail the image build. The image does not ship a browser binary, Playwright, Node, or npx; the consuming repo downloads its matching browser into the `dev` user cache. Changing this value requires an image rebuild."
+description = "Optional Chromium system-library layer. Default `none` leaves the ordinary Rust/Bun image unchanged. `chromium` installs Debian Trixie runtime libraries and a basic font set as root at image build. Unknown values fail the image build. The image does not ship a browser binary, Playwright, Node, or npx; the consuming repo downloads its matching browser into the `dev` user cache. Changing this value requires an image rebuild."
 
 [params.workspace_mount]
 type = "string"

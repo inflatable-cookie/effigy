@@ -722,11 +722,11 @@ mounts = ["./:/workspace"]
 
 `workspace-rust-bun` stays a toolchain image by default (`browser_runtime =
 "none"`). Set `browser_runtime = "chromium"` on that service to install
-Debian Chromium shared libraries and a basic font set at image build. The
-image does not ship Chromium, Playwright, or Node; the consuming repo still
-downloads its own browser revision. Changing the value requires an image
-rebuild. See [`067`](067-catalog-services-reference.md) for the full
-parameter surface.
+Debian Trixie Chromium shared libraries and a basic font set at image
+build. The image does not ship Chromium, Playwright, or Node; the consuming
+repo still downloads its own browser revision. Changing the value requires
+an image rebuild. See [`067`](067-catalog-services-reference.md) for the
+full parameter surface.
 
 ### Sharing service data with another environment (`data_from`)
 

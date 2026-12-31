@@ -40,8 +40,12 @@ fn resolve_workspace_rust_bun_fragment() {
     // Dockerfile should carry the rust+bun install shape.
     let dockerfile = fragment.dockerfile.as_deref().unwrap();
     assert!(
-        dockerfile.contains("FROM rust:${RUST_VERSION}-bookworm"),
-        "Dockerfile should build on the pinned Rust base image"
+        dockerfile.contains("FROM rust:${RUST_VERSION}-trixie"),
+        "Dockerfile should build on the pinned Rust base image over Debian Trixie for Git >= 2.47"
+    );
+    assert!(
+        !dockerfile.contains("-bookworm"),
+        "Dockerfile must not stay on Bookworm, whose Git 2.39 exits 128 on offline filtered-clone object inspection"
     );
     assert!(
         !dockerfile.contains("https://bun.sh/install"),
@@ -72,9 +76,14 @@ fn resolve_workspace_rust_bun_fragment() {
     );
     assert!(
         dockerfile.contains("libnss3")
-            && dockerfile.contains("libatk-bridge2.0-0")
+            && dockerfile.contains("libasound2t64")
+            && dockerfile.contains("libatk-bridge2.0-0t64")
+            && dockerfile.contains("libatk1.0-0t64")
+            && dockerfile.contains("libatspi2.0-0t64")
+            && dockerfile.contains("libcups2t64")
+            && dockerfile.contains("libglib2.0-0t64")
             && dockerfile.contains("fonts-liberation"),
-        "chromium branch should install Chromium shared libraries and a basic font set"
+        "chromium branch should install Trixie Chromium shared libraries and a basic font set"
     );
     let lowered = dockerfile.to_ascii_lowercase();
     assert!(

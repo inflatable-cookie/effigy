@@ -152,15 +152,22 @@ Long-running Rust + Bun workspace container. Used by `[bundle].base =
 
 - The idle workspace runs under Compose's init process so it exits on
   the stop signal without using up the grace period.
-- Image: custom Dockerfile (Rust + Bun base).
+- Image: custom Dockerfile on `rust:<rust_version>-trixie` (Rust + Bun
+  base). Debian Trixie supplies Git 2.47.3 (>= 2.47), so offline
+  missing-object inspection in filtered clones (`GIT_NO_LAZY_FETCH=1` with
+  an empty `GIT_ALLOW_PROTOCOL`) succeeds where Bookworm's Git 2.39 exited
+  128. Existing images adopt it on the next `effigy container up`, which
+  rebuilds an edited catalog Dockerfile and applies the new image without a
+  prior `down`.
 - Parameters:
-  - `rust_version` (default `"1.91"`) — Rust base image tag.
+  - `rust_version` (default `"1.91"`) — Rust base image tag on Debian
+    Trixie (`rust:<version>-trixie`).
   - `bun_version` (default `"1.3.14"`) — pinned Bun release; the
     Dockerfile downloads the matching `bun-v<version>` GitHub release
     archive and verifies its SHA256 against the release's
     `SHASUMS256.txt`. The build fails when the version is empty.
   - `browser_runtime` (default `"none"`) — opt-in Chromium system-library
-    layer. `"chromium"` installs Debian Bookworm runtime libraries and a
+    layer. `"chromium"` installs Debian Trixie runtime libraries and a
     basic font set as root at image build. Unknown values fail the image
     build. The image does not contain a browser binary, Playwright, Node,
     or `npx`; each repo installs its matching browser into the `dev` user

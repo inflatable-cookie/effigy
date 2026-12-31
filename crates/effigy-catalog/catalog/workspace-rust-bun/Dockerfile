@@ -1,5 +1,8 @@
 ARG RUST_VERSION=1.91
-FROM rust:${RUST_VERSION}-bookworm
+# Debian Trixie ships Git 2.47.3, which succeeds on offline missing-object
+# inspection in filtered clones (GIT_NO_LAZY_FETCH=1, empty GIT_ALLOW_PROTOCOL);
+# Bookworm's Git 2.39 exits 128.
+FROM rust:${RUST_VERSION}-trixie
 
 ARG WORKSPACE_UID=1000
 ARG WORKSPACE_GID=1000
@@ -114,16 +117,16 @@ RUN set -eux; \
                 fonts-liberation \
                 fonts-noto-color-emoji \
                 fonts-unifont \
-                libasound2 \
-                libatk-bridge2.0-0 \
-                libatk1.0-0 \
-                libatspi2.0-0 \
+                libasound2t64 \
+                libatk-bridge2.0-0t64 \
+                libatk1.0-0t64 \
+                libatspi2.0-0t64 \
                 libcairo2 \
-                libcups2 \
+                libcups2t64 \
                 libdbus-1-3 \
                 libdrm2 \
                 libgbm1 \
-                libglib2.0-0 \
+                libglib2.0-0t64 \
                 libnspr4 \
                 libnss3 \
                 libpango-1.0-0 \
