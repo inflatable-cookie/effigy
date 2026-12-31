@@ -43,7 +43,7 @@ pub(super) fn run_container_cache_command(
                 project.as_deref(),
                 kind.as_deref(),
                 output_json,
-                effigy_containers::exec::discover_running_compose_containers,
+                effigy_containers::exec::discover_compose_containers_all_states,
                 inventory_volume_capture,
             )
             .map_err(Into::into)
@@ -75,7 +75,7 @@ pub(super) fn run_container_cache_command(
                 project.as_deref(),
                 kind.as_deref(),
                 output_json,
-                effigy_containers::exec::discover_running_compose_containers,
+                effigy_containers::exec::discover_compose_containers_all_states,
                 inventory_volume_capture,
             )
             .map_err(Into::into)

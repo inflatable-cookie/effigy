@@ -64,7 +64,9 @@ where
         .into_iter()
         .filter(|row| row.profile == profile)
     {
-        running_projects.extend(row.row.project_name);
+        if row.row.status.is_running() {
+            running_projects.extend(row.row.project_name.clone());
+        }
         match inspect_runtime_volume_mounts(
             cwd,
             profile,

@@ -9,7 +9,7 @@ use effigy_catalog::volumes::{
 };
 use effigy_containers::{
     exec::{
-        discover_running_compose_containers, RunningComposeContainerInventory,
+        discover_compose_containers_all_states, RunningComposeContainerInventory,
         RuntimeInventoryProfile,
     },
     load_all_container_policies, ContainerVolumeGlobalEntry, VolumeDiscoveryFailure,
@@ -105,7 +105,10 @@ pub(super) fn endpoint_failed(failures: &[VolumeDiscoveryFailure], profile: &str
     failures.iter().any(|failure| {
         failure.profile == profile
             && failure.backend == backend_label(profile)
-            && !matches!(failure.stage, "profile-list" | "repo-ownership")
+            && !matches!(
+                failure.stage,
+                "profile-list" | "repo-ownership" | "volume-in-use"
+            )
     })
 }
 
@@ -125,6 +128,7 @@ pub(super) fn container_discovery_failures(
     let mut failures = running
         .failures
         .iter()
+        .filter(|failure| !failure.stopped_profile)
         .map(|failure| {
             if failure.backend == "docker" {
                 discovery_failure(DOCKER_RUNTIME_PROFILE, "container-list", &failure.error)
@@ -177,7 +181,7 @@ where
     collect_volume_inventory(
         cwd,
         orphans_only,
-        discover_running_compose_containers(),
+        discover_compose_containers_all_states(),
         run_runtime_volume_capture,
     )
 }
@@ -208,7 +212,12 @@ where
         if ambiguous_docker_profile && profile == DOCKER_RUNTIME_PROFILE {
             continue;
         }
-        if let Some(project) = &row.row.project_name {
+        if let Some(project) = row
+            .row
+            .project_name
+            .as_ref()
+            .filter(|_| row.row.status.is_running())
+        {
             running_projects
                 .entry(profile.clone())
                 .or_default()
@@ -231,13 +240,13 @@ where
             )),
         }
     }
-    let (ownership_hints, project_states) =
-        running_volume_ownership(
-            resolve_running_environments(running.rows.into_iter().filter(|row| {
-                !(ambiguous_docker_profile && row.profile == DOCKER_RUNTIME_PROFILE)
-            })),
-            &mounts_by_container,
-        );
+    let (ownership_hints, project_states) = running_volume_ownership(
+        resolve_running_environments(running.rows.into_iter().filter(|row| {
+            row.row.status.is_running()
+                && !(ambiguous_docker_profile && row.profile == DOCKER_RUNTIME_PROFILE)
+        })),
+        &mounts_by_container,
+    );
 
     for endpoint in running.profiles {
         let profile = match &endpoint {

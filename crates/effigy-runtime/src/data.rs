@@ -494,6 +494,15 @@ fn render_cleanup_report(
     }
 }
 
+fn volume_removal_in_use(error: &EffigyRuntimeError) -> bool {
+    // Recognize explicit volume conflicts, not generic transport failures.
+    let EffigyRuntimeError::TaskInvocation(message) = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    message.contains("volume is in use") || message.contains("volume is being used")
+}
+
 fn remove_cleanup_volume<F>(
     cwd: &Path,
     profile: &str,
@@ -520,7 +529,11 @@ where
         Err(error) => {
             failures.push(discovery_failure(
                 profile,
-                "volume-remove",
+                if volume_removal_in_use(&error) {
+                    "volume-in-use"
+                } else {
+                    "volume-remove"
+                },
                 format!("`{name}`: {error}"),
             ));
             (false, format!("removal failed for `{name}`"))

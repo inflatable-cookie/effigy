@@ -1059,7 +1059,7 @@ whose absence can be verified. If `com.effigy.checkout` is also present, that
 path must be verifiably absent too. Cleanup keeps volumes with missing
 repo-root labels, relative or unreadable paths, or existing checkouts. An
 absent checkout under `/Volumes`, `/mnt`, `/media` or `/run/media` requires
-evidence of a mounted filesystem beneath that directory. A mounted volume or
+evidence of a mounted filesystem beneath that directory. A volume mounted by a running or stopped container or
 a running container for its labelled project also protects the volume.
 The inventory lists Effigy's `efv-` candidates and reports a cache it cannot
 classify as `unknown`. Names and contents confer no removal authority.
@@ -1073,8 +1073,9 @@ out of the orphan classification.
 Global cache and volume cleanup and repo-scoped dormant cleanup evaluate
 container listing, mount inspection, volume listing and volume inspection on
 each endpoint. A failure in any of those probes prevents all removal on that
-endpoint. A failed removal stops further removals on its endpoint and is
-reported as `volume-remove`. Partial cleanup exits 1 after processing the
+endpoint. An explicit in-use removal refusal is reported as `volume-in-use`
+and cleanup continues with later volumes on that endpoint. Other removal failures
+stop further removals on their endpoint and are reported as `volume-remove`. Partial cleanup exits 1 after processing the
 other endpoints and includes `complete: false`, `failures` and the removal
 report in JSON `error.details`. With no readable target, the command fails
 before removal. Unresolved checkout ownership keeps the affected volume and
