@@ -17,6 +17,7 @@ fn nginx_config_resolves_php_service_name() {
     // Name the PHP service "php" instead of the conventional "app".
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "php".to_string(),
             catalog: "php-fpm".to_string(),
             params: HashMap::new(),
@@ -24,6 +25,7 @@ fn nginx_config_resolves_php_service_name() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "web".to_string(),
             catalog: "nginx".to_string(),
             params: HashMap::new(),
@@ -55,6 +57,7 @@ fn nginx_config_resolves_document_root() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "app".to_string(),
             catalog: "php-fpm".to_string(),
             params: {
@@ -69,6 +72,7 @@ fn nginx_config_resolves_document_root() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "web".to_string(),
             catalog: "nginx".to_string(),
             params: {
@@ -108,6 +112,7 @@ fn nginx_supports_genesis_rewrite_params_without_variant() {
     // variant and without a php-fpm service (default.conf falls back to
     // `app` for the fastcgi upstream when none exists).
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "web".to_string(),
         catalog: "nginx".to_string(),
         params: {
@@ -168,6 +173,7 @@ fn nginx_healthcheck_survives_compose_interpolation_and_treats_http_responses_as
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "web".to_string(),
         catalog: "nginx".to_string(),
         params: HashMap::new(),
@@ -338,6 +344,7 @@ fn node_fragment_assembles_with_modules_volume() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "app".to_string(),
             catalog: "node".to_string(),
             params: {
@@ -353,6 +360,7 @@ fn node_fragment_assembles_with_modules_volume() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "db".to_string(),
             catalog: "postgres".to_string(),
             params: HashMap::new(),
@@ -409,6 +417,7 @@ fn mailpit_fragment_assembles() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "mail".to_string(),
         catalog: "mailpit".to_string(),
         params: HashMap::new(),
@@ -441,6 +450,7 @@ fn phpmyadmin_fragment_assembles() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "db".to_string(),
             catalog: "mariadb".to_string(),
             params: HashMap::new(),
@@ -448,6 +458,7 @@ fn phpmyadmin_fragment_assembles() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "dbadmin".to_string(),
             catalog: "phpmyadmin".to_string(),
             params: HashMap::new(),
@@ -519,6 +530,7 @@ fn phpmyadmin_propagates_the_mariadb_root_password_both_ways() {
     let services = |password: &str| {
         vec![
             ServiceDeclaration {
+                shm_size: None,
                 name: "db".to_string(),
                 catalog: "mariadb".to_string(),
                 params: {
@@ -533,6 +545,7 @@ fn phpmyadmin_propagates_the_mariadb_root_password_both_ways() {
                 config: None,
             },
             ServiceDeclaration {
+                shm_size: None,
                 name: "dbadmin".to_string(),
                 catalog: "phpmyadmin".to_string(),
                 params: HashMap::new(),
@@ -648,6 +661,7 @@ fn every_catalog_healthcheck_names_only_tools_its_image_ships() {
 fn mariadb_assembles_with_an_init_process_that_reaps_health_check_children() {
     let assembler = ComposeAssembler::new(bundled_resolver());
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "db".to_string(),
         catalog: "mariadb".to_string(),
         params: HashMap::new(),
@@ -664,6 +678,46 @@ fn mariadb_assembles_with_an_init_process_that_reaps_health_check_children() {
         Some(&serde_yaml::Value::Bool(true)),
         "mariadb must run under an init process:\n{}",
         result.compose_yaml
+    );
+}
+
+fn assembled_shm_size(catalog: &str, shm_size: Option<&str>) -> Option<String> {
+    let assembler = ComposeAssembler::new(bundled_resolver());
+    let services = vec![ServiceDeclaration {
+        shm_size: shm_size.map(str::to_owned),
+        name: "db".to_string(),
+        catalog: catalog.to_string(),
+        params: HashMap::new(),
+        variant: None,
+        config: None,
+    }];
+    let result = assembler
+        .assemble(&services, "shm-check", ".", ".effigy-catalog", 1000, 1000)
+        .unwrap();
+    let doc = validate_compose_structure(&result.compose_yaml);
+    validate_service(&doc, "db")
+        .get("shm_size")
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Container runtimes give `/dev/shm` 64 MB, which parallel Postgres queries
+/// exhaust (effigy#1430). The catalog default is 256m; an explicit
+/// `shm_size` wins, and catalogs without a default render none.
+#[test]
+fn postgres_assembles_with_a_default_shm_size_that_an_explicit_value_overrides() {
+    assert_eq!(
+        assembled_shm_size("postgres", None).as_deref(),
+        Some("256m")
+    );
+    assert_eq!(
+        assembled_shm_size("postgres", Some("1g")).as_deref(),
+        Some("1g")
+    );
+    assert_eq!(assembled_shm_size("mariadb", None), None);
+    assert_eq!(
+        assembled_shm_size("mariadb", Some("512m")).as_deref(),
+        Some("512m")
     );
 }
 
@@ -975,6 +1029,7 @@ fn pgweb_fragment_assembles_for_postgres() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "postgres".to_string(),
             catalog: "postgres".to_string(),
             params: {
@@ -993,6 +1048,7 @@ fn pgweb_fragment_assembles_for_postgres() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "pgweb".to_string(),
             catalog: "pgweb".to_string(),
             params: HashMap::new(),
@@ -1036,6 +1092,7 @@ fn dbgate_fragment_assembles_for_postgres() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "postgres".to_string(),
             catalog: "postgres".to_string(),
             params: {
@@ -1054,6 +1111,7 @@ fn dbgate_fragment_assembles_for_postgres() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "dbgate".to_string(),
             catalog: "dbgate".to_string(),
             params: {
@@ -1126,6 +1184,7 @@ fn dbgate_fragment_emits_login_env_when_credentials_are_set() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "dbgate".to_string(),
         catalog: "dbgate".to_string(),
         params: {
@@ -1163,6 +1222,7 @@ fn silo_fragment_assembles_object_storage_with_volume() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "storage".to_string(),
         catalog: "silo".to_string(),
         params: HashMap::new(),
@@ -1237,6 +1297,7 @@ fn elasticsearch_fragment_assembles_with_resource_limits() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "search".to_string(),
         catalog: "elasticsearch".to_string(),
         params: {
@@ -1285,6 +1346,7 @@ fn full_stack_with_all_services() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "app".to_string(),
             catalog: "php-fpm".to_string(),
             params: HashMap::new(),
@@ -1292,6 +1354,7 @@ fn full_stack_with_all_services() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "web".to_string(),
             catalog: "nginx".to_string(),
             params: {
@@ -1318,6 +1381,7 @@ fn full_stack_with_all_services() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "db".to_string(),
             catalog: "mariadb".to_string(),
             params: HashMap::new(),
@@ -1325,6 +1389,7 @@ fn full_stack_with_all_services() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "cache".to_string(),
             catalog: "redis".to_string(),
             params: HashMap::new(),
@@ -1332,6 +1397,7 @@ fn full_stack_with_all_services() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "sessions".to_string(),
             catalog: "memcached".to_string(),
             params: HashMap::new(),
@@ -1339,6 +1405,7 @@ fn full_stack_with_all_services() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "mail".to_string(),
             catalog: "mailpit".to_string(),
             params: HashMap::new(),
@@ -1346,6 +1413,7 @@ fn full_stack_with_all_services() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "storage".to_string(),
             catalog: "silo".to_string(),
             params: HashMap::new(),
@@ -1353,6 +1421,7 @@ fn full_stack_with_all_services() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "search".to_string(),
             catalog: "elasticsearch".to_string(),
             params: HashMap::new(),

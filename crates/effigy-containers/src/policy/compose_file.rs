@@ -176,6 +176,7 @@ pub fn translate(
                 variant: None,
                 config: None,
                 shared: None,
+                shm_size: None,
                 params: BTreeMap::new(),
             },
         );

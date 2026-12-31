@@ -452,6 +452,7 @@ mod host_git_mount_tests {
             variant: None,
             config: None,
             shared: None,
+            shm_size: None,
             params,
         };
         let mut services = BTreeMap::new();

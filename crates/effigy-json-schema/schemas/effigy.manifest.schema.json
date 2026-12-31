@@ -735,6 +735,10 @@
         "shared": {
           "type": "boolean"
         },
+        "shm_size": {
+          "description": "Size of the service's `/dev/shm`, as a Compose byte value such as\n`256m` or `1g`. Overrides any catalog default. Rendered as the\nservice's `shm_size`.",
+          "type": "string"
+        },
         "variant": {
           "type": "string"
         }

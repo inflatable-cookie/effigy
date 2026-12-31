@@ -124,6 +124,7 @@ fn assembled_yaml_is_structurally_valid_compose() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "app".to_string(),
             catalog: "php-fpm".to_string(),
             params: {
@@ -159,6 +160,7 @@ fn assembled_yaml_is_structurally_valid_compose() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "web".to_string(),
             catalog: "nginx".to_string(),
             params: HashMap::new(),
@@ -166,6 +168,7 @@ fn assembled_yaml_is_structurally_valid_compose() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "db".to_string(),
             catalog: "mariadb".to_string(),
             params: {
@@ -191,6 +194,7 @@ fn assembled_yaml_is_structurally_valid_compose() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "cache".to_string(),
             catalog: "redis".to_string(),
             params: HashMap::new(),
@@ -198,6 +202,7 @@ fn assembled_yaml_is_structurally_valid_compose() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "sessions".to_string(),
             catalog: "memcached".to_string(),
             params: {
@@ -426,6 +431,7 @@ fn php_with_both_mariadb_and_redis_produces_valid_depends_on() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "app".to_string(),
             catalog: "php-fpm".to_string(),
             params: HashMap::new(),
@@ -433,6 +439,7 @@ fn php_with_both_mariadb_and_redis_produces_valid_depends_on() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "db".to_string(),
             catalog: "mariadb".to_string(),
             params: HashMap::new(),
@@ -440,6 +447,7 @@ fn php_with_both_mariadb_and_redis_produces_valid_depends_on() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "cache".to_string(),
             catalog: "redis".to_string(),
             params: HashMap::new(),
@@ -467,6 +475,7 @@ fn rust_postgres_stack_assembles_correctly() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "db".to_string(),
             catalog: "postgres".to_string(),
             params: {
@@ -485,6 +494,7 @@ fn rust_postgres_stack_assembles_correctly() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "cache".to_string(),
             catalog: "redis".to_string(),
             params: HashMap::new(),
@@ -547,6 +557,7 @@ fn duplicate_service_names_rejected() {
 
     let services = vec![
         ServiceDeclaration {
+            shm_size: None,
             name: "db".to_string(),
             catalog: "mariadb".to_string(),
             params: HashMap::new(),
@@ -554,6 +565,7 @@ fn duplicate_service_names_rejected() {
             config: None,
         },
         ServiceDeclaration {
+            shm_size: None,
             name: "db".to_string(),
             catalog: "postgres".to_string(),
             params: HashMap::new(),
@@ -589,6 +601,7 @@ fn single_redis_service_assembles_with_persistent_data_volume() {
     let assembler = ComposeAssembler::new(resolver);
 
     let services = vec![ServiceDeclaration {
+        shm_size: None,
         name: "cache".to_string(),
         catalog: "redis".to_string(),
         params: HashMap::new(),

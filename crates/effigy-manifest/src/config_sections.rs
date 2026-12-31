@@ -242,6 +242,33 @@ enabled = true
     }
 
     #[test]
+    fn container_service_config_reads_shm_size_and_rejects_malformed_values() {
+        for valid in ["64", "64b", "256m", "256MB", "1g", "2Gb", "512k", "10kb"] {
+            let parsed: ManifestContainerServiceConfig =
+                toml::from_str(&format!("catalog = \"postgres\"\nshm_size = \"{valid}\"\n"))
+                    .unwrap_or_else(|error| panic!("`{valid}` should parse: {error}"));
+            assert_eq!(parsed.shm_size.as_deref(), Some(valid));
+            assert!(!parsed.params.contains_key("shm_size"));
+        }
+
+        let absent: ManifestContainerServiceConfig =
+            toml::from_str("catalog = \"postgres\"").expect("parse service");
+        assert_eq!(absent.shm_size, None);
+
+        for invalid in ["", " ", "m", "256 m", "-1m", "1.5g", "256mib", "lots"] {
+            let result: Result<ManifestContainerServiceConfig, _> = toml::from_str(&format!(
+                "catalog = \"postgres\"\nshm_size = \"{invalid}\"\n"
+            ));
+            let error = result.expect_err(&format!("`{invalid}` should be rejected"));
+            assert!(error.to_string().contains("shm_size"), "{error}");
+        }
+
+        let not_a_string: Result<ManifestContainerServiceConfig, _> =
+            toml::from_str("catalog = \"postgres\"\nshm_size = 256\n");
+        assert!(not_a_string.is_err(), "an integer is not a Compose size");
+    }
+
+    #[test]
     fn container_config_accepts_direct_compose_file() {
         let parsed: ContainerWrapper = toml::from_str(
             r#"

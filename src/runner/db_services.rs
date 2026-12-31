@@ -55,6 +55,7 @@ mod tests {
                 variant: None,
                 config: None,
                 shared: None,
+                shm_size: None,
                 params: BTreeMap::from([
                     (
                         "password".to_owned(),
@@ -81,6 +82,7 @@ mod tests {
                 variant: None,
                 config: None,
                 shared: None,
+                shm_size: None,
                 params: BTreeMap::new(),
             },
         );

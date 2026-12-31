@@ -115,7 +115,7 @@ fn shared_declaration_environments<'a>(
 }
 
 /// Whether two shared declarations render the same machine-wide identity: the
-/// catalog and every parameter, never the service's environment-local name.
+/// catalog, every parameter and `shm_size`, never the service's environment-local name.
 fn same_shared_identity(
     left: &ManifestContainerServiceConfig,
     right: &ManifestContainerServiceConfig,
@@ -124,6 +124,7 @@ fn same_shared_identity(
         && left.variant == right.variant
         && left.config == right.config
         && left.params == right.params
+        && left.shm_size == right.shm_size
 }
 
 /// One shared data command, resolved but not yet run.
@@ -795,6 +796,55 @@ shared = true
         );
         assert!(message.contains("`hybrid`"), "{message}");
         assert!(message.contains("`stack`"), "{message}");
+    }
+
+    #[test]
+    fn different_shared_shm_sizes_across_environments_are_refused() {
+        let _lock = lock_test();
+        let repo = FixtureRepo::new(
+            "effigy-shared-data-shm-",
+            r#"
+[data.targets.app]
+service = "db"
+database = "app"
+
+[containers]
+default = "stack"
+
+[containers.stack]
+primary_service = "app"
+
+[containers.stack.services.app]
+catalog = "php-fpm"
+version = "8.3"
+
+[containers.stack.services.db]
+catalog = "postgres"
+shared = true
+
+[containers.hybrid]
+primary_service = "app"
+
+[containers.hybrid.services.app]
+catalog = "php-fpm"
+version = "8.3"
+
+[containers.hybrid.services.db]
+catalog = "postgres"
+shared = true
+shm_size = "1g"
+"#,
+        );
+        let _env = repo.env();
+        let manifest = repo.manifest();
+        let error = resolve_shared_data_binding(&repo.policy("stack"), &manifest, "db")
+            .expect_err("a different shm_size is a different shared identity");
+        let message = error.to_string();
+        assert!(
+            message.contains("different machine-wide identities"),
+            "{message}"
+        );
+        assert!(message.contains("`hybrid`"), "{message}");
     }
 
     #[test]
