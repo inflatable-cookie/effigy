@@ -1444,11 +1444,7 @@ fn styled_capture_replacement_exhaustion_does_not_stop_the_workload() {
     assert!(child.tail().is_empty() && child.take_output().is_empty());
 }
 
-#[test]
-fn legacy_cutover_waits_for_the_existing_host_owner_gate() {
-    let home = home();
-    let cx = cx();
-    let root = StateRoot::effects(&cx, home.path()).unwrap();
+fn host_invocation() -> ResolvedInvocation {
     let mut spec = inv().spec().clone();
     spec.owner = ResourceId::host_process(
         CheckoutId::new(CheckoutKind::EphemeralClone, [5; 16]),
@@ -1457,8 +1453,10 @@ fn legacy_cutover_waits_for_the_existing_host_owner_gate() {
         "app",
     )
     .unwrap();
-    let invocation = ResolvedInvocation::new(spec).unwrap();
-    let options = |n| BeginOpts {
+    ResolvedInvocation::new(spec).unwrap()
+}
+fn host_options(n: u8) -> BeginOpts {
+    BeginOpts {
         id: RunId::new(1, [n; 10]).unwrap(),
         wait: crate::gate::Wait::FailFast,
         acknowledge: vec![],
@@ -1467,7 +1465,92 @@ fn legacy_cutover_waits_for_the_existing_host_owner_gate() {
             executable: executable(),
             placement: crate::supervise::Placement::Inline,
         }),
+    }
+}
+
+/// Recovering an unfinished append needs the owner gate, so a live owner's
+/// append is out of reach until that owner has settled.
+#[test]
+fn merged_log_recovery_waits_for_the_live_owner_to_settle() {
+    let home = home();
+    let cx = cx();
+    let root = StateRoot::effects(&cx, home.path()).unwrap();
+    let invocation = host_invocation();
+    let cleanup = || cx.operation().cleanup(Duration::from_secs(5)).unwrap();
+    let begin = |n| {
+        Run::begin(
+            &cx,
+            &root,
+            &invocation,
+            host_options(n),
+            &cleanup(),
+            &mut Strict,
+        )
     };
+    let path = home.path().join("app.log");
+    let mut owner = begin(21).unwrap();
+    let mut log = MergedLog::prepare(&mut owner, &path).unwrap();
+    log.append(b"before\n").unwrap();
+    assert!(log.recovered().is_none());
+    // Leave the append exactly where a crash would: pending record, no commit.
+    let ready = std::fs::read_dir(home.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|entry| entry.to_string_lossy().ends_with(".host-log-ready"))
+        .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ready).unwrap()).unwrap();
+    let mut pending = ready.into_os_string();
+    pending.push(".pending");
+    effigy_test_support::write_private(
+        Path::new(&pending),
+        &serde_json::to_vec(&serde_json::json!({
+            "version": 1, "identity": record["canonical"], "committed": 7,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"in flight\n")
+        .unwrap();
+
+    assert!(begin(22).is_err());
+    assert!(Path::new(&pending).exists());
+    assert_eq!(std::fs::read(&path).unwrap(), b"before\nin flight\n");
+
+    drop(log);
+    owner
+        .finish(crate::outcome::WorkloadOutcome::Succeeded)
+        .unwrap();
+    owner.settle(&cleanup(), &mut Strict).unwrap();
+    let mut successor = begin(23).unwrap();
+    let log = MergedLog::prepare(&mut successor, &path).unwrap();
+    let recovered = log.recovered().unwrap();
+    assert_eq!(recovered.committed, 7);
+    let name = &recovered.retained[0].name;
+    assert_eq!(
+        std::fs::read(home.path().join(name)).unwrap(),
+        b"in flight\n"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
+    assert!(!Path::new(&pending).exists());
+    successor
+        .finish(crate::outcome::WorkloadOutcome::Succeeded)
+        .unwrap();
+    successor.settle(&cleanup(), &mut Strict).unwrap();
+}
+
+#[test]
+fn legacy_cutover_waits_for_the_existing_host_owner_gate() {
+    let home = home();
+    let cx = cx();
+    let root = StateRoot::effects(&cx, home.path()).unwrap();
+    let invocation = host_invocation();
+    let options = host_options;
     // Every phase mints its own cleanup budget, the way a caller minting one
     // per operation does. Sharing one 5s clock across blocked begin, the
     // predecessor's finish and settle, and the replacement's begin and settle

@@ -2,8 +2,9 @@
 pub(crate) mod atomic;
 mod migration;
 mod styles;
+mod unsettled;
 use effigy_core::terminal_text::StyledSpan;
-pub use migration::{FileIdentity, PlainLog, PlainRead};
+pub use migration::{FileIdentity, PlainLog, PlainRead, RecoveredAppend, RetainedBytes};
 use std::fs::File;
 #[cfg(test)]
 use std::fs::OpenOptions;
@@ -20,6 +21,7 @@ pub struct MergedLog {
     committed: u64,
     commit: migration::Commit,
     styles: styles::Styles,
+    recovered: Option<RecoveredAppend>,
 }
 
 impl MergedLog {
@@ -28,7 +30,10 @@ impl MergedLog {
 
     /// Admit the canonical log under a newly admitted host owner. Run
     /// admission proves predecessor settlement and retains the owner gate. A
-    /// path holding another writer's bytes is refused, never converted.
+    /// path holding another writer's bytes is refused, never converted. That
+    /// same proof makes an append left unfinished here a dead writer's, so it
+    /// is recovered; see [`recovered`](Self::recovered). `SpawnError::Refused`
+    /// is a condition that restarting unchanged cannot clear.
     pub fn prepare(run: &mut crate::run::Run<'_>, path: &Path) -> Result<Self, super::SpawnError> {
         run.verify_custody()?;
         if run.fence().resource.kind() != crate::id::ResourceKind::HostProcess
@@ -47,12 +52,27 @@ impl MergedLog {
             settlement: crate::run::Settlement::Retain,
             required: false,
         })?;
-        let file = migration::prepare(path, owner, &run.id().to_string())?;
-        let log = Self::from_file(path, file)?;
+        let admitted = migration::prepare(path, owner, &run.id().to_string()).map_err(|error| {
+            match migration::refusal(path, &error) {
+                Some(reason) => super::SpawnError::Refused(reason),
+                None => super::SpawnError::Io(error),
+            }
+        })?;
+        let log = Self::from_file(path, admitted)?;
         let identity = Self::identity(path)?;
         run.applied(
             &ticket,
-            serde_json::json!({"version":1,"canonical":identity.identity}),
+            match &log.recovered {
+                None => serde_json::json!({"version":1,"canonical":identity.identity}),
+                Some(recovered) => serde_json::json!({
+                    "version": 1,
+                    "canonical": identity.identity,
+                    "recovered": {
+                        "committed": recovered.committed,
+                        "retained": recovered.retained,
+                    },
+                }),
+            },
         )?;
         Ok(log)
     }
@@ -60,10 +80,15 @@ impl MergedLog {
     /// Open only a previously published canonical identity, never a legacy file.
     #[cfg(test)]
     fn open(path: &Path) -> io::Result<Self> {
-        Self::from_file(path, migration::open(path)?)
+        let admitted = migration::Admitted {
+            file: migration::open(path)?,
+            recovered: None,
+        };
+        Self::from_file(path, admitted)
     }
 
-    fn from_file(path: &Path, file: File) -> io::Result<Self> {
+    fn from_file(path: &Path, admitted: migration::Admitted) -> io::Result<Self> {
+        let migration::Admitted { file, recovered } = admitted;
         let commit = migration::Commit::open(path, &file)?;
         let committed = commit.extent();
         Ok(Self {
@@ -72,6 +97,7 @@ impl MergedLog {
             failed: false,
             committed,
             commit,
+            recovered,
         })
     }
 
@@ -83,6 +109,13 @@ impl MergedLog {
             std::fs::rename(path, path.with_extension("test-legacy"))?;
         }
         Self::from_file(path, migration::prepare(path, Self::TEST_OWNER, "test")?)
+    }
+
+    /// The unfinished append this admission recovered from a dead writer. The
+    /// caller's first append must name its retained files: that append is what
+    /// stops later admissions from reporting them again.
+    pub fn recovered(&self) -> Option<&RecoveredAppend> {
+        self.recovered.as_ref()
     }
 
     /// Read-only canonical provenance and snapshot extent.
@@ -165,9 +198,11 @@ impl MergedLog {
         if self.file.metadata()?.len() != next {
             return Err(io::Error::other("canonical length changed during append"));
         }
-        let cleanup_durable = self.commit.publish(next)?;
+        let settled = self.commit.publish(next)?;
         self.committed = next;
-        self.failed = !cleanup_durable;
+        // The owner's first text names what this admission recovered. If that
+        // cannot be recorded, these bytes stand and the next start repeats it.
+        self.failed = self.commit.retained_named().is_err() || !settled;
         Ok(())
     }
     pub(super) fn incomplete(&self) -> bool {
@@ -266,11 +301,12 @@ mod tests {
                 MergedLog::read_plain(&path, None, 0, 4096).unwrap().bytes,
                 b"before\n"
             );
-            let retained = std::fs::read(&path).unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                b"before\nvalid but unacknowledged\n"
+            );
             drop(log);
-            // Restart the same writer with its canonical file still in place.
-            assert!(migration::prepare(&path, MergedLog::TEST_OWNER, "restart").is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), retained);
+            restart_recovers(&path, b"before\n", b"valid but unacknowledged\n");
         }
         let home = effigy_test_support::short_tempdir("mt-").unwrap();
         let path = home.path().join("app.log");
@@ -289,26 +325,262 @@ mod tests {
             .bytes
             .is_empty());
         drop(log);
-        assert!(migration::prepare(&path, MergedLog::TEST_OWNER, "restart").is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), torn);
+        restart_recovers(&path, b"", &torn);
     }
+    /// The next owner starts at the committed extent, the bytes past it stay in
+    /// a private file, and its first append follows the committed text.
+    #[cfg(feature = "fault-injection")]
+    fn restart_recovers(path: &Path, committed: &[u8], unacknowledged: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        let admitted = migration::prepare(path, MergedLog::TEST_OWNER, "restart").unwrap();
+        let mut log = MergedLog::from_file(path, admitted).unwrap();
+        let recovered = log.recovered().unwrap().clone();
+        assert_eq!(recovered.committed, committed.len() as u64);
+        let [retained] = recovered.retained.as_slice() else {
+            panic!("one retained file: {recovered:?}");
+        };
+        let kept = path.with_file_name(&retained.name);
+        assert_eq!(retained.bytes, unacknowledged.len() as u64);
+        assert_eq!(std::fs::read(&kept).unwrap(), unacknowledged);
+        assert_eq!(
+            std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(path).unwrap(), committed);
+        log.append(b"after\n").unwrap();
+        assert_eq!(
+            MergedLog::read_plain(path, None, 0, 4096).unwrap().bytes,
+            [committed, b"after\n"].concat()
+        );
+    }
+    /// Recovery that stops part way loses nothing, and the next start finishes.
     #[cfg(feature = "fault-injection")]
     #[test]
-    fn durable_bytes_survive_uncertain_pending_cleanup_with_explicit_failure_state() {
+    fn an_interrupted_recovery_keeps_every_byte_and_is_finished_by_the_next_start() {
+        use crate::fault::{self, Fault, Point};
+        for point in [Point::CaptureRecoveryTruncate, Point::CapturePendingRemoval] {
+            let home = effigy_test_support::short_tempdir("mr-").unwrap();
+            let path = home.path().join("app.log");
+            let mut log = MergedLog::prepare_test(&path).unwrap();
+            log.append(b"before\n").unwrap();
+            // The extent is published but its pending record survives.
+            fault::arm_point(Point::CaptureCommitAfterPublish, Fault::Enospc);
+            assert!(log.append(b"window\n").is_err());
+            drop(log);
+            fault::arm_point(point, Fault::Enospc);
+            let error = migration::prepare(&path, MergedLog::TEST_OWNER, "first").unwrap_err();
+            assert!(fault::fired());
+            fault::arm(None);
+            let reason = migration::refusal(&path, &error).unwrap();
+            assert!(reason.contains("could not be recovered"), "{reason}");
+            let kept = reason
+                .split('`')
+                .find(|name| name.ends_with(".unacknowledged.first"))
+                .unwrap();
+            assert_eq!(
+                std::fs::read(path.with_file_name(kept)).unwrap(),
+                b"window\n"
+            );
+            assert_eq!(
+                MergedLog::read_plain(&path, None, 0, 4096).unwrap().bytes,
+                b"before\n"
+            );
+            let admitted = migration::prepare(&path, MergedLog::TEST_OWNER, "second").unwrap();
+            let mut log = MergedLog::from_file(&path, admitted).unwrap();
+            // The finishing start still knows the file the first one wrote.
+            let retained = log.recovered().unwrap().retained.clone();
+            assert!(
+                retained
+                    .iter()
+                    .any(|file| file.name == kept && file.bytes == 7),
+                "{retained:?}"
+            );
+            // So does the one after an interrupted attempt to name it.
+            fault::arm_point(Point::CaptureSync, Fault::Enospc);
+            assert!(log.append(b"named\n").is_err());
+            fault::arm(None);
+            drop(log);
+            let admitted = migration::prepare(&path, MergedLog::TEST_OWNER, "third").unwrap();
+            let mut log = MergedLog::from_file(&path, admitted).unwrap();
+            let retained = log.recovered().unwrap().retained.clone();
+            assert!(
+                retained.iter().any(|file| file.name == kept)
+                    && retained.iter().any(|file| file.name.ends_with(".third")),
+                "{retained:?}"
+            );
+            log.append(b"after\n").unwrap();
+            assert!(!log.incomplete());
+            drop(log);
+            assert_eq!(std::fs::read(&path).unwrap(), b"before\nafter\n");
+            let admitted = migration::prepare(&path, MergedLog::TEST_OWNER, "fourth").unwrap();
+            assert!(admitted.recovered.is_none());
+        }
+    }
+    /// A pending record whose removal was not synced can come back after a
+    /// crash. The append that could suffer it is therefore never acknowledged
+    /// or shown, whether the record then survives or the host reboots.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn an_unsynced_pending_removal_never_acknowledges_what_a_reboot_could_revoke() {
         use crate::fault::{self, Fault, Point};
         let home = effigy_test_support::short_tempdir("mu-").unwrap();
         let path = home.path().join("app.log");
         let mut log = MergedLog::prepare_test(&path).unwrap();
+        log.append(b"acknowledged\n").unwrap();
         fault::arm_point(Point::CapturePendingSync, Fault::Enospc);
-        let result = log.append(b"durable\n");
+        let result = log.append(b"uncertain\n");
         let fired = fault::fired();
         fault::arm(None);
-        assert!(result.is_ok() && fired && log.incomplete());
-        assert_eq!(log.committed_offset(), 8);
+        assert!(result.is_err() && fired && log.incomplete());
+        assert_eq!(log.committed_offset(), 13);
         assert_eq!(
             MergedLog::read_plain(&path, None, 0, 4096).unwrap().bytes,
-            b"durable\n"
+            b"acknowledged\n"
         );
         assert!(log.append(b"late").is_err());
+        drop(log);
+        restart_recovers(&path, b"acknowledged\n", b"uncertain\n");
+    }
+    /// Fails or kills the writer after its pending record is unlinked, with no
+    /// record put back, and proves the append stays invisible until the next
+    /// admission retains it. If the host reboots first, the synced mark is all
+    /// that says the append is undecided, and admission refuses instead.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn a_pending_removal_that_never_settles_is_bounded_without_restoring_the_record() {
+        use crate::fault::{self, Fault, Point};
+        use std::os::unix::fs::PermissionsExt;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                fault::hook(None);
+                fault::arm(None);
+            }
+        }
+        for (killed, rebooted) in [(false, false), (true, false), (false, true), (true, true)] {
+            let home = effigy_test_support::short_tempdir("mk-").unwrap();
+            let path = home.path().join("app.log");
+            let mut log = MergedLog::prepare_test(&path).unwrap();
+            log.append(b"acknowledged\n").unwrap();
+            let directory = home.path().to_owned();
+            let mode = move |mode| {
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            let read_only = mode.clone();
+            let _reset = Reset;
+            fault::arm_point(Point::CapturePendingSync, Fault::Enospc);
+            fault::hook(Some(Box::new(move |at| {
+                if at == Point::CapturePendingSync {
+                    if killed {
+                        // Unwinding runs none of the writer's later steps.
+                        std::panic::panic_any("writer killed");
+                    }
+                    read_only(0o500); // no record can be put back
+                }
+            })));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                log.append(b"never settled\n")
+            }));
+            mode(0o700);
+            assert_eq!(result.is_err(), killed);
+            assert!(!result.is_ok_and(|append| append.is_ok()));
+            fault::hook(None);
+            fault::arm(None);
+            drop(log);
+            assert!(
+                !std::fs::read_dir(home.path()).unwrap().any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".pending")),
+                "the scenario needs the record to be gone"
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    MergedLog::read_plain(&path, None, 0, 4096).unwrap().bytes,
+                    b"acknowledged\n"
+                );
+            }
+            if rebooted {
+                mark_from_an_earlier_boot(&path, 13);
+                restart_refuses_undecided(
+                    &path,
+                    b"acknowledged\n",
+                    b"acknowledged\nnever settled\n",
+                );
+            } else {
+                restart_recovers(&path, b"acknowledged\n", b"never settled\n");
+            }
+        }
+    }
+    /// Replaces the log's mark with one from an earlier boot, as a reboot
+    /// leaves it when `committed` was the extent before the undecided append.
+    #[cfg(feature = "fault-injection")]
+    fn mark_from_an_earlier_boot(path: &Path, committed: u64) {
+        let mark = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| entry.to_string_lossy().ends_with(".host-log-unsettled"))
+            .unwrap();
+        let inode = MergedLog::identity(path).unwrap().identity.inode;
+        std::fs::write(
+            mark,
+            serde_json::to_vec(&serde_json::json!({
+                "inode": inode,
+                "committed": committed,
+                "boot": "aaaaaaaa-0000-4000-8000-000000000000",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    /// The start is refused, readers stay at `shown`, and no byte moves.
+    #[cfg(feature = "fault-injection")]
+    fn restart_refuses_undecided(path: &Path, shown: &[u8], held: &[u8]) {
+        for _ in 0..2 {
+            let error =
+                migration::prepare(path, MergedLog::TEST_OWNER, "after-reboot").unwrap_err();
+            let reason = migration::refusal(path, &error).unwrap();
+            assert!(reason.contains("acknowledged is unknown"), "{reason}");
+            assert!(reason.contains(".host-log-unsettled`"), "{reason}");
+            assert_eq!(
+                MergedLog::read_plain(path, None, 0, 4096).unwrap().bytes,
+                shown
+            );
+            assert_eq!(std::fs::read(path).unwrap(), held);
+        }
+    }
+    /// Once acknowledged, an append is never cut out of the log, even if the
+    /// clearing of its mark was lost with the host.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn an_acknowledged_append_survives_a_lost_acknowledgement_sync() {
+        use crate::fault::{self, Fault, Point};
+        for rebooted in [false, true] {
+            let home = effigy_test_support::short_tempdir("ma-").unwrap();
+            let path = home.path().join("app.log");
+            let mut log = MergedLog::prepare_test(&path).unwrap();
+            log.append(b"first\n").unwrap();
+            fault::arm_point(Point::CaptureAcknowledgeSync, Fault::Enospc);
+            let result = log.append(b"second\n");
+            let fired = fault::fired();
+            fault::arm(None);
+            assert!(result.is_ok() && fired && log.incomplete());
+            assert_eq!(log.committed_offset(), 13);
+            assert_eq!(
+                MergedLog::read_plain(&path, None, 0, 4096).unwrap().bytes,
+                b"first\nsecond\n"
+            );
+            assert!(log.append(b"late").is_err());
+            drop(log);
+            if rebooted {
+                mark_from_an_earlier_boot(&path, 6);
+                restart_refuses_undecided(&path, b"first\n", b"first\nsecond\n");
+            } else {
+                let admitted = migration::prepare(&path, MergedLog::TEST_OWNER, "restart").unwrap();
+                assert!(admitted.recovered.is_none());
+                assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\n");
+            }
+        }
     }
 }

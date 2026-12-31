@@ -4,7 +4,7 @@ mod canonical_output;
 pub(crate) mod capture;
 pub(crate) mod merged;
 pub use canonical_output::CanonicalOutput;
-pub use merged::{FileIdentity, MergedLog, PlainLog, PlainRead};
+pub use merged::{FileIdentity, MergedLog, PlainLog, PlainRead, RecoveredAppend, RetainedBytes};
 /// The one owner of the secret-bearing output path: sanitize, redact, then
 /// project per stream. It is not custody's to re-implement.
 mod output;

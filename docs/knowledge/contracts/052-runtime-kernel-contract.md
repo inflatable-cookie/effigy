@@ -1601,17 +1601,42 @@ unacknowledged plain suffix. Effigy readers never expose that suffix. Host and
 managed journal writers publish a durable committed extent after syncing data.
 A synced pending record
 retains the prior extent until publication completes; a failed or interrupted
-append bounds reads to that prior extent and refuses a host restart for explicit
-operator recovery. Managed journal reads cap the first observed extent by the
+append bounds reads to that prior extent. The next host admission recovers it
+(effigy#1432). Holding the owner gate after predecessor settlement proves the
+writer dead, on this boot or an earlier one; a live owner refuses admission
+before its log is touched. Under the log's exclusive lock, recovery syncs every
+byte past the prior extent into a private `.unacknowledged.<run>` record beside
+the log, names that record in the ready provenance, cuts the log back to that
+extent on the same inode, then removes the pending record. An interrupted
+recovery repeats and readers never see past the extent. The ready provenance
+keeps the names until the new run's log has durably named them, so an
+interruption cannot hide a retained record. Effigy never deletes one. Damaged or contradictory records, missing committed bytes and a
+failed recovery still refuse. That refusal names the log and its records and
+says to move them aside together; it never carries the generic advice to retry.
+Managed journal reads cap the first observed extent by the
 current extent and any pending append's prior boundary, retaining the verified
 guard identity. They serve committed bytes while the writer syncs, including
 the final drain, without waiting for its lock or exposing an uncommitted suffix.
 Host canonical reads use the existing nonblocking kernel file-lock boundary.
 Writer lock acquisition
 is bounded to 500 ms; a stalled reader cannot hold cleanup indefinitely.
-Failure syncing removal of a pending record after data and extent are durable
-does not uncommit those bytes: capture reports truncation and stops further
-appends, while recovery may require handling a resurrected pending record.
+A host append moves through three durable states. While its pending record
+stands it is unacknowledged. Before unlinking that record the writer syncs the
+previous extent into a `.host-log-unsettled` mark, and from then on the append is
+undecided. Once the unlink is synced, clearing the mark acknowledges the append.
+A step that fails or a writer that dies earlier leaves the record or the mark
+behind, so a failed append never reads as committed. Readers stay at the previous
+extent for either. A mark without a record proves the append unacknowledged only
+on the boot that wrote it, where admission recovers it. On a later boot the clear
+may have been lost, so admission refuses, naming the log and its records, and
+neither shows nor cuts those bytes. If only the sync of the clear fails, the
+append stays acknowledged and capture stops.
+Host pending records carry version 2.
+A version 1 record from an older writer proves nothing about an extent published
+after it, so recovery refuses that one combination instead of cutting it back.
+A managed journal, which no later run reopens, still acknowledges bytes whose
+data and extent are durable when only that removal sync fails: capture reports
+truncation and stops further appends.
 Managed front ends share one verified-output cursor for offsets, gaps, cutovers,
 UTF-8 boundaries and bounded partial lines. Host followers read through canonical
 provenance directly; text prefixes, CLI logs and pane style events adapt those

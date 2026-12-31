@@ -197,6 +197,7 @@ impl Log {
             &extent_name(self.sequence, self.stream)?,
             guard_id,
             self.committed,
+            super::merged::atomic::PENDING,
         )?;
         self.append(bytes)?;
         crate::fault_point!(CaptureSync)?;
