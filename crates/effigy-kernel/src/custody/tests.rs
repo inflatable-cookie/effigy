@@ -1531,7 +1531,7 @@ fn merged_log_recovery_waits_for_the_live_owner_to_settle() {
     let log = MergedLog::prepare(&mut successor, &path).unwrap();
     let recovered = log.recovered().unwrap();
     assert_eq!(recovered.committed, 7);
-    let (name, _) = recovered.retained.as_ref().unwrap();
+    let name = &recovered.retained[0].name;
     assert_eq!(
         std::fs::read(home.path().join(name)).unwrap(),
         b"in flight\n"

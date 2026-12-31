@@ -779,11 +779,16 @@ pub(super) fn append_log_line(
 
 /// What the log itself says about output its interrupted writer never committed.
 fn recovered_append_line(recovered: &effigy_kernel::custody::RecoveredAppend) -> String {
-    let kept = match &recovered.retained {
-        Some((name, bytes)) => {
-            format!("{bytes} uncommitted bytes were kept out of this log, in `{name}` beside it")
-        }
-        None => "it had written nothing".to_owned(),
+    let kept = if recovered.retained.is_empty() {
+        "it had written nothing".to_owned()
+    } else {
+        let files = recovered
+            .retained
+            .iter()
+            .map(|file| format!("`{}` ({} bytes)", file.name, file.bytes))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("its uncommitted output was kept out of this log, beside it in {files}")
     };
     format!("[effigy host-process] an earlier run was interrupted while writing this log; {kept}")
 }

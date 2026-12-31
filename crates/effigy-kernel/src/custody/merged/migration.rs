@@ -19,7 +19,13 @@ struct Provenance {
     owner: [u8; 32],
     canonical: FileIdentity,
     committed: u64,
+    /// Files that keep recovered bytes the log itself has not named yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retained: Vec<RetainedBytes>,
 }
+/// Repeated crashes before the log can name its retained files stay inside the
+/// provenance record's own size bound; the newest are kept.
+const RETAINED_MAX: usize = 16;
 /// A condition a plain restart meets again, as opposed to a busy lock or a
 /// failed syscall. [`refusal`] turns it into its operator's sentence.
 #[derive(Debug)]
@@ -172,9 +178,17 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
 pub struct RecoveredAppend {
     /// Where the log ends again: the boundary readers already enforced.
     pub committed: u64,
-    /// The private file, beside the log, that keeps the bytes past that
-    /// boundary, and their count. `None` when the append had written nothing.
-    pub retained: Option<(String, u64)>,
+    /// Every file holding bytes past that boundary which the log has not named
+    /// yet, also from a recovery that was itself interrupted. Empty when the
+    /// append had written nothing.
+    pub retained: Vec<RetainedBytes>,
+}
+/// A private file beside the log that keeps bytes no reader was shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedBytes {
+    pub name: String,
+    pub bytes: u64,
 }
 /// An admitted canonical log, positioned at its committed extent.
 #[derive(Debug)]
@@ -186,19 +200,21 @@ pub(super) struct Admitted {
 /// Settle the append `pending` describes. The caller proves its writer dead by
 /// holding the owner gate, and holds the log's exclusive lock.
 ///
-/// The bytes past the boundary are copied and synced before the log is cut
-/// back, and the pending record goes last: until then readers stay at the same
-/// boundary, and an interruption here simply recovers again. A pending record
-/// can outlive its own commit, which looks the same as a crash before the
-/// append was acknowledged, so that window is retained rather than exposed.
+/// The bytes past the boundary are copied and synced, and the ready record
+/// names their file, before the log is cut back. The pending record goes last:
+/// until then readers stay at the same boundary, and an interruption here
+/// simply recovers again. This writer acknowledges nothing until its pending
+/// record is durably gone, so moving that window loses no acknowledged output.
+/// An older writer's record cannot prove that about a published extent.
 fn recover_append(
     dir: &DirFd,
     ready: &FileName,
     file: &File,
     (mut proof, record): (Provenance, FileIdentity),
-    boundary: u64,
+    pending: &super::atomic::Pending,
     nonce: &str,
 ) -> io::Result<RecoveredAppend> {
+    let boundary = pending.committed;
     let length = file.metadata()?.len();
     if boundary > proof.committed || length < proof.committed {
         return Err(refused(format!(
@@ -206,16 +222,23 @@ fn recover_append(
             proof.committed
         )));
     }
-    let retained = if length > boundary {
+    if proof.committed > boundary && !pending.proves_unacknowledged() {
+        return Err(refused(format!(
+            "an older Effigy left a pending append at byte {boundary} after recording {} committed, and whether that output was acknowledged is unknown",
+            proof.committed
+        )));
+    }
+    if length > boundary {
         let name = ready
             .with_suffix(&format!(".unacknowledged.{nonce}"))
             .map_err(io)?;
         retain_suffix(dir, &name, file, boundary, length)?;
-        Some((name.as_str().to_owned(), length - boundary))
-    } else {
-        None
-    };
-    if proof.committed > boundary {
+        proof.retained.push(RetainedBytes {
+            name: name.as_str().to_owned(),
+            bytes: length - boundary,
+        });
+        let excess = proof.retained.len().saturating_sub(RETAINED_MAX);
+        proof.retained.drain(..excess);
         proof.committed = boundary;
         proof.canonical = FileIdentity::of(&fs::fstat(file.as_raw_fd())?);
         publish(dir, ready, &proof, nonce, Some(record))?;
@@ -228,7 +251,7 @@ fn recover_append(
     }
     Ok(RecoveredAppend {
         committed: boundary,
-        retained,
+        retained: proof.retained,
     })
 }
 fn retain_suffix(dir: &DirFd, name: &FileName, log: &File, from: u64, to: u64) -> io::Result<()> {
@@ -286,11 +309,11 @@ pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<A
         let file = trusted(&dir, &name, &proof)?;
         let live_identity = FileIdentity::of(&fs::fstat(file.as_raw_fd())?);
         let _lock = super::atomic::FileLock::exclusive(trusted(&dir, &name, &proof)?)?;
-        let pending = super::atomic::pending_extent(&dir, &ready, live_identity)
+        let pending = super::atomic::pending_append(&dir, &ready, live_identity)
             .map_err(|error| refused(format!("its pending append record is unusable ({error})")))?;
-        if let Some(boundary) = pending {
+        if let Some(pending) = pending {
             let recovered =
-                recover_append(&dir, &ready, &file, (proof, record), boundary, nonce).map_err(
+                recover_append(&dir, &ready, &file, (proof, record), &pending, nonce).map_err(
                     |error| match error.get_ref() {
                         Some(inner) if inner.is::<Refusal>() => error,
                         _ => refused(format!(
@@ -308,10 +331,12 @@ pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<A
         }
         file.sync_all()?;
         dir.sync().map_err(io)?;
-        return Ok(Admitted {
-            file,
-            recovered: None,
+        // An earlier start recovered these but never got to name them.
+        let recovered = (!proof.retained.is_empty()).then_some(RecoveredAppend {
+            committed: proof.committed,
+            retained: proof.retained,
         });
+        return Ok(Admitted { file, recovered });
     }
     // No provenance: whatever holds this name came from another writer. It is
     // never served as canonical and never removed automatically.
@@ -343,6 +368,7 @@ pub(super) fn prepare(path: &Path, owner: [u8; 32], nonce: &str) -> io::Result<A
             owner,
             canonical,
             committed: 0,
+            retained: Vec::new(),
         },
         nonce,
         None,
@@ -411,9 +437,12 @@ impl Commit {
             &self.ready,
             self.proof.canonical,
             self.proof.committed,
+            super::atomic::PENDING_UNACKNOWLEDGED,
         )
     }
-    pub(super) fn publish(&mut self, extent: u64) -> io::Result<bool> {
+    /// Publish `extent`, or fail with readers still at the previous one. The
+    /// caller holds the log's lock, so nobody reads in between.
+    pub(super) fn publish(&mut self, extent: u64) -> io::Result<()> {
         if self
             .dir
             .entry(&self.name)
@@ -432,9 +461,41 @@ impl Commit {
             "commit",
             Some(self.record_identity),
         )?;
-        self.proof = proof;
+        let previous = std::mem::replace(&mut self.proof, proof).committed;
         crate::fault_point!(CaptureCommitAfterPublish)?;
-        super::atomic::finish_append(&self.dir, &self.ready)
+        if super::atomic::finish_append(&self.dir, &self.ready)? {
+            return Ok(());
+        }
+        // A crash could bring the pending record back after this extent was
+        // acknowledged, and recovery would then take acknowledged output away.
+        // Put it back now, so the append fails here and after a reboot alike.
+        super::atomic::begin_append(
+            &self.dir,
+            &self.ready,
+            self.proof.canonical,
+            previous,
+            super::atomic::PENDING_UNACKNOWLEDGED,
+        )?;
+        Err(io::Error::other(
+            "the removal of the pending append record could not be synced",
+        ))
+    }
+    /// Forget the retained files once the log durably names them.
+    pub(super) fn retained_named(&mut self) -> io::Result<()> {
+        if self.proof.retained.is_empty() {
+            return Ok(());
+        }
+        let mut proof = self.proof.clone();
+        proof.retained.clear();
+        self.record_identity = publish(
+            &self.dir,
+            &self.ready,
+            &proof,
+            "named",
+            Some(self.record_identity),
+        )?;
+        self.proof = proof;
+        Ok(())
     }
 }
 
@@ -552,7 +613,7 @@ mod tests {
         commit.begin().unwrap();
         file.write_all(bytes).unwrap();
         file.sync_all().unwrap();
-        assert!(commit.publish(next).unwrap());
+        commit.publish(next).unwrap();
     }
     #[test]
     fn a_log_without_this_writers_provenance_is_refused_and_kept() {
@@ -608,6 +669,7 @@ mod tests {
                 owner: [3; 32],
                 canonical,
                 committed: 0,
+                retained: Vec::new(),
             },
             "crash",
             None,
@@ -698,7 +760,14 @@ mod tests {
         };
         rewrite_ready_identity(path, old);
         let (dir, _, _, ready) = names(path).unwrap();
-        super::super::atomic::begin_append(&dir, &ready, old, 7).unwrap();
+        super::super::atomic::begin_append(
+            &dir,
+            &ready,
+            old,
+            7,
+            super::super::atomic::PENDING_UNACKNOWLEDGED,
+        )
+        .unwrap();
         writer.write_all(suffix).unwrap();
         (dir, ready)
     }
@@ -714,10 +783,10 @@ mod tests {
             let admitted = prepare(&path, [3; 32], "restart").unwrap();
             let recovered = admitted.recovered.unwrap();
             assert_eq!(recovered.committed, 7);
-            match recovered.retained {
-                Some((name, length)) => {
-                    assert_eq!(length, suffix.len() as u64);
-                    let kept = home.path().join(name);
+            match recovered.retained.first() {
+                Some(retained) => {
+                    assert_eq!(retained.bytes, suffix.len() as u64);
+                    let kept = home.path().join(&retained.name);
                     assert_eq!(std::fs::read(&kept).unwrap(), suffix);
                     assert_eq!(std::fs::metadata(&kept).unwrap().mode() & 0o777, 0o600);
                 }
@@ -733,12 +802,42 @@ mod tests {
             let next = read(&path, Some(live), 7, 4096).unwrap();
             assert!(!next.cutover);
             assert_eq!(next.bytes, b"after\n");
-            // Recovery happens once.
-            assert!(prepare(&path, [3; 32], "again")
+            // Until the log names a retained file, every start reports it.
+            let again = prepare(&path, [3; 32], "again").unwrap();
+            assert_eq!(
+                again.recovered.map(|again| again.retained),
+                (!suffix.is_empty()).then_some(recovered.retained)
+            );
+            let mut commit = Commit::open(&path, &again.file).unwrap();
+            commit.retained_named().unwrap();
+            assert!(prepare(&path, [3; 32], "named")
                 .unwrap()
                 .recovered
                 .is_none());
         }
+    }
+    /// An older writer acknowledged a commit even when its pending record's
+    /// removal was not synced, so its record proves nothing about that extent.
+    #[test]
+    fn an_older_writers_published_extent_is_never_cut_back() {
+        let home = effigy_test_support::short_tempdir("lo-").unwrap();
+        let path = home.path().join("app.log");
+        let mut writer = prepare(&path, [3; 32], "first").unwrap().file;
+        write_committed(&path, &mut writer, b"before\n");
+        write_committed(&path, &mut writer, b"delivered\n");
+        let (dir, _, _, ready) = names(&path).unwrap();
+        super::super::atomic::begin_append(
+            &dir,
+            &ready,
+            live_identity(&path),
+            7,
+            super::super::atomic::PENDING,
+        )
+        .unwrap();
+        let error = prepare(&path, [3; 32], "restart").unwrap_err();
+        let reason = refusal(&path, &error).unwrap();
+        assert!(reason.contains("whether that output was acknowledged is unknown"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"before\ndelivered\n");
     }
     #[test]
     fn a_held_log_lock_leaves_a_pending_append_untouched() {

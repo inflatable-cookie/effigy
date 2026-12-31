@@ -151,11 +151,21 @@ impl Drop for FileLock {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Pending {
+pub(crate) struct Pending {
     version: u8,
     identity: FileIdentity,
-    committed: u64,
+    pub(crate) committed: u64,
 }
+impl Pending {
+    /// Whether this record's presence proves its append was never
+    /// acknowledged. Other writers acknowledge a commit whose record removal
+    /// was not synced, so a crash can bring theirs back afterwards.
+    pub(crate) fn proves_unacknowledged(&self) -> bool {
+        self.version == PENDING_UNACKNOWLEDGED
+    }
+}
+pub(crate) const PENDING: u8 = 1;
+pub(crate) const PENDING_UNACKNOWLEDGED: u8 = 2;
 fn pending_name(record: &FileName) -> io::Result<FileName> {
     record.with_suffix(".pending").map_err(io::Error::other)
 }
@@ -164,12 +174,13 @@ pub(crate) fn begin_append(
     record: &FileName,
     identity: FileIdentity,
     committed: u64,
+    version: u8,
 ) -> io::Result<()> {
     publish(
         dir,
         &pending_name(record)?,
         &Pending {
-            version: 1,
+            version,
             identity,
             committed,
         },
@@ -183,6 +194,13 @@ pub(crate) fn pending_extent(
     record: &FileName,
     identity: FileIdentity,
 ) -> io::Result<Option<u64>> {
+    Ok(pending_append(dir, record, identity)?.map(|pending| pending.committed))
+}
+pub(crate) fn pending_append(
+    dir: &DirFd,
+    record: &FileName,
+    identity: FileIdentity,
+) -> io::Result<Option<Pending>> {
     let Some((file, stat)) = dir
         .open_file(&pending_name(record)?, libc::O_RDONLY, None, Trust::Private)
         .map_err(io::Error::other)?
@@ -194,21 +212,20 @@ pub(crate) fn pending_extent(
     }
     let pending: Pending = serde_json::from_reader(file.take(257)).map_err(io::Error::other)?;
     let dir_device = FileIdentity::of(&fs::fstat(dir.raw())?).device;
-    if pending.version != 1
+    if !matches!(pending.version, PENDING | PENDING_UNACKNOWLEDGED)
         || pending.identity.inode != identity.inode
         || identity.device != dir_device
     {
         return Err(rejected("pending append identity changed"));
     }
-    Ok(Some(pending.committed))
+    Ok(Some(pending))
 }
 pub(crate) fn finish_append(dir: &DirFd, record: &FileName) -> io::Result<bool> {
     crate::fault_point!(CapturePendingRemoval)?;
     dir.remove(&pending_name(record)?, false)
         .map_err(io::Error::other)?;
-    // The data and extent are already durable. A failure syncing removal may
-    // resurrect only this conservative recovery barrier; the committed bytes
-    // are acknowledged, capture stops, and restart may require operator repair.
+    // The data and extent are already durable, but after `false` a crash may
+    // bring this record back. The caller decides what that commit is worth.
     Ok(crate::fault_point!(CapturePendingSync)
         .and_then(|()| dir.sync().map_err(io::Error::other))
         .is_ok())

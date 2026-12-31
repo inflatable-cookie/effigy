@@ -1606,10 +1606,11 @@ append bounds reads to that prior extent. The next host admission recovers it
 writer dead, on this boot or an earlier one; a live owner refuses admission
 before its log is touched. Under the log's exclusive lock, recovery syncs every
 byte past the prior extent into a private `.unacknowledged.<run>` record beside
-the log, cuts the log back to that extent on the same inode, then removes the
-pending record. An interrupted recovery repeats, readers never see past the
-extent, and the new run's log names the retained record. Effigy never deletes
-that record. Damaged or contradictory records, missing committed bytes and a
+the log, names that record in the ready provenance, cuts the log back to that
+extent on the same inode, then removes the pending record. An interrupted
+recovery repeats and readers never see past the extent. The ready provenance
+keeps the names until the new run's log has durably named them, so an
+interruption cannot hide a retained record. Effigy never deletes one. Damaged or contradictory records, missing committed bytes and a
 failed recovery still refuse. That refusal names the log and its records and
 says to move them aside together; it never carries the generic advice to retry.
 Managed journal reads cap the first observed extent by the
@@ -1619,11 +1620,15 @@ the final drain, without waiting for its lock or exposing an uncommitted suffix.
 Host canonical reads use the existing nonblocking kernel file-lock boundary.
 Writer lock acquisition
 is bounded to 500 ms; a stalled reader cannot hold cleanup indefinitely.
-Failure syncing removal of a pending record after data and extent are durable
-does not uncommit those bytes: capture reports truncation and stops further
-appends. A pending record resurrected by a later crash looks the same as a crash
-before acknowledgement, so recovery then moves that one window to the retained
-record instead of exposing it.
+A host append is acknowledged only once its pending record's removal is synced.
+If that sync fails, the writer puts the record back while it still holds the
+log's lock, reports the append as failed and stops capture, so no reader sees an
+extent that a reboot could revoke. Its pending records carry version 2 to say so.
+A version 1 record from an older writer proves nothing about an extent published
+after it, so recovery refuses that one combination instead of cutting it back.
+A managed journal, which no later run reopens, still acknowledges bytes whose
+data and extent are durable when only that removal sync fails: capture reports
+truncation and stops further appends.
 Managed front ends share one verified-output cursor for offsets, gaps, cutovers,
 UTF-8 boundaries and bounded partial lines. Host followers read through canonical
 provenance directly; text prefixes, CLI logs and pane style events adapt those
