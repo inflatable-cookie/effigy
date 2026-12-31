@@ -1602,7 +1602,7 @@ mod tests {
             service(serde_json::json!({"catalog": "postgres", "shared": true, "shm_size": "1g"}));
         let resized =
             service(serde_json::json!({"catalog": "postgres", "shared": true, "shm_size": "512m"}));
-        let names = [&plain, &sized, &resized].map(|s| shared_service_project_name(s));
+        let names = [&plain, &sized, &resized].map(shared_service_project_name);
         assert_ne!(names[0], names[1]);
         assert_ne!(names[1], names[2]);
     }
