@@ -1620,16 +1620,17 @@ the final drain, without waiting for its lock or exposing an uncommitted suffix.
 Host canonical reads use the existing nonblocking kernel file-lock boundary.
 Writer lock acquisition
 is bounded to 500 ms; a stalled reader cannot hold cleanup indefinitely.
-A host append is acknowledged only once its pending record's removal is synced.
-The unlink is visible before that sync, so the writer first marks the previous
-extent in an unsynced `.host-log-unsettled` file and clears the mark after the
-sync; clearing it is the acknowledgement. Readers and the next admission honour
-that mark on the boot that wrote it. A writer that fails or dies in between
-therefore leaves readers at the previous extent with nothing left to restore,
-and admission recovers the append like any other. Another boot ignores the mark:
-what it reads is already on disk, so a missing pending record is a durable
-commit. After a failed sync the writer also tries to put the record back, so a
-reboot agrees; if storage refuses that too, the disk decides on the next boot.
+A host append moves through three durable states. While its pending record
+stands it is unacknowledged. Before unlinking that record the writer syncs the
+previous extent into a `.host-log-unsettled` mark, and from then on the append is
+undecided. Once the unlink is synced, clearing the mark acknowledges the append.
+A step that fails or a writer that dies earlier leaves the record or the mark
+behind, so a failed append never reads as committed. Readers stay at the previous
+extent for either. A mark without a record proves the append unacknowledged only
+on the boot that wrote it, where admission recovers it. On a later boot the clear
+may have been lost, so admission refuses, naming the log and its records, and
+neither shows nor cuts those bytes. If only the sync of the clear fails, the
+append stays acknowledged and capture stops.
 Host pending records carry version 2.
 A version 1 record from an older writer proves nothing about an extent published
 after it, so recovery refuses that one combination instead of cutting it back.

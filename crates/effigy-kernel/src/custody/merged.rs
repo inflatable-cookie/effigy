@@ -198,11 +198,11 @@ impl MergedLog {
         if self.file.metadata()?.len() != next {
             return Err(io::Error::other("canonical length changed during append"));
         }
-        self.commit.publish(next)?;
+        let settled = self.commit.publish(next)?;
         self.committed = next;
         // The owner's first text names what this admission recovered. If that
         // cannot be recorded, these bytes stand and the next start repeats it.
-        self.failed = self.commit.retained_named().is_err();
+        self.failed = self.commit.retained_named().is_err() || !settled;
         Ok(())
     }
     pub(super) fn incomplete(&self) -> bool {
@@ -443,7 +443,8 @@ mod tests {
     }
     /// Fails or kills the writer after its pending record is unlinked, with no
     /// record put back, and proves the append stays invisible until the next
-    /// admission retains it.
+    /// admission retains it. If the host reboots first, the synced mark is all
+    /// that says the append is undecided, and admission refuses instead.
     #[cfg(feature = "fault-injection")]
     #[test]
     fn a_pending_removal_that_never_settles_is_bounded_without_restoring_the_record() {
@@ -456,7 +457,7 @@ mod tests {
                 fault::arm(None);
             }
         }
-        for killed in [false, true] {
+        for (killed, rebooted) in [(false, false), (true, false), (false, true), (true, true)] {
             let home = effigy_test_support::short_tempdir("mk-").unwrap();
             let path = home.path().join("app.log");
             let mut log = MergedLog::prepare_test(&path).unwrap();
@@ -500,7 +501,86 @@ mod tests {
                     b"acknowledged\n"
                 );
             }
-            restart_recovers(&path, b"acknowledged\n", b"never settled\n");
+            if rebooted {
+                mark_from_an_earlier_boot(&path, 13);
+                restart_refuses_undecided(
+                    &path,
+                    b"acknowledged\n",
+                    b"acknowledged\nnever settled\n",
+                );
+            } else {
+                restart_recovers(&path, b"acknowledged\n", b"never settled\n");
+            }
+        }
+    }
+    /// Replaces the log's mark with one from an earlier boot, as a reboot
+    /// leaves it when `committed` was the extent before the undecided append.
+    #[cfg(feature = "fault-injection")]
+    fn mark_from_an_earlier_boot(path: &Path, committed: u64) {
+        let mark = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| entry.to_string_lossy().ends_with(".host-log-unsettled"))
+            .unwrap();
+        let inode = MergedLog::identity(path).unwrap().identity.inode;
+        std::fs::write(
+            mark,
+            serde_json::to_vec(&serde_json::json!({
+                "inode": inode,
+                "committed": committed,
+                "boot": "aaaaaaaa-0000-4000-8000-000000000000",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    /// The start is refused, readers stay at `shown`, and no byte moves.
+    #[cfg(feature = "fault-injection")]
+    fn restart_refuses_undecided(path: &Path, shown: &[u8], held: &[u8]) {
+        for _ in 0..2 {
+            let error =
+                migration::prepare(path, MergedLog::TEST_OWNER, "after-reboot").unwrap_err();
+            let reason = migration::refusal(path, &error).unwrap();
+            assert!(reason.contains("acknowledged is unknown"), "{reason}");
+            assert!(reason.contains(".host-log-unsettled`"), "{reason}");
+            assert_eq!(
+                MergedLog::read_plain(path, None, 0, 4096).unwrap().bytes,
+                shown
+            );
+            assert_eq!(std::fs::read(path).unwrap(), held);
+        }
+    }
+    /// Once acknowledged, an append is never cut out of the log, even if the
+    /// clearing of its mark was lost with the host.
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn an_acknowledged_append_survives_a_lost_acknowledgement_sync() {
+        use crate::fault::{self, Fault, Point};
+        for rebooted in [false, true] {
+            let home = effigy_test_support::short_tempdir("ma-").unwrap();
+            let path = home.path().join("app.log");
+            let mut log = MergedLog::prepare_test(&path).unwrap();
+            log.append(b"first\n").unwrap();
+            fault::arm_point(Point::CaptureAcknowledgeSync, Fault::Enospc);
+            let result = log.append(b"second\n");
+            let fired = fault::fired();
+            fault::arm(None);
+            assert!(result.is_ok() && fired && log.incomplete());
+            assert_eq!(log.committed_offset(), 13);
+            assert_eq!(
+                MergedLog::read_plain(&path, None, 0, 4096).unwrap().bytes,
+                b"first\nsecond\n"
+            );
+            assert!(log.append(b"late").is_err());
+            drop(log);
+            if rebooted {
+                mark_from_an_earlier_boot(&path, 6);
+                restart_refuses_undecided(&path, b"first\n", b"first\nsecond\n");
+            } else {
+                let admitted = migration::prepare(&path, MergedLog::TEST_OWNER, "restart").unwrap();
+                assert!(admitted.recovered.is_none());
+                assert_eq!(std::fs::read(&path).unwrap(), b"first\nsecond\n");
+            }
         }
     }
 }
