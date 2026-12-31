@@ -42,6 +42,11 @@ services:
 {% endif %}
     ports:
       - "3000:3000"
+    volumes:
+      # Mount the declared named volume at the image's VOLUME path so DbGate
+      # persists its files/logs/run state there instead of leaking an
+      # anonymous volume on every container recreation.
+      - {{ project_name }}-{{ service_name }}-data:/root/.dbgate
     healthcheck:
       # The image is built on node:bookworm-slim, which drops wget and curl;
       # Node is always present, so the probe speaks HTTP with it. Its failure

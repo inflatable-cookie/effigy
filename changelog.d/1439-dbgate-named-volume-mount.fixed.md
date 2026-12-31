@@ -1,0 +1,1 @@
+Mount DbGate's declared `dbgate-data` named volume at `/root/.dbgate` in the generated Compose service, so DbGate persists its settings, saved queries, and connection cache in the named volume instead of leaking an anonymous volume on every container recreation.

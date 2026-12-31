@@ -280,8 +280,9 @@ fn workspace_data_from_keeps_catalog_volume_names_in_both_environments() {
                         .is_some_and(|mounts| {
                             mounts.iter().any(|entry| entry.as_str() == Some(&mount))
                         });
-                    // DbGate declares the volume but its fragment has no mount.
-                    assert_eq!(mounted, volume.service != "dbgate", "{mount}");
+                    // Every catalog service mounts its declared data volume,
+                    // including DbGate at /root/.dbgate.
+                    assert!(mounted, "{mount}");
                     assert_eq!(proof.mounted, mounted);
                 }
             }

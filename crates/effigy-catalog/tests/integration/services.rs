@@ -1169,12 +1169,28 @@ fn dbgate_fragment_assembles_for_postgres() {
         "dbgate should not emit LOGIN/PASSWORD unless the `login` param is set"
     );
 
-    // dbgate persists settings via the named `data` volume.
+    // dbgate persists settings via the named `data` volume. The top-level
+    // declaration alone is not enough: the rendered service must mount it at
+    // /root/.dbgate (the image's VOLUME path), otherwise DbGate writes to an
+    // anonymous volume on every recreation and the named volume stays empty.
     let vol_names: std::collections::BTreeSet<&str> =
         result.volumes.iter().map(|v| v.name.as_str()).collect();
     assert!(
         vol_names.contains("test-dbgate-data"),
         "missing dbgate data volume; got {vol_names:?}"
+    );
+    let mounts: Vec<&str> = dbgate
+        .get("volumes")
+        .expect("dbgate service declares volumes block")
+        .as_sequence()
+        .expect("dbgate volumes is a sequence")
+        .iter()
+        .filter_map(|volume| volume.as_str())
+        .collect();
+    assert_eq!(
+        mounts,
+        vec!["test-dbgate-data:/root/.dbgate"],
+        "dbgate service should mount its named data volume at /root/.dbgate"
     );
 }
 
