@@ -1404,12 +1404,11 @@ the environment is already running, declares a `borrowed`, `external` or
 `host_shared` persistent volume, declares a persistent volume with a
 non-ordinary Compose definition whose exclusive creation cannot be proved, or
 has any persistent volume that already exists, cannot be read, or races with
-another client between listing and `volume create`. Pre-existing volumes are
-never deleted; if a later persistent volume races or fails verification in a
-multi-volume fresh start, only empty volumes proved created by this invocation
-are rolled back so a retry starts clean. Freshness checks ignore
-non-persistent cache volumes, and any reservation this command took is
-returned. Note
+another client between listing and `volume create`. It never deletes volumes. If a later persistent volume races or fails
+verification in a multi-volume fresh start, the refusal names both the
+offending volume and any volumes already created and kept. Freshness checks
+ignore non-persistent cache volumes (even if already listed with a failing
+inspection), and any reservation this command took is returned. Note
 that default `effigy container down` preserves persistent named volumes
 (`volume_disposition: "preserved"`), and `barge_lease.fresh` reflects lease
 state (a newly acquired Barge reservation), not empty database or persistent

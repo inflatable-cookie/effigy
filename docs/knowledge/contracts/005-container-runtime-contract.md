@@ -294,12 +294,12 @@ Each `barge_lease` object uses a `status` discriminator.
   creation cannot be proved, if any persistent volume is not absent under the
   gate or its state cannot be read, or if a persistent volume is created
   concurrently between listing and `volume create` (nonce check fails closed).
-  Pre-existing volumes are never deleted; in a multi-volume fresh admission
-  where a later persistent volume races or fails post-create verification, only
-  empty volumes already proved created by this invocation (matching its
-  `com.effigy.create-nonce`) are rolled back so a retry starts clean.
-  Freshness decisions apply only to persistent volumes; non-persistent cache
-  volumes neither appear nor cause a refusal. Any reservation taken by the
+  It never deletes volumes. If a later persistent volume races or fails
+  post-create verification in a multi-volume fresh admission, the refusal names
+  both the offending volume and any volumes already created and kept before
+  stopping. Freshness decisions apply only to persistent volumes;
+  non-persistent cache volumes neither appear nor cause a refusal (including
+  when already listed and their inspection fails). Any reservation taken by the
   command is returned through the failed-`up` path. Without the flag,
   behaviour is unchanged.
 - `status` reads Barge without opening a writable account, returning

@@ -53,25 +53,15 @@ fn attach_create_nonce(command: &mut effigy_catalog::volumes::DockerCommand, non
     }
 }
 
-/// Remove only empty volumes this invocation proved it created (matching its
-/// per-invocation nonce). Pre-existing or unverified volumes are never touched.
-fn rollback_created_volumes(
-    runtime: &VolumeRuntime<'_>,
-    confirmed_created: &[(String, String)],
-) -> String {
-    let mut failures = Vec::new();
-    for (name, _nonce) in confirmed_created.iter().rev() {
-        let command = remove_volume_command(name);
-        if let Err(error) = runtime.capture(&command.args, &command.description) {
-            failures.push(format!("{name}: {error}"));
-        }
-    }
-    if failures.is_empty() {
+/// Note any volumes already created by this invocation before a refusal.
+/// `--require-fresh-volumes` never deletes volumes.
+fn already_created_note(confirmed_created: &[String]) -> String {
+    if confirmed_created.is_empty() {
         String::new()
     } else {
         format!(
-            "; rollback failed for newly created volume(s): {}",
-            failures.join(", ")
+            "; already created before refusal (kept; --require-fresh-volumes never deletes volumes): {}",
+            confirmed_created.join(", ")
         )
     }
 }
@@ -409,18 +399,15 @@ fn check_compose_volumes(
                 )));
             }
         }
-        let present = runtime
-            .inspect_listed(policy, &volumes.checked, &listed, remove)
-            .map_err(|error| {
-                if require_fresh && !persistent_names.is_empty() {
-                    refusal(format!(
-                        "refusing to start with --require-fresh-volumes: cannot inspect state of persistent volume(s) ({}): {error}",
-                        persistent_names.join(", ")
-                    ))
-                } else {
-                    error
-                }
-            })?;
+        let present = if require_fresh {
+            // Every persistent volume was verified absent from `listed` above;
+            // only non-persistent caches can still appear there, and a failed
+            // cache inspection must never cause `--require-fresh-volumes` to
+            // refuse.
+            BTreeMap::new()
+        } else {
+            runtime.inspect_listed(policy, &volumes.checked, &listed, remove)?
+        };
         for name in present.keys() {
             dispositions.insert(name.clone(), UpVolumeDisposition::Reused);
         }
@@ -432,16 +419,16 @@ fn check_compose_volumes(
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>();
             if require_fresh {
-                let mut confirmed_created: Vec<(String, String)> = Vec::new();
+                let mut confirmed_created: Vec<String> = Vec::new();
                 // Create and nonce-verify each persistent volume one at a time
-                // before touching any non-persistent cache volume. If a later
-                // persistent volume races or fails verification, roll back only
-                // the empty volumes this invocation proved it created.
+                // before touching any non-persistent cache volume.
+                // `--require-fresh-volumes` never deletes volumes; if a later
+                // volume fails or races, report any already-created names.
                 for (name, proof) in
                     workspace_data_volumes(policy).filter(|(name, _)| !present.contains_key(*name))
                 {
                     if proof.borrowed {
-                        let note = rollback_created_volumes(&runtime, &confirmed_created);
+                        let note = already_created_note(&confirmed_created);
                         return Err(refusal(format!(
                             "borrowed volume `{name}` is absent before Compose up{note}"
                         )));
@@ -449,32 +436,32 @@ fn check_compose_volumes(
                     let nonce = next_create_nonce();
                     let mut command =
                         workspace_data_volume_create_command(policy, proof).map_err(|error| {
-                            let note = rollback_created_volumes(&runtime, &confirmed_created);
+                            let note = already_created_note(&confirmed_created);
                             refusal(format!("{error}{note}"))
                         })?;
                     attach_create_nonce(&mut command, &nonce);
                     if let Err(error) = runtime.capture(&command.args, &command.description) {
-                        let note = rollback_created_volumes(&runtime, &confirmed_created);
+                        let note = already_created_note(&confirmed_created);
                         return Err(refusal(format!("{error}{note}")));
                     }
                     let single = BTreeSet::from([name.clone()]);
                     let inspected = match runtime.inspect_raw_names(&single) {
                         Ok(inspected) => inspected,
                         Err(error) => {
-                            let note = rollback_created_volumes(&runtime, &confirmed_created);
+                            let note = already_created_note(&confirmed_created);
                             return Err(refusal(format!(
                                 "refusing to start with --require-fresh-volumes: cannot verify exclusive creation of persistent volume `{name}`: {error}{note}"
                             )));
                         }
                     };
                     let Some(vol) = inspected.get(name) else {
-                        let note = rollback_created_volumes(&runtime, &confirmed_created);
+                        let note = already_created_note(&confirmed_created);
                         return Err(refusal(format!(
                             "refusing to start with --require-fresh-volumes: persistent volume `{name}` is absent after creation{note}"
                         )));
                     };
                     if vol.label(CREATE_NONCE_LABEL) != Some(nonce.as_str()) {
-                        let note = rollback_created_volumes(&runtime, &confirmed_created);
+                        let note = already_created_note(&confirmed_created);
                         return Err(refusal(format!(
                             "refusing to start with --require-fresh-volumes: volume `{name}` was already created by another client before this command could create it{note}"
                         )));
@@ -483,11 +470,11 @@ fn check_compose_volumes(
                     if let Err(error) =
                         verify_workspace_data_volume(policy, vol, proof, runtime.engine, owner_env)
                     {
-                        confirmed_created.push((name.clone(), nonce));
-                        let note = rollback_created_volumes(&runtime, &confirmed_created);
+                        confirmed_created.push(name.clone());
+                        let note = already_created_note(&confirmed_created);
                         return Err(refusal(format!("{error}{note}")));
                     }
-                    confirmed_created.push((name.clone(), nonce));
+                    confirmed_created.push(name.clone());
                     dispositions.insert(name.clone(), UpVolumeDisposition::Created);
                 }
                 for creatable in volumes.creatable.values().filter(|entry| {
@@ -502,19 +489,19 @@ fn check_compose_volumes(
                         &creatable.volume,
                     )
                     .map_err(|error| {
-                        let note = rollback_created_volumes(&runtime, &confirmed_created);
+                        let note = already_created_note(&confirmed_created);
                         refusal(format!("{error}{note}"))
                     })?;
                     attach_create_nonce(&mut command, &nonce);
                     if let Err(error) = runtime.capture(&command.args, &command.description) {
-                        let note = rollback_created_volumes(&runtime, &confirmed_created);
+                        let note = already_created_note(&confirmed_created);
                         return Err(refusal(format!("{error}{note}")));
                     }
                     let single = BTreeSet::from([name.clone()]);
                     let inspected = match runtime.inspect_raw_names(&single) {
                         Ok(inspected) => inspected,
                         Err(error) => {
-                            let note = rollback_created_volumes(&runtime, &confirmed_created);
+                            let note = already_created_note(&confirmed_created);
                             return Err(refusal(format!(
                                 "refusing to start with --require-fresh-volumes: cannot verify exclusive creation of persistent volume `{name}`: {error}{note}"
                             )));
@@ -524,19 +511,20 @@ fn check_compose_volumes(
                         .get(name)
                         .is_some_and(|vol| vol.label(CREATE_NONCE_LABEL) == Some(nonce.as_str()));
                     if !proved {
-                        let note = rollback_created_volumes(&runtime, &confirmed_created);
+                        let note = already_created_note(&confirmed_created);
                         return Err(refusal(format!(
                             "refusing to start with --require-fresh-volumes: volume `{name}` was already created by another client before this command could create it{note}"
                         )));
                     }
-                    confirmed_created.push((name.clone(), nonce));
+                    confirmed_created.push(name.clone());
                     dispositions.insert(name.clone(), UpVolumeDisposition::Created);
                 }
-                // Create non-persistent cache volumes only after every persistent
-                // volume is verified fresh; cache races or inspect failures never
-                // cause a `--require-fresh-volumes` refusal.
+                // Create absent non-persistent cache volumes only after every
+                // persistent volume is verified fresh; cache races or inspect
+                // failures never cause a `--require-fresh-volumes` refusal.
+                let listed = listed_names.as_ref().expect("populated above");
                 for creatable in volumes.creatable.values().filter(|entry| {
-                    !present.contains_key(&entry.volume.name)
+                    !listed.contains(&entry.volume.name)
                         && !persistent_set.contains(entry.volume.name.as_str())
                 }) {
                     let command = checkout_volume_create_command(
@@ -4001,7 +3989,119 @@ volumes:
     }
 
     #[test]
-    fn require_fresh_volumes_rolls_back_only_nonce_verified_creates_on_race_or_inspect_failure() {
+    fn require_fresh_volumes_ignores_listed_cache_whose_inspection_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let compose = root.join("compose.yml");
+        std::fs::write(
+            &compose,
+            r#"services:
+  app:
+    image: alpine
+    volumes:
+      - 'cache-vol:/workspace/node_modules'
+  db:
+    image: postgres:16
+    volumes:
+      - 'db-data:/var/lib/postgresql/data'
+volumes:
+  cache-vol:
+    name: cache-vol
+  db-data: {}
+"#,
+        )
+        .unwrap();
+        let mut policy = crate::policy::model::test_policy(&root);
+        policy.primary_service = "app".to_owned();
+        policy.compose_files = vec![compose];
+        let db_name = format!("{}_db-data", policy.project_name);
+
+        let store = root.join("store");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(
+            store.join("cache-vol"),
+            format!("com.docker.compose.project={}\n", policy.project_name),
+        )
+        .unwrap();
+        let calls = root.join("calls");
+        let script = format!(
+            r#"  *' volume ls --quiet '*)
+    for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done
+    ;;
+  *' volume create '*)
+    name=''
+    for arg do name="$arg"; done
+    if [ ! -f '{store}'/"$name" ]; then
+      : > '{store}'/"$name".tmp
+      expect_label=0
+      for arg do
+        if [ "$expect_label" -eq 1 ]; then
+          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
+          expect_label=0
+        elif [ "$arg" = "--label" ]; then
+          expect_label=1
+        fi
+      done
+      mv '{store}'/"$name".tmp '{store}'/"$name"
+    fi
+    ;;
+  *' volume inspect '*)
+    case "$*" in
+      *cache-vol*) echo 'cache inspect unavailable' >&2; exit 1 ;;
+    esac
+    printf '['
+    sep=''
+    ready=0
+    for arg do
+      if [ "$ready" -eq 0 ]; then
+        [ "$arg" = inspect ] && ready=1
+        continue
+      fi
+      case "$arg" in
+        --format) ;;
+        *)
+          labels=''
+          lsep=''
+          if [ -f '{store}'/"$arg" ]; then
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              k="${{line%%=*}}"
+              v="${{line#*=}}"
+              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
+              lsep=','
+            done < '{store}'/"$arg"
+          fi
+          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
+          sep=','
+          ;;
+      esac
+    done
+    printf ']\n'
+    ;;
+"#,
+            store = store.display(),
+        );
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+        let home = tempfile::tempdir().unwrap();
+
+        let admission = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
+                .expect("listed cache with failing inspection must not refuse fresh mode")
+        });
+        assert_eq!(
+            admission.volumes,
+            vec![UpVolumeEntry {
+                name: db_name,
+                service: "db".to_owned(),
+                ownership: UpVolumeOwnership::Checkout,
+                disposition: UpVolumeDisposition::Created,
+            }]
+        );
+    }
+
+    #[test]
+    fn require_fresh_volumes_never_deletes_on_later_race_or_inspect_failure() {
         for mode in ["race", "inspect-failure"] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().canonicalize().unwrap();
@@ -4119,10 +4219,18 @@ volumes:
             .err()
             .unwrap_or_else(|| panic!("{mode}: must refuse"));
             let msg = err.to_string();
-            assert!(msg.contains(&redis_name), "{mode}: {msg}");
             assert!(
-                !store.join(&db_name).exists(),
-                "{mode}: newly created nonce-verified db-data must be rolled back"
+                msg.contains(&redis_name) && msg.contains(&db_name),
+                "{mode}: refusal must name both failing and already-created volumes: {msg}"
+            );
+            let recorded = std::fs::read_to_string(&calls).unwrap_or_default();
+            assert!(
+                !recorded.contains("volume rm"),
+                "{mode}: --require-fresh-volumes must never delete volumes: {recorded}"
+            );
+            assert!(
+                store.join(&db_name).exists(),
+                "{mode}: already-created db-data must be kept (never deleted)"
             );
             assert!(
                 store.join(&redis_name).exists(),
