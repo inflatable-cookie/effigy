@@ -43,6 +43,7 @@ pub(super) struct ContainerUpPlan {
     pub(super) policy: EffectiveContainerPolicy,
     pub(super) requested_container: Option<String>,
     pub(super) secret_runtime: ResolvedContainerSecretRuntime,
+    pub(super) host_process_secrets: crate::runner::secret_session::ProcessSecrets,
     pub(super) compose_secret_env: Vec<(String, OsString)>,
     pub(super) warnings: Vec<String>,
     pub(super) attach_mode: EffectiveAttachMode,
@@ -848,6 +849,7 @@ pub(super) fn complete_container_up_runtime_integrations(
         root: repo_root,
         policy: &plan.policy,
         secrets: &plan.secret_runtime,
+        host_process_secrets: &plan.host_process_secrets,
         container_name: plan.requested_container.as_deref(),
         outcome: match plan.attach_mode {
             EffectiveAttachMode::Attached => IntegrationOutcomePolicy::Attached,

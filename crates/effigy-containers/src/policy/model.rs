@@ -159,6 +159,8 @@ pub struct EffectiveHostProcess {
     pub run: String,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    /// Whether this process declares `secrets = "required"`.
+    pub secrets_required: bool,
     pub depends_on: Vec<String>,
     pub background: bool,
     pub listener: Option<EffectiveManagedHostListener>,

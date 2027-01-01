@@ -113,6 +113,7 @@ pub(super) struct RuntimeIntegrationContext<'a> {
     pub(super) root: &'a Path,
     pub(super) policy: &'a EffectiveContainerPolicy,
     pub(super) secrets: &'a ResolvedContainerSecretRuntime,
+    pub(super) host_process_secrets: &'a [(String, effigy_env::secret::SecretString)],
     pub(super) container_name: Option<&'a str>,
     pub(super) outcome: IntegrationOutcomePolicy,
     pub(super) progress: Option<&'a ProgressSource>,
@@ -223,6 +224,7 @@ impl RuntimeIntegrationContext<'_> {
                 let report = crate::runner::host_process::start_host_processes_in_activation(
                     root,
                     policy,
+                    self.host_process_secrets,
                     None,
                     self.publisher,
                 )?;

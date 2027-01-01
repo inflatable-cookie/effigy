@@ -681,6 +681,30 @@ call its own HTTPS route:
   has not already exported them and the process does not declare them, so an
   operator trust store is never replaced.
 
+### Secrets for a host process
+
+Set `secrets = "required"` to start a host process with the repository's
+declared secrets that target `tasks`:
+
+```toml
+[[containers.web.host_processes]]
+name = "api"
+run = "python3 scripts/profile_env.py exec dev -- ./target/debug/api"
+secrets = "required"
+```
+
+Any command works, including a wrapped one. The process gets the values in its
+environment, and keeps them when it restarts. It never gets the vault
+passphrase, and no other host process gets its values. An `env` entry wins over
+a secret of the same name, and values are redacted from the process's log.
+
+`effigy dev` opens the vault with the local-dev key when it has one, so it
+doesn't ask. It still asks once if another host process runs `effigy ...`
+directly, because that command needs the passphrase. `effigy container up` and
+`effigy container <env> restart <process>` need the passphrase: from
+`effigy secrets unlock`, `EFFIGY_SECRET_PASSPHRASE` or a prompt. Without any of
+those, nothing starts or stops.
+
 ### Readiness failures
 
 A readiness request is one HTTP/1.1 `GET` to the configured path. Effigy reads

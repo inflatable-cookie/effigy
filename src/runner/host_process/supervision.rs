@@ -51,6 +51,20 @@ pub(in crate::runner) fn supervise(mut session: EngineSession) -> Result<(), Run
             "the host-process spec is unsupported or invalid",
         ));
     }
+    // Taken once and held for every generation, so a restart needs no vault.
+    spec.secrets = crate::runner::secret_session::take_process_secrets();
+    if !spec
+        .secrets
+        .iter()
+        .map(|(name, _)| name)
+        .eq(&spec.secret_names)
+    {
+        return Err(refuse(
+            &session,
+            Category::Unavailable,
+            "the secrets it declares did not reach its supervisor",
+        ));
+    }
     // This generation's temp directory exists before any child starts, and it
     // goes when this supervisor ends (effigy#1276). A child with a missing
     // `TMPDIR` fails in its toolchain, so an unusable directory refuses here.
@@ -656,31 +670,13 @@ fn spawn_argv(run: &str) -> Vec<OsString> {
     ["/bin/sh", "-c", run].map(OsString::from).into()
 }
 
-/// The arguments of a `run` that is one `effigy` command and nothing else
-/// (`effigy ...` or `exec effigy ...`). `None` for anything a shell would have
-/// to interpret: that command is a user workload.
-fn direct_effigy_arguments(run: &str) -> Option<Vec<OsString>> {
-    let plain =
-        |character: char| character.is_ascii_alphanumeric() || " \t_-./:=@,+%".contains(character);
-    let run = run.trim();
-    if !run.chars().all(plain) {
-        return None;
-    }
-    let mut words = run.split_ascii_whitespace();
-    let mut program = words.next()?;
-    if program == "exec" {
-        program = words.next()?;
-    }
-    (program == "effigy").then(|| words.map(OsString::from).collect())
-}
-
 /// The session's passphrase for a host process whose `run` Effigy launches as
 /// its own child, with the arguments to launch it by. Any other command, and a
 /// session that holds no passphrase, gets nothing (contract 032).
 pub(super) fn host_session_grant(
     run: &str,
 ) -> Option<(Vec<OsString>, crate::runner::secret_session::ChildGrant)> {
-    let arguments = direct_effigy_arguments(run)?;
+    let arguments = crate::runner::secret_session::direct_effigy_arguments(run)?;
     let grant = crate::runner::secret_session::take_passphrase_grant()?;
     Some((arguments, grant))
 }
@@ -759,15 +755,31 @@ impl HostEnvironment {
             }
         }
         // Workloads inherit no session vault access (effigy#338, K12).
-        let values = crate::runner::secret_session::workload_ambient_environment()
+        let mut values = crate::runner::secret_session::workload_ambient_environment()
             .chain(temp::env(&spec.temp_dir))
-            .chain(
-                spec.env
-                    .iter()
-                    .map(|(key, value)| (key.into(), value.into())),
-            )
             .map(|(key, value)| (key, EnvValue::Plain(value)))
-            .collect();
+            .collect::<BTreeMap<_, _>>();
+        for (name, secret) in &spec.secrets {
+            let value = match secret.expose() {
+                "" => EnvValue::Plain(OsString::new()),
+                value => EnvValue::Secret(
+                    effigy_kernel::custody::SecretValue::new(value.as_bytes().to_vec()).map_err(
+                        |_| {
+                            SpawnError::Refused(format!(
+                                "secret `{name}` cannot be an environment value"
+                            ))
+                        },
+                    )?,
+                ),
+            };
+            values.insert(name.into(), value);
+        }
+        // A declared `env` entry wins over a secret of the same name, as on a task.
+        values.extend(
+            spec.env
+                .iter()
+                .map(|(key, value)| (key.into(), EnvValue::Plain(value.into()))),
+        );
         Ok(Self { values, schema })
     }
 
@@ -893,40 +905,6 @@ fn wait_or_break(delay: Duration, stop: impl Fn() -> bool) {
 mod tests {
     use super::*;
     use std::io::Read;
-
-    #[test]
-    fn only_a_lone_effigy_command_is_effigys_own_to_launch() {
-        let arguments = |run| {
-            direct_effigy_arguments(run).map(|words| {
-                words
-                    .into_iter()
-                    .map(|word| word.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-            })
-        };
-        assert_eq!(arguments("effigy profile:api").unwrap(), ["profile:api"]);
-        assert_eq!(
-            arguments(" exec effigy api/serve --port=80 ").unwrap(),
-            ["api/serve", "--port=80"]
-        );
-        for run in [
-            "cd api && effigy profile:api",
-            "effigy profile:api; env",
-            "effigy profile:api | tee log",
-            "effigy profile:api > log",
-            "effigy profile:api\nenv",
-            "effigy task \"$EFFIGY_SECRET_PASSPHRASE\"",
-            "effigy task $(env)",
-            "MODE=x effigy profile:api",
-            "/tmp/effigy profile:api",
-            "exec ./effigy profile:api",
-            "python3 serve.py effigy",
-            "exec",
-            "",
-        ] {
-            assert_eq!(arguments(run), None, "{run:?}");
-        }
-    }
 
     /// The grant a host process receives carries the passphrase and never the
     /// local-dev marker; a user command receives none.

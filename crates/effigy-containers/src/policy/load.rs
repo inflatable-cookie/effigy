@@ -1126,6 +1126,10 @@ fn resolve_host_process(
             .iter()
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
+        secrets_required: matches!(
+            entry.secrets,
+            Some(effigy_manifest::ManifestTaskSecretsMode::Required)
+        ),
         depends_on: entry.depends_on.clone(),
         background: entry.background,
         listener: entry.listener.as_ref().map(|listener| {

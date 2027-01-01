@@ -591,6 +591,7 @@ mod tests {
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
                 .collect(),
             depends_on: Vec::new(),
+            secrets_required: false,
             background: false,
             listener: None,
             restart: crate::policy::model::HostProcessRestart::Never,

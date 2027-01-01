@@ -159,6 +159,13 @@ struct HostProcessRuntimeSpec {
     /// its supervisor (effigy#1276). Empty for a spec that predates it.
     #[serde(default)]
     temp_dir: PathBuf,
+    /// The environment names of the secrets this process declared. Their values
+    /// travel on the supervisor's one-shot grant, never in this spec.
+    #[serde(default)]
+    secret_names: Vec<String>,
+    /// The values the supervisor took from its grant, kept for every restart.
+    #[serde(skip)]
+    secrets: super::secret_session::ProcessSecrets,
     #[serde(skip)]
     output: Option<effigy_kernel::custody::CanonicalOutput>,
     #[serde(skip)]
@@ -905,6 +912,7 @@ mod tests {
             cwd: PathBuf::new(),
             env: Vec::new(),
             depends_on: Vec::new(),
+            secrets_required: false,
             background: false,
             listener: None,
             restart,
@@ -3482,6 +3490,7 @@ while True:
                 &fixture.checkout,
                 &policy,
                 &["app".to_owned()],
+                || Ok(Vec::new()),
             ) {
                 Ok(restarted) => {
                     report = Some(restarted);
@@ -3548,6 +3557,7 @@ while True:
                 &fixture.checkout,
                 &policy,
                 &["app".to_owned()],
+                || Ok(Vec::new()),
             )
             .map(|report| report.processes)
         })
@@ -3950,6 +3960,7 @@ while True:
             &fixture.checkout,
             &policy,
             &["app".to_owned()],
+            || Ok(Vec::new()),
         )
         .expect("the host process restarts");
         wait_until("the restarted child to record its temp directory", || {
@@ -4004,6 +4015,8 @@ while True:
             checkout: None,
             state_home: PathBuf::from("/home"),
             temp_dir: PathBuf::new(),
+            secret_names: Vec::new(),
+            secrets: Vec::new(),
             output: None,
         }
     }
@@ -4212,6 +4225,52 @@ while True:
             );
             assert_eq!(plain_env(generation, "PORT").as_deref(), Some(port));
         }
+    }
+
+    /// Declared secrets are typed secrets in every generation, a declared `env`
+    /// entry wins over one, and the spec a client sends holds only their names.
+    #[test]
+    fn declared_secrets_are_typed_and_stay_out_of_the_spec() {
+        use effigy_env::secret::SecretString;
+        use effigy_kernel::custody::EnvValue;
+        let fixture = fixture();
+        let mut spec = runtime_spec(&[("MODE", "manifest-value")]);
+        spec.project_path = fixture.checkout.to_string_lossy().into_owned();
+        spec.cwd = fixture.checkout.clone();
+        spec.secrets = [
+            ("DATABASE_URL", "declared-secret-value"),
+            ("EMPTY", ""),
+            ("MODE", "vault-mode-value"),
+        ]
+        .map(|(name, value)| (name.to_owned(), SecretString::new(value.to_owned())))
+        .into();
+        spec.secret_names = spec.secrets.iter().map(|(name, _)| name.clone()).collect();
+
+        let environment = HostEnvironment::resolve(&spec).unwrap();
+        for _ in 0..2 {
+            let generation = environment.generation(&spec, &[], None).unwrap();
+            let EnvValue::Secret(value) = &generation[std::ffi::OsStr::new("DATABASE_URL")] else {
+                panic!("a declared secret must stay a typed secret");
+            };
+            assert!(value.occurs_in(b"declared-secret-value"));
+            assert_eq!(plain_env(generation.clone(), "EMPTY").as_deref(), Some(""));
+            assert_eq!(
+                plain_env(generation, "MODE").as_deref(),
+                Some("manifest-value")
+            );
+        }
+        let sent = serde_json::to_string(&spec).unwrap();
+        assert!(sent.contains("DATABASE_URL"));
+        for value in ["declared-secret-value", "vault-mode-value"] {
+            assert!(!sent.contains(value), "{sent}");
+        }
+
+        spec.secrets = vec![("BROKEN".to_owned(), SecretString::new("nul\0value".into()))];
+        let error = HostEnvironment::resolve(&spec).err().unwrap().to_string();
+        assert!(
+            error.contains("BROKEN") && !error.contains("value\0"),
+            "{error}"
+        );
     }
 
     /// The reserved listener port reaches the child as `HOST`/`PORT` even when
@@ -4591,6 +4650,7 @@ while True:
             &fixture.checkout,
             &policy,
             &["worker".to_owned()],
+            || Ok(Vec::new()),
         )
         .expect("restart names a declared process");
         assert_eq!(
@@ -4667,6 +4727,7 @@ while True:
             &fixture.checkout,
             &policy,
             &["worker".to_owned()],
+            || Ok(Vec::new()),
         )
         .expect("a stopped process is restarted by name");
         assert_eq!(report.processes.len(), 1);
@@ -4714,6 +4775,7 @@ while True:
             &fixture.checkout,
             &policy,
             &["app".to_owned()],
+            || Ok(Vec::new()),
         )
         .expect("the listener restarts");
         assert_eq!(report.processes.len(), 1);
@@ -4781,6 +4843,7 @@ while True:
             &fixture.checkout,
             &policy,
             &["app".to_owned()],
+            || Ok(Vec::new()),
         )
         .expect("the listener restarts with its dependent");
         assert_eq!(
@@ -4920,6 +4983,7 @@ while True:
             &fixture.checkout,
             &policy,
             &["broken".to_owned()],
+            || Ok(Vec::new()),
         )
         .expect_err("a listener that never becomes ready fails the restart");
         assert!(
@@ -4968,6 +5032,7 @@ while True:
             &fixture.checkout,
             &policy,
             &["nope".to_owned()],
+            || Ok(Vec::new()),
         )
         .expect_err("an unknown process name is refused");
         let message = error.to_string();
