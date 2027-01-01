@@ -407,6 +407,10 @@ pub fn run_compose_up_with_env_owner(
     .map(|(output, _volumes)| output)
 }
 
+/// Callback invoked with the admitted persistent volume dispositions right
+/// before Compose executes.
+pub type VolumeAdmissionCallback<'a> = &'a mut dyn FnMut(&[UpVolumeEntry]);
+
 /// Like [`run_compose_up_with_env_owner`], enforcing `reuse_policy` under the
 /// volume gate, invoking `on_admitted` right before Compose runs, and returning
 /// the persistent named volume dispositions captured under that gate.
@@ -422,7 +426,7 @@ pub fn run_compose_up_with_volumes(
     on_line: &mut dyn FnMut(&str),
     deadline: Option<Instant>,
     owner: Option<&mut RetainedComposeOwner<'_, '_>>,
-    on_admitted: Option<&mut dyn FnMut(&[UpVolumeEntry])>,
+    on_admitted: Option<VolumeAdmissionCallback<'_>>,
 ) -> Result<(Output, Vec<UpVolumeEntry>), ContainerExecError> {
     let _bringup_guard =
         super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
