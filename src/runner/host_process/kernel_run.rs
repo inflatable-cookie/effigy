@@ -50,6 +50,8 @@ mod stopping;
 pub(in crate::runner) use activation::start_host_processes_for_container;
 #[cfg(test)]
 pub(super) use activation::start_host_processes_owning;
+#[cfg(test)]
+pub(in crate::runner) use activation::start_host_processes_with_budget_from_launch;
 pub(super) use activation::start_plain_host_process;
 #[cfg(test)]
 pub(super) use activation::{
