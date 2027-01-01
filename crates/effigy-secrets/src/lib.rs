@@ -395,17 +395,32 @@ pub fn read_local_unlock_passphrase(
         Some(raw) => raw,
         None => return Ok(None),
     };
-    match inspect_vault_permissions(&local_dev_unlock_key_path(vault_path))
-        .map_err(VaultFileError::LocalUnlockIo)?
-    {
+    let key_path = local_dev_unlock_key_path(vault_path);
+    match fs::symlink_metadata(&key_path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A vault with a local-dev payload and no key file was locked (e.g.
+            // the operator deleted only the key file by hand). A leftover
+            // `.local-unlock` credential cannot open it and must not turn the
+            // locked state into an I/O error before prompting or reporting.
+            if matches!(
+                crate::storage::read_envelope(vault_path),
+                Ok(envelope) if envelope.has_local_dev_payload()
+            ) {
+                return Ok(None);
+            }
+            return Err(VaultFileError::LocalUnlockIo(error));
+        }
+        Err(error) => return Err(VaultFileError::LocalUnlockIo(error)),
+    }
+    match inspect_vault_permissions(&key_path).map_err(VaultFileError::LocalUnlockIo)? {
         VaultPermissionStatus::Safe | VaultPermissionStatus::UnsupportedPlatform => {}
         VaultPermissionStatus::Unsafe { .. } => {
             return Err(VaultFileError::UnsafeLocalUnlockPermissions);
         }
     }
-    let key = LocalDevUnlockKey::from_bytes(
-        fs::read(local_dev_unlock_key_path(vault_path)).map_err(VaultFileError::LocalUnlockIo)?,
-    )?;
+    let key =
+        LocalDevUnlockKey::from_bytes(fs::read(&key_path).map_err(VaultFileError::LocalUnlockIo)?)?;
     let credential: LocalUnlockCredential = serde_json::from_slice(&raw)?;
     if credential.schema != LOCAL_UNLOCK_SCHEMA
         || credential.nonce.len() != XCHACHA20POLY1305_NONCE_LEN
@@ -1199,6 +1214,53 @@ mod tests {
             read_local_unlock_passphrase(&vault_path),
             Err(VaultFileError::LocalUnlockIo(_))
         ));
+    }
+
+    #[test]
+    fn local_unlock_leftover_credential_on_locked_vault_reads_as_none() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let vault_path = root.path().join("local.vault");
+        let key = LocalDevUnlockKey::generate().expect("key");
+        let envelope = VaultPlaintextPayload::empty()
+            .encrypt_with_passphrase_and_local_dev_key("vault-passphrase", &key)
+            .expect("encrypt locked vault");
+        fs::write(
+            &vault_path,
+            envelope.to_json_pretty().expect("serialize locked vault"),
+        )
+        .expect("write locked vault");
+
+        let credential_path = local_unlock_credential_path(&vault_path);
+        fs::write(
+            &credential_path,
+            seal_local_unlock_passphrase(&key, "vault-passphrase").expect("seal"),
+        )
+        .expect("credential file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&credential_path, fs::Permissions::from_mode(0o600))
+                .expect("credential mode");
+        }
+
+        // Key file is absent while the vault carries a local-dev payload:
+        // treat the leftover credential as absent so callers prompt/report locked.
+        assert_eq!(
+            read_local_unlock_passphrase(&vault_path).expect("locked vault ignores stale cred"),
+            None
+        );
+
+        // A dangling symlink at the key path is still an error, not a lock.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let key_path = local_dev_unlock_key_path(&vault_path);
+            symlink(root.path().join("missing-key"), &key_path).expect("dangling key link");
+            assert!(matches!(
+                read_local_unlock_passphrase(&vault_path),
+                Err(VaultFileError::LocalUnlockIo(_))
+            ));
+        }
     }
 
     #[test]

@@ -1041,3 +1041,250 @@ run = "printf %s \"$API_TOKEN\""
     );
     assert!(String::from_utf8_lossy(&unattended_get.stdout).contains("tok_after_import"));
 }
+
+#[test]
+#[cfg(unix)]
+fn hand_deleted_key_with_leftover_credential_behaves_as_locked() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    let root = support::temp_workspace("effigy-secrets-cli", "hand-deleted-key");
+    let vault_path = write_fixture(&root, true);
+    let key_path = local_dev_unlock_key_path(&vault_path);
+    let credential_path = local_unlock_credential_path(&vault_path);
+    let marker = root.join("dev-started.marker");
+    fs::write(
+        root.join("effigy.toml"),
+        format!(
+            r#"
+[secrets]
+backend = "effigy-vault"
+
+[secrets.vault]
+path = ".effigy/secrets/local.vault"
+
+[secrets.keys.api_token]
+required = true
+targets = ["tasks"]
+
+[tasks.dev]
+run = "printf %s \"$API_TOKEN\" > '{}'"
+"#,
+            marker.display()
+        ),
+    )
+    .expect("write manifest");
+
+    // Unlock first so both the key and sealed credential exist, then delete
+    // only the key file by hand as described in guide 075.
+    let unlock = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["secrets", "unlock"])
+        .current_dir(&root)
+        .env("EFFIGY_SECRET_PASSPHRASE", "vault-passphrase")
+        .stdin(Stdio::null())
+        .output_owned()
+        .expect("unlock vault");
+    assert!(
+        unlock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unlock.stderr)
+    );
+    assert!(key_path.exists() && credential_path.exists());
+    fs::remove_file(&key_path).expect("delete only the key file");
+    assert!(!key_path.exists() && credential_path.exists());
+
+    // `doctor` reports locked with the unlock warning instead of an I/O error.
+    let doctor = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["secrets", "doctor", "--json"])
+        .current_dir(&root)
+        .env_remove("EFFIGY_TEST_SECRETS_PASSPHRASE")
+        .env_remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE")
+        .env_remove("EFFIGY_SECRET_PASSPHRASE")
+        .stdin(Stdio::null())
+        .output_owned()
+        .expect("doctor with hand-deleted key");
+    assert!(
+        doctor.status.success(),
+        "doctor failed: {}{}",
+        String::from_utf8_lossy(&doctor.stdout),
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let doctor_json: serde_json::Value =
+        serde_json::from_slice(&doctor.stdout).expect("doctor json");
+    assert_eq!(doctor_json["result"]["vault_state"]["status"], "locked");
+    assert!(doctor_json["result"]["vault_state"]["unlock"].is_null());
+    let warnings = doctor_json["result"]["warnings"]
+        .as_array()
+        .expect("warnings");
+    assert!(
+        warnings.iter().any(|warning| {
+            warning
+                .as_str()
+                .is_some_and(|text| text.contains("locked until `effigy secrets unlock`"))
+        }),
+        "warnings: {warnings:?}"
+    );
+
+    // `secrets get` refuses with TTY guidance instead of an I/O error.
+    let get_no_tty = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["secrets", "get", "api_token"])
+        .current_dir(&root)
+        .env_remove("EFFIGY_TEST_SECRETS_PASSPHRASE")
+        .env_remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE")
+        .env_remove("EFFIGY_SECRET_PASSPHRASE")
+        .stdin(Stdio::null())
+        .output_owned()
+        .expect("get with hand-deleted key");
+    assert!(!get_no_tty.status.success());
+    let get_stderr = String::from_utf8_lossy(&get_no_tty.stderr);
+    assert!(
+        get_stderr.contains("interactive TTY"),
+        "expected TTY guidance, got: {get_stderr}"
+    );
+    assert!(
+        !get_stderr.contains("No such file or directory"),
+        "unexpected I/O error: {get_stderr}"
+    );
+
+    // `dev` with no terminal refuses before starting the task.
+    let dev_no_tty = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .arg("dev")
+        .current_dir(&root)
+        .env_remove("EFFIGY_TEST_SECRETS_PASSPHRASE")
+        .env_remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE")
+        .env_remove("EFFIGY_SECRET_PASSPHRASE")
+        .stdin(Stdio::null())
+        .output_owned()
+        .expect("dev without tty");
+    assert!(!dev_no_tty.status.success());
+    assert!(!marker.exists(), "dev must refuse before starting the task");
+    let dev_stderr = String::from_utf8_lossy(&dev_no_tty.stderr);
+    assert!(
+        dev_stderr.contains("effigy secrets unlock")
+            && dev_stderr.contains("EFFIGY_SECRET_PASSPHRASE"),
+        "expected unlock/env guidance, got: {dev_stderr}"
+    );
+    assert!(
+        !dev_stderr.contains("No such file or directory"),
+        "unexpected I/O error: {dev_stderr}"
+    );
+
+    // `dev` on a PTY prompts for the passphrase and does not recreate the key.
+    let pty = nix::pty::openpty(None, None).expect("openpty");
+    let slave_fd = pty.slave.as_raw_fd();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_effigy"));
+    cmd.arg("dev")
+        .current_dir(&root)
+        .env_remove("EFFIGY_TEST_SECRETS_PASSPHRASE")
+        .env_remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE")
+        .env_remove("EFFIGY_SECRET_PASSPHRASE")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::from(
+            pty.slave.try_clone().expect("clone pty slave stdin"),
+        ))
+        .stdout(Stdio::from(
+            pty.slave.try_clone().expect("clone pty slave stdout"),
+        ))
+        .stderr(Stdio::from(
+            pty.slave.try_clone().expect("clone pty slave stderr"),
+        ));
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 || libc::ioctl(slave_fd, libc::TIOCSCTTY.into(), 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn pty dev");
+    drop(pty.slave);
+    let mut master = std::fs::File::from(pty.master);
+    unsafe {
+        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+        libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut transcript = String::new();
+    let mut sent = false;
+    let mut buf = [0u8; 4096];
+    let status = loop {
+        match master.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                transcript.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if !sent && transcript.contains("Vault passphrase") {
+                    master
+                        .write_all(b"vault-passphrase\n")
+                        .expect("type passphrase");
+                    master.flush().expect("flush passphrase");
+                    sent = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(err) if err.raw_os_error() == Some(libc::EIO) => {}
+            Err(err) => panic!("pty read error: {err}"),
+        }
+        if let Some(status) = child.try_wait().expect("poll pty dev") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for pty dev: {transcript}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(sent, "pty dev never prompted: {transcript}");
+    assert!(status.success(), "pty dev failed: {transcript}");
+    assert_eq!(
+        fs::read_to_string(&marker).expect("pty dev wrote secret receipt"),
+        "tok_local_dev"
+    );
+    assert!(
+        !key_path.exists(),
+        "dev with typed passphrase must not recreate the deleted key"
+    );
+
+    // `change-passphrase` also succeeds without recreating the key file.
+    let rotated = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["secrets", "change-passphrase"])
+        .current_dir(&root)
+        .env("EFFIGY_SECRET_PASSPHRASE", "vault-passphrase")
+        .env("EFFIGY_TEST_SECRETS_NEW_PASSPHRASE", "rotated-passphrase")
+        .stdin(Stdio::null())
+        .output_owned()
+        .expect("change-passphrase with leftover credential");
+    assert!(
+        rotated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    assert!(!key_path.exists());
+
+    // Explicit `unlock` restores unattended access.
+    let reunlock = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["secrets", "unlock"])
+        .current_dir(&root)
+        .env("EFFIGY_SECRET_PASSPHRASE", "rotated-passphrase")
+        .stdin(Stdio::null())
+        .output_owned()
+        .expect("re-unlock vault");
+    assert!(
+        reunlock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reunlock.stderr)
+    );
+    assert!(key_path.exists() && credential_path.exists());
+    let unattended_get = Command::new(env!("CARGO_BIN_EXE_effigy"))
+        .args(["secrets", "get", "api_token"])
+        .current_dir(&root)
+        .env_remove("EFFIGY_TEST_SECRETS_PASSPHRASE")
+        .env_remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE")
+        .env_remove("EFFIGY_SECRET_PASSPHRASE")
+        .stdin(Stdio::null())
+        .output_owned()
+        .expect("unattended get after re-unlock");
+    assert!(unattended_get.status.success());
+    assert!(String::from_utf8_lossy(&unattended_get.stdout).contains("tok_local_dev"));
+}

@@ -506,7 +506,9 @@ fn run_secrets_change_passphrase(
         &payload,
         new_passphrase.expose(),
     )?;
-    if local_unlock_credential_path(&vault_path).exists() {
+    if local_unlock_credential_path(&vault_path).exists()
+        && local_dev_unlock_key_path(&vault_path).exists()
+    {
         let key = LocalDevUnlockKey::from_bytes(
             fs::read(local_dev_unlock_key_path(&vault_path))
                 .map_err(|error| RunnerError::task_invocation(error.to_string()))?,
