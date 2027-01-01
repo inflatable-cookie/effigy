@@ -874,11 +874,17 @@ esac
         result.unwrap();
         let calls = fs::read_to_string(calls).unwrap();
         assert!(calls.contains("volume ls --quiet"), "{calls}");
-        assert_eq!(
-            calls.contains("volume inspect fixture-data"),
-            existing,
-            "{calls}"
-        );
+        let create_pos = calls.find("volume create");
+        let inspect_pos = calls.find("volume inspect fixture-data");
+        if existing {
+            assert!(create_pos.is_none(), "{calls}");
+            assert!(inspect_pos.is_some(), "{calls}");
+        } else {
+            let create_pos = create_pos.expect("absent volume is created before compose up");
+            let inspect_pos =
+                inspect_pos.expect("created persistent volume is inspected to verify its nonce");
+            assert!(create_pos < inspect_pos, "{calls}");
+        }
         assert!(root.join("applied").is_file(), "{calls}");
     }
 }
