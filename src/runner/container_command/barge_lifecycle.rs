@@ -21,7 +21,8 @@ use effigy_containers::environment::Retention;
 use effigy_containers::{EffectiveComposeSource, EffectiveContainerPolicy};
 use effigy_core::worktree_scope::ScopeKind;
 use effigy_runtime::write::BargeLeaseReturn;
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 
 use super::barge_leases::{self, ContainerClassContext, LeaseAcquireOutcome};
 use super::RunnerError;
@@ -144,6 +145,63 @@ pub(in crate::runner) enum LeaseObservation {
     Leased(ContainerLeaseStatus),
 }
 
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum LeaseEvidence<'a> {
+    None,
+    Unmanaged {
+        profile: &'a str,
+        project: &'a str,
+    },
+    Unreadable {
+        error: String,
+    },
+    Leased {
+        lease_id: &'a str,
+        revision: u64,
+        owner: &'a barge::container::ContainerOwner,
+        ended: Option<barge::container::ContainerEnding>,
+        held: bool,
+        #[serde(flatten)]
+        up: Option<UpLeaseEvidence<'a>>,
+    },
+}
+
+#[derive(Serialize)]
+struct UpLeaseEvidence<'a> {
+    profile: &'a str,
+    project: &'a str,
+    fresh: bool,
+    borrowed: bool,
+}
+
+impl LeaseEvidence<'_> {
+    fn json(&self) -> Value {
+        serde_json::to_value(self).expect("lease evidence serializes")
+    }
+}
+
+#[derive(Serialize)]
+struct LeaseFenceDetails<'a> {
+    mismatch: &'a str,
+    reason: &'a str,
+    expected_lease_id: &'a str,
+    expected_lease_revision: Option<u64>,
+    expected_owner: Option<&'a barge::container::ContainerOwner>,
+    observed: Value,
+}
+
+fn leased_evidence(lease: &ContainerLeaseStatus) -> LeaseEvidence<'_> {
+    LeaseEvidence::Leased {
+        lease_id: &lease.id,
+        revision: lease.revision,
+        owner: &lease.owner,
+        ended: lease.ended,
+        held: lease.held,
+        up: None,
+    }
+}
+
 /// Expected Barge lease identity supplied by a caller fencing `container down`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::runner) struct ExpectedLease {
@@ -181,14 +239,15 @@ pub(in crate::runner) fn verify_expected_lease(
          observed_json: Value,
          expected_owner: Option<&barge::container::ContainerOwner>| {
             LeaseFenceRefusal {
-                details: json!({
-                    "mismatch": mismatch,
-                    "reason": reason,
-                    "expected_lease_id": expected.id,
-                    "expected_lease_revision": expected.revision,
-                    "expected_owner": expected_owner,
-                    "observed": observed_json,
-                }),
+                details: serde_json::to_value(LeaseFenceDetails {
+                    mismatch,
+                    reason: &reason,
+                    expected_lease_id: &expected.id,
+                    expected_lease_revision: expected.revision,
+                    expected_owner,
+                    observed: observed_json,
+                })
+                .expect("lease fence details serialize"),
                 observed_lease_id,
                 reason,
             }
@@ -283,18 +342,11 @@ pub(in crate::runner) fn verify_expected_lease(
                 policy.project_name, policy.profile, expected.id
             ),
             None,
-            json!({"status": "none"}),
+            LeaseEvidence::None.json(),
             Some(&expected_owner),
         )),
         Ok(LeaseObservation::Leased(lease)) => {
-            let observed_json = json!({
-                "status": "leased",
-                "lease_id": lease.id,
-                "revision": lease.revision,
-                "owner": lease.owner,
-                "ended": lease.ended,
-                "held": lease.held,
-            });
+            let observed_json = leased_evidence(lease).json();
             if lease.id != expected.id {
                 return Err(make_refusal(
                     "lease_id_mismatch",
@@ -375,14 +427,18 @@ pub(in crate::runner) fn observe_stack_lease(
 }
 
 pub(super) fn unmanaged_evidence(policy: &EffectiveContainerPolicy) -> Value {
-    json!({"status": "unmanaged", "profile": policy.profile, "project": policy.project_name})
+    LeaseEvidence::Unmanaged {
+        profile: &policy.profile,
+        project: &policy.project_name,
+    }
+    .json()
 }
 
 pub(super) fn unreadable_evidence(error: impl std::fmt::Display) -> Value {
-    json!({
-        "status": "unreadable",
-        "error": effigy_ui::human::bound_text(&error.to_string(), 1200),
-    })
+    LeaseEvidence::Unreadable {
+        error: effigy_ui::human::bound_text(&error.to_string(), 1200),
+    }
+    .json()
 }
 
 pub(super) fn status_evidence(policy: &EffectiveContainerPolicy) -> Value {
@@ -391,15 +447,8 @@ pub(super) fn status_evidence(policy: &EffectiveContainerPolicy) -> Value {
     }
     match observe_stack_lease(&policy.profile, &policy.project_name) {
         Ok(LeaseObservation::Unmanaged) => unmanaged_evidence(policy),
-        Ok(LeaseObservation::None) => json!({"status": "none"}),
-        Ok(LeaseObservation::Leased(lease)) => json!({
-            "status": "leased",
-            "lease_id": lease.id,
-            "revision": lease.revision,
-            "owner": lease.owner,
-            "ended": lease.ended,
-            "held": lease.held,
-        }),
+        Ok(LeaseObservation::None) => LeaseEvidence::None.json(),
+        Ok(LeaseObservation::Leased(lease)) => leased_evidence(&lease).json(),
         Err(error) => unreadable_evidence(error),
     }
 }
@@ -526,18 +575,22 @@ impl Reservation {
     /// Only attest to the reservation whose ID was rendered into this apply.
     pub(super) fn up_evidence(&self, policy: &EffectiveContainerPolicy) -> Value {
         match observe_stack_lease(&policy.profile, &policy.project_name) {
-            Ok(LeaseObservation::Leased(lease)) if lease.id == self.id => json!({
-                "status": "leased",
-                "lease_id": self.id,
-                "revision": lease.revision,
-                "owner": lease.owner,
-                "profile": self.request.profile,
-                "project": self.request.project,
-                "fresh": self.fresh && lease.revision == 0,
-                "borrowed": self.borrowed,
-                "held": held().get(&stack_key(policy)).is_some_and(|guard| guard.id() == self.id),
-                "ended": lease.ended,
-            }),
+            Ok(LeaseObservation::Leased(lease)) if lease.id == self.id => LeaseEvidence::Leased {
+                lease_id: &self.id,
+                revision: lease.revision,
+                owner: &lease.owner,
+                ended: lease.ended,
+                held: held()
+                    .get(&stack_key(policy))
+                    .is_some_and(|guard| guard.id() == self.id),
+                up: Some(UpLeaseEvidence {
+                    profile: &self.request.profile,
+                    project: &self.request.project,
+                    fresh: self.fresh && lease.revision == 0,
+                    borrowed: self.borrowed,
+                }),
+            }
+            .json(),
             Ok(_) => unreadable_evidence(format!(
                 "the reservation `{}` used to render the stack is no longer current",
                 self.id

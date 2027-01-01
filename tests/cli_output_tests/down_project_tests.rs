@@ -252,6 +252,15 @@ fn down_project_is_idempotent_when_the_project_is_already_absent() {
             None,
         );
         assert!(ok, "{report}");
+        assert_eq!(
+            report,
+            serde_json::json!({
+                "schema": "effigy.container.retire.v1", "schema_version": 2,
+                "ok": true, "idempotent": true, "checkout": null,
+                "removed": [], "kept": [], "remaining": [], "gateway": {"routes": []},
+                "anonymous_volumes_kept": false, "barge_lease": {"status": "unmanaged"}
+            })
+        );
         assert_eq!(report["idempotent"], true, "{report}");
         assert!(names(&report["removed"]).is_empty(), "{report}");
     }

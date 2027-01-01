@@ -18,6 +18,7 @@ use effigy_containers::{
 };
 use effigy_runtime::write::{
     run_container_down, run_container_down_all_with_hook, run_container_down_under_path_with_hook,
+    DownReportFields,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -47,17 +48,23 @@ pub(in crate::runner::container_command) fn run_container_down_project_command(
             if let Some(error) = lease.error() {
                 errors.push(format!("Barge reservation return failed: {error}"));
             }
-            report.json["barge_lease"] = serde_json::json!(lease);
+            DownReportFields::Lease {
+                barge_lease: &lease,
+            }
+            .apply(&mut report);
         }
         Err(error) => {
-            report.json["gateway_withdrawal_error"] = serde_json::json!(error.to_string());
+            DownReportFields::GatewayError {
+                gateway_withdrawal_error: &error.to_string(),
+            }
+            .apply(&mut report);
             errors.push(format!("gateway route withdrawal failed: {error}"));
         }
     }
     if errors.is_empty() {
         return Ok(super::super::render_container_report(report, output_json));
     }
-    report.json["ok"] = serde_json::json!(false);
+    DownReportFields::Failed { ok: false }.apply(&mut report);
     Err(effigy_runtime::EffigyRuntimeError::PartialContainerDown {
         report: Box::new(report),
         errors,

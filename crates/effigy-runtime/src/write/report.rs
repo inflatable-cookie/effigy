@@ -3,6 +3,45 @@ use effigy_containers::{ContainerCommandReport, EffectiveContainerPolicy};
 use super::BargeLeaseReturn;
 use crate::EffigyRuntimeError;
 
+/// Fields applied to a down report after closeout or a lease fence refusal.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum DownReportFields<'a> {
+    Lease {
+        barge_lease: &'a BargeLeaseReturn,
+    },
+    GatewayError {
+        gateway_withdrawal_error: &'a str,
+    },
+    Failed {
+        ok: bool,
+    },
+    FenceRefusal {
+        ok: bool,
+        backend_stop: &'static str,
+        volume_disposition: &'static str,
+        gateway_routes_removed: bool,
+        barge_lease: &'a BargeLeaseReturn,
+        lease_fence: &'a serde_json::Value,
+    },
+}
+
+impl DownReportFields<'_> {
+    pub fn apply(&self, report: &mut ContainerCommandReport) {
+        let fields = serde_json::to_value(self).expect("down report fields serialize");
+        report
+            .json
+            .as_object_mut()
+            .expect("down report is an object")
+            .extend(
+                fields
+                    .as_object()
+                    .expect("down report fields are an object")
+                    .clone(),
+            );
+    }
+}
+
 /// Post-teardown container inventory verification outcome.
 #[derive(Debug, Default)]
 pub(super) enum TeardownInventory {

@@ -61,7 +61,7 @@ use report::{
     render_container_down_global_report, render_container_report, DownCloseout,
     StoppedContainerEnvironment, TeardownInventory,
 };
-pub use report::{GatewayLiveWithdrawalStatus, GatewayWithdrawalReport};
+pub use report::{DownReportFields, GatewayLiveWithdrawalStatus, GatewayWithdrawalReport};
 
 pub fn run_container_down<F, G, T>(
     repo_root: &Path,

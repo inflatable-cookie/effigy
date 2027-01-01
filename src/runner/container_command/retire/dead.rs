@@ -40,6 +40,25 @@ struct DeadScope {
     text: String,
 }
 
+#[derive(serde::Serialize)]
+struct DeadScopePayload<'a> {
+    checkout: &'a str,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    report: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notice: Option<&'a str>,
+}
+
+#[derive(serde::Serialize)]
+struct DeadRetirementPayload<'a> {
+    schema: &'static str,
+    schema_version: u8,
+    scopes: Vec<&'a serde_json::Value>,
+    unknown: &'a [String],
+}
+
 impl DeadScope {
     fn new(
         checkout: &str,
@@ -61,22 +80,14 @@ impl DeadScope {
                 "\n[error] gateway routes for {checkout} were not released: {error}"
             ));
         }
-        let mut json = match gateway_error {
-            Some(error) => serde_json::json!({
-                "checkout": checkout,
-                "ok": false,
-                "error": error,
-                "report": report.json,
-            }),
-            None => serde_json::json!({
-                "checkout": checkout,
-                "ok": ok,
-                "report": report.json,
-            }),
-        };
-        if let Some(notice) = notice {
-            json["notice"] = serde_json::json!(notice);
-        }
+        let json = serde_json::to_value(DeadScopePayload {
+            checkout,
+            ok: gateway_error.is_none() && ok,
+            error: gateway_error,
+            report: report.json,
+            notice,
+        })
+        .expect("dead scope serializes");
         Self { json, text }
     }
 }
@@ -360,15 +371,13 @@ fn run_with_ops(
         failed |= !ok;
         scopes.push(DeadScope::new(&group.checkout, ok, &outcome, None, None));
     }
-    let value = serde_json::json!({
-        "schema": DEAD_RETIRE_SCHEMA,
-        "schema_version": 2,
-        "scopes": scopes
-            .iter()
-            .map(|scope| scope.json.clone())
-            .collect::<Vec<_>>(),
-        "unknown": &unknown,
-    });
+    let value = serde_json::to_value(DeadRetirementPayload {
+        schema: DEAD_RETIRE_SCHEMA,
+        schema_version: 2,
+        scopes: scopes.iter().map(|scope| &scope.json).collect(),
+        unknown: &unknown,
+    })
+    .expect("dead retirement serializes");
     if failed && output_json {
         return Err(RunnerError::structured_json(value, false, human, None));
     }
@@ -475,6 +484,21 @@ mod tests {
         assert_eq!(scope.json["report"]["schema"], "effigy.container.retire.v1");
         assert_eq!(scope.json["report"]["removed"][0]["name"], "gone-web-1");
         assert_eq!(scope.json.get("error"), None);
+    }
+
+    #[test]
+    fn dead_scope_json_preserves_optional_fields() {
+        let outcome = retired("gone-web-1");
+        let report = retire_report(Some("/w/gone"), &outcome).json;
+        for (error, notice) in [(None, None), (Some("gateway failed"), Some("kept"))] {
+            let scope = DeadScope::new("/w/gone", true, &outcome, error, notice);
+            let expected = if error.is_some() {
+                serde_json::json!({"checkout": "/w/gone", "ok": false, "error": "gateway failed", "notice": "kept", "report": report})
+            } else {
+                serde_json::json!({"checkout": "/w/gone", "ok": true, "report": report})
+            };
+            assert_eq!(scope.json, expected);
+        }
     }
 
     #[test]
