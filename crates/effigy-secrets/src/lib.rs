@@ -123,6 +123,13 @@ impl VaultEnvelope {
         Ok(serde_json::to_string_pretty(self)?)
     }
 
+    /// Whether this envelope carries a local-dev payload. When it does and
+    /// the adjacent local-dev key file is absent, the vault is locked until an
+    /// explicit `effigy secrets unlock`.
+    pub fn has_local_dev_payload(&self) -> bool {
+        self.local_dev.is_some()
+    }
+
     pub fn validate(&self) -> Result<(), VaultFileError> {
         if self.schema != VAULT_SCHEMA {
             return Err(VaultFileError::UnsupportedSchema {

@@ -224,15 +224,29 @@ and `export` operations follow that policy until an operator runs
 `effigy secrets unlock`.
 That command verifies the passphrase and seals a local command credential with
 the adjacent local-dev key. Secret-backed tasks and direct commands can then
-run unattended until `effigy secrets lock` removes both local files. A resolved
-`dev` task may decrypt the separate local-dev payload with `.effigy` state
-without the command credential. `effigy secrets doctor` and `effigy secrets
-get` also read through that key when it exists, reporting `unlocked (local-dev
-key)`; doctor prints stored key names and never a value, and `get` is the only
-command that prints one. New vaults create that key at initialization.
-A legacy vault requires one final passphrase unlock from `effigy dev` or
-`effigy secrets unlock`, which upgrades it in place. Changing the passphrase
-also rotates an active command credential.
+run unattended until `effigy secrets lock` removes both local files. A resolved `dev` task may decrypt the separate local-dev payload with `.effigy`
+state without the command credential while the local-dev key file exists.
+`effigy secrets doctor` and `effigy secrets get` also read through that key
+when it exists, reporting `unlocked (local-dev key)`; doctor prints stored key
+names and never a value, and `get` is the only command that prints one. New
+vaults create that key at initialization. A legacy vault that has never had a
+local-dev payload requires one final passphrase unlock from `effigy dev` or
+`effigy secrets unlock`, which upgrades it in place.
+
+An envelope that carries a local-dev payload with no adjacent `.local-dev-key`
+file is locked — whether `effigy secrets lock` removed the files or the key was
+deleted by hand — and stays locked until an explicit `effigy secrets unlock`.
+No vault write (`effigy dev`, `[secrets.vault].generate`, `set`, `unset`,
+`import`, `change-passphrase`, or Rhai `secrets::set*`) creates the key file
+again while locked; writes keep a local-dev payload encrypted with a discarded
+ephemeral key so the vault stays locked and a revoked copy of the old key
+cannot open the new generation. On a locked vault, a resolved `dev` session asks
+for the passphrase once before any front end renders (or uses
+`EFFIGY_SECRET_PASSPHRASE`), shares that session access with its tasks,
+containers and host processes, and writes nothing that lets a later command skip
+the prompt. With no terminal and no passphrase, it refuses before starting
+anything and names `effigy secrets unlock` or `EFFIGY_SECRET_PASSPHRASE`.
+Changing the passphrase also rotates an active command credential when unlocked.
 
 Tom's 2026-11-28 ruling: the adjacent local-dev key unlocks container-targeted
 secrets for any non-CI, non-isolated local container bring-up, including `dev`,
@@ -516,9 +530,11 @@ A legacy envelope at the configured path is read directly and preserved as
 mutation, rather than being replaced with an empty vault.
 
 The existing `.local-dev-key` remains stable while present. It is created
-with kernel `atomic_replace` before selecting a local-dev-enabled envelope;
+with kernel `atomic_replace` before selecting a local-dev-enabled envelope for
+a new vault, a legacy upgrade, or an explicit `effigy secrets unlock`;
 a failed first installation cannot remove the old passphrase ciphertext.
-`secrets lock` still removes that key and the `.local-unlock` credential.
+`secrets lock` removes that key and the `.local-unlock` credential, and
+writes to a locked vault never recreate the key.
 Auxiliary key and credential writes also use private (0600) atomic replacement
 under the same gate. Unlock policy and passphrase delivery are unchanged.
 

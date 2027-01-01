@@ -116,18 +116,37 @@ pub(in crate::runner) fn read_effigy_vault_payload(
     })
 }
 
-/// Read the vault with the local-dev key, or `None` when this machine has not
-/// minted one yet. The vault is read first, so a corrupt vault fails whether or
-/// not a key exists; only an absent key path (`NotFound` from its own symlink
-/// metadata) is `None`, and an unusable one keeps its error.
-pub(in crate::runner) fn read_effigy_vault_payload_with_local_dev_key(
+/// The result of checking a vault with the local-dev unlock key.
+pub(in crate::runner) enum LocalDevVaultRead {
+    /// The local-dev key exists and opened the vault.
+    Unlocked(VaultPlaintextPayload),
+    /// The envelope carries a local-dev payload, but the key file is absent:
+    /// the vault was locked (by `effigy secrets lock` or by deleting the key)
+    /// and stays locked until an explicit `effigy secrets unlock`.
+    Locked,
+    /// The envelope has no local-dev payload and no key file exists: a legacy
+    /// vault that has never enabled local-dev unlock.
+    Legacy,
+}
+
+/// Inspect the vault and open it with the local-dev key when present. The
+/// vault is read first, so a corrupt vault fails whether or not a key exists;
+/// only an absent key path (`NotFound` from its own symlink metadata) yields
+/// `Locked` or `Legacy`, and an unusable key keeps its error.
+pub(in crate::runner) fn read_effigy_vault_for_local_dev_state(
     vault_path: &Path,
-) -> Result<Option<VaultPlaintextPayload>, RunnerError> {
+) -> Result<LocalDevVaultRead, RunnerError> {
     let envelope = read_vault_envelope(vault_path)?;
     let key_path = local_dev_unlock_key_path(vault_path);
     match fs::symlink_metadata(&key_path) {
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(if envelope.has_local_dev_payload() {
+                LocalDevVaultRead::Locked
+            } else {
+                LocalDevVaultRead::Legacy
+            });
+        }
         Err(error) => return Err(local_dev_key_error(&key_path, error)),
     }
     match inspect_vault_permissions(&key_path) {
@@ -158,7 +177,17 @@ pub(in crate::runner) fn read_effigy_vault_payload_with_local_dev_key(
             vault_path.display()
         ))
     })?;
-    Ok(Some(payload))
+    Ok(LocalDevVaultRead::Unlocked(payload))
+}
+
+/// Read the vault with the local-dev key, or `None` when no key file exists.
+pub(in crate::runner) fn read_effigy_vault_payload_with_local_dev_key(
+    vault_path: &Path,
+) -> Result<Option<VaultPlaintextPayload>, RunnerError> {
+    match read_effigy_vault_for_local_dev_state(vault_path)? {
+        LocalDevVaultRead::Unlocked(payload) => Ok(Some(payload)),
+        LocalDevVaultRead::Locked | LocalDevVaultRead::Legacy => Ok(None),
+    }
 }
 
 fn local_dev_key_error(key_path: &Path, error: impl std::fmt::Display) -> RunnerError {
@@ -171,12 +200,17 @@ fn local_dev_key_error(key_path: &Path, error: impl std::fmt::Display) -> Runner
 pub(in crate::runner) fn read_effigy_vault_payload_for_local_dev(
     vault_path: &Path,
 ) -> Result<VaultPlaintextPayload, RunnerError> {
-    read_effigy_vault_payload_with_local_dev_key(vault_path)?.ok_or_else(|| {
-        RunnerError::task_invocation(format!(
+    match read_effigy_vault_for_local_dev_state(vault_path)? {
+        LocalDevVaultRead::Unlocked(payload) => Ok(payload),
+        LocalDevVaultRead::Locked => Err(RunnerError::task_invocation(format!(
+            "this vault is locked at {}\nnext: run `effigy secrets unlock` with the passphrase to unlock it",
+            vault_path.display()
+        ))),
+        LocalDevVaultRead::Legacy => Err(RunnerError::task_invocation(format!(
             "this vault has no local-dev unlock key at {}\nnext: run `effigy secrets unlock` with the passphrase to mint one",
             local_dev_unlock_key_path(vault_path).display()
-        ))
-    })
+        ))),
+    }
 }
 
 pub(in crate::runner) fn begin_vault_write(
@@ -193,6 +227,16 @@ pub(in crate::runner) fn write_effigy_vault_payload(
 ) -> Result<(), RunnerError> {
     write
         .write_payload(payload, passphrase)
+        .map_err(|error| RunnerError::task_invocation(error.to_string()))
+}
+
+pub(in crate::runner) fn write_effigy_vault_payload_unlocking(
+    write: &effigy_secrets::storage::VaultWrite,
+    payload: &VaultPlaintextPayload,
+    passphrase: &str,
+) -> Result<(), RunnerError> {
+    write
+        .write_payload_unlocking(payload, passphrase)
         .map_err(|error| RunnerError::task_invocation(error.to_string()))
 }
 
@@ -365,6 +409,46 @@ mod tests {
             message.contains("no local-dev unlock key"),
             "the error names the missing key: {message}"
         );
+    }
+
+    #[test]
+    fn a_locked_vault_is_distinct_from_a_legacy_vault() {
+        let root = TempDir::new().expect("tempdir");
+        let vault = root.path().join(VAULT_RELATIVE);
+        let key = effigy_secrets::LocalDevUnlockKey::generate().expect("generate key");
+        let envelope = effigy_secrets::VaultPlaintextPayload::empty()
+            .encrypt_with_passphrase_and_local_dev_key("vault-passphrase", &key)
+            .expect("encrypt fixture vault");
+        effigy_test_support::write_private_fixture(
+            &vault,
+            envelope
+                .to_json_pretty()
+                .expect("serialize fixture")
+                .as_bytes(),
+        )
+        .expect("write fixture vault");
+
+        assert!(matches!(
+            super::read_effigy_vault_for_local_dev_state(&vault).expect("inspect locked vault"),
+            super::LocalDevVaultRead::Locked
+        ));
+        let message = super::read_effigy_vault_payload_for_local_dev(&vault)
+            .expect_err("locked vault refuses local-dev read")
+            .to_string();
+        assert!(
+            message.contains("this vault is locked"),
+            "the error says locked: {message}"
+        );
+        assert!(
+            message.contains("effigy secrets unlock"),
+            "the error names unlock: {message}"
+        );
+
+        let legacy = write_valid_vault(root.path());
+        assert!(matches!(
+            super::read_effigy_vault_for_local_dev_state(&legacy).expect("inspect legacy vault"),
+            super::LocalDevVaultRead::Legacy
+        ));
     }
 
     /// A vault this machine cannot read is a failure even when no local-dev key

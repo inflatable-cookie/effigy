@@ -324,7 +324,9 @@ fn unlock_local_vault(
         progress.update(|_| {
             ProgressFrame::new("rewriting local payload").event(Some("vault decrypted".to_owned()))
         });
-        crate::runner::secret_vault::write_effigy_vault_payload(&write, &payload, passphrase)?;
+        crate::runner::secret_vault::write_effigy_vault_payload_unlocking(
+            &write, &payload, passphrase,
+        )?;
         progress.update(|_| {
             ProgressFrame::new("rewriting local payload")
                 .event(Some("local payload rewritten".to_owned()))
@@ -412,7 +414,7 @@ fn run_secrets_lock(
             }
         }
     }
-    progress.succeed("vault locked; the next secret-backed task requires a passphrase");
+    progress.succeed("vault locked until `effigy secrets unlock`");
     render_mutation_result(
         repo_root,
         secrets,
@@ -420,7 +422,7 @@ fn run_secrets_lock(
         None,
         &vault_path,
         output_json,
-        "local vault locked; the next secret-backed task requires a passphrase",
+        "local vault locked; stays locked until `effigy secrets unlock`",
     )
 }
 
@@ -1802,8 +1804,8 @@ fn inspect_vault_doctor_state(
 
     let local_dev_key_path = local_dev_unlock_key_path(&vault_path);
     let mut local_dev_key_is_usable = false;
-    if local_dev_key_path.exists() {
-        match inspect_vault_permissions(&local_dev_key_path) {
+    match fs::symlink_metadata(&local_dev_key_path) {
+        Ok(_) => match inspect_vault_permissions(&local_dev_key_path) {
             Ok(VaultPermissionStatus::Safe) | Ok(VaultPermissionStatus::UnsupportedPlatform) => {
                 local_dev_key_is_usable = true;
             }
@@ -1814,12 +1816,26 @@ fn inspect_vault_doctor_state(
                 "failed to inspect local-dev unlock key permissions {}: {error}",
                 local_dev_key_path.display()
             )),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(envelope) = effigy_secrets::storage::read_envelope(&vault_path) {
+                if envelope.has_local_dev_payload() {
+                    warnings.push(
+                        "vault is locked until `effigy secrets unlock`; `effigy dev` prompts once per session"
+                            .to_owned(),
+                    );
+                } else {
+                    warnings.push(
+                        "local-dev unlock is not configured; the next `effigy dev` requires one passphrase unlock"
+                            .to_owned(),
+                    );
+                }
+            }
         }
-    } else {
-        warnings.push(
-            "local-dev unlock is not configured; the next `effigy dev` requires one passphrase unlock"
-                .to_owned(),
-        );
+        Err(error) => blockers.push(format!(
+            "failed to inspect local-dev unlock key permissions {}: {error}",
+            local_dev_key_path.display()
+        )),
     }
 
     // What the local-dev key can read is the fact a dev session needs, and the
