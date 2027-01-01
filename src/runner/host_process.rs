@@ -117,6 +117,8 @@ const START_PROGRESS_INTERVAL_ENV: &str = "EFFIGY_TEST_HOST_PROCESS_PROGRESS_INT
 struct HostProcessRuntimeSpec {
     schema: String,
     project_path: String,
+    #[serde(default)]
+    original_paths: Vec<PathBuf>,
     runtime_generation: String,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
@@ -3977,6 +3979,7 @@ while True:
             ansi_front: false,
             schema: HOST_PROCESS_SPEC_SCHEMA.to_owned(),
             project_path: "/checkout".to_owned(),
+            original_paths: Vec::new(),
             runtime_generation: "runtime".to_owned(),
             cwd: PathBuf::from("/checkout"),
             env: env
@@ -5198,6 +5201,35 @@ os.chmod(gateway_root, 0o755)
         );
     }
 
+    #[test]
+    fn host_process_listener_unknown_checkout_path_in_argv_starts() {
+        let _ambient = crate::contract_test_support::clean_fixture_environment();
+        let fixture = fixture();
+        let checkout = fixture.checkout.canonicalize().expect("checkout");
+        let _env = crate::contract_test_support::EnvGuard::set_many(&[(
+            "UNDECLARED_PROJECT_PATH",
+            Some(checkout.to_string_lossy().into_owned()),
+        )]);
+        let script = checkout.join("listener.py");
+        fs::write(&script, LISTENER_CHILD).expect("listener script");
+        let (_gateway_home, mut policy) = listener_policy_running(
+            &checkout,
+            "unknown-path.host.test",
+            "unknown-path",
+            LISTENER_CHILD,
+            30,
+        );
+        policy.host_processes[0].run = format!("exec python3 {}", script.display());
+        let _cleanup = StopHostProcesses(&checkout, &policy);
+        let report =
+            super::kernel_run::start_host_processes_for_container(&checkout, &policy, None)
+                .expect("listener starts");
+        assert!(report.failures.is_empty(), "{report:?}");
+        assert_eq!(report.ready.len(), 1, "{report:?}");
+        let stopped = super::kernel_run::stop_host_processes_for_container(&checkout, &policy);
+        assert!(stopped.complete(), "{stopped:?}");
+    }
+
     /// A synthetic checkout below an exported absolute `OXIDE_SCRATCH_ROOT`
     /// starts its managed host listener even when its command argv carries
     /// checkout paths, while unrelated unknown credentials stay redacted.
@@ -5445,7 +5477,10 @@ os.chmod(gateway_root, 0o755)
             .expect("canonical ambient path root");
         let checkout = scratch_root.join("ambient/checkout");
         init_synthetic_checkout(&checkout);
-        let path_value = scratch_root.to_string_lossy().into_owned();
+        let path_value = scratch_root
+            .join("unrelated")
+            .to_string_lossy()
+            .into_owned();
         let _env =
             crate::contract_test_support::EnvGuard::set_many(&[("S", Some(path_value.clone()))]);
 

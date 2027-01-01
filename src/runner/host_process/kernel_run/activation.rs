@@ -678,6 +678,10 @@ impl host::HostActivation for KernelActivation<'_> {
             output: None,
             schema: host::HOST_PROCESS_SPEC_SCHEMA.to_owned(),
             project_path: self.project_path.to_owned(),
+            original_paths: vec![
+                self.repo_root.to_path_buf(),
+                self.repo_root.join(&process.cwd),
+            ],
             runtime_generation: generation.clone(),
             cwd: host::resolve_host_process_cwd(self.checkout_root, process)?,
             env,

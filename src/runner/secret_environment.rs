@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
 use effigy_kernel::custody::{EnvValue, SecretValue};
 use std::os::unix::ffi::OsStrExt as _;
@@ -31,6 +32,7 @@ pub(super) fn classify_with_provenance(
     environment: BTreeMap<OsString, EnvValue>,
     literals: &BTreeMap<String, String>,
     schema: &BTreeMap<String, bool>,
+    roots: &[PathBuf],
 ) -> std::io::Result<Classified> {
     let known = environment
         .iter()
@@ -60,6 +62,7 @@ pub(super) fn classify_with_provenance(
         let plain = schema_entry.map(|secret| !secret).unwrap_or_else(|| {
             literals.contains_key(name)
                 || nonsecret_transport(name)
+                || ambient_root_path(&value, roots)
                 || !ambient_credential_candidate(value.as_bytes())
         });
         let rule = if value.is_empty() {
@@ -125,12 +128,26 @@ fn ambient_credential_candidate(value: &[u8]) -> bool {
     value.len() >= 8 && !(!digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
 }
 
+/// Only whole absolute paths at or above a supplied root are metadata. Reject
+/// parent traversal rather than interpreting it without filesystem context.
+fn ambient_root_path(value: &std::ffi::OsStr, roots: &[PathBuf]) -> bool {
+    let path = Path::new(value);
+    path.is_absolute()
+        && !path.components().any(|part| part == Component::ParentDir)
+        && roots.iter().any(|root| {
+            root.is_absolute()
+                && !root.components().any(|part| part == Component::ParentDir)
+                && root.starts_with(path)
+        })
+}
+
 /// Transport/session facts with established non-secret meaning. Other inherited
 /// values use the ambient credential rule unless declared by schema or literal.
 fn nonsecret_transport(name: &str) -> bool {
     matches!(
         name,
-        "OXIDE_PLATFORM"
+        "T3CODE_PROJECT_ROOT"
+            | "OXIDE_PLATFORM"
             // Oxide scratch_io.rs consumes this key as a host path like TMPDIR.
             | "OXIDE_SCRATCH_ROOT"
             | "EFFIGY_MANAGED_HOST_LISTENER_BIND"
@@ -386,7 +403,7 @@ mod tests {
         literals: &BTreeMap<String, String>,
         schema: &BTreeMap<String, bool>,
     ) -> std::io::Result<BTreeMap<OsString, EnvValue>> {
-        classify_with_provenance(environment, literals, schema).map(|(values, _)| values)
+        classify_with_provenance(environment, literals, schema, &[]).map(|(values, _)| values)
     }
 
     /// The spawn argv shape: `/bin/sh -c <run>`.
@@ -406,7 +423,7 @@ mod tests {
             let values = BTreeMap::from([(OsString::from(key), plain(secret))]);
             let schema = BTreeMap::from([(key.to_owned(), true)]);
             let (classified, provenance) =
-                classify_with_provenance(values, &BTreeMap::new(), &schema).unwrap();
+                classify_with_provenance(values, &BTreeMap::new(), &schema, &[]).unwrap();
             let refusal = argv_refusal(&classified, &provenance, &shell_argv("exec sleep 1"))
                 .unwrap_or_else(|| panic!("a shell-argument-only {key} must be named"));
             assert!(
@@ -424,7 +441,7 @@ mod tests {
         let values = BTreeMap::from([(OsString::from("DB_PASSWORD"), plain(canary))]);
         let schema = BTreeMap::from([("DB_PASSWORD".to_owned(), true)]);
         let (classified, provenance) =
-            classify_with_provenance(values, &BTreeMap::new(), &schema).unwrap();
+            classify_with_provenance(values, &BTreeMap::new(), &schema, &[]).unwrap();
         let run = format!("exec tool # {canary}");
         let refusal =
             argv_refusal(&classified, &provenance, &shell_argv(&run)).expect("a declared secret");
@@ -445,7 +462,7 @@ mod tests {
         // and the refusal says which rule classified it.
         let values = BTreeMap::from([(OsString::from("S"), plain(path))]);
         let (classified, provenance) =
-            classify_with_provenance(values, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+            classify_with_provenance(values, &BTreeMap::new(), &BTreeMap::new(), &[]).unwrap();
         assert_eq!(provenance[OsStr::new("S")], Provenance::AmbientCandidate);
         let refusal = argv_refusal(&classified, &provenance, &shell_argv(&run))
             .expect("an ambient candidate");
@@ -462,7 +479,7 @@ mod tests {
         let values = BTreeMap::from([(OsString::from("S"), plain(path))]);
         let schema = BTreeMap::from([("S".to_owned(), false)]);
         let (classified, provenance) =
-            classify_with_provenance(values, &BTreeMap::new(), &schema).unwrap();
+            classify_with_provenance(values, &BTreeMap::new(), &schema, &[]).unwrap();
         assert_eq!(provenance[OsStr::new("S")], Provenance::Plain);
         assert!(argv_refusal(&classified, &provenance, &shell_argv(&run)).is_none());
     }
@@ -478,7 +495,8 @@ mod tests {
             ),
         ]);
         let schema = BTreeMap::from([("KNOWN_SECRET".to_owned(), true)]);
-        let (_, provenance) = classify_with_provenance(values, &BTreeMap::new(), &schema).unwrap();
+        let (_, provenance) =
+            classify_with_provenance(values, &BTreeMap::new(), &schema, &[]).unwrap();
         assert_eq!(
             provenance[OsStr::new("ALIAS_ROOT")],
             Provenance::SecretAlias
@@ -487,5 +505,81 @@ mod tests {
             provenance[OsStr::new("KNOWN_SECRET")],
             Provenance::DeclaredSecret
         );
+    }
+    #[test]
+    fn ambient_checkout_paths_and_secret_precedence() {
+        let roots = [
+            PathBuf::from("/work/app"),
+            PathBuf::from("/work/app/service"),
+            PathBuf::from("/alias/app"),
+        ];
+        for (value, allowed) in [
+            ("/work/app", true),
+            ("/work/app/", true),
+            ("/work", true),
+            ("/work/", true),
+            ("/work/app/service", true),
+            ("/work/app/service/", true),
+            ("/alias/app", true),
+            ("/work/app-secret", false),
+            ("/work/app/private", false),
+            ("key=/work/app", false),
+            ("https://host/work/app", false),
+            ("/work/app:/other", false),
+            ("/work/app/../secret", false),
+        ] {
+            let values = BTreeMap::from([(OsString::from("UNKNOWN"), plain(value))]);
+            let (values, provenance) =
+                classify_with_provenance(values, &BTreeMap::new(), &BTreeMap::new(), &roots)
+                    .unwrap();
+            assert_eq!(
+                argv_refusal(
+                    &values,
+                    &provenance,
+                    &shell_argv(&format!("exec tool # {value}"))
+                )
+                .is_none(),
+                allowed,
+                "{value}"
+            );
+        }
+        for (name, value, schema, expected) in [
+            (
+                "UNKNOWN",
+                "/work/app",
+                BTreeMap::from([("UNKNOWN".to_owned(), true)]),
+                Provenance::DeclaredSecret,
+            ),
+            (
+                "T3CODE_PROJECT_ROOT",
+                "/other/checkout",
+                BTreeMap::new(),
+                Provenance::Plain,
+            ),
+            (
+                "T3_ACP_MCP_AUTHORIZATION",
+                "opaque-credential",
+                BTreeMap::new(),
+                Provenance::AmbientCandidate,
+            ),
+        ] {
+            let values = BTreeMap::from([(OsString::from(name), plain(value))]);
+            let (values, provenance) =
+                classify_with_provenance(values, &BTreeMap::new(), &schema, &roots).unwrap();
+            assert_eq!(provenance[OsStr::new(name)], expected);
+            assert_eq!(
+                argv_refusal(&values, &provenance, &shell_argv(value)).is_none(),
+                expected == Provenance::Plain
+            );
+        }
+        let values = BTreeMap::from([
+            (OsString::from("UNKNOWN"), plain("/work/app")),
+            (OsString::from("SECRET"), plain("app")),
+        ]);
+        let schema = BTreeMap::from([("SECRET".to_owned(), true)]);
+        let (values, provenance) =
+            classify_with_provenance(values, &BTreeMap::new(), &schema, &roots).unwrap();
+        assert_eq!(provenance[OsStr::new("UNKNOWN")], Provenance::SecretAlias);
+        assert!(argv_refusal(&values, &provenance, &shell_argv("/work/app")).is_some());
     }
 }

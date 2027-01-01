@@ -1752,9 +1752,13 @@ no launcher namespace or growing switch-name exception is needed. Exact
 established transport and host-path keys in `nonsecret_transport` (including
 `TMPDIR` and `OXIDE_SCRATCH_ROOT`) classify as non-secret metadata unless
 overridden by explicit schema sensitivity, supplied as `EnvValue::Secret`, or
-carrying a known secret alias. There is no generic path-value exemption;
-unrelated unknown ambient values still follow the eight-byte classification rule
-and kernel argv guard.
+carrying a known secret alias. `T3CODE_PROJECT_ROOT` is one such key. An
+undeclared ambient value is also plain if it is a whole absolute path equal to
+or a component-wise parent of the checkout root or child working directory,
+including their supplied original and canonical forms. Trailing slashes are
+ignored; parent traversal is not accepted. Other paths and strings containing
+paths still follow the eight-byte rule and kernel argv guard. Schema sensitivity,
+injected secrets and known secret aliases take precedence over this exception.
 
 Canonical shared-lock reads intentionally return `WouldBlock` during writer
 commit. TUI followers retry on their next poll without blocking all panes;
