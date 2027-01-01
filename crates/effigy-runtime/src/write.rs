@@ -59,10 +59,11 @@ impl BargeLeaseReturn {
 use report::{
     annotate_left_running_shared_services, annotate_removed_gateway_routes,
     render_container_down_global_report, render_container_report, DownCloseout,
-    StoppedContainerEnvironment,
+    StoppedContainerEnvironment, TeardownInventory,
 };
+pub use report::{GatewayLiveWithdrawalStatus, GatewayWithdrawalReport};
 
-pub fn run_container_down<F, T>(
+pub fn run_container_down<F, G, T>(
     repo_root: &Path,
     name: Option<&str>,
     no_vm_cache_drop: bool,
@@ -71,7 +72,8 @@ pub fn run_container_down<F, T>(
     transition: T,
 ) -> Result<String, EffigyRuntimeError>
 where
-    F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
+    F: Fn(&EffectiveContainerPolicy) -> Result<G, EffigyRuntimeError>,
+    G: Into<GatewayWithdrawalReport>,
     T: Fn(
         &Path,
         &EffectiveContainerPolicy,
@@ -90,9 +92,9 @@ where
     // A declared host process still needs the ordinary whole-environment stop.
     if policy.host_processes.is_empty() {
         if let Some(reason) = effigy_containers::environment::nothing_to_stop(repo_root, &policy) {
-            let gateway = Cell::new(Ok(Vec::new()));
+            let gateway = Cell::new(Ok(GatewayWithdrawalReport::none_present(Vec::new())));
             let barge_lease = transition(repo_root, &policy, &|_| {
-                gateway.set(deregister_gateway_routes(&policy));
+                gateway.set(deregister_gateway_routes(&policy).map(Into::into));
                 Ok(())
             })?;
             let mut report = down_noop_report(&policy, &reason);
@@ -113,7 +115,8 @@ where
     // up (effigy#313, effigy#974). A runtime that narrates nothing this parser
     // recognises leaves the transition's own `stopping the backend` sub-step,
     // which still names the teardown it awaits with its elapsed wait.
-    let gateway = Cell::new(Ok(Vec::new()));
+    let gateway = Cell::new(Ok(GatewayWithdrawalReport::none_present(Vec::new())));
+    let inventory = Cell::new(TeardownInventory::VerifiedEmpty);
     let barge_lease = transition(repo_root, &policy, &|progress| {
         if prepared {
             let started = std::time::Instant::now();
@@ -122,39 +125,45 @@ where
                 progress.update(|_| ProgressFrame::new(event.label(&project)));
             })?;
             // A teardown the runtime reports as done is only done when its
-            // containers are gone. Survivors warn on the operation, never a
-            // second step and never a failed stop: the backend exit is the
-            // authority, and the transition already published stopped.
-            // (Review on effigy#974: dropping the old inventory read made a
-            // `compose down` that left a container behind read as clean.)
-            // An inventory that cannot be read warns too: it confirms
-            // nothing, so it never reads as empty (second review).
-            let inventory = ContainerPhase::measure("teardown_inventory", &project, || {
+            // containers are verified gone. Record survivors or inventory
+            // read errors explicitly so `down` never claims `completed` with
+            // exit 0 when containers remain or could not be listed.
+            let raw_inventory = ContainerPhase::measure("teardown_inventory", &project, || {
                 effigy_containers::exec::list_compose_containers_for_policy_including_stopped(
                     repo_root, &policy,
                 )
-            })
-            .ok()
-            .map(|rows| {
-                rows.into_iter()
-                    .filter(|row| !row.oneoff)
-                    .map(|row| row.container_name)
-                    .collect::<Vec<_>>()
             });
+            let observed = match raw_inventory {
+                Ok(rows) => {
+                    let survivors: Vec<String> = rows
+                        .into_iter()
+                        .filter(|row| !row.oneoff)
+                        .map(|row| row.container_name)
+                        .collect();
+                    if survivors.is_empty() {
+                        TeardownInventory::VerifiedEmpty
+                    } else {
+                        TeardownInventory::Surviving(survivors)
+                    }
+                }
+                Err(error) => TeardownInventory::Unverified(error.to_string()),
+            };
             if let Some(note) =
-                teardown_inventory_note(&policy.project_name, inventory, started.elapsed())
+                teardown_inventory_note(&policy.project_name, &observed, started.elapsed())
             {
                 eprintln!("{note}");
             }
+            inventory.set(observed);
             if !no_vm_cache_drop {
                 effigy_containers::exec::release_colima_virtiofs_references_after_teardown(
                     repo_root, &policy,
                 );
             }
         }
-        gateway.set(deregister_gateway_routes(&policy));
+        gateway.set(deregister_gateway_routes(&policy).map(Into::into));
         Ok(())
     })?;
+    let inventory = inventory.into_inner();
     let _manager_report = lifecycle_operation_report(
         repo_root,
         &policy,
@@ -172,22 +181,29 @@ where
     )?;
     let mut report = down_report(&policy, runtime_running);
     report.json["backend_stop"] = serde_json::json!(if prepared {
-        "completed"
+        match &inventory {
+            TeardownInventory::VerifiedEmpty => "completed",
+            TeardownInventory::Surviving(_) => "incomplete",
+            TeardownInventory::Unverified(_) => "inventory_unverified",
+        }
     } else if runtime_running {
         "not_dispatched"
     } else {
         "already_down"
     });
     annotate_left_running_shared_services(&mut report, &policy);
-    DownCloseout::new(gateway.into_inner(), barge_lease).finish(report, output_json)
+    DownCloseout::new(gateway.into_inner(), barge_lease)
+        .with_inventory(inventory)
+        .finish(report, output_json)
 }
 
-pub fn run_container_down_all<F>(
+pub fn run_container_down_all<F, G>(
     output_json: bool,
     deregister_gateway_routes: F,
 ) -> Result<String, EffigyRuntimeError>
 where
-    F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
+    F: Fn(&EffectiveContainerPolicy) -> Result<G, EffigyRuntimeError>,
+    G: Into<GatewayWithdrawalReport>,
 {
     run_container_down_all_with_hook(
         false,
@@ -200,14 +216,15 @@ where
     )
 }
 
-pub fn run_container_down_all_with_hook<F, T>(
+pub fn run_container_down_all_with_hook<F, G, T>(
     no_vm_cache_drop: bool,
     output_json: bool,
     deregister_gateway_routes: F,
     transition: T,
 ) -> Result<String, EffigyRuntimeError>
 where
-    F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
+    F: Fn(&EffectiveContainerPolicy) -> Result<G, EffigyRuntimeError>,
+    G: Into<GatewayWithdrawalReport>,
     T: Fn(
         &Path,
         &EffectiveContainerPolicy,
@@ -224,7 +241,7 @@ where
     )
 }
 
-pub fn run_container_down_under_path_with_hook<F, T>(
+pub fn run_container_down_under_path_with_hook<F, G, T>(
     scope_root: &Path,
     name: Option<&str>,
     no_vm_cache_drop: bool,
@@ -233,7 +250,8 @@ pub fn run_container_down_under_path_with_hook<F, T>(
     transition: T,
 ) -> Result<String, EffigyRuntimeError>
 where
-    F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
+    F: Fn(&EffectiveContainerPolicy) -> Result<G, EffigyRuntimeError>,
+    G: Into<GatewayWithdrawalReport>,
     T: Fn(
         &Path,
         &EffectiveContainerPolicy,
@@ -254,7 +272,7 @@ where
 /// Stops every discovered environment in turn, each through the caller's
 /// transition, which owns the environment's gate, holder check and any
 /// host-side teardown before the backend effect.
-fn run_container_down_environments<F, T>(
+fn run_container_down_environments<F, G, T>(
     environments: Vec<crate::read::DiscoveredRunningEnvironment>,
     no_vm_cache_drop: bool,
     output_json: bool,
@@ -262,7 +280,8 @@ fn run_container_down_environments<F, T>(
     transition: T,
 ) -> Result<String, EffigyRuntimeError>
 where
-    F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
+    F: Fn(&EffectiveContainerPolicy) -> Result<G, EffigyRuntimeError>,
+    G: Into<GatewayWithdrawalReport>,
     T: Fn(
         &Path,
         &EffectiveContainerPolicy,
@@ -277,7 +296,7 @@ where
         let runtime_running = runtime_backend_is_running(&policy, repo_root)
             .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
         let prepared = runtime_running && prepare_shutdown(repo_root, &policy)?;
-        let gateway = Cell::new(Ok(Vec::new()));
+        let gateway = Cell::new(Ok(GatewayWithdrawalReport::none_present(Vec::new())));
         let barge_lease = transition(repo_root, &policy, &|_| {
             if prepared {
                 run_shutdown_compose(repo_root, &policy)?;
@@ -287,7 +306,7 @@ where
                     );
                 }
             }
-            gateway.set(deregister_gateway_routes(&policy));
+            gateway.set(deregister_gateway_routes(&policy).map(Into::into));
             Ok(())
         })?;
         let _manager_report = lifecycle_operation_report(
@@ -327,7 +346,7 @@ where
 /// environment through the backend effect and drops only this
 /// environment's render references (never a sibling's, D3-07).
 #[allow(clippy::too_many_arguments)]
-pub fn run_container_reset<FDeregister, FRemoveVolumes, T>(
+pub fn run_container_reset<FDeregister, G, FRemoveVolumes, T>(
     repo_root: &Path,
     name: Option<&str>,
     _keep_data: bool,
@@ -339,7 +358,8 @@ pub fn run_container_reset<FDeregister, FRemoveVolumes, T>(
     transition: T,
 ) -> Result<String, EffigyRuntimeError>
 where
-    FDeregister: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
+    FDeregister: Fn(&EffectiveContainerPolicy) -> Result<G, EffigyRuntimeError>,
+    G: Into<GatewayWithdrawalReport>,
     FRemoveVolumes: Fn(
         &Path,
         &EffectiveContainerPolicy,
@@ -412,7 +432,7 @@ where
                 }
                 volume_cleanup?;
             }
-            removed_gateway_domains.set(deregister_gateway_routes(&policy)?);
+            removed_gateway_domains.set(deregister_gateway_routes(&policy)?.into().domains);
             Ok(())
         })?;
         remove_generated_service_images(repo_root, &image_policy)?;
@@ -456,14 +476,18 @@ fn shutdown_sub_step(project: &str, line: &str) -> Option<String> {
 /// without a terminal or a runtime.
 fn teardown_inventory_note(
     project: &str,
-    inventory: Option<Vec<String>>,
+    inventory: &TeardownInventory,
     elapsed: std::time::Duration,
 ) -> Option<String> {
-    let Some(remaining) = inventory else {
-        return Some(format!(
-            "[warn] the stop teardown ran but its containers could not be listed ({}); confirm the stack is down with `effigy container status`.",
-            effigy_ui::human::human_duration(elapsed),
-        ));
+    let remaining = match inventory {
+        TeardownInventory::VerifiedEmpty => return None,
+        TeardownInventory::Unverified(_) => {
+            return Some(format!(
+                "[warn] the stop teardown ran but its containers could not be listed ({}); confirm the stack is down with `effigy container status`.",
+                effigy_ui::human::human_duration(elapsed),
+            ));
+        }
+        TeardownInventory::Surviving(remaining) => remaining,
     };
     if remaining.is_empty() {
         return None;
@@ -489,7 +513,7 @@ fn teardown_inventory_note(
 
 #[cfg(test)]
 mod tests {
-    use super::{shutdown_sub_step, teardown_inventory_note};
+    use super::{shutdown_sub_step, teardown_inventory_note, TeardownInventory};
     use effigy_ui::steps::{ProgressFrame, ProgressSource};
 
     /// The runtime's stopping/removing lines move the transition's sub-step;
@@ -538,7 +562,7 @@ mod tests {
     fn an_empty_post_teardown_inventory_is_no_note() {
         assert!(teardown_inventory_note(
             "demo-web-dev",
-            Some(Vec::new()),
+            &TeardownInventory::VerifiedEmpty,
             std::time::Duration::from_secs(3)
         )
         .is_none());
@@ -548,8 +572,12 @@ mod tests {
     /// the stop never reports cleanly on an unchecked claim.
     #[test]
     fn an_unreadable_post_teardown_inventory_warns() {
-        let note = teardown_inventory_note("demo-web-dev", None, std::time::Duration::from_secs(4))
-            .expect("an unreadable inventory warns");
+        let note = teardown_inventory_note(
+            "demo-web-dev",
+            &TeardownInventory::Unverified("list failed".to_owned()),
+            std::time::Duration::from_secs(4),
+        )
+        .expect("an unreadable inventory warns");
         assert!(
             note.contains(
                 "[warn] the stop teardown ran but its containers could not be listed (4s)"
@@ -559,16 +587,12 @@ mod tests {
         assert!(note.contains("`effigy container status`"), "{note}");
     }
 
-    /// Survivors warn on the operation without failing the stop: the note
-    /// names every surviving service, the teardown's elapsed time and the
-    /// commands that inspect it, so a `compose down` that left a container
-    /// behind never reads as clean. The stop itself stays a success: the
-    /// backend exit is the authority.
+    /// Survivors warn on the operation and name every surviving service.
     #[test]
     fn surviving_containers_warn_with_their_services() {
         let note = teardown_inventory_note(
             "demo-web-dev",
-            Some(vec![
+            &TeardownInventory::Surviving(vec![
                 "demo-web-dev-web-1".to_owned(),
                 "demo-web-dev-db-1".to_owned(),
             ]),
@@ -588,7 +612,7 @@ mod tests {
 
         let single = teardown_inventory_note(
             "demo-web-dev",
-            Some(vec!["demo-web-dev-web-1".to_owned()]),
+            &TeardownInventory::Surviving(vec!["demo-web-dev-web-1".to_owned()]),
             std::time::Duration::from_secs(11),
         )
         .expect("a single survivor warns");
@@ -605,7 +629,9 @@ mod tests {
         use std::path::PathBuf;
         use std::sync::{Mutex, OnceLock};
 
-        use super::super::{run_container_down, run_container_reset, BargeLeaseReturn};
+        use super::super::{
+            run_container_down, run_container_reset, BargeLeaseReturn, EffigyRuntimeError,
+        };
         use effigy_ui::steps::ProgressSource;
 
         fn env_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -649,12 +675,16 @@ catalog = \"redis\"
                 let state = temp.path().join("state");
                 std::fs::create_dir_all(&state).expect("mkdir state");
                 let calls = temp.path().join("colima-calls.log");
+                let down_ran = temp.path().join("down-ran");
+                let post_down_mode = temp.path().join("post-down-mode");
                 let bin_dir = temp.path().join("bin");
                 std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
                 let colima = bin_dir.join("colima");
                 let script = format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  list) printf '%s\\n' '{{\"name\":\"effigy\",\"status\":\"Running\",\"runtime\":\"containerd\"}}' ;;\n  status) printf '%s\\n' 'colima is running (fake)' ;;\n  nerdctl)\n    case \"$*\" in\n      *'ps --all'*) printf '%s\\n' 'fake-container-id' ;;\n    esac\n    ;;\n  *) exit 0 ;;\nesac\n",
-                    calls.display()
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\ncase \"$1\" in\n  list) printf '%s\\n' '{{\"name\":\"effigy\",\"status\":\"Running\",\"runtime\":\"containerd\"}}' ;;\n  status) printf '%s\\n' 'colima is running (fake)' ;;\n  nerdctl)\n    case \"$*\" in\n      *' down'*)\n        touch '{down_ran}'\n        exit 0\n        ;;\n      *'ps --all'*)\n        if [ -f '{down_ran}' ]; then\n          mode=$(cat '{post_down_mode}' 2>/dev/null || echo clean)\n          case \"$mode\" in\n            survivor)\n              printf 'repo-dev-cache-1\\tUp 1s\\t\\trepo-dev\\t\\tcache\\tFalse\\n'\n              ;;\n            error)\n              printf 'nerdctl ps failed\\n' >&2\n              exit 1\n              ;;\n            *) ;;\n          esac\n        else\n          printf '%s\\n' 'fake-container-id'\n        fi\n        ;;\n    esac\n    ;;\n  *) exit 0 ;;\nesac\n",
+                    calls = calls.display(),
+                    down_ran = down_ran.display(),
+                    post_down_mode = post_down_mode.display(),
                 );
                 std::fs::write(&colima, script).expect("write fake colima");
                 std::fs::set_permissions(&colima, std::fs::Permissions::from_mode(0o755))
@@ -774,6 +804,50 @@ catalog = \"redis\"
                     expected_drops,
                     "no_vm_cache_drop={no_vm_cache_drop}: unexpected drop_caches calls in {calls:?}"
                 );
+            }
+        }
+
+        #[test]
+        fn container_down_fails_honestly_on_surviving_containers_and_inventory_error() {
+            for (mode, expected_backend_stop, expected_field) in [
+                ("survivor", "incomplete", "surviving_containers"),
+                ("error", "inventory_unverified", "inventory_error"),
+            ] {
+                let env = FakeColimaRepo::install();
+                std::fs::write(env._temp.path().join("post-down-mode"), mode)
+                    .expect("write post-down mode");
+                let policy = effigy_containers::load_container_policy(&env.root, Some("web"))
+                    .expect("load policy");
+                effigy_containers::policy::render::prepare(&policy).expect("prepare");
+
+                let error = run_container_down(
+                    &env.root,
+                    Some("web"),
+                    true,
+                    true,
+                    |_| Ok(Vec::<String>::new()),
+                    |_, _, effect| {
+                        effect(&ProgressSource::waiting_for("the test backend to stop"))?;
+                        Ok(BargeLeaseReturn::Unmanaged)
+                    },
+                )
+                .expect_err("down must fail when post-teardown inventory is not cleanly empty");
+
+                let EffigyRuntimeError::PartialContainerDown { report, errors, .. } = error else {
+                    panic!("expected PartialContainerDown for mode={mode}, got {error}");
+                };
+                assert_eq!(report.json["ok"], false, "mode={mode}");
+                assert_eq!(
+                    report.json["backend_stop"], expected_backend_stop,
+                    "mode={mode}: {}",
+                    report.json
+                );
+                assert!(
+                    !report.json[expected_field].is_null(),
+                    "mode={mode}: expected `{expected_field}` in {}",
+                    report.json
+                );
+                assert!(!errors.is_empty(), "mode={mode}: expected closeout error");
             }
         }
 

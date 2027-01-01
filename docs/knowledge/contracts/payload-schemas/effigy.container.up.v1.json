@@ -31,10 +31,12 @@
       "type": "object",
       "oneOf": [
         {
-          "required": ["status", "lease_id", "profile", "project", "fresh", "borrowed", "held", "ended"],
+          "required": ["status", "lease_id", "revision", "owner", "profile", "project", "fresh", "borrowed", "held", "ended"],
           "properties": {
             "status": {"const": "leased"},
             "lease_id": {"type": "string", "minLength": 1},
+            "revision": {"type": "integer", "minimum": 0},
+            "owner": {"type": "object"},
             "profile": {"type": "string"},
             "project": {"type": "string"},
             "fresh": {"type": "boolean"},

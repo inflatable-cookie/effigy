@@ -535,6 +535,12 @@ pub enum ContainerSubcommand {
         /// `--no-vm-cache-drop`: skip the post-teardown Colima guest
         /// `drop_caches` call.
         no_vm_cache_drop: bool,
+        /// `--expect-lease-id <ID>`: refuse teardown unless the stack's Barge
+        /// lease currently has this ID and belongs to this checkout.
+        expect_lease_id: Option<String>,
+        /// `--expect-lease-revision <N>`: also require the Barge lease
+        /// revision to equal `N` (requires `--expect-lease-id`).
+        expect_lease_revision: Option<u64>,
     },
     Status {
         name: Option<String>,

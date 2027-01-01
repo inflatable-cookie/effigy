@@ -29,8 +29,8 @@ pub(crate) use barge_gateway::RouteEntry;
 use barge_gateway::{elect, Client, Config, Election, Owner, Paths, Route, Status};
 
 use self::desired::{
-    checkout_is_gone, dead_claim, edit_desired_routes, load_desired_routes, lookup_route,
-    withdraw_desired_routes, AliasBind, DesiredRoute, TARGET_PROBE_TIMEOUT,
+    checkout_is_gone, dead_claim, edit_desired_routes, lookup_route, withdraw_desired_routes,
+    AliasBind, DesiredRoute, TARGET_PROBE_TIMEOUT,
 };
 use self::paths::{
     active_paths, selected_private_root, validate_control_socket, PRIVATE_STATE_ROOT_ENV,
@@ -663,6 +663,25 @@ pub(crate) fn withdraw_routes_sync(
     withdraw_routes_sync_retaining(paths, home, project, matches, |_| None)
 }
 
+/// Live gateway daemon withdrawal status for a checkout's route teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveWithdrawalStatus {
+    Withdrawn,
+    NonePresent,
+    DaemonUnreachable,
+    OwnerConflict,
+}
+
+/// Verified outcome of withdrawing desired and live gateway routes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RouteWithdrawalOutcome {
+    pub(crate) removed_desired: Vec<DesiredRoute>,
+    pub(crate) withdrawn_live: Vec<String>,
+    pub(crate) live_status: LiveWithdrawalStatus,
+    pub(crate) conflicts: Vec<String>,
+    pub(crate) daemon_error: Option<String>,
+}
+
 /// Relinquish ownership under the withdrawal gate. Updating a route's
 /// membership alone leaves its live endpoint in place.
 pub(crate) fn withdraw_routes_sync_retaining(
@@ -672,40 +691,154 @@ pub(crate) fn withdraw_routes_sync_retaining(
     matches: impl Fn(&DesiredRoute) -> bool,
     retain: impl Fn(&DesiredRoute) -> Option<DesiredRoute>,
 ) -> Result<Vec<DesiredRoute>, GatewayClientError> {
-    if !load_desired_routes(home)?
-        .iter()
-        .any(|route| route.project == project && matches(route))
-    {
-        return Ok(Vec::new());
-    }
+    let outcome =
+        withdraw_routes_verified_sync_retaining(paths, home, project, &[], matches, retain)?;
+    Ok(outcome.removed_desired)
+}
+
+/// Relinquish ownership under the withdrawal gate and verify live daemon route
+/// removal for both removed desired routes and any `declared_domains` not
+/// retained by another environment in this checkout.
+pub(crate) fn withdraw_routes_verified_sync_retaining(
+    paths: &Paths,
+    home: &Path,
+    project: &str,
+    declared_domains: &[String],
+    matches: impl Fn(&DesiredRoute) -> bool,
+    retain: impl Fn(&DesiredRoute) -> Option<DesiredRoute>,
+) -> Result<RouteWithdrawalOutcome, GatewayClientError> {
     let runtime = runtime()?;
     withdraw_desired_routes(home, |record| {
+        let all_routes = record.routes()?;
         let mut retained = Vec::new();
         let mut removed = Vec::new();
-        for route in record
-            .routes()?
-            .into_iter()
-            .filter(|route| route.project == project && matches(route))
-        {
-            if let Some(route) = retain(&route) {
-                retained.push(route);
-            } else {
-                removed.push(route);
-            }
-        }
-        if !removed.is_empty() {
-            if let Some(mut client) = runtime.block_on(connect_optional(paths))? {
-                for route in &removed {
-                    runtime.block_on(unregister(&mut client, route))?;
+        let mut still_desired_for_project = std::collections::BTreeSet::new();
+
+        for route in all_routes {
+            if route.project == project && matches(&route) {
+                if let Some(updated) = retain(&route) {
+                    still_desired_for_project.insert(normalized_name(&updated.domain));
+                    retained.push(updated);
+                } else {
+                    removed.push(route);
                 }
+            } else if route.project == project {
+                still_desired_for_project.insert(normalized_name(&route.domain));
             }
         }
-        let domains = removed
+
+        let mut target_domains = std::collections::BTreeSet::new();
+        for route in &removed {
+            target_domains.insert(normalized_name(&route.domain));
+        }
+        for domain in declared_domains {
+            let normalized = normalized_name(domain);
+            if !still_desired_for_project.contains(&normalized) {
+                target_domains.insert(normalized);
+            }
+        }
+
+        let removed_domains = removed
             .iter()
             .map(|route| route.domain.clone())
             .collect::<Vec<_>>();
-        record.apply(&retained, &domains)?;
-        Ok(removed)
+
+        if target_domains.is_empty() {
+            if !retained.is_empty() || !removed_domains.is_empty() {
+                record.apply(&retained, &removed_domains)?;
+            }
+            return Ok(RouteWithdrawalOutcome {
+                removed_desired: removed,
+                withdrawn_live: Vec::new(),
+                live_status: LiveWithdrawalStatus::NonePresent,
+                conflicts: Vec::new(),
+                daemon_error: None,
+            });
+        }
+
+        let owner = Owner::new(EFFIGY_TOOL, project);
+        let outcome = match runtime.block_on(Client::connect(&paths.control)) {
+            Ok(mut client) => {
+                let live_entries = runtime.block_on(client.list()).map_err(|error| {
+                    GatewayClientError::new("list the machine gateway routes", error)
+                })?;
+                let mut withdrawn_live = Vec::new();
+                let mut conflicts = Vec::new();
+
+                for domain in &target_domains {
+                    let Some(entry) = live_entries
+                        .iter()
+                        .find(|entry| normalized_name(&entry.route.name) == *domain)
+                    else {
+                        continue;
+                    };
+                    if entry.route.owner.tool != EFFIGY_TOOL || entry.route.owner.token != project {
+                        conflicts.push(format!(
+                            "`{domain}` is owned by `{}:{}`",
+                            entry.route.owner.tool, entry.route.owner.token
+                        ));
+                        continue;
+                    }
+                    match runtime.block_on(client.unregister(&entry.route.name, &owner)) {
+                        Ok(true) => withdrawn_live.push(entry.route.name.clone()),
+                        Ok(false) => {}
+                        Err(barge_gateway::Error::Conflict { name, reason }) => {
+                            conflicts.push(format!("`{name}`: {reason}"));
+                        }
+                        Err(error) => {
+                            return Err(GatewayClientError::new(
+                                "withdraw a machine gateway route",
+                                format!("`{domain}`: {error}"),
+                            ));
+                        }
+                    }
+                }
+
+                let live_status = if !conflicts.is_empty() {
+                    LiveWithdrawalStatus::OwnerConflict
+                } else if !withdrawn_live.is_empty() {
+                    LiveWithdrawalStatus::Withdrawn
+                } else {
+                    LiveWithdrawalStatus::NonePresent
+                };
+
+                RouteWithdrawalOutcome {
+                    removed_desired: removed,
+                    withdrawn_live,
+                    live_status,
+                    conflicts,
+                    daemon_error: None,
+                }
+            }
+            Err(error) if gateway_absent(&error) => {
+                let daemon_error = if paths.control.exists() {
+                    Some(format!(
+                        "gateway control socket `{}` is unreachable: {error}",
+                        paths.control.display()
+                    ))
+                } else {
+                    None
+                };
+                RouteWithdrawalOutcome {
+                    removed_desired: removed,
+                    withdrawn_live: Vec::new(),
+                    live_status: LiveWithdrawalStatus::DaemonUnreachable,
+                    conflicts: Vec::new(),
+                    daemon_error,
+                }
+            }
+            Err(error) => {
+                return Err(GatewayClientError::new(
+                    "connect to the machine gateway",
+                    error,
+                ));
+            }
+        };
+
+        if !retained.is_empty() || !removed_domains.is_empty() {
+            record.apply(&retained, &removed_domains)?;
+        }
+        Ok(outcome)
     })
 }
 

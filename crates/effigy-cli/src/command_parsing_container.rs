@@ -122,6 +122,8 @@ where
     let mut profile: Option<String> = None;
     let mut volumes = false;
     let mut no_vm_cache_drop = false;
+    let mut expect_lease_id: Option<String> = None;
+    let mut expect_lease_revision: Option<u64> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -145,8 +147,43 @@ where
             }
             "--volumes" => volumes = true,
             "--no-vm-cache-drop" => no_vm_cache_drop = true,
+            "--expect-lease-id" => {
+                expect_lease_id = Some(next_required_value(
+                    &mut args,
+                    CliParseError::MissingFlagValue {
+                        flag: "--expect-lease-id".to_owned(),
+                    },
+                )?)
+            }
+            "--expect-lease-revision" => {
+                let raw = next_required_value(
+                    &mut args,
+                    CliParseError::MissingFlagValue {
+                        flag: "--expect-lease-revision".to_owned(),
+                    },
+                )?;
+                let parsed = raw.trim().parse::<u64>().map_err(|_| {
+                    CliParseError::InvalidArguments(format!(
+                        "`--expect-lease-revision` expects a non-negative integer, got `{raw}`"
+                    ))
+                })?;
+                expect_lease_revision = Some(parsed);
+            }
             other => shared_flag_arm!(other, &mut args, common, HelpTopic::Container),
         }
+    }
+
+    let expect_lease_id = non_blank_down_flag("--expect-lease-id", expect_lease_id)?;
+    if expect_lease_revision.is_some() && expect_lease_id.is_none() {
+        return Err(CliParseError::InvalidArguments(
+            "`effigy container down --expect-lease-revision` requires `--expect-lease-id <ID>`"
+                .to_owned(),
+        ));
+    }
+    if global && expect_lease_id.is_some() {
+        return Err(CliParseError::InvalidArguments(
+            "`effigy container down --global` does not accept `--expect-lease-id`; lease fencing applies to one stack".to_owned(),
+        ));
     }
 
     if global && name.is_some() {
@@ -163,6 +200,11 @@ where
     let project = non_blank_down_flag("--project", project)?;
     let profile = non_blank_down_flag("--profile", profile)?;
     if project.is_some() || profile.is_some() || volumes {
+        if expect_lease_id.is_some() {
+            return Err(CliParseError::InvalidArguments(
+                "`effigy container down --project <PROJECT> --profile <PROFILE>` does not accept `--expect-lease-id`; lease fencing requires a checkout".to_owned(),
+            ));
+        }
         validate_down_project_selection(DownProjectSelection {
             name: name.as_deref(),
             system: system.as_deref(),
@@ -181,6 +223,8 @@ where
                 profile,
                 volumes,
                 no_vm_cache_drop,
+                expect_lease_id: None,
+                expect_lease_revision: None,
             },
             repo_override: common.repo_override,
             output_json: common.output_json,
@@ -196,6 +240,8 @@ where
             profile: None,
             volumes: false,
             no_vm_cache_drop,
+            expect_lease_id,
+            expect_lease_revision,
         },
         repo_override: common.repo_override,
         output_json: common.output_json,
@@ -1548,6 +1594,8 @@ mod down_project_tests {
                 profile: Some("work".to_owned()),
                 volumes: true,
                 no_vm_cache_drop: false,
+                expect_lease_id: None,
+                expect_lease_revision: None,
             }
         );
     }
@@ -1803,8 +1851,105 @@ mod no_vm_cache_drop_tests {
                 profile: Some("work".to_owned()),
                 volumes: false,
                 no_vm_cache_drop: true,
+                expect_lease_id: None,
+                expect_lease_revision: None,
             }
         );
+    }
+
+    #[test]
+    fn container_down_parses_and_validates_lease_fence_flags() {
+        let Command::Container(container) = parse(&[
+            "container",
+            "web",
+            "down",
+            "--expect-lease-id",
+            "lease-0001",
+            "--expect-lease-revision",
+            "3",
+        ]) else {
+            panic!("expected container command");
+        };
+        assert_eq!(
+            container.subcommand,
+            ContainerSubcommand::Down {
+                name: Some("web".to_owned()),
+                system: None,
+                global: false,
+                project: None,
+                profile: None,
+                volumes: false,
+                no_vm_cache_drop: false,
+                expect_lease_id: Some("lease-0001".to_owned()),
+                expect_lease_revision: Some(3),
+            }
+        );
+
+        let Command::Container(id_only) =
+            parse(&["container", "down", "--expect-lease-id", "lease-0002"])
+        else {
+            panic!("expected container command");
+        };
+        assert!(matches!(
+            id_only.subcommand,
+            ContainerSubcommand::Down {
+                expect_lease_id: Some(ref id),
+                expect_lease_revision: None,
+                ..
+            } if id == "lease-0002"
+        ));
+
+        for (argv, expected_fragment) in [
+            (
+                &["container", "down", "--expect-lease-revision", "2"][..],
+                "--expect-lease-id",
+            ),
+            (
+                &[
+                    "container",
+                    "down",
+                    "--expect-lease-id",
+                    "lease-1",
+                    "--expect-lease-revision",
+                    "abc",
+                ],
+                "non-negative integer",
+            ),
+            (
+                &["container", "down", "--expect-lease-id", "   "],
+                "non-empty",
+            ),
+            (
+                &[
+                    "container",
+                    "down",
+                    "--global",
+                    "--expect-lease-id",
+                    "lease-1",
+                ],
+                "--global",
+            ),
+            (
+                &[
+                    "container",
+                    "down",
+                    "--project",
+                    "acme",
+                    "--profile",
+                    "work",
+                    "--expect-lease-id",
+                    "lease-1",
+                ],
+                "--project",
+            ),
+        ] {
+            let err = parse_command(argv.iter().copied().map(str::to_owned))
+                .expect_err("expected parse rejection");
+            assert!(
+                err.to_string().contains(expected_fragment),
+                "for {argv:?}, expected `{expected_fragment}` in `{err}`"
+            );
+        }
     }
 
     #[test]

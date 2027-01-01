@@ -216,6 +216,8 @@ fn host_callbacks() -> HostCallbacks {
                     profile: None,
                     volumes: false,
                     no_vm_cache_drop: false,
+                    expect_lease_id: None,
+                    expect_lease_revision: None,
                 },
             )
             .map_err(|error| nested_error::nested_message(&error))

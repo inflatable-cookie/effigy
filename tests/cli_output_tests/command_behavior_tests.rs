@@ -3456,8 +3456,8 @@ case "$*" in
         esac
         ;;
       down)
-        if [ -n "${EFFIGY_TEST_DOWN_REMOVES_SERVICE:-}" ]; then
-          rm -f "${EFFIGY_TEST_SERVICE_STATE_FILE:-/nonexistent}"
+        if [ -n "${EFFIGY_TEST_SERVICE_STATE_FILE:-}" ]; then
+          rm -f "$EFFIGY_TEST_SERVICE_STATE_FILE"
         fi
         if [ -n "${EFFIGY_TEST_DOWN_DELAY_SECS:-}" ]; then
           sleep "$EFFIGY_TEST_DOWN_DELAY_SECS"

@@ -46,6 +46,9 @@ pub(in crate::runner) struct EnvironmentEffect {
     /// The run that holds the environment: its settle's own stop is exempt.
     #[serde(default)]
     pub(in crate::runner) run: Option<String>,
+    /// Skip the post-teardown Colima guest `drop_caches` call when releasing.
+    #[serde(default)]
+    pub(in crate::runner) no_vm_cache_drop: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +151,8 @@ fn release_environment(env: &EnvironmentEffect) -> Result<(), UnknownReason> {
                 &env.repo,
                 selector.as_deref(),
                 run,
+                env.no_vm_cache_drop,
+                false,
             ),
             _ => Err(crate::runner::error::RunnerError::task_invocation(
                 "the environment effect names no holding run",
@@ -626,6 +631,7 @@ mod tests {
             token: "tok-1".to_owned(),
             borrowed: borrowed_environment,
             run: Some(run.id().to_string()),
+            no_vm_cache_drop: false,
         };
         let env_ticket = run
             .intend(EffectSpec {

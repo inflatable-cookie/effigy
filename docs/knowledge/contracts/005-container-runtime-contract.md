@@ -257,36 +257,57 @@ Container lifecycle JSON carries these custody observations in additive fields.
 Each `barge_lease` object uses a `status` discriminator.
 
 - Detached `up` reports `leased` with the `lease_id` used to render the
-  stack, its `profile` and `project`, and the `fresh`, `borrowed` and
-  `held` flags. `fresh` confirms a new reservation. `borrowed` identifies a
-  guard already held in this process. `held` confirms this process has the
-  guard, and `ended` reports Barge's view. An `unmanaged` activation reports the
-  profile and project. Unverifiable lease evidence reports `unreadable`
-  with an `error`. A Barge read failure that prevents activation includes
-  the same evidence in `error.details`.
+  stack, its `revision` and `owner`, its `profile` and `project`, and the
+  `fresh`, `borrowed` and `held` flags. `fresh` confirms a new Barge lease
+  reservation (not empty persistent storage; default `down` preserves
+  persistent volumes, while disposable storage uses `reset` or `retire`).
+  `borrowed` identifies a guard already held in this process. `held` confirms
+  this process has the guard, and `ended` reports Barge's view. An `unmanaged`
+  activation reports the profile and project. Unverifiable lease evidence
+  reports `unreadable` with an `error`. A Barge read failure that prevents
+  activation includes the same evidence in `error.details`.
 - Detached `up` also reports the selected `environment.backend` including
   its profile or context. `environment.record` reports `state`, `retention`,
   `generation`, `desired` (the render digest), and `holders` (run IDs and
   liveness). A null record or null holder list supplies no custody proof.
 - `status` reads Barge without opening a writable account, returning
-  `leased` with `lease_id`, `ended` and `held`, `none` for a managed profile
-  with no reservation, `unmanaged` for a stack outside Barge lease management,
-  or `unreadable` with an `error`.
-- `down` preserves volumes (`volume_disposition: "preserved"`) and reports
-  `backend_stop` as `completed` when the backend acknowledged teardown,
-  `already_down` when the runtime was stopped, `nothing_to_stop` when the
-  scope was proven empty, or `not_dispatched` when the stop could not prepare
-  a render. `gateway_routes_removed: true` confirms successful withdrawal of
-  this environment's desired routes and their live aliases. Shared aliases
-  keep any remaining owners. Failure sets that field to false and carries
-  `gateway_withdrawal_error`.
+  `leased` with `lease_id`, `revision`, `owner`, `ended` and `held`, `none`
+  for a managed profile with no reservation, `unmanaged` for a stack outside
+  Barge lease management, or `unreadable` with an `error`.
+- `down` preserves volumes (`volume_disposition: "preserved"`) and verifies
+  post-teardown container inventory whenever `compose down` ran. It reports
+  `backend_stop` as `completed` only when post-teardown inventory confirmed
+  zero surviving non-oneoff containers, `incomplete` (with
+  `surviving_containers`) when non-oneoff containers still exist,
+  `inventory_unverified` (with `inventory_error`) when inventory listing
+  failed, `already_down` when the runtime was stopped, `nothing_to_stop` when
+  the scope was proven empty, or `not_dispatched` when the stop did not
+  prepare a render or was refused before stopping containers.
+  `gateway_routes_removed: true` confirms successful withdrawal of this
+  environment's desired routes and verified live daemon withdrawal, with
+  `gateway_live_withdrawal.status` distinguishing `withdrawn`, `none_present`,
+  `daemon_unreachable`, and `owner_conflict`. Even when desired routes are
+  absent, `down` still checks the live daemon for declared container domains
+  not retained by another environment in the checkout. Owner conflicts or
+  unreachable configured gateway sockets set `gateway_routes_removed: false`
+  and carry `gateway_withdrawal_error`. Projects that declare no gateway
+  routes or run without a gateway daemon continue cleanly.
+- `down` accepts optional `--expect-lease-id <ID>` and
+  `--expect-lease-revision <N>` (`--expect-lease-revision` requires
+  `--expect-lease-id`). When supplied, `down` verifies before stopping
+  containers that the observed Barge lease matches `(id, revision, owner)` for
+  the current checkout; any mismatch, absence, unmanaged profile, or read error
+  refuses without stopping containers or returning another owner's lease,
+  exiting nonzero with `backend_stop: "not_dispatched"` and `lease_fence`
+  details in `error.details`. When verified, that exact `(id, revision, owner)`
+  fence is carried into `container_return_if` on return.
 - `down` returns only the Barge reservation observed before teardown, using
-  its revision to fence renewals. `barge_lease` reports `returned` with the
-  `lease_id`, `none`, `unmanaged`, or `error` with the cause and any known
-  `lease_id`. Gateway and reservation failures give a nonzero exit and
-  preserve the `effigy.container.down.v1` report with `ok: false` in
-  `error.details`. The backend stop and volume evidence still describe the
-  work that completed.
+  its revision and owner to fence renewals. `barge_lease` reports `returned`
+  with the `lease_id`, `none`, `unmanaged`, or `error` with the cause and any
+  known `lease_id`. Post-teardown inventory, gateway, lease-fence, and
+  reservation failures give a nonzero exit and preserve the
+  `effigy.container.down.v1` report with `ok: false` in `error.details`. The
+  backend stop and volume evidence still describe the work that completed.
 
 `runtime_running` reports the backend (the Colima profile or Docker daemon), not
 the stack. The `primary_service_exec_ready` probe, and its "runtime state may be
@@ -1007,7 +1028,9 @@ session-exit teardown and teardown after an interrupted or failed activation.
 When `--no-vm-cache-drop` is set, container stop, gateway route removal, lease
 release, and volume handling proceed normally while the guest `drop_caches` call
 (and its `virtiofs_release` timing phase) is skipped so other workloads on the
-shared Colima VM keep their page cache warm. `down --project --profile` does not
+shared Colima VM keep their page cache warm. Managed-run settle release
+(`release_managed_environment`) propagates `no_vm_cache_drop` through the same
+`down` path rather than hardcoding a cache drop. `down --project --profile` does not
 run the guest cache drop in any mode. When omitted, the default cache drop stays
 unchanged. The cache command starts from `/` on both the host and guest so
 Colima's working-directory forwarding does not reopen the checkout. The guest

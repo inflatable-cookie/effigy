@@ -1235,3 +1235,141 @@ fn a_running_host_is_never_taken_over_by_the_client() {
         assert!(paths.state.exists());
     });
 }
+
+#[test]
+fn verified_withdrawal_removes_live_routes_when_desired_routes_are_absent_and_surfaces_conflicts_and_unreachable_daemon(
+) {
+    let home = Fixture::short_home("ef-gw-verify-").expect("fixture home");
+    let workspace = home.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+    let checkout = workspace.display().to_string();
+    let gateway = gateway_state("ef-gw-verify-gw-");
+    let paths = private_paths(gateway.path());
+
+    // 1. Live daemon running, desired routes empty, live route owned by this checkout -> Withdrawn.
+    let host = block_on(async { RunningHost::spawn(gateway.path()).ready().await });
+    block_on(async {
+        let mut client = host.connect().await;
+        let own_route = barge_gateway::Route::new(
+            "orphan-live.test",
+            "127.0.0.1:18081",
+            Owner::new(super::EFFIGY_TOOL, &checkout),
+        );
+        client
+            .register(own_route)
+            .await
+            .expect("seed live route without desired row");
+    });
+
+    let outcome = super::withdraw_routes_verified_sync_retaining(
+        &paths,
+        home.path(),
+        &checkout,
+        &["orphan-live.test".to_owned()],
+        |_| true,
+        |_| None,
+    )
+    .expect("verified withdrawal succeeds");
+    assert_eq!(outcome.live_status, super::LiveWithdrawalStatus::Withdrawn);
+    assert_eq!(outcome.withdrawn_live, vec!["orphan-live.test".to_owned()]);
+    assert!(outcome.conflicts.is_empty());
+    assert!(outcome.daemon_error.is_none());
+
+    // 2. Second withdrawal sees no live route -> NonePresent.
+    let second = super::withdraw_routes_verified_sync_retaining(
+        &paths,
+        home.path(),
+        &checkout,
+        &["orphan-live.test".to_owned()],
+        |_| true,
+        |_| None,
+    )
+    .expect("second withdrawal succeeds");
+    assert_eq!(second.live_status, super::LiveWithdrawalStatus::NonePresent);
+    assert!(second.withdrawn_live.is_empty());
+    assert!(second.conflicts.is_empty());
+
+    // 3. Live route owned by another checkout -> OwnerConflict (not silently Ok).
+    block_on(async {
+        let mut client = host.connect().await;
+        let foreign_route = barge_gateway::Route::new(
+            "orphan-live.test",
+            "127.0.0.1:18082",
+            Owner::new(super::EFFIGY_TOOL, "/other/checkout"),
+        );
+        client
+            .register(foreign_route)
+            .await
+            .expect("seed foreign live route");
+    });
+    let conflict = super::withdraw_routes_verified_sync_retaining(
+        &paths,
+        home.path(),
+        &checkout,
+        &["orphan-live.test".to_owned()],
+        |_| true,
+        |_| None,
+    )
+    .expect("withdrawal reports conflict outcome");
+    assert_eq!(
+        conflict.live_status,
+        super::LiveWithdrawalStatus::OwnerConflict
+    );
+    assert_eq!(conflict.conflicts.len(), 1);
+    assert!(
+        conflict.conflicts[0].contains("/other/checkout"),
+        "{:?}",
+        conflict.conflicts
+    );
+
+    // 4. Stop host and leave a stale control socket -> DaemonUnreachable with daemon_error.
+    drop(host);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !paths.control.exists() {
+            let listener =
+                std::os::unix::net::UnixListener::bind(&paths.control).expect("stale socket");
+            std::fs::set_permissions(&paths.control, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod stale socket");
+            drop(listener);
+        }
+        let stale = super::withdraw_routes_verified_sync_retaining(
+            &paths,
+            home.path(),
+            &checkout,
+            &["orphan-live.test".to_owned()],
+            |_| true,
+            |_| None,
+        )
+        .expect("stale socket reports DaemonUnreachable");
+        assert_eq!(
+            stale.live_status,
+            super::LiveWithdrawalStatus::DaemonUnreachable
+        );
+        assert!(
+            stale.daemon_error.is_some(),
+            "existing unreachable socket must carry daemon_error"
+        );
+        let _ = std::fs::remove_file(&paths.control);
+    }
+
+    // 5. No gateway socket at all -> DaemonUnreachable without daemon_error (clean for unconfigured hosts).
+    let absent = super::withdraw_routes_verified_sync_retaining(
+        &paths,
+        home.path(),
+        &checkout,
+        &["orphan-live.test".to_owned()],
+        |_| true,
+        |_| None,
+    )
+    .expect("absent socket reports DaemonUnreachable cleanly");
+    assert_eq!(
+        absent.live_status,
+        super::LiveWithdrawalStatus::DaemonUnreachable
+    );
+    assert!(
+        absent.daemon_error.is_none(),
+        "absent socket on unconfigured host must not error"
+    );
+}

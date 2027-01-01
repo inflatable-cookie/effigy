@@ -185,7 +185,7 @@ impl LeaseFixture {
 
     fn down(&self) {
         with_cwd(&self.repo, || {
-            run_container_down_command(Some(self.repo.clone()), None, false, false, false)
+            run_container_down_command(Some(self.repo.clone()), None, false, false, None, false)
         })
         .expect("container down");
     }
@@ -965,4 +965,168 @@ fn publish_app_port(dir: &Path) -> usize {
         edited += 1;
     }
     edited
+}
+
+#[test]
+fn up_and_status_emit_revision_and_owner_and_down_fences_on_expected_lease() {
+    let fixture = LeaseFixture::managed("");
+    let up = json_report(
+        fixture
+            .cli(&["container", "dev", "up", "--detach", "--json"])
+            .expect("up"),
+    );
+    validate_payload(&up, UP_SCHEMA);
+    let lease = fixture.only_lease();
+    assert_eq!(up["barge_lease"]["lease_id"], lease.id);
+    assert_eq!(up["barge_lease"]["revision"], lease.revision);
+    assert_eq!(
+        up["barge_lease"]["owner"],
+        serde_json::to_value(&lease.owner).unwrap()
+    );
+
+    let status = json_report(
+        fixture
+            .cli(&["container", "dev", "status", "--json"])
+            .unwrap(),
+    );
+    validate_payload(&status, STATUS_SCHEMA);
+    assert_eq!(status["barge_lease"]["revision"], lease.revision);
+    assert_eq!(
+        status["barge_lease"]["owner"],
+        serde_json::to_value(&lease.owner).unwrap()
+    );
+
+    // Wrong lease ID refuses without stopping containers or returning the lease.
+    let wrong_id = fixture
+        .cli(&[
+            "container",
+            "dev",
+            "down",
+            "--expect-lease-id",
+            "lease-wrong",
+            "--json",
+        ])
+        .expect_err("mismatched lease id must refuse");
+    assert_ne!(wrong_id.process_exit_code(), 0);
+    let wrong_id_json = wrong_id.json_error_value().expect("structured refusal");
+    validate_payload(&wrong_id_json, DOWN_SCHEMA);
+    assert_eq!(wrong_id_json["ok"], false);
+    assert_eq!(wrong_id_json["backend_stop"], "not_dispatched");
+    assert_eq!(
+        wrong_id_json["lease_fence"]["mismatch"],
+        "lease_id_mismatch"
+    );
+    assert!(
+        fixture.state.join("running").exists(),
+        "containers must stay running when lease fence refuses"
+    );
+    assert_eq!(fixture.only_lease().id, lease.id);
+
+    // Wrong revision refuses without stopping containers or returning the lease.
+    let wrong_rev = (lease.revision + 1).to_string();
+    let wrong_rev_err = fixture
+        .cli(&[
+            "container",
+            "dev",
+            "down",
+            "--expect-lease-id",
+            &lease.id,
+            "--expect-lease-revision",
+            &wrong_rev,
+            "--json",
+        ])
+        .expect_err("mismatched revision must refuse");
+    assert_ne!(wrong_rev_err.process_exit_code(), 0);
+    let wrong_rev_json = wrong_rev_err
+        .json_error_value()
+        .expect("structured refusal");
+    validate_payload(&wrong_rev_json, DOWN_SCHEMA);
+    assert_eq!(wrong_rev_json["backend_stop"], "not_dispatched");
+    assert_eq!(
+        wrong_rev_json["lease_fence"]["mismatch"],
+        "revision_mismatch"
+    );
+    assert!(fixture.state.join("running").exists());
+    assert_eq!(fixture.only_lease().id, lease.id);
+
+    // Exact match succeeds and returns the lease cleanly.
+    let expected_rev = lease.revision.to_string();
+    let down = json_report(
+        fixture
+            .cli(&[
+                "container",
+                "dev",
+                "down",
+                "--expect-lease-id",
+                &lease.id,
+                "--expect-lease-revision",
+                &expected_rev,
+                "--json",
+            ])
+            .expect("matching fence succeeds"),
+    );
+    validate_payload(&down, DOWN_SCHEMA);
+    assert_eq!(down["ok"], true);
+    assert_eq!(down["backend_stop"], "completed");
+    assert_eq!(down["barge_lease"]["status"], "returned");
+    assert_eq!(down["barge_lease"]["lease_id"], lease.id);
+    assert!(!fixture.state.join("running").exists());
+    assert!(fixture.leases().is_empty());
+
+    // Absent lease refuses when `--expect-lease-id` is supplied.
+    let absent_err = fixture
+        .cli(&[
+            "container",
+            "dev",
+            "down",
+            "--expect-lease-id",
+            &lease.id,
+            "--json",
+        ])
+        .expect_err("absent lease must refuse");
+    let absent_json = absent_err.json_error_value().expect("structured refusal");
+    validate_payload(&absent_json, DOWN_SCHEMA);
+    assert_eq!(absent_json["lease_fence"]["mismatch"], "absent");
+}
+
+#[test]
+fn release_managed_environment_propagates_no_vm_cache_drop() {
+    for no_vm_cache_drop in [false, true] {
+        let fixture = LeaseFixture::managed("");
+        let env = EnvGuard::set_many(&[
+            ("EFFIGY_COMPOSE_BACKEND", Some("colima".to_owned())),
+            (
+                "EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK",
+                Some("1".to_owned()),
+            ),
+        ]);
+        write_executable(
+            &fixture.bin.join("colima"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\n' \"$*\" >> '{state}/colima.log'\ncase \"$1\" in\n list) printf '%s\n' '{{\"name\":\"effigy\",\"status\":\"Running\",\"runtime\":\"containerd\"}}' ;;\n status) printf '%s\n' 'colima is running (fake)' ;;\n nerdctl) exec '{bin}/docker' \"$@\" ;;\nesac\n",
+                state = fixture.state.display(),
+                bin = fixture.bin.display(),
+            ),
+        );
+        fixture.up(false, Retention::Persistent).expect("up");
+        let run_id = effigy_kernel::id::RunId::new(1, [0; 10]).expect("run id");
+        with_cwd(&fixture.repo, || {
+            crate::runner::container_command::release_managed_environment(
+                &fixture.repo,
+                Some("dev"),
+                run_id,
+                no_vm_cache_drop,
+                false,
+            )
+        })
+        .expect("managed release succeeds");
+
+        let calls = fs::read_to_string(fixture.state.join("colima.log")).unwrap();
+        assert_eq!(
+            calls.matches("drop_caches").count(),
+            usize::from(!no_vm_cache_drop),
+            "no_vm_cache_drop={no_vm_cache_drop}: {calls}"
+        );
+        drop(env);
+    }
 }

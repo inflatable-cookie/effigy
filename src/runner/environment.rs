@@ -665,7 +665,7 @@ fn stop_exempting(
     exempt: Option<RunId>,
     effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
 ) -> Result<(), RunnerError> {
-    let lease = stop_with_lease_return(repo_root, policy, op, exempt, effect)?;
+    let lease = stop_with_lease_return(repo_root, policy, op, exempt, None, effect)?;
     match lease.error() {
         Some(error) => Err(RunnerError::task_invocation(format!(
             "backend stopped but its Barge reservation was not returned: {error}"
@@ -679,11 +679,34 @@ fn stop_with_lease_return(
     policy: &EffectiveContainerPolicy,
     op: Operation,
     exempt: Option<RunId>,
+    expect_lease: Option<&barge_lifecycle::ExpectedLease>,
     effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
 ) -> Result<effigy_runtime::write::BargeLeaseReturn, RunnerError> {
-    let env = env_ref(policy)?;
+    stop_with_lease_return_fenced(repo_root, policy, op, exempt, expect_lease, effect).map_err(
+        |failure| match failure {
+            StopWithLeaseError::Runner(error) => error,
+            StopWithLeaseError::LeaseFence(refusal) => RunnerError::task_invocation(refusal.reason),
+        },
+    )
+}
+
+enum StopWithLeaseError {
+    Runner(RunnerError),
+    LeaseFence(barge_lifecycle::LeaseFenceRefusal),
+}
+
+fn stop_with_lease_return_fenced(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    op: Operation,
+    exempt: Option<RunId>,
+    expect_lease: Option<&barge_lifecycle::ExpectedLease>,
+    effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
+) -> Result<effigy_runtime::write::BargeLeaseReturn, StopWithLeaseError> {
+    let env = env_ref(policy).map_err(StopWithLeaseError::Runner)?;
     let mut lease = effigy_runtime::write::BargeLeaseReturn::Unmanaged;
-    stop_env(
+    let mut fence_refusal: Option<barge_lifecycle::LeaseFenceRefusal> = None;
+    let stop_result = stop_env(
         &policy.repo_root,
         &env,
         &backend(repo_root, policy),
@@ -697,20 +720,37 @@ fn stop_with_lease_return(
                 } else {
                     Ok(barge_lifecycle::LeaseObservation::Unmanaged)
                 };
+            let verified_fence = if let Some(expected) = expect_lease {
+                match barge_lifecycle::verify_expected_lease(policy, &observed, expected) {
+                    Ok(fence) => Some(fence),
+                    Err(refusal) => {
+                        let reason = refusal.reason.clone();
+                        fence_refusal = Some(refusal);
+                        return Err(RunnerError::task_invocation(reason));
+                    }
+                }
+            } else {
+                None
+            };
             effect(progress)?;
             crate::runner::container_command::secret_env::cleanup_container_secret_runtime(
                 &policy.repo_root,
                 &policy.name,
             )?;
-            lease = barge_lifecycle::return_observed_lease(
+            lease = barge_lifecycle::return_observed_lease_fenced(
                 &policy.profile,
                 &policy.project_name,
                 observed,
+                verified_fence.as_ref(),
             );
             Ok(())
         },
-    )?;
-    Ok(lease)
+    );
+    match (stop_result, fence_refusal) {
+        (Ok(()), _) => Ok(lease),
+        (Err(_), Some(refusal)) => Err(StopWithLeaseError::LeaseFence(refusal)),
+        (Err(error), None) => Err(StopWithLeaseError::Runner(error)),
+    }
 }
 
 /// A stop of a same-checkout peer known only by name and project, such as a
@@ -834,12 +874,60 @@ pub(in crate::runner) fn down_hook(
     &EffectiveContainerPolicy,
     effigy_runtime::write::ShutdownEffect<'_>,
 ) -> Result<effigy_runtime::write::BargeLeaseReturn, effigy_runtime::EffigyRuntimeError> {
+    down_hook_with_fence(op, exempt, None, false)
+}
+
+/// Stop with an optional pre-teardown Barge lease fence (`--expect-lease-id` /
+/// `--expect-lease-revision`). A fence mismatch refuses before stopping
+/// containers or returning another owner's lease and returns structured JSON
+/// details when `output_json` is set.
+pub(in crate::runner) fn down_hook_with_fence(
+    op: Operation,
+    exempt: Option<RunId>,
+    expect_lease: Option<barge_lifecycle::ExpectedLease>,
+    output_json: bool,
+) -> impl Fn(
+    &Path,
+    &EffectiveContainerPolicy,
+    effigy_runtime::write::ShutdownEffect<'_>,
+) -> Result<effigy_runtime::write::BargeLeaseReturn, effigy_runtime::EffigyRuntimeError> {
     move |repo_root, policy, effect| {
-        stop_with_lease_return(repo_root, policy, op, exempt, |progress| {
-            stop_container_integrations(repo_root, policy);
-            effect(progress).map_err(RunnerError::from)
+        stop_with_lease_return_fenced(
+            repo_root,
+            policy,
+            op,
+            exempt,
+            expect_lease.as_ref(),
+            |progress| {
+                stop_container_integrations(repo_root, policy);
+                effect(progress).map_err(RunnerError::from)
+            },
+        )
+        .map_err(|failure| match failure {
+            StopWithLeaseError::Runner(error) => runtime_error(error),
+            StopWithLeaseError::LeaseFence(refusal) => {
+                let mut report = effigy_containers::down_report(policy, false);
+                report.success_text = format!(
+                    "[error] refused container down for `{}`: {}",
+                    policy.name, refusal.reason
+                );
+                report.json["ok"] = serde_json::json!(false);
+                report.json["backend_stop"] = serde_json::json!("not_dispatched");
+                report.json["volume_disposition"] = serde_json::json!("preserved");
+                report.json["gateway_routes_removed"] = serde_json::json!(false);
+                report.json["barge_lease"] =
+                    serde_json::json!(effigy_runtime::write::BargeLeaseReturn::Error {
+                        lease_id: refusal.observed_lease_id.clone(),
+                        error: refusal.reason.clone(),
+                    });
+                report.json["lease_fence"] = refusal.details.clone();
+                effigy_runtime::EffigyRuntimeError::PartialContainerDown {
+                    report: Box::new(report),
+                    errors: vec![refusal.reason],
+                    output_json,
+                }
+            }
         })
-        .map_err(runtime_error)
     }
 }
 

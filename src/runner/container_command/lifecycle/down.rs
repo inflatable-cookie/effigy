@@ -204,6 +204,7 @@ pub(in crate::runner) fn run_container_down_command(
     name: Option<&str>,
     global: bool,
     no_vm_cache_drop: bool,
+    expect_lease: Option<barge_lifecycle::ExpectedLease>,
     output_json: bool,
 ) -> Result<String, RunnerError> {
     if global {
@@ -222,9 +223,13 @@ pub(in crate::runner) fn run_container_down_command(
     }
 
     match resolve_repo_root_or_invocation_cwd_scope(repo_override)? {
-        ContainerRepoScope::RepoRoot(repo_root) => {
-            run_container_down_adapter(&repo_root, name, no_vm_cache_drop, output_json)
-        }
+        ContainerRepoScope::RepoRoot(repo_root) => run_container_down_adapter(
+            &repo_root,
+            name,
+            no_vm_cache_drop,
+            expect_lease,
+            output_json,
+        ),
         ContainerRepoScope::InvocationCwd(cwd) => {
             let rendered = run_container_down_under_path_with_hook(
                 &cwd,
@@ -232,7 +237,7 @@ pub(in crate::runner) fn run_container_down_command(
                 no_vm_cache_drop,
                 output_json,
                 deregister_runtime_gateway_routes,
-                environment::down_hook(Operation::Down, None),
+                environment::down_hook_with_fence(Operation::Down, None, expect_lease, output_json),
             )?;
             Ok(annotate_host_process_status(
                 &cwd,
@@ -271,6 +276,7 @@ pub(super) fn run_container_down_adapter(
     repo_root: &Path,
     name: Option<&str>,
     no_vm_cache_drop: bool,
+    expect_lease: Option<barge_lifecycle::ExpectedLease>,
     output_json: bool,
 ) -> Result<String, RunnerError> {
     load_container_policy(repo_root, name)?;
@@ -280,7 +286,7 @@ pub(super) fn run_container_down_adapter(
         no_vm_cache_drop,
         output_json,
         deregister_runtime_gateway_routes,
-        environment::down_hook(Operation::Down, None),
+        environment::down_hook_with_fence(Operation::Down, None, expect_lease, output_json),
     )
     .map_err(RunnerError::from)?;
     Ok(annotate_host_process_status(
@@ -298,13 +304,15 @@ pub(in crate::runner) fn release_managed_environment(
     repo_root: &Path,
     name: Option<&str>,
     run: effigy_kernel::id::RunId,
+    no_vm_cache_drop: bool,
+    output_json: bool,
 ) -> Result<String, RunnerError> {
     load_container_policy(repo_root, name)?;
     run_container_down(
         repo_root,
         name,
-        false,
-        false,
+        no_vm_cache_drop,
+        output_json,
         deregister_runtime_gateway_routes,
         environment::down_hook(Operation::Down, Some(run)),
     )
