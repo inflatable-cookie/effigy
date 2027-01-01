@@ -1,1 +1,0 @@
-Added `--no-vm-cache-drop` to `effigy container down` (including `<NAME> down` and `down --global`) and `effigy container reset` so callers on a shared Colima VM can skip the post-teardown guest `drop_caches` call without affecting container stop, gateway route removal, lease release, or volume handling. Default teardown behavior when the flag is omitted is unchanged.

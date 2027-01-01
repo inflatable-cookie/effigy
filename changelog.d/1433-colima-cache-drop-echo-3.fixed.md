@@ -1,1 +1,0 @@
-After a Colima stack teardown, the guest now drops its page cache along with dentries and inodes. The aim is to let the host release checkout descriptors that the guest had kept pinned under rendered object generations. Effigy pins the Barge release that runs this cache drop.

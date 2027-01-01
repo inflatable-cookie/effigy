@@ -1,1 +1,0 @@
-Container lifecycle JSON reports Barge reservation custody, the environment record, gateway withdrawal and volume preservation. Teardown exits nonzero with a partial report if gateway withdrawal or reservation return fails, and attached `container up --no-vm-cache-drop` can stop without clearing the shared Colima VM page cache.
