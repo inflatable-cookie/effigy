@@ -22,7 +22,7 @@ use crate::runner::gateway_client::{
     },
     foreign_route, list_routes_sync, normalized_name,
     paths::{active_home, active_paths},
-    withdraw_routes_sync_retaining,
+    withdraw_routes_sync_retaining, withdraw_routes_verified_sync_retaining, LiveWithdrawalStatus,
 };
 use crate::runner::gateway_command::gateway_up_for_managed_task;
 use effigy_containers::exec::{
@@ -1414,8 +1414,88 @@ pub(in crate::runner) fn resolve_gateway_tcp_alias_routes_for_container(
 pub(in crate::runner) fn deregister_gateway_routes_for_container(
     policy: &EffectiveContainerPolicy,
 ) -> Result<Vec<String>, RunnerError> {
+    let report = deregister_gateway_routes_for_container_verified(policy)?;
+    Ok(report.domains)
+}
+
+/// Withdraw the environment's container routes and return the full live
+/// verification report for `down` closeout.
+pub(in crate::runner) fn deregister_gateway_routes_for_container_verified(
+    policy: &EffectiveContainerPolicy,
+) -> Result<effigy_runtime::write::GatewayWithdrawalReport, RunnerError> {
     ContainerPhase::measure("gateway_withdraw", &policy.project_name, || {
-        withdraw_container_routes(&active_home(None)?, &policy.repo_root, &policy.name)
+        withdraw_container_routes_verified(&active_home(None)?, policy)
+    })
+}
+
+fn declared_container_route_domains(policy: &EffectiveContainerPolicy) -> Vec<String> {
+    let mut domains = Vec::new();
+    let mut push = |domain: String| {
+        if !domains.iter().any(|existing: &String| existing == &domain) {
+            domains.push(domain);
+        }
+    };
+    for route in &policy.dns_routes {
+        push(route.domain.clone());
+    }
+    if let Some(base_domain) = project_base_domain(policy) {
+        for alias in &policy.service_aliases {
+            push(format!("{}.{}", alias.domain_label, base_domain));
+        }
+        for shared in &policy.shared_services {
+            push(format!("{}.{}", shared.domain_label, base_domain));
+        }
+    }
+    domains
+}
+
+fn withdraw_container_routes_verified(
+    home: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<effigy_runtime::write::GatewayWithdrawalReport, RunnerError> {
+    let checkout = policy.repo_root.to_string_lossy();
+    let environment = &policy.name;
+    let declared_domains = declared_container_route_domains(policy);
+    let outcome = withdraw_routes_verified_sync_retaining(
+        &active_paths(None)?,
+        home,
+        &checkout,
+        &declared_domains,
+        |route| ownership::owns(route, &checkout, environment),
+        |route| ownership::release(route, &checkout, environment),
+    )?;
+    let mut domains = outcome
+        .removed_desired
+        .into_iter()
+        .map(|route| route.domain)
+        .collect::<Vec<_>>();
+    for live in outcome.withdrawn_live {
+        if !domains
+            .iter()
+            .any(|existing| normalized_name(existing) == normalized_name(&live))
+        {
+            domains.push(live);
+        }
+    }
+    let live_status = match outcome.live_status {
+        LiveWithdrawalStatus::Withdrawn => {
+            effigy_runtime::write::GatewayLiveWithdrawalStatus::Withdrawn
+        }
+        LiveWithdrawalStatus::NonePresent => {
+            effigy_runtime::write::GatewayLiveWithdrawalStatus::NonePresent
+        }
+        LiveWithdrawalStatus::DaemonUnreachable => {
+            effigy_runtime::write::GatewayLiveWithdrawalStatus::DaemonUnreachable
+        }
+        LiveWithdrawalStatus::OwnerConflict => {
+            effigy_runtime::write::GatewayLiveWithdrawalStatus::OwnerConflict
+        }
+    };
+    Ok(effigy_runtime::write::GatewayWithdrawalReport {
+        domains,
+        live_status,
+        conflicts: outcome.conflicts,
+        error: outcome.daemon_error,
     })
 }
 

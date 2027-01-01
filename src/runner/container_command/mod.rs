@@ -173,6 +173,8 @@ fn run_container_with(
             profile: Some(profile),
             volumes,
             no_vm_cache_drop: _,
+            expect_lease_id: None,
+            expect_lease_revision: None,
         } => run_container_down_project_command(&profile, &project, volumes, args.output_json),
         ContainerSubcommand::Down {
             name,
@@ -182,6 +184,8 @@ fn run_container_with(
             profile: None,
             volumes: false,
             no_vm_cache_drop,
+            expect_lease_id,
+            expect_lease_revision,
         } => {
             let name = resolve_selected_container_name(
                 &args.repo_override,
@@ -189,11 +193,16 @@ fn run_container_with(
                 system,
                 "container down",
             )?;
+            let expect_lease = expect_lease_id.map(|id| barge_lifecycle::ExpectedLease {
+                id,
+                revision: expect_lease_revision,
+            });
             run_container_down_command(
                 args.repo_override.clone(),
                 name.as_deref(),
                 false,
                 no_vm_cache_drop,
+                expect_lease,
                 args.output_json,
             )
         }
@@ -205,11 +214,14 @@ fn run_container_with(
             profile: None,
             volumes: false,
             no_vm_cache_drop,
+            expect_lease_id: None,
+            expect_lease_revision: None,
         } => run_container_down_command(
             args.repo_override.clone(),
             name.as_deref(),
             true,
             no_vm_cache_drop,
+            None,
             args.output_json,
         ),
         ContainerSubcommand::Down { .. } => Err(RunnerError::task_invocation(
@@ -440,8 +452,8 @@ fn resolve_selected_container_name(
 
 fn deregister_runtime_gateway_routes(
     policy: &effigy_containers::EffectiveContainerPolicy,
-) -> Result<Vec<String>, effigy_runtime::EffigyRuntimeError> {
-    gateway_registration::deregister_gateway_routes_for_container(policy)
+) -> Result<effigy_runtime::write::GatewayWithdrawalReport, effigy_runtime::EffigyRuntimeError> {
+    gateway_registration::deregister_gateway_routes_for_container_verified(policy)
         .map_err(runtime_error_from_runner)
 }
 
@@ -489,6 +501,8 @@ mod tests {
                     profile: None,
                     volumes: false,
                     no_vm_cache_drop: false,
+                    expect_lease_id: None,
+                    expect_lease_revision: None,
                 },
             ),
             (

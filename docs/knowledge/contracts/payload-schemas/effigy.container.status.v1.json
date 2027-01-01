@@ -61,10 +61,12 @@
       "type": "object",
       "oneOf": [
         {
-          "required": ["status", "lease_id", "ended", "held"],
+          "required": ["status", "lease_id", "revision", "owner", "ended", "held"],
           "properties": {
             "status": {"const": "leased"},
             "lease_id": {"type": "string", "minLength": 1},
+            "revision": {"type": "integer", "minimum": 0},
+            "owner": {"type": "object"},
             "ended": {"type": ["object", "null"]},
             "held": {"type": "boolean"}
           }

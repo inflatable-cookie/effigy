@@ -156,8 +156,8 @@ Common commands:
 ```sh
 effigy container up
 effigy container <NAME> up
-effigy container down [--no-vm-cache-drop]
-effigy container <NAME> down [--no-vm-cache-drop]
+effigy container down [--no-vm-cache-drop] [--expect-lease-id <ID> [--expect-lease-revision <N>]]
+effigy container <NAME> down [--no-vm-cache-drop] [--expect-lease-id <ID> [--expect-lease-revision <N>]]
 effigy container status --global
 effigy container stats --global
 effigy container <NAME> status
@@ -1386,13 +1386,26 @@ bring-up performs teardown.
 
 For automation, `up --detach --json` includes the selected backend,
 environment record and Barge lease evidence. Check `barge_lease.status` and,
-for a lease, its `lease_id`, `fresh`, `borrowed` and `held` fields alongside
-`environment.record.retention` and `environment.record.holders`. A later
-`status --json` reports the lease it can currently read from Barge.
-`down --json` reports the backend stop, volume preservation, desired and live
-gateway withdrawal, and the reservation return. If gateway withdrawal or
-reservation return fails, the command exits nonzero and the full teardown
-report is in `error.details`. See the [container runtime contract](../knowledge/contracts/005-container-runtime-contract.md).
+for a lease, its `lease_id`, `revision`, `owner`, `fresh`, `borrowed` and
+`held` fields alongside `environment.record.retention` and
+`environment.record.holders`. Note that default `effigy container down`
+preserves persistent named volumes (`volume_disposition: "preserved"`), and
+`barge_lease.fresh` reflects lease state (a newly acquired Barge reservation),
+not empty database or persistent volume storage; use `effigy container reset`
+or `effigy container retire` when you need disposable storage wiped. A later
+`status --json` reports the lease it can currently read from Barge, including
+its `revision` and `owner`.
+`down --json` accepts `--expect-lease-id <ID>` and optional
+`--expect-lease-revision <N>` to fence teardown against a lease replacement
+between `up` and `down`, refusing before stopping containers if the observed
+lease ID, revision, or checkout owner does not match. It reports the verified
+post-teardown container inventory (`backend_stop`: `completed`, `incomplete`
+with `surviving_containers`, or `inventory_unverified` with `inventory_error`),
+volume preservation, desired and live gateway withdrawal
+(`gateway_live_withdrawal.status`), and the reservation return. If post-teardown
+inventory, live gateway withdrawal, lease fencing, or reservation return fails,
+the command exits nonzero and the full teardown report is in `error.details`.
+See the [container runtime contract](../knowledge/contracts/005-container-runtime-contract.md).
 
 Cross-project views:
 

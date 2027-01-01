@@ -3,39 +3,177 @@ use effigy_containers::{ContainerCommandReport, EffectiveContainerPolicy};
 use super::BargeLeaseReturn;
 use crate::EffigyRuntimeError;
 
+/// Post-teardown container inventory verification outcome.
+#[derive(Debug, Default)]
+pub(super) enum TeardownInventory {
+    /// Post-teardown inventory was not needed (`prepared == false` or `nothing_to_stop`)
+    /// or confirmed zero surviving non-oneoff containers.
+    #[default]
+    VerifiedEmpty,
+    /// `compose down` exited cleanly, but non-oneoff project containers still exist.
+    Surviving(Vec<String>),
+    /// Post-teardown inventory could not be read, so clean removal is unverified.
+    Unverified(String),
+}
+
+/// Live gateway daemon withdrawal outcome for `down` closeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GatewayLiveWithdrawalStatus {
+    Withdrawn,
+    NonePresent,
+    DaemonUnreachable,
+    OwnerConflict,
+}
+
+/// Result of withdrawing gateway routes for a container environment.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct GatewayWithdrawalReport {
+    pub domains: Vec<String>,
+    pub live_status: GatewayLiveWithdrawalStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl GatewayWithdrawalReport {
+    pub fn none_present(domains: Vec<String>) -> Self {
+        Self {
+            domains,
+            live_status: GatewayLiveWithdrawalStatus::NonePresent,
+            conflicts: Vec::new(),
+            error: None,
+        }
+    }
+
+    pub fn failure_message(&self) -> Option<String> {
+        if let Some(error) = &self.error {
+            return Some(error.clone());
+        }
+        if self.live_status == GatewayLiveWithdrawalStatus::OwnerConflict {
+            let detail = if self.conflicts.is_empty() {
+                "live route ownership conflict".to_owned()
+            } else {
+                self.conflicts.join("; ")
+            };
+            return Some(format!("live gateway route ownership conflict: {detail}"));
+        }
+        None
+    }
+
+    pub fn live_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::json!({
+            "status": self.live_status,
+        });
+        if !self.domains.is_empty() {
+            obj["domains"] = serde_json::json!(self.domains);
+        }
+        if !self.conflicts.is_empty() {
+            obj["conflicts"] = serde_json::json!(self.conflicts);
+        }
+        if let Some(error) = &self.error {
+            obj["error"] = serde_json::json!(error);
+        }
+        obj
+    }
+}
+
+impl From<Vec<String>> for GatewayWithdrawalReport {
+    fn from(domains: Vec<String>) -> Self {
+        let live_status = if domains.is_empty() {
+            GatewayLiveWithdrawalStatus::NonePresent
+        } else {
+            GatewayLiveWithdrawalStatus::Withdrawn
+        };
+        Self {
+            domains,
+            live_status,
+            conflicts: Vec::new(),
+            error: None,
+        }
+    }
+}
+
 pub(super) struct DownCloseout {
-    gateway: Result<Vec<String>, String>,
+    gateway: Result<GatewayWithdrawalReport, String>,
     barge_lease: BargeLeaseReturn,
+    inventory: TeardownInventory,
 }
 
 impl DownCloseout {
     pub(super) fn new(
-        gateway: Result<Vec<String>, EffigyRuntimeError>,
+        gateway: Result<GatewayWithdrawalReport, EffigyRuntimeError>,
         barge_lease: BargeLeaseReturn,
     ) -> Self {
         Self {
             gateway: gateway.map_err(|error| error.to_string()),
             barge_lease,
+            inventory: TeardownInventory::VerifiedEmpty,
         }
     }
 
-    fn errors(&self) -> impl Iterator<Item = String> + '_ {
-        self.gateway
-            .as_ref()
-            .err()
-            .map(|error| format!("gateway route withdrawal failed: {error}"))
-            .into_iter()
-            .chain(
-                self.barge_lease
-                    .error()
-                    .map(|error| format!("Barge reservation return failed: {error}")),
-            )
+    pub(super) fn with_inventory(mut self, inventory: TeardownInventory) -> Self {
+        self.inventory = inventory;
+        self
+    }
+
+    fn gateway_error(&self) -> Option<String> {
+        match &self.gateway {
+            Ok(report) => report.failure_message(),
+            Err(error) => Some(error.clone()),
+        }
+    }
+
+    fn removed_domains(&self) -> &[String] {
+        match &self.gateway {
+            Ok(report) => &report.domains,
+            Err(_) => &[],
+        }
+    }
+
+    fn errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        match &self.inventory {
+            TeardownInventory::VerifiedEmpty => {}
+            TeardownInventory::Surviving(containers) => {
+                errors.push(format!(
+                    "post-teardown inventory found surviving containers: {}",
+                    containers.join(", ")
+                ));
+            }
+            TeardownInventory::Unverified(error) => {
+                errors.push(format!(
+                    "post-teardown container inventory could not be verified: {error}"
+                ));
+            }
+        }
+        if let Some(error) = self.gateway_error() {
+            errors.push(format!("gateway route withdrawal failed: {error}"));
+        }
+        if let Some(error) = self.barge_lease.error() {
+            errors.push(format!("Barge reservation return failed: {error}"));
+        }
+        errors
     }
 
     fn annotate_json(&self, json: &mut serde_json::Value) {
-        json["gateway_routes_removed"] = serde_json::json!(self.gateway.is_ok());
-        if let Err(error) = &self.gateway {
+        let gateway_error = self.gateway_error();
+        json["gateway_routes_removed"] = serde_json::json!(gateway_error.is_none());
+        if let Ok(report) = &self.gateway {
+            json["gateway_live_withdrawal"] = report.live_json();
+        }
+        if let Some(error) = gateway_error {
             json["gateway_withdrawal_error"] = serde_json::json!(error);
+        }
+        match &self.inventory {
+            TeardownInventory::VerifiedEmpty => {}
+            TeardownInventory::Surviving(containers) => {
+                json["surviving_containers"] = serde_json::json!(containers);
+            }
+            TeardownInventory::Unverified(error) => {
+                json["inventory_error"] = serde_json::json!(error);
+            }
         }
         json["barge_lease"] = serde_json::json!(self.barge_lease);
         json["volume_disposition"] = serde_json::json!("preserved");
@@ -47,10 +185,11 @@ impl DownCloseout {
         output_json: bool,
     ) -> Result<String, EffigyRuntimeError> {
         self.annotate_json(&mut report.json);
-        if let Ok(domains) = &self.gateway {
-            annotate_removed_gateway_routes(&mut report, domains);
+        if self.gateway_error().is_none() {
+            annotate_removed_gateway_routes(&mut report, self.removed_domains());
         }
-        finish_down_report(report, self.errors().collect(), output_json)
+        let errors = self.errors();
+        finish_down_report(report, errors, output_json)
     }
 }
 
@@ -96,7 +235,7 @@ pub(super) fn render_container_down_global_report(
                 "project_name": entry.project_name,
                 "profile": entry.profile,
                 "runtime_was_running": entry.runtime_was_running,
-                "removed_gateway_domains": entry.closeout.gateway.as_deref().unwrap_or_default(),
+                "removed_gateway_domains": entry.closeout.removed_domains(),
                 "left_running_shared_services": entry.left_running_shared_services,
             });
             entry.closeout.annotate_json(&mut value);
@@ -109,6 +248,7 @@ pub(super) fn render_container_down_global_report(
             entry
                 .closeout
                 .errors()
+                .into_iter()
                 .map(|error| format!("{} ({}): {error}", entry.repo_root, entry.container))
         })
         .collect::<Vec<_>>();
@@ -134,13 +274,12 @@ pub(super) fn render_container_down_global_report(
             "{} ({}) [{}]",
             entry.repo_root, entry.container, entry.profile
         ));
-        if let Ok(domains) = &entry.closeout.gateway {
-            if !domains.is_empty() {
-                lines.push(format!(
-                    "[info] removed gateway routes: {}",
-                    domains.join(", ")
-                ));
-            }
+        let domains = entry.closeout.removed_domains();
+        if !domains.is_empty() && entry.closeout.gateway_error().is_none() {
+            lines.push(format!(
+                "[info] removed gateway routes: {}",
+                domains.join(", ")
+            ));
         }
         if !entry.left_running_shared_services.is_empty() {
             lines.push(format!(
@@ -238,7 +377,7 @@ mod tests {
             project_name: "alpha-dev".to_owned(),
             profile: "effigy".to_owned(),
             closeout: DownCloseout::new(
-                Ok(vec!["alpha.test".to_owned()]),
+                Ok(GatewayWithdrawalReport::from(vec!["alpha.test".to_owned()])),
                 BargeLeaseReturn::Unmanaged,
             ),
             left_running_shared_services: vec!["db".to_owned()],

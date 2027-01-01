@@ -74,13 +74,16 @@ impl PendingHandover {
 /// cannot be resolved for a clean stop. Only a failure while stopping a peer
 /// refuses after effects have begun, and it leaves that peer recoverable by
 /// its own `up` or `down`.
-pub(super) fn hand_over_conflicting_environments(
+pub(super) fn hand_over_conflicting_environments<G>(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     deregister_gateway_routes: impl Fn(
         &EffectiveContainerPolicy,
-    ) -> Result<Vec<String>, effigy_runtime::EffigyRuntimeError>,
-) -> Result<Vec<String>, RunnerError> {
+    ) -> Result<G, effigy_runtime::EffigyRuntimeError>,
+) -> Result<Vec<String>, RunnerError>
+where
+    G: Into<effigy_runtime::write::GatewayWithdrawalReport>,
+{
     verify_compose_volume_reuse(repo_root, policy)?;
     // Foreign route claims and loopback exhaustion refuse here, before any
     // effect, exactly as the later registration would.
@@ -430,14 +433,17 @@ fn end_headless_managed_owners(
 /// Compose containers stopped, all volumes kept. Live managed owners bound
 /// to it end first through their own stop; the stop itself is one handover
 /// transition of the peer, refused while any other run still holds it.
-fn execute_handover(
+fn execute_handover<G>(
     repo_root: &Path,
     target: &PendingHandover,
     _stopped_by: &str,
     deregister_gateway_routes: &impl Fn(
         &EffectiveContainerPolicy,
-    ) -> Result<Vec<String>, effigy_runtime::EffigyRuntimeError>,
-) -> Result<Vec<String>, RunnerError> {
+    ) -> Result<G, effigy_runtime::EffigyRuntimeError>,
+) -> Result<Vec<String>, RunnerError>
+where
+    G: Into<effigy_runtime::write::GatewayWithdrawalReport>,
+{
     let detail = target.summary();
     let note = format!(
         "[handover] stopping environment `{}` (host processes, routes and containers; data kept){}",

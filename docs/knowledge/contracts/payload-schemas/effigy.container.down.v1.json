@@ -11,10 +11,43 @@
     "container": {"type": "string"},
     "profile": {"type": "string"},
     "colima_running": {"type": "boolean"},
-    "backend_stop": {"enum": ["completed", "already_down", "nothing_to_stop", "not_dispatched"]},
+    "backend_stop": {"enum": ["completed", "already_down", "nothing_to_stop", "not_dispatched", "incomplete", "inventory_unverified"]},
+    "surviving_containers": {
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "inventory_error": {"type": "string", "minLength": 1},
     "volume_disposition": {"const": "preserved"},
     "gateway_routes_removed": {"type": "boolean"},
+    "gateway_live_withdrawal": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": {"enum": ["withdrawn", "none_present", "daemon_unreachable", "owner_conflict"]},
+        "domains": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {"type": "string"}
+        },
+        "error": {"type": "string", "minLength": 1}
+      }
+    },
     "gateway_withdrawal_error": {"type": "string", "minLength": 1},
+    "lease_fence": {
+      "type": "object",
+      "required": ["mismatch", "reason", "expected_lease_id", "observed"],
+      "properties": {
+        "mismatch": {"type": "string"},
+        "reason": {"type": "string"},
+        "expected_lease_id": {"type": "string"},
+        "expected_lease_revision": {"type": ["integer", "null"], "minimum": 0},
+        "expected_owner": {"type": ["object", "null"]},
+        "observed": {"type": "object"}
+      }
+    },
     "barge_lease": {
       "type": "object",
       "oneOf": [

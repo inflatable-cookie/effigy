@@ -390,6 +390,8 @@ pub(super) fn cleanup_workspace_session(
             profile: None,
             volumes: false,
             no_vm_cache_drop: false,
+            expect_lease_id: None,
+            expect_lease_revision: None,
         },
         repo_override,
         output_json: false,

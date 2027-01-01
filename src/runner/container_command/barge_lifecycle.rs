@@ -144,6 +144,205 @@ pub(in crate::runner) enum LeaseObservation {
     Leased(ContainerLeaseStatus),
 }
 
+/// Expected Barge lease identity supplied by a caller fencing `container down`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::runner) struct ExpectedLease {
+    pub(in crate::runner) id: String,
+    pub(in crate::runner) revision: Option<u64>,
+}
+
+/// Verified pre-teardown Barge lease identity carried into `container_return_if`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::runner) struct VerifiedLeaseFence {
+    pub(in crate::runner) id: String,
+    pub(in crate::runner) revision: u64,
+    pub(in crate::runner) owner: barge::container::ContainerOwner,
+    pub(in crate::runner) held: bool,
+}
+
+/// Structured refusal when `--expect-lease-id` / `--expect-lease-revision`
+/// does not match the observed Barge lease for the current checkout.
+#[derive(Debug, Clone)]
+pub(in crate::runner) struct LeaseFenceRefusal {
+    pub(in crate::runner) reason: String,
+    pub(in crate::runner) observed_lease_id: Option<String>,
+    pub(in crate::runner) details: Value,
+}
+
+pub(in crate::runner) fn verify_expected_lease(
+    policy: &EffectiveContainerPolicy,
+    observed: &Result<LeaseObservation, RunnerError>,
+    expected: &ExpectedLease,
+) -> Result<VerifiedLeaseFence, LeaseFenceRefusal> {
+    let make_refusal =
+        |mismatch: &str,
+         reason: String,
+         observed_lease_id: Option<String>,
+         observed_json: Value,
+         expected_owner: Option<&barge::container::ContainerOwner>| {
+            LeaseFenceRefusal {
+                details: json!({
+                    "mismatch": mismatch,
+                    "reason": reason,
+                    "expected_lease_id": expected.id,
+                    "expected_lease_revision": expected.revision,
+                    "expected_owner": expected_owner,
+                    "observed": observed_json,
+                }),
+                observed_lease_id,
+                reason,
+            }
+        };
+
+    if policy.compose_source != EffectiveComposeSource::Generated {
+        return Err(make_refusal(
+            "unmanaged",
+            format!(
+                "container `{}` is not managed by a Barge lease; refusing teardown for expected lease `{}`",
+                policy.name, expected.id
+            ),
+            None,
+            unmanaged_evidence(policy),
+            None,
+        ));
+    }
+
+    let barge = match open_wired_barge_read_only() {
+        Ok(Some(barge)) => barge,
+        Ok(None) => {
+            return Err(make_refusal(
+                "unmanaged",
+                format!(
+                    "Barge container leases are not configured on this machine; refusing teardown for expected lease `{}`",
+                    expected.id
+                ),
+                None,
+                unmanaged_evidence(policy),
+                None,
+            ));
+        }
+        Err(error) => {
+            return Err(make_refusal(
+                "unreadable",
+                format!(
+                    "cannot read Barge state to verify expected lease `{}`: {error}",
+                    expected.id
+                ),
+                None,
+                unreadable_evidence(&error),
+                None,
+            ));
+        }
+    };
+
+    let checkout = effigy_core::worktree_scope::checkout_root(&policy.repo_root);
+    let invocation_cwd = crate::runner::command_context::active_invocation_cwd()
+        .unwrap_or_else(|_| policy.repo_root.clone());
+    let expected_owner =
+        match barge_leases::resolve_container_owner(&barge, &checkout, &invocation_cwd) {
+            Ok(owner) => owner,
+            Err(error) => {
+                return Err(make_refusal(
+                    "unreadable",
+                    format!(
+                    "cannot resolve current checkout owner to verify expected lease `{}`: {error}",
+                    expected.id
+                ),
+                    None,
+                    unreadable_evidence(&error),
+                    None,
+                ));
+            }
+        };
+
+    match observed {
+        Err(error) => Err(make_refusal(
+            "unreadable",
+            format!(
+                "cannot read Barge lease for project `{}` on profile `{}` to verify expected lease `{}`: {error}",
+                policy.project_name, policy.profile, expected.id
+            ),
+            None,
+            unreadable_evidence(error),
+            Some(&expected_owner),
+        )),
+        Ok(LeaseObservation::Unmanaged) => Err(make_refusal(
+            "unmanaged",
+            format!(
+                "profile `{}` is unmanaged by Barge; refusing teardown for expected lease `{}`",
+                policy.profile, expected.id
+            ),
+            None,
+            unmanaged_evidence(policy),
+            Some(&expected_owner),
+        )),
+        Ok(LeaseObservation::None) => Err(make_refusal(
+            "absent",
+            format!(
+                "no active Barge lease found for project `{}` on profile `{}`; refusing teardown for expected lease `{}`",
+                policy.project_name, policy.profile, expected.id
+            ),
+            None,
+            json!({"status": "none"}),
+            Some(&expected_owner),
+        )),
+        Ok(LeaseObservation::Leased(lease)) => {
+            let observed_json = json!({
+                "status": "leased",
+                "lease_id": lease.id,
+                "revision": lease.revision,
+                "owner": lease.owner,
+                "ended": lease.ended,
+                "held": lease.held,
+            });
+            if lease.id != expected.id {
+                return Err(make_refusal(
+                    "lease_id_mismatch",
+                    format!(
+                        "observed Barge lease `{}` does not match expected lease `{}`; refusing teardown without stopping containers",
+                        lease.id, expected.id
+                    ),
+                    Some(lease.id.clone()),
+                    observed_json,
+                    Some(&expected_owner),
+                ));
+            }
+            if let Some(expected_rev) = expected.revision {
+                if lease.revision != expected_rev {
+                    return Err(make_refusal(
+                        "revision_mismatch",
+                        format!(
+                            "observed Barge lease `{}` revision {} does not match expected revision {}; refusing teardown without stopping containers",
+                            lease.id, lease.revision, expected_rev
+                        ),
+                        Some(lease.id.clone()),
+                        observed_json,
+                        Some(&expected_owner),
+                    ));
+                }
+            }
+            if lease.owner != expected_owner {
+                return Err(make_refusal(
+                    "owner_mismatch",
+                    format!(
+                        "observed Barge lease `{}` belongs to a different owner than this checkout; refusing teardown without stopping containers",
+                        lease.id
+                    ),
+                    Some(lease.id.clone()),
+                    observed_json,
+                    Some(&expected_owner),
+                ));
+            }
+            Ok(VerifiedLeaseFence {
+                id: lease.id.clone(),
+                revision: lease.revision,
+                owner: lease.owner.clone(),
+                held: lease.held,
+            })
+        }
+    }
+}
+
 pub(in crate::runner) fn observe_stack_lease(
     profile: &str,
     project: &str,
@@ -196,6 +395,8 @@ pub(super) fn status_evidence(policy: &EffectiveContainerPolicy) -> Value {
         Ok(LeaseObservation::Leased(lease)) => json!({
             "status": "leased",
             "lease_id": lease.id,
+            "revision": lease.revision,
+            "owner": lease.owner,
             "ended": lease.ended,
             "held": lease.held,
         }),
@@ -328,6 +529,8 @@ impl Reservation {
             Ok(LeaseObservation::Leased(lease)) if lease.id == self.id => json!({
                 "status": "leased",
                 "lease_id": self.id,
+                "revision": lease.revision,
+                "owner": lease.owner,
                 "profile": self.request.profile,
                 "project": self.request.project,
                 "fresh": self.fresh && lease.revision == 0,
@@ -470,16 +673,37 @@ pub(in crate::runner) fn return_observed_lease(
     project: &str,
     observed: Result<LeaseObservation, RunnerError>,
 ) -> BargeLeaseReturn {
-    let lease = match observed {
-        Ok(LeaseObservation::Leased(lease)) => lease,
-        Ok(LeaseObservation::Unmanaged) => return BargeLeaseReturn::Unmanaged,
-        Ok(LeaseObservation::None) => return BargeLeaseReturn::None,
-        Err(error) => {
-            return BargeLeaseReturn::Error {
-                lease_id: None,
-                error: error.to_string(),
+    return_observed_lease_fenced(profile, project, observed, None)
+}
+
+/// Return the reservation observed before stopping the stack, fencing on the
+/// exact `(id, revision, owner)` verified prior to teardown when supplied.
+pub(in crate::runner) fn return_observed_lease_fenced(
+    profile: &str,
+    project: &str,
+    observed: Result<LeaseObservation, RunnerError>,
+    fence: Option<&VerifiedLeaseFence>,
+) -> BargeLeaseReturn {
+    let (lease_id, expected_revision, expected_owner, was_held) = match fence {
+        Some(fence) => (
+            fence.id.clone(),
+            fence.revision,
+            fence.owner.clone(),
+            fence.held,
+        ),
+        None => match observed {
+            Ok(LeaseObservation::Leased(lease)) => {
+                (lease.id, lease.revision, lease.owner, lease.held)
             }
-        }
+            Ok(LeaseObservation::Unmanaged) => return BargeLeaseReturn::Unmanaged,
+            Ok(LeaseObservation::None) => return BargeLeaseReturn::None,
+            Err(error) => {
+                return BargeLeaseReturn::Error {
+                    lease_id: None,
+                    error: error.to_string(),
+                }
+            }
+        },
     };
     let returned = open_wired_barge().and_then(|barge| {
         let barge = barge.ok_or_else(|| {
@@ -488,13 +712,14 @@ pub(in crate::runner) fn return_observed_lease(
             )
         })?;
         barge
-            .container_return_if(&lease.id, |current| match current {
+            .container_return_if(&lease_id, |current| match current {
                 Some(current)
-                    if current.revision != lease.revision || (current.held && !lease.held) =>
+                    if current.revision != expected_revision
+                        || current.owner != expected_owner
+                        || (current.held && !was_held) =>
                 {
                     Err(barge::Error::refused(format!(
-                        "Barge lease `{}` changed during teardown and was kept",
-                        lease.id
+                        "Barge lease `{lease_id}` changed during teardown and was kept"
                     )))
                 }
                 _ => Ok(()),
@@ -505,13 +730,13 @@ pub(in crate::runner) fn return_observed_lease(
         Ok(()) => {
             let mut held = held();
             let key = (profile.to_owned(), project.to_owned());
-            if held.get(&key).is_some_and(|guard| guard.id() == lease.id) {
+            if held.get(&key).is_some_and(|guard| guard.id() == lease_id) {
                 held.remove(&key);
             }
-            BargeLeaseReturn::Returned { lease_id: lease.id }
+            BargeLeaseReturn::Returned { lease_id }
         }
         Err(error) => BargeLeaseReturn::Error {
-            lease_id: Some(lease.id),
+            lease_id: Some(lease_id),
             error: error.to_string(),
         },
     }

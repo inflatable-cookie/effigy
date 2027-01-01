@@ -68,7 +68,7 @@ pub(in crate::runner::container_command) fn run_container_shell(
         && maybe_confirm_container_shell_exit_cleanup(&policy.name)?.unwrap_or(false)
     {
         let down_output =
-            run_container_down_adapter(repo_root, Some(policy.name.as_str()), false, false)?;
+            run_container_down_adapter(repo_root, Some(policy.name.as_str()), false, None, false)?;
         return Ok(format!("{shell_output}\n{down_output}"));
     }
     Ok(shell_output)

@@ -1343,6 +1343,7 @@ fn environment_plan(
         readiness_budget: Duration::from_secs(plan.readiness.timeout_secs),
         readiness_budget_explicit: plan.readiness.timeout_explicit,
         ready_lines,
+        no_vm_cache_drop: false,
     }))
 }
 

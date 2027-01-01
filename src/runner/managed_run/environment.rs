@@ -78,6 +78,8 @@ pub(in crate::runner) struct EnvironmentPlan {
     pub(in crate::runner) readiness_budget_explicit: bool,
     /// Lines printed once the environment is ready.
     pub(in crate::runner) ready_lines: Vec<String>,
+    /// Skip the post-teardown Colima guest `drop_caches` call when releasing.
+    pub(in crate::runner) no_vm_cache_drop: bool,
 }
 
 /// Why the environment phase ended without a ready environment.
@@ -109,6 +111,7 @@ pub(in crate::runner) fn bring_up(
         token: token.to_owned(),
         borrowed: plan.borrowed,
         run: Some(run.id().to_string()),
+        no_vm_cache_drop: plan.no_vm_cache_drop,
     };
     println!(
         "[environment] {} `{}`: bringing it up",
@@ -1460,6 +1463,7 @@ mod tests {
             readiness_budget: Duration::from_secs(60),
             readiness_budget_explicit: false,
             ready_lines: Vec::new(),
+            no_vm_cache_drop: false,
         }
     }
 

@@ -1014,7 +1014,9 @@ primary_service = "app"
         true,
         false,
         false,
-        |_| panic!("conflicting flags must not reconcile shared services"),
+        |_| -> Result<Vec<String>, _> {
+            panic!("conflicting flags must not reconcile shared services")
+        },
         |_, _, _| panic!("conflicting flags must not apply"),
         |_, _, _| panic!("conflicting flags must not enter a transition"),
     )
@@ -1287,7 +1289,7 @@ fn global_container_down_is_one_stop_transition_per_environment() {
         let fixture = FakeDownFixture::new();
         let policy = fixture.policy();
         crate::contract_test_support::with_cwd(&fixture.parent, || {
-            run_container_down_command(None, None, global, false, false)
+            run_container_down_command(None, None, global, false, None, false)
         })
         .expect("down succeeds");
         fixture.assert_stopped(&policy);
@@ -1371,16 +1373,19 @@ case " $* " in
 esac
 for arg in "$@"; do
   if [ "$arg" = "--format" ]; then
-    printf 'dev-db\t%s\t\t%s\t%s\tdb\tFalse\n' "$EFFIGY_TEST_PEER_STATUS" "$EFFIGY_TEST_PEER_PROJECT" "$EFFIGY_TEST_WORKDIR"
+    if [ ! -f "$EFFIGY_TEST_DOCKER_LOG.stopped" ]; then
+      printf 'dev-db\t%s\t\t%s\t%s\tdb\tFalse\n' "$EFFIGY_TEST_PEER_STATUS" "$EFFIGY_TEST_PEER_PROJECT" "$EFFIGY_TEST_WORKDIR"
+    fi
     exit 0
   fi
 done
-case "$*" in
+case " $* " in
   *" stop "*|*" down "*)
     if [ "$EFFIGY_TEST_STOP_FAILS" = "1" ]; then
       echo teardown refused >&2
       exit 3
     fi
+    : > "$EFFIGY_TEST_DOCKER_LOG.stopped"
     ;;
 esac
 exit 0
@@ -1524,9 +1529,11 @@ fn data_from_refuses_foreign_volume_before_handover_or_create() {
     let foreign = fixture.parent.join("missing-checkout");
     fixture.set_volume_owner(&foreign);
     let hybrid = fixture.policy("hybrid");
-    let error = hand_over_conflicting_environments(&fixture.repo_root, &hybrid, |_| {
-        panic!("a refused handover must not withdraw routes")
-    })
+    let error = hand_over_conflicting_environments(
+        &fixture.repo_root,
+        &hybrid,
+        |_| -> Result<Vec<String>, _> { panic!("a refused handover must not withdraw routes") },
+    )
     .expect_err("borrow must refuse before a peer is stopped");
 
     let message = error.to_string();
@@ -1768,7 +1775,7 @@ fn container_down_of_a_never_prepared_environment_is_a_noop() {
     let fixture = UnpreparedDownFixture::new();
 
     let text = crate::contract_test_support::with_cwd(&fixture.repo_root, || {
-        run_container_down_command(None, None, false, false, false)
+        run_container_down_command(None, None, false, false, None, false)
     })
     .expect("down of a never-prepared environment succeeds");
     assert!(
@@ -1787,7 +1794,7 @@ fn container_down_of_a_never_prepared_environment_is_a_noop() {
     );
 
     let json = crate::contract_test_support::with_cwd(&fixture.repo_root, || {
-        run_container_down_command(None, None, false, false, true)
+        run_container_down_command(None, None, false, false, None, true)
     })
     .expect("the JSON no-op succeeds");
     let payload: serde_json::Value = serde_json::from_str(&json).expect("JSON payload");
