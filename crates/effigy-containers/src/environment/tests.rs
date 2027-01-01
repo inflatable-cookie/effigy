@@ -72,7 +72,7 @@ fn the_busy_refusal_text_names_the_holder_the_gate_recorded() {
 }
 
 mod adapters;
-pub(in crate::environment) mod creation;
+mod apply;
 mod faults;
 mod guest_publication;
 
@@ -208,7 +208,6 @@ pub(super) fn holder<'r>(ctx: &EnvContext<'r>, task: &str, n: u8) -> Run<'r> {
 /// outcomes. A shared log file lets a killed child's calls be audited.
 #[derive(Clone)]
 pub(super) struct Fake {
-    selection: BackendSelection,
     state: Rc<RefCell<FakeState>>,
 }
 
@@ -227,7 +226,6 @@ impl Fake {
     pub(super) fn with_log(log: Option<PathBuf>) -> Self {
         let running = log.as_deref().map(Self::log_running).unwrap_or(false);
         Self {
-            selection: selection(),
             state: Rc::new(RefCell::new(FakeState {
                 running,
                 calls: vec![],
@@ -293,12 +291,6 @@ impl Fake {
     }
 }
 
-impl EnvironmentBackend for Fake {
-    fn selection(&self) -> &BackendSelection {
-        &self.selection
-    }
-}
-
 /// The production shape of one bring-up: the apply run, the command's own
 /// integrations, then the activation run.
 pub(super) fn bring_up(
@@ -317,28 +309,11 @@ pub(super) fn bring_up(
             project: PROJECT,
             backend: &selection(),
             retention,
-            workdir: std::path::Path::new("."),
-            primary_service: "app",
-            compose_files: &[],
         },
         || fake.apply(),
     )?;
     activate(ctx, env, holders)?;
-    Ok(brought_up.applied)
-}
-
-/// What one create effect needs from its caller, for the fixture checkout.
-pub(super) fn create_request() -> crate::environment::CreationRequest<'static> {
-    crate::environment::CreationRequest {
-        workdir: std::path::Path::new("."),
-        project: PROJECT,
-        primary_service: "app",
-        compose_files: &[],
-        render: None,
-        preflight: None,
-        required: false,
-        deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
-    }
+    Ok(brought_up)
 }
 
 pub(super) fn take_down(
@@ -435,9 +410,6 @@ fn an_unreadable_holder_list_applies_and_says_so() {
         project: PROJECT,
         backend: &backend,
         retention: Retention::Held,
-        workdir: std::path::Path::new("."),
-        primary_service: "app",
-        compose_files: &[],
     };
     let fake = Fake::new();
     let observer = |_: &EnvRun<'_>| {
@@ -446,7 +418,7 @@ fn an_unreadable_holder_list_applies_and_says_so() {
     let applied =
         super::ops::reconcile_observing(&ctx, &stack, up(), || fake.apply(), observer).unwrap();
     assert_eq!(
-        applied.applied,
+        applied,
         Applied::ReconciledUnreadableHolders(UnknownReason::StoreUnreadable(
             "fake observer".to_owned()
         ))
@@ -461,9 +433,7 @@ fn an_unreadable_holder_list_applies_and_says_so() {
         Observed::Verified(Vec::new(), evidence)
     };
     assert_eq!(
-        super::ops::reconcile_observing(&ctx, &stack, up(), || quiet.apply(), empty)
-            .unwrap()
-            .applied,
+        super::ops::reconcile_observing(&ctx, &stack, up(), || quiet.apply(), empty).unwrap(),
         Applied::Reconciled
     );
     assert_eq!(quiet.calls(), ["apply"]);
@@ -1190,14 +1160,10 @@ fn bring_ups_after_inactive_states_reconcile_and_settle() {
                 project: PROJECT,
                 backend: &selection(),
                 retention: Retention::Persistent,
-                workdir: std::path::Path::new("."),
-                primary_service: "app",
-                compose_files: &[],
             },
             || fake1.apply(),
         )
-        .unwrap()
-        .applied,
+        .unwrap(),
         Applied::Reconciled
     );
     // Interrupted here: no activation ran.
@@ -1448,9 +1414,6 @@ fn settlements_start_their_own_budget_after_slow_or_failed_activations() {
             project: PROJECT,
             backend: &selection(),
             retention: Retention::Held,
-            workdir: std::path::Path::new("."),
-            primary_service: "app",
-            compose_files: &[],
         },
         || {
             // A cold stack's bring-up, longer than the settlement budget.
@@ -1460,8 +1423,7 @@ fn settlements_start_their_own_budget_after_slow_or_failed_activations() {
             fake1.apply()
         },
     )
-    .unwrap()
-    .applied;
+    .unwrap();
     assert_eq!(applied, Applied::Reconciled);
     // The held clock has advanced past the original budget.
     assert!(effigy_core::run_deadline::now().duration_since(started) > ctx1.cleanup_budget());
@@ -1495,9 +1457,6 @@ fn settlements_start_their_own_budget_after_slow_or_failed_activations() {
             project: PROJECT,
             backend: &selection(),
             retention: Retention::Held,
-            workdir: std::path::Path::new("."),
-            primary_service: "app",
-            compose_files: &[],
         },
         || {
             *clock.borrow_mut() = Some(SettleClock::outlive(
@@ -1571,10 +1530,12 @@ fn an_interrupted_activation_settles_without_another_effect() {
     let fake = Fake::new();
     let mut run = EnvRun::begin(&ctx, &stack, Operation::Up, Wait::FailFast).unwrap();
     run.publish_desired(&closure("one")).unwrap();
-    let mut backend = fake.clone();
-    run.create_with(&mut backend, &selection(), create_request(), || {
-        fake.apply()
-    })
+    run.apply_owned(
+        &selection(),
+        PROJECT,
+        std::time::Instant::now() + RUN_BUDGET,
+        |_, _, _| fake.apply(),
+    )
     .unwrap();
     // The operator stops the activation after the backend acted. The activation
     // outlives the whole settlement budget it must not bequeath, and the clock

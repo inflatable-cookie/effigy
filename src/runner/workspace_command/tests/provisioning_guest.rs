@@ -1232,9 +1232,6 @@ fn managed_guest_tabs_verify_after_host_exec_on_fresh_and_borrowed_environments(
             project: &policy.project_name,
             backend: &backend,
             retention,
-            workdir: &repo,
-            primary_service: &policy.primary_service,
-            compose_files: &policy.compose_files,
         };
         // The borrowed stack already has a live holder, so the managed up
         // skips the backend apply and attaches to it during activation.
@@ -1251,7 +1248,7 @@ fn managed_guest_tabs_verify_after_host_exec_on_fresh_and_borrowed_environments(
         })
         .unwrap();
         assert_eq!(
-            apply.applied,
+            apply,
             borrowed
                 .as_ref()
                 .map_or(Applied::Reconciled, |existing| Applied::HeldByRuns(vec![
@@ -1527,14 +1524,11 @@ exit 0
         project: &policy.project_name,
         backend: &backend,
         retention: Retention::Held,
-        workdir: &repo,
-        primary_service: &policy.primary_service,
-        compose_files: &policy.compose_files,
     };
 
     let managed = Session::begin(&ctx, &env, "dev:container").unwrap();
     let apply = reconcile(&ctx, &env, up(), || Ok(())).unwrap();
-    assert_eq!(apply.applied, Applied::Reconciled);
+    assert_eq!(apply, Applied::Reconciled);
 
     let mut guest = guest();
     let artifact = artifact(&repo, "managed workspace executable");

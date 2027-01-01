@@ -952,7 +952,6 @@ fn own_managed_run(
                 .collect::<Vec<_>>(),
         );
         let owned = OwnedRun {
-            standard_shell: false,
             target,
             lock_wait_ms: resolve_lock_wait_ms(preflight.runtime_args_raw.lock_wait_ms)?,
             admission: selection.task.admission,

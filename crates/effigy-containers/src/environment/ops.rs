@@ -12,7 +12,6 @@ use effigy_ui::steps::ProgressSource;
 use std::time::Instant;
 
 use super::backend::{BackendError, BackendSelection};
-use super::creation::{CreationOutcome, CreationRequest};
 use super::reconcile::{EnvContext, EnvError, EnvRef, EnvRun, Operation, GATE_WAIT};
 use super::record::{EngineRecord, Retention};
 use effigy_kernel::run::Holder;
@@ -26,40 +25,9 @@ pub struct Up<'a> {
     pub project: &'a str,
     pub backend: &'a BackendSelection,
     pub retention: Retention,
-    /// The checkout the apply and its observations run from.
-    pub workdir: &'a std::path::Path,
-    /// The service the environment's declared workspace runs the guest binary
-    /// in: the one container this activation must attribute (effigy#510).
-    pub primary_service: &'a str,
-    /// The rendered Compose files the workspace service is declared in.
-    pub compose_files: &'a [std::path::PathBuf],
 }
 
-impl<'a> Up<'a> {
-    /// What one apply observation needs: the checkout, the project,
-    /// the workspace service and the render that declares it.
-    pub fn creation_request(&self) -> CreationRequest<'a> {
-        CreationRequest {
-            workdir: self.workdir,
-            project: self.project,
-            primary_service: self.primary_service,
-            compose_files: self.compose_files,
-            render: self.render,
-            preflight: None,
-            required: false,
-            deadline: Instant::now() + super::reconcile::RUN_BUDGET,
-        }
-    }
-}
-
-/// What one bring-up did to the backend, and what its create recorded
-/// (effigy#510).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BringUp {
-    pub applied: Applied,
-    /// `None` when the environment was held and no apply ran.
-    pub creation: Option<CreationOutcome>,
-}
+/// The result of the bring-up's backend reconciliation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applied {
     /// The backend converged on the render.
@@ -81,7 +49,7 @@ pub fn reconcile(
     env: &EnvRef,
     request: Up<'_>,
     apply: impl FnOnce() -> Result<(), BackendError>,
-) -> Result<BringUp, EnvError> {
+) -> Result<Applied, EnvError> {
     reconcile_observing(ctx, env, request, apply, |run| run.holders())
 }
 
@@ -93,14 +61,20 @@ pub fn reconcile_observing(
     request: Up<'_>,
     apply: impl FnOnce() -> Result<(), BackendError>,
     observe_holders: impl FnOnce(&EnvRun<'_>) -> Observed<Vec<Holder>>,
-) -> Result<BringUp, EnvError> {
+) -> Result<Applied, EnvError> {
     let mut run = EnvRun::begin(
         ctx,
         env,
         Operation::Up,
         Wait::Until(Instant::now() + GATE_WAIT),
     )?;
-    let result = reconcile_in(&mut run, request, None, apply, observe_holders);
+    let result = reconcile_in_owned(
+        &mut run,
+        request,
+        |_, _, _| apply(),
+        || Ok(()),
+        observe_holders,
+    );
     let ok = result.is_ok();
     run.finish(ok)?;
     result
@@ -126,7 +100,7 @@ pub fn reconcile_owned(
         Instant,
     ) -> Result<(), BackendError>,
     reuse: impl FnOnce() -> Result<(), BackendError>,
-) -> Result<BringUp, EnvError> {
+) -> Result<Applied, EnvError> {
     reconcile_observing_owned(ctx, env, request, apply, reuse, |run| run.holders())
 }
 
@@ -143,46 +117,22 @@ pub fn reconcile_observing_owned(
     ) -> Result<(), BackendError>,
     reuse: impl FnOnce() -> Result<(), BackendError>,
     observe_holders: impl FnOnce(&EnvRun<'_>) -> Observed<Vec<Holder>>,
-) -> Result<BringUp, EnvError> {
+) -> Result<Applied, EnvError> {
     let mut run = EnvRun::begin(
         ctx,
         env,
         Operation::Up,
         Wait::Until(Instant::now() + GATE_WAIT),
     )?;
-    let result = reconcile_in_owned(&mut run, request, None, apply, reuse, observe_holders);
+    let result = reconcile_in_owned(&mut run, request, apply, reuse, observe_holders);
     let ok = result.is_ok();
     run.finish(ok)?;
     result
 }
 
-pub(super) fn reconcile_in(
+fn reconcile_in_owned(
     run: &mut EnvRun<'_>,
     request: Up<'_>,
-    sealed: Option<(
-        &effigy_kernel::objects::SealedPreflight,
-        &super::CreationPreflight,
-    )>,
-    apply: impl FnOnce() -> Result<(), BackendError>,
-    observe_holders: impl FnOnce(&EnvRun<'_>) -> Observed<Vec<Holder>>,
-) -> Result<BringUp, EnvError> {
-    reconcile_in_owned(
-        run,
-        request,
-        sealed,
-        |_, _, _| apply(),
-        || Ok(()),
-        observe_holders,
-    )
-}
-
-pub(super) fn reconcile_in_owned(
-    run: &mut EnvRun<'_>,
-    request: Up<'_>,
-    sealed: Option<(
-        &effigy_kernel::objects::SealedPreflight,
-        &super::CreationPreflight,
-    )>,
     apply: impl FnOnce(
         &mut effigy_kernel::run::Run<'_>,
         &effigy_kernel::ctx::EffectContext,
@@ -190,17 +140,9 @@ pub(super) fn reconcile_in_owned(
     ) -> Result<(), BackendError>,
     reuse: impl FnOnce() -> Result<(), BackendError>,
     observe_holders: impl FnOnce(&EnvRun<'_>) -> Observed<Vec<Holder>>,
-) -> Result<BringUp, EnvError> {
+) -> Result<Applied, EnvError> {
     if let Some(closure) = request.render {
-        match sealed {
-            Some((sealed, _)) => {
-                run.publish_sealed_desired(sealed, closure)?;
-                run.verify_compose_inputs(closure, request.compose_files, request.workdir)?;
-            }
-            None => {
-                run.publish_desired(closure)?;
-            }
-        }
+        run.publish_desired(closure)?;
     }
     run.settle_interrupted_holders()?;
     let previous = run.engine_record().cloned();
@@ -226,23 +168,17 @@ pub(super) fn reconcile_in_owned(
     let holders = live_holders(observed);
     if !holders.is_empty() {
         reuse().map_err(EnvError::Backend)?;
-        return Ok(BringUp {
-            applied: Applied::HeldByRuns(holders),
-            creation: None,
-        });
+        return Ok(Applied::HeldByRuns(holders));
     }
-    let mut adapter = request.backend.adapter();
-    let mut creation_request = request.creation_request();
-    creation_request.preflight = sealed.map(|(_, preflight)| preflight);
-    creation_request.required = sealed.is_some();
-    let creation =
-        run.create_with_owned(adapter.as_mut(), request.backend, creation_request, apply)?;
-    Ok(BringUp {
-        applied: match unreadable {
-            Some(reason) => Applied::ReconciledUnreadableHolders(reason),
-            None => Applied::Reconciled,
-        },
-        creation: Some(creation),
+    run.apply_owned(
+        request.backend,
+        request.project,
+        Instant::now() + super::reconcile::RUN_BUDGET,
+        apply,
+    )?;
+    Ok(match unreadable {
+        Some(reason) => Applied::ReconciledUnreadableHolders(reason),
+        None => Applied::Reconciled,
     })
 }
 

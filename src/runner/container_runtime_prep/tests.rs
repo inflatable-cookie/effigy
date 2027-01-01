@@ -1379,9 +1379,6 @@ exit 0
         project: &prepared.project_name,
         backend: &backend,
         retention: Retention::Held,
-        workdir: &repo,
-        primary_service: &prepared.primary_service,
-        compose_files: &prepared.compose_files,
     };
     let managed = Session::begin(&ctx, &env, "dev:container").expect("managed session");
     reconcile(&ctx, &env, up, || Ok(())).expect("reconcile");
@@ -1673,9 +1670,6 @@ exit 0
             project: &prepared.project_name,
             backend: &backend,
             retention: Retention::Held,
-            workdir: &repo,
-            primary_service: &prepared.primary_service,
-            compose_files: &prepared.compose_files,
         };
         let managed = Session::begin(&ctx, &env_ref, "dev:container").expect("managed session");
         reconcile(&ctx, &env_ref, up, || Ok(())).expect("reconcile");

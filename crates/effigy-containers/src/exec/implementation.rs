@@ -881,26 +881,6 @@ pub fn run_backend_invocation_until(
     )
 }
 
-/// Refuse private execution until the reviewed same-Env capability exists.
-/// Every input reaches the same refusal before interpolation or process work.
-pub fn run_backend_invocation_private_until(
-    workdir: &Path,
-    program: &OsStr,
-    args: &[OsString],
-    label: &str,
-    env: &[(String, OsString)],
-    deadline: Instant,
-) -> Result<(), ContainerExecError> {
-    super::process::run_private_detached_command(
-        workdir,
-        &program.to_string_lossy(),
-        args,
-        label,
-        env,
-        deadline,
-    )
-}
-
 pub fn run_compose_invocation_capture(
     repo_root: &Path,
     program: &OsStr,

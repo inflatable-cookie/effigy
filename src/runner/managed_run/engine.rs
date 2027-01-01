@@ -169,9 +169,6 @@ fn start_failure_end(error: SpawnError, lost_while_blocked: bool) -> End {
 
 /// Everything a supervisor needs to own one managed run.
 pub(in crate::runner) struct OwnedRun {
-    /// One reserved standard shell: inherit the supervisor's separate capture
-    /// pipes and retain the ordinary shell's exit/signal classification.
-    pub(in crate::runner) standard_shell: bool,
     pub(in crate::runner) target: TaskTarget,
     pub(in crate::runner) lock_wait_ms: u64,
     pub(in crate::runner) admission: Option<effigy_manifest::ManifestTaskAdmission>,
@@ -355,7 +352,6 @@ pub(in crate::runner) fn own<T>(
         std::process::id()
     );
     let mut owner = Owner {
-        standard_shell: plan.standard_shell,
         session,
         workloads: Vec::new(),
         waits,
@@ -382,7 +378,6 @@ pub(in crate::runner) fn own<T>(
 }
 
 struct Owner {
-    standard_shell: bool,
     session: EngineSession,
     workloads: Vec<Workload>,
     holds_environment: bool,
@@ -822,12 +817,8 @@ impl Owner {
             env,
             grace: GRACE,
             lifetime: Lifetime::Open(OpenReason::DevServer),
-            terminal: if self.standard_shell {
-                Terminal::Inherit { capture: false }
-            } else {
-                Terminal::Styled {
-                    pty: workload.spec.pty,
-                }
+            terminal: Terminal::Styled {
+                pty: workload.spec.pty,
             },
             label: workload.spec.name.clone(),
         };
@@ -1266,10 +1257,6 @@ impl Owner {
                     ),
                 }
             }
-            End::AllExited if plan.standard_shell => (
-                task_engine::workload_for_exit(first_failure.unwrap_or(0)),
-                None,
-            ),
             End::AllExited => match first_failure {
                 Some(code) => (WorkloadOutcome::Failed { code }, None),
                 None => (WorkloadOutcome::Succeeded, None),
@@ -1299,9 +1286,6 @@ impl Owner {
         });
         // Workload groups are stopped by the settle, in reverse effect order.
         drop(std::mem::take(&mut self.workloads));
-        if plan.standard_shell && matches!(end, End::AllExited) {
-            self.session.finish_output();
-        }
         let (outcome, warnings) = run.close_settled(workload, SETTLE_BUDGET);
         warn(&warnings);
         let summary = match &outcome {

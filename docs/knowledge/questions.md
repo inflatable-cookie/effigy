@@ -664,6 +664,10 @@ direction was an operator ruling by Tom on 2026-10-30.
 
 ### Workspace activation amendments
 
+These rulings record the design that preceded the retirement of the private
+activation route. [Contract 052 §8.7](contracts/052-runtime-kernel-contract.md#87-journalled-environment-apply)
+describes the current apply and historical journal receipts.
+
 Tom's base creator-attribution ruling above and the Effigy Supervisor's
 implementation amendments are distinct. Sources: Queue-held effigy#510 brief,
 “Owner ruling on configuration-only recreation (2026-10-31)” and its subsequent

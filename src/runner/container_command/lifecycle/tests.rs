@@ -1749,9 +1749,6 @@ impl UnpreparedDownFixture {
                 project: &policy.project_name,
                 backend: &crate::runner::environment::backend(&self.repo_root, policy),
                 retention: effigy_containers::environment::Retention::Persistent,
-                workdir: &self.repo_root,
-                primary_service: &policy.primary_service,
-                compose_files: &policy.compose_files,
             },
             || Ok(()),
         )

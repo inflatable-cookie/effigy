@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "effigy.container.up.v1 payload",
-  "description": "Successful detached container activation, including Barge reservation and environment custody evidence.",
+  "description": "Successful detached container activation with environment custody, persistent named volume dispositions, and Barge reservation evidence.",
   "type": "object",
   "required": ["schema", "schema_version", "ok", "container", "profile", "volumes"],
   "properties": {
@@ -12,6 +12,7 @@
     "profile": {"type": "string"},
     "environment": {
       "type": "object",
+      "description": "Selected backend and the environment journal record.",
       "properties": {
         "backend": {"type": "string"},
         "record": {

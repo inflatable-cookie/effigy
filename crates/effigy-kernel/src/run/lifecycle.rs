@@ -30,61 +30,6 @@ impl<'a> Run<'a> {
     }
 }
 impl Run<'_> {
-    /// Inspect the same retained Env sentinel after an ambiguous registration.
-    /// This does not clear poison, start a backup, qualify a helper birth or
-    /// grant permission for any new effect.
-    #[allow(dead_code)]
-    pub(crate) fn inspect_workspace_lifecycle(&self) -> Result<(), RunError> {
-        if self.root.is_machine() || self.owner.resource.kind() != crate::id::ResourceKind::Env {
-            return Err(RunError::refused(
-                "workspace lifecycle needs a checkout environment",
-            ));
-        }
-        self.require_environment_gate()?;
-        check_workspace_fence(self.store.conn(), &self.owner)?;
-        let row = journal::run(self.store.conn(), self.id)?;
-        if row.owner != self.owner.resource.name().to_string()
-            || row.generation != self.owner.generation
-            || matches!(row.phase, Phase::Stopping | Phase::Closed)
-        {
-            return Err(RunError::unavailable("workspace lifecycle run differs"));
-        }
-        let lease = self
-            .sentinel
-            .as_ref()
-            .ok_or_else(|| RunError::unavailable("retained sentinel unavailable"))?;
-        lease.verify_retained()?;
-        let owner = ident::process_identity(std::process::id())
-            .verified()
-            .cloned()
-            .ok_or_else(|| RunError::unavailable("workspace owner identity unavailable"))?;
-        let (kind, placement, recorded_owner, recorded_supervisor, recorded_sentinel): (
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        ) = self.store.conn().query_row(
-            "SELECT kind, placement, owner_identity, supervisor_identity, sentinel_identity FROM runs WHERE run_id=?1",
-            [self.id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-        )?;
-        let parse = |raw: Option<String>| -> Result<Option<ProcessIdentity>, RunError> {
-            Ok(raw.map(|value| serde_json::from_str(&value)).transpose()?)
-        };
-        if kind != "custody"
-            || placement != "detached"
-            || parse(recorded_owner)? != Some(owner.clone())
-            || parse(recorded_supervisor)? != Some(owner)
-            || parse(recorded_sentinel)? != Some(lease.identity.clone())
-        {
-            return Err(RunError::unavailable(
-                "workspace lifecycle evidence differs",
-            ));
-        }
-        Ok(())
-    }
-
     /// The lease is transferred only after the one fenced transaction commits.
     /// On refusal its sole write end closes, so an unregistered helper cannot
     /// outlive the failed registration. No second journal writer is exposed.

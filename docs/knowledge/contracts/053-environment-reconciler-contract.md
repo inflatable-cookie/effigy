@@ -125,63 +125,15 @@ workspace guest context fence.
   backend and releases nobody, and it adds no JSON payload beyond the command's
   error: `HeldBy` (a live holder protects the environment) and kernel journal
   contention stay distinct refusals.
-- **Effects.** An ordinary or reserved apply is journalled
-  `environment:gate-scoped-id-difference` with `Retain` settlement; a stop is
-  `environment:stop`, `Irreversible`. Recording either
-  disposition calls no adapter, so it needs no holder check. A launch failure
-  is `Failed` with proof; any other backend failure is `Unknown`, never
-  manufactured success (R5).
-- **Creation inference.** That apply record uses the same permit, gate,
-  retention and one caller deadline. Ordinary unsealed applies produce an explicit
-  unproven
-  outcome; only the sealed workspace route may attribute creation. Complete
-  before/after project inventories bind exact
-  full IDs to frozen service, project, managed, scope and checkout labels and
-  explicit image capabilities (052 §8.7): container image ID; reference plus
-  stable resolved image-inspect ID only for IDs created in this gate; digest-pinned
-  reference; or attached reference/config-hash with no resolved container-image ID.
-  Attached reference-only rows must match Compose's config hash for the merged
-  frozen render. A pre-window tag move underneath an attached container is
-  undetectable on this engine: the current lookup is never claimed as that
-  container's actual image (Supervisor under Tom’s standing delegation, 2026-10-31;
-  [Q-017 amendments](../questions.md#workspace-activation-amendments)). Nerdctl's absent one-off
-  flag requires actual project/service, name and frozen network corroboration.
-  Observed tag moves refuse; same-user retag/restore inside the gate is outside
-  the narrowed guarantee (Supervisor under Tom’s standing delegation, 2026-10-31;
-  [Q-017 amendments](../questions.md#workspace-activation-amendments)).
-  The post-apply service set must equal the frozen
-  set. Before apply, the workspace predecessor is allowed to remain attached or
-  be replaced for any Compose reason, including environment, mount and entrypoint
-  changes at the same image reference. Replacement requires its predecessor to
-  disappear and one new full ID absent from the complete pre-apply set. The
-  new-ID difference must equal that optional workspace replacement plus the
-  required fresh/recreated services; other attached dependencies retain their
-  exact IDs (Supervisor under Tom’s standing delegation, 2026-10-31;
-  [Q-017 amendments](../questions.md#workspace-activation-amendments); 052 §8.7). The record is
-  explicitly a gate-scoped inference, never an engine create response. A same-user
-  actor forging identical labels inside this exclusive window is outside the
-  v0.15 guarantee (Operator ruling (Tom, 2026-10-31, on the Supervisor’s recommendation);
-  [Q-017](../questions.md#q-017-workspace-client-and-operator-feedback-at-v015)).
-  An `Absent` reservation names an unknown desired successor,
-  including an authorized non-live predecessor replacement, and binds only this
-  run's exact new ID; an `Observed` target must retain its exact ID. #506's gated
-  compatibility check must refuse recreation of a live protected predecessor. The
-  unmerged integration retains the activation's owned artifact, alias and boxed
-  probe and its one absolute deadline; the gated reobserve is an independent
-  fresh backend read on that same deadline, fenced to the exact ID, never a
-  pass-through of an earlier observation, and it fails closed on unknown, changed
-  or missing evidence (Supervisor under Tom’s standing delegation, 2026-11-01;
-  [Q-017 amendments](../questions.md#workspace-activation-amendments)).
-  Every actual Compose input, including the generated Compose file, belongs to
-  the frozen render closure. Before hashing/apply the adapter verifies the file
-  list and exact bytes against that closure; a missing input refuses rather than
-  extending the seal from containers (Supervisor under Tom's standing delegation,
-  2026-11-01; [Q-017 amendments](../questions.md#workspace-activation-amendments)).
-  Failed apply or incomplete observations produce no creation
-  receipt. A retry reads only this run's journalled result and never reapplies or
-  invents a later receipt. `created_by(project, full_id)` reads that journal;
-  missing evidence is Unknown, never a global NoCreator claim. Retained records
-  remain readable after settle (effigy#510, 052 §8.7).
+- **Effects.** An apply is journalled as `environment:apply` with `Retain`
+  settlement. A stop is journalled as `environment:stop` with
+  `Irreversible` settlement. Recording either disposition calls no adapter
+  and needs no holder check. A launch failure with proof of non-occurrence
+  is `Failed`. Other backend failures are `Unknown` (R5).
+  The apply runs under the permit, with the owning run's context and deadline.
+  A retry in the same run reads its recorded result and never repeats the
+  backend command. Older apply receipts remain readable in the journal
+  (052 §8.7).
 - **Failed admission.** Once admission owns a run, its refusal retains the
   original cause and the typed cleanup outcome, including residue and recovery
   commands. Cleanup-context and settlement errors are reported alongside the
@@ -220,63 +172,11 @@ workspace guest context fence.
   exposed, and the activation still publishes `active`. A detached command
   reports that partial exposure per route rather than the whole activation's
   readiness and exposure as unverified (effigy#455).
-- **Reserved workspace ordering.** Supervisor ruling, 2026-11-01:
-  Phase 0 is CLI read-only checkout/backend/profile identity prevalidation;
-  a mismatch has zero preparation effects. Phase 1 is ordinary idempotent
-  `prepare_sources`/`prepare_container_up` and generated Compose preparation
-  in the CLI, before any seal, reservation or gate. This adds no new timeout
-  to ordinary preparation; retry reruns it.
-
-  The CLI hands **only declarative post-prep inputs** (paths, closure
-  list/identities, expected hashes, profile/backend identity and deadlines)
-  to the detached supervisor. The supervisor repeats read-only prevalidation,
-  then constructs and retains the **one `SealedPreflight` lease and frozen
-  plan in its own process**. No lease is serialized, reconstructed or
-  transferred. A mismatch between declared post-prep facts and the sealed
-  hash/closure refuses by name before apply; any change after sealing fails
-  the closure/hash check.
-
-  Supervisor Phase A holds `Gate(Env)` for one apply, target observation,
-  creator attribution and reserved target/platform binding, then parks the
-  same run and releases Env. The same reservation owner journals and runs
-  readiness, permissions, secrets, routes and declared host integrations.
-  Ordinary `container up` uses the same ordered runtime effects. Attached
-  failures run lifecycle cleanup; detached failures preserve Compose and partial
-  exposure; workspace failures retain the journal and exact reservation owner.
-  Workspace handoff then provisions the guest and renders the transition without
-  repeating gateway startup or route registration.
-  Gate-free integrations have a separate explicit budget (generous internal
-  default: ten minutes), checked before each step and after it returns.
-  Supported helper timeouts are capped to remaining budget; an overrun by a
-  non-interruptible helper refuses with `integration budget exhausted`.
-  This is not an interruptible preparation or integration guarantee.
-
-  Before publication, Phase B requires the entire policy-required integration
-  plan completed, reacquires Env and freshly revalidates reservation, exact
-  environment/session owner/run/generation, backend/target/boot/platform,
-  creator receipt and created-ID set, selection inputs, original reservation
-  deadline and integration budget. An empty or partial set of completion
-  markers is not proof of a complete plan. Guest publication, commit and
-  selection use that same guarded owner. A mismatch or expired budget refuses.
-  Reverse unwind uses a fresh cleanup budget. An uncleared Attempted or
-  Completed integration journal entry prevents reservation cancellation even
-  after both runs have settled; Retain is not external cleanup. No second
-  apply or owner may stand in for the original activation.
-  Custody effects are journalled and crash-recoverable. Readiness, secrets,
-  routes and host integrations are idempotent reconciled effects: after a
-  crash the next `up` repeats them, reproducing the same runtime secret files
-  and routes for unchanged inputs (Supervisor, 2026-11-01). Before commit,
-  unwind follows the ordinary reverse best-effort order. An unknown external
-  effect leaves the reservation recoverable and reports `integration effects
-  unsettled; re-run up`; it never reports settlement based on an invented
-  receipt. Authenticated integration receipts are deferred beyond v0.15.
 - **One apply.** `compose up -d --build --remove-orphans`, with no recreate
   flag, from the render. Compose recreates exactly the services whose rendered
   configuration changed (its own `com.docker.compose.config-hash`), so an
   edited image, environment or mount is applied by the next `up` without a
-  `down`. Effigy adds no per-service digest label. Attached reference-only image
-  evidence requires a bounded read of Compose's own `config --hash` over the
-  ordered frozen files; this observation is not a second apply. Partial
+  `down`. Effigy adds no per-service digest label. Partial
   extra-hosts overrides inherit the base service's network declarations. An
   apply failure is an error naming the service and Compose's own output; no
   failure is logged as a warning and continued.

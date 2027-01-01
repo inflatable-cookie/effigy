@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use effigy_containers::environment::{
-    self as engine, Applied, BackendError, BackendSelection, CreationOutcome, EnvContext, EnvError,
-    EnvRecord, EnvRef, HoldError, Idle, IdleArm, IdleArmFence, Operation, Retention, Session, Up,
+    self as engine, Applied, BackendError, BackendSelection, EnvContext, EnvError, EnvRecord,
+    EnvRef, HoldError, Idle, IdleArm, IdleArmFence, Operation, Retention, Session, Up,
 };
 use effigy_containers::exec::ContainerExecError;
 use effigy_containers::EffectiveContainerPolicy;
@@ -297,10 +297,6 @@ fn verified(running: bool) -> Observed<bool> {
 pub(in crate::runner) struct BringUp {
     env: EnvRef,
     repo_root: PathBuf,
-    /// The apply's creation evidence. Ordinary unsealed applies report an
-    /// unproven outcome; only the sealed workspace route can attribute IDs.
-    /// `None` when the environment was held and no apply ran.
-    pub(in crate::runner) creation: Option<CreationOutcome>,
     pub(in crate::runner) holders: Vec<RunId>,
 }
 
@@ -331,16 +327,11 @@ pub(in crate::runner) fn reconcile(
     let ctx = context(&policy.repo_root)?;
     prepare_apply(repo_root, policy)?;
     let backend = backend(repo_root, policy);
-    let outcome = engine::reconcile(
-        &ctx,
-        &env,
-        up(repo_root, policy, &backend, retention),
-        || {
-            prepare_isolated_mount_points(repo_root, policy)
-                .map_err(|error| BackendError::Failed(error.to_string()))?;
-            apply()
-        },
-    )
+    let outcome = engine::reconcile(&ctx, &env, up(policy, &backend, retention), || {
+        prepare_isolated_mount_points(repo_root, policy)
+            .map_err(|error| BackendError::Failed(error.to_string()))?;
+        apply()
+    })
     .map_err(error)?;
     finish_reconcile(policy, &env, outcome)
 }
@@ -384,7 +375,7 @@ pub(in crate::runner) fn reconcile_owned(
     let outcome = engine::reconcile_owned(
         &ctx,
         &env,
-        up(repo_root, policy, &backend, retention),
+        up(policy, &backend, retention),
         |run, effect, deadline| {
             check_staged_secrets()?;
             // Q-011 permits ordinary applies when holders are unreadable, but
@@ -424,7 +415,6 @@ pub(in crate::runner) fn reconcile_owned(
 
 /// The one `Up` a bring-up's apply describes, shared by both reconcile paths.
 fn up<'a>(
-    repo_root: &'a Path,
     policy: &'a EffectiveContainerPolicy,
     backend: &'a BackendSelection,
     retention: Retention,
@@ -434,9 +424,6 @@ fn up<'a>(
         project: &policy.project_name,
         backend,
         retention,
-        workdir: repo_root,
-        primary_service: &policy.primary_service,
-        compose_files: &policy.compose_files,
     }
 }
 
@@ -471,9 +458,9 @@ fn prepare_isolated_mount_points(
 fn finish_reconcile(
     policy: &EffectiveContainerPolicy,
     env: &EnvRef,
-    outcome: engine::BringUp,
+    outcome: Applied,
 ) -> Result<BringUp, RunnerError> {
-    match &outcome.applied {
+    match &outcome {
         Applied::HeldByRuns(holders) => {
             bringup_counts::bump(bringup_counts::Count::HeldWarning);
             eprintln!(
@@ -492,14 +479,13 @@ fn finish_reconcile(
         ),
         Applied::Reconciled => {}
     }
-    let holders = match outcome.applied {
+    let holders = match outcome {
         Applied::HeldByRuns(holders) => holders,
         _ => Vec::new(),
     };
     Ok(BringUp {
         env: env.clone(),
         repo_root: policy.repo_root.clone(),
-        creation: outcome.creation,
         holders,
     })
 }

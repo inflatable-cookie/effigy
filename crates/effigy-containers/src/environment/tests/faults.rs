@@ -165,7 +165,11 @@ fn recover_and_check(scenario: Scenario, home: &Path, label: &str) {
 
 #[test]
 fn faults_reconciler_boundaries_share_one_table() {
-    for scenario in [Scenario::Up, Scenario::Down, Scenario::Reset] {
+    if let Ok(scenario) = std::env::var(CHILD_SCENARIO) {
+        faults_reconciler_boundaries(Scenario::parse(&scenario));
+        return;
+    }
+    for scenario in Scenario::ALL {
         faults_reconciler_boundaries(scenario);
     }
 }
@@ -249,10 +253,7 @@ fn faults_reconciler_boundaries(scenario: Scenario) {
         prepare(scenario, fresh.path());
         let status = std::process::Command::new(std::env::current_exe().expect("test exe"))
             .arg("--exact")
-            .arg(format!(
-                "environment::tests::faults::faults_reconciler_boundaries_{}",
-                scenario.name()
-            ))
+            .arg("environment::tests::faults::faults_reconciler_boundaries_share_one_table")
             .arg("--nocapture")
             .current_dir(fresh.path())
             .env(CHILD, target.to_string())

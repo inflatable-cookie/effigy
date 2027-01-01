@@ -366,21 +366,19 @@ pub(super) fn listener_exposure_failure(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_container_up_result(
     repo_root: &Path,
     plan: &ContainerUpPlan,
     health: Option<&'static str>,
     integrations: ContainerUpRuntimeIntegrations,
     volumes: &[effigy_containers::exec::UpVolumeEntry],
-    creation: Option<&effigy_containers::environment::CreationOutcome>,
     reservation: Option<&Reservation>,
     output_json: bool,
 ) -> Result<String, RunnerError> {
     if plan.attach_mode == EffectiveAttachMode::Detached {
         let mut report = detached_container_up_report(plan, health, integrations);
         if output_json {
-            annotate_environment_record(&mut report, &plan.policy, creation);
+            annotate_environment_record(&mut report, &plan.policy);
             report.json["volumes"] =
                 serde_json::to_value(volumes).expect("up volume entries serialize");
             report.json["barge_lease"] = match reservation {
@@ -452,50 +450,17 @@ fn detached_container_up_report(
 fn annotate_environment_record(
     report: &mut ContainerCommandReport,
     policy: &EffectiveContainerPolicy,
-    creation: Option<&effigy_containers::environment::CreationOutcome>,
 ) {
     let view = EnvironmentView::read(&policy.repo_root, policy);
     let mut record = view.json();
     let record = record["record"].take();
     if let Some(json) = report.json.as_object_mut() {
-        let mut environment = serde_json::json!({
+        let environment = serde_json::json!({
             "retention": record["retention"],
             "backend": view.backend.label(),
             "backend_reason": view.backend.reason.describe(),
             "record": record,
         });
-        if let Some(creation) = creation {
-            let object = environment.as_object_mut().expect("object");
-            match creation.unproven() {
-                // Only a complete gate-scoped inference reports created IDs.
-                // Ordinary unsealed applies and uncertain observations say why
-                // they provide no workspace attribution (effigy#510).
-                Some(reason) => {
-                    object.insert(
-                        "creation_unproven".to_owned(),
-                        serde_json::Value::String(reason.to_owned()),
-                    );
-                }
-                None => {
-                    if let Some(receipt) = creation.receipt() {
-                        object.insert(
-                            "creation_image_identities".to_owned(),
-                            serde_json::json!(receipt.image_identities()),
-                        );
-                    }
-                    object.insert(
-                        "created_container_ids".to_owned(),
-                        serde_json::Value::Array(
-                            creation
-                                .created_ids()
-                                .into_iter()
-                                .map(serde_json::Value::String)
-                                .collect(),
-                        ),
-                    );
-                }
-            }
-        }
         json.insert("environment".to_owned(), environment);
     }
 }

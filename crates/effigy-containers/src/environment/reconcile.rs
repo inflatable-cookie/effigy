@@ -47,8 +47,12 @@ use super::record::{EngineRecord, EnvRecord, EnvState};
 /// Journal kind of a backend stop. Reported, never replayed (D3).
 pub const STOP_EFFECT: &str = "environment:stop";
 
-/// The phase one apply (and the create it reports) runs in, in the operator's
-/// own words.
+/// Journal kind of a backend apply. Reported, never replayed.
+const APPLY_EFFECT: &str = "environment:apply";
+/// Old journals keep their original kind and opaque receipt.
+const LEGACY_APPLY_EFFECT: &str = "environment:gate-scoped-id-difference";
+
+/// The apply phase, in the operator's own words.
 const APPLY_PHASE: &str = "reconciling the backend";
 
 /// The phase one backend stop runs in. It keeps no concise label, so the
@@ -172,20 +176,6 @@ impl<'r> EnvContext<'r> {
             root,
             cx,
             cleanup_budget,
-        })
-    }
-
-    /// A child operation that cannot outlive a workspace publication budget.
-    pub fn bounded_until(&self, deadline: Instant) -> Result<Self, EnvError> {
-        if Instant::now() >= deadline {
-            return Err(EnvError::Kernel(RunError::unavailable(
-                "workspace publication deadline expired",
-            )));
-        }
-        Ok(Self {
-            root: self.root,
-            cx: self.cx.child_until(deadline),
-            cleanup_budget: self.cleanup_budget,
         })
     }
 
@@ -819,96 +809,11 @@ impl<'r> EnvRun<'r> {
     }
 
     /// Publishes the environment's render as the object it points at.
-    pub(super) fn verify_compose_inputs(
-        &self,
-        closure: &Closure,
-        files: &[std::path::PathBuf],
-        workdir: &std::path::Path,
-    ) -> Result<(), EnvError> {
-        let expected_checkout = self
-            .env
-            .checkout
-            .token()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        let actual_checkout = effigy_core::worktree_scope::checkout_token(workdir)
-            .map_err(|error| EnvError::Invalid(error.to_string()))?;
-        if actual_checkout.as_deref() != Some(expected_checkout.as_str()) {
-            return Err(EnvError::Invalid(
-                "Compose workdir belongs to another checkout".into(),
-            ));
-        }
-        let object = match Objects::resolve(
-            &self
-                .cx
-                .operation()
-                .observe()
-                .map_err(|_| EnvError::Invalid("cannot observe sealed render".into()))?,
-            self.root,
-            &self.env.resource,
-            effigy_kernel::objects::Role::Desired,
-        ) {
-            Observed::Verified(object, _) if object.closure.digest() == closure.digest() => object,
-            _ => {
-                return Err(EnvError::Invalid(
-                    "sealed desired render is unavailable".into(),
-                ))
-            }
-        };
-        let metadata = closure
-            .files()
-            .get("inputs/environment.json")
-            .ok_or_else(|| {
-                EnvError::Invalid("sealed render has no Compose input inventory".into())
-            })?;
-        let metadata: serde_json::Value = serde_json::from_slice(metadata)
-            .map_err(|error| EnvError::Invalid(error.to_string()))?;
-        let names: Vec<String> =
-            serde_json::from_value(metadata.get("compose_files").cloned().ok_or_else(|| {
-                EnvError::Invalid("sealed render has no Compose input inventory".into())
-            })?)
-            .map_err(|error| EnvError::Invalid(error.to_string()))?;
-        if names.is_empty()
-            || names.iter().any(|name| !closure.files().contains_key(name))
-            || files
-                != names
-                    .iter()
-                    .map(|name| object.path.join(name))
-                    .collect::<Vec<_>>()
-        {
-            return Err(EnvError::Invalid(
-                "Compose input paths or order differ from the sealed closure".into(),
-            ));
-        }
-        Ok(())
-    }
-
     pub fn publish_desired(&mut self, closure: &Closure) -> Result<String, EnvError> {
         self.phase("publishing the desired render", None);
         let result = Objects::publish_desired(&mut self.run, closure);
         let id = self.kernel(result)?;
         self.progress.detail_event(format!("published render {id}"));
-        Ok(id)
-    }
-
-    /// Publish a preflight seal's closure as this environment's desired render.
-    ///
-    /// This is the same fenced publication as `publish_desired` — one journalled
-    /// intent, one objects gate, one reference transaction — but it consumes the
-    /// kernel receipt a preflight verified, which the publisher re-verifies under
-    /// this run's `Gate(Env)` before promoting. No other route can turn a seal
-    /// into canonical bytes.
-    pub fn publish_sealed_desired(
-        &mut self,
-        sealed: &effigy_kernel::objects::SealedPreflight,
-        closure: &Closure,
-    ) -> Result<String, EnvError> {
-        self.phase("publishing the sealed render", None);
-        let result = Objects::publish_sealed_desired(&mut self.run, sealed, closure);
-        let id = self.kernel(result)?;
-        self.progress
-            .detail_event(format!("published sealed render {id}"));
         Ok(id)
     }
 
@@ -985,42 +890,30 @@ impl<'r> EnvRun<'r> {
         })
     }
 
-    /// Journal one ordinary Compose apply and its complete gate-scoped ID
-    /// difference. An incomplete observation produces no attribution receipt.
-    pub fn create_with(
+    /// Journal one Compose apply under the environment permit, then run it
+    /// using this owner's effect context and deadline.
+    pub(super) fn apply_owned(
         &mut self,
-        backend: &mut dyn super::backend::EnvironmentBackend,
         selection: &BackendSelection,
-        request: super::creation::CreationRequest<'_>,
-        apply: impl FnOnce() -> Result<(), BackendError>,
-    ) -> Result<super::creation::CreationOutcome, EnvError> {
-        self.create_with_owned(backend, selection, request, |_, _, _| apply())
-    }
-
-    pub(super) fn create_with_owned(
-        &mut self,
-        backend: &mut dyn super::backend::EnvironmentBackend,
-        selection: &BackendSelection,
-        request: super::creation::CreationRequest<'_>,
+        project: &str,
+        deadline: Instant,
         apply: impl FnOnce(&mut Run<'_>, &EffectContext, Instant) -> Result<(), BackendError>,
-    ) -> Result<super::creation::CreationOutcome, EnvError> {
-        use super::creation::{self, RecordedCreation};
-        let mut request = request;
-        if let Deadline::At(deadline) = self.cx.operation().deadline() {
-            request.deadline = request.deadline.min(deadline);
-        }
+    ) -> Result<(), EnvError> {
+        let deadline = match self.cx.operation().deadline() {
+            Deadline::At(original) => deadline.min(original),
+            Deadline::Open(_) => deadline,
+        };
         let env = self.env.name.clone();
         self.settle_interrupted_holders()?;
         let checked = permit(&mut self.run, None).map(|_| ());
         self.kernel(checked)?;
-        if let Some(outcome) = self.journalled_creation()? {
-            return Ok(outcome);
+        if self.apply_already_recorded()? {
+            return Ok(());
         }
         let payload = json!({
             "engine": selection.engine.as_str(),
             "context": selection.context,
-            "project": request.project,
-            "primary_service": request.primary_service,
+            "project": project,
         });
         let mut transition_permit = permit(&mut self.run, None).map_err(|error| {
             self.failed = true;
@@ -1029,7 +922,7 @@ impl<'r> EnvRun<'r> {
         let event = backend_event(&payload);
         let spec = EffectSpec {
             target: transition_permit.fence().clone(),
-            kind: creation::CREATE_EFFECT.to_owned(),
+            kind: APPLY_EFFECT.to_owned(),
             payload,
             settlement: Settlement::Retain,
             required: true,
@@ -1046,42 +939,19 @@ impl<'r> EnvRun<'r> {
                 return Err(EnvError::from_run(&env, error));
             }
         };
-        // Both observations and the one apply run inside this EnvRun's gate.
-        // An incomplete window can never mint an attribution receipt.
-        let window = if request.required {
-            creation::CreationWindow::open(backend, request)
-        } else {
-            Err(super::CreationRefusal::Unknown(
-                "ordinary apply requested no sealed workspace attribution".into(),
-            ))
-        };
         let checked = permit(&mut self.run, None).map(|_| ());
         self.kernel(checked)?;
-        if Instant::now() >= request.deadline {
+        if Instant::now() >= deadline {
             self.failed = true;
             return Err(EnvError::Backend(BackendError::NotStarted(
-                "apply deadline expired during pre-observation".into(),
+                "apply deadline expired before starting the backend".into(),
             )));
-        }
-        if request.required {
-            if let Err(reason) = &window {
-                let message = reason.to_string();
-                let recorded = self.run.failed(
-                    &ticket,
-                    AbsenceProof::NoFile {
-                        name: message.clone(),
-                    },
-                );
-                self.kernel(recorded)?;
-                self.failed = true;
-                return Err(EnvError::Backend(BackendError::NotStarted(message)));
-            }
         }
         let outcome = match fault("EnvBackendBefore") {
             Err(error) => Err(BackendError::NotStarted(error.to_string())),
             Ok(()) => {
-                let effect = self.cx.child_until(request.deadline);
-                let outcome = apply(&mut self.run, &effect, request.deadline);
+                let effect = self.cx.child_until(deadline);
+                let outcome = apply(&mut self.run, &effect, deadline);
                 match (outcome, fault("EnvBackendAfter")) {
                     (Ok(()), Err(error)) => Err(BackendError::Uncertain(error.to_string())),
                     (outcome, _) => outcome,
@@ -1112,99 +982,39 @@ impl<'r> EnvRun<'r> {
         }
         let checked = permit(&mut self.run, None).map(|_| ());
         self.kernel(checked)?;
-        let record = match window.and_then(|window| window.close(backend, request)) {
-            Ok(creation::InventoryDifference {
-                expected_created,
-                workspace_predecessor,
-                image_identities,
-                reference_resolutions,
-                compose_files,
-                created,
-                attached,
-                observed,
-            }) => RecordedCreation::Attributed(Box::new(creation::AttributedCreation {
-                engine: selection.engine.as_str().to_owned(),
-                context: selection.context.clone(),
-                project: request.project.to_owned(),
-                primary_service: request.primary_service.to_owned(),
-                generation: self.fence().generation.get(),
-                observed,
-                workdir: request.workdir.to_path_buf(),
-                expected_created,
-                workspace_predecessor,
-                image_identities,
-                reference_resolutions,
-                compose_files,
-                created,
-                attached,
-            })),
-            Err(reason) if request.required => {
-                let message = reason.to_string();
-                let recorded = self
-                    .run
-                    .unknown(&ticket, UnknownReason::Inconsistent(message.clone()));
-                self.kernel(recorded)?;
-                self.failed = true;
-                return Err(EnvError::Backend(BackendError::Uncertain(message)));
-            }
-            Err(reason) => RecordedCreation::Unproven {
-                project: request.project.to_owned(),
-                reason: reason.to_string(),
-            },
-        };
-        let recorded = creation::stored(record.clone())
-            .map_err(|error| EnvError::Invalid(error.to_string()))?;
         let written = self
             .run
-            .applied(&ticket, recorded)
+            .applied(&ticket, Value::Bool(true))
             .and_then(|()| self.run.completed(&ticket, RequiredObligation::Applied));
         if let Err(error) = written {
             self.failed = true;
             return Err(EnvError::from_run(&env, error));
         }
-        Ok(creation::outcome(&self.env.resource, self.run.id(), record))
+        Ok(())
     }
 
-    /// The record this run already journalled, or nothing. A retry of one
-    /// activation never runs a second apply, and a create without an applied
-    /// result stays unproven rather than being re-invented from the engine.
-    fn journalled_creation(
-        &mut self,
-    ) -> Result<Option<super::creation::CreationOutcome>, EnvError> {
-        use super::creation;
+    /// A retry in this run never dispatches the backend a second time.
+    fn apply_already_recorded(&mut self) -> Result<bool, EnvError> {
         use effigy_kernel::run::EffectState;
-        let journalled = self.kernel(self.run.effects())?;
-        let Some(existing) = journalled
-            .into_iter()
-            .find(|effect| effect.spec.kind == creation::CREATE_EFFECT)
-        else {
-            return Ok(None);
-        };
-        match (existing.state, existing.receipt) {
-            // A retained effect is an applied one whose settlement only recorded
-            // that the stack outlives the run.
-            (EffectState::Applied | EffectState::Retained, Some(receipt)) => {
-                let stored = creation::decode_stored(&receipt).map_err(EnvError::Invalid)?;
-                Ok(Some(creation::outcome(
-                    &self.env.resource,
-                    self.run.id(),
-                    stored.record().clone(),
-                )))
-            }
-            (state, _) => Err(EnvError::Backend(BackendError::Uncertain(format!(
-                "this activation's create effect is {} and has no authenticated result; the next \
-                 activation reconciles it instead of attributing a container this run never \
-                 recorded creating",
-                state.label()
-            )))),
-        }
-    }
 
-    /// The complete creator receipt already recorded by this exact run.
-    pub fn workspace_creation_receipt(&mut self) -> Result<super::CreationReceipt, EnvError> {
-        self.journalled_creation()?
-            .and_then(|outcome| outcome.receipt().cloned())
-            .ok_or_else(|| EnvError::Invalid("activation has no complete creator receipt".into()))
+        let journalled = self.kernel(self.run.effects())?;
+        let Some(existing) = journalled.into_iter().find(|effect| {
+            matches!(
+                effect.spec.kind.as_str(),
+                APPLY_EFFECT | LEGACY_APPLY_EFFECT
+            )
+        }) else {
+            return Ok(false);
+        };
+        if matches!(existing.state, EffectState::Applied | EffectState::Retained)
+            && existing.receipt.is_some()
+        {
+            return Ok(true);
+        }
+        Err(EnvError::Backend(BackendError::Uncertain(format!(
+            "this activation's backend apply is {} and has no confirmed outcome; run up again to reconcile",
+            existing.state.label()
+        ))))
     }
 
     /// The one backend stop: journalled under a permit, then published
@@ -1395,16 +1205,6 @@ impl<'r> EnvRun<'r> {
         Ok(())
     }
 
-    /// Preserve the caller's one absolute budget across external observations.
-    pub fn observation_deadline(&self, requested: Instant) -> Instant {
-        match self.cx.operation().deadline() {
-            Deadline::At(original) => requested.min(original),
-            Deadline::Open(_) => requested,
-        }
-    }
-
-    /// Recheck the apply's journalled inventory under its exact claimed
-    /// reservation, before the caller binds a target. Missing evidence refuses.
     pub fn finish(self, ok: bool) -> Result<CleanupOutcome, EnvError> {
         self.finish_recoverable(ok).map_err(|(error, _run)| error)
     }
@@ -1475,9 +1275,7 @@ impl<'r> EnvRun<'r> {
     pub(super) fn phase(&self, phase: impl Into<String>, count: Option<(u64, u64)>) {
         let phase = phase.into();
         let label = match phase.as_str() {
-            "publishing the desired render" | "publishing the sealed render" => {
-                Some("Saving stack")
-            }
+            "publishing the desired render" => Some("Saving stack"),
             "writing the environment record" => Some("Saving environment"),
             APPLY_PHASE => Some("Updating containers"),
             STOP_BACKEND_PHASE => None,
@@ -1613,7 +1411,7 @@ pub(crate) fn new_run_id() -> Result<RunId, EnvError> {
 #[cfg(test)]
 mod tests {
     use super::super::record::Retention;
-    use super::super::tests::{bring_up, closure, env, holder, home, root, Fake};
+    use super::super::tests::{bring_up, closure, env, holder, home, root, Fake, PROJECT};
     use super::*;
 
     fn refused_after_admission<'r>(run: EnvRun<'r>) -> EnvAdmissionFailure<'r> {
@@ -1823,12 +1621,11 @@ mod tests {
             matches!(&holders, Observed::Verified(rows, _) if rows.len() == 1),
             "{holders:?}"
         );
-        let mut backend = super::super::tests::Fake::new();
-        let refused = run.create_with(
-            &mut backend,
+        let refused = run.apply_owned(
             &super::super::tests::selection(),
-            super::super::tests::create_request(),
-            || panic!("a refused transition never reaches the backend"),
+            PROJECT,
+            Instant::now() + RUN_BUDGET,
+            |_, _, _| panic!("a refused transition never reaches the backend"),
         );
         assert!(
             matches!(refused, Err(EnvError::HeldBy { .. })),

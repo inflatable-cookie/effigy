@@ -1,0 +1,1 @@
+Removed the retired sealed-workspace container engine and the `environment.creation_unproven`, `environment.created_container_ids`, and `environment.creation_image_identities` fields from detached `effigy container up --json`. Existing run journals remain readable, and `volumes` still reports persistent named volume dispositions.

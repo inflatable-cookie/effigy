@@ -592,7 +592,6 @@ fn run_container_up_inner(
             health,
             integrations,
             &volumes,
-            bring_up.creation.as_ref(),
             reservation.as_ref(),
             output_json,
         )?;
