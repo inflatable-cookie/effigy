@@ -570,6 +570,14 @@ fn dead_retire_removes_only_the_stacks_whose_checkout_is_gone() {
     assert_eq!(scopes.len(), 1, "{report}");
     assert_eq!(scopes[0]["checkout"], dead);
     assert_eq!(scopes[0]["ok"], true);
+    assert_eq!(
+        report,
+        serde_json::json!({
+            "schema": "effigy.container.retire-dead.v1", "schema_version": 2,
+            "scopes": [{"checkout": dead, "ok": true, "report": scopes[0]["report"]}],
+            "unknown": []
+        })
+    );
     assert!(names(&scopes[0]["report"]["removed"]).contains(&"dead-web-1".to_owned()));
     assert_eq!(
         fixture.state_lines("containers"),

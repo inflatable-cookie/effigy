@@ -911,16 +911,19 @@ pub(in crate::runner) fn down_hook_with_fence(
                     "[error] refused container down for `{}`: {}",
                     policy.name, refusal.reason
                 );
-                report.json["ok"] = serde_json::json!(false);
-                report.json["backend_stop"] = serde_json::json!("not_dispatched");
-                report.json["volume_disposition"] = serde_json::json!("preserved");
-                report.json["gateway_routes_removed"] = serde_json::json!(false);
-                report.json["barge_lease"] =
-                    serde_json::json!(effigy_runtime::write::BargeLeaseReturn::Error {
-                        lease_id: refusal.observed_lease_id.clone(),
-                        error: refusal.reason.clone(),
-                    });
-                report.json["lease_fence"] = refusal.details.clone();
+                let lease = effigy_runtime::write::BargeLeaseReturn::Error {
+                    lease_id: refusal.observed_lease_id.clone(),
+                    error: refusal.reason.clone(),
+                };
+                effigy_runtime::write::DownReportFields::FenceRefusal {
+                    ok: false,
+                    backend_stop: "not_dispatched",
+                    volume_disposition: "preserved",
+                    gateway_routes_removed: false,
+                    barge_lease: &lease,
+                    lease_fence: &refusal.details,
+                }
+                .apply(&mut report);
                 effigy_runtime::EffigyRuntimeError::PartialContainerDown {
                     report: Box::new(report),
                     errors: vec![refusal.reason],

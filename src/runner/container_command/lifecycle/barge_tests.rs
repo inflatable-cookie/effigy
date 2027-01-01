@@ -323,6 +323,14 @@ fn detached_json_attests_to_fresh_persistent_and_borrowed_lease_custody() {
     );
     let lease = fixture.only_lease();
     validate_payload(&up, UP_SCHEMA);
+    assert_eq!(
+        up["barge_lease"],
+        serde_json::json!({
+            "status": "leased", "lease_id": lease.id, "revision": lease.revision,
+            "owner": lease.owner, "profile": lease.profile, "project": lease.project,
+            "fresh": true, "borrowed": false, "held": false, "ended": null
+        })
+    );
     assert_eq!(up["barge_lease"]["status"], "leased");
     assert_eq!(up["barge_lease"]["lease_id"], lease.id);
     assert_eq!(up["barge_lease"]["profile"], lease.profile);
@@ -345,6 +353,13 @@ fn detached_json_attests_to_fresh_persistent_and_borrowed_lease_custody() {
 
     let status = json_report(fixture.cli(&["container", "status", "--json"]).unwrap());
     validate_payload(&status, STATUS_SCHEMA);
+    assert_eq!(
+        status["barge_lease"],
+        serde_json::json!({
+            "status": "leased", "lease_id": lease.id, "revision": lease.revision,
+            "owner": lease.owner, "ended": null, "held": false
+        })
+    );
     assert_eq!(status["barge_lease"]["status"], "leased");
     assert_eq!(status["barge_lease"]["lease_id"], lease.id);
     assert!(status["barge_lease"]["ended"].is_null());
@@ -362,7 +377,7 @@ fn detached_json_attests_to_fresh_persistent_and_borrowed_lease_custody() {
     assert_eq!(down["volume_disposition"], "preserved");
     assert_eq!(down["backend_stop"], "completed");
     let status = json_report(fixture.cli(&["container", "status", "--json"]).unwrap());
-    assert_eq!(status["barge_lease"]["status"], "none");
+    assert_eq!(status["barge_lease"], serde_json::json!({"status": "none"}));
     validate_payload(&status, STATUS_SCHEMA);
 
     let held_up = || {
@@ -408,7 +423,12 @@ fn unreadable_barge_records_are_reported_and_block_a_clean_down_claim() {
 
     let status = json_report(fixture.cli(&["container", "status", "--json"]).unwrap());
     validate_payload(&status, STATUS_SCHEMA);
-    assert_eq!(status["barge_lease"]["status"], "unreadable");
+    assert_eq!(
+        status["barge_lease"],
+        serde_json::json!({
+            "status": "unreadable", "error": status["barge_lease"]["error"]
+        })
+    );
     assert!(status["barge_lease"]["error"]
         .as_str()
         .unwrap()
@@ -1010,6 +1030,25 @@ fn up_and_status_emit_revision_and_owner_and_down_fences_on_expected_lease() {
     assert_ne!(wrong_id.process_exit_code(), 0);
     let wrong_id_json = wrong_id.json_error_value().expect("structured refusal");
     validate_payload(&wrong_id_json, DOWN_SCHEMA);
+    let reason = format!("observed Barge lease `{}` does not match expected lease `lease-wrong`; refusing teardown without stopping containers", lease.id);
+    assert_eq!(
+        wrong_id_json["lease_fence"],
+        serde_json::json!({
+            "mismatch": "lease_id_mismatch", "reason": reason,
+            "expected_lease_id": "lease-wrong", "expected_lease_revision": null,
+            "expected_owner": lease.owner,
+            "observed": {"status": "leased", "lease_id": lease.id, "revision": lease.revision,
+                "owner": lease.owner, "ended": null, "held": false}
+        })
+    );
+    assert_eq!(
+        wrong_id_json["barge_lease"],
+        serde_json::json!({
+            "status": "error", "lease_id": lease.id, "error": reason
+        })
+    );
+    assert_eq!(wrong_id_json["volume_disposition"], "preserved");
+    assert_eq!(wrong_id_json["gateway_routes_removed"], false);
     assert_eq!(wrong_id_json["ok"], false);
     assert_eq!(wrong_id_json["backend_stop"], "not_dispatched");
     assert_eq!(
@@ -1086,7 +1125,21 @@ fn up_and_status_emit_revision_and_owner_and_down_fences_on_expected_lease() {
         .expect_err("absent lease must refuse");
     let absent_json = absent_err.json_error_value().expect("structured refusal");
     validate_payload(&absent_json, DOWN_SCHEMA);
-    assert_eq!(absent_json["lease_fence"]["mismatch"], "absent");
+    let reason = &absent_json["lease_fence"]["reason"];
+    assert_eq!(
+        absent_json["lease_fence"],
+        serde_json::json!({
+            "mismatch": "absent", "reason": reason, "expected_lease_id": lease.id,
+            "expected_lease_revision": null, "expected_owner": lease.owner,
+            "observed": {"status": "none"}
+        })
+    );
+    assert_eq!(
+        absent_json["barge_lease"],
+        serde_json::json!({
+            "status": "error", "lease_id": null, "error": reason
+        })
+    );
 }
 
 #[test]
