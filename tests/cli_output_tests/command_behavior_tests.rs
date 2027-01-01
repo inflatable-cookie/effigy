@@ -3341,7 +3341,6 @@ case "$*" in
       logs)
         case "$*" in
           *"--follow"*)
-            : > "$EFFIGY_TEST_LOG_FOLLOW_FILE"
             if [ -n "${EFFIGY_TEST_ORPHAN_FILE:-}" ]; then
               sh -c 'trap "" TERM INT; sleep 1.5; printf orphaned > "$EFFIGY_TEST_ORPHAN_FILE"' &
             fi
@@ -3350,6 +3349,7 @@ case "$*" in
               owned_log_child=$!
               trap 'set +e; kill -TERM "$owned_log_child"; wait "$owned_log_child"; child_exit=$?; printf "pid=%s exit=%s positively_waited\n" "$owned_log_child" "$child_exit" > "$EFFIGY_TEST_LOG_SETTLED_FILE"; exit 0' TERM INT
             fi
+            : > "$EFFIGY_TEST_LOG_FOLLOW_FILE"
             while true; do
               sleep 1
             done
