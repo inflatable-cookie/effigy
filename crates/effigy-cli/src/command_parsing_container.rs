@@ -85,6 +85,7 @@ where
     let mut attach = false;
     let mut detach = false;
     let mut no_vm_cache_drop = false;
+    let mut require_fresh_volumes = false;
     let mut system: Option<String> = None;
 
     while let Some(arg) = args.next() {
@@ -92,6 +93,7 @@ where
             "--attach" => attach = true,
             "--detach" => detach = true,
             "--no-vm-cache-drop" => no_vm_cache_drop = true,
+            "--require-fresh-volumes" => require_fresh_volumes = true,
             "--system" => system = Some(parse_system_selector(&mut args, name.as_deref())?),
             other => shared_flag_arm!(other, &mut args, common, HelpTopic::Container),
         }
@@ -104,6 +106,7 @@ where
             attach,
             detach,
             no_vm_cache_drop,
+            require_fresh_volumes,
         },
         repo_override: common.repo_override,
         output_json: common.output_json,
@@ -1782,6 +1785,106 @@ mod no_vm_cache_drop_tests {
                     if name.as_deref() == expected_name && no_vm_cache_drop == expected_flag
             ));
         }
+    }
+
+    #[test]
+    fn container_up_parses_require_fresh_volumes_flag_and_help_lists_it() {
+        for (argv, expected_name, expected_flag) in [
+            (&["container", "up"][..], None, false),
+            (
+                &["container", "up", "--detach", "--require-fresh-volumes"],
+                None,
+                true,
+            ),
+            (
+                &[
+                    "container",
+                    "web",
+                    "up",
+                    "--detach",
+                    "--require-fresh-volumes",
+                ],
+                Some("web"),
+                true,
+            ),
+        ] {
+            let Command::Container(container) = parse(argv) else {
+                panic!("expected container command for {argv:?}");
+            };
+            assert!(matches!(
+                container.subcommand,
+                ContainerSubcommand::Up {
+                    name,
+                    require_fresh_volumes,
+                    ..
+                } if name.as_deref() == expected_name && require_fresh_volumes == expected_flag
+            ));
+        }
+
+        #[derive(Default)]
+        struct Capture(String);
+        impl crate::help::HelpRenderer for Capture {
+            fn text(&mut self, body: &str) -> crate::help::HelpResult<()> {
+                self.0.push_str(body);
+                self.0.push('\n');
+                Ok(())
+            }
+            fn section(&mut self, title: &str) -> crate::help::HelpResult<()> {
+                self.0.push_str(title);
+                self.0.push('\n');
+                Ok(())
+            }
+            fn notice(
+                &mut self,
+                _level: crate::help::NoticeLevel,
+                body: &str,
+            ) -> crate::help::HelpResult<()> {
+                self.0.push_str(body);
+                self.0.push('\n');
+                Ok(())
+            }
+            fn bullet_list(
+                &mut self,
+                title: &str,
+                items: &[String],
+            ) -> crate::help::HelpResult<()> {
+                self.0.push_str(title);
+                for item in items {
+                    self.0.push_str(item);
+                    self.0.push('\n');
+                }
+                Ok(())
+            }
+            fn table(&mut self, spec: &crate::help::TableSpec) -> crate::help::HelpResult<()> {
+                for row in &spec.rows {
+                    for cell in row {
+                        self.0.push_str(cell);
+                        self.0.push(' ');
+                    }
+                    self.0.push('\n');
+                }
+                Ok(())
+            }
+            fn key_values(
+                &mut self,
+                items: &[crate::help::KeyValue],
+            ) -> crate::help::HelpResult<()> {
+                for kv in items {
+                    self.0.push_str(&kv.key);
+                    self.0.push_str(&kv.value);
+                    self.0.push('\n');
+                }
+                Ok(())
+            }
+        }
+        let mut capture = Capture::default();
+        crate::help::render_help(&mut capture, crate::HelpTopic::Container)
+            .expect("render container help");
+        assert!(
+            capture.0.contains("--require-fresh-volumes"),
+            "container help must list --require-fresh-volumes:\n{}",
+            capture.0
+        );
     }
 
     #[test]

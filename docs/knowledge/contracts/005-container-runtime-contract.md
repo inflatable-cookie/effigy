@@ -270,6 +270,27 @@ Each `barge_lease` object uses a `status` discriminator.
   its profile or context. `environment.record` reports `state`, `retention`,
   `generation`, `desired` (the render digest), and `holders` (run IDs and
   liveness). A null record or null holder list supplies no custody proof.
+- Detached `up` reports `volumes`: one entry per persistent named volume the
+  environment declares, with `name`, `service`, `ownership` (`checkout`,
+  `borrowed`, `external` or `host_shared`) and `disposition` (`created`,
+  `reused` or `unknown`). Results are recorded during the single gated
+  admission pass in `check_compose_volumes` (no second inspection pass runs).
+  Only a volume observed absent under the gate and created by this command
+  (and re-verified for workspace data volumes) is `created`; anything that
+  cannot be established is `unknown`, never `created`. `created` describes the
+  volume itself, not what the service later writes into it. When `up` keeps a
+  running stack held by other runs and applies nothing, its declared
+  persistent volumes are reported as `reused`. Non-persistent cache volumes are
+  omitted.
+- `container up` and `container <NAME> up` accept `--require-fresh-volumes`.
+  When set, `up` refuses with a non-zero exit naming the offending volumes
+  before creating any volume or running Compose if the environment is already
+  running, if it declares any `borrowed`, `external` or `host_shared`
+  persistent volume, or if any persistent volume is not absent under the gate
+  or its state cannot be read. It never deletes volumes, and any reservation
+  taken by the command is returned through the failed-`up` path.
+  Non-persistent cache volumes neither appear nor cause a refusal. Without the
+  flag, behaviour is unchanged.
 - `status` reads Barge without opening a writable account, returning
   `leased` with `lease_id`, `revision`, `owner`, `ended` and `held`, `none`
   for a managed profile with no reservation, `unmanaged` for a stack outside

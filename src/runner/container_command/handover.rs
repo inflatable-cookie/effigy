@@ -23,7 +23,8 @@ use crate::runner::gateway_client::{
 };
 use effigy_containers::exec::{
     ensure_borrowed_data_volumes, list_running_compose_containers_for_policy_with_deadline,
-    list_running_compose_containers_for_project_with_deadline, verify_compose_volume_reuse,
+    list_running_compose_containers_for_project_with_deadline,
+    verify_compose_volume_reuse_with_policy, VolumeReusePolicy,
 };
 use effigy_containers::{
     load_container_policy, plan_volume_data_handover, ContainerAction, EffectiveContainerPolicy,
@@ -84,7 +85,26 @@ pub(super) fn hand_over_conflicting_environments<G>(
 where
     G: Into<effigy_runtime::write::GatewayWithdrawalReport>,
 {
-    verify_compose_volume_reuse(repo_root, policy)?;
+    hand_over_conflicting_environments_with_volume_policy(
+        repo_root,
+        policy,
+        VolumeReusePolicy::AllowExisting,
+        deregister_gateway_routes,
+    )
+}
+
+pub(super) fn hand_over_conflicting_environments_with_volume_policy<G>(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    reuse_policy: VolumeReusePolicy,
+    deregister_gateway_routes: impl Fn(
+        &EffectiveContainerPolicy,
+    ) -> Result<G, effigy_runtime::EffigyRuntimeError>,
+) -> Result<Vec<String>, RunnerError>
+where
+    G: Into<effigy_runtime::write::GatewayWithdrawalReport>,
+{
+    verify_compose_volume_reuse_with_policy(repo_root, policy, reuse_policy)?;
     // Foreign route claims and loopback exhaustion refuse here, before any
     // effect, exactly as the later registration would.
     let listener_conflicts = preflight_route_claims(repo_root, policy)?;

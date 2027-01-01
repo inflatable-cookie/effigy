@@ -28,7 +28,9 @@ use super::implementation::{
 };
 use super::process::{detached_failure, error_is_timeout, DetachedOutputRecord};
 use super::retained::{detached as retained_detached, launch_budget, RetainedComposeOwner};
-use super::volume_ownership::admit_compose_volume_effect;
+use super::volume_ownership::{
+    admit_compose_volume_effect, admit_compose_volume_up, UpVolumeEntry, VolumeReusePolicy,
+};
 use effigy_manifest::ManifestContainerShutdownMode;
 
 use crate::compose::{compose_fileless_for_repo, compose_for_repo, compose_target_for_repo};
@@ -254,7 +256,7 @@ pub fn shutdown_container_with_progress(
     progress: &mut dyn FnMut(ProgressEvent),
 ) -> Result<(), ContainerExecError> {
     let _volumes = if remove_volumes {
-        admit_compose_volume_effect(repo_root, policy, true, None)?
+        Some(admit_compose_volume_effect(repo_root, policy, true, None)?)
     } else {
         None
     };
@@ -389,9 +391,45 @@ pub fn run_compose_up_with_env_owner(
     deadline: Option<Instant>,
     owner: Option<&mut RetainedComposeOwner<'_, '_>>,
 ) -> Result<Output, ContainerExecError> {
+    run_compose_up_with_volumes(
+        repo_root,
+        policy,
+        request,
+        VolumeReusePolicy::AllowExisting,
+        label,
+        env,
+        stop_requested,
+        on_line,
+        deadline,
+        owner,
+        None,
+    )
+    .map(|(output, _volumes)| output)
+}
+
+/// Like [`run_compose_up_with_env_owner`], enforcing `reuse_policy` under the
+/// volume gate, invoking `on_admitted` right before Compose runs, and returning
+/// the persistent named volume dispositions captured under that gate.
+#[allow(clippy::too_many_arguments)]
+pub fn run_compose_up_with_volumes(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    request: &ComposeUpRequest,
+    reuse_policy: VolumeReusePolicy,
+    label: &str,
+    env: &[(String, OsString)],
+    stop_requested: Option<&AtomicBool>,
+    on_line: &mut dyn FnMut(&str),
+    deadline: Option<Instant>,
+    owner: Option<&mut RetainedComposeOwner<'_, '_>>,
+    on_admitted: Option<&mut dyn FnMut(&[UpVolumeEntry])>,
+) -> Result<(Output, Vec<UpVolumeEntry>), ContainerExecError> {
     let _bringup_guard =
         super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
-    let _volumes = admit_compose_volume_effect(repo_root, policy, false, deadline)?;
+    let admission = admit_compose_volume_up(repo_root, policy, reuse_policy, deadline)?;
+    if let Some(callback) = on_admitted {
+        callback(&admission.volumes);
+    }
     let is_colima = matches!(
         compose_target_for_repo(repo_root, policy),
         Ok(ComposeTarget::Nerdctl(_))
@@ -407,7 +445,7 @@ pub fn run_compose_up_with_env_owner(
     up_options.no_deps = request.no_deps;
     up_options.services = request.services.clone();
 
-    if is_colima && !env.is_empty() {
+    let output = if is_colima && !env.is_empty() {
         let invocation = compose
             .up_invocation(&up_options, timeout)
             .map_err(|error| map_barge_error(label, error))?;
@@ -428,7 +466,7 @@ pub fn run_compose_up_with_env_owner(
             unreachable!("colima with non-empty env always requires retained custody");
         };
         let deadline = deadline.unwrap_or_else(|| Instant::now() + DEFAULT_COMPOSE_CAPTURE_TIMEOUT);
-        return ContainerPhase::measure("compose_up", &policy.project_name, || {
+        ContainerPhase::measure("compose_up", &policy.project_name, || {
             retained_detached(
                 repo_root,
                 &program,
@@ -440,21 +478,22 @@ pub fn run_compose_up_with_env_owner(
                 deadline,
                 owner,
             )
-        });
-    }
-
-    run_barge_compose_up_observed(
-        repo_root,
-        policy,
-        &compose,
-        request,
-        label,
-        env,
-        stop_requested,
-        on_line,
-        deadline,
-        is_colima,
-    )
+        })?
+    } else {
+        run_barge_compose_up_observed(
+            repo_root,
+            policy,
+            &compose,
+            request,
+            label,
+            env,
+            stop_requested,
+            on_line,
+            deadline,
+            is_colima,
+        )?
+    };
+    Ok((output, admission.volumes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -767,7 +806,9 @@ pub(super) fn run_parsed_compose_via_barge(
             grace_secs,
         } => {
             let _volumes = if remove_volumes {
-                admit_compose_volume_effect(repo_root, policy, true, deadline)?
+                Some(admit_compose_volume_effect(
+                    repo_root, policy, true, deadline,
+                )?)
             } else {
                 None
             };

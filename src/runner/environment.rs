@@ -232,6 +232,29 @@ pub(in crate::runner) fn running(
     )
 }
 
+/// Whether any non-oneoff container for this environment's project is running
+/// (including a partial stack). Used by `--require-fresh-volumes`.
+pub(in crate::runner) fn has_running_containers(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<Observed<bool>, RunnerError> {
+    let deadline = Instant::now() + INVENTORY_BUDGET;
+    let rows = match effigy_containers::exec::list_compose_containers_for_policy_including_stopped_with_deadline(
+        repo_root,
+        policy,
+        Some(deadline),
+    ) {
+        Ok(rows) => rows,
+        Err(error) => return Ok(unknown(error)),
+    };
+    let any_running = rows.into_iter().any(|row| {
+        row.project_name.as_deref() == Some(policy.project_name.as_str())
+            && !row.oneoff
+            && row.status.is_running()
+    });
+    Ok(verified(any_running))
+}
+
 /// A failed inventory read stays `Unknown`, never a `false` absence.
 ///
 /// The container crate decides what its own failure means; the runner keeps

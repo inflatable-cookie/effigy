@@ -366,11 +366,13 @@ pub(super) fn listener_exposure_failure(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_container_up_result(
     repo_root: &Path,
     plan: &ContainerUpPlan,
     health: Option<&'static str>,
     integrations: ContainerUpRuntimeIntegrations,
+    volumes: &[effigy_containers::exec::UpVolumeEntry],
     creation: Option<&effigy_containers::environment::CreationOutcome>,
     reservation: Option<&Reservation>,
     output_json: bool,
@@ -379,6 +381,8 @@ pub(super) fn render_container_up_result(
         let mut report = detached_container_up_report(plan, health, integrations);
         if output_json {
             annotate_environment_record(&mut report, &plan.policy, creation);
+            report.json["volumes"] =
+                serde_json::to_value(volumes).expect("up volume entries serialize");
             report.json["barge_lease"] = match reservation {
                 Some(reservation) => reservation.up_evidence(&plan.policy),
                 None => barge_lifecycle::unmanaged_evidence(&plan.policy),

@@ -22,8 +22,10 @@ mod process;
 mod retained;
 mod volume_ownership;
 pub use volume_ownership::{
-    ensure_borrowed_data_volumes, remove_managed_reset_volumes, rendered_volume_ownership,
-    verify_compose_volume_reuse, verify_reset_volumes, RenderedVolumeOwnership,
+    declared_persistent_volumes, ensure_borrowed_data_volumes, remove_managed_reset_volumes,
+    rendered_volume_ownership, verify_compose_volume_reuse,
+    verify_compose_volume_reuse_with_policy, verify_reset_volumes, RenderedVolumeOwnership,
+    UpVolumeDisposition, UpVolumeEntry, UpVolumeOwnership, VolumeReusePolicy,
 };
 #[cfg(all(test, unix))]
 #[path = "exec/retained_tests.rs"]
@@ -55,8 +57,8 @@ pub use colima_runtime::{
 };
 pub use compose_ops::{
     compose_ps_for_policy, prepare_compose_logs_command, run_compose_exec_for_policy,
-    run_compose_logs_for_policy, run_compose_up_with_env_owner, shutdown_container_with_progress,
-    shutdown_timeout_for_policy, ComposeUpRequest,
+    run_compose_logs_for_policy, run_compose_up_with_env_owner, run_compose_up_with_volumes,
+    shutdown_container_with_progress, shutdown_timeout_for_policy, ComposeUpRequest,
 };
 pub use compose_progress::{
     parse_compose_step_event, parse_progress, service_from_container_name, ComposeStepEvent,

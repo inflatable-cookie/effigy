@@ -27,6 +27,20 @@
         }
       }
     },
+    "volumes": {
+      "type": "array",
+      "description": "Persistent named volumes declared by the environment and whether this command created or reused each one. `created` describes the volume itself, not what the service later writes into it.",
+      "items": {
+        "type": "object",
+        "required": ["name", "service", "ownership", "disposition"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "service": {"type": "string", "minLength": 1},
+          "ownership": {"enum": ["checkout", "borrowed", "external", "host_shared"]},
+          "disposition": {"enum": ["created", "reused", "unknown"]}
+        }
+      }
+    },
     "barge_lease": {
       "type": "object",
       "oneOf": [

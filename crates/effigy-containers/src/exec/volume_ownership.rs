@@ -11,7 +11,7 @@ use effigy_kernel::ctx::{CancelToken, EffectClass};
 use effigy_kernel::gate::{Gate, GateGuard, Wait};
 use effigy_kernel::id::ResourceId;
 use effigy_kernel::root::StateRoot;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
 
 use crate::compose::{compose_target_for_repo, ComposeTarget};
@@ -31,12 +31,95 @@ use super::{run_backend_invocation_until, ContainerExecError};
 
 const VOLUME_CHECK_BUDGET: Duration = Duration::from_secs(20);
 
+/// Who owns a persistent named volume declared by an environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpVolumeOwnership {
+    Checkout,
+    Borrowed,
+    External,
+    HostShared,
+}
+
+impl UpVolumeOwnership {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Checkout => "checkout",
+            Self::Borrowed => "borrowed",
+            Self::External => "external",
+            Self::HostShared => "host_shared",
+        }
+    }
+}
+
+/// Whether `container up` created a persistent named volume or found it already present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpVolumeDisposition {
+    Created,
+    Reused,
+    Unknown,
+}
+
+/// One persistent named volume entry reported by `effigy container up --detach --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpVolumeEntry {
+    pub name: String,
+    pub service: String,
+    pub ownership: UpVolumeOwnership,
+    pub disposition: UpVolumeDisposition,
+}
+
+/// Whether `container up` permits reusing existing persistent named volumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VolumeReusePolicy {
+    #[default]
+    AllowExisting,
+    RequireFresh,
+}
+
+/// Gate guard and per-volume disposition captured while admitting one Compose effect.
+pub(super) struct VolumeAdmission {
+    pub(super) _gate: Option<GateGuard>,
+    pub(super) volumes: Vec<UpVolumeEntry>,
+}
+
+/// Return the declared persistent named volumes without contacting any runtime,
+/// assigning `disposition` to each entry (used when `up` keeps a held running stack).
+pub fn declared_persistent_volumes(
+    policy: &EffectiveContainerPolicy,
+    disposition: UpVolumeDisposition,
+) -> Result<Vec<UpVolumeEntry>, ContainerExecError> {
+    let volumes = compose_volumes(policy, false)?;
+    Ok(volumes
+        .persistent
+        .into_values()
+        .map(|entry| UpVolumeEntry {
+            name: entry.name,
+            service: entry.service,
+            ownership: entry.ownership,
+            disposition,
+        })
+        .collect())
+}
+
 /// Check before an activation takes down a peer or starts a shared service.
 pub fn verify_compose_volume_reuse(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), ContainerExecError> {
-    check_compose_volumes(repo_root, policy, false, false, None).map(|_| ())
+    verify_compose_volume_reuse_with_policy(repo_root, policy, VolumeReusePolicy::AllowExisting)
+}
+
+/// Like [`verify_compose_volume_reuse`], applying `reuse_policy` so a
+/// `--require-fresh-volumes` refusal happens before peer handover and names
+/// every offending persistent volume.
+pub fn verify_compose_volume_reuse_with_policy(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    reuse_policy: VolumeReusePolicy,
+) -> Result<(), ContainerExecError> {
+    check_compose_volumes(repo_root, policy, false, false, reuse_policy, None).map(|_| ())
 }
 
 /// Hold the same host-side gates through the Compose effect. Two Effigy
@@ -46,8 +129,26 @@ pub(super) fn admit_compose_volume_effect(
     policy: &EffectiveContainerPolicy,
     remove: bool,
     deadline: Option<Instant>,
-) -> Result<Option<GateGuard>, ContainerExecError> {
-    check_compose_volumes(repo_root, policy, remove, true, deadline)
+) -> Result<VolumeAdmission, ContainerExecError> {
+    check_compose_volumes(
+        repo_root,
+        policy,
+        remove,
+        true,
+        VolumeReusePolicy::AllowExisting,
+        deadline,
+    )
+}
+
+/// Hold the volume gates through a Compose `up`, optionally refusing unless
+/// every declared persistent volume is checkout-owned and absent under the gate.
+pub(super) fn admit_compose_volume_up(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    reuse_policy: VolumeReusePolicy,
+    deadline: Option<Instant>,
+) -> Result<VolumeAdmission, ContainerExecError> {
+    check_compose_volumes(repo_root, policy, false, true, reuse_policy, deadline)
 }
 
 /// Volume names produced by one container policy's Compose render, split
@@ -150,6 +251,14 @@ struct ComposeVolumes {
     /// before Compose applies so nerdctl Compose (which drops per-volume
     /// `labels:`) and Docker Compose both mount a labelled volume.
     creatable: BTreeMap<String, CreatableCheckoutVolume>,
+    /// Persistent named volumes declared by this render, keyed by runtime name.
+    persistent: BTreeMap<String, PersistentVolume>,
+}
+
+struct PersistentVolume {
+    name: String,
+    service: String,
+    ownership: UpVolumeOwnership,
 }
 
 struct CreatableCheckoutVolume {
@@ -162,25 +271,99 @@ fn check_compose_volumes(
     policy: &EffectiveContainerPolicy,
     remove: bool,
     lock: bool,
+    reuse_policy: VolumeReusePolicy,
     deadline: Option<Instant>,
-) -> Result<Option<GateGuard>, ContainerExecError> {
+) -> Result<VolumeAdmission, ContainerExecError> {
+    let require_fresh = reuse_policy == VolumeReusePolicy::RequireFresh;
     let volumes = compose_volumes(policy, remove)?;
+    if require_fresh {
+        let disallowed = volumes
+            .persistent
+            .values()
+            .filter(|entry| entry.ownership != UpVolumeOwnership::Checkout)
+            .map(|entry| format!("{} ({})", entry.name, entry.ownership.as_str()))
+            .collect::<Vec<_>>();
+        if !disallowed.is_empty() {
+            return Err(refusal(format!(
+                "refusing to start with --require-fresh-volumes: environment `{}` declares non-checkout persistent volume(s): {}",
+                policy.name,
+                disallowed.join(", ")
+            )));
+        }
+    }
     if volumes.checked.is_empty() && volumes.shared.is_empty() {
-        return Ok(None);
+        return Ok(VolumeAdmission {
+            _gate: None,
+            volumes: Vec::new(),
+        });
     }
     if remove {
         crate::backend::runtime_endpoint(repo_root, policy).map_err(refusal)?;
     }
+    let persistent_names = volumes.persistent.keys().cloned().collect::<Vec<_>>();
     let runtime = VolumeRuntime::new(repo_root, policy, deadline)?;
     // A shared volume's create races another activation's, so it holds the
     // same gate as this checkout's own volumes.
     let gate = lock
         .then(|| runtime.lock(volumes.checked.keys().chain(volumes.shared.iter())))
         .transpose()?;
+    let mut dispositions: BTreeMap<String, UpVolumeDisposition> = BTreeMap::new();
+    let mut listed_names: Option<BTreeSet<String>> = None;
     if !volumes.checked.is_empty() {
-        let present = runtime.inspect(policy, &volumes.checked, remove)?;
+        let listed = runtime.listed_names().map_err(|error| {
+            if require_fresh && !persistent_names.is_empty() {
+                refusal(format!(
+                    "refusing to start with --require-fresh-volumes: cannot read state of persistent volume(s) ({}): {error}",
+                    persistent_names.join(", ")
+                ))
+            } else {
+                error
+            }
+        })?;
+        if require_fresh {
+            for name in &listed {
+                if let Some((catalog_name, _)) =
+                    workspace_data_volumes(policy).find(|(catalog_name, proof)| {
+                        volumes.persistent.contains_key(*catalog_name)
+                            && proof.legacy_compact_name.as_deref() == Some(name.as_str())
+                    })
+                {
+                    return Err(refusal(format!(
+                        "refusing to start with --require-fresh-volumes: legacy workspace volume `{name}` may contain the data for `{catalog_name}`; cannot switch volume identities automatically"
+                    )));
+                }
+            }
+            let existing = volumes
+                .persistent
+                .keys()
+                .filter(|name| listed.contains(*name))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !existing.is_empty() {
+                return Err(refusal(format!(
+                    "refusing to start with --require-fresh-volumes: persistent volume(s) already exist: {}",
+                    existing.join(", ")
+                )));
+            }
+        }
+        let present = runtime
+            .inspect_listed(policy, &volumes.checked, &listed, remove)
+            .map_err(|error| {
+                if require_fresh && !persistent_names.is_empty() {
+                    refusal(format!(
+                        "refusing to start with --require-fresh-volumes: cannot inspect state of persistent volume(s) ({}): {error}",
+                        persistent_names.join(", ")
+                    ))
+                } else {
+                    error
+                }
+            })?;
+        for name in present.keys() {
+            dispositions.insert(name.clone(), UpVolumeDisposition::Reused);
+        }
+        listed_names = Some(listed);
         if lock && !remove {
-            let mut created_workspace_data = false;
+            let mut created_workspace_data = Vec::new();
             for (name, proof) in
                 workspace_data_volumes(policy).filter(|(name, _)| !present.contains_key(*name))
             {
@@ -192,7 +375,7 @@ fn check_compose_volumes(
                 let command =
                     workspace_data_volume_create_command(policy, proof).map_err(refusal)?;
                 runtime.capture(&command.args, &command.description)?;
-                created_workspace_data = true;
+                created_workspace_data.push(name.clone());
             }
             for creatable in volumes
                 .creatable
@@ -206,17 +389,51 @@ fn check_compose_volumes(
                 )
                 .map_err(refusal)?;
                 runtime.capture(&command.args, &command.description)?;
+                dispositions.insert(creatable.volume.name.clone(), UpVolumeDisposition::Created);
             }
-            if created_workspace_data {
+            if !created_workspace_data.is_empty() {
                 let present = runtime.inspect(policy, &volumes.checked, false)?;
                 require_workspace_data_volumes(policy, &present)?;
+                for name in created_workspace_data {
+                    dispositions.insert(name, UpVolumeDisposition::Created);
+                }
             }
         }
     }
-    if lock && !remove {
-        runtime.ensure_host_shared_volumes(&volumes.shared)?;
+    if lock && !remove && !volumes.shared.is_empty() {
+        let listed = match listed_names {
+            Some(listed) => listed,
+            None => runtime.listed_names().map_err(|error| {
+                if require_fresh && !persistent_names.is_empty() {
+                    refusal(format!(
+                        "refusing to start with --require-fresh-volumes: cannot read state of persistent volume(s) ({}): {error}",
+                        persistent_names.join(", ")
+                    ))
+                } else {
+                    error
+                }
+            })?,
+        };
+        let shared_dispositions = runtime.ensure_host_shared_volumes(&volumes.shared, &listed)?;
+        dispositions.extend(shared_dispositions);
     }
-    Ok(gate)
+    let entries = volumes
+        .persistent
+        .into_values()
+        .map(|entry| UpVolumeEntry {
+            disposition: dispositions
+                .get(&entry.name)
+                .copied()
+                .unwrap_or(UpVolumeDisposition::Unknown),
+            name: entry.name,
+            service: entry.service,
+            ownership: entry.ownership,
+        })
+        .collect();
+    Ok(VolumeAdmission {
+        _gate: gate,
+        volumes: entries,
+    })
 }
 
 fn workspace_data_volumes(
@@ -394,19 +611,62 @@ fn compose_volumes(
                 "volume `{key}` has an unresolved Compose name `{name}`"
             )));
         }
+        let borrowed_workspace =
+            workspace_data_volumes(policy).any(|(n, proof)| n == &name && proof.borrowed);
+        let borrowed = policy
+            .borrowed_volumes
+            .iter()
+            .any(|volume| volume.name == name)
+            || borrowed_workspace;
+        let ownership = if policy.is_host_shared_volume(&name) {
+            UpVolumeOwnership::HostShared
+        } else if borrowed {
+            UpVolumeOwnership::Borrowed
+        } else if external {
+            UpVolumeOwnership::External
+        } else {
+            UpVolumeOwnership::Checkout
+        };
+        let empty_mounts = BTreeSet::new();
+        let mounts = mounts_by_key.get(key).unwrap_or(&empty_mounts);
+        let def_labels = if !remove {
+            Some(yaml_volume_labels(&definition))
+        } else {
+            None
+        };
+        let matched_managed: Vec<&ManagedVolume> = if !remove {
+            matched_managed_volumes(policy, key, &name)
+        } else {
+            Vec::new()
+        };
+        if let Some(def_labels) = def_labels.as_ref() {
+            let skip_unmounted_shared_alias = ownership == UpVolumeOwnership::HostShared
+                && mounts.is_empty()
+                && !def_labels.contains_key(PERSIST_LABEL)
+                && !matched_managed.iter().any(|volume| volume.persist);
+            if !skip_unmounted_shared_alias
+                && resolve_checkout_volume_persist(def_labels, &matched_managed, mounts)
+            {
+                let service = resolve_volume_service(policy, def_labels, &matched_managed, mounts);
+                volumes.persistent.insert(
+                    name.clone(),
+                    PersistentVolume {
+                        name: name.clone(),
+                        service,
+                        ownership,
+                    },
+                );
+            }
+        }
         // A host-shared volume belongs to the machine: this checkout mounts it,
         // so a second environment must not be asked to prove it owns a volume
         // the first one created, and a reset must never remove it.
-        if policy.is_host_shared_volume(&name) {
+        if ownership == UpVolumeOwnership::HostShared {
             if !remove {
                 volumes.shared.insert(name);
             }
             continue;
         }
-        let borrowed = policy
-            .borrowed_volumes
-            .iter()
-            .any(|volume| volume.name == name);
         volumes.checked.insert(name.clone(), borrowed);
         if !remove
             && !external
@@ -414,10 +674,14 @@ fn compose_volumes(
             && !workspace_data_names.contains(name.as_str())
             && is_ordinary_local_volume_definition(&definition)
         {
-            let empty_mounts = BTreeSet::new();
-            let mounts = mounts_by_key.get(key).unwrap_or(&empty_mounts);
-            let creatable =
-                build_creatable_checkout_volume(policy, key, &name, &definition, mounts);
+            let creatable = build_creatable_checkout_volume(
+                policy,
+                key,
+                &name,
+                def_labels.as_ref().expect("populated when !remove"),
+                &matched_managed,
+                mounts,
+            );
             volumes.creatable.insert(name, creatable);
         }
     }
@@ -545,25 +809,32 @@ fn yaml_volume_labels(definition: &Value) -> BTreeMap<String, String> {
     labels
 }
 
-fn build_creatable_checkout_volume(
-    policy: &EffectiveContainerPolicy,
+fn matched_managed_volumes<'a>(
+    policy: &'a EffectiveContainerPolicy,
     compose_key: &str,
     runtime_name: &str,
-    definition: &Value,
-    mounts: &BTreeSet<(String, String)>,
-) -> CreatableCheckoutVolume {
-    let def_labels = yaml_volume_labels(definition);
-    let matched_managed: Vec<&ManagedVolume> = policy
+) -> Vec<&'a ManagedVolume> {
+    let matches = |volume: &&ManagedVolume| {
+        volume.name == runtime_name
+            || volume.name == compose_key
+            || crate::workspace::compact_named_volume_name(&volume.name) == runtime_name
+    };
+    policy
         .managed_volumes
         .iter()
-        .filter(|volume| {
-            volume.name == runtime_name
-                || volume.name == compose_key
-                || crate::workspace::compact_named_volume_name(&volume.name) == runtime_name
-        })
-        .collect();
+        .chain(policy.borrowed_volumes.iter())
+        .chain(workspace_data_volumes(policy).map(|(_, proof)| &proof.volume))
+        .filter(matches)
+        .collect()
+}
 
-    let service = def_labels
+fn resolve_volume_service(
+    policy: &EffectiveContainerPolicy,
+    def_labels: &BTreeMap<String, String>,
+    matched_managed: &[&ManagedVolume],
+    mounts: &BTreeSet<(String, String)>,
+) -> String {
+    def_labels
         .get(SERVICE_LABEL)
         .map(String::as_str)
         .filter(|s| !s.is_empty())
@@ -582,7 +853,18 @@ fn build_creatable_checkout_volume(
                 .map(|(svc, _)| svc.clone())
         })
         .or_else(|| mounts.iter().next().map(|(svc, _)| svc.clone()))
-        .unwrap_or_else(|| policy.primary_service.clone());
+        .unwrap_or_else(|| policy.primary_service.clone())
+}
+
+fn build_creatable_checkout_volume(
+    policy: &EffectiveContainerPolicy,
+    compose_key: &str,
+    runtime_name: &str,
+    def_labels: &BTreeMap<String, String>,
+    matched_managed: &[&ManagedVolume],
+    mounts: &BTreeSet<(String, String)>,
+) -> CreatableCheckoutVolume {
+    let service = resolve_volume_service(policy, def_labels, matched_managed, mounts);
 
     let mount_target = def_labels
         .get(MOUNT_TARGET_LABEL)
@@ -604,7 +886,7 @@ fn build_creatable_checkout_volume(
         })
         .or_else(|| mounts.iter().next().map(|(_, target)| target.clone()));
 
-    let persist = resolve_checkout_volume_persist(&def_labels, &matched_managed, mounts);
+    let persist = resolve_checkout_volume_persist(def_labels, matched_managed, mounts);
 
     CreatableCheckoutVolume {
         compose_key: compose_key.to_owned(),
@@ -832,21 +1114,24 @@ impl<'a> VolumeRuntime<'a> {
     fn ensure_host_shared_volumes(
         &self,
         names: &BTreeSet<String>,
-    ) -> Result<(), ContainerExecError> {
-        if names.is_empty() {
-            return Ok(());
+        listed: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, UpVolumeDisposition>, ContainerExecError> {
+        let mut dispositions = BTreeMap::new();
+        for name in names {
+            if listed.contains(name) {
+                dispositions.insert(name.clone(), UpVolumeDisposition::Reused);
+            } else {
+                // `volume create` is idempotent and its exit status is the whole proof
+                // needed here: the volume is external, so Compose itself refuses `up`
+                // when it is still missing, naming the volume.
+                self.capture(
+                    &["volume", "create", name.as_str()],
+                    &format!("create shared volume `{name}`"),
+                )?;
+                dispositions.insert(name.clone(), UpVolumeDisposition::Created);
+            }
         }
-        // `volume create` is idempotent and its exit status is the whole proof
-        // needed here: the volume is external, so Compose itself refuses `up`
-        // when it is still missing, naming the volume.
-        let listed = self.listed_names()?;
-        for name in names.iter().filter(|name| !listed.contains(*name)) {
-            self.capture(
-                &["volume", "create", name.as_str()],
-                &format!("create shared volume `{name}`"),
-            )?;
-        }
-        Ok(())
+        Ok(dispositions)
     }
 
     fn inspect(
@@ -858,7 +1143,17 @@ impl<'a> VolumeRuntime<'a> {
         // A successful exact-name comparison against the unfiltered listing
         // proves absence. Filtered project listings hide same-name lookalikes.
         let listed = self.listed_names()?;
-        for name in &listed {
+        self.inspect_listed(policy, targets, &listed, remove)
+    }
+
+    fn inspect_listed(
+        &self,
+        policy: &EffectiveContainerPolicy,
+        targets: &BTreeMap<String, bool>,
+        listed: &BTreeSet<String>,
+        remove: bool,
+    ) -> Result<BTreeMap<String, VolumeInspection>, ContainerExecError> {
+        for name in listed {
             if let Some((catalog_name, _)) =
                 workspace_data_volumes(policy).find(|(catalog_name, proof)| {
                     targets.contains_key(*catalog_name)
@@ -871,8 +1166,9 @@ impl<'a> VolumeRuntime<'a> {
             }
         }
         let names = listed
-            .into_iter()
-            .filter(|name| targets.contains_key(name))
+            .iter()
+            .filter(|name| targets.contains_key(*name))
+            .cloned()
             .collect::<BTreeSet<_>>();
         if names.is_empty() {
             return Ok(BTreeMap::new());
@@ -2557,6 +2853,449 @@ volumes:
         assert!(
             ownership.excluded.contains("owner-db-data"),
             "{ownership:?}"
+        );
+    }
+
+    #[test]
+    fn up_volume_disposition_reports_created_reused_mixed_and_excludes_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let compose = root.join("compose.yml");
+        std::fs::write(
+            &compose,
+            r#"services:
+  app:
+    image: alpine
+    volumes:
+      - 'app-node-modules:/workspace/node_modules'
+  db:
+    image: postgres:16
+    volumes:
+      - 'db-data:/var/lib/postgresql/data'
+  redis:
+    image: redis:7
+    volumes:
+      - 'redis-data:/data'
+volumes:
+  app-node-modules:
+    name: app-node-modules
+    labels:
+      com.effigy.persist: "false"
+  db-data: {}
+  redis-data: {}
+"#,
+        )
+        .expect("write compose");
+
+        let mut policy = crate::policy::model::test_policy(&root);
+        policy.primary_service = "app".to_owned();
+        policy.compose_files = vec![compose];
+        let db_name = format!("{}_db-data", policy.project_name);
+        let redis_name = format!("{}_redis-data", policy.project_name);
+
+        let store = root.join("store");
+        std::fs::create_dir(&store).unwrap();
+        let inspect = root.join("inspect.json");
+        let calls = root.join("calls");
+        let script = format!(
+            r#"  *' volume ls --quiet '*) for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done ;;
+  *' volume create '*)
+    for name do :; done
+    : > '{store}'/"$name"
+    ;;
+  *' volume inspect '*)
+    printf '['
+    sep=''
+    for arg do
+      case "$arg" in
+        volume|inspect) ;;
+        *)
+          printf '%s{{"Name":"%s","Labels":{{"com.docker.compose.project":"{project}"}}}}' "$sep" "$arg"
+          sep=','
+          ;;
+      esac
+    done
+    printf ']\n'
+    ;;
+"#,
+            store = store.display(),
+            project = policy.project_name,
+        );
+        let _ = inspect;
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+        let home = tempfile::tempdir().unwrap();
+
+        // First up: both persistent volumes created; cache volume excluded.
+        let first = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::AllowExisting, None)
+                .expect("first admission")
+        });
+        assert_eq!(
+            first.volumes,
+            vec![
+                UpVolumeEntry {
+                    name: db_name.clone(),
+                    service: "db".to_owned(),
+                    ownership: UpVolumeOwnership::Checkout,
+                    disposition: UpVolumeDisposition::Created,
+                },
+                UpVolumeEntry {
+                    name: redis_name.clone(),
+                    service: "redis".to_owned(),
+                    ownership: UpVolumeOwnership::Checkout,
+                    disposition: UpVolumeDisposition::Created,
+                },
+            ]
+        );
+        drop(first);
+
+        // Repeat up: both persistent volumes reused.
+        let second = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::AllowExisting, None)
+                .expect("second admission")
+        });
+        assert_eq!(
+            second.volumes,
+            vec![
+                UpVolumeEntry {
+                    name: db_name.clone(),
+                    service: "db".to_owned(),
+                    ownership: UpVolumeOwnership::Checkout,
+                    disposition: UpVolumeDisposition::Reused,
+                },
+                UpVolumeEntry {
+                    name: redis_name.clone(),
+                    service: "redis".to_owned(),
+                    ownership: UpVolumeOwnership::Checkout,
+                    disposition: UpVolumeDisposition::Reused,
+                },
+            ]
+        );
+        drop(second);
+
+        // Remove only redis-data: mixed created and reused.
+        std::fs::remove_file(store.join(&redis_name)).unwrap();
+        let mixed = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::AllowExisting, None)
+                .expect("mixed admission")
+        });
+        assert_eq!(
+            mixed.volumes,
+            vec![
+                UpVolumeEntry {
+                    name: db_name,
+                    service: "db".to_owned(),
+                    ownership: UpVolumeOwnership::Checkout,
+                    disposition: UpVolumeDisposition::Reused,
+                },
+                UpVolumeEntry {
+                    name: redis_name,
+                    service: "redis".to_owned(),
+                    ownership: UpVolumeOwnership::Checkout,
+                    disposition: UpVolumeDisposition::Created,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn up_volume_disposition_reports_unknown_for_non_creatable_absent_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let compose = root.join("compose.yml");
+        std::fs::write(
+            &compose,
+            r#"services:
+  db:
+    image: postgres:16
+    volumes:
+      - 'custom-data:/var/lib/postgresql/data'
+volumes:
+  custom-data:
+    driver: custom
+"#,
+        )
+        .expect("write compose");
+
+        let mut policy = crate::policy::model::test_policy(&root);
+        policy.primary_service = "db".to_owned();
+        policy.compose_files = vec![compose];
+        let custom_name = format!("{}_custom-data", policy.project_name);
+
+        let calls = root.join("calls");
+        let script = "  *' volume ls --quiet '*) ;;\n";
+        let bin = fake_runtime(&root, &calls, script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+        let home = tempfile::tempdir().unwrap();
+
+        let admission = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::AllowExisting, None)
+                .expect("admission succeeds")
+        });
+        assert_eq!(
+            admission.volumes,
+            vec![UpVolumeEntry {
+                name: custom_name,
+                service: "db".to_owned(),
+                ownership: UpVolumeOwnership::Checkout,
+                disposition: UpVolumeDisposition::Unknown,
+            }]
+        );
+        let calls = std::fs::read_to_string(&calls).expect("read calls");
+        assert!(!calls.contains("volume create"), "{calls}");
+    }
+
+    #[test]
+    fn up_volume_disposition_never_reports_created_on_failed_inspection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let compose = root.join("compose.yml");
+        std::fs::write(
+            &compose,
+            r#"services:
+  db:
+    image: postgres:16
+    volumes:
+      - 'db-data:/var/lib/postgresql/data'
+volumes:
+  db-data: {}
+"#,
+        )
+        .expect("write compose");
+
+        let mut policy = crate::policy::model::test_policy(&root);
+        policy.primary_service = "db".to_owned();
+        policy.compose_files = vec![compose];
+        let db_name = format!("{}_db-data", policy.project_name);
+
+        let calls = root.join("calls");
+        let script = format!(
+            "  *' volume ls --quiet '*) printf '%s\\n' '{db_name}' ;;\n  *' volume inspect '*) echo 'inspect failed' >&2; exit 1 ;;\n"
+        );
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+        let home = tempfile::tempdir().unwrap();
+
+        let err = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::AllowExisting, None)
+        })
+        .err()
+        .expect("failed inspection must refuse");
+        assert!(err.to_string().contains("inspect failed"), "{err}");
+        let calls = std::fs::read_to_string(&calls).expect("read calls");
+        assert!(!calls.contains("volume create"), "{calls}");
+    }
+
+    #[test]
+    fn require_fresh_volumes_allows_absent_with_existing_cache_and_refuses_disallowed_cases() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = tempfile::tempdir().unwrap();
+
+        // 1. Absent persistent volume + existing non-persistent cache volume succeeds.
+        let compose = root.join("compose.yml");
+        std::fs::write(
+            &compose,
+            r#"services:
+  app:
+    image: alpine
+    volumes:
+      - 'cache-vol:/workspace/node_modules'
+  db:
+    image: postgres:16
+    volumes:
+      - 'db-data:/var/lib/postgresql/data'
+volumes:
+  cache-vol:
+    name: cache-vol
+  db-data: {}
+"#,
+        )
+        .unwrap();
+        let mut policy = crate::policy::model::test_policy(&root);
+        policy.primary_service = "app".to_owned();
+        policy.compose_files = vec![compose.clone()];
+        let db_name = format!("{}_db-data", policy.project_name);
+
+        let store = root.join("store");
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(store.join("cache-vol"), "").unwrap();
+        let calls = root.join("calls");
+        let script = format!(
+            r#"  *' volume ls --quiet '*) [ ! -f '{root}/fail-ls' ] || {{ echo 'daemon down' >&2; exit 1; }}; for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done ;;
+  *' volume create '*)
+    for name do :; done
+    : > '{store}'/"$name"
+    ;;
+  *' volume inspect '*)
+    printf '['
+    sep=''
+    for arg do
+      case "$arg" in
+        volume|inspect) ;;
+        *)
+          printf '%s{{"Name":"%s","Labels":{{"com.docker.compose.project":"{project}"}}}}' "$sep" "$arg"
+          sep=','
+          ;;
+      esac
+    done
+    printf ']\n'
+    ;;
+"#,
+            root = root.display(),
+            store = store.display(),
+            project = policy.project_name,
+        );
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+
+        let fresh = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
+                .expect("absent persistent volume with existing cache succeeds")
+        });
+        assert_eq!(
+            fresh.volumes,
+            vec![UpVolumeEntry {
+                name: db_name.clone(),
+                service: "db".to_owned(),
+                ownership: UpVolumeOwnership::Checkout,
+                disposition: UpVolumeDisposition::Created,
+            }]
+        );
+        drop(fresh);
+
+        // 2. Existing persistent volume refuses by name without creating anything.
+        std::fs::write(&calls, "").unwrap();
+        let existing_err = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
+        })
+        .err()
+        .expect("existing persistent volume refuses");
+        assert!(
+            existing_err.to_string().contains(&db_name),
+            "{existing_err}"
+        );
+        let recorded = std::fs::read_to_string(&calls).unwrap();
+        assert!(!recorded.contains("volume create"), "{recorded}");
+
+        // 3. Unreadable listing refuses naming the persistent volume without creating anything.
+        std::fs::remove_file(store.join(&db_name)).unwrap();
+        std::fs::write(root.join("fail-ls"), "").unwrap();
+        std::fs::write(&calls, "").unwrap();
+        let ls_err = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
+        })
+        .err()
+        .expect("unreadable listing refuses");
+        let ls_msg = ls_err.to_string();
+        assert!(ls_msg.contains(&db_name), "{ls_msg}");
+        let recorded = std::fs::read_to_string(&calls).unwrap();
+        assert!(!recorded.contains("volume create"), "{recorded}");
+        std::fs::remove_file(root.join("fail-ls")).unwrap();
+
+        // 4. Borrowed, external, and host_shared persistent volumes each refuse by name.
+        for (label, vol_yaml, expected_owner, extra_setup) in [
+            (
+                "borrowed",
+                "owner-db:\n    name: owner-db\n    external: true",
+                "borrowed",
+                "borrowed",
+            ),
+            (
+                "external",
+                "ext-db:\n    name: ext-db\n    external: true",
+                "external",
+                "none",
+            ),
+            (
+                "host_shared",
+                "shared-db:\n    name: shared-db\n    external: true",
+                "host_shared",
+                "shared",
+            ),
+        ] {
+            let vol_name = match label {
+                "borrowed" => "owner-db",
+                "external" => "ext-db",
+                _ => "shared-db",
+            };
+            std::fs::write(
+                &compose,
+                format!(
+                    "services:\n  db:\n    image: postgres:16\n    volumes:\n      - '{vol_name}:/var/lib/postgresql/data'\nvolumes:\n  {vol_yaml}\n"
+                ),
+            )
+            .unwrap();
+            let mut p = crate::policy::model::test_policy(&root);
+            p.primary_service = "db".to_owned();
+            p.compose_files = vec![compose.clone()];
+            if extra_setup == "borrowed" {
+                p.borrowed_volumes = vec![ManagedVolume {
+                    name: vol_name.to_owned(),
+                    service: "db".to_owned(),
+                    persist: true,
+                    size_bytes: None,
+                    mount_point: None,
+                    mount_target: Some("/var/lib/postgresql/data".to_owned()),
+                }];
+            } else if extra_setup == "shared" {
+                p.render = Some(crate::policy::render::test_render(
+                    [vol_name.to_owned()].into_iter().collect(),
+                ));
+            }
+            std::fs::write(&calls, "").unwrap();
+            let err = crate::policy_support::with_test_effigy_home(home.path(), || {
+                admit_compose_volume_up(&root, &p, VolumeReusePolicy::RequireFresh, None)
+            })
+            .err()
+            .unwrap_or_else(|| panic!("{label} persistent volume must refuse"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(vol_name) && msg.contains(expected_owner),
+                "{label}: {msg}"
+            );
+            let recorded = std::fs::read_to_string(&calls).unwrap();
+            assert!(!recorded.contains("volume create"), "{label}: {recorded}");
+        }
+    }
+
+    #[test]
+    fn declared_persistent_volumes_returns_reused_without_runtime_calls() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let compose = root.join("compose.yml");
+        std::fs::write(
+            &compose,
+            r#"services:
+  app:
+    image: alpine
+    volumes:
+      - 'cache-vol:/workspace/node_modules'
+  db:
+    image: postgres:16
+    volumes:
+      - 'db-data:/var/lib/postgresql/data'
+volumes:
+  cache-vol:
+    name: cache-vol
+  db-data: {}
+"#,
+        )
+        .unwrap();
+        let mut policy = crate::policy::model::test_policy(&root);
+        policy.primary_service = "app".to_owned();
+        policy.compose_files = vec![compose];
+        let entries = declared_persistent_volumes(&policy, UpVolumeDisposition::Reused)
+            .expect("declared persistent volumes");
+        assert_eq!(
+            entries,
+            vec![UpVolumeEntry {
+                name: format!("{}_db-data", policy.project_name),
+                service: "db".to_owned(),
+                ownership: UpVolumeOwnership::Checkout,
+                disposition: UpVolumeDisposition::Reused,
+            }]
         );
     }
 }
