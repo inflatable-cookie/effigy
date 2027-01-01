@@ -5477,7 +5477,10 @@ os.chmod(gateway_root, 0o755)
             .expect("canonical ambient path root");
         let checkout = scratch_root.join("ambient/checkout");
         init_synthetic_checkout(&checkout);
-        let path_value = scratch_root.to_string_lossy().into_owned();
+        let path_value = scratch_root
+            .join("unrelated")
+            .to_string_lossy()
+            .into_owned();
         let _env =
             crate::contract_test_support::EnvGuard::set_many(&[("S", Some(path_value.clone()))]);
 
