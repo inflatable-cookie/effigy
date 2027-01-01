@@ -766,6 +766,118 @@ fn secrets_doctor_reports_locked_vault_without_passphrase() {
     assert_eq!(parsed["vault_state"]["status"].as_str(), Some("locked"));
     assert!(parsed["vault_state"]["unlock"].is_null());
     assert_eq!(parsed["ok"].as_bool(), Some(true));
+    let warnings = parsed["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|warning| {
+            warning
+                .as_str()
+                .is_some_and(|text| text.contains("locked until `effigy secrets unlock`"))
+        }),
+        "expected locked warning naming unlock, got {warnings:?}"
+    );
+}
+
+#[test]
+fn locked_vault_with_dev_session_generate_hook_stays_locked() {
+    let root = temp_workspace("secrets-locked-dev-generate");
+    write_root_manifest(
+        &root,
+        r#"
+[secrets]
+backend = "effigy-vault"
+
+[secrets.vault]
+path = ".effigy/secrets/local.vault"
+generate = { rhai = "generate.rhai", run_in = "host" }
+
+[secrets.keys.database_url]
+required = true
+targets = ["tasks", "rhai"]
+
+[tasks.dev]
+run = "printf %s \"$DATABASE_URL\""
+secrets = "required"
+"#,
+    );
+    fs::write(
+        root.join("generate.rhai"),
+        r#"secrets::set("database_url", "postgres://generated-in-dev");"#,
+    )
+    .expect("write generate script");
+
+    let vault_path = root.join(".effigy/secrets/local.vault");
+    let key_path = local_dev_unlock_key_path(&vault_path);
+    let credential_path = local_unlock_credential_path(&vault_path);
+    {
+        let _env = secret_test_env("vault-passphrase", None);
+        run_command(Command::Secrets(SecretsArgs {
+            subcommand: SecretsSubcommand::Init { if_missing: false },
+            repo_override: Some(root.clone()),
+            output_json: false,
+        }))
+        .expect("init should succeed");
+        run_command(Command::Secrets(SecretsArgs {
+            subcommand: SecretsSubcommand::Lock,
+            repo_override: Some(root.clone()),
+            output_json: false,
+        }))
+        .expect("lock should succeed");
+    }
+    assert!(!key_path.exists());
+    assert!(!credential_path.exists());
+
+    // Recreate a locked empty vault (missing database_url) so `dev` triggers
+    // the generate hook while locked.
+    let key = LocalDevUnlockKey::generate().expect("generate key");
+    let envelope = VaultPlaintextPayload::empty()
+        .encrypt_with_passphrase_and_local_dev_key("vault-passphrase", &key)
+        .expect("encrypt locked empty vault");
+    effigy_test_support::write_private_fixture(
+        &vault_path,
+        envelope
+            .to_json_pretty()
+            .expect("serialize locked empty vault")
+            .as_bytes(),
+    )
+    .expect("write locked empty vault");
+
+    let _env = EnvGuard::set_many(&[
+        ("EFFIGY_TEST_SECRETS_PASSPHRASE", None),
+        (
+            session_secret_passphrase_env(),
+            Some("vault-passphrase".to_owned()),
+        ),
+        ("EFFIGY_INTERNAL_SECRET_PASSPHRASE", None),
+    ]);
+    crate::runner::secret_session::forget_session_passphrase_for_tests();
+    let out = crate::runner::tests::prelude::run_task(&root, "dev", &["--json"])
+        .expect("dev with passphrase should run hook");
+    let parsed = parse_json_output_with_schema_version(&out, "effigy.task.run.v1", 1);
+    assert_eq!(parsed["stdout"].as_str(), Some("[REDACTED]"));
+    assert!(!out.contains("postgres://generated-in-dev"));
+    assert!(!key_path.exists(), "generate hook must not recreate key");
+    assert!(
+        !credential_path.exists(),
+        "dev session must not write unlock credential"
+    );
+    let updated =
+        effigy_secrets::storage::read_envelope(&vault_path).expect("read vault after hook");
+    assert!(
+        updated.has_local_dev_payload(),
+        "vault must keep local-dev payload so it stays locked"
+    );
+    assert!(updated.decrypt_with_local_dev_key(&key).is_err());
+
+    let _cleared = clear_session_secret_env();
+    let get_err = run_command(Command::Secrets(SecretsArgs {
+        subcommand: SecretsSubcommand::Get {
+            name: "database_url".to_owned(),
+        },
+        repo_override: Some(root.clone()),
+        output_json: false,
+    }))
+    .expect_err("secrets get must still require passphrase");
+    assert!(get_err.to_string().contains("interactive TTY"), "{get_err}");
 }
 
 #[test]

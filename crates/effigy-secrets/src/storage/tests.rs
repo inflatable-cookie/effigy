@@ -105,6 +105,86 @@ fn vault_refuses_unreadable_state_without_overwriting_it() {
 }
 
 #[test]
+fn write_payload_keeps_a_locked_vault_locked_until_unlocking_write() {
+    let (home, path) = fixture(false);
+    let key_path = local_dev_unlock_key_path(&path);
+    let old_key = LocalDevUnlockKey::from_bytes(fs::read(&key_path).expect("old key"))
+        .expect("parse old key");
+    fs::remove_file(&key_path).expect("lock vault by removing key");
+
+    let write = VaultWrite::acquire_in(home.path(), &path).expect("gate");
+    let mut payload = write
+        .read()
+        .expect("read")
+        .decrypt_with_passphrase("old")
+        .expect("decrypt");
+    payload.records.insert(
+        "added".into(),
+        VaultSecretRecord::new(SecretValue::new("new-value")),
+    );
+    write.write_payload(&payload, "old").expect("locked write");
+
+    assert!(!key_path.exists(), "locked write must not recreate the key");
+    let envelope = read_envelope(&path).expect("envelope");
+    assert!(
+        envelope.has_local_dev_payload(),
+        "locked write must keep the local-dev payload so the vault stays locked"
+    );
+    assert!(
+        envelope.decrypt_with_local_dev_key(&old_key).is_err(),
+        "a revoked copy of the old key must not open the new generation"
+    );
+    assert_eq!(
+        envelope
+            .decrypt_with_passphrase("old")
+            .expect("passphrase still decrypts")
+            .records["added"]
+            .value
+            .expose(),
+        "new-value"
+    );
+
+    write
+        .write_payload_unlocking(&payload, "old")
+        .expect("explicit unlock write");
+    assert!(key_path.exists(), "unlock write installs a fresh key");
+    let new_key = LocalDevUnlockKey::from_bytes(fs::read(&key_path).expect("new key"))
+        .expect("parse new key");
+    assert_eq!(
+        read_envelope(&path)
+            .expect("unlocked envelope")
+            .decrypt_with_local_dev_key(&new_key)
+            .expect("new key decrypts")
+            .records["added"]
+            .value
+            .expose(),
+        "new-value"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn write_payload_refuses_a_dangling_key_symlink_instead_of_recreating_it() {
+    use std::os::unix::fs::symlink;
+
+    let (home, path) = fixture(false);
+    let key_path = local_dev_unlock_key_path(&path);
+    fs::remove_file(&key_path).expect("remove key");
+    symlink(home.path().join("missing-key"), &key_path).expect("dangling key symlink");
+
+    let write = VaultWrite::acquire_in(home.path(), &path).expect("gate");
+    let payload = write
+        .read()
+        .expect("read")
+        .decrypt_with_passphrase("old")
+        .expect("decrypt");
+    assert!(
+        write.write_payload(&payload, "old").is_err(),
+        "dangling key symlink must fail closed"
+    );
+}
+
+#[test]
 fn vault_concurrent_process_writers_keep_both_updates() {
     const CHILD: &str = "EFFIGY_TEST_VAULT_WRITER";
     if let Ok(name) = std::env::var(CHILD) {
