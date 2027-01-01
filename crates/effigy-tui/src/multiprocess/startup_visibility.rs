@@ -399,8 +399,11 @@ impl PtySession {
     fn wait_for(&mut self, needle: &str) -> bool {
         let deadline = Instant::now() + WAIT_TIMEOUT;
         while Instant::now() < deadline {
-            self.read_chunk(Duration::from_millis(50));
-            if self.output_text().contains(needle) || self.screen_text().contains(needle) {
+            let screen_matched = self.read_chunk(Duration::from_millis(50), Some(needle));
+            if screen_matched
+                || self.output_text().contains(needle)
+                || self.screen_text().contains(needle)
+            {
                 return true;
             }
             if self
@@ -409,8 +412,10 @@ impl PtySession {
                 .expect("poll PTY test child")
                 .is_some()
             {
-                self.drain_after_exit();
-                return self.output_text().contains(needle) || self.screen_text().contains(needle);
+                let drained_match = self.drain_after_exit(Some(needle));
+                return drained_match
+                    || self.output_text().contains(needle)
+                    || self.screen_text().contains(needle);
             }
         }
         self.send_key(b"\x03");
@@ -434,9 +439,9 @@ impl PtySession {
     fn finish_successfully(&mut self) {
         let deadline = Instant::now() + WAIT_TIMEOUT;
         loop {
-            self.read_chunk(Duration::from_millis(50));
+            self.read_chunk(Duration::from_millis(50), None);
             if let Some(status) = self.child.try_wait().expect("poll PTY test child") {
-                self.drain_after_exit();
+                self.drain_after_exit(None);
                 assert!(status.success(), "PTY child failed: {}", self.output_text());
                 return;
             }
@@ -453,10 +458,10 @@ impl PtySession {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        self.drain_after_exit();
+        self.drain_after_exit(None);
     }
 
-    fn read_chunk(&mut self, timeout: Duration) {
+    fn read_chunk(&mut self, timeout: Duration, screen_needle: Option<&str>) -> bool {
         let mut poll_fd = libc::pollfd {
             fd: self.master.as_raw_fd(),
             events: libc::POLLIN,
@@ -467,13 +472,21 @@ impl PtySession {
         // count; its lifetime covers the call.
         let result = unsafe { libc::poll(&mut poll_fd, 1, wait_ms) };
         if result <= 0 || poll_fd.revents & libc::POLLIN == 0 {
-            return;
+            return false;
         }
         let mut buffer = [0_u8; 4096];
+        let mut screen_matched = false;
         match self.master.read(&mut buffer) {
             Ok(read) => {
                 self.output.extend_from_slice(&buffer[..read]);
-                self.screen.process(&buffer[..read]);
+                for byte in &buffer[..read] {
+                    self.screen.process(std::slice::from_ref(byte));
+                    if screen_needle
+                        .is_some_and(|needle| self.screen.screen().contents().contains(needle))
+                    {
+                        screen_matched = true;
+                    }
+                }
                 if !self.cursor_query_answered
                     && self.output.windows(4).any(|window| window == b"\x1b[6n")
                 {
@@ -487,12 +500,15 @@ impl PtySession {
             Err(error) if error.raw_os_error() == Some(libc::EIO) => {}
             Err(error) => panic!("read PTY output: {error}"),
         }
+        screen_matched
     }
 
-    fn drain_after_exit(&mut self) {
+    fn drain_after_exit(&mut self, screen_needle: Option<&str>) -> bool {
+        let mut screen_matched = false;
         for _ in 0..4 {
-            self.read_chunk(Duration::from_millis(25));
+            screen_matched |= self.read_chunk(Duration::from_millis(25), screen_needle);
         }
+        screen_matched
     }
 
     fn output_text(&self) -> String {
