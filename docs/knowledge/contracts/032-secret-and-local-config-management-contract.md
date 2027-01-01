@@ -268,7 +268,9 @@ Injection rules:
   session-wide task delivery, with no per-pane isolation
 - schema-sensitive and Effigy-injected secrets remain protected at any length;
   unprovenanced ambient host-process values qualify at eight bytes or more,
-  excluding signed ASCII decimal integers (052 K12 classification boundary)
+  excluding signed ASCII decimal integers and whole absolute paths equal to or
+  above the checkout root or child working directory (052 K12 classification
+  boundary); schema sensitivity and known secret aliases still take precedence
 - managed host process launches receive those task secrets through the child
   process environment, outside the rendered shell command and argv; captured
   headless log output drops terminal controls and then redacts the resolved

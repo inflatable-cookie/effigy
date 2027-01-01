@@ -791,11 +791,14 @@ impl HostEnvironment {
         let environment = child_environment(self.values.clone(), spec, generated, listener);
         let mut literals = spec.env.clone();
         literals.extend(generated.iter().cloned());
+        let mut roots = spec.original_paths.clone();
+        roots.extend([PathBuf::from(&spec.project_path), spec.cwd.clone()]);
         let (mut classified, provenance) =
             crate::runner::secret_environment::classify_with_provenance(
                 environment,
                 &literals,
                 &self.schema,
+                &roots,
             )?;
         crate::runner::managed_color::apply(&mut classified, spec.ansi_front);
         Ok((classified, provenance))
