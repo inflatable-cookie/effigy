@@ -760,10 +760,6 @@ pub fn collect_release_gate_run(
     }
 }
 
-pub fn run_release_gate(root: &Path, gate: &ResolvedGate, commit: Option<&str>) -> GateResult {
-    run_release_gate_with_platform(root, gate, commit, None)
-}
-
 fn run_release_gate_with_platform(
     root: &Path,
     gate: &ResolvedGate,

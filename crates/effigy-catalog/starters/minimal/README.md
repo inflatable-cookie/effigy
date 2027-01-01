@@ -2,7 +2,7 @@
 
 Baseline scaffold for **`effigy init`** with no name or **`effigy init minimal`**.
 Emits a small root **`effigy.toml`**: a working **`ping`** task plus commented
-examples for managed **`dev`** and DAG-style **`validate`**, and this **`README.md`**
+examples for managed **`dev`** and sequential **`validate`**, and this **`README.md`**
 when the repo does not already have one at the root (existing files are skipped
 unless you pass **`--force`**).
 

@@ -257,7 +257,7 @@ pub fn default_json_example_requirements() -> Vec<String> {
 /// Returns `(block_index, needle)` pairs.
 pub fn default_json_example_block_requirements() -> Vec<(usize, String)> {
     vec![
-        (1, "\"cache_state\": \"hit\"".to_owned()),
+        (1, "\"cache_state\": \"miss_initial\"".to_owned()),
         (2, "\"cache_hit\": false".to_owned()),
     ]
 }

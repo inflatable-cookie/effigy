@@ -69,7 +69,7 @@ reclaims or unlocks a gate.
   `effigy tasks status <task>` and `--lock-wait-ms`, never at breaking the lock.
 - A v0.14 lease record (`.effigy/locks/*.lock`) whose holder is still alive on
   this host refuses its task until that process exits. Dead, foreign or
-  corrupt records are ignored and never deleted; `doctor` lists them.
+  corrupt records are ignored and never deleted.
 
 Q-015 (Tom, 2026-10-27) adds one opt-in exception: `test:focused` keys its
 exclusion by its resolved task plus the arguments its own command receives
@@ -151,8 +151,7 @@ retired in v0.15: never imported, read or rewritten. Q-010 status uses live
 verified gate evidence plus checkout-durable rows (018); missing rows read
 `not-recorded`, not `never-run`, regardless of old v0.14 status files. Old
 status history is dropped, not state: nothing restarts, unlocks or settles
-from it. `doctor` lists the v0.14 families still present;
-they are left untouched.
+from it. The old files are left untouched.
 
 ## Drift triggers
 

@@ -553,8 +553,8 @@ environment in `session.json` so a whole-environment handover can end
 - top-level `[env]`, task-local `env`, and run-array env directives all
   participate in task execution; use the env guide for the full fallback and
   indirection rules
-- config completion candidates are cached and include both built-ins and
-  effective task selectors
+- config completion candidates include both built-ins and effective task
+  selectors and keep fixed cache telemetry fields in JSON mode
 - `init` never replaces an existing **root** `README.md` unless `--force`; other
   declared paths still fail fast when present without `--force`
 - `state artifact` never infers a registry: a source or destination is either a

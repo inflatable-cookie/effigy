@@ -8,9 +8,6 @@ pub mod check_id {
     pub const PINNED_SOURCES_DRIFT: &str = "sources.pinned-drift";
     pub const BUNDLE_COMPATIBILITY: &str = "sources.bundle-compatibility";
     pub const DEPENDENCY_LINK_HEALTH: &str = "dependencies.link-health";
-    /// v0.14 task state families (`tasks.legacy-state.<family>`): informational,
-    /// but listed so an operator knows what is safe to delete.
-    pub const TASKS_LEGACY_STATE_PREFIX: &str = "tasks.legacy-state.";
     pub const SCAN_GOD_FILES: &str = "scan.god-files";
     pub const SCAN_DUPLICATE_BLOCKS: &str = "scan.duplicate-blocks";
     pub const HEALTH_TASK_DISCOVERY: &str = "health.task.discovery";

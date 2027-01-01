@@ -1,6 +1,5 @@
 use crate::runner::json_contract_tests::prelude::{
-    assert_schema_v1, fs, lock_test, run_invocation_json, temp_workspace,
-    with_completion_cache_default, write_manifest,
+    assert_schema_v1, fs, lock_test, run_invocation_json, temp_workspace, write_manifest,
 };
 
 #[test]
@@ -39,7 +38,6 @@ fn builtin_completion_json_contract_has_versioned_shape() {
 #[test]
 fn builtin_completion_candidates_json_contract_has_versioned_shape() {
     let _guard = lock_test();
-    let _env = with_completion_cache_default();
     let root = temp_workspace("completion-candidates-json-contract");
     let catalog_a = root.join("catalog_a");
     fs::create_dir_all(&catalog_a).expect("mkdir catalog_a");
@@ -57,7 +55,7 @@ fn builtin_completion_candidates_json_contract_has_versioned_shape() {
         "completion",
         &["candidates", "--prefix", "catalog_a", "--json"],
     );
-    // The first-call cache-state fields (miss_initial policy, null age/ttl) are
+    // The constant cache-state fields (miss_initial policy, null age/ttl) are
     // pinned by cache_behavior_tests; this test owns the payload shape and the
     // prefix-filtered multi-manifest inventory.
     assert_schema_v1(&parsed, "effigy.completion.candidates.v1");

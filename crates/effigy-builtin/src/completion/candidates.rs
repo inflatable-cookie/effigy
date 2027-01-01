@@ -7,12 +7,11 @@ use super::request::parse_completion_candidates_request;
 use crate::BuiltinError;
 use effigy_tasks::TaskRuntimeArgs;
 
-mod cache;
+mod manifests;
 
-use cache::{
-    completion_candidates_cache_ttl_ms, completion_candidates_cache_ttl_source,
-    load_completion_candidates_with_cache, CompletionCandidatesCacheState,
-};
+use manifests::discover_completion_candidates;
+
+const EFFECTIVE_CACHE_TTL_MS: u64 = 2_000;
 
 pub(super) struct CompletionCandidatesResult {
     pub(super) candidates: Vec<String>,
@@ -49,10 +48,7 @@ fn collect_completion_candidates(
     repo_root: &Path,
     prefix: Option<&str>,
 ) -> Result<CompletionCandidatesResult, BuiltinError> {
-    let (base_candidates, cache_state, manifest_count, cache_age_ms) =
-        load_completion_candidates_with_cache(repo_root)?;
-    let effective_cache_ttl_ms = completion_candidates_cache_ttl_ms();
-    let cache_ttl_source = completion_candidates_cache_ttl_source();
+    let (base_candidates, manifest_count) = discover_completion_candidates(repo_root)?;
 
     let candidates = base_candidates
         .into_iter()
@@ -65,13 +61,12 @@ fn collect_completion_candidates(
 
     Ok(CompletionCandidatesResult {
         candidates,
-        cache_hit: cache_state == CompletionCandidatesCacheState::Hit,
-        cache_state: cache_state.as_str(),
+        cache_hit: false,
+        cache_state: "miss_initial",
         manifest_count,
-        cache_age_ms,
-        cache_ttl_ms: (cache_state == CompletionCandidatesCacheState::Hit)
-            .then_some(effective_cache_ttl_ms),
-        effective_cache_ttl_ms,
-        cache_ttl_source,
+        cache_age_ms: None,
+        cache_ttl_ms: None,
+        effective_cache_ttl_ms: EFFECTIVE_CACHE_TTL_MS,
+        cache_ttl_source: "default",
     })
 }

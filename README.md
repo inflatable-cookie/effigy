@@ -281,7 +281,7 @@ mode = "tui"
 
 concurrent = [
   { task = "api", start = 1, tab = 1 },
-  { task = "jobs", start = 2, tab = 2, start_after_ms = 1200 },
+  { task = "jobs", start = 2, tab = 2, after = ["environment"] },
   { task = "frontend", start = 3, tab = 3, shutdown_on_exit = true },
   { run = "my-other-process", start = 4, tab = 4 },
   { task = "shell", start = 5, tab = 5 }

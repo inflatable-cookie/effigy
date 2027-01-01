@@ -487,7 +487,7 @@ ready_message = "dev up"         # line emitted once the stack is ready to use
 
 concurrent = [
   { role = "lifecycle", task = "app/api", start = 1, tab = 2 },
-  { task = "app/worker", start = 2, tab = 3, start_after_ms = 1200 },
+  { task = "app/worker", start = 2, tab = 3, after = ["environment"] },
   { run = "bun run docs:dev", start = 3, tab = 1, shutdown_on_exit = true },
   { role = "shell", service = "workspace", start = 4, tab = 4, setup = [
     { run = "bun install" }
@@ -527,7 +527,7 @@ Lifecycle controls:
 
 Concurrent-entry field reference:
 - `start = <N>` controls process spawn order; ties keep manifest order.
-- `start_after_ms = <N>` adds a delay before that ordered entry is spawned.
+- `after = ["environment"]` declares that the entry waits for the managed environment's readiness phase before it starts; host processes order with `depends_on`.
 - `role = "lifecycle"` marks an entry whose exit status participates in the
   managed session's overall lifecycle (non-zero exit fails the session).
 - `role = "shell"` opens an interactive workspace shell in that tab; pair with

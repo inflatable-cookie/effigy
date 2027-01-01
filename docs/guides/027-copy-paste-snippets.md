@@ -148,7 +148,7 @@ gateway = true
 
 concurrent = [
   { name = "app", role = "lifecycle", start = 1, tab = 1 },
-  { task = "app/worker", start = 2, tab = 3, start_after_ms = 1200 },
+  { task = "app/worker", start = 2, tab = 3, after = ["environment"] },
   { run = "bun run web:dev", start = 3, tab = 2, shutdown_on_exit = true },
   { name = "terminal", role = "shell", start = 4, tab = 4 }
 ]

@@ -28,7 +28,6 @@ pub(super) fn render_completion_help() -> String {
                 items: &[
                     "completion command list is sourced from Effigy built-in command index",
                     "candidate suggestions include built-ins and effective task selectors",
-                    "candidate lookups use short TTL memoization with manifest mtime invalidation",
                     "export prints the raw script to stdout; install writes the shell-specific file and wires startup when needed",
                     "interactive prompts only appear on a real TTY when shell or action is omitted",
                 ],
@@ -60,7 +59,7 @@ pub(super) fn render_completion_candidates_help() -> String {
                 items: &[
                     "suggestions include built-ins, `<task>`, and `<catalog>/<task>` selectors",
                     "no manifest discovery beyond existing `tasks` catalog scan behavior",
-                    "responses include `cache_hit` and `manifest_count` in JSON mode",
+                    "responses include `manifest_count` in JSON mode",
                 ],
             },
             HelpSection::Bulleted {

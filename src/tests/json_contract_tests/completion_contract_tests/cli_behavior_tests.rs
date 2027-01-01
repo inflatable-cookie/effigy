@@ -1,12 +1,10 @@
 use crate::runner::json_contract_tests::prelude::{
-    fs, lock_test, run_completion_task, temp_workspace, with_completion_cache_default,
-    write_manifest,
+    fs, lock_test, run_completion_task, temp_workspace, write_manifest,
 };
 
 #[test]
 fn builtin_completion_candidates_text_includes_builtin_and_task_selectors() {
     let _guard = lock_test();
-    let _env = with_completion_cache_default();
     let root = temp_workspace("completion-candidates-text-contract");
     let catalog_a = root.join("catalog_a");
     fs::create_dir_all(&catalog_a).expect("mkdir catalog_a");

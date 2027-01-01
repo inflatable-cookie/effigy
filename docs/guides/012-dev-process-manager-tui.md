@@ -103,7 +103,7 @@ mode = "tui"
 
 concurrent = [
   { task = "catalog-a/api", start = 1, tab = 3 },
-  { task = "catalog-a/jobs", start = 2, tab = 4, start_after_ms = 1200 },
+  { task = "catalog-a/jobs", start = 2, tab = 4, after = ["environment"] },
   { task = "catalog-b/dev", start = 3, tab = 2, shutdown_on_exit = true },
   { run = "my-other-arbitrary-process", start = 4, tab = 1 },
   { task = "shell", start = 5, tab = 5 }
@@ -247,9 +247,6 @@ Profile entries support:
 - `after = ["environment"]` states the ordering dependency the session already
   has: the environment phase finishes before any workload starts. It is the
   one accepted value; order environment host processes with `depends_on`.
-- `start_after_ms` still delays its entry for the v0.15 line, but it no longer
-  orders a managed session. A manifest or bundle declaration emits one
-  deprecation notice naming the readiness/dependency replacement and removal in v0.16.
 
 Run-array note:
 
@@ -326,13 +323,13 @@ concurrent = [
 - `ready_message` is shown only after that ready state is reached.
 - `gateway = true` starts the gateway before the managed runtime when
   the task-owned container environment declares local DNS ownership.
-- The interactive TUI renders its first frame without waiting for configured
-  startup delays to finish; zero-delay children may start concurrently with
-  that first paint. Tabs show waiting, starting, running, and failed startup
-  states; child output and key input continue to be handled while a configured
-  `start_after_ms` delay is pending.
-- Child startup still follows the configured order, and each
-  `start_after_ms` remains a delay before that entry is spawned. `Ctrl+C`
+- The interactive TUI renders its first frame without waiting for readiness
+  dependencies to finish; entries with no pending dependency may start
+  concurrently with that first paint. Tabs show waiting, starting, running,
+  and failed startup states; child output and key input continue to be handled
+  while an entry waits for its declared dependency.
+- Child startup follows the declared ordering graph, with `start = <N>`
+  controlling spawn order when entries have no other dependency. `Ctrl+C`
   cancels pending startup and gracefully stops only children already owned by
   the session. A child startup failure is shown in its tab and stops the
   already-started session children before terminal restoration.
@@ -413,10 +410,8 @@ The active tab's output pane shows full wait details from the resolved ordering
 graph. Before output arrives it names the wait directly; while output streams,
 the pinned one-line wait banner keeps that detail visible. For example, it can
 show `waiting for environment (containers 3/4 healthy)` while the tab bar stays
-compact, or name a host process's `depends_on`, a listener's declared readiness
-request such as `waiting for GET / -> 200 (12s)`, or the accepted legacy
-`start_after_ms` delay as `scheduled delay: 1.2s remaining`. That delay orders
-nothing and therefore names no dependency.
+compact, or name a host process's `depends_on` or a listener's declared readiness
+request such as `waiting for GET / -> 200 (12s)`.
 
 The environment's host processes are managed entries from the moment the run
 starts: the run publishes their graph and the environment identity before its
@@ -443,7 +438,7 @@ and attributed — `front [not started: api failed]`, and the pane reads
 `not started — api failed (status 500)` — and no dependent starts. Only a
 dependent that needs the failed entry's *readiness* loses it: a workload that
 only needed its predecessor to start keeps going after that predecessor exits
-non-zero (`fail_on_non_zero = false`), even inside its own scheduled delay. The
+non-zero (`fail_on_non_zero = false`), even while it waits for its dependency. The
 environment phase's own record is terminal on every exit — settled on a
 success, a stop or a nothing-to-await fallback, and attributed with its headline
 and first evidence on a failure or timeout — and a new session resets it at its
@@ -458,8 +453,8 @@ the run, then the service's own readiness, polled with backoff until the
 workspace service answers or the readiness budget runs out
 (`health_wait_timeout_secs`, default 60 seconds). Readiness is observed and
 never a fixed timer, so a slow first engine start delays the workloads
-instead of failing them, and workloads need no `start_after_ms` to wait for
-the environment. With `health_wait = true`, the task's routes are probed once
+instead of failing them, and workloads wait for the environment through
+readiness rather than a fixed timer. With `health_wait = true`, the task's routes are probed once
 every workload has started, since the workloads serve them; the ready
 message prints when they answer. Under the default 60-second budget (when
 `health_wait_timeout_secs` is not explicitly configured), while live container
