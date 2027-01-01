@@ -3406,7 +3406,6 @@ command: the runtime is the source of truth and one apply converges from it.
 | --- | --- |
 | M3 | Effigy never modifies or deletes a legacy file, and never writes one. Removal is explicit operator maintenance. |
 | M4 | Legacy state grants nothing. Unparsable, PID-only or foreign records are ignored, and none of them refuses, locks or adopts anything. |
-| M5 | A legacy version without an importer is ignored, never guessed at. Doctor lists it. |
 | M7 | Running stacks survive. Named volumes and Compose project names are unchanged, so the first `up` reconciles the running stack through the ordinary apply: Compose recreates what changed, once, and the data stays. |
 | M8 | Downgrade is unsupported. The store records the writing build, and a binary that predates the schema refuses Mutate. |
 

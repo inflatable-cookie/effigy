@@ -154,7 +154,7 @@ fn cli_docs_check_json_examples_json_uses_default_completion_policy() {
     fs::create_dir_all(root.join("docs/guides")).expect("mkdir docs");
     fs::write(
         root.join("docs/guides/026-json-payload-examples.md"),
-        "## 13) Completion Candidates\n\n```json\n{\n  \"schema\": \"effigy.completion.candidates.v1\",\n  \"schema_version\": 1,\n  \"cache_state\": \"hit\",\n  \"cache_age_ms\": 1,\n  \"cache_ttl_ms\": 2,\n  \"effective_cache_ttl_ms\": 2,\n  \"cache_ttl_source\": \"config\"\n}\n```\n\n```json\n{\n  \"schema\": \"effigy.completion.candidates.v1\",\n  \"schema_version\": 1,\n  \"cache_state\": \"miss\",\n  \"cache_hit\": false,\n  \"cache_age_ms\": 1,\n  \"cache_ttl_ms\": 2,\n  \"effective_cache_ttl_ms\": 2,\n  \"cache_ttl_source\": \"config\"\n}\n```\n",
+        "## 13) Completion Candidates\n\n```json\n{\n  \"schema\": \"effigy.completion.candidates.v1\",\n  \"schema_version\": 1,\n  \"cache_state\": \"miss_initial\",\n  \"cache_hit\": false,\n  \"cache_age_ms\": null,\n  \"cache_ttl_ms\": null,\n  \"effective_cache_ttl_ms\": 2000,\n  \"cache_ttl_source\": \"default\"\n}\n```\n\n```json\n{\n  \"schema\": \"effigy.completion.candidates.v1\",\n  \"schema_version\": 1,\n  \"cache_state\": \"miss_initial\",\n  \"cache_hit\": false,\n  \"cache_age_ms\": null,\n  \"cache_ttl_ms\": null,\n  \"effective_cache_ttl_ms\": 2000,\n  \"cache_ttl_source\": \"default\"\n}\n```\n",
     )
     .expect("write examples");
 

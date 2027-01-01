@@ -21,10 +21,10 @@ ping = "printf ok"
 #   { run = "printf worker", start = 2, tab = 2 }
 # ]
 
-# Example DAG-style validation chain (uncomment to use)
+# Example sequential validation chain (uncomment to use)
 # [tasks.validate]
 # run = [
 #   { id = "lint", run = "printf lint-ok" },
-#   { id = "tests", task = "test vitest", depends_on = ["lint"] },
-#   { id = "report", run = "printf validate-ok", depends_on = ["tests"] }
+#   { id = "tests", task = "test vitest" },
+#   { id = "report", run = "printf validate-ok" }
 # ]

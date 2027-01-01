@@ -75,8 +75,8 @@ are public and grouped. Consumers need no manifest migration to keep running.
   argument and is passed through.
 - Filtering with `--task` preserves the selected output's visibility policy;
   `--resolve` and direct invocation resolve internal tasks normally.
-- Shell completion offers public tasks only. Its cache observes composed task
-  fragments and bundle source files so metadata edits invalidate candidates.
+- Shell completion offers public tasks only, discovered fresh from composed task
+  fragments and bundle source files so metadata edits are reflected on the next lookup.
 - General help (`--help`, `help`) and `help work` include the same grouped public
   task inventory. Other help topics remain scoped to their command. Invalid
   manifests leave built-in help available with a task discovery warning.

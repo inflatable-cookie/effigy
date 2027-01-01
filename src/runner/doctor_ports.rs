@@ -204,10 +204,6 @@ fn collect_runtime_diagnostics_with_advice_mode(
     // so it also precedes the container-policy early returns.
     append_gateway_tcp_alias_diagnostics(&mut diagnostics);
 
-    // v0.14 task state is ignored, never imported or deleted (contract 052
-    // §11); listing it tells the operator what is safe to remove.
-    append_legacy_task_state_diagnostics(resolved_root, &mut diagnostics);
-
     // The user-configured scratch root is machine-global: report whether it is
     // in force, or why Effigy fell back to the default temp directory.
     append_scratch_diagnostics(&mut diagnostics);
@@ -547,31 +543,6 @@ fn workspace_ownership_finding(
         ),
         remediation: "Headless workspace, primary-service exec, and routed tasks repair owned disposable rust/cargo/target named volumes before children launch. If doctor still reports this, rerun `effigy doctor --verbose`. Do not recursively chown host source, sibling, or shared binds; isolate `target` with catalog `isolated_dirs` when the path is a host bind.".to_owned(),
         fixable: false,
-    }
-}
-
-/// Lists each v0.14 task-state family still on disk, with what is safe to do
-/// with it. Informational: nothing reads it for exclusion.
-fn append_legacy_task_state_diagnostics(
-    resolved_root: &Path,
-    diagnostics: &mut DoctorRuntimeDiagnostics,
-) {
-    for family in crate::runner::task_engine::legacy_families(resolved_root) {
-        diagnostics.findings.push(effigy_doctor::DoctorFinding {
-            check_id: format!("tasks.legacy-state.{}", family.family),
-            severity: effigy_doctor::DoctorSeverity::Info,
-            evidence: format!(
-                "{} entr{} of v0.14 task state at {}",
-                family.entries,
-                if family.entries == 1 { "y" } else { "ies" },
-                family.path.display()
-            ),
-            remediation: format!(
-                "{}. Effigy v0.15 never reads it and never deletes it",
-                family.disposition
-            ),
-            fixable: false,
-        });
     }
 }
 

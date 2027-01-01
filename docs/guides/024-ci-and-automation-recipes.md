@@ -343,63 +343,25 @@ What `effigy release gates` enforces:
 - release metadata validation (`effigy release:metadata`)
 - install validation from the pushed tag (`effigy release:verify:install`)
 
-## 12) Recipe: Assert Completion Cache Policy Fields
+## 12) Recipe: Assert Completion Candidate Telemetry Fields
 
-Use this when CI needs deterministic completion-cache policy behavior.
+Use this when CI needs deterministic completion telemetry. Every invocation
+discovers candidates fresh, and the cache fields stay at fixed values for
+payload compatibility.
 
 ```yaml
-- name: Assert completion cache policy telemetry
-  env:
-    EFFIGY_COMPLETION_CANDIDATES_CACHE_TTL_MS: "750"
+- name: Assert completion candidate telemetry
   run: |
     set -euo pipefail
     effigy --json config completion candidates --prefix farm > completion-candidates.json
     jq -e '.schema == "effigy.command.v1"' completion-candidates.json >/dev/null
     jq -e '.result.schema == "effigy.completion.candidates.v1"' completion-candidates.json >/dev/null
-    jq -e '.result.effective_cache_ttl_ms == 750' completion-candidates.json >/dev/null
-    jq -e '.result.cache_ttl_source == "env"' completion-candidates.json >/dev/null
-```
-
-Invalid env fallback check:
-
-```yaml
-- name: Assert invalid completion ttl fallback
-  env:
-    EFFIGY_COMPLETION_CANDIDATES_CACHE_TTL_MS: "not-a-number"
-  run: |
-    set -euo pipefail
-    effigy --json config completion candidates --prefix farm > completion-candidates-invalid.json
-    jq -e '.result.effective_cache_ttl_ms == 2000' completion-candidates-invalid.json >/dev/null
-    jq -e '.result.cache_ttl_source == "env_invalid"' completion-candidates-invalid.json >/dev/null
-```
-
-Miss-path nullability check:
-
-```yaml
-- name: Assert miss telemetry keeps hit-only ttl field null
-  run: |
-    set -euo pipefail
-    effigy --json config completion candidates --prefix farm > completion-candidates-miss.json
-    jq -e '.result.cache_state != "hit"' completion-candidates-miss.json >/dev/null
-    jq -e '.result.cache_age_ms == null' completion-candidates-miss.json >/dev/null
-    jq -e '.result.cache_ttl_ms == null' completion-candidates-miss.json >/dev/null
-```
-
-Warm-hit consistency check:
-
-```yaml
-- name: Assert completion hit ttl consistency
-  env:
-    EFFIGY_COMPLETION_CANDIDATES_CACHE_TTL_MS: "750"
-  run: |
-    set -euo pipefail
-    effigy --json config completion candidates --prefix farm > completion-candidates-first.json
-    effigy --json config completion candidates --prefix farm > completion-candidates-second.json
-    jq -e '.result.cache_state == "hit"' completion-candidates-second.json >/dev/null
-    jq -e '.result.cache_ttl_ms != null' completion-candidates-second.json >/dev/null
-    jq -e '.result.cache_ttl_ms == .result.effective_cache_ttl_ms' completion-candidates-second.json >/dev/null
-    jq -e '(.result.cache_age_ms | type) == "number"' completion-candidates-second.json >/dev/null
-    jq -e '.result.cache_age_ms <= .result.effective_cache_ttl_ms' completion-candidates-second.json >/dev/null
+    jq -e '.result.cache_hit == false' completion-candidates.json >/dev/null
+    jq -e '.result.cache_state == "miss_initial"' completion-candidates.json >/dev/null
+    jq -e '.result.cache_age_ms == null' completion-candidates.json >/dev/null
+    jq -e '.result.cache_ttl_ms == null' completion-candidates.json >/dev/null
+    jq -e '.result.effective_cache_ttl_ms == 2000' completion-candidates.json >/dev/null
+    jq -e '.result.cache_ttl_source == "default"' completion-candidates.json >/dev/null
 ```
 
 ## 13) Supply-Chain Policy: `cargo deny`

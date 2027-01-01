@@ -42,7 +42,7 @@ const SECTION_TASKS_CANONICAL_PREFIX: &[&str] = &[
     "  { name = \"services\", role = \"lifecycle\", start = 1, tab = 1, shutdown_on_exit = true },",
     "  { name = \"terminal\", role = \"shell\", start = 2, tab = 2 },",
     "  { task = \"catalog-a/api\", start = 3, tab = 4 },",
-    "  { task = \"catalog-a/jobs\", start = 4, tab = 5, start_after_ms = 1200 },",
+    "  { task = \"catalog-a/jobs\", start = 4, tab = 5, after = [\"environment\"] },",
     "  { task = \"catalog-b/dev\", start = 5, tab = 3 },",
     "  { run = \"my-other-arbitrary-process\", start = 6, tab = 6 }",
     "]",

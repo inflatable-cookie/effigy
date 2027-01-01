@@ -929,27 +929,6 @@ pub fn planned_dump_capture_source_path(
         .join(format!("{target}.sql"))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DataOperationReport {
-    pub kind: DataOperationKind,
-    pub target: Option<DataTargetRef>,
-    pub database: Option<String>,
-    pub result: DataOperationResult,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataOperationKind {
-    Seed,
-    Dump,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DataOperationResult {
-    Planned,
-    Completed,
-    Failed,
-}
-
 pub fn is_oci_artifact_ref_path(path: &std::path::Path) -> bool {
     path.as_os_str().to_string_lossy().starts_with("oci://")
 }

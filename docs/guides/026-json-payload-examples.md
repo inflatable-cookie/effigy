@@ -1790,30 +1790,7 @@ keeps its routing classification but is never offered here.
 
 ### 19) Completion Candidates (`effigy.completion.candidates.v1`)
 
-Warm-hit example:
-
-```json
-{
-  "schema": "effigy.completion.candidates.v1",
-  "schema_version": 1,
-  "ok": true,
-  "repo": "/workspace",
-  "prefix": "farm",
-  "cache_hit": true,
-  "cache_state": "hit",
-  "cache_age_ms": 14,
-  "cache_ttl_ms": 2000,
-  "effective_cache_ttl_ms": 2000,
-  "cache_ttl_source": "default",
-  "manifest_count": 3,
-  "candidates": [
-    "catalog_a/api",
-    "catalog_a/build"
-  ]
-}
-```
-
-Miss example (invalid env policy fallback):
+Candidate example:
 
 ```json
 {
@@ -1827,7 +1804,30 @@ Miss example (invalid env policy fallback):
   "cache_age_ms": null,
   "cache_ttl_ms": null,
   "effective_cache_ttl_ms": 2000,
-  "cache_ttl_source": "env_invalid",
+  "cache_ttl_source": "default",
+  "manifest_count": 3,
+  "candidates": [
+    "catalog_a/api",
+    "catalog_a/build"
+  ]
+}
+```
+
+Repeated invocation example (candidates are discovered fresh; the cache fields stay fixed):
+
+```json
+{
+  "schema": "effigy.completion.candidates.v1",
+  "schema_version": 1,
+  "ok": true,
+  "repo": "/workspace",
+  "prefix": "farm",
+  "cache_hit": false,
+  "cache_state": "miss_initial",
+  "cache_age_ms": null,
+  "cache_ttl_ms": null,
+  "effective_cache_ttl_ms": 2000,
+  "cache_ttl_source": "default",
   "manifest_count": 3,
   "candidates": [
     "catalog_a/api",

@@ -10,8 +10,6 @@ pub(crate) mod runtime {
     #[cfg(unix)]
     pub(crate) use std::os::unix::fs::PermissionsExt;
     pub(crate) use std::path::PathBuf;
-    pub(crate) use std::thread;
-    pub(crate) use std::time::Duration;
 
     pub(crate) fn run_doctor(args: DoctorArgs) -> Result<String, RunnerError> {
         let ports = crate::runner::doctor_ports::RunnerDoctorPorts::new();
@@ -25,7 +23,7 @@ pub(crate) mod runtime {
 
 pub(crate) mod harness {
     pub(crate) use crate::contract_test_support::{
-        lock_test, parse_json, temp_workspace, with_cwd, write_manifest, EnvGuard,
+        lock_test, parse_json, temp_workspace, with_cwd, write_manifest,
     };
     pub(crate) use crate::deploy_fixture_support::{
         setup_workspace_app_path_bundle, write_test_deploy_export_provider,
@@ -97,11 +95,6 @@ pub(crate) fn assert_candidates_cache_policy(
     assert_eq!(parsed["cache_state"], state);
     assert_eq!(parsed["effective_cache_ttl_ms"], effective_ttl_ms);
     assert_eq!(parsed["cache_ttl_source"], ttl_source);
-}
-
-// Absorbed from former completion_contract_tests/prelude.rs.
-pub(crate) fn with_completion_cache_default() -> harness::EnvGuard {
-    harness::EnvGuard::set_many(&[("EFFIGY_COMPLETION_CANDIDATES_CACHE_TTL_MS", None)])
 }
 
 pub(crate) fn run_completion_task(
