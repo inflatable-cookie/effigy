@@ -17,6 +17,46 @@ const ROOT_ENV: &str = "EFFIGY_TEST_TUI_STARTUP_ROOT";
 const WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 const MODE_MASK: libc::tcflag_t = libc::ICANON | libc::ECHO;
 
+/// Both tabs can turn within one read, and the tab glyph is coloured, so the
+/// raw stream never holds `second ◌` as one run of text: only the screen does,
+/// and a wait that begins after the read sees the screen the read ended on.
+/// The record keeps the states the read passed through, in order.
+#[test]
+fn screen_record_keeps_the_states_one_read_passed_through() {
+    let frame = |first: &str, second: &str| {
+        format!("\x1b[H\x1b[2Jfirst\x1b[33m {first}\x1b[0m │ second\x1b[33m {second}\x1b[0m")
+    };
+    let one_read = [frame("◌", "◌"), frame("●", "◌"), frame("●", "●")].concat();
+    let mut record = ScreenRecord::new();
+    record.feed(one_read.as_bytes());
+
+    assert!(
+        !one_read.contains("second ◌"),
+        "the raw stream splits the glyph from its tab"
+    );
+    assert!(
+        !record.parser.screen().contents().contains("second ◌"),
+        "the screen the read ended on has lost the starting state"
+    );
+    let first_starting = record.first_with("first ◌", 0).expect("first starting");
+    let first_running = record
+        .first_with("first ●", first_starting)
+        .expect("first running");
+    let second_starting = record
+        .first_with("second ◌", first_starting)
+        .expect("second starting survives the read that replaced it");
+    let second_running = record
+        .first_with("second ●", second_starting)
+        .expect("second running");
+    assert!(first_starting < first_running && second_starting < second_running);
+    assert_eq!(
+        record.first_with("first ◌", first_running),
+        None,
+        "a state is only found after the point the query starts from"
+    );
+    assert_eq!(record.first_with("second ◌", record.mark()), None);
+}
+
 #[test]
 fn managed_tui_startup_visibility_production_pty() {
     if let Ok(case) = std::env::var(CASE_ENV) {
@@ -53,13 +93,18 @@ fn managed_tui_startup_visibility_production_pty() {
 
     let normal = FixtureWorkspace::new();
     let mut session = PtySession::spawn("normal", normal.path());
-    session.wait_for_or_panic("first ◌");
-    session.wait_for_or_panic("first ●");
-    session.wait_for_or_panic("second ◌");
-    session.wait_for_or_panic("second ●");
+    // Each tab must show its starting state before its running state. The
+    // two tabs turn within milliseconds of each other, so one read can carry
+    // both changes: order is checked on the record of every screen the
+    // session showed, never on what is still visible when a wait begins.
+    let first_starting = session.wait_for_or_panic("first ◌");
+    session.wait_after_or_panic("first ●", first_starting);
+    let second_starting = session.wait_for_or_panic("second ◌");
+    session.wait_after_or_panic("second ●", second_starting);
     session.wait_for_or_panic("first-output");
+    let before_switch = session.screens.mark();
     session.send_key(b"\x1b[C");
-    session.wait_for_or_panic("second-output");
+    session.wait_after_or_panic("second-output", before_switch);
     session.send_key(b"\x03");
     session.finish_successfully();
     wait_for_pid_to_exit(&normal.path().join("first.pid"));
@@ -349,8 +394,54 @@ struct PtySession {
     slave: fs::File,
     initial_modes: libc::tcflag_t,
     output: Vec<u8>,
-    screen: vt100::Parser,
+    screens: ScreenRecord,
     cursor_query_answered: bool,
+}
+
+/// Every distinct screen a session has shown, oldest first. A screen is
+/// recorded after each byte, so a state that a later byte in the same read
+/// replaced is still in the record, and a query can start after a known point
+/// in it.
+struct ScreenRecord {
+    parser: vt100::Parser,
+    frames: Vec<String>,
+}
+
+impl ScreenRecord {
+    fn new() -> Self {
+        Self {
+            parser: vt100::Parser::new(
+                std::num::NonZeroU16::new(24).expect("PTY rows are non-zero"),
+                std::num::NonZeroU16::new(100).expect("PTY cols are non-zero"),
+                0,
+            ),
+            frames: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.parser.process(std::slice::from_ref(byte));
+            let contents = self.parser.screen().contents();
+            if self.frames.last() != Some(&contents) {
+                self.frames.push(contents);
+            }
+        }
+    }
+
+    /// The position after everything recorded so far.
+    fn mark(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// The first recorded screen at or after `from` that contains `needle`.
+    fn first_with(&self, needle: &str, from: usize) -> Option<usize> {
+        self.frames
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find_map(|(at, frame)| frame.contains(needle).then_some(at))
+    }
 }
 
 impl PtySession {
@@ -387,48 +478,51 @@ impl PtySession {
             slave,
             initial_modes,
             output: Vec::new(),
-            screen: vt100::Parser::new(
-                std::num::NonZeroU16::new(24).expect("PTY rows are non-zero"),
-                std::num::NonZeroU16::new(100).expect("PTY cols are non-zero"),
-                0,
-            ),
+            screens: ScreenRecord::new(),
             cursor_query_answered: false,
         }
     }
 
-    fn wait_for(&mut self, needle: &str) -> bool {
+    /// The position of the first recorded screen at or after `from` that
+    /// shows `needle`, reading more output until one does. A timeout ends the
+    /// session and returns nothing.
+    fn wait_after(&mut self, needle: &str, from: usize) -> Option<usize> {
         let deadline = Instant::now() + WAIT_TIMEOUT;
-        while Instant::now() < deadline {
-            let screen_matched = self.read_chunk(Duration::from_millis(50), Some(needle));
-            if screen_matched
-                || self.output_text().contains(needle)
-                || self.screen_text().contains(needle)
-            {
-                return true;
+        loop {
+            if let Some(at) = self.screens.first_with(needle, from) {
+                return Some(at);
             }
+            if Instant::now() >= deadline {
+                break;
+            }
+            self.read_chunk(Duration::from_millis(50));
             if self
                 .child
                 .try_wait()
                 .expect("poll PTY test child")
                 .is_some()
             {
-                let drained_match = self.drain_after_exit(Some(needle));
-                return drained_match
-                    || self.output_text().contains(needle)
-                    || self.screen_text().contains(needle);
+                self.drain_after_exit();
+                return self.screens.first_with(needle, from);
             }
         }
         self.send_key(b"\x03");
         self.finish_with_timeout_cleanup();
-        false
+        None
     }
 
-    fn wait_for_or_panic(&mut self, needle: &str) {
-        assert!(
-            self.wait_for(needle),
-            "timed out waiting for {needle:?}; PTY output: {}",
-            self.output_text(),
-        );
+    fn wait_for_or_panic(&mut self, needle: &str) -> usize {
+        self.wait_after_or_panic(needle, 0)
+    }
+
+    fn wait_after_or_panic(&mut self, needle: &str, from: usize) -> usize {
+        match self.wait_after(needle, from) {
+            Some(at) => at,
+            None => panic!(
+                "timed out waiting for {needle:?} after screen {from}; PTY output: {}",
+                self.output_text(),
+            ),
+        }
     }
 
     fn send_key(&mut self, key: &[u8]) {
@@ -439,9 +533,9 @@ impl PtySession {
     fn finish_successfully(&mut self) {
         let deadline = Instant::now() + WAIT_TIMEOUT;
         loop {
-            self.read_chunk(Duration::from_millis(50), None);
+            self.read_chunk(Duration::from_millis(50));
             if let Some(status) = self.child.try_wait().expect("poll PTY test child") {
-                self.drain_after_exit(None);
+                self.drain_after_exit();
                 assert!(status.success(), "PTY child failed: {}", self.output_text());
                 return;
             }
@@ -458,10 +552,10 @@ impl PtySession {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        self.drain_after_exit(None);
+        self.drain_after_exit();
     }
 
-    fn read_chunk(&mut self, timeout: Duration, screen_needle: Option<&str>) -> bool {
+    fn read_chunk(&mut self, timeout: Duration) {
         let mut poll_fd = libc::pollfd {
             fd: self.master.as_raw_fd(),
             events: libc::POLLIN,
@@ -472,21 +566,13 @@ impl PtySession {
         // count; its lifetime covers the call.
         let result = unsafe { libc::poll(&mut poll_fd, 1, wait_ms) };
         if result <= 0 || poll_fd.revents & libc::POLLIN == 0 {
-            return false;
+            return;
         }
         let mut buffer = [0_u8; 4096];
-        let mut screen_matched = false;
         match self.master.read(&mut buffer) {
             Ok(read) => {
                 self.output.extend_from_slice(&buffer[..read]);
-                for byte in &buffer[..read] {
-                    self.screen.process(std::slice::from_ref(byte));
-                    if screen_needle
-                        .is_some_and(|needle| self.screen.screen().contents().contains(needle))
-                    {
-                        screen_matched = true;
-                    }
-                }
+                self.screens.feed(&buffer[..read]);
                 if !self.cursor_query_answered
                     && self.output.windows(4).any(|window| window == b"\x1b[6n")
                 {
@@ -500,23 +586,16 @@ impl PtySession {
             Err(error) if error.raw_os_error() == Some(libc::EIO) => {}
             Err(error) => panic!("read PTY output: {error}"),
         }
-        screen_matched
     }
 
-    fn drain_after_exit(&mut self, screen_needle: Option<&str>) -> bool {
-        let mut screen_matched = false;
+    fn drain_after_exit(&mut self) {
         for _ in 0..4 {
-            screen_matched |= self.read_chunk(Duration::from_millis(25), screen_needle);
+            self.read_chunk(Duration::from_millis(25));
         }
-        screen_matched
     }
 
     fn output_text(&self) -> String {
         String::from_utf8_lossy(&self.output).into_owned()
-    }
-
-    fn screen_text(&self) -> String {
-        self.screen.screen().contents()
     }
 
     fn assert_terminal_restored(&self) {

@@ -50,6 +50,44 @@ pub(in crate::runner) fn start_host_processes_for_container(
     )
 }
 
+// The observation budget a test measures from each listener's own launch.
+// The activation's deadline is an absolute instant, so a test that names it
+// before the call races everything the call does first (preflight, socket
+// reservation, spawn): on a loaded machine the budget can pass before the
+// listener is launched at all, which is a different branch. Measuring it from
+// the launch pins the branch under test and leaves production untouched.
+#[cfg(test)]
+thread_local! {
+    static BUDGET_FROM_LAUNCH: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Like [`start_host_processes_for_container`], but the observation budget
+/// starts when each listener launches, so it always expires while the
+/// activation is waiting on a launched listener.
+#[cfg(test)]
+pub(in crate::runner) fn start_host_processes_with_budget_from_launch(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    budget: Duration,
+) -> Result<HostProcessListenerReport, RunnerError> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BUDGET_FROM_LAUNCH.set(None);
+        }
+    }
+    BUDGET_FROM_LAUNCH.set(Some(budget));
+    let _reset = Reset;
+    // The absolute deadline only has to be later than any launch; the budget
+    // above replaces it the moment a listener launches.
+    start_host_processes_for_container(
+        repo_root,
+        policy,
+        Some(Instant::now() + Duration::from_secs(24 * 60 * 60)),
+    )
+}
+
 pub(in crate::runner) fn start_host_processes_in_activation(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
@@ -864,11 +902,16 @@ impl host::HostActivation for KernelActivation<'_> {
                 &generation,
             )?;
         } else {
+            let launched_at = Instant::now();
+            #[cfg(test)]
+            if let Some(budget) = BUDGET_FROM_LAUNCH.get() {
+                self.deadline = Some(launched_at + budget);
+            }
             self.listener_waits.insert(
                 process.name.clone(),
                 ListenerActivation {
                     generation,
-                    launched_at: Instant::now(),
+                    launched_at,
                     readiness: None,
                 },
             );

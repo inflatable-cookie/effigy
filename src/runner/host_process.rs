@@ -2954,6 +2954,12 @@ while True:
     /// An explicitly bounded observation still settles its generation before
     /// reporting a route withheld. Container startup does not impose this
     /// bound on a listener's build or readiness (effigy#1019).
+    ///
+    /// The budget is measured from the listener's launch, so it always expires
+    /// while the activation waits on a launched listener. A budget named as an
+    /// absolute instant before the call can pass before the listener is
+    /// reached on a loaded machine, which is the other branch, covered by
+    /// `host_process_listener_budget_spent_before_launch_never_starts_it`.
     #[test]
     fn host_process_listener_activation_budget_bounds_a_closed_port_wait() {
         let fixture = fixture();
@@ -2966,10 +2972,10 @@ while True:
             60,
         );
         let started = Instant::now();
-        let report = super::kernel_run::start_host_processes_for_container(
+        let report = super::kernel_run::start_host_processes_with_budget_from_launch(
             &fixture.checkout,
             &policy,
-            Some(Instant::now() + Duration::from_secs(2)),
+            Duration::from_secs(2),
         )
         .expect("a listener still starting at the budget is reported, not hung on");
         let elapsed = started.elapsed();
@@ -2978,19 +2984,20 @@ while True:
             "the command's wait is the activation budget, not the child's build: {elapsed:?}"
         );
         assert_eq!(report.failures.len(), 1, "{report:?}");
+        assert!(report.ready.is_empty(), "{report:?}");
+        let detail = &report.failures[0].detail;
         assert!(
-            report.failures[0]
-                .detail
-                .contains("observation budget expired"),
-            "{:?}",
-            report.failures[0]
+            detail.contains("had not published verified readiness")
+                && detail.contains("observation budget expired"),
+            "the listener was launched and its wait ran out: {detail}"
         );
         assert!(
-            report.failures[0]
-                .detail
-                .contains("settled before this activation returned"),
-            "the failure says the timed-out generation was settled: {:?}",
-            report.failures[0]
+            detail.contains("its generation was settled before this activation returned"),
+            "the failure says the timed-out generation was settled: {detail}"
+        );
+        assert!(
+            !detail.contains("before this listener was reached"),
+            "a launched listener's wait is not the never-reached branch: {detail}"
         );
         assert!(
             load_desired_routes(&route_home())
@@ -3004,6 +3011,58 @@ while True:
         // route after the activation reported that route withheld.
         let state = read_json(&listener_state(&policy));
         assert_eq!(state["status"], "stopped", "{state}");
+        let stopped =
+            super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
+        assert!(stopped.complete(), "{stopped:?}");
+    }
+
+    /// A budget that is already spent when the activation reaches a listener
+    /// never launches it: the report says so, and it names the settled
+    /// generation instead of claiming a launched one timed out.
+    #[test]
+    fn host_process_listener_budget_spent_before_launch_never_starts_it() {
+        let fixture = fixture();
+        let domain = "spent-budget.host.test";
+        let (_gateway_home, policy) = listener_policy_running(
+            &fixture.checkout,
+            domain,
+            "spent-budget",
+            "import time\ntime.sleep(120)",
+            60,
+        );
+        let spent = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("a monotonic clock older than a second");
+        let report = super::kernel_run::start_host_processes_for_container(
+            &fixture.checkout,
+            &policy,
+            Some(spent),
+        )
+        .expect("a spent budget is reported, not an error");
+        assert_eq!(report.failures.len(), 1, "{report:?}");
+        assert!(report.ready.is_empty(), "{report:?}");
+        let detail = &report.failures[0].detail;
+        assert!(
+            detail.contains("observation budget expired before this listener was reached")
+                && detail.contains("that generation was settled"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains("settled before this activation returned"),
+            "a listener that was never launched has no launched wait to settle: {detail}"
+        );
+        assert!(
+            load_desired_routes(&route_home())
+                .expect("route table")
+                .iter()
+                .find(|route| route.domain == domain)
+                .is_none(),
+            "a listener that was never launched has no route"
+        );
+        assert!(
+            !listener_state(&policy).with_file_name("app.log").exists(),
+            "the spent budget never launched the child"
+        );
         let stopped =
             super::kernel_run::stop_host_processes_for_container(&fixture.checkout, &policy);
         assert!(stopped.complete(), "{stopped:?}");
