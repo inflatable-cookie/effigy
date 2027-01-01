@@ -431,11 +431,35 @@ fn start_managed_run(
     // starts: everything the session starts receives it on the internal env
     // route, so no tab, host process or nested Effigy run asks again
     // (Q-007; Tom 2026-10-23).
-    resolve_managed_session_secret_access(
-        &context.preflight.resolved.resolved_root,
-        &context.preflight.selector.task_name,
-        &plan.profile,
-    )?;
+    let host_policy = if environment_owned(context, &plan)? {
+        environment_policy(context)?.filter(|policy| {
+            policy
+                .host_processes
+                .iter()
+                .any(|host| host.secrets_required)
+        })
+    } else {
+        None
+    };
+    let local_dev_key_is_enough = match &host_policy {
+        Some(policy) => {
+            crate::runner::task_secrets::local_dev_key_is_enough(context.repo(), policy)?
+        }
+        None => false,
+    };
+    if !local_dev_key_is_enough {
+        resolve_managed_session_secret_access(
+            &context.preflight.resolved.resolved_root,
+            &context.preflight.selector.task_name,
+            &plan.profile,
+        )?;
+    }
+    // Host processes that declare secrets are part of this one resolution: a
+    // missing key or a wrong passphrase refuses here. `up` resolves the values
+    // it delivers from the access it is granted.
+    if let Some(policy) = &host_policy {
+        crate::runner::task_secrets::resolve_declared_host_process_secrets(context.repo(), policy)?;
+    }
     // Reading the task's secrets here prompts once for the passphrase on
     // this terminal; the supervisor receives it in its spawn environment.
     let secrets = context.task_secrets()?;
@@ -569,7 +593,8 @@ fn start_managed_run(
 /// resolved `dev` session uses for its own secrets, and the processes a
 /// session starts are not that session. So a `dev` session whose vault has
 /// only that key asks once here, before anything renders, rather than inside
-/// a tab; the key's reach is unchanged.
+/// a tab. The caller skips this only when host processes declare their secrets
+/// and the key is all they need ([`crate::runner::task_secrets::local_dev_key_is_enough`]).
 pub(in crate::runner) fn resolve_managed_session_secret_access(
     repo_root: &std::path::Path,
     task: &str,

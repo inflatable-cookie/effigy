@@ -103,6 +103,7 @@
       "secret_vault",
       "state_command_artifact",
       "task_engine",
+      "task_secrets",
       "workspace_command"
     ],
     "container_runtime": [

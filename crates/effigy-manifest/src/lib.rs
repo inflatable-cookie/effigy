@@ -1287,6 +1287,23 @@ shutdown_grace_secs = 10
     }
 
     #[test]
+    fn host_process_secrets_accepts_only_required() {
+        let process = |secrets: &str| {
+            toml::from_str::<crate::ManifestContainerHostProcess>(&format!(
+                "name = \"api\"\nrun = \"serve\"\n{secrets}"
+            ))
+        };
+        assert_eq!(process("").unwrap().secrets, None);
+        assert_eq!(
+            process("secrets = \"required\"").unwrap().secrets,
+            Some(crate::ManifestTaskSecretsMode::Required)
+        );
+        for other in ["\"optional\"", "\"\"", "true", "[\"database_url\"]"] {
+            assert!(process(&format!("secrets = {other}")).is_err(), "{other}");
+        }
+    }
+
+    #[test]
     fn background_is_allowed_only_for_plain_host_processes() {
         let plain = parse(
             r#"

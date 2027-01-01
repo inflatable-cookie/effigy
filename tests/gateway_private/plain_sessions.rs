@@ -911,3 +911,412 @@ fn environment_owned_supervisor_outlives_the_task_that_started_it() {
         "down records the terminal listener state"
     );
 }
+
+const HOST_SECRET: &str = "postgres://wrapped-host-value";
+const HOST_PASSPHRASE: &str = "wrapped-host-passphrase";
+
+/// The access a session opens its vault with.
+#[derive(Clone, Copy, PartialEq)]
+enum VaultAccess {
+    LocalDevKey,
+    Environment,
+    Typed,
+}
+
+/// A `dev` session that used only the local-dev key.
+#[test]
+fn a_wrapped_host_process_gets_its_secrets_from_the_local_dev_key() {
+    prove_wrapped_host_process_secrets(VaultAccess::LocalDevKey);
+}
+
+/// A headless session with only `EFFIGY_SECRET_PASSPHRASE`.
+#[test]
+fn a_wrapped_host_process_gets_its_secrets_from_a_supplied_passphrase() {
+    prove_wrapped_host_process_secrets(VaultAccess::Environment);
+}
+
+/// A session whose passphrase was typed once at its terminal.
+#[test]
+fn a_wrapped_host_process_gets_its_secrets_from_a_typed_passphrase() {
+    prove_wrapped_host_process_secrets(VaultAccess::Typed);
+}
+
+/// Declares `secrets = "required"` on the `api` host process only, lets it
+/// restart, and writes a fixture vault.
+fn declare_host_process_secrets(plain: &PlainEnvironmentFixture, local_dev_key: bool) {
+    let manifest_path = plain.checkout.join("effigy.toml");
+    let manifest = fs::read_to_string(&manifest_path).expect("session manifest");
+    let (before, api) = manifest
+        .split_once("name = \"api\"\n")
+        .expect("the api host process");
+    let api = api.replacen(
+        "restart = \"never\"",
+        "restart = \"on-failure\"\nrestart_delay_ms = 10",
+        1,
+    );
+    fs::write(
+        &manifest_path,
+        format!(
+            r#"{before}name = "api"
+secrets = "required"
+{api}
+[secrets]
+backend = "effigy-vault"
+
+[secrets.vault]
+path = ".effigy/secrets/local.vault"
+
+[secrets.keys.database_url]
+required = true
+targets = ["tasks"]
+"#
+        ),
+    )
+    .expect("write session manifest");
+
+    let mut payload = effigy_secrets::VaultPlaintextPayload::empty();
+    payload.records.insert(
+        "database_url".to_owned(),
+        effigy_secrets::VaultSecretRecord::new(effigy_secrets::SecretValue::new(HOST_SECRET)),
+    );
+    let vault = plain.checkout.join(".effigy/secrets/local.vault");
+    fs::create_dir_all(vault.parent().expect("vault parent")).expect("vault directory");
+    let envelope = if local_dev_key {
+        let key = effigy_secrets::LocalDevUnlockKey::generate().expect("local-dev key");
+        effigy_test_support::write_private_fixture(
+            &effigy_secrets::local_dev_unlock_key_path(&vault),
+            key.expose(),
+        )
+        .expect("write local-dev key");
+        payload.encrypt_with_passphrase_and_local_dev_key(HOST_PASSPHRASE, &key)
+    } else {
+        payload.encrypt_with_passphrase(HOST_PASSPHRASE)
+    };
+    fs::write(
+        &vault,
+        envelope
+            .expect("encrypt vault")
+            .to_json_pretty()
+            .expect("serialize vault"),
+    )
+    .expect("write vault");
+}
+
+/// Every file under `root` that holds one of `needles`.
+fn files_holding(root: &Path, needles: &[&str]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                let bytes = fs::read(entry.path()).unwrap_or_default();
+                if needles.iter().any(|needle| {
+                    bytes
+                        .windows(needle.len())
+                        .any(|window| window == needle.as_bytes())
+                }) {
+                    found.push(entry.path());
+                }
+            }
+        }
+    }
+    found
+}
+
+fn clear_vault_sources(command: &mut Command) {
+    for key in [
+        "EFFIGY_SECRET_PASSPHRASE",
+        "EFFIGY_TEST_SECRETS_PASSPHRASE",
+        "EFFIGY_INTERNAL_SECRET_GRANT",
+    ] {
+        command.env_remove(key);
+    }
+    command.stdin(Stdio::null());
+}
+
+/// Runs the session, crashes the wrapped process once, restarts it by name and
+/// reads everything the session left behind.
+fn prove_wrapped_host_process_secrets(access: VaultAccess) {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let foreign_ca = fixture.path().join("foreign-ca");
+    private_directory(&foreign_ca);
+    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let scope = "host process secrets";
+    let private_gateway = start_plain_environment_gateway(
+        fixture.path(),
+        &effects,
+        &foreign_ca,
+        &mut gateway_cleanup,
+        scope,
+    );
+    // What the processes saw goes outside the tree the leak scan reads.
+    let seen = effigy_test_support::Fixture::workspace("host-secret-seen-").expect("seen");
+    let seen = seen.path().canonicalize().expect("canonical seen");
+    let quoted = seen.display().to_string();
+    let plain = PlainEnvironmentFixture::build_with(
+        fixture.path(),
+        &effects,
+        &private_gateway,
+        &foreign_ca,
+        // The first generation crashes; each later one stays up.
+        &format!(
+            "n=$(ls '{quoted}' | grep -c '^api-env'); \
+             /bin/ps -axww -o args= > '{quoted}/argv-'$n; \
+             /usr/bin/env > '{quoted}/api-env-'$n; \
+             printf 'api saw %s\\n' \"$DATABASE_URL\"; \
+             [ $n = 0 ] && exit 3; \
+             echo $$ > \"$API_PID_FILE\"; exec sleep 120"
+        ),
+        &format!(
+            "/usr/bin/env > '{quoted}/worker-env'; echo $$ > \"$WORKER_PID_FILE\"; exec sleep 120"
+        ),
+    );
+    declare_host_process_secrets(&plain, access == VaultAccess::LocalDevKey);
+    let mut cleanup = plain.cleanup();
+    let output_path = fixture.path().join("dev-headless.log");
+    let api_log = plain
+        .checkout
+        .join(".effigy/runtime/host-processes/web/api.log");
+    let report = || {
+        format!(
+            "stdout={} stderr={} api={}",
+            fs::read_to_string(&output_path).unwrap_or_default(),
+            fs::read_to_string(output_path.with_extension("err")).unwrap_or_default(),
+            fs::read_to_string(&api_log).unwrap_or_default(),
+        )
+    };
+    let wait_for_file = |path: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "{} never appeared: {}",
+                path.display(),
+                report()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let mut command = plain.session(&cleanup, &output_path);
+    clear_vault_sources(&mut command);
+    let mut terminal = None;
+    match access {
+        VaultAccess::Environment => {
+            command.env("EFFIGY_SECRET_PASSPHRASE", HOST_PASSPHRASE);
+        }
+        VaultAccess::Typed => {
+            let pty = nix::pty::openpty(None, None).expect("open private PTY");
+            command.stdin(Stdio::from(pty.slave));
+            // SAFETY: async-signal-safe calls in the forked child; descriptor 0
+            // is the slave this child was given as its stdin.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            terminal = Some(fs::File::from(pty.master));
+        }
+        VaultAccess::LocalDevKey => {}
+    }
+    let dev = if terminal.is_some() {
+        command.spawn_owned_preserving_group()
+    } else {
+        command.spawn_owned()
+    }
+    .expect("spawn managed session");
+    if let Some(mut terminal) = terminal {
+        // The prompt discards what was typed before it, so wait for it.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut shown = String::new();
+        while !shown.contains("Vault passphrase") {
+            assert!(Instant::now() < deadline, "no prompt: {shown}{}", report());
+            let mut ready = libc::pollfd {
+                fd: terminal.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized descriptor record and its valid count.
+            if unsafe { libc::poll(&mut ready, 1, 100) } > 0 {
+                let mut buffer = [0_u8; 1024];
+                let read = terminal.read(&mut buffer).expect("read the prompt");
+                shown.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            }
+        }
+        terminal
+            .write_all(format!("{HOST_PASSPHRASE}\n").as_bytes())
+            .expect("type the passphrase");
+        // A session leader cannot exit while its terminal holds unread output.
+        thread::spawn(move || {
+            let mut buffer = [0_u8; 1024];
+            while matches!(terminal.read(&mut buffer), Ok(read) if read > 0) {}
+        });
+    }
+
+    wait_for_file(&plain.api_pid);
+    wait_for_file(&plain.worker_pid);
+    let crashed = fs::read_to_string(seen.join("api-env-0")).expect("first generation");
+    let restarted = fs::read_to_string(seen.join("api-env-1")).expect("restarted generation");
+    let worker = fs::read_to_string(seen.join("worker-env")).expect("worker environment");
+
+    // A named restart opens the vault with its own access. The local-dev key
+    // is a `dev` session's factor, so without a passphrase it refuses and the
+    // running generation is left alone.
+    let api_pid = fs::read_to_string(&plain.api_pid).expect("api pid");
+    let mut locked = container_command_for_env(&plain.checkout, &cleanup, "web");
+    clear_vault_sources(&mut locked);
+    let locked = run_fixture_cli(scope, locked.args(["restart", "api"]));
+    let refusal = String::from_utf8_lossy(&locked.stderr).into_owned();
+    assert!(!locked.status.success(), "{refusal}");
+    assert!(refusal.contains("effigy secrets unlock"), "{refusal}");
+    assert_eq!(fs::read_to_string(&plain.api_pid).unwrap(), api_pid);
+    assert!(!seen.join("api-env-2").exists());
+
+    let mut restart = container_command_for_env(&plain.checkout, &cleanup, "web");
+    clear_vault_sources(&mut restart);
+    let restart = run_fixture_cli(
+        scope,
+        restart
+            .args(["restart", "api", "--json"])
+            .env("EFFIGY_SECRET_PASSPHRASE", HOST_PASSPHRASE),
+    );
+    assert!(restart.status.success(), "restart: {}", report());
+    wait_for_file(&seen.join("api-env-2"));
+    let replaced = fs::read_to_string(seen.join("api-env-2")).expect("replaced generation");
+
+    for environment in [&crashed, &restarted, &replaced] {
+        assert!(
+            environment.contains(&format!("DATABASE_URL={HOST_SECRET}")),
+            "a generation started without its secret: {}",
+            report()
+        );
+    }
+    assert!(!worker.contains(HOST_SECRET) && !worker.contains("DATABASE_URL"));
+    for environment in [&crashed, &restarted, &replaced, &worker] {
+        for forbidden in [
+            HOST_PASSPHRASE,
+            "EFFIGY_SECRET_PASSPHRASE",
+            "EFFIGY_INTERNAL_",
+        ] {
+            assert!(!environment.contains(forbidden), "`{forbidden}` reached it");
+        }
+    }
+    for generation in 0..3 {
+        let argv = fs::read_to_string(seen.join(format!("argv-{generation}"))).expect("argv");
+        assert!(!argv.is_empty());
+        assert!(!argv.contains(HOST_SECRET) && !argv.contains(HOST_PASSPHRASE));
+    }
+    assert!(
+        report().contains("api saw [REDACTED]"),
+        "captured output is redacted: {}",
+        report()
+    );
+    let status = plain.container_cli(&cleanup, scope, &["status", "--json"]);
+    for output in [&status, &restart] {
+        for bytes in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(bytes);
+            assert!(!text.contains(HOST_SECRET) && !text.contains(HOST_PASSPHRASE));
+        }
+    }
+
+    let stop = run_fixture_cli(scope, &mut plain.command(&cleanup, &["dev", "stop"]));
+    assert_success(stop);
+    let ended = dev.wait_with_output().expect("wait for the session client");
+    assert!(ended.status.success(), "session exit: {}", report());
+    for pid_file in [&plain.api_pid, &plain.worker_pid] {
+        assert_host_process_stopped(pid_file, &report);
+    }
+    // State, receipts, journals and logs, for the checkout and the home.
+    assert_eq!(
+        files_holding(fixture.path(), &[HOST_SECRET, HOST_PASSPHRASE]),
+        Vec::<PathBuf>::new()
+    );
+    cleanup.checkouts.clear();
+    stop_private_gateway(
+        &mut gateway_cleanup,
+        &effects,
+        &foreign_ca,
+        &private_gateway,
+        scope,
+    );
+}
+
+/// With no access and no terminal nothing starts, for a session and for an
+/// explicit bring-up, and the refusal names the next command. The local-dev key
+/// alone does not open task secrets for `container up`.
+#[test]
+fn host_process_secrets_without_access_refuse_before_anything_starts() {
+    let fixture = managed_host_fixture();
+    let effects = HostEffectSentinels::new(fixture.path());
+    let foreign_ca = fixture.path().join("foreign-ca");
+    private_directory(&foreign_ca);
+    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let scope = "host process secrets without access";
+    let private_gateway = start_plain_environment_gateway(
+        fixture.path(),
+        &effects,
+        &foreign_ca,
+        &mut gateway_cleanup,
+        scope,
+    );
+    let plain =
+        PlainEnvironmentFixture::build(fixture.path(), &effects, &private_gateway, &foreign_ca);
+    let cleanup = plain.cleanup();
+    for local_dev_key in [false, true] {
+        if local_dev_key {
+            fs::remove_file(plain.checkout.join(".effigy/secrets/local.vault")).unwrap();
+            let manifest = plain.checkout.join("effigy.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            let text = text.split("\n[secrets]").next().unwrap();
+            fs::write(
+                &manifest,
+                text.replacen("secrets = \"required\"\n", "", 1)
+                    .replacen("restart = \"on-failure\"", "restart = \"never\"", 1)
+                    .replacen("\nrestart_delay_ms = 10", "", 1),
+            )
+            .unwrap();
+        }
+        declare_host_process_secrets(&plain, local_dev_key);
+        let mut attempts = vec![vec!["container", "web", "up", "--detach"]];
+        if !local_dev_key {
+            attempts.push(vec!["dev", "--headless"]);
+        }
+        for args in attempts {
+            let mut command = plain.command(&cleanup, &args);
+            clear_vault_sources(&mut command);
+            command.env("FAKE_HEALTHY", &plain.healthy);
+            let output = run_fixture_cli(scope, &mut command);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("effigy secrets unlock")
+                    && stderr.contains("EFFIGY_SECRET_PASSPHRASE"),
+                "{args:?}: {stderr}"
+            );
+            assert!(!plain.api_pid.exists() && !plain.worker_pid.exists());
+            let docker = fs::read_to_string(&plain.docker_log).unwrap_or_default();
+            assert!(!docker.contains(" up "), "{args:?}: {docker}");
+        }
+    }
+    drop(cleanup);
+    stop_private_gateway(
+        &mut gateway_cleanup,
+        &effects,
+        &foreign_ca,
+        &private_gateway,
+        scope,
+    );
+}

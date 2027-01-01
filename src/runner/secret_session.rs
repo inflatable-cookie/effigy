@@ -1,4 +1,5 @@
 use crate::runner::error::RunnerError;
+use effigy_env::secret::SecretString;
 use effigy_secrets::SecretValue;
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Read, Write};
@@ -9,6 +10,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+use zeroize::Zeroizing;
 
 const INTERNAL_SECRET_PASSPHRASE_ENV: &str = "EFFIGY_INTERNAL_SECRET_PASSPHRASE";
 const TEST_SECRET_PASSPHRASE_ENV: &str = "EFFIGY_TEST_SECRETS_PASSPHRASE";
@@ -30,6 +32,14 @@ const GRANT_HEADER_BYTES: usize = 14;
 /// The largest passphrase a grant carries. A longer frame is refused rather
 /// than read: a malformed channel is not a secret.
 const GRANT_MAX_BYTES: usize = 8 * 1024;
+/// The frame continues with one host process's own secret values, as a
+/// big-endian length and a JSON list of name and value.
+const GRANT_FLAG_PROCESS_SECRETS: u8 = 2;
+/// The most process-secret bytes a grant carries; an environment holds no more.
+const GRANT_MAX_PROCESS_SECRET_BYTES: usize = 1024 * 1024;
+/// A frame no longer than this fits any pipe, so writing it never waits for
+/// the reader.
+const GRANT_INLINE_BYTES: usize = 4096;
 
 /// Every environment key that carries session access. A user workload never
 /// receives one: the session's vault access travels to Effigy's own children
@@ -361,11 +371,28 @@ pub(in crate::runner) fn workload_ambient_environment() -> impl Iterator<Item = 
     std::env::vars_os().filter(|(key, _)| !is_internal_key(key))
 }
 
+/// The secrets one host process declared, by environment name.
+pub(in crate::runner) type ProcessSecrets = Vec<(String, SecretString)>;
+
+/// The values this process's parent handed it for the one host process it
+/// supervises. They stay in memory for as long as the supervisor restarts it.
+static PROCESS_SECRETS: Mutex<ProcessSecrets> = Mutex::new(Vec::new());
+
+/// Takes the values handed to this host-process supervisor.
+pub(in crate::runner) fn take_process_secrets() -> ProcessSecrets {
+    PROCESS_SECRETS
+        .lock()
+        .map(|mut secrets| std::mem::take(&mut *secrets))
+        .unwrap_or_default()
+}
+
 /// What one session hands its own child: the factor this process resolves
 /// with, and nothing a workload may see.
 struct Grant {
     passphrase: Option<SecretValue>,
     local_dev: bool,
+    /// The values one host process declared, for its supervisor only.
+    process_secrets: ProcessSecrets,
 }
 
 impl Grant {
@@ -375,25 +402,49 @@ impl Grant {
         (passphrase.is_some() || local_dev).then_some(Self {
             passphrase,
             local_dev,
+            process_secrets: Vec::new(),
         })
     }
 
-    fn frame(&self) -> Vec<u8> {
+    fn frame(&self) -> Option<Zeroizing<Vec<u8>>> {
         let passphrase = self
             .passphrase
             .as_ref()
             .map_or(&[][..], |value| value.expose().as_bytes());
-        let mut frame = Vec::with_capacity(GRANT_HEADER_BYTES + passphrase.len());
+        let secrets = if self.process_secrets.is_empty() {
+            Zeroizing::new(Vec::new())
+        } else {
+            let entries = self
+                .process_secrets
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.expose()))
+                .collect::<Vec<_>>();
+            Zeroizing::new(serde_json::to_vec(&entries).ok()?)
+        };
+        if secrets.len() > GRANT_MAX_PROCESS_SECRET_BYTES {
+            return None;
+        }
+        // Sized once, so growing never leaves a copy of a value behind.
+        let mut frame = Zeroizing::new(Vec::with_capacity(
+            GRANT_HEADER_BYTES + passphrase.len() + size_of::<u32>() + secrets.len(),
+        ));
         frame.extend_from_slice(GRANT_MAGIC);
         frame.push(GRANT_VERSION);
-        frame.push(if self.local_dev {
-            GRANT_FLAG_LOCAL_DEV
-        } else {
-            0
-        });
+        let mut flags = 0;
+        if self.local_dev {
+            flags |= GRANT_FLAG_LOCAL_DEV;
+        }
+        if !secrets.is_empty() {
+            flags |= GRANT_FLAG_PROCESS_SECRETS;
+        }
+        frame.push(flags);
         frame.extend_from_slice(&(passphrase.len() as u32).to_be_bytes());
         frame.extend_from_slice(passphrase);
-        frame
+        if !secrets.is_empty() {
+            frame.extend_from_slice(&(secrets.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&secrets);
+        }
+        Some(frame)
     }
 }
 
@@ -440,12 +491,22 @@ pub(in crate::runner) fn take_child_grant() -> Option<ChildGrant> {
 }
 
 fn write_grant(grant: Grant) -> Option<ChildGrant> {
+    let frame = grant.frame()?;
     let (reader, writer) = cloexec_pipe().ok()?;
-    {
-        let mut writer = std::fs::File::from(writer);
-        writer.write_all(&grant.frame()).ok()?;
-        writer.flush().ok()?;
+    let mut writer = std::fs::File::from(writer);
+    if frame.len() > GRANT_INLINE_BYTES {
+        // A longer frame can fill the pipe before its reader exists. The
+        // writer ends when the child has read it, or when the reader closes.
+        std::thread::Builder::new()
+            .name("effigy-secret-grant".into())
+            .spawn(move || {
+                let _ = writer.write_all(&frame);
+            })
+            .ok()?;
+        return Some(ChildGrant { reader });
     }
+    writer.write_all(&frame).ok()?;
+    drop(writer);
     // The write end closes here: a child that reads a partial frame sees EOF
     // rather than waiting on a descriptor this process still holds.
     Some(ChildGrant { reader })
@@ -458,6 +519,43 @@ pub(in crate::runner) fn take_passphrase_grant() -> Option<ChildGrant> {
     write_grant(Grant {
         passphrase: Some(session_passphrase()?),
         local_dev: false,
+        process_secrets: Vec::new(),
+    })
+}
+
+/// The arguments of a `run` that is one `effigy` command and nothing else
+/// (`effigy ...` or `exec effigy ...`). `None` for anything a shell would have
+/// to interpret: that command is a user workload.
+pub(in crate::runner) fn direct_effigy_arguments(run: &str) -> Option<Vec<OsString>> {
+    let plain =
+        |character: char| character.is_ascii_alphanumeric() || " \t_-./:=@,+%".contains(character);
+    let run = run.trim();
+    if !run.chars().all(plain) {
+        return None;
+    }
+    let mut words = run.split_ascii_whitespace();
+    let mut program = words.next()?;
+    if program == "exec" {
+        program = words.next()?;
+    }
+    (program == "effigy").then(|| words.map(OsString::from).collect())
+}
+
+/// What one host process's supervisor receives: the values that process
+/// declared, and the passphrase only when `run` is a command Effigy launches
+/// itself. Never the local-dev marker (contract 032).
+pub(in crate::runner) fn take_supervisor_grant(
+    run: &str,
+    process_secrets: &[(String, SecretString)],
+) -> Option<ChildGrant> {
+    let passphrase = direct_effigy_arguments(run).and_then(|_| session_passphrase());
+    if passphrase.is_none() && process_secrets.is_empty() {
+        return None;
+    }
+    write_grant(Grant {
+        passphrase,
+        local_dev: false,
+        process_secrets: process_secrets.to_vec(),
     })
 }
 
@@ -518,6 +616,9 @@ pub fn adopt_secret_grant() {
     if grant.local_dev {
         adopt_local_dev_secret_access();
     }
+    if let Ok(mut secrets) = PROCESS_SECRETS.lock() {
+        *secrets = grant.process_secrets;
+    }
 }
 
 /// Adopt this process's session access once, at binary startup: read the
@@ -549,9 +650,27 @@ fn read_grant(reader: OwnedFd) -> Option<Grant> {
     } else {
         Some(SecretValue::new(String::from_utf8(bytes).ok()?))
     };
+    let process_secrets = if header[9] & GRANT_FLAG_PROCESS_SECRETS != 0 {
+        let mut len = [0u8; 4];
+        file.read_exact(&mut len).ok()?;
+        let len = u32::from_be_bytes(len) as usize;
+        if len > GRANT_MAX_PROCESS_SECRET_BYTES {
+            return None;
+        }
+        let mut bytes = Zeroizing::new(vec![0u8; len]);
+        file.read_exact(&mut bytes).ok()?;
+        serde_json::from_slice::<Vec<(String, String)>>(&bytes)
+            .ok()?
+            .into_iter()
+            .map(|(name, value)| (name, SecretString::new(value)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     Some(Grant {
         passphrase,
         local_dev,
+        process_secrets,
     })
 }
 
@@ -564,6 +683,7 @@ mod tests {
         is_session_access_key, local_dev_secret_access_active, read_secret_passphrase,
         session_passphrase, take_child_grant, workload_ambient_environment, ChildGrant,
     };
+    use effigy_env::secret::SecretString;
     use std::ffi::{OsStr, OsString};
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -732,6 +852,83 @@ mod tests {
             Some("vault-passphrase")
         );
         assert!(adopted.local_dev);
+
+        drop(local_dev);
+        forget_session_passphrase_for_tests();
+    }
+
+    #[test]
+    fn only_a_lone_effigy_command_is_effigys_own_to_launch() {
+        let arguments = |run| {
+            super::direct_effigy_arguments(run).map(|words| {
+                words
+                    .into_iter()
+                    .map(|word| word.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(arguments("effigy profile:api").unwrap(), ["profile:api"]);
+        assert_eq!(
+            arguments(" exec effigy api/serve --port=80 ").unwrap(),
+            ["api/serve", "--port=80"]
+        );
+        for run in [
+            "cd api && effigy profile:api",
+            "effigy profile:api; env",
+            "effigy profile:api | tee log",
+            "effigy profile:api > log",
+            "effigy profile:api\nenv",
+            "effigy task \"$EFFIGY_SECRET_PASSPHRASE\"",
+            "effigy task $(env)",
+            "MODE=x effigy profile:api",
+            "/tmp/effigy profile:api",
+            "exec ./effigy profile:api",
+            "python3 serve.py effigy",
+            "exec",
+            "",
+        ] {
+            assert_eq!(arguments(run), None, "{run:?}");
+        }
+    }
+
+    /// A supervisor's grant carries its own process's values, however long, and
+    /// the passphrase only when asked; no other grant carries a value.
+    #[test]
+    fn a_supervisor_grant_carries_declared_values_and_no_other_access() {
+        let _test_passphrase =
+            ScopedEnv::set("EFFIGY_TEST_SECRETS_PASSPHRASE", Some("vault-passphrase"));
+        let _public_passphrase = ScopedEnv::set("EFFIGY_SECRET_PASSPHRASE", None);
+        forget_session_passphrase_for_tests();
+        let local_dev = activate_local_dev_secret_access(true);
+        // Longer than any pipe holds, so the write must not wait for a reader.
+        let long = "k".repeat(200_000);
+        let secrets = vec![
+            ("API_KEY".to_owned(), SecretString::new(long.clone())),
+            ("EMPTY".to_owned(), SecretString::new(String::new())),
+        ];
+
+        for (run, passphrase) in [("env", None), ("effigy api", Some("vault-passphrase"))] {
+            let grant = super::take_supervisor_grant(run, &secrets).expect("grant");
+            let adopted = super::read_grant(grant.into_reader()).expect("the frame decodes");
+            assert_eq!(
+                adopted
+                    .passphrase
+                    .as_ref()
+                    .map(|value| value.expose().to_owned())
+                    .as_deref(),
+                passphrase
+            );
+            assert!(!adopted.local_dev);
+            let values = adopted
+                .process_secrets
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.expose()))
+                .collect::<Vec<_>>();
+            assert_eq!(values, [("API_KEY", long.as_str()), ("EMPTY", "")]);
+        }
+        assert!(super::take_supervisor_grant("env", &[]).is_none());
+        let child = super::read_grant(take_child_grant().expect("grant").into_reader());
+        assert!(child.expect("the frame decodes").process_secrets.is_empty());
 
         drop(local_dev);
         forget_session_passphrase_for_tests();

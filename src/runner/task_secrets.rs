@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use effigy_cli::{SecretsArgs, SecretsSubcommand};
+use effigy_containers::EffectiveContainerPolicy;
 use effigy_env::secret::SecretString;
 use effigy_manifest::{
     secret_env_name, ManifestManagedRun, ManifestManagedRunStep, ManifestRunStepLeaf,
@@ -279,6 +280,72 @@ pub(in crate::runner) fn resolve_task_secret_env(
     }
 
     Ok(injected)
+}
+
+/// The values a host process that declares `secrets = "required"` receives: the
+/// same keys, from the same vault, as a task that does (contract 032).
+///
+/// A resolved `dev` session opens the vault with its local-dev key when that
+/// key reads it. Otherwise the held, sealed or typed passphrase answers, and
+/// this path never mints a key: only the existing `dev` and `unlock` routes do.
+pub(in crate::runner) fn resolve_host_process_secrets(
+    repo_root: &Path,
+) -> Result<Vec<(String, SecretString)>, RunnerError> {
+    let local_dev = crate::runner::secret_session::local_dev_secret_access_active()
+        && managed_session_vault_path(repo_root)?
+            .is_none_or(|vault_path| local_dev_key_opens(&vault_path));
+    resolve_task_secret_env(
+        repo_root,
+        &[],
+        &effigy_manifest::ManifestTask::default(),
+        true,
+        local_dev,
+    )
+}
+
+/// Whether the vault opens with the local-dev key this machine already holds.
+fn local_dev_key_opens(vault_path: &Path) -> bool {
+    matches!(
+        read_effigy_vault_payload_with_local_dev_key(vault_path),
+        Ok(Some(_))
+    )
+}
+
+/// The declared task secrets this environment's host processes ask for,
+/// resolved with the access this invocation holds. Empty, without a vault read
+/// or a prompt, when none of them declares `secrets = "required"`.
+pub(in crate::runner) fn resolve_declared_host_process_secrets(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<Vec<(String, SecretString)>, RunnerError> {
+    if !policy
+        .host_processes
+        .iter()
+        .any(|process| process.secrets_required)
+    {
+        return Ok(Vec::new());
+    }
+    resolve_host_process_secrets(repo_root)
+}
+
+/// Whether a `dev` session's local-dev key is all the access these host
+/// processes need: one declares secrets, the key opens the vault, and none is
+/// an `effigy` command, which takes the session's passphrase instead.
+pub(in crate::runner) fn local_dev_key_is_enough(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<bool, RunnerError> {
+    let processes = &policy.host_processes;
+    if !crate::runner::secret_session::local_dev_secret_access_active()
+        || !processes.iter().any(|process| process.secrets_required)
+        || processes.iter().any(|process| {
+            crate::runner::secret_session::direct_effigy_arguments(&process.run).is_some()
+        })
+    {
+        return Ok(false);
+    }
+    Ok(managed_session_vault_path(repo_root)?
+        .is_some_and(|vault_path| local_dev_key_opens(&vault_path)))
 }
 
 fn task_required_secret_names_missing_from_payload(

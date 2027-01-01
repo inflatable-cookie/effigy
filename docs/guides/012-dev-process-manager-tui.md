@@ -561,7 +561,9 @@ command (`effigy ...` or `exec effigy ...`). A locked vault asks on the real
 terminal once, before the session takes the screen, instead of inside a tab.
 Your own commands never receive the passphrase: a shell tab, a `run` command,
 or a host process wrapped in a shell (`cd api && effigy ...`) resolves its own
-access. Nothing is persisted: the session does not seal a command
+access. A host process that only needs secret values declares
+`secrets = "required"` instead
+([guide 063](063-container-system-guide.md#secrets-for-a-host-process)). Nothing is persisted: the session does not seal a command
 credential, so the workaround of running `effigy secrets unlock` before the
 TUI is no longer needed for this.
 
@@ -569,9 +571,9 @@ The order is the one secrets already use: a passphrase this invocation holds,
 the sealed command credential `effigy secrets unlock` leaves, or one prompt.
 With no terminal and none of those the session refuses before it starts
 anything and names the fix — `effigy secrets unlock` once, or
-`EFFIGY_SECRET_PASSPHRASE` for one invocation. The local-dev key is unchanged:
-it serves a resolved `dev` session's own secrets without a passphrase and is
-never handed to another task's children.
+`EFFIGY_SECRET_PASSPHRASE` for one invocation. The local-dev key serves a
+resolved `dev` session's own secrets, and those its host processes declare,
+without a passphrase. It is never handed to another task's children.
 
 ### Restart the managed dev session
 

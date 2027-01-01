@@ -317,6 +317,28 @@ Injection rules:
   and hands its supervisor and then that child the passphrase by descriptor,
   never the local-dev marker. Any other `run` gets nothing, and what that child
   starts gets nothing
+- a host process may declare `secrets = "required"` (effigy#1453), with the
+  meaning it has on a task: the environment's repository keys with
+  `targets = ["tasks"]`. Any other value fails when the manifest loads. Any
+  command qualifies, and the process gets values, never access:
+  - the session resolves them in its one resolution, before a front end
+    renders; `container up` resolves them before the runtime starts, and a
+    named restart before it stops the running generation. Each uses the access
+    it already holds: the local-dev key for a resolved `dev` session, else the
+    held, sealed or typed passphrase. With none and no terminal it refuses,
+    naming `effigy secrets unlock` or `EFFIGY_SECRET_PASSPHRASE`. This never
+    mints a local-dev key for an existing vault, and the key alone never
+    answers a direct `container up` or `container <env> restart`
+  - a `dev` session asks nothing when a host process declares secrets, the
+    local-dev key opens the vault and no host process is an `effigy` command.
+    Such a command still takes the session's passphrase, so the session still
+    asks for it
+  - the values reach that process's supervisor on its one-shot descriptor and
+    the process as typed secrets in its spawn environment. The supervisor keeps
+    them in memory for every restart it makes; its spec and journal hold only
+    their names, and it refuses to start when they did not arrive
+  - a declared `env` entry wins over a secret of the same name. Captured output
+    is redacted like any task secret, and no other host process receives them
 - a command that runs inside a container never carries session access either:
   a container command string is not a descriptor handoff, so an Effigy process
   there resolves its own access

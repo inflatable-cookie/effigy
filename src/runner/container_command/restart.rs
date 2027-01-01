@@ -46,7 +46,9 @@ pub(super) fn run_container_restart(
     // after the gate is released, so a listener that never answers still
     // yields to `down` instead of holding the environment for the whole gate
     // budget (effigy#390).
-    let report = restart_host_processes_for_container(&repo_root, &policy, processes)?;
+    let report = restart_host_processes_for_container(&repo_root, &policy, processes, || {
+        crate::runner::task_secrets::resolve_host_process_secrets(&repo_root)
+    })?;
     Ok(restart_report(&repo_root, &report, output_json))
 }
 

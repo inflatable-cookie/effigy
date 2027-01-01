@@ -721,6 +721,11 @@ pub struct ManifestContainerHostProcess {
     /// dependency endpoint variables are added by Effigy.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// `required` adds the repository's declared secrets that target `tasks`
+    /// to this process's environment, and to no other host process's. `env`
+    /// wins over a secret of the same name.
+    #[serde(default)]
+    pub secrets: Option<crate::ManifestTaskSecretsMode>,
     /// Named host processes whose endpoint files this process consumes.
     #[serde(default)]
     pub depends_on: Vec<String>,

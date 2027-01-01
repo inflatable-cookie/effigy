@@ -712,6 +712,7 @@ A host-side process tied to a container's lifecycle.
 | `restart` | `"on-failure"` or `"always"` or `"never"` | Restart policy when the process exits. Defaults to `on-failure` (restart only when the exit code is non-zero). `always` restarts regardless; `never` exits the supervisor on first exit. |
 | `restart_delay_ms` | integer | Delay between restart attempts, in milliseconds. Defaults to 1000. |
 | `run` (required) | string | Host shell command to execute. Runs under `sh -lc <run>`. |
+| `secrets` | `"required"` | `required` adds the repository's declared secrets that target `tasks` to this process's environment, and to no other host process's. `env` wins over a secret of the same name. |
 | `shutdown_grace_secs` | integer | Seconds to wait after the shutdown signal before escalating to `SIGKILL`. Defaults to 5. |
 | `shutdown_signal` | string | Signal sent during graceful shutdown. Defaults to `SIGTERM`. Accepts `SIGTERM`, `SIGINT`, `SIGHUP`, or `SIGKILL`. |
 

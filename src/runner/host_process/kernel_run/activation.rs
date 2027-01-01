@@ -2,6 +2,7 @@
 
 use super::super as host;
 use super::*;
+use effigy_env::secret::SecretString;
 
 fn report_listener_completion(name: &str, phase: &str, elapsed: Duration, log: &Path) {
     if !effigy_ui::steps::in_managed_pane() {
@@ -43,13 +44,16 @@ pub(in crate::runner) fn start_host_processes_for_container(
         repo_root,
         &policy.name,
         crate::runner::environment::requested_holder(),
-        |publisher| start_host_processes_in_activation(repo_root, policy, deadline, &publisher),
+        |publisher| {
+            start_host_processes_in_activation(repo_root, policy, &[], deadline, &publisher)
+        },
     )
 }
 
 pub(in crate::runner) fn start_host_processes_in_activation(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
+    secrets: &[(String, SecretString)],
     deadline: Option<Instant>,
     publisher: &WaitPublisher,
 ) -> Result<HostProcessListenerReport, RunnerError> {
@@ -60,6 +64,7 @@ pub(in crate::runner) fn start_host_processes_in_activation(
     } = start_host_processes_inner(
         repo_root,
         policy,
+        secrets,
         None,
         ReplaceGate::Unheld,
         deadline,
@@ -86,15 +91,30 @@ pub(in crate::runner) fn start_host_processes_in_activation(
 /// which never answers still yields to `down` instead of holding the
 /// environment for the whole gate budget (effigy#390).
 ///
+/// `resolve_secrets` opens the vault, and runs only when a process this
+/// restart replaces declares `secrets = "required"`.
+///
 /// An unknown name fails before any effect, naming the processes this
 /// environment declares.
 pub(in crate::runner) fn restart_host_processes_for_container(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     requested: &[String],
+    resolve_secrets: impl FnOnce() -> Result<crate::runner::secret_session::ProcessSecrets, RunnerError>,
 ) -> Result<HostProcessRestartReport, RunnerError> {
     let selection = restart_selection(policy, requested)?;
     let selected = selection.ordered.iter().cloned().collect::<BTreeSet<_>>();
+    // Before any effect: a restart that cannot open the vault leaves the
+    // running generation alone.
+    let secrets = if policy
+        .host_processes
+        .iter()
+        .any(|process| process.secrets_required && selected.contains(&process.name))
+    {
+        resolve_secrets()?
+    } else {
+        Vec::new()
+    };
     let HostProcessStart {
         started,
         listeners,
@@ -107,6 +127,7 @@ pub(in crate::runner) fn restart_host_processes_for_container(
             start_host_processes_inner(
                 repo_root,
                 policy,
+                &secrets,
                 Some(&selected),
                 ReplaceGate::HeldForReplace,
                 None,
@@ -360,6 +381,7 @@ pub(in crate::runner::host_process) fn start_plain_host_process(
     let mut kernel = KernelActivation {
         repo_root,
         policy,
+        secrets: &[],
         dir: &dir,
         project_path: &project_path,
         checkout_root: &checkout_root,
@@ -452,6 +474,7 @@ pub(in crate::runner::host_process) fn start_host_processes_owning(
             start_host_processes_inner(
                 repo_root,
                 policy,
+                &[],
                 None,
                 ReplaceGate::Unheld,
                 None,
@@ -492,6 +515,8 @@ enum ReplaceGate {
 struct KernelActivation<'a> {
     repo_root: &'a Path,
     policy: &'a EffectiveContainerPolicy,
+    /// The declared task secrets, delivered only to a process that asks.
+    secrets: &'a [(String, SecretString)],
     dir: &'a Path,
     project_path: &'a str,
     checkout_root: &'a Path,
@@ -672,8 +697,15 @@ impl host::HostActivation for KernelActivation<'_> {
         let temp_root = host::temp::root(self.dir, &process.name);
         let temp_dir = temp_root.join(host::random_token()?);
         let generation = host::random_token()?;
+        let secrets = if process.secrets_required {
+            self.secrets
+        } else {
+            &[]
+        };
         let spec = HostProcessRuntimeSpec {
             run_id: None,
+            secret_names: secrets.iter().map(|(name, _)| name.clone()).collect(),
+            secrets: Vec::new(),
             ansi_front: crate::runner::managed_color::initiating_ansi(),
             output: None,
             schema: host::HOST_PROCESS_SPEC_SCHEMA.to_owned(),
@@ -708,8 +740,8 @@ impl host::HostActivation for KernelActivation<'_> {
             .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
         // A host-process supervisor starts users' applications, so it is never
         // a route for session access: its environment carries no vault
-        // passphrase, and the processes it starts are workloads (effigy#338,
-        // K12).
+        // passphrase or secret value, and the processes it starts are
+        // workloads (effigy#338, K12).
         let temp_env = host::temp::env(&temp_dir);
         let environment: Vec<(OsString, OsString)> =
             crate::runner::secret_session::workload_ambient_environment()
@@ -753,14 +785,16 @@ impl host::HostActivation for KernelActivation<'_> {
             // one that is then refused its gate.
             let start = || {
                 let mut env = environment.clone();
-                // The supervisor holds the session's passphrase only when this
-                // process's command is Effigy's own to launch (contract 032).
+                // The supervisor holds this process's own declared values, and
+                // the session's passphrase only when the command is Effigy's
+                // own to launch (contract 032).
                 let handoff =
-                    host::supervision::host_session_grant(&run_command).map(|(_, grant)| {
-                        let (key, value) = grant.env_entry();
-                        env.push((key.into(), value.into()));
-                        std::sync::Arc::new(grant.into_reader())
-                    });
+                    crate::runner::secret_session::take_supervisor_grant(&run_command, secrets)
+                        .map(|grant| {
+                            let (key, value) = grant.env_entry();
+                            env.push((key.into(), value.into()));
+                            std::sync::Arc::new(grant.into_reader())
+                        });
                 effigy_kernel::supervise::start_engine_at(
                     cx,
                     state_root,
@@ -1070,6 +1104,7 @@ impl host::HostActivation for KernelActivation<'_> {
 fn start_host_processes_inner(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
+    secrets: &[(String, SecretString)],
     selection: Option<&BTreeSet<String>>,
     gate: ReplaceGate,
     deadline: Option<Instant>,
@@ -1129,6 +1164,7 @@ fn start_host_processes_inner(
     let mut kernel = KernelActivation {
         repo_root,
         policy,
+        secrets,
         dir: &dir,
         project_path: &project_path,
         checkout_root: &checkout_root,

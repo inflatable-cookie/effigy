@@ -691,6 +691,7 @@ mod tests {
             cwd: PathBuf::new(),
             env: Vec::new(),
             depends_on: depends_on.iter().map(|name| (*name).to_owned()).collect(),
+            secrets_required: false,
             background: false,
             listener: declares_listener.then(listener),
             restart: HostProcessRestart::Never,

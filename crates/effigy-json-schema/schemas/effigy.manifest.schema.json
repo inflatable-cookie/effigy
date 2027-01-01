@@ -652,6 +652,10 @@
           "description": "Host shell command to execute. Runs under `sh -lc <run>`.",
           "type": "string"
         },
+        "secrets": {
+          "$ref": "#/$defs/ManifestTaskSecretsMode",
+          "description": "`required` adds the repository's declared secrets that target `tasks`\nto this process's environment, and to no other host process's. `env`\nwins over a secret of the same name."
+        },
         "shutdown_grace_secs": {
           "description": "Seconds to wait after the shutdown signal before escalating to\n`SIGKILL`. Defaults to 5.",
           "format": "uint64",
