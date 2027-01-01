@@ -81,6 +81,7 @@ Use only when the repo or user needs them:
 
 | Need | Surface |
 |------|---------|
+| New project setup | `project-setup.md` |
 | Local stack | `effigy container up`, `effigy dev` (repo task) |
 | Cross-repo download and start | `effigy bootstrap <git-url>` (`effigy bootstrap` in a checkout runs its `setup`) |
 | Secrets | `effigy secrets doctor`, `effigy secrets list` |

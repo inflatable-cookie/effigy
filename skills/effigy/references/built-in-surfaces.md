@@ -74,7 +74,7 @@ context`; use `docs/README.md` as the docs index and `rg` for exact text.
 | `changelog` | Validate/format/analyze/extract changelog |
 | `docs` | Link/JSON/index/workflow-path QA checks |
 | `contracts` | JSON contract validation |
-| `init` | Repo setup wizard; `--check`, `--checklist`, `--apply` |
+| `init` | Baseline repo scaffolding; `--check`, `--checklist`, `--apply`. New projects start from `project-setup.md` |
 
 ## Release notes
 

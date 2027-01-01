@@ -82,7 +82,15 @@ default per-task or pre-push recommendation. See
 `docs/guides/080-host-wide-validation-admission.md` for binary and admission
 proof.
 
-## Manifest scaffolding
+## Project setup and baseline scaffolding
+
+For a project without `effigy.toml` (or with only a placeholder), follow
+`project-setup.md`: read the project's existing commands, write `effigy.toml`
+with its real everyday tasks, let built-in test detection work where it can,
+and check it with `effigy tasks`, `effigy doctor`, `effigy test --plan`, and a
+real run of each safe task.
+
+`effigy init` only adds baseline files and a placeholder manifest:
 
 ```bash
 effigy init                        # idempotent baseline repo setup

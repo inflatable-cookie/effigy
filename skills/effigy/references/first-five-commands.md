@@ -97,7 +97,8 @@ envelope.
 - **`doctor` reports FAIL** → fix the underlying issue or hand back to user.
   Don't paper over a structural error.
 - **`tasks` is empty + user asked for a workflow** → the repo may use raw
-  tooling. Check for `package.json`, `Cargo.toml`, etc., and ask the user
-  which surface they prefer.
+  tooling or have no manifest yet. For a new project, follow `project-setup.md`
+  (read `package.json`, `Cargo.toml`, etc., and write `effigy.toml`); otherwise
+  ask the user which surface they prefer.
 - **Selector ambiguous in `effigy doctor <selector> <args...>`** → ask the user for the intended
   scope rather than guessing.

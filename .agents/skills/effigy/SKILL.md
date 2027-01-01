@@ -5,9 +5,9 @@ description: >
   use rg and the docs index for code-navigation questions, tasks for selector
   inventory, doctor for routing or health ambiguity, test --plan when test shape matters,
   run work through effigy selectors, parse --json envelopes, and avoid
-  release/CI footguns. Use when the user mentions effigy, effigy.toml, or
-  needs tests, dev, QA, repo navigation, deployment, or validation in an
-  Effigy-adopting repo.
+  release/CI footguns. Use when the user mentions effigy, effigy.toml, needs
+  to set up a project with Effigy, or needs tests, dev, QA, repo navigation,
+  deployment, or validation in an Effigy-adopting repo.
 metadata:
   internal: true
 ---
@@ -37,6 +37,11 @@ installed Agent Skill. Supported global roots are `~/.agents/skills/effigy`,
 `~/.cursor/skills/effigy`. Resolve symlinks before comparing them: aliases to
 the same canonical directory count once. Distinct matches are ambiguous and
 named Effigy task lookup fails closed.
+
+For a project with no `effigy.toml` (or only an init placeholder), follow
+`references/project-setup.md`: read the project's existing commands, write
+`effigy.toml` with its real tasks, let built-in test detection work, and
+verify the result. `effigy init` is baseline scaffolding, not the setup route.
 
 Plain `effigy init` does not copy or refresh a project-local skill. Preserve
 existing `.agents/skills/effigy` content; named skill-task lookup still gives
@@ -133,9 +138,9 @@ Full built-in lookup: `references/built-in-surfaces.md`.
 | Repo health scan | `effigy doctor --verbose` |
 | Local dependency link health | `effigy --json deps status` |
 | Run an installed skill task | `effigy skill run [--path <SKILL>] <SKILL>/<TASK>` |
-| Scaffold manifest | `effigy init`, then define explicit manifest tasks |
-| Check repo setup | `effigy init --check --json` or `effigy init --checklist --json` |
-| Apply repo setup | `effigy init` or `effigy init --apply --json` |
+| Set up a project | Follow `references/project-setup.md` (write `effigy.toml` from the project's real commands) |
+| Check baseline scaffolding | `effigy init --check --json` or `effigy init --checklist --json` |
+| Apply baseline scaffolding | `effigy init` or `effigy init --apply --json` |
 | Read-only release check | `effigy release gates` |
 
 Details: `references/workflow-shortcuts.md`.
@@ -313,6 +318,7 @@ Sequence: `references/release-protocol.md`.
 | Topic | Guide |
 |-------|-------|
 | Documentation policy | `docs/guides/025-command-reference-matrix.md` |
+| Project setup | `references/project-setup.md` |
 | Agent adoption | `docs/guides/047-agent-and-cross-repo-adoption.md` |
 | Installed skill task execution | `docs/knowledge/contracts/042-external-skill-task-runner-contract.md`, `docs/knowledge/architecture/025-external-skill-task-execution.md` |
 | Rhai script steps | `docs/guides/061-rhai-script-steps-guide.md` |
