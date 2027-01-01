@@ -3,10 +3,12 @@
   "generated_by": "manual",
   "payload_schemas": {
     "effigy.command.v1": "payload-schemas/effigy.command.v1.json",
+    "effigy.container.down.v1": "payload-schemas/effigy.container.down.v1.json",
     "effigy.container.hosts.v1": "payload-schemas/effigy.container.hosts.v1.json",
     "effigy.container.migrate.v1": "payload-schemas/effigy.container.migrate.v1.json",
     "effigy.container.render.v1": "payload-schemas/effigy.container.render.v1.json",
     "effigy.container.status.v1": "payload-schemas/effigy.container.status.v1.json",
+    "effigy.container.up.v1": "payload-schemas/effigy.container.up.v1.json",
     "effigy.deps.status.v1": "payload-schemas/effigy.deps.status.v1.json",
     "effigy.help.v1": "payload-schemas/effigy.help.v1.json",
     "effigy.release.input.v1": "payload-schemas/effigy.release.input.v1.json",

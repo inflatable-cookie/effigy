@@ -11,10 +11,10 @@ use crate::runner::container_command::support::{
 use crate::runner::container_command::{closeout, deregister_runtime_gateway_routes, RunnerError};
 use crate::runner::environment;
 use effigy_containers::environment::Operation;
-use effigy_containers::exec::shutdown_container as shutdown_container_via_exec;
+use effigy_containers::exec::shutdown_container_with_options;
 use effigy_containers::{
-    load_container_policy, named_volume_belongs_to, EffectiveContainerPolicy, OwnedResource,
-    ResourceKind, RetireOutcome,
+    load_container_policy, named_volume_belongs_to, retire_report, EffectiveContainerPolicy,
+    OwnedResource, ResourceKind, RetireOutcome,
 };
 use effigy_runtime::write::{
     run_container_down, run_container_down_all_with_hook, run_container_down_under_path_with_hook,
@@ -30,11 +30,40 @@ pub(in crate::runner::container_command) fn run_container_down_project_command(
     remove_volumes: bool,
     output_json: bool,
 ) -> Result<String, RunnerError> {
-    let outcome = teardown_project_on_profile(profile, project, remove_volumes)?;
-    if outcome.ok() {
-        barge_lifecycle::return_torn_down_stack(profile, project);
+    let observed = barge_lifecycle::observe_stack_lease(profile, project);
+    let (outcome, routes) = teardown_project_resources(profile, project, remove_volumes)?;
+    if !outcome.ok() && routes.is_ok() {
+        return finish(outcome, None, output_json);
     }
-    finish(outcome, None, output_json)
+    let mut report = retire_report(None, &outcome);
+    let mut errors = outcome
+        .failed
+        .iter()
+        .map(|failure| failure.error.clone())
+        .collect::<Vec<_>>();
+    match routes {
+        Ok(()) => {
+            let lease = barge_lifecycle::return_observed_lease(profile, project, observed);
+            if let Some(error) = lease.error() {
+                errors.push(format!("Barge reservation return failed: {error}"));
+            }
+            report.json["barge_lease"] = serde_json::json!(lease);
+        }
+        Err(error) => {
+            report.json["gateway_withdrawal_error"] = serde_json::json!(error.to_string());
+            errors.push(format!("gateway route withdrawal failed: {error}"));
+        }
+    }
+    if errors.is_empty() {
+        return Ok(super::super::render_container_report(report, output_json));
+    }
+    report.json["ok"] = serde_json::json!(false);
+    Err(effigy_runtime::EffigyRuntimeError::PartialContainerDown {
+        report: Box::new(report),
+        errors,
+        output_json,
+    }
+    .into())
 }
 
 /// Remove the Effigy-owned stack of `project` on `profile`, without a checkout
@@ -55,6 +84,16 @@ pub(in crate::runner) fn teardown_project_on_profile(
     project: &str,
     remove_volumes: bool,
 ) -> Result<RetireOutcome, RunnerError> {
+    let (outcome, routes) = teardown_project_resources(profile, project, remove_volumes)?;
+    routes?;
+    Ok(outcome)
+}
+
+fn teardown_project_resources(
+    profile: &str,
+    project: &str,
+    remove_volumes: bool,
+) -> Result<(RetireOutcome, Result<(), RunnerError>), RunnerError> {
     let cwd = std::env::temp_dir();
     require_running_profile(&cwd, profile)?;
 
@@ -108,23 +147,26 @@ pub(in crate::runner) fn teardown_project_on_profile(
         retire_owned(&cwd, &selected, false, AnonymousVolumes::Keep)?
     };
 
-    if checkouts.is_empty() {
-        return Ok(outcome);
-    }
-    let remaining = list_containers(&cwd, profile)?;
-    for checkout in &checkouts {
-        let still_in_use = remaining.iter().any(|row| {
-            row.owner_path()
-                .is_some_and(|path| same_path(&path, checkout))
-        });
-        if !still_in_use {
-            outcome
-                .gateway
-                .routes
-                .extend(release_gateway(checkout)?.routes);
+    let routes = (|| {
+        if checkouts.is_empty() {
+            return Ok(());
         }
-    }
-    Ok(outcome)
+        let remaining = list_containers(&cwd, profile)?;
+        for checkout in &checkouts {
+            let still_in_use = remaining.iter().any(|row| {
+                row.owner_path()
+                    .is_some_and(|path| same_path(&path, checkout))
+            });
+            if !still_in_use {
+                outcome
+                    .gateway
+                    .routes
+                    .extend(release_gateway(checkout)?.routes);
+            }
+        }
+        Ok(())
+    })();
+    Ok((outcome, routes))
 }
 
 /// A profile that is not running publishes nothing and cannot be read without
@@ -174,7 +216,7 @@ pub(in crate::runner) fn run_container_down_command(
             no_vm_cache_drop,
             output_json,
             deregister_runtime_gateway_routes,
-            environment::stop_hook(Operation::Down),
+            environment::down_hook(Operation::Down, None),
         )
         .map_err(Into::into);
     }
@@ -190,7 +232,7 @@ pub(in crate::runner) fn run_container_down_command(
                 no_vm_cache_drop,
                 output_json,
                 deregister_runtime_gateway_routes,
-                environment::stop_hook(Operation::Down),
+                environment::down_hook(Operation::Down, None),
             )?;
             Ok(annotate_host_process_status(
                 &cwd,
@@ -207,6 +249,7 @@ pub(in crate::runner) fn run_container_down_command(
 pub(super) fn lifecycle_cleanup_failed_container_up(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
+    no_vm_cache_drop: bool,
 ) -> Result<(), RunnerError> {
     environment::stop(repo_root, policy, Operation::Down, |_| {
         environment::stop_container_integrations(repo_root, policy);
@@ -214,7 +257,8 @@ pub(super) fn lifecycle_cleanup_failed_container_up(
             repo_root,
             policy,
             |repo_root, policy| {
-                shutdown_container_via_exec(repo_root, policy).map_err(RunnerError::from)
+                shutdown_container_with_options(repo_root, policy, no_vm_cache_drop)
+                    .map_err(RunnerError::from)
             },
             |policy| deregister_gateway_routes_for_container(policy).map(|_| ()),
         )
@@ -236,7 +280,7 @@ pub(super) fn run_container_down_adapter(
         no_vm_cache_drop,
         output_json,
         deregister_runtime_gateway_routes,
-        environment::stop_hook(Operation::Down),
+        environment::down_hook(Operation::Down, None),
     )
     .map_err(RunnerError::from)?;
     Ok(annotate_host_process_status(
@@ -262,7 +306,7 @@ pub(in crate::runner) fn release_managed_environment(
         false,
         false,
         deregister_runtime_gateway_routes,
-        environment::stop_hook_exempting(Operation::Down, Some(run)),
+        environment::down_hook(Operation::Down, Some(run)),
     )
     .map_err(RunnerError::from)
 }

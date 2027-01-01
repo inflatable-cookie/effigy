@@ -1,3 +1,4 @@
+use crate::runner::container_command::barge_lifecycle;
 use crate::runner::container_command::support::{
     resolve_repo_root_or_invocation_cwd_scope, ContainerRepoScope,
 };
@@ -25,7 +26,7 @@ pub(in crate::runner::container_command) fn run_container_status_command(
     match resolve_repo_root_or_invocation_cwd_scope(repo_override)? {
         ContainerRepoScope::RepoRoot(repo_root) => {
             let rendered = run_container_status(&repo_root, name, output_json)?;
-            let rendered = annotate_fs_events_status(&repo_root, name, output_json, rendered);
+            let rendered = annotate_status_evidence(&repo_root, name, output_json, rendered);
             Ok(annotate_host_process_status(
                 &repo_root,
                 name,
@@ -47,10 +48,8 @@ pub(in crate::runner::container_command) fn run_container_status_command(
     }
 }
 
-/// The report's `fs_events` field, refined by what only the host knows: the
-/// backend that makes a relay unnecessary, and a stack relay run whose
-/// supervisor is gone.
-fn annotate_fs_events_status(
+/// Host observations for the selected environment's status report.
+fn annotate_status_evidence(
     repo_root: &std::path::Path,
     name: Option<&str>,
     output_json: bool,
@@ -69,6 +68,10 @@ fn annotate_fs_events_status(
             return rendered;
         };
         object.insert("fs_events".to_owned(), status);
+        object.insert(
+            "barge_lease".to_owned(),
+            barge_lifecycle::status_evidence(&policy),
+        );
         return value.to_string();
     }
     format!("{rendered}\nfs_events: {}", status.summary())

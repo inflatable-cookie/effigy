@@ -1379,6 +1379,21 @@ client follows diagnostics until the run settles.
   cache. `down --project --profile` never runs the guest cache drop; omitting
   the flag preserves the default cache drop
 
+Use `effigy container <NAME> up --attach --no-vm-cache-drop` when the same
+invocation should own the stack through an attached session. The flag applies
+when its exit policy stops the environment and when an interrupted or failed
+bring-up performs teardown.
+
+For automation, `up --detach --json` includes the selected backend,
+environment record and Barge lease evidence. Check `barge_lease.status` and,
+for a lease, its `lease_id`, `fresh`, `borrowed` and `held` fields alongside
+`environment.record.retention` and `environment.record.holders`. A later
+`status --json` reports the lease it can currently read from Barge.
+`down --json` reports the backend stop, volume preservation, desired and live
+gateway withdrawal, and the reservation return. If gateway withdrawal or
+reservation return fails, the command exits nonzero and the full teardown
+report is in `error.details`. See the [container runtime contract](../knowledge/contracts/005-container-runtime-contract.md).
+
 Cross-project views:
 
 - `effigy container status --global`

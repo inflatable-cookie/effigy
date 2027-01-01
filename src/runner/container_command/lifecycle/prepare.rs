@@ -187,6 +187,7 @@ fn prepare_container_up_with_loader(
         warnings,
         attach_mode,
         colima_started,
+        no_vm_cache_drop: false,
         shared_service_notes,
         handover_notes: Vec::new(),
         workspace_mount_decisions,

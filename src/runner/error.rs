@@ -1318,6 +1318,23 @@ impl From<EffigyRuntimeError> for RunnerError {
                     Self::structured_text(report.success_text, human, None)
                 }
             }
+            EffigyRuntimeError::PartialContainerDown {
+                report,
+                errors,
+                output_json,
+            } => {
+                let human = errors.iter().fold(
+                    effigy_ui::HumanError::new("container teardown did not complete")
+                        .evidence(&report.success_text),
+                    |human, error| human.evidence(error),
+                );
+                if output_json {
+                    Self::structured_json(report.json, false, human, None)
+                } else {
+                    let text = format!("{}\n{}", report.success_text, errors.join("\n"));
+                    Self::structured_text(text, human, None)
+                }
+            }
             EffigyRuntimeError::Unavailable { capability, detail } => {
                 Self::environment_unavailable(capability.label(), detail)
             }

@@ -13,11 +13,15 @@ use std::process::Child;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use barge::container::{ContainerLease, ContainerLeaseOutcome, ContainerLeaseRequest};
+use barge::container::{
+    ContainerLease, ContainerLeaseOutcome, ContainerLeaseRequest, ContainerLeaseStatus,
+};
 use barge::Barge;
 use effigy_containers::environment::Retention;
 use effigy_containers::{EffectiveComposeSource, EffectiveContainerPolicy};
 use effigy_core::worktree_scope::ScopeKind;
+use effigy_runtime::write::BargeLeaseReturn;
+use serde_json::{json, Value};
 
 use super::barge_leases::{self, ContainerClassContext, LeaseAcquireOutcome};
 use super::RunnerError;
@@ -98,6 +102,13 @@ fn held_lease_id(
 /// The Barge account the lifecycle uses, or `None` when this machine has no
 /// container leases. It never creates an account on a machine without one.
 pub(in crate::runner) fn open_wired_barge() -> Result<Option<Barge>, RunnerError> {
+    match open_wired_barge_read_only()? {
+        Some(_) => barge_leases::open_host_barge(),
+        None => Ok(None),
+    }
+}
+
+fn open_wired_barge_read_only() -> Result<Option<Barge>, RunnerError> {
     if inside_guest() {
         return Ok(None);
     }
@@ -120,10 +131,76 @@ pub(in crate::runner) fn open_wired_barge() -> Result<Option<Barge>, RunnerError
                 path.display()
             ))
         })? {
-            return barge_leases::open_host_barge();
+            return Ok(Some(probe));
         }
     }
     Ok(None)
+}
+
+/// The status read and the pre-teardown fence use the same read-only observation.
+pub(in crate::runner) enum LeaseObservation {
+    Unmanaged,
+    None,
+    Leased(ContainerLeaseStatus),
+}
+
+pub(in crate::runner) fn observe_stack_lease(
+    profile: &str,
+    project: &str,
+) -> Result<LeaseObservation, RunnerError> {
+    let Some(barge) = open_wired_barge_read_only()? else {
+        return Ok(LeaseObservation::Unmanaged);
+    };
+    if let Some(lease) = barge_leases::find_lease(&barge, profile, project)? {
+        return Ok(LeaseObservation::Leased(lease));
+    }
+    // Barge checks profile declarations before refusing writes on a read-only
+    // account. This distinguishes an unmanaged profile from a managed one with
+    // no lease, using Barge's own declaration validation.
+    let request = ContainerLeaseRequest {
+        profile: profile.to_owned(),
+        project: project.to_owned(),
+        owner: barge::container::ContainerOwner::Checkout(PathBuf::from("/")),
+        class: barge::container::ContainerClass::Worker,
+        hold: false,
+        wait: None,
+    };
+    match barge.container_lease(&request) {
+        Ok(ContainerLeaseOutcome::NotManaged) => Ok(LeaseObservation::Unmanaged),
+        Err(error) if error.kind() == barge::ErrorKind::Refused => Ok(LeaseObservation::None),
+        Err(error) => Err(RunnerError::task_invocation(error.to_string())),
+        Ok(_) => Err(RunnerError::task_invocation(
+            "Barge returned a reservation outcome from a read-only account",
+        )),
+    }
+}
+
+pub(super) fn unmanaged_evidence(policy: &EffectiveContainerPolicy) -> Value {
+    json!({"status": "unmanaged", "profile": policy.profile, "project": policy.project_name})
+}
+
+pub(super) fn unreadable_evidence(error: impl std::fmt::Display) -> Value {
+    json!({
+        "status": "unreadable",
+        "error": effigy_ui::human::bound_text(&error.to_string(), 1200),
+    })
+}
+
+pub(super) fn status_evidence(policy: &EffectiveContainerPolicy) -> Value {
+    if policy.compose_source != EffectiveComposeSource::Generated {
+        return unmanaged_evidence(policy);
+    }
+    match observe_stack_lease(&policy.profile, &policy.project_name) {
+        Ok(LeaseObservation::Unmanaged) => unmanaged_evidence(policy),
+        Ok(LeaseObservation::None) => json!({"status": "none"}),
+        Ok(LeaseObservation::Leased(lease)) => json!({
+            "status": "leased",
+            "lease_id": lease.id,
+            "ended": lease.ended,
+            "held": lease.held,
+        }),
+        Err(error) => unreadable_evidence(error),
+    }
 }
 
 #[cfg(not(test))]
@@ -245,6 +322,26 @@ fn keep(policy: &EffectiveContainerPolicy, lease: ContainerLease) {
 }
 
 impl Reservation {
+    /// Only attest to the reservation whose ID was rendered into this apply.
+    pub(super) fn up_evidence(&self, policy: &EffectiveContainerPolicy) -> Value {
+        match observe_stack_lease(&policy.profile, &policy.project_name) {
+            Ok(LeaseObservation::Leased(lease)) if lease.id == self.id => json!({
+                "status": "leased",
+                "lease_id": self.id,
+                "profile": self.request.profile,
+                "project": self.request.project,
+                "fresh": self.fresh && lease.revision == 0,
+                "borrowed": self.borrowed,
+                "held": held().get(&stack_key(policy)).is_some_and(|guard| guard.id() == self.id),
+                "ended": lease.ended,
+            }),
+            Ok(_) => unreadable_evidence(format!(
+                "the reservation `{}` used to render the stack is no longer current",
+                self.id
+            )),
+            Err(error) => unreadable_evidence(error),
+        }
+    }
     /// After a failed bring-up, free the slot at once unless the stack still
     /// runs. `applied` is whether Compose may have changed anything.
     pub(in crate::runner) fn settle_failed(
@@ -364,6 +461,60 @@ fn stack_may_be_running(policy: &EffectiveContainerPolicy) -> bool {
                 && row.status.is_running()
         })
     })
+}
+
+/// Return only the reservation observed before stopping the stack. A parallel
+/// bring-up may renew the same ID before it can acquire the environment gate.
+pub(in crate::runner) fn return_observed_lease(
+    profile: &str,
+    project: &str,
+    observed: Result<LeaseObservation, RunnerError>,
+) -> BargeLeaseReturn {
+    let lease = match observed {
+        Ok(LeaseObservation::Leased(lease)) => lease,
+        Ok(LeaseObservation::Unmanaged) => return BargeLeaseReturn::Unmanaged,
+        Ok(LeaseObservation::None) => return BargeLeaseReturn::None,
+        Err(error) => {
+            return BargeLeaseReturn::Error {
+                lease_id: None,
+                error: error.to_string(),
+            }
+        }
+    };
+    let returned = open_wired_barge().and_then(|barge| {
+        let barge = barge.ok_or_else(|| {
+            RunnerError::task_invocation(
+                "Barge became unavailable before the reservation could be returned",
+            )
+        })?;
+        barge
+            .container_return_if(&lease.id, |current| match current {
+                Some(current)
+                    if current.revision != lease.revision || (current.held && !lease.held) =>
+                {
+                    Err(barge::Error::refused(format!(
+                        "Barge lease `{}` changed during teardown and was kept",
+                        lease.id
+                    )))
+                }
+                _ => Ok(()),
+            })
+            .map_err(|error| RunnerError::task_invocation(error.to_string()))
+    });
+    match returned {
+        Ok(()) => {
+            let mut held = held();
+            let key = (profile.to_owned(), project.to_owned());
+            if held.get(&key).is_some_and(|guard| guard.id() == lease.id) {
+                held.remove(&key);
+            }
+            BargeLeaseReturn::Returned { lease_id: lease.id }
+        }
+        Err(error) => BargeLeaseReturn::Error {
+            lease_id: Some(lease.id),
+            error: error.to_string(),
+        },
+    }
 }
 
 /// Return the lease of a stack Effigy just tore down. The teardown already

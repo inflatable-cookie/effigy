@@ -253,6 +253,41 @@ Exited owned containers); known-stopped is `runtime_running: false` with
 `services: []`. An unavailable or unparsable runtime observation fails the
 command with envelope `error.kind=unavailable` and grants nothing.
 
+Container lifecycle JSON carries these custody observations in additive fields.
+Each `barge_lease` object uses a `status` discriminator.
+
+- Detached `up` reports `leased` with the `lease_id` used to render the
+  stack, its `profile` and `project`, and the `fresh`, `borrowed` and
+  `held` flags. `fresh` confirms a new reservation. `borrowed` identifies a
+  guard already held in this process. `held` confirms this process has the
+  guard, and `ended` reports Barge's view. An `unmanaged` activation reports the
+  profile and project. Unverifiable lease evidence reports `unreadable`
+  with an `error`. A Barge read failure that prevents activation includes
+  the same evidence in `error.details`.
+- Detached `up` also reports the selected `environment.backend` including
+  its profile or context. `environment.record` reports `state`, `retention`,
+  `generation`, `desired` (the render digest), and `holders` (run IDs and
+  liveness). A null record or null holder list supplies no custody proof.
+- `status` reads Barge without opening a writable account, returning
+  `leased` with `lease_id`, `ended` and `held`, `none` for a managed profile
+  with no reservation, `unmanaged` for a stack outside Barge lease management,
+  or `unreadable` with an `error`.
+- `down` preserves volumes (`volume_disposition: "preserved"`) and reports
+  `backend_stop` as `completed` when the backend acknowledged teardown,
+  `already_down` when the runtime was stopped, `nothing_to_stop` when the
+  scope was proven empty, or `not_dispatched` when the stop could not prepare
+  a render. `gateway_routes_removed: true` confirms successful withdrawal of
+  this environment's desired routes and their live aliases. Shared aliases
+  keep any remaining owners. Failure sets that field to false and carries
+  `gateway_withdrawal_error`.
+- `down` returns only the Barge reservation observed before teardown, using
+  its revision to fence renewals. `barge_lease` reports `returned` with the
+  `lease_id`, `none`, `unmanaged`, or `error` with the cause and any known
+  `lease_id`. Gateway and reservation failures give a nonzero exit and
+  preserve the `effigy.container.down.v1` report with `ok: false` in
+  `error.details`. The backend stop and volume evidence still describe the
+  work that completed.
+
 `runtime_running` reports the backend (the Colima profile or Docker daemon), not
 the stack. The `primary_service_exec_ready` probe, and its "runtime state may be
 drifted" warning, run only when the stack's own project has a running
@@ -966,7 +1001,9 @@ Sibling environment references survive.
 
 After a Colima stack teardown, Effigy asks the guest to sync and drop its
 caches unless the caller passes `--no-vm-cache-drop` to `effigy container down`
-(including `<NAME> down` and `down --global`) or `effigy container reset`.
+(including `<NAME> down` and `down --global`), `effigy container reset`, or
+`effigy container [<NAME>] up`. On attached `up` the flag covers configured
+session-exit teardown and teardown after an interrupted or failed activation.
 When `--no-vm-cache-drop` is set, container stop, gateway route removal, lease
 release, and volume handling proceed normally while the guest `drop_caches` call
 (and its `virtiofs_release` timing phase) is skipped so other workloads on the

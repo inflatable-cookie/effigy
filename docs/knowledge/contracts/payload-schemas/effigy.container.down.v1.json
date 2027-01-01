@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "effigy.container.down.v1 payload",
+  "description": "Container stop outcome, including gateway withdrawal, volume disposition and the Barge reservation return.",
+  "type": "object",
+  "required": ["schema", "schema_version", "ok", "container", "profile", "colima_running"],
+  "properties": {
+    "schema": {"const": "effigy.container.down.v1"},
+    "schema_version": {"const": 1},
+    "ok": {"type": "boolean"},
+    "container": {"type": "string"},
+    "profile": {"type": "string"},
+    "colima_running": {"type": "boolean"},
+    "backend_stop": {"enum": ["completed", "already_down", "nothing_to_stop", "not_dispatched"]},
+    "volume_disposition": {"const": "preserved"},
+    "gateway_routes_removed": {"type": "boolean"},
+    "gateway_withdrawal_error": {"type": "string", "minLength": 1},
+    "barge_lease": {
+      "type": "object",
+      "oneOf": [
+        {
+          "required": ["status", "lease_id"],
+          "properties": {
+            "status": {"const": "returned"},
+            "lease_id": {"type": "string", "minLength": 1}
+          }
+        },
+        {"required": ["status"], "properties": {"status": {"enum": ["none", "unmanaged"]}}},
+        {
+          "required": ["status", "error"],
+          "properties": {
+            "status": {"const": "error"},
+            "lease_id": {"type": ["string", "null"]},
+            "error": {"type": "string", "minLength": 1}
+          }
+        }
+      ]
+    }
+  }
+}

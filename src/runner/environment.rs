@@ -658,14 +658,31 @@ pub(in crate::runner) fn stop(
 }
 
 /// [`stop`] for a run settling in this process: its own hold is exempt by id.
-pub(in crate::runner) fn stop_exempting(
+fn stop_exempting(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     op: Operation,
     exempt: Option<RunId>,
     effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
 ) -> Result<(), RunnerError> {
+    let lease = stop_with_lease_return(repo_root, policy, op, exempt, effect)?;
+    match lease.error() {
+        Some(error) => Err(RunnerError::task_invocation(format!(
+            "backend stopped but its Barge reservation was not returned: {error}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn stop_with_lease_return(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    op: Operation,
+    exempt: Option<RunId>,
+    effect: impl FnOnce(&effigy_ui::steps::ProgressSource) -> Result<(), RunnerError>,
+) -> Result<effigy_runtime::write::BargeLeaseReturn, RunnerError> {
     let env = env_ref(policy)?;
+    let mut lease = effigy_runtime::write::BargeLeaseReturn::Unmanaged;
     stop_env(
         &policy.repo_root,
         &env,
@@ -674,15 +691,26 @@ pub(in crate::runner) fn stop_exempting(
         op,
         exempt,
         |progress| {
+            let observed =
+                if policy.compose_source == effigy_containers::EffectiveComposeSource::Generated {
+                    barge_lifecycle::observe_stack_lease(&policy.profile, &policy.project_name)
+                } else {
+                    Ok(barge_lifecycle::LeaseObservation::Unmanaged)
+                };
             effect(progress)?;
             crate::runner::container_command::secret_env::cleanup_container_secret_runtime(
                 &policy.repo_root,
                 &policy.name,
             )?;
-            barge_lifecycle::return_torn_down_stack(&policy.profile, &policy.project_name);
+            lease = barge_lifecycle::return_observed_lease(
+                &policy.profile,
+                &policy.project_name,
+                observed,
+            );
             Ok(())
         },
-    )
+    )?;
+    Ok(lease)
 }
 
 /// A stop of a same-checkout peer known only by name and project, such as a
@@ -785,8 +813,29 @@ pub(in crate::runner) fn stop_hook_exempting(
     &EffectiveContainerPolicy,
     effigy_runtime::write::ShutdownEffect<'_>,
 ) -> Result<(), effigy_runtime::EffigyRuntimeError> {
+    let down = down_hook(op, exempt);
     move |repo_root, policy, effect| {
-        stop_exempting(repo_root, policy, op, exempt, |progress| {
+        let lease = down(repo_root, policy, effect)?;
+        match lease.error() {
+            Some(error) => Err(effigy_runtime::EffigyRuntimeError::task_invocation(
+                format!("backend stopped but its Barge reservation was not returned: {error}"),
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Stop with the Barge result kept separate from the journaled backend stop.
+pub(in crate::runner) fn down_hook(
+    op: Operation,
+    exempt: Option<RunId>,
+) -> impl Fn(
+    &Path,
+    &EffectiveContainerPolicy,
+    effigy_runtime::write::ShutdownEffect<'_>,
+) -> Result<effigy_runtime::write::BargeLeaseReturn, effigy_runtime::EffigyRuntimeError> {
+    move |repo_root, policy, effect| {
+        stop_with_lease_return(repo_root, policy, op, exempt, |progress| {
             stop_container_integrations(repo_root, policy);
             effect(progress).map_err(RunnerError::from)
         })

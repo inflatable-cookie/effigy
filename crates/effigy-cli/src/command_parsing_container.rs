@@ -84,12 +84,14 @@ where
     let mut common = CommonArgs::default();
     let mut attach = false;
     let mut detach = false;
+    let mut no_vm_cache_drop = false;
     let mut system: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--attach" => attach = true,
             "--detach" => detach = true,
+            "--no-vm-cache-drop" => no_vm_cache_drop = true,
             "--system" => system = Some(parse_system_selector(&mut args, name.as_deref())?),
             other => shared_flag_arm!(other, &mut args, common, HelpTopic::Container),
         }
@@ -101,6 +103,7 @@ where
             system,
             attach,
             detach,
+            no_vm_cache_drop,
         },
         repo_override: common.repo_override,
         output_json: common.output_json,
@@ -1705,6 +1708,32 @@ mod no_vm_cache_drop_tests {
 
     fn parse(args: &[&str]) -> Command {
         parse_command(args.iter().copied().map(str::to_owned)).expect("command parses")
+    }
+
+    #[test]
+    fn container_up_parses_no_vm_cache_drop_flag() {
+        for (argv, expected_name, expected_flag) in [
+            (&["container", "up"][..], None, false),
+            (
+                &["container", "up", "--attach", "--no-vm-cache-drop"],
+                None,
+                true,
+            ),
+            (
+                &["container", "web", "up", "--attach", "--no-vm-cache-drop"],
+                Some("web"),
+                true,
+            ),
+        ] {
+            let Command::Container(container) = parse(argv) else {
+                panic!("expected container command for {argv:?}");
+            };
+            assert!(matches!(
+                container.subcommand,
+                ContainerSubcommand::Up { name, no_vm_cache_drop, .. }
+                    if name.as_deref() == expected_name && no_vm_cache_drop == expected_flag
+            ));
+        }
     }
 
     #[test]

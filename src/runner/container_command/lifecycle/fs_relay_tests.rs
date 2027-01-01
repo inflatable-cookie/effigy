@@ -176,6 +176,7 @@ exec sleep 120
                 attach,
                 !attach,
                 false,
+                false,
                 Retention::Persistent,
                 &[],
             )

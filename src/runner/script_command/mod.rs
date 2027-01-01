@@ -200,6 +200,7 @@ fn host_callbacks() -> HostCallbacks {
                     system: None,
                     attach: !detach,
                     detach,
+                    no_vm_cache_drop: false,
                 },
             )
             .map_err(|error| nested_error::nested_message(&error))

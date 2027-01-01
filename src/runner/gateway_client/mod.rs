@@ -714,7 +714,6 @@ async fn unregister(client: &mut Client, route: &DesiredRoute) -> Result<(), Gat
     match client.unregister(&route.domain, &owner).await {
         // A different tool or checkout has already replaced the live route.
         Ok(_) | Err(barge_gateway::Error::Conflict { .. }) => Ok(()),
-        Err(error) if gateway_absent(&error) => Ok(()),
         Err(error) => Err(GatewayClientError::new(
             "withdraw a machine gateway route",
             format!("`{}`: {error}", route.domain),

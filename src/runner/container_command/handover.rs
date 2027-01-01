@@ -459,7 +459,7 @@ fn execute_handover(
             false,
             false,
             deregister_gateway_routes,
-            environment::stop_hook(Operation::Handover),
+            environment::down_hook(Operation::Handover, None),
         )
         .map(|_| ())
     };
@@ -719,7 +719,8 @@ domain = "switch.test"
                 |_, _, effect| {
                     effect(&effigy_ui::steps::ProgressSource::waiting_for(
                         "the test backend to stop",
-                    ))
+                    ))?;
+                    Ok(effigy_runtime::write::BargeLeaseReturn::Unmanaged)
                 },
             )
             .expect("ordinary stop");

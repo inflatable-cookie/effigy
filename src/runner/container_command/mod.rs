@@ -120,6 +120,7 @@ pub(in crate::runner) fn run_container_up_held(
         false,
         true,
         false,
+        false,
         retention,
         holders,
     )
@@ -148,6 +149,7 @@ fn run_container_with(
             system,
             attach,
             detach,
+            no_vm_cache_drop,
         } => {
             let name =
                 resolve_selected_container_name(&args.repo_override, name, system, "container up")?;
@@ -157,6 +159,7 @@ fn run_container_with(
                 name.as_deref(),
                 attach,
                 detach,
+                no_vm_cache_drop,
                 args.output_json,
                 retention,
                 holders,

@@ -86,10 +86,10 @@ pub use implementation::{
     run_compose_invocation_capture, run_compose_invocation_capture_with_env,
     run_compose_invocation_streaming_with_env, run_compose_invocation_streaming_with_env_owner,
     run_docker_capture, set_restart_policy, shared_project_containers, shared_render_identity,
-    shutdown_container, verify_owned_running_compose_identities, verify_owned_running_compose_rows,
-    ContainerExecError, OwnershipContext, RunningComposeContainerInventory,
-    RuntimeInventoryFailure, RuntimeInventoryProfile, SharedProjectContainer,
-    VerifiedComposeContainer,
+    shutdown_container, shutdown_container_with_options, verify_owned_running_compose_identities,
+    verify_owned_running_compose_rows, ContainerExecError, OwnershipContext,
+    RunningComposeContainerInventory, RuntimeInventoryFailure, RuntimeInventoryProfile,
+    SharedProjectContainer, VerifiedComposeContainer,
 };
 pub use managed_stop::{
     end_owned_container_process_group, end_owned_container_process_group_within,
