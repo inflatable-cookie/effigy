@@ -32,9 +32,34 @@ use planning::{
 /// stop's single step, and the runtime's stopping/removing lines arrive as
 /// that step's sub-step text (effigy#974).
 pub type ShutdownEffect<'a> = &'a dyn Fn(&ProgressSource) -> Result<(), EffigyRuntimeError>;
+/// Custody outcome of returning the reservation observed before the backend stop.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BargeLeaseReturn {
+    Returned {
+        lease_id: String,
+    },
+    None,
+    Unmanaged,
+    Error {
+        lease_id: Option<String>,
+        error: String,
+    },
+}
+
+impl BargeLeaseReturn {
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Error { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
+
 use report::{
     annotate_left_running_shared_services, annotate_removed_gateway_routes,
-    render_container_down_global_report, render_container_report, StoppedContainerEnvironment,
+    render_container_down_global_report, render_container_report, DownCloseout,
+    StoppedContainerEnvironment,
 };
 
 pub fn run_container_down<F, T>(
@@ -47,7 +72,11 @@ pub fn run_container_down<F, T>(
 ) -> Result<String, EffigyRuntimeError>
 where
     F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
-    T: Fn(&Path, &EffectiveContainerPolicy, ShutdownEffect<'_>) -> Result<(), EffigyRuntimeError>,
+    T: Fn(
+        &Path,
+        &EffectiveContainerPolicy,
+        ShutdownEffect<'_>,
+    ) -> Result<BargeLeaseReturn, EffigyRuntimeError>,
 {
     let policy = load_container_policy(repo_root, name)
         .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
@@ -61,14 +90,15 @@ where
     // A declared host process still needs the ordinary whole-environment stop.
     if policy.host_processes.is_empty() {
         if let Some(reason) = effigy_containers::environment::nothing_to_stop(repo_root, &policy) {
-            let removed = Cell::new(Vec::new());
-            transition(repo_root, &policy, &|_| {
-                removed.set(deregister_gateway_routes(&policy)?);
+            let gateway = Cell::new(Ok(Vec::new()));
+            let barge_lease = transition(repo_root, &policy, &|_| {
+                gateway.set(deregister_gateway_routes(&policy));
                 Ok(())
             })?;
             let mut report = down_noop_report(&policy, &reason);
-            annotate_removed_gateway_routes(&mut report, &removed.into_inner());
-            return Ok(render_container_report(report, output_json));
+            report.json["backend_stop"] = serde_json::json!("nothing_to_stop");
+            return DownCloseout::new(gateway.into_inner(), barge_lease)
+                .finish(report, output_json);
         }
     }
     let runtime_running =
@@ -83,8 +113,8 @@ where
     // up (effigy#313, effigy#974). A runtime that narrates nothing this parser
     // recognises leaves the transition's own `stopping the backend` sub-step,
     // which still names the teardown it awaits with its elapsed wait.
-    let removed_gateway_domains = Cell::new(Vec::new());
-    transition(repo_root, &policy, &|progress| {
+    let gateway = Cell::new(Ok(Vec::new()));
+    let barge_lease = transition(repo_root, &policy, &|progress| {
         if prepared {
             let started = std::time::Instant::now();
             let project = policy.project_name.clone();
@@ -122,7 +152,7 @@ where
                 );
             }
         }
-        removed_gateway_domains.set(deregister_gateway_routes(&policy)?);
+        gateway.set(deregister_gateway_routes(&policy));
         Ok(())
     })?;
     let _manager_report = lifecycle_operation_report(
@@ -141,9 +171,15 @@ where
         }),
     )?;
     let mut report = down_report(&policy, runtime_running);
+    report.json["backend_stop"] = serde_json::json!(if prepared {
+        "completed"
+    } else if runtime_running {
+        "not_dispatched"
+    } else {
+        "already_down"
+    });
     annotate_left_running_shared_services(&mut report, &policy);
-    annotate_removed_gateway_routes(&mut report, &removed_gateway_domains.into_inner());
-    Ok(render_container_report(report, output_json))
+    DownCloseout::new(gateway.into_inner(), barge_lease).finish(report, output_json)
 }
 
 pub fn run_container_down_all<F>(
@@ -158,7 +194,8 @@ where
         output_json,
         deregister_gateway_routes,
         |_repo_root, _policy, effect| {
-            effect(&ProgressSource::waiting_for("the test backend to stop"))
+            effect(&ProgressSource::waiting_for("the backend to stop"))?;
+            Ok(BargeLeaseReturn::Unmanaged)
         },
     )
 }
@@ -171,7 +208,11 @@ pub fn run_container_down_all_with_hook<F, T>(
 ) -> Result<String, EffigyRuntimeError>
 where
     F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
-    T: Fn(&Path, &EffectiveContainerPolicy, ShutdownEffect<'_>) -> Result<(), EffigyRuntimeError>,
+    T: Fn(
+        &Path,
+        &EffectiveContainerPolicy,
+        ShutdownEffect<'_>,
+    ) -> Result<BargeLeaseReturn, EffigyRuntimeError>,
 {
     let environments = discover_running_environments()?;
     run_container_down_environments(
@@ -193,7 +234,11 @@ pub fn run_container_down_under_path_with_hook<F, T>(
 ) -> Result<String, EffigyRuntimeError>
 where
     F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
-    T: Fn(&Path, &EffectiveContainerPolicy, ShutdownEffect<'_>) -> Result<(), EffigyRuntimeError>,
+    T: Fn(
+        &Path,
+        &EffectiveContainerPolicy,
+        ShutdownEffect<'_>,
+    ) -> Result<BargeLeaseReturn, EffigyRuntimeError>,
 {
     let environments =
         filter_running_environments_for_scope(discover_running_environments()?, scope_root, name);
@@ -218,7 +263,11 @@ fn run_container_down_environments<F, T>(
 ) -> Result<String, EffigyRuntimeError>
 where
     F: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
-    T: Fn(&Path, &EffectiveContainerPolicy, ShutdownEffect<'_>) -> Result<(), EffigyRuntimeError>,
+    T: Fn(
+        &Path,
+        &EffectiveContainerPolicy,
+        ShutdownEffect<'_>,
+    ) -> Result<BargeLeaseReturn, EffigyRuntimeError>,
 {
     let mut stopped = Vec::new();
 
@@ -228,8 +277,8 @@ where
         let runtime_running = runtime_backend_is_running(&policy, repo_root)
             .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
         let prepared = runtime_running && prepare_shutdown(repo_root, &policy)?;
-        let removed_gateway_domains = Cell::new(Vec::new());
-        transition(repo_root, &policy, &|_| {
+        let gateway = Cell::new(Ok(Vec::new()));
+        let barge_lease = transition(repo_root, &policy, &|_| {
             if prepared {
                 run_shutdown_compose(repo_root, &policy)?;
                 if !no_vm_cache_drop {
@@ -238,7 +287,7 @@ where
                     );
                 }
             }
-            removed_gateway_domains.set(deregister_gateway_routes(&policy)?);
+            gateway.set(deregister_gateway_routes(&policy));
             Ok(())
         })?;
         let _manager_report = lifecycle_operation_report(
@@ -261,7 +310,7 @@ where
             container: policy.name.clone(),
             project_name: policy.project_name.clone(),
             profile: policy.profile.clone(),
-            removed_gateway_domains: removed_gateway_domains.into_inner(),
+            closeout: DownCloseout::new(gateway.into_inner(), barge_lease),
             left_running_shared_services: policy
                 .shared_services
                 .iter()
@@ -556,7 +605,7 @@ mod tests {
         use std::path::PathBuf;
         use std::sync::{Mutex, OnceLock};
 
-        use super::super::{run_container_down, run_container_reset};
+        use super::super::{run_container_down, run_container_reset, BargeLeaseReturn};
         use effigy_ui::steps::ProgressSource;
 
         fn env_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -704,7 +753,10 @@ catalog = \"redis\"
                         deregistered.set(true);
                         Ok(Vec::new())
                     },
-                    |_, _, effect| effect(&ProgressSource::waiting_for("the test backend to stop")),
+                    |_, _, effect| {
+                        effect(&ProgressSource::waiting_for("the test backend to stop"))?;
+                        Ok(BargeLeaseReturn::Unmanaged)
+                    },
                 )
                 .expect("down succeeds");
 

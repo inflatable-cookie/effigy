@@ -38,6 +38,7 @@ where
         colima_started,
         health,
         owner_task,
+        false,
         deregister_gateway_routes,
         |_repo_root, _policy, effect| {
             effect(&ProgressSource::waiting_for("the test backend to stop"))
@@ -47,12 +48,14 @@ where
 
 /// `transition` runs the configured shutdown as the environment's own
 /// transition (contract 053 §3); it may refuse while other runs hold it.
+#[allow(clippy::too_many_arguments)]
 pub fn run_attached_container_session_with_hook<F, T>(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     colima_started: bool,
     health: Option<&'static str>,
     owner_task: Option<&str>,
+    no_vm_cache_drop: bool,
     deregister_gateway_routes: F,
     transition: T,
 ) -> Result<String, EffigyRuntimeError>
@@ -72,6 +75,7 @@ where
                 policy,
                 colima_started,
                 "tui-exit",
+                no_vm_cache_drop,
                 deregister_gateway_routes,
                 transition,
             )
@@ -82,6 +86,7 @@ where
             colima_started,
             health,
             owner_task,
+            no_vm_cache_drop,
             deregister_gateway_routes,
             transition,
         ),
@@ -122,12 +127,14 @@ fn run_attached_container_tui(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_attached_container_stream<F, T>(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     colima_started: bool,
     health: Option<&'static str>,
     owner_task: Option<&str>,
+    no_vm_cache_drop: bool,
     deregister_gateway_routes: F,
     transition: T,
 ) -> Result<String, EffigyRuntimeError>
@@ -174,6 +181,7 @@ where
         policy,
         colima_started,
         termination_reason,
+        no_vm_cache_drop,
         deregister_gateway_routes,
         transition,
     )
@@ -184,6 +192,7 @@ fn render_attached_session_closeout<F, T>(
     policy: &EffectiveContainerPolicy,
     colima_started: bool,
     termination_reason: &str,
+    no_vm_cache_drop: bool,
     deregister_gateway_routes: F,
     transition: T,
 ) -> Result<String, EffigyRuntimeError>
@@ -201,7 +210,11 @@ where
         // The transition stops host-side supervisors before the backend
         // effect, so they never race a shutting-down Compose project.
         transition(repo_root, policy, &|_| {
-            shutdown_container_with_manager_plan(repo_root, policy)?;
+            effigy_containers::exec::shutdown_container_with_options(
+                repo_root,
+                policy,
+                no_vm_cache_drop,
+            )?;
             gateway_domains_removed.set(deregister_gateway_routes(policy)?);
             Ok(())
         })?;
@@ -218,12 +231,4 @@ where
         rendered.push_str(&format!("[gateway] removed {domain}"));
     }
     Ok(rendered)
-}
-
-fn shutdown_container_with_manager_plan(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-) -> Result<(), EffigyRuntimeError> {
-    effigy_containers::exec::shutdown_container(repo_root, policy)
-        .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))
 }

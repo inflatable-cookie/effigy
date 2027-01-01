@@ -52,7 +52,12 @@ case "$subcmd" in
     id=$(printf '%064d' 0 | tr 0 a)
     printf '[{"Id":"%s","Name":"/barge-fixture-app-1","State":{"Status":"running","Running":true,"ExitCode":0},"Config":{"Labels":{"com.docker.compose.project":"barge-fixture","com.docker.compose.service":"app","com.docker.compose.oneoff":"False","com.docker.compose.project.working_dir":"@REPO@","com.effigy.checkout":"@REPO@"}},"Mounts":[{"Type":"bind","Source":"@REPO@","Destination":"/workspace","RW":true}],"NetworkSettings":{"Ports":{}}}]\n' "$id"
     ;;
-  down) rm -f "$state/running" ;;
+  down)
+    rm -f "$state/running"
+    if [ -f "$state/replace-lease" ]; then
+      mv "$state/replace-lease" "$(cat "$state/lease-path")"
+    fi
+    ;;
 esac
 exit 0
 "#;
@@ -147,8 +152,35 @@ impl LeaseFixture {
 
     fn up(&self, attach: bool, retention: Retention) -> Result<String, RunnerError> {
         with_cwd(&self.repo, || {
-            run_container_up(&self.repo, None, attach, !attach, false, retention, &[])
+            run_container_up(
+                &self.repo,
+                None,
+                attach,
+                !attach,
+                false,
+                false,
+                retention,
+                &[],
+            )
         })
+    }
+
+    fn cli(&self, args: &[&str]) -> Result<String, RunnerError> {
+        let effigy_cli::Command::Container(args) =
+            effigy_cli::parse_command(args.iter().map(|arg| (*arg).to_owned()))
+                .expect("container CLI parses")
+        else {
+            panic!("expected a container command");
+        };
+        with_cwd(&self.repo, || {
+            crate::runner::container_command::run_container_command(args)
+        })
+    }
+
+    fn lease_path(&self, id: &str) -> PathBuf {
+        self.barge
+            .join("container-leases")
+            .join(format!("{id}.json"))
     }
 
     fn down(&self) {
@@ -179,8 +211,7 @@ impl LeaseFixture {
 
     /// Whether the lease record expects its holder to keep it.
     fn recorded_hold(&self, id: &str) -> bool {
-        let record =
-            fs::read(self.barge.join(format!("container-leases/{id}.json"))).expect("lease record");
+        let record = fs::read(self.lease_path(id)).expect("lease record");
         serde_json::from_slice::<serde_json::Value>(&record).expect("lease JSON")["hold"]
             .as_bool()
             .expect("hold flag")
@@ -258,6 +289,251 @@ fn detached_up_takes_an_unheld_worker_lease_labels_it_and_down_returns_it() {
 
     fixture.down();
     assert_eq!(fixture.leases(), Vec::new());
+}
+
+fn json_report(rendered: String) -> serde_json::Value {
+    serde_json::from_str(&rendered).expect("JSON report")
+}
+
+fn validate_payload(report: &serde_json::Value, schema: &str) {
+    let schema = serde_json::from_str(schema).expect("JSON schema");
+    let errors = effigy_json_schema::validate(&schema, report).expect("valid schema");
+    assert!(errors.is_empty(), "{errors:#?}\n{report}");
+}
+
+const STATUS_SCHEMA: &str = include_str!(
+    "../../../../docs/knowledge/contracts/payload-schemas/effigy.container.status.v1.json"
+);
+
+const UP_SCHEMA: &str = include_str!(
+    "../../../../docs/knowledge/contracts/payload-schemas/effigy.container.up.v1.json"
+);
+
+const DOWN_SCHEMA: &str = include_str!(
+    "../../../../docs/knowledge/contracts/payload-schemas/effigy.container.down.v1.json"
+);
+
+#[test]
+fn detached_json_attests_to_fresh_persistent_and_borrowed_lease_custody() {
+    let fixture = LeaseFixture::managed("");
+    let up = json_report(
+        fixture
+            .cli(&["container", "dev", "up", "--detach", "--json"])
+            .unwrap(),
+    );
+    let lease = fixture.only_lease();
+    validate_payload(&up, UP_SCHEMA);
+    assert_eq!(up["barge_lease"]["status"], "leased");
+    assert_eq!(up["barge_lease"]["lease_id"], lease.id);
+    assert_eq!(up["barge_lease"]["profile"], lease.profile);
+    assert_eq!(up["barge_lease"]["project"], lease.project);
+    assert_eq!(up["barge_lease"]["fresh"], true);
+    assert_eq!(up["barge_lease"]["borrowed"], false);
+    assert_eq!(up["barge_lease"]["held"], false);
+    assert!(up["environment"]["backend"]
+        .as_str()
+        .unwrap()
+        .contains("Docker"));
+    assert_eq!(up["environment"]["record"]["state"], "active");
+    assert_eq!(up["environment"]["record"]["retention"], "persistent");
+    assert!(up["environment"]["record"]["generation"].as_u64().unwrap() > 0);
+    assert!(up["environment"]["record"]["desired"].is_string());
+    assert_eq!(
+        up["environment"]["record"]["holders"],
+        serde_json::json!([])
+    );
+
+    let status = json_report(fixture.cli(&["container", "status", "--json"]).unwrap());
+    validate_payload(&status, STATUS_SCHEMA);
+    assert_eq!(status["barge_lease"]["status"], "leased");
+    assert_eq!(status["barge_lease"]["lease_id"], lease.id);
+    assert!(status["barge_lease"]["ended"].is_null());
+    assert_eq!(
+        fixture.only_lease().revision,
+        lease.revision,
+        "status is read-only"
+    );
+
+    let down = json_report(fixture.cli(&["container", "down", "--json"]).unwrap());
+    validate_payload(&down, DOWN_SCHEMA);
+    assert_eq!(down["barge_lease"]["status"], "returned");
+    assert_eq!(down["barge_lease"]["lease_id"], lease.id);
+    assert_eq!(down["gateway_routes_removed"], true);
+    assert_eq!(down["volume_disposition"], "preserved");
+    assert_eq!(down["backend_stop"], "completed");
+    let status = json_report(fixture.cli(&["container", "status", "--json"]).unwrap());
+    assert_eq!(status["barge_lease"]["status"], "none");
+    validate_payload(&status, STATUS_SCHEMA);
+
+    let held_up = || {
+        json_report(
+            with_cwd(&fixture.repo, || {
+                run_container_up(
+                    &fixture.repo,
+                    None,
+                    false,
+                    true,
+                    false,
+                    true,
+                    Retention::Held,
+                    &[],
+                )
+            })
+            .unwrap(),
+        )
+    };
+    let up = held_up();
+    assert_eq!(up["barge_lease"]["fresh"], true);
+    assert_eq!(up["barge_lease"]["held"], true);
+    assert_eq!(up["environment"]["record"]["retention"], "held");
+    let borrowed = held_up();
+    validate_payload(&borrowed, UP_SCHEMA);
+    assert_eq!(borrowed["barge_lease"]["borrowed"], true);
+    assert_eq!(borrowed["barge_lease"]["fresh"], false);
+    assert_eq!(borrowed["barge_lease"]["held"], true);
+    assert_eq!(
+        borrowed["barge_lease"]["lease_id"],
+        up["barge_lease"]["lease_id"]
+    );
+    fixture.down();
+}
+
+#[test]
+fn unreadable_barge_records_are_reported_and_block_a_clean_down_claim() {
+    let fixture = LeaseFixture::managed("");
+    fixture.up(false, Retention::Persistent).expect("up");
+    let lease_path = fixture.lease_path(&fixture.only_lease().id);
+    let bytes = fs::read(&lease_path).unwrap();
+    fs::write(&lease_path, "malformed lease").unwrap();
+
+    let status = json_report(fixture.cli(&["container", "status", "--json"]).unwrap());
+    validate_payload(&status, STATUS_SCHEMA);
+    assert_eq!(status["barge_lease"]["status"], "unreadable");
+    assert!(status["barge_lease"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("invalid"));
+    let up = fixture
+        .cli(&["container", "up", "--detach", "--json"])
+        .unwrap_err();
+    assert_eq!(
+        up.json_error_value().unwrap()["barge_lease"]["status"],
+        "unreadable"
+    );
+
+    let down = fixture.cli(&["container", "down", "--json"]).unwrap_err();
+    assert_ne!(down.process_exit_code(), 0);
+    let details = down.json_error_value().unwrap();
+    validate_payload(&details, DOWN_SCHEMA);
+    assert_eq!(details["ok"], false);
+    assert_eq!(details["backend_stop"], "completed");
+    assert_eq!(details["gateway_routes_removed"], true);
+    assert_eq!(details["barge_lease"]["status"], "error");
+    assert!(details["barge_lease"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("invalid"));
+    assert!(!fixture.state.join("running").exists());
+    assert_eq!(fs::read_to_string(&lease_path).unwrap(), "malformed lease");
+    fs::write(&lease_path, bytes).unwrap();
+    fixture.down();
+}
+
+#[test]
+fn gateway_failure_and_a_renewed_reservation_both_survive_down_reporting() {
+    let fixture = LeaseFixture::managed("");
+    fixture.up(false, Retention::Persistent).expect("up");
+    let lease = fixture.only_lease();
+    let path = fixture.lease_path(&lease.id);
+    let mut renewed: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    renewed["revision"] = serde_json::json!(lease.revision + 1);
+    fs::write(fixture.state.join("replace-lease"), renewed.to_string()).unwrap();
+    fs::write(
+        fixture.state.join("lease-path"),
+        path.as_os_str().as_encoded_bytes(),
+    )
+    .unwrap();
+    let gateway = fixture.state.join("missing-gateway");
+    let env = EnvGuard::set_many(&[(
+        "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
+        Some(gateway.display().to_string()),
+    )]);
+
+    let error = fixture
+        .cli(&["container", "dev", "down", "--json"])
+        .unwrap_err();
+    let report = error.json_error_value().expect("partial teardown");
+    validate_payload(&report, DOWN_SCHEMA);
+    assert_ne!(error.process_exit_code(), 0);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["backend_stop"], "completed");
+    assert_eq!(report["gateway_routes_removed"], false);
+    assert!(report["gateway_withdrawal_error"]
+        .as_str()
+        .unwrap()
+        .contains("missing-gateway"));
+    assert_eq!(report["barge_lease"]["status"], "error");
+    assert_eq!(report["barge_lease"]["lease_id"], lease.id);
+    assert!(report["barge_lease"]["error"]
+        .as_str()
+        .unwrap()
+        .contains("changed during teardown"));
+    assert_eq!(report["volume_disposition"], "preserved");
+    assert!(!fixture.state.join("running").exists());
+    assert_eq!(fixture.only_lease().revision, lease.revision + 1);
+    drop(env);
+    fixture.down();
+}
+
+#[test]
+fn attached_up_cli_skips_colima_cache_drop_on_exit_and_startup_failure() {
+    for failed_up in [false, true] {
+        for no_vm_cache_drop in [false, true] {
+            let fixture =
+                LeaseFixture::managed("\n[containers.dev.lifecycle]\non_task_exit = \"stop\"");
+            let env = EnvGuard::set_many(&[
+                ("EFFIGY_COMPOSE_BACKEND", Some("colima".to_owned())),
+                ("EFFIGY_CONTAINER_STREAM", Some("1".to_owned())),
+                (
+                    "EFFIGY_TEST_SKIP_COLIMA_HOST_PATH_CHECK",
+                    Some("1".to_owned()),
+                ),
+            ]);
+            write_executable(
+                &fixture.bin.join("colima"),
+                &format!(
+                    "#!/bin/sh\nprintf '%s\n' \"$*\" >> '{state}/colima.log'\ncase \"$1\" in\n list) printf '%s\n' '{{\"name\":\"effigy\",\"status\":\"Running\",\"runtime\":\"containerd\"}}' ;;\n nerdctl) exec '{bin}/docker' \"$@\" ;;\nesac\n",
+                    state = fixture.state.display(),
+                    bin = fixture.bin.display(),
+                ),
+            );
+            if failed_up {
+                fixture.fail_up();
+            }
+            let mut args = vec!["container", "dev", "up", "--attach"];
+            if no_vm_cache_drop {
+                args.push("--no-vm-cache-drop");
+            }
+            let outcome = fixture.cli(&args);
+            assert_eq!(outcome.is_err(), failed_up, "{outcome:?}");
+            let calls = fs::read_to_string(fixture.state.join("colima.log")).unwrap();
+            assert_eq!(
+                calls
+                    .lines()
+                    .filter(|line| line.split_whitespace().any(|arg| arg == "down"))
+                    .count(),
+                1,
+                "{calls}",
+            );
+            assert_eq!(
+                calls.matches("drop_caches").count(),
+                usize::from(!no_vm_cache_drop),
+                "{calls}"
+            );
+            assert!(fixture.leases().is_empty());
+            drop(env);
+        }
+    }
 }
 
 #[test]
@@ -577,11 +853,27 @@ fn purging_a_profile_returns_all_of_its_leases_and_no_others() {
 fn undeclared_profile_passes_through_without_a_lease_or_label() {
     let fixture = LeaseFixture::new(r#"{"profiles":[{"name":"other","max":1}]}"#, "");
 
-    fixture.up(false, Retention::Persistent).expect("up");
+    let up = json_report(
+        fixture
+            .cli(&["container", "up", "--detach", "--json"])
+            .unwrap(),
+    );
+    validate_payload(&up, UP_SCHEMA);
+    assert_eq!(
+        up["barge_lease"],
+        serde_json::json!({
+            "status": "unmanaged", "profile": "effigy", "project": "barge-fixture"
+        })
+    );
+    let status = json_report(fixture.cli(&["container", "status", "--json"]).unwrap());
+    validate_payload(&status, STATUS_SCHEMA);
+    assert_eq!(status["barge_lease"], up["barge_lease"]);
 
     assert_eq!(fixture.applies(), [Vec::<String>::new()]);
     assert_eq!(fixture.leases(), Vec::new());
-    fixture.down();
+    let down = json_report(fixture.cli(&["container", "down", "--json"]).unwrap());
+    validate_payload(&down, DOWN_SCHEMA);
+    assert_eq!(down["barge_lease"]["status"], "unmanaged");
 }
 
 /// A pinned host port that another process holds refuses the bring-up before a

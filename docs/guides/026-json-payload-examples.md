@@ -2289,6 +2289,11 @@ the environment.
   ],
   "shared_services": [],
   "warnings": [],
+  "barge_lease": {
+    "status": "unmanaged",
+    "profile": "effigy",
+    "project": "my-app-dev"
+  },
   "environment": {"backend": {}, "record": null},
   "profile": "effigy",
   "compose_ps": null,

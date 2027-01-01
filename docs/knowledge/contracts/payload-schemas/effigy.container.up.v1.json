@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "effigy.container.up.v1 payload",
+  "description": "Successful detached container activation, including Barge reservation and environment custody evidence.",
+  "type": "object",
+  "required": ["schema", "schema_version", "ok", "container", "profile"],
+  "properties": {
+    "schema": {"const": "effigy.container.up.v1"},
+    "schema_version": {"const": 1},
+    "ok": {"const": true},
+    "container": {"type": "string"},
+    "profile": {"type": "string"},
+    "environment": {
+      "type": "object",
+      "properties": {
+        "backend": {"type": "string"},
+        "record": {
+          "type": ["object", "null"],
+          "required": ["state", "retention", "generation", "desired", "holders"],
+          "properties": {
+            "state": {"enum": ["pending", "active", "stopped"]},
+            "retention": {"enum": ["persistent", "held", null]},
+            "generation": {"type": "integer", "minimum": 0},
+            "desired": {"type": ["string", "null"]},
+            "holders": {"type": ["array", "null"]}
+          }
+        }
+      }
+    },
+    "barge_lease": {
+      "type": "object",
+      "oneOf": [
+        {
+          "required": ["status", "lease_id", "profile", "project", "fresh", "borrowed", "held", "ended"],
+          "properties": {
+            "status": {"const": "leased"},
+            "lease_id": {"type": "string", "minLength": 1},
+            "profile": {"type": "string"},
+            "project": {"type": "string"},
+            "fresh": {"type": "boolean"},
+            "borrowed": {"type": "boolean"},
+            "held": {"type": "boolean"},
+            "ended": {"type": ["object", "null"]}
+          }
+        },
+        {
+          "required": ["status", "profile", "project"],
+          "properties": {
+            "status": {"const": "unmanaged"},
+            "profile": {"type": "string"},
+            "project": {"type": "string"}
+          }
+        },
+        {
+          "required": ["status", "error"],
+          "properties": {
+            "status": {"const": "unreadable"},
+            "error": {"type": "string", "minLength": 1}
+          }
+        }
+      ]
+    }
+  }
+}

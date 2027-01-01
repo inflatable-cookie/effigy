@@ -491,6 +491,7 @@ impl ExposureFixture {
                 system: None,
                 attach: false,
                 detach: true,
+                no_vm_cache_drop: false,
             },
             repo_override: Some(self.repo()),
             output_json,

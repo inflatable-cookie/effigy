@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "effigy.container.status.v1 payload",
-  "description": "Payload of `effigy container <name> status --json`: the chosen backend, its source and reason, the project identity, published ports, per-service health, and scoped fs_events relay status. `services` is always an array: empty when the runtime is observed stopped, never null.",
+  "description": "Payload of `effigy container <name> status --json`: the chosen backend, its source and reason, the project identity, published ports, per-service health, Barge lease custody, and scoped fs_events relay status. `services` is always an array: empty when the runtime is observed stopped, never null.",
   "type": "object",
   "required": [
     "ok",
@@ -57,6 +57,36 @@
     "profile": {"type": ["string", "null"]},
     "compose_ps": {"type": ["object", "null"]},
     "detach_timeout_secs": {"type": "integer"},
+    "barge_lease": {
+      "type": "object",
+      "oneOf": [
+        {
+          "required": ["status", "lease_id", "ended", "held"],
+          "properties": {
+            "status": {"const": "leased"},
+            "lease_id": {"type": "string", "minLength": 1},
+            "ended": {"type": ["object", "null"]},
+            "held": {"type": "boolean"}
+          }
+        },
+        {"required": ["status"], "properties": {"status": {"const": "none"}}},
+        {
+          "required": ["status", "profile", "project"],
+          "properties": {
+            "status": {"const": "unmanaged"},
+            "profile": {"type": "string"},
+            "project": {"type": "string"}
+          }
+        },
+        {
+          "required": ["status", "error"],
+          "properties": {
+            "status": {"const": "unreadable"},
+            "error": {"type": "string", "minLength": 1}
+          }
+        }
+      ]
+    },
     "fs_events": {
       "type": "object",
       "required": ["mode", "state", "reason", "owner", "pid", "targets"],

@@ -1815,7 +1815,7 @@ fn a_failed_first_start_cleans_up_its_partial_stack() {
     let policy = fixture.policy();
     fixture.record_never_activated_environment(&policy);
 
-    lifecycle_cleanup_failed_container_up(&fixture.repo_root, &policy)
+    lifecycle_cleanup_failed_container_up(&fixture.repo_root, &policy, false)
         .expect("the failed start's cleanup succeeds");
 
     let log = fixture.docker_log();

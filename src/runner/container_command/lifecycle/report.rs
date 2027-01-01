@@ -1,5 +1,6 @@
 use super::integrations::ContainerUpRuntimeIntegrations;
 use super::up::ContainerUpPlan;
+use crate::runner::container_command::barge_lifecycle::{self, Reservation};
 use crate::runner::container_command::support::{
     annotate_registered_gateway_routes, annotate_shared_service_notes,
     annotate_tcp_alias_host_notes, annotate_warning_lines,
@@ -9,7 +10,7 @@ use crate::runner::container_command::{
 };
 use crate::runner::environment;
 use crate::runner::fs_relay::RelayInvocation;
-use effigy_containers::environment::{Operation, Retention};
+use effigy_containers::environment::{EnvironmentView, Operation};
 use effigy_containers::fs_relay::detect::Invocation;
 use effigy_containers::{
     annotate_workspace_extra_mount_decisions, up_detached_report,
@@ -29,6 +30,7 @@ pub(super) struct DetachedOperationState {
     pub(super) identity: Option<String>,
     /// The environment the activation brings up, named in the human headline.
     pub(super) container: Option<String>,
+    pub(super) barge_lease: Option<serde_json::Value>,
 }
 
 /// The exact activation identity a detached JSON failure reports, so an
@@ -289,6 +291,9 @@ pub(super) fn detached_activation_failure(
                 "retirement_removes_mutable_data": true,
                 "message": message,
         });
+        if let Some(lease) = &operation.barge_lease {
+            rendered["barge_lease"] = lease.clone();
+        }
         // A wait the bring-up could not finish names its own kind and waits.
         if let Some(details) = wait_refusal_details(inner) {
             rendered["failure_kind"] = details["failure_kind"].clone();
@@ -367,11 +372,18 @@ pub(super) fn render_container_up_result(
     health: Option<&'static str>,
     integrations: ContainerUpRuntimeIntegrations,
     creation: Option<&effigy_containers::environment::CreationOutcome>,
+    reservation: Option<&Reservation>,
     output_json: bool,
 ) -> Result<String, RunnerError> {
     if plan.attach_mode == EffectiveAttachMode::Detached {
         let mut report = detached_container_up_report(plan, health, integrations);
-        annotate_environment_record(&mut report, &plan.policy, creation);
+        if output_json {
+            annotate_environment_record(&mut report, &plan.policy, creation);
+            report.json["barge_lease"] = match reservation {
+                Some(reservation) => reservation.up_evidence(&plan.policy),
+                None => barge_lifecycle::unmanaged_evidence(&plan.policy),
+            };
+        }
         return Ok(render_container_report(report, output_json));
     }
     if output_json {
@@ -395,6 +407,7 @@ pub(super) fn render_container_up_result(
         plan.colima_started,
         health,
         None,
+        plan.no_vm_cache_drop,
         |policy| {
             gateway_registration::deregister_gateway_routes_for_container(policy)
                 .map_err(runtime_error_from_runner)
@@ -437,19 +450,15 @@ fn annotate_environment_record(
     policy: &EffectiveContainerPolicy,
     creation: Option<&effigy_containers::environment::CreationOutcome>,
 ) {
-    let record = environment::record(policy);
-    let retention = record
-        .as_ref()
-        .and_then(|record| record.engine().map(|engine| engine.retention));
-    let backend = environment::backend(&policy.repo_root, policy);
+    let view = EnvironmentView::read(&policy.repo_root, policy);
+    let mut record = view.json();
+    let record = record["record"].take();
     if let Some(json) = report.json.as_object_mut() {
         let mut environment = serde_json::json!({
-            "retention": retention.map(|retention| match retention {
-                Retention::Persistent => "persistent",
-                Retention::Held => "held",
-            }),
-            "backend": backend.label(),
-            "backend_reason": backend.reason.describe(),
+            "retention": record["retention"],
+            "backend": view.backend.label(),
+            "backend_reason": view.backend.reason.describe(),
+            "record": record,
         });
         if let Some(creation) = creation {
             let object = environment.as_object_mut().expect("object");
@@ -521,6 +530,7 @@ mod tests {
             preparation_step: Some("render"),
             identity: Some("environment `web` at /repo".to_owned()),
             container: Some("web".to_owned()),
+            ..Default::default()
         };
         let err = detached_activation_failure(
             &state,

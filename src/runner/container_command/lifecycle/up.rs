@@ -46,6 +46,7 @@ pub(super) struct ContainerUpPlan {
     pub(super) warnings: Vec<String>,
     pub(super) attach_mode: EffectiveAttachMode,
     pub(super) colima_started: bool,
+    pub(super) no_vm_cache_drop: bool,
     pub(super) shared_service_notes: Vec<String>,
     pub(super) handover_notes: Vec<String>,
     pub(super) workspace_mount_decisions: Vec<WorkspaceExtraMountDecision>,
@@ -64,6 +65,7 @@ pub(in crate::runner::container_command) fn run_container_up(
     name: Option<&str>,
     attach: bool,
     detach: bool,
+    no_vm_cache_drop: bool,
     output_json: bool,
     retention: Retention,
     holders: &[RunId],
@@ -75,7 +77,7 @@ pub(in crate::runner::container_command) fn run_container_up(
     let result = run_container_up_inner(
         repo_root,
         name,
-        (attach, detach),
+        (attach, detach, no_vm_cache_drop),
         output_json,
         (retention, holders),
         &mut operation,
@@ -97,7 +99,7 @@ enum AttachedComposeEnd {
 fn run_container_up_inner(
     repo_root: &Path,
     name: Option<&str>,
-    (attach, detach): (bool, bool),
+    (attach, detach, no_vm_cache_drop): (bool, bool, bool),
     output_json: bool,
     (retention, holders): (Retention, &[RunId]),
     operation: &mut DetachedOperationState,
@@ -109,6 +111,7 @@ fn run_container_up_inner(
     prepare_sources_for_container_up(repo_root)?;
     operation.stage = Some("preparation");
     let mut plan = prepare_container_up(repo_root, name, attach, detach, operation)?;
+    plan.no_vm_cache_drop = no_vm_cache_drop;
     let mut activation_waits = crate::runner::managed_wait::ActivationWaits::begin(
         repo_root,
         &plan.policy.name,
@@ -160,7 +163,18 @@ fn run_container_up_inner(
         // The slot is reserved after a handover freed its peers' slots and
         // before Compose applies anything.
         operation.stage = Some("compose_activation");
-        reservation = reserve_up_lease(repo_root, &mut plan, retention, holders)?;
+        reservation = match reserve_up_lease(repo_root, &mut plan, retention, holders) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                if operation.active && output_json {
+                    let evidence = barge_lifecycle::status_evidence(&plan.policy);
+                    if evidence["status"] == "unreadable" {
+                        operation.barge_lease = Some(evidence);
+                    }
+                }
+                return Err(error);
+            }
+        };
 
         // The reconcile run journals the one Compose apply under Gate(Env).
         let attached_end = std::cell::RefCell::new(None);
@@ -385,8 +399,11 @@ fn run_container_up_inner(
                         if plan.attach_mode == EffectiveAttachMode::Detached {
                             return Err(startup_error);
                         }
-                        let cleanup_result =
-                            lifecycle_cleanup_failed_container_up(repo_root, &plan.policy);
+                        let cleanup_result = lifecycle_cleanup_failed_container_up(
+                            repo_root,
+                            &plan.policy,
+                            plan.no_vm_cache_drop,
+                        );
                         Err(finish_container_up_failure(startup_error, cleanup_result))
                     }
                     None => Err(detached_failure.into_inner().unwrap_or(error)),
@@ -468,7 +485,11 @@ fn run_container_up_inner(
             if plan.attach_mode == EffectiveAttachMode::Detached {
                 return Err(failure);
             }
-            let cleanup_result = lifecycle_cleanup_failed_container_up(repo_root, &plan.policy);
+            let cleanup_result = lifecycle_cleanup_failed_container_up(
+                repo_root,
+                &plan.policy,
+                plan.no_vm_cache_drop,
+            );
             return Err(finish_container_up_failure(failure, cleanup_result));
         }
 
@@ -480,6 +501,7 @@ fn run_container_up_inner(
             health,
             integrations,
             bring_up.creation.as_ref(),
+            reservation.as_ref(),
             output_json,
         )?;
         // An attached session whose stack is configured to outlive it leaves a
@@ -715,7 +737,7 @@ fn render_container_up_interrupted(
         &plan.policy,
         plan.colima_started,
         plan.attach_mode,
-        lifecycle_cleanup_failed_container_up,
+        |root, policy| lifecycle_cleanup_failed_container_up(root, policy, plan.no_vm_cache_drop),
     )
 }
 
@@ -744,7 +766,11 @@ pub(super) fn complete_container_up_runtime_integrations(
             .reconcile(&mut state, step, deadline)
             .map_err(|error| {
                 context.outcome.failure(&plan.policy, error, || {
-                    lifecycle_cleanup_failed_container_up(repo_root, &plan.policy)
+                    lifecycle_cleanup_failed_container_up(
+                        repo_root,
+                        &plan.policy,
+                        plan.no_vm_cache_drop,
+                    )
                 })
             })?;
     }

@@ -518,6 +518,8 @@ pub enum ContainerSubcommand {
         system: Option<String>,
         attach: bool,
         detach: bool,
+        /// Skip the Colima guest cache drop when an attached session tears down.
+        no_vm_cache_drop: bool,
     },
     Down {
         name: Option<String>,
