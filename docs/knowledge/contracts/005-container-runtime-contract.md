@@ -288,14 +288,20 @@ Each `barge_lease` object uses a `status` discriminator.
   Non-persistent cache volumes are omitted.
 - `container up` and `container <NAME> up` accept `--require-fresh-volumes`.
   When set, `up` refuses with a non-zero exit naming the offending volumes
-  before creating any volume or running Compose if the environment is already
-  running, if it declares any `borrowed`, `external` or `host_shared`
-  persistent volume, if any persistent volume is not absent under the gate or
-  its state cannot be read, or if a volume is created concurrently between
-  listing and `volume create` (nonce check fails closed). It never deletes
-  volumes, and any reservation taken by the command is returned through the
-  failed-`up` path. Non-persistent cache volumes neither appear nor cause a
-  refusal. Without the flag, behaviour is unchanged.
+  before running Compose if the environment is already running, if it declares
+  any `borrowed`, `external` or `host_shared` persistent volume, if any
+  persistent volume has a non-ordinary Compose definition whose exclusive
+  creation cannot be proved, if any persistent volume is not absent under the
+  gate or its state cannot be read, or if a persistent volume is created
+  concurrently between listing and `volume create` (nonce check fails closed).
+  Pre-existing volumes are never deleted; in a multi-volume fresh admission
+  where a later persistent volume races or fails post-create verification, only
+  empty volumes already proved created by this invocation (matching its
+  `com.effigy.create-nonce`) are rolled back so a retry starts clean.
+  Freshness decisions apply only to persistent volumes; non-persistent cache
+  volumes neither appear nor cause a refusal. Any reservation taken by the
+  command is returned through the failed-`up` path. Without the flag,
+  behaviour is unchanged.
 - `status` reads Barge without opening a writable account, returning
   `leased` with `lease_id`, `revision`, `owner`, `ended` and `held`, `none`
   for a managed profile with no reservation, `unmanaged` for a stack outside

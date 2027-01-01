@@ -1399,11 +1399,17 @@ established report `unknown`, never `created`, and when `up` keeps a running
 stack held by other runs it reports `reused`. `created`
 describes the volume itself, not what the service later writes into it.
 Non-persistent cache volumes are omitted. Pass `--require-fresh-volumes` to
-`container up` or `container <NAME> up` to refuse before creating any volume
-or running Compose if the environment is already running, declares a
-`borrowed`, `external` or `host_shared` persistent volume, or has any
-persistent volume that already exists or cannot be read. The flag never
-deletes anything, and any reservation this command took is returned. Note
+`container up` or `container <NAME> up` to refuse before running Compose if
+the environment is already running, declares a `borrowed`, `external` or
+`host_shared` persistent volume, declares a persistent volume with a
+non-ordinary Compose definition whose exclusive creation cannot be proved, or
+has any persistent volume that already exists, cannot be read, or races with
+another client between listing and `volume create`. Pre-existing volumes are
+never deleted; if a later persistent volume races or fails verification in a
+multi-volume fresh start, only empty volumes proved created by this invocation
+are rolled back so a retry starts clean. Freshness checks ignore
+non-persistent cache volumes, and any reservation this command took is
+returned. Note
 that default `effigy container down` preserves persistent named volumes
 (`volume_disposition: "preserved"`), and `barge_lease.fresh` reflects lease
 state (a newly acquired Barge reservation), not empty database or persistent
