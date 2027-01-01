@@ -71,7 +71,8 @@ else
   while [ $# -gt 0 ]; do
     case "$1" in
       -f|-p|--file|--project-name|--project-directory|--env-file|--profile) shift 2 ;;
-      up|down|ps) printf 'compose:%s\n' "$1" >> "$log"; exit 0 ;;
+      up|ps) printf 'compose:%s\n' "$1" >> "$log"; exit 0 ;;
+      down) printf 'compose:%s\n' "$1" >> "$log"; printf 'null' > "$proof"; exit 0 ;;
       exec) shift; break ;;
       *) shift ;;
     esac

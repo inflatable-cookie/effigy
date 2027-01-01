@@ -5619,6 +5619,10 @@ mounts = ["./app:/workspace"]
             service_state.display().to_string(),
         ),
         (
+            "EFFIGY_TEST_DOWN_REMOVES_SERVICE".to_owned(),
+            "1".to_owned(),
+        ),
+        (
             "EFFIGY_TEST_LOG_FOLLOW_FILE".to_owned(),
             log_follow.display().to_string(),
         ),
