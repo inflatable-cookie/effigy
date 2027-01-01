@@ -14,7 +14,7 @@ use data::run_container_data_command;
 use lifecycle::{
     run_container_down_project_command, run_container_logs_command, run_container_reset_command,
     run_container_shell, run_container_stats_command, run_container_status_command,
-    run_container_up,
+    run_container_up, run_container_up_with_volume_policy,
 };
 use profile::run_container_profile_command;
 use volume::run_container_volume_command;
@@ -150,16 +150,23 @@ fn run_container_with(
             attach,
             detach,
             no_vm_cache_drop,
+            require_fresh_volumes,
         } => {
             let name =
                 resolve_selected_container_name(&args.repo_override, name, system, "container up")?;
             let context = resolve_active_command_context(args.repo_override.clone())?;
-            run_container_up(
+            let volume_policy = if require_fresh_volumes {
+                effigy_containers::exec::VolumeReusePolicy::RequireFresh
+            } else {
+                effigy_containers::exec::VolumeReusePolicy::AllowExisting
+            };
+            run_container_up_with_volume_policy(
                 &context.resolved.resolved_root,
                 name.as_deref(),
                 attach,
                 detach,
                 no_vm_cache_drop,
+                volume_policy,
                 args.output_json,
                 retention,
                 holders,

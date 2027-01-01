@@ -520,6 +520,10 @@ pub enum ContainerSubcommand {
         detach: bool,
         /// Skip the Colima guest cache drop when an attached session tears down.
         no_vm_cache_drop: bool,
+        /// Refuse to start unless every declared persistent volume is
+        /// checkout-owned and absent under the volume gate, and the environment
+        /// is not already running.
+        require_fresh_volumes: bool,
     },
     Down {
         name: Option<String>,

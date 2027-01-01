@@ -214,6 +214,15 @@
     {
       "schema": "effigy.command.v1",
       "schema_version": 1,
+      "command": "effigy --json container web up --detach --repo <fixture_container_up>",
+      "surface": "container detached up volume disposition",
+      "status": "active",
+      "isolated_home": true,
+      "payload_schema": "effigy.container.up.v1"
+    },
+    {
+      "schema": "effigy.command.v1",
+      "schema_version": 1,
       "command": "effigy --json container web status --repo <fixture_container_status>",
       "surface": "container status known-running (guide 085)",
       "status": "active",

@@ -22,8 +22,9 @@ use crate::runner::container_command::{
 use crate::runner::environment;
 use effigy_containers::environment::{BackendError, Retention};
 use effigy_containers::exec::{
-    parse_compose_step_event, run_compose_up_with_env_owner, ColimaProfileBringupGuard,
-    ComposeStepEventExt, ComposeUpRequest, RetainedComposeOwner,
+    declared_persistent_volumes, parse_compose_step_event, run_compose_up_with_env_owner,
+    run_compose_up_with_volumes, ColimaProfileBringupGuard, ComposeStepEventExt, ComposeUpRequest,
+    RetainedComposeOwner, UpVolumeDisposition, UpVolumeEntry, VolumeReusePolicy,
 };
 use effigy_containers::{
     ContainerAction, ContainerComposeInvocationPlan, EffectiveAttachMode, EffectiveContainerPolicy,
@@ -70,6 +71,31 @@ pub(in crate::runner::container_command) fn run_container_up(
     retention: Retention,
     holders: &[RunId],
 ) -> Result<String, RunnerError> {
+    run_container_up_with_volume_policy(
+        repo_root,
+        name,
+        attach,
+        detach,
+        no_vm_cache_drop,
+        VolumeReusePolicy::AllowExisting,
+        output_json,
+        retention,
+        holders,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runner::container_command) fn run_container_up_with_volume_policy(
+    repo_root: &Path,
+    name: Option<&str>,
+    attach: bool,
+    detach: bool,
+    no_vm_cache_drop: bool,
+    volume_policy: VolumeReusePolicy,
+    output_json: bool,
+    retention: Retention,
+    holders: &[RunId],
+) -> Result<String, RunnerError> {
     let mut operation = DetachedOperationState {
         active: detach,
         ..Default::default()
@@ -77,7 +103,7 @@ pub(in crate::runner::container_command) fn run_container_up(
     let result = run_container_up_inner(
         repo_root,
         name,
-        (attach, detach, no_vm_cache_drop),
+        (attach, detach, no_vm_cache_drop, volume_policy),
         output_json,
         (retention, holders),
         &mut operation,
@@ -99,11 +125,12 @@ enum AttachedComposeEnd {
 fn run_container_up_inner(
     repo_root: &Path,
     name: Option<&str>,
-    (attach, detach, no_vm_cache_drop): (bool, bool, bool),
+    (attach, detach, no_vm_cache_drop, volume_policy): (bool, bool, bool, VolumeReusePolicy),
     output_json: bool,
     (retention, holders): (Retention, &[RunId]),
     operation: &mut DetachedOperationState,
 ) -> Result<String, RunnerError> {
+    let require_fresh_volumes = volume_policy == VolumeReusePolicy::RequireFresh;
     reject_conflicting_container_up_modes(attach, detach)?;
     // `container up` is a Prepare path (contract 020): a checkout whose bundle
     // or catalog source is behind refreshes it first and this run continues on
@@ -136,18 +163,39 @@ fn run_container_up_inner(
             return render_container_up_interrupted(repo_root, &plan);
         }
 
+        if require_fresh_volumes {
+            match environment::has_running_containers(repo_root, &plan.policy)? {
+                effigy_kernel::observe::Observed::Verified(true, _) => {
+                    return Err(RunnerError::task_invocation(format!(
+                        "refusing to start with --require-fresh-volumes: environment `{}` is already running",
+                        plan.policy.name
+                    )));
+                }
+                effigy_kernel::observe::Observed::Verified(false, _)
+                | effigy_kernel::observe::Observed::Absent(_) => {}
+                effigy_kernel::observe::Observed::Unknown(reason) => {
+                    return Err(RunnerError::task_invocation(format!(
+                        "refusing to start with --require-fresh-volumes: cannot verify whether environment `{}` is running: {reason}",
+                        plan.policy.name
+                    )));
+                }
+            }
+        }
+
         operation.stage = Some("environment_handover");
-        let handed_over = handover::hand_over_conflicting_environments(
+        let handover_outcome = handover::hand_over_conflicting_environments_with_volume_policy(
             repo_root,
             &plan.policy,
+            volume_policy,
             deregister_runtime_gateway_routes,
         )?;
+        let borrowed_volume_dispositions = handover_outcome.borrowed_volume_dispositions;
         if plan.attach_mode == EffectiveAttachMode::Attached {
-            for note in &handed_over {
+            for note in &handover_outcome.notes {
                 println!("{note}");
             }
         }
-        plan.handover_notes.extend(handed_over);
+        plan.handover_notes.extend(handover_outcome.notes);
 
         // A pinned or derived host port that another process holds refuses the
         // bring-up here, before a lease is taken or Compose applies anything. A
@@ -196,6 +244,8 @@ fn run_container_up_inner(
             );
             host_waits.observe_environment_phase(state, std::time::Instant::now());
         };
+        let recorded_volumes: std::cell::RefCell<Option<Vec<UpVolumeEntry>>> =
+            std::cell::RefCell::new(None);
         // The Compose apply runs under this reconcile run's own retained
         // custody: a value-bearing VM launch is spawned by the Env Run that
         // holds `Gate(Env)`, never by a direct child (effigy#1003).
@@ -222,10 +272,17 @@ fn run_container_up_inner(
                         &plan.secret_runtime,
                     )
                     .map_err(|error| BackendError::NotStarted(error.to_string()))?;
-                applied.set(true);
+                let admitted = std::cell::Cell::new(false);
+                let mut on_admitted = |volumes: &[UpVolumeEntry]| {
+                    admitted.set(true);
+                    applied.set(true);
+                    *recorded_volumes.borrow_mut() = Some(volumes.to_vec());
+                };
                 match run_container_up_compose(
                     &plan,
                     delivery.as_ref().is_some_and(|delivery| delivery.recreate),
+                    volume_policy,
+                    &mut on_admitted,
                     &mut compose_steps.borrow_mut(),
                     &observation,
                     run,
@@ -237,6 +294,11 @@ fn run_container_up_inner(
                         let error = match &end {
                             AttachedComposeEnd::Interrupted => {
                                 BackendError::Uncertain("compose up interrupted".to_owned())
+                            }
+                            AttachedComposeEnd::Failed(status) if !admitted.get() => {
+                                *detached_failure.borrow_mut() =
+                                    Some(RunnerError::task_invocation(status.clone()));
+                                return Err(BackendError::NotStarted(status.clone()));
                             }
                             AttachedComposeEnd::Failed(status) => {
                                 BackendError::Failed(format!("compose up exited with {status}"))
@@ -410,6 +472,34 @@ fn run_container_up_inner(
                 };
             }
         };
+        let volumes = if !bring_up.holders.is_empty() {
+            if require_fresh_volumes {
+                let holders = bring_up
+                    .holders
+                    .iter()
+                    .map(|run| format!("run {run}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(RunnerError::task_invocation(format!(
+                    "refusing to start with --require-fresh-volumes: environment `{}` is already running and held by {holders}",
+                    plan.policy.name
+                )));
+            }
+            declared_persistent_volumes(&plan.policy, UpVolumeDisposition::Reused)?
+        } else {
+            let mut entries = match recorded_volumes.into_inner() {
+                Some(volumes) => volumes,
+                None => declared_persistent_volumes(&plan.policy, UpVolumeDisposition::Unknown)?,
+            };
+            for entry in &mut entries {
+                if entry.ownership == effigy_containers::exec::UpVolumeOwnership::Borrowed {
+                    if let Some(disposition) = borrowed_volume_dispositions.get(&entry.name) {
+                        entry.disposition = *disposition;
+                    }
+                }
+            }
+            entries
+        };
         environment::refuse_held_detached_mounts(
             &bring_up,
             &plan.policy,
@@ -500,6 +590,7 @@ fn run_container_up_inner(
             &plan,
             health,
             integrations,
+            &volumes,
             bring_up.creation.as_ref(),
             reservation.as_ref(),
             output_json,
@@ -597,9 +688,12 @@ fn reject_conflicting_container_up_modes(attach: bool, detach: bool) -> Result<(
 /// web`, `creating db` and `starting web` appear while they happen in both
 /// attached and detached mode. A stop request ends the invocation, exactly as
 /// before; the steps then end with what the runtime did.
+#[allow(clippy::too_many_arguments)]
 fn run_container_up_compose(
     plan: &ContainerUpPlan,
     recreate: bool,
+    volume_policy: VolumeReusePolicy,
+    on_admitted: &mut dyn FnMut(&[UpVolumeEntry]),
     compose_steps: &mut ComposeSteps,
     observation: &std::cell::Cell<Option<std::time::Instant>>,
     run: &mut effigy_kernel::run::Run<'_>,
@@ -636,16 +730,18 @@ fn run_container_up_compose(
         services: Vec::new(),
         compose_files_override: None,
     };
-    let output = run_compose_up_with_env_owner(
+    let output = run_compose_up_with_volumes(
         &plan.policy.repo_root,
         &plan.policy,
         &up_request,
+        volume_policy,
         &plan.up_plan.label,
         &plan.compose_secret_env,
         Some(&plan.stop_flag),
         &mut observe,
         Some(deadline),
         Some(&mut RetainedComposeOwner::new(run, effect)),
+        Some(on_admitted),
     );
     match output {
         Ok(_) => {

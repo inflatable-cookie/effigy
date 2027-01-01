@@ -272,7 +272,7 @@ fn cli_container_help_is_command_specific() {
     assert_cli_help_matches_topic(&stdout, effigy_cli::HelpTopic::Container, false);
     assert!(stdout.contains("container Help"));
     assert!(stdout.contains(
-        "effigy container <NAME> up [--repo <PATH>] [--attach|--detach] [--no-vm-cache-drop] [--json]"
+        "effigy container <NAME> up [--repo <PATH>] [--attach|--detach] [--no-vm-cache-drop] [--require-fresh-volumes] [--json]"
     ));
     assert!(stdout.contains(
         "effigy container <NAME> logs [--repo <PATH>] [--service <NAME>] [--follow] [--json]"

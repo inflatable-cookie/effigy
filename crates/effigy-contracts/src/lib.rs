@@ -1086,6 +1086,18 @@ fn expand_contract_fixture_tokens(
     }
     if args
         .iter()
+        .any(|arg| arg.contains("<fixture_container_up>"))
+    {
+        let fixture =
+            create_container_up_contract_fixture(fixtures).map_err(|error| error.to_string())?;
+        replace_contract_token(
+            &mut args,
+            "<fixture_container_up>",
+            &fixture.to_string_lossy(),
+        );
+    }
+    if args
+        .iter()
         .any(|arg| arg.contains("<fixture_container_status>"))
     {
         let fixture =
@@ -1452,6 +1464,147 @@ enum StatusFixtureMode {
     Running,
     Stopped,
     Unavailable,
+}
+
+fn create_container_up_contract_fixture(
+    fixtures: &mut ContractFixtures,
+) -> Result<PathBuf, String> {
+    let fixture = create_contract_fixture_files(
+        fixtures,
+        &[
+            (
+                "effigy.toml",
+                "[containers]\ndefault='web'\n\n[containers.web]\nprimary_service='app'\nproject_name='fixture-web-dev'\nworking_dir='/workspace'\n\n[containers.web.services.app]\ncatalog='fixture-app'\n",
+            ),
+            (
+                "infra/dev/catalog/fixture-app/service.toml",
+                "[service]\nname = \"fixture-app\"\n",
+            ),
+            (
+                "infra/dev/catalog/fixture-app/compose.fragment.yml",
+                "services:\n  app:\n    image: example:one\n    volumes:\n      - app-data:/data\nvolumes:\n  app-data: {}\n",
+            ),
+            ("bin/colima", "#!/bin/sh\nexit 0\n"),
+            ("bin/docker", "#!/bin/sh\nexit 1\n"),
+            ("barge/container-profiles.json", "{\"profiles\":[]}\n"),
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    let state = fixture.join("runtime");
+    let home = fixture.join("home");
+    let bin = fixture.join("bin");
+    let barge = fixture.join("barge");
+    std::fs::create_dir_all(&state).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&home).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(state.join("volumes")).map_err(|error| error.to_string())?;
+    let docker_script = r#"#!/bin/sh
+state="@STATE@"
+subcmd=""
+for arg in "$@"; do
+  case "$arg" in
+    volume|up|down|ps|inspect|logs) subcmd="$arg"; break ;;
+  esac
+done
+case "$subcmd" in
+  "") case "$*" in *version*) printf 'Docker Compose version v2.30.0\n' ;; esac ;;
+  volume)
+    case "$*" in
+      *"volume ls --quiet"*)
+        for p in "$state/volumes"/*; do
+          [ -f "$p" ] && printf '%s\n' "${p##*/}"
+        done
+        ;;
+      *"volume create"*)
+        name=""
+        for arg do name="$arg"; done
+        if [ ! -f "$state/volumes/$name" ]; then
+          : > "$state/volumes/$name.tmp"
+          expect_label=0
+          for arg do
+            if [ "$expect_label" -eq 1 ]; then
+              printf '%s\n' "$arg" >> "$state/volumes/$name.tmp"
+              expect_label=0
+            elif [ "$arg" = "--label" ]; then
+              expect_label=1
+            fi
+          done
+          mv "$state/volumes/$name.tmp" "$state/volumes/$name"
+        fi
+        ;;
+      *"volume inspect"*)
+        printf '['
+        sep=''
+        ready=0
+        for arg do
+          if [ "$ready" -eq 0 ]; then
+            [ "$arg" = inspect ] && ready=1
+            continue
+          fi
+          case "$arg" in
+            --format) ;;
+            *)
+              labels=''
+              lsep=''
+              if [ -f "$state/volumes/$arg" ]; then
+                while IFS= read -r line; do
+                  [ -z "$line" ] && continue
+                  k="${line%%=*}"
+                  v="${line#*=}"
+                  labels="${labels}${lsep}\"${k}\":\"${v}\""
+                  lsep=','
+                done < "$state/volumes/$arg"
+              fi
+              printf '%s{"Name":"%s","Labels":{%s}}' "$sep" "$arg" "$labels"
+              sep=','
+              ;;
+          esac
+        done
+        printf ']\n'
+        ;;
+    esac
+    ;;
+  up)
+    : > "$state/running"
+    ;;
+  ps)
+    if [ -f "$state/running" ]; then
+      printf 'fixture-web-dev-app-1\tUp 1 second\t\tfixture-web-dev\t@REPO@\tapp\tFalse\n'
+    fi
+    ;;
+  inspect)
+    id=$(printf '%064d' 0 | tr 0 a)
+    printf '[{"Id":"%s","Name":"/fixture-web-dev-app-1","State":{"Status":"running","Running":true,"ExitCode":0},"Config":{"Labels":{"com.docker.compose.project":"fixture-web-dev","com.docker.compose.service":"app","com.docker.compose.oneoff":"False","com.docker.compose.project.working_dir":"@REPO@","com.effigy.checkout":"@REPO@"}},"Mounts":[],"NetworkSettings":{"Ports":{}}}]\n' "$id"
+    ;;
+  down)
+    rm -f "$state/running"
+    ;;
+esac
+exit 0
+"#
+    .replace("@STATE@", &state.display().to_string())
+    .replace("@REPO@", &fixture.display().to_string());
+    std::fs::write(bin.join("docker"), docker_script).map_err(|error| error.to_string())?;
+    make_unix_executable(&bin.join("colima"))?;
+    make_unix_executable(&bin.join("docker"))?;
+    let path = match std::env::var("PATH") {
+        Ok(rest) => format!("{}:{rest}", bin.display()),
+        Err(_) => bin.display().to_string(),
+    };
+    fixtures.row_env.insert("PATH".to_owned(), path);
+    fixtures
+        .row_env
+        .insert("EFFIGY_COMPOSE_BACKEND".to_owned(), "docker".to_owned());
+    fixtures
+        .row_env
+        .insert("DOCKER_HOST".to_owned(), "tcp://127.0.0.1:1".to_owned());
+    fixtures
+        .row_env
+        .insert("BARGE_STATE_DIR".to_owned(), barge.display().to_string());
+    fixtures.row_env.insert(
+        "EFFIGY_TEST_HOST_CONTAINER_LEASE_HOME".to_owned(),
+        home.display().to_string(),
+    );
+    Ok(fixture)
 }
 
 fn create_container_status_contract_fixture(

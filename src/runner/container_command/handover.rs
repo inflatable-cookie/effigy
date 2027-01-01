@@ -22,8 +22,10 @@ use crate::runner::gateway_client::{
     paths::active_home,
 };
 use effigy_containers::exec::{
-    ensure_borrowed_data_volumes, list_running_compose_containers_for_policy_with_deadline,
-    list_running_compose_containers_for_project_with_deadline, verify_compose_volume_reuse,
+    ensure_borrowed_data_volumes_with_dispositions,
+    list_running_compose_containers_for_policy_with_deadline,
+    list_running_compose_containers_for_project_with_deadline,
+    verify_compose_volume_reuse_with_policy, UpVolumeDisposition, VolumeReusePolicy,
 };
 use effigy_containers::{
     load_container_policy, plan_volume_data_handover, ContainerAction, EffectiveContainerPolicy,
@@ -74,6 +76,12 @@ impl PendingHandover {
 /// cannot be resolved for a clean stop. Only a failure while stopping a peer
 /// refuses after effects have begun, and it leaves that peer recoverable by
 /// its own `up` or `down`.
+pub(super) struct HandoverOutcome {
+    pub(super) notes: Vec<String>,
+    pub(super) borrowed_volume_dispositions: BTreeMap<String, UpVolumeDisposition>,
+}
+
+#[cfg(test)]
 pub(super) fn hand_over_conflicting_environments<G>(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
@@ -84,7 +92,27 @@ pub(super) fn hand_over_conflicting_environments<G>(
 where
     G: Into<effigy_runtime::write::GatewayWithdrawalReport>,
 {
-    verify_compose_volume_reuse(repo_root, policy)?;
+    hand_over_conflicting_environments_with_volume_policy(
+        repo_root,
+        policy,
+        VolumeReusePolicy::AllowExisting,
+        deregister_gateway_routes,
+    )
+    .map(|outcome| outcome.notes)
+}
+
+pub(super) fn hand_over_conflicting_environments_with_volume_policy<G>(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+    reuse_policy: VolumeReusePolicy,
+    deregister_gateway_routes: impl Fn(
+        &EffectiveContainerPolicy,
+    ) -> Result<G, effigy_runtime::EffigyRuntimeError>,
+) -> Result<HandoverOutcome, RunnerError>
+where
+    G: Into<effigy_runtime::write::GatewayWithdrawalReport>,
+{
+    verify_compose_volume_reuse_with_policy(repo_root, policy, reuse_policy)?;
     // Foreign route claims and loopback exhaustion refuse here, before any
     // effect, exactly as the later registration would.
     let listener_conflicts = preflight_route_claims(repo_root, policy)?;
@@ -188,7 +216,8 @@ where
     // The borrowing environment's volumes must exist before Compose resolves
     // its `external` entries; creation is idempotent and never touches an
     // existing volume's data.
-    ensure_borrowed_data_volumes(repo_root, policy)?;
+    let borrowed_volume_dispositions =
+        ensure_borrowed_data_volumes_with_dispositions(repo_root, policy)?;
 
     let mut notes = Vec::new();
     for target in targets.values() {
@@ -202,7 +231,10 @@ where
     if narrow_stop_fallback {
         notes.extend(stop_peer_data_services(repo_root, policy)?);
     }
-    Ok(notes)
+    Ok(HandoverOutcome {
+        notes,
+        borrowed_volume_dispositions,
+    })
 }
 
 /// Gateway domains both environments claim, excluding domains backed by the

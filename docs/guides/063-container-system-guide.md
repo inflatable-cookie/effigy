@@ -154,8 +154,8 @@ instead; do not run `mkcert -install` for that fixture.
 Common commands:
 
 ```sh
-effigy container up
-effigy container <NAME> up
+effigy container up [--require-fresh-volumes]
+effigy container <NAME> up [--require-fresh-volumes]
 effigy container down [--no-vm-cache-drop] [--expect-lease-id <ID> [--expect-lease-revision <N>]]
 effigy container <NAME> down [--no-vm-cache-drop] [--expect-lease-id <ID> [--expect-lease-revision <N>]]
 effigy container status --global
@@ -1385,16 +1385,36 @@ when its exit policy stops the environment and when an interrupted or failed
 bring-up performs teardown.
 
 For automation, `up --detach --json` includes the selected backend,
-environment record and Barge lease evidence. Check `barge_lease.status` and,
-for a lease, its `lease_id`, `revision`, `owner`, `fresh`, `borrowed` and
-`held` fields alongside `environment.record.retention` and
-`environment.record.holders`. Note that default `effigy container down`
-preserves persistent named volumes (`volume_disposition: "preserved"`), and
-`barge_lease.fresh` reflects lease state (a newly acquired Barge reservation),
-not empty database or persistent volume storage; use `effigy container reset`
-or `effigy container retire` when you need disposable storage wiped. A later
-`status --json` reports the lease it can currently read from Barge, including
-its `revision` and `owner`.
+environment record, persistent named volume dispositions and Barge lease
+evidence. Check `barge_lease.status` and, for a lease, its `lease_id`,
+`revision`, `owner`, `fresh`, `borrowed` and `held` fields alongside
+`environment.record.retention` and `environment.record.holders`. Check
+`volumes` for each declared persistent named volume (`name`, `service`,
+`ownership`: `checkout`, `borrowed`, `external` or `host_shared`, and
+`disposition`: `created`, `reused` or `unknown`). Only a volume found absent under the volume gate whose Effigy-labelled create
+is confirmed by re-inspecting its per-invocation `com.effigy.create-nonce`
+label is `created` (including borrowed volumes created by handover's gated
+ensure); host-shared volumes and any volume whose exclusive creation cannot be
+established report `unknown`, never `created`, and when `up` keeps a running
+stack held by other runs it reports `reused`. `created`
+describes the volume itself, not what the service later writes into it.
+Non-persistent cache volumes are omitted. Pass `--require-fresh-volumes` to
+`container up` or `container <NAME> up` to refuse before running Compose if
+the environment is already running, declares a `borrowed`, `external` or
+`host_shared` persistent volume, declares a persistent volume with a
+non-ordinary Compose definition whose exclusive creation cannot be proved, or
+has any persistent volume that already exists, cannot be read, or races with
+another client between listing and `volume create`. It never deletes volumes. If a later persistent volume races or fails
+verification in a multi-volume fresh start, the refusal names both the
+offending volume and any volumes already created and kept. Freshness checks
+ignore non-persistent cache volumes (even if already listed with a failing
+inspection), and any reservation this command took is returned. Note
+that default `effigy container down` preserves persistent named volumes
+(`volume_disposition: "preserved"`), and `barge_lease.fresh` reflects lease
+state (a newly acquired Barge reservation), not empty database or persistent
+volume storage; use `effigy container reset` or `effigy container retire` when
+you need disposable storage wiped. A later `status --json` reports the lease
+it can currently read from Barge, including its `revision` and `owner`.
 `down --json` accepts `--expect-lease-id <ID>` and optional
 `--expect-lease-revision <N>` to fence teardown against a lease replacement
 between `up` and `down`, refusing before stopping containers if the observed
@@ -1646,9 +1666,15 @@ These use shared task activation instead of session ownership:
   `EFFIGY_HOST_CONTAINER_LEASE_TIMEOUT_SECS` only when the new variable is
   unset. `EFFIGY_DISABLE_HOST_CONTAINER_LEASE_REAPER=1` skips launching the
   detached reaper for a positive timeout.
-- An explicit `effigy container up` that leaves the stack running makes it
-  persistent. Tasks borrow it and every form of `effigy container down` ends
-  that ownership, including `--global` and the cwd-scoped form.
+- An explicit `effigy container up` outside a managed run that leaves the
+  stack running makes it persistent. Tasks borrow it and every form of
+  `effigy container down` ends that ownership, including `--global` and the
+  cwd-scoped form. An `effigy container up` run inside a managed run follows
+  that run's retention: a stack it starts is held unless
+  `EFFIGY_DISABLE_HOST_CONTAINER_LEASE=1` is set, and a stack that is already
+  persistent stays so (`run_container` in
+  `src/runner/container_command/mod.rs`). Check
+  `environment.record.retention` when it matters.
 - Run `effigy container up --detach` to keep the stack running indefinitely
   or `effigy container down` to stop it now. Set
   `EFFIGY_DISABLE_HOST_CONTAINER_LEASE=1` to make task-started stacks persistent.

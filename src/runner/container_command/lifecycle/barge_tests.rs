@@ -350,6 +350,7 @@ fn detached_json_attests_to_fresh_persistent_and_borrowed_lease_custody() {
         up["environment"]["record"]["holders"],
         serde_json::json!([])
     );
+    assert_eq!(up["volumes"], serde_json::json!([]));
 
     let status = json_report(fixture.cli(&["container", "status", "--json"]).unwrap());
     validate_payload(&status, STATUS_SCHEMA);
@@ -1181,5 +1182,546 @@ fn release_managed_environment_propagates_no_vm_cache_drop() {
             "no_vm_cache_drop={no_vm_cache_drop}: {calls}"
         );
         drop(env);
+    }
+}
+
+const FAKE_DOCKER_WITH_VOLUMES: &str = r#"#!/bin/sh
+state="@STATE@"
+barge="@BARGE@"
+printf '%s\n' "$*" >> "$state/args.log"
+subcmd=""
+for arg in "$@"; do
+  case "$arg" in
+    volume|up|down|ps|inspect|logs) subcmd="$arg"; break ;;
+  esac
+done
+case "$subcmd" in
+  "") case "$*" in *version*) printf 'Docker Compose version v2.30.0\n' ;; esac ;;
+  volume)
+    case "$*" in
+      *"volume ls --quiet"*)
+        count=0
+        if [ -f "$state/volume-ls-count" ]; then
+          count=$(cat "$state/volume-ls-count")
+        fi
+        count=$((count + 1))
+        printf '%s\n' "$count" > "$state/volume-ls-count"
+        if [ -f "$state/record-leases-on-ls-$count" ]; then
+          : > "$state/leases-at-admission"
+          if [ -d "$barge/container-leases" ]; then
+            for lf in "$barge/container-leases"/*.json; do
+              [ -f "$lf" ] && printf '%s\n' "${lf##*/}" >> "$state/leases-at-admission"
+            done
+          fi
+        fi
+        if [ -f "$state/fail-volume-ls" ] || [ -f "$state/fail-volume-ls-$count" ]; then
+          echo 'volume store unavailable' >&2
+          exit 1
+        fi
+        mkdir -p "$state/volumes"
+        if [ -f "$state/create-db-on-ls-$count" ]; then
+          printf 'com.docker.compose.project=barge-fixture\n' > "$state/volumes/db-data"
+        fi
+        for p in "$state/volumes"/*; do
+          [ -f "$p" ] && printf '%s\n' "${p##*/}"
+        done
+        ;;
+      *"volume create"*)
+        mkdir -p "$state/volumes"
+        name=''
+        for arg do name="$arg"; done
+        if [ ! -f "$state/volumes/$name" ]; then
+          : > "$state/volumes/$name.tmp"
+          expect_label=0
+          for arg do
+            if [ "$expect_label" -eq 1 ]; then
+              printf '%s\n' "$arg" >> "$state/volumes/$name.tmp"
+              expect_label=0
+            elif [ "$arg" = "--label" ]; then
+              expect_label=1
+            fi
+          done
+          mv "$state/volumes/$name.tmp" "$state/volumes/$name"
+        fi
+        printf '%s\n' "$*" > "$state/volume-create-$name"
+        ;;
+      *"volume inspect"*)
+        if [ -f "$state/fail-volume-inspect" ]; then echo 'volume inspect failed' >&2; exit 1; fi
+        printf '['
+        sep=''
+        ready=0
+        for arg do
+          if [ "$ready" -eq 0 ]; then
+            [ "$arg" = inspect ] && ready=1
+            continue
+          fi
+          case "$arg" in
+            --format) ;;
+            *)
+              labels=''
+              lsep=''
+              if [ -f "$state/volumes/$arg" ]; then
+                while IFS= read -r line; do
+                  [ -z "$line" ] && continue
+                  k="${line%%=*}"
+                  v="${line#*=}"
+                  labels="${labels}${lsep}\"${k}\":\"${v}\""
+                  lsep=','
+                done < "$state/volumes/$arg"
+              fi
+              printf '%s{"Name":"%s","Labels":{%s}}' "$sep" "$arg" "$labels"
+              sep=','
+              ;;
+          esac
+        done
+        printf ']\n'
+        ;;
+    esac
+    ;;
+  up)
+    : > "$state/up-compose"
+    if [ -f "$state/fail-up" ]; then echo 'no such image' >&2; exit 1; fi
+    : > "$state/running"
+    ;;
+  ps)
+    if [ -f "$state/running" ]; then
+      printf 'barge-fixture-app-1\tUp 1 second\t\tbarge-fixture\t@REPO@\tapp\tFalse\n'
+    fi
+    ;;
+  inspect)
+    id=$(printf '%064d' 0 | tr 0 a)
+    printf '[{"Id":"%s","Name":"/barge-fixture-app-1","State":{"Status":"running","Running":true,"ExitCode":0},"Config":{"Labels":{"com.docker.compose.project":"barge-fixture","com.docker.compose.service":"app","com.docker.compose.oneoff":"False","com.docker.compose.project.working_dir":"@REPO@","com.effigy.checkout":"@REPO@"}},"Mounts":[{"Type":"bind","Source":"@REPO@","Destination":"/workspace","RW":true}],"NetworkSettings":{"Ports":{}}}]\n' "$id"
+    ;;
+  down)
+    rm -f "$state/running"
+    ;;
+esac
+exit 0
+"#;
+
+fn install_volume_fixture(fixture: &LeaseFixture, services: &[(&str, &str)]) {
+    let catalog_root = fixture.repo.join("infra/dev/catalog");
+    let _ = fs::remove_dir_all(&catalog_root);
+    let mut service_lines = String::new();
+    for (name, fragment) in services {
+        let id = format!("fixture-{name}");
+        let dir = catalog_root.join(&id);
+        fs::create_dir_all(&dir).expect("catalog dir");
+        fs::write(
+            dir.join("service.toml"),
+            format!("[service]\nname = \"{id}\"\n"),
+        )
+        .expect("service.toml");
+        fs::write(dir.join("compose.fragment.yml"), fragment).expect("compose fragment");
+        service_lines.push_str(&format!("{name} = {{ catalog = \"{id}\" }}\n"));
+    }
+    fs::write(
+        fixture.repo.join("effigy.toml"),
+        format!(
+            "[containers]\ndefault = \"dev\"\n\n[containers.dev]\nprimary_service = \"app\"\nproject_name = \"barge-fixture\"\nworking_dir = \"/workspace\"\n\n[containers.dev.host]\nmounts = [\"./:/workspace\"]\n\n[containers.dev.services]\n{service_lines}"
+        ),
+    )
+    .expect("manifest");
+    write_executable(
+        &fixture.bin.join("docker"),
+        &FAKE_DOCKER_WITH_VOLUMES
+            .replace("@STATE@", &fixture.state.display().to_string())
+            .replace("@BARGE@", &fixture.barge.display().to_string())
+            .replace("@REPO@", &fixture.repo.display().to_string()),
+    );
+}
+
+#[test]
+fn detached_up_reports_created_then_reused_after_down_and_mixed() {
+    let fixture = LeaseFixture::managed("");
+    install_volume_fixture(
+        &fixture,
+        &[
+            (
+                "app",
+                "services:\n  app:\n    image: example:one\n    volumes:\n      - app-node-modules:/workspace/node_modules\nvolumes:\n  app-node-modules: {}\n",
+            ),
+            (
+                "db",
+                "services:\n  db:\n    image: postgres:16\n    volumes:\n      - db-data:/var/lib/postgresql/data\nvolumes:\n  db-data: {}\n",
+            ),
+            (
+                "redis",
+                "services:\n  redis:\n    image: redis:7\n    volumes:\n      - redis-data:/data\nvolumes:\n  redis-data: {}\n",
+            ),
+        ],
+    );
+
+    let first = json_report(
+        fixture
+            .cli(&["container", "dev", "up", "--detach", "--json"])
+            .expect("first up"),
+    );
+    validate_payload(&first, UP_SCHEMA);
+    assert_eq!(
+        first["volumes"],
+        serde_json::json!([
+            {"name": "db-data", "service": "db", "ownership": "checkout", "disposition": "created"},
+            {"name": "redis-data", "service": "redis", "ownership": "checkout", "disposition": "created"},
+        ])
+    );
+
+    fixture.down();
+    let second = json_report(
+        fixture
+            .cli(&["container", "dev", "up", "--detach", "--json"])
+            .expect("second up after down"),
+    );
+    validate_payload(&second, UP_SCHEMA);
+    assert_eq!(
+        second["volumes"],
+        serde_json::json!([
+            {"name": "db-data", "service": "db", "ownership": "checkout", "disposition": "reused"},
+            {"name": "redis-data", "service": "redis", "ownership": "checkout", "disposition": "reused"},
+        ])
+    );
+
+    fixture.down();
+    fs::remove_file(fixture.state.join("volumes/redis-data")).unwrap();
+    let mixed = json_report(
+        fixture
+            .cli(&["container", "dev", "up", "--detach", "--json"])
+            .expect("mixed up"),
+    );
+    validate_payload(&mixed, UP_SCHEMA);
+    assert_eq!(
+        mixed["volumes"],
+        serde_json::json!([
+            {"name": "db-data", "service": "db", "ownership": "checkout", "disposition": "reused"},
+            {"name": "redis-data", "service": "redis", "ownership": "checkout", "disposition": "created"},
+        ])
+    );
+    fixture.down();
+}
+
+#[test]
+fn require_fresh_volumes_refuses_existing_unreadable_running_and_borrowed_returning_lease() {
+    let fixture = LeaseFixture::managed("");
+    install_volume_fixture(
+        &fixture,
+        &[
+            (
+                "app",
+                "services:\n  app:\n    image: example:one\n    volumes:\n      - app-node-modules:/workspace/node_modules\nvolumes:\n  app-node-modules: {}\n",
+            ),
+            (
+                "db",
+                "services:\n  db:\n    image: postgres:16\n    volumes:\n      - db-data:/var/lib/postgresql/data\nvolumes:\n  db-data: {}\n",
+            ),
+        ],
+    );
+
+    // Pre-existing cache volume must neither appear nor cause a refusal.
+    fs::create_dir_all(fixture.state.join("volumes")).unwrap();
+    fs::write(
+        fixture.state.join("volumes/app-node-modules"),
+        "com.docker.compose.project=barge-fixture\n",
+    )
+    .unwrap();
+
+    // Absent persistent volume starts normally.
+    let fresh = json_report(
+        fixture
+            .cli(&[
+                "container",
+                "dev",
+                "up",
+                "--detach",
+                "--require-fresh-volumes",
+                "--json",
+            ])
+            .expect("fresh up succeeds"),
+    );
+    validate_payload(&fresh, UP_SCHEMA);
+    assert_eq!(
+        fresh["volumes"],
+        serde_json::json!([
+            {"name": "db-data", "service": "db", "ownership": "checkout", "disposition": "created"},
+        ])
+    );
+
+    // Already running environment refuses before Compose and keeps running.
+    let running_err = fixture
+        .cli(&[
+            "container",
+            "dev",
+            "up",
+            "--detach",
+            "--require-fresh-volumes",
+            "--json",
+        ])
+        .expect_err("already running must refuse");
+    let running_msg = refusal_cause(&running_err);
+    assert!(running_msg.contains("already running"), "{running_msg}");
+
+    // Down keeps db-data; next --require-fresh-volumes refuses naming db-data,
+    // runs no volume create, runs no Compose, and returns the reservation.
+    fixture.down();
+    assert_eq!(fixture.leases(), Vec::new());
+    let _ = fs::remove_file(fixture.state.join("up-compose"));
+    let _ = fs::remove_file(fixture.state.join("args.log"));
+    let existing_err = fixture
+        .cli(&[
+            "container",
+            "dev",
+            "up",
+            "--detach",
+            "--require-fresh-volumes",
+            "--json",
+        ])
+        .expect_err("existing volume must refuse");
+    let existing_msg = refusal_cause(&existing_err);
+    assert!(existing_msg.contains("db-data"), "{existing_msg}");
+    assert!(!fixture.state.join("up-compose").exists());
+    assert!(!fs::read_to_string(fixture.state.join("args.log"))
+        .unwrap_or_default()
+        .contains("volume create"));
+    assert_eq!(fixture.leases(), Vec::new(), "reservation must be returned");
+
+    // Unreadable listing refuses naming db-data, runs no volume create, runs no
+    // Compose, and returns the reservation.
+    fs::remove_file(fixture.state.join("volumes/db-data")).unwrap();
+    fs::write(fixture.state.join("fail-volume-ls"), "").unwrap();
+    let _ = fs::remove_file(fixture.state.join("args.log"));
+    let ls_err = fixture
+        .cli(&[
+            "container",
+            "dev",
+            "up",
+            "--detach",
+            "--require-fresh-volumes",
+            "--json",
+        ])
+        .expect_err("unreadable listing must refuse");
+    let ls_msg = refusal_cause(&ls_err);
+    assert!(ls_msg.contains("db-data"), "{ls_msg}");
+    assert!(!fixture.state.join("up-compose").exists());
+    assert!(!fs::read_to_string(fixture.state.join("args.log"))
+        .unwrap_or_default()
+        .contains("volume create"));
+    assert_eq!(fixture.leases(), Vec::new(), "reservation must be returned");
+}
+
+fn refusal_cause(err: &RunnerError) -> String {
+    err.json_error_value()
+        .and_then(|v| v["cause"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| err.to_string())
+}
+
+#[test]
+fn require_fresh_volumes_refuses_borrowed_persistent_volume_returning_lease() {
+    let fixture = LeaseFixture::managed("");
+    write_executable(
+        &fixture.bin.join("docker"),
+        &FAKE_DOCKER_WITH_VOLUMES
+            .replace("@STATE@", &fixture.state.display().to_string())
+            .replace("@BARGE@", &fixture.barge.display().to_string())
+            .replace("@REPO@", &fixture.repo.display().to_string()),
+    );
+    fs::write(
+        fixture.repo.join("effigy.toml"),
+        r#"[containers]
+default = "peer"
+
+[containers.owner]
+primary_service = "db"
+project_name = "barge-owner"
+working_dir = "/workspace"
+
+[containers.owner.services]
+db = { catalog = "postgres" }
+
+[containers.peer]
+primary_service = "db"
+project_name = "barge-fixture"
+working_dir = "/workspace"
+data_from = "owner"
+
+[containers.peer.services]
+db = { catalog = "postgres" }
+"#,
+    )
+    .expect("manifest with borrowed data_from");
+    let err = fixture
+        .cli(&[
+            "container",
+            "peer",
+            "up",
+            "--detach",
+            "--require-fresh-volumes",
+            "--json",
+        ])
+        .expect_err("borrowed persistent volume must refuse");
+    let msg = refusal_cause(&err);
+    assert!(
+        msg.contains("-db-data") && msg.contains("borrowed"),
+        "{msg}"
+    );
+    assert!(!fixture.state.join("up-compose").exists());
+    assert_eq!(fixture.leases(), Vec::new(), "reservation must be returned");
+}
+
+#[test]
+fn borrowing_environment_first_up_reports_borrowed_created_then_reused() {
+    let fixture = LeaseFixture::managed("");
+    let app_dir = fixture.repo.join("infra/dev/catalog/fixture-app");
+    fs::create_dir_all(&app_dir).expect("catalog dir");
+    fs::write(
+        app_dir.join("service.toml"),
+        "[service]\nname = \"fixture-app\"\n",
+    )
+    .expect("service.toml");
+    fs::write(
+        app_dir.join("compose.fragment.yml"),
+        "services:\n  app:\n    image: example:one\n",
+    )
+    .expect("compose fragment");
+    let db_dir = fixture.repo.join("infra/dev/catalog/fixture-db");
+    fs::create_dir_all(&db_dir).expect("db catalog dir");
+    fs::write(
+        db_dir.join("service.toml"),
+        "[service]\nname = \"fixture-db\"\n\n[capabilities]\nshared_service = true\n\n[volumes.data]\nmount = \"/var/lib/postgresql/data\"\nnamed = true\npersist = true\ndescription = \"Database storage\"\n",
+    )
+    .expect("db service.toml");
+    fs::write(
+        db_dir.join("compose.fragment.yml"),
+        "services:\n  {{ service_name }}:\n    image: postgres:16\n    volumes:\n      - {{ project_name }}-{{ service_name }}-data:/var/lib/postgresql/data\n",
+    )
+    .expect("db compose fragment");
+    write_executable(
+        &fixture.bin.join("docker"),
+        &FAKE_DOCKER_WITH_VOLUMES
+            .replace("@STATE@", &fixture.state.display().to_string())
+            .replace("@BARGE@", &fixture.barge.display().to_string())
+            .replace("@REPO@", &fixture.repo.display().to_string()),
+    );
+    fs::write(
+        fixture.repo.join("effigy.toml"),
+        r#"[containers]
+default = "peer"
+
+[containers.owner]
+primary_service = "app"
+project_name = "barge-owner"
+working_dir = "/workspace"
+
+[containers.owner.host]
+mounts = ["./:/workspace"]
+
+[containers.owner.services]
+app = { catalog = "fixture-app" }
+db = { catalog = "fixture-db" }
+
+[containers.peer]
+primary_service = "app"
+project_name = "barge-fixture"
+working_dir = "/workspace"
+data_from = "owner"
+
+[containers.peer.host]
+mounts = ["./:/workspace"]
+
+[containers.peer.services]
+app = { catalog = "fixture-app" }
+db = { catalog = "fixture-db" }
+"#,
+    )
+    .expect("manifest with borrowed data_from");
+
+    // First up: handover creates the initially absent borrowed volume with a
+    // verified nonce label; the report must carry `borrowed` + `created`.
+    let first = json_report(
+        fixture
+            .cli(&["container", "peer", "up", "--detach", "--json"])
+            .expect("first peer up"),
+    );
+    validate_payload(&first, UP_SCHEMA);
+    let volumes = first["volumes"].as_array().expect("volumes array");
+    assert_eq!(volumes.len(), 1, "{volumes:?}");
+    assert_eq!(volumes[0]["service"], "db");
+    assert_eq!(volumes[0]["ownership"], "borrowed");
+    assert_eq!(volumes[0]["disposition"], "created");
+    let borrowed_name = volumes[0]["name"].as_str().unwrap().to_owned();
+
+    // Down keeps volumes; second up must report `borrowed` + `reused`.
+    fixture.down();
+    let second = json_report(
+        fixture
+            .cli(&["container", "peer", "up", "--detach", "--json"])
+            .expect("second peer up"),
+    );
+    validate_payload(&second, UP_SCHEMA);
+    assert_eq!(
+        second["volumes"],
+        serde_json::json!([
+            {
+                "name": borrowed_name,
+                "service": "db",
+                "ownership": "borrowed",
+                "disposition": "reused",
+            }
+        ])
+    );
+    fixture.down();
+}
+
+#[test]
+fn require_fresh_volumes_refusal_at_gated_admission_returns_acquired_lease() {
+    for mode in ["existing", "unreadable"] {
+        let fixture = LeaseFixture::managed("");
+        install_volume_fixture(
+            &fixture,
+            &[(
+                "app",
+                "services:\n  app:\n    image: example:one\n    volumes:\n      - db-data:/var/lib/postgresql/data\nvolumes:\n  db-data: {}\n",
+            )],
+        );
+        // Call #1 to `volume ls --quiet` runs during pre-handover and passes.
+        // Call #2 runs inside gated admission AFTER `reserve_up_lease`.
+        fs::write(fixture.state.join("record-leases-on-ls-2"), "").unwrap();
+        if mode == "existing" {
+            fs::write(fixture.state.join("create-db-on-ls-2"), "").unwrap();
+        } else {
+            fs::write(fixture.state.join("fail-volume-ls-2"), "").unwrap();
+        }
+
+        let err = fixture
+            .cli(&[
+                "container",
+                "dev",
+                "up",
+                "--detach",
+                "--require-fresh-volumes",
+                "--json",
+            ])
+            .expect_err("gated admission must refuse");
+        let msg = refusal_cause(&err);
+        assert!(msg.contains("db-data"), "{mode}: {msg}");
+        let acquired = fs::read_to_string(fixture.state.join("leases-at-admission"))
+            .expect("gated admission must have run after lease acquisition");
+        assert!(
+            !acquired.trim().is_empty(),
+            "{mode}: expected an acquired Barge lease at gated admission"
+        );
+        assert_eq!(
+            fixture.leases(),
+            Vec::new(),
+            "{mode}: acquired lease must be returned on refusal"
+        );
+        assert!(
+            !fixture.state.join("up-compose").exists(),
+            "{mode}: Compose must not run"
+        );
+        assert!(
+            !fs::read_to_string(fixture.state.join("args.log"))
+                .unwrap_or_default()
+                .contains("volume create"),
+            "{mode}: no volume may be created"
+        );
     }
 }

@@ -31,8 +31,8 @@ const CONTAINER_HELP: StandardTopicHelpSpec = StandardTopicHelpSpec {
     usage: text_lines![
         "effigy container render [<NAME>] [--repo <PATH>] [--json]",
         "effigy container migrate [<NAME>] [--repo <PATH>] [--json]",
-        "effigy container up [--repo <PATH>] [--system <NAME>] [--attach|--detach] [--no-vm-cache-drop] [--json]",
-        "effigy container <NAME> up [--repo <PATH>] [--attach|--detach] [--no-vm-cache-drop] [--json]",
+        "effigy container up [--repo <PATH>] [--system <NAME>] [--attach|--detach] [--no-vm-cache-drop] [--require-fresh-volumes] [--json]",
+        "effigy container <NAME> up [--repo <PATH>] [--attach|--detach] [--no-vm-cache-drop] [--require-fresh-volumes] [--json]",
         "effigy container down [--repo <PATH>] [--system <NAME>] [--no-vm-cache-drop] [--expect-lease-id <ID> [--expect-lease-revision <N>]] [--json]",
         "effigy container down --global [--no-vm-cache-drop] [--json]",
         "effigy container down --project <PROJECT> --profile <PROFILE> [--volumes] [--json]",
@@ -172,6 +172,7 @@ const CONTAINER_OPTIONS: &[(&str, &str)] = option_rows![
     "--follow" => "Keep streaming container logs instead of returning one bounded snapshot",
     "--keep-data" => "For `reset`, preserve generated-compose persistent named volumes and remove only ephemeral ones; for `retire`, keep the named data volumes and list the ones kept",
     "--no-vm-cache-drop" => "For attached `up` closeout, `down`, and `reset`, skip the post-teardown Colima guest `drop_caches` call so shared VM page caches stay warm",
+    "--require-fresh-volumes" => "For `up`, refuse to start before creating any volume or running Compose if the environment is already running, any persistent named volume is not absent or cannot be read, or any persistent named volume is borrowed, external, or host-shared",
     "--expect-lease-id <ID>" => "For `down`, refuse teardown unless the stack's Barge lease matches this ID and belongs to this checkout, and carry the fence into lease return",
     "--expect-lease-revision <N>" => "For `down`, also require the Barge lease revision to equal `N` before teardown and on lease return (requires `--expect-lease-id`)",
     "--db-dump <FILE>|<TARGET>|<TARGET>=<FILE>" => "Compatibility alias for positional `data dump` specs. A bare target writes `./<target>.sql`. Explicit `oci://` destinations stage a local dump and report artifact metadata.",
