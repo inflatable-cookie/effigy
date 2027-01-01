@@ -2979,11 +2979,8 @@ while True:
         )
         .expect("a listener still starting at the budget is reported, not hung on");
         let elapsed = started.elapsed();
-        // A hang guard, not the budget under test: the child sleeps 120s, and
-        // the wait must not be its build. It stretches with measured load so a
-        // busy host's slow settle is not mistaken for waiting on the child.
         assert!(
-            elapsed < effigy_test_support::load_scaled_guard(Duration::from_secs(20)),
+            elapsed < Duration::from_secs(20),
             "the command's wait is the activation budget, not the child's build: {elapsed:?}"
         );
         assert_eq!(report.failures.len(), 1, "{report:?}");
