@@ -134,7 +134,8 @@ mode-`0600` credential encrypted with that key. The credential supports direct
 `change-passphrase`, plus secret-backed tasks, containers, and Rhai scripts.
 `change-passphrase` updates it to the new passphrase. `secrets init` still asks
 for a new passphrase. The unlock lasts until `effigy secrets lock` removes both
-local unlock files. This also makes the next `dev` run prompt again.
+local unlock files. Once locked, the vault stays locked until an explicit
+`effigy secrets unlock`.
 
 The local files live beside the vault and are shared with linked worktrees that
 use the primary checkout's vault. Anyone who can read both files can use the
@@ -160,11 +161,16 @@ secrets` prompts and Rhai secret access each refuse or deliver nothing and name
 is one nobody can see. A value read for `effigy secrets set` is that command's
 own input: it never becomes the session's vault passphrase.
 
-Existing vaults prompt once on their next `effigy dev` run, then add the
-local-dev payload and key in place. Delete the adjacent
-`local.vault.local-dev-key` file to revoke unattended dev unlock; the next dev
-run requires the passphrase and creates a new key. Use `effigy secrets lock`
-when the broader command unlock is active.
+Existing vaults that predate the local-dev payload prompt once on their next
+`effigy dev` run, then add the local-dev payload and key in place. Once a vault
+carries a local-dev payload, removing the adjacent `local.vault.local-dev-key`
+file — via `effigy secrets lock` or by deleting it by hand — locks the vault
+until an explicit `effigy secrets unlock`. While it is locked, `effigy dev`
+asks for the passphrase once per session (or reads `EFFIGY_SECRET_PASSPHRASE`),
+uses it for its tasks, containers, and host processes, and writes no key or
+credential file; vault writes (`set`, `unset`, `import`, `change-passphrase`,
+and `[secrets.vault].generate` hooks) also keep it locked. With no terminal and
+no `EFFIGY_SECRET_PASSPHRASE`, commands refuse before starting anything.
 
 This is a command boundary, not isolation from code allowed to run as the app.
 An agent that can change or inspect the running application may also influence
@@ -199,7 +205,7 @@ effigy secrets get render_api_key --json
 
 Prints one declared stored secret after unlocking the vault with the
 passphrase this invocation holds, the sealed `secrets unlock` credential, or
-the local-dev key a `dev` session created. This intentionally reveals the
+the local-dev key when the vault is not locked. This intentionally reveals the
 value; use it only for explicit operator handoff or debugging.
 
 ### Remove a value
@@ -247,7 +253,9 @@ Reads the vault with the local-dev key when it exists and reports
 the vault passphrase when run interactively, then checks vault health, missing
 required values, and declaration consistency. Non-interactive runs never
 prompt: with no local-dev key and no passphrase available the vault is reported
-as `locked`. Doctor never prints a value.
+as `locked`, and when the envelope carries a local-dev payload without its key
+file, doctor warns that the vault stays locked until `effigy secrets unlock`.
+Doctor never prints a value.
 
 The text report names the stored key names, the required keys the vault is
 missing, the stored keys `[secrets.keys]` does not declare, and the factor that

@@ -839,3 +839,67 @@ targets = ["rhai"]
         "the seam is not a globally permissive passphrase"
     );
 }
+
+#[test]
+fn rhai_set_preserves_a_locked_vault_without_creating_a_key() {
+    let root = temp_root("rhai-secret-locked-write");
+    fs::write(
+        root.join("effigy.toml"),
+        r#"
+[secrets]
+backend = "effigy-vault"
+
+[secrets.vault]
+path = ".effigy/secrets/local.vault"
+
+[secrets.keys.api_token]
+required = false
+targets = ["rhai"]
+"#,
+    )
+    .expect("write manifest");
+    let vault_path = root.join(".effigy/secrets/local.vault");
+    let key = effigy_secrets::LocalDevUnlockKey::generate().expect("generate key");
+    let envelope = effigy_secrets::VaultPlaintextPayload::empty()
+        .encrypt_with_passphrase_and_local_dev_key("vault-passphrase", &key)
+        .expect("encrypt locked vault");
+    fs::create_dir_all(vault_path.parent().expect("vault parent")).expect("mkdir vault parent");
+    fs::write(
+        &vault_path,
+        envelope.to_json_pretty().expect("serialize locked vault"),
+    )
+    .expect("write locked vault");
+    let key_path = effigy_secrets::local_dev_unlock_key_path(&vault_path);
+    assert!(!key_path.exists());
+
+    let _scopes =
+        ScopedTestEnv::unset_many(&[TEST_SECRET_PASSPHRASE_ENV, INTERNAL_SECRET_PASSPHRASE_ENV]);
+    let _passphrase = install_test_rhai_secret_passphrase("vault-passphrase");
+    execute_rhai_script(
+        &script_context(&root),
+        r#"secrets::set("api_token", "generated_locked");"#,
+        &[],
+        &callbacks(),
+    )
+    .expect("rhai set succeeds with passphrase");
+
+    assert!(!key_path.exists(), "rhai set must not recreate the key");
+    let updated = effigy_secrets::storage::read_envelope(&vault_path).expect("read updated vault");
+    assert!(
+        updated.has_local_dev_payload(),
+        "rhai set must preserve the locked local-dev payload"
+    );
+    assert!(
+        updated.decrypt_with_local_dev_key(&key).is_err(),
+        "old revoked key must not decrypt the updated generation"
+    );
+    assert_eq!(
+        updated
+            .decrypt_with_passphrase("vault-passphrase")
+            .expect("decrypt with passphrase")
+            .records["api_token"]
+            .value
+            .expose(),
+        "generated_locked"
+    );
+}

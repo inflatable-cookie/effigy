@@ -177,7 +177,7 @@ pub(crate) fn resolve_rhai_secret_store(
             )));
         }
 
-        let (payload, passphrase) = if local_dev_secret_access_active() {
+        let (payload, passphrase) = if should_use_rhai_local_dev_key(&vault_path)? {
             (read_rhai_local_dev_vault_payload(&vault_path)?, None)
         } else {
             let passphrase = read_rhai_secret_passphrase(&vault_path, false)?
@@ -453,6 +453,21 @@ fn local_dev_secret_access_active() -> bool {
     session_access_local_dev()
 }
 
+fn should_use_rhai_local_dev_key(vault_path: &Path) -> Result<bool, RhaiHostError> {
+    if !local_dev_secret_access_active() {
+        return Ok(false);
+    }
+    let key_path = local_dev_unlock_key_path(vault_path);
+    match std::fs::symlink_metadata(&key_path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(RhaiHostError::new(format!(
+            "failed to inspect local-dev unlock key {}: {error}",
+            key_path.display()
+        ))),
+    }
+}
+
 fn read_rhai_local_dev_vault_payload(
     vault_path: &Path,
 ) -> Result<VaultPlaintextPayload, RhaiHostError> {
@@ -598,7 +613,7 @@ fn active_rhai_load_vault_if_needed(
         return Ok(());
     }
 
-    let (payload, passphrase) = if local_dev_secret_access_active() {
+    let (payload, passphrase) = if should_use_rhai_local_dev_key(&vault_path)? {
         (read_rhai_local_dev_vault_payload(&vault_path)?, None)
     } else {
         let Some(passphrase) = read_rhai_secret_passphrase(&vault_path, !require_unlock)? else {
@@ -712,11 +727,20 @@ fn active_rhai_set_secret_records(
     };
     let write = effigy_secrets::storage::VaultWrite::acquire(&vault_path)
         .map_err(|error| crate::rhai_runtime_error(error.to_string()))?;
-    let mut payload = if vault_path.exists() {
-        read_rhai_secret_vault_payload(&vault_path, passphrase.expose())
-            .map_err(|error| crate::rhai_runtime_error(error.to_string()))?
-    } else {
-        VaultPlaintextPayload::empty()
+    let existing_envelope = match write.read() {
+        Ok(envelope) => Some(envelope),
+        Err(effigy_secrets::storage::VaultStorageError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            None
+        }
+        Err(error) => return Err(crate::rhai_runtime_error(error.to_string())),
+    };
+    let mut payload = match &existing_envelope {
+        Some(envelope) => envelope
+            .decrypt_with_passphrase(passphrase.expose())
+            .map_err(|error| crate::rhai_runtime_error(error.to_string()))?,
+        None => VaultPlaintextPayload::empty(),
     };
     for (name, value) in &records {
         payload
@@ -724,23 +748,44 @@ fn active_rhai_set_secret_records(
             .insert(name.clone(), VaultSecretRecord::new(value.clone()));
     }
     let local_dev_key_path = local_dev_unlock_key_path(&vault_path);
-    let envelope = match std::fs::read(&local_dev_key_path) {
-        Ok(bytes) => {
-            let key = LocalDevUnlockKey::from_bytes(bytes)
-                .map_err(|error| crate::rhai_runtime_error(error.to_string()))?;
-            payload
-                .encrypt_with_passphrase_and_local_dev_key(passphrase.expose(), &key)
-                .map_err(|error| crate::rhai_runtime_error(error.to_string()))?
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => payload
-            .encrypt_with_passphrase(passphrase.expose())
+    let key = match std::fs::symlink_metadata(&local_dev_key_path) {
+        Ok(_) => Some(
+            LocalDevUnlockKey::from_bytes(std::fs::read(&local_dev_key_path).map_err(|error| {
+                crate::rhai_runtime_error(format!(
+                    "failed to read local-dev unlock key {}: {error}",
+                    local_dev_key_path.display()
+                ))
+            })?)
             .map_err(|error| crate::rhai_runtime_error(error.to_string()))?,
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(crate::rhai_runtime_error(format!(
-                "failed to read local-dev unlock key {}: {error}",
+                "failed to inspect local-dev unlock key {}: {error}",
                 local_dev_key_path.display()
             )));
         }
+    };
+    let envelope = match key {
+        Some(key) => payload
+            .encrypt_with_passphrase_and_local_dev_key(passphrase.expose(), &key)
+            .map_err(|error| crate::rhai_runtime_error(error.to_string()))?,
+        None if existing_envelope
+            .as_ref()
+            .is_some_and(effigy_secrets::VaultEnvelope::has_local_dev_payload) =>
+        {
+            // Keep a locked vault locked without creating a key file; an
+            // ephemeral key also prevents a revoked copy of the old key from
+            // opening the new generation.
+            let ephemeral = LocalDevUnlockKey::generate()
+                .map_err(|error| crate::rhai_runtime_error(error.to_string()))?;
+            payload
+                .encrypt_with_passphrase_and_local_dev_key(passphrase.expose(), &ephemeral)
+                .map_err(|error| crate::rhai_runtime_error(error.to_string()))?
+        }
+        None => payload
+            .encrypt_with_passphrase(passphrase.expose())
+            .map_err(|error| crate::rhai_runtime_error(error.to_string()))?,
     };
     write
         .commit(&envelope)

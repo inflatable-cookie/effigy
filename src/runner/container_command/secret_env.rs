@@ -252,44 +252,43 @@ pub(in crate::runner) fn resolve_container_secret_runtime(
     let local_dev_active = crate::runner::secret_session::local_dev_secret_access_active();
     let local_key_allowed = !effigy_context::external_task_source_isolation_active()
         && !super::barge_leases::is_ci_environment();
-    let local_payload = local_key_allowed
-        .then(|| crate::runner::secret_vault::read_effigy_vault_payload_for_local_dev(&vault_path));
-    let payload = if let Some(Ok(payload)) = local_payload.as_ref() {
+    let local_state = local_key_allowed
+        .then(|| crate::runner::secret_vault::read_effigy_vault_for_local_dev_state(&vault_path));
+    let payload = if let Some(Ok(crate::runner::secret_vault::LocalDevVaultRead::Unlocked(
+        payload,
+    ))) = local_state.as_ref()
+    {
         Some(payload.clone())
-    } else if local_dev_active && local_key_allowed {
-        match local_payload.expect("local key access was checked") {
-            Ok(payload) => Some(payload),
-            Err(local_dev_error) => {
-                let Some(passphrase) =
-                    crate::runner::secret_session::read_local_dev_upgrade_passphrase(
-                        optional_only,
-                        "Vault passphrase (one-time local-dev setup): ",
-                        "local-dev container secrets need one passphrase unlock to create the unattended dev key, and secret input requires an interactive TTY\nnext: run `effigy secrets unlock` or `effigy dev` at an interactive terminal, or set `EFFIGY_SECRET_PASSPHRASE` for the invocation",
-                    )?
-                else {
-                    return Ok(ResolvedContainerSecretRuntime::undelivered(
-                        delivery,
-                        &container_keys,
-                        &format!(
-                            "the local-dev key could not read the vault ({}), and this run has no terminal to ask for its passphrase",
-                            local_dev_error.human_error().what_failed()
-                        ),
-                        UNLOCK_FIX,
-                    ));
-                };
-                let write = crate::runner::secret_vault::begin_vault_write(&vault_path)?;
-                let payload = crate::runner::secret_vault::read_effigy_vault_payload(
-                    &vault_path,
-                    passphrase.expose(),
-                )?;
-                crate::runner::secret_vault::write_effigy_vault_payload(
-                    &write,
-                    &payload,
-                    passphrase.expose(),
-                )?;
-                Some(payload)
-            }
-        }
+    } else if local_dev_active
+        && matches!(
+            local_state.as_ref(),
+            Some(Ok(crate::runner::secret_vault::LocalDevVaultRead::Legacy))
+        )
+    {
+        let Some(passphrase) = crate::runner::secret_session::read_local_dev_upgrade_passphrase(
+            optional_only,
+            "Vault passphrase (one-time local-dev setup): ",
+            "local-dev container secrets need one passphrase unlock to create the unattended dev key, and secret input requires an interactive TTY\nnext: run `effigy secrets unlock` or `effigy dev` at an interactive terminal, or set `EFFIGY_SECRET_PASSPHRASE` for the invocation",
+        )?
+        else {
+            return Ok(ResolvedContainerSecretRuntime::undelivered(
+                delivery,
+                &container_keys,
+                "local-dev unlock is not configured yet, and this run has no terminal to ask for its passphrase",
+                UNLOCK_FIX,
+            ));
+        };
+        let write = crate::runner::secret_vault::begin_vault_write(&vault_path)?;
+        let payload = crate::runner::secret_vault::read_effigy_vault_payload(
+            &vault_path,
+            passphrase.expose(),
+        )?;
+        crate::runner::secret_vault::write_effigy_vault_payload(
+            &write,
+            &payload,
+            passphrase.expose(),
+        )?;
+        Some(payload)
     } else if optional_only {
         // Optional keys never block an interactive session on a prompt: what
         // this run already holds is delivered, and anything else is reported
@@ -1510,6 +1509,62 @@ catalog = "php-fpm"
             writes_runtime_secret_files(&runtime),
             "a delivered runtime must be written"
         );
+    }
+
+    #[test]
+    fn container_secret_runtime_keeps_a_locked_vault_locked_in_a_dev_session() {
+        let root_dir = temp_repo("container-secret-locked-dev");
+        let root = root_dir.path();
+        write_optional_only_container_manifest(root);
+        write_dev_key_vault(
+            root,
+            &[
+                ("openai_api_key", "fixture-dev-value"),
+                ("recaptcha_secret", "fixture-rc-value"),
+                ("mailchimp_api_key", "fixture-mc-value"),
+            ],
+        );
+        let vault_path = root.join(".effigy/secrets/local.vault");
+        let key_path = effigy_secrets::local_dev_unlock_key_path(&vault_path);
+        fs::remove_file(&key_path).expect("lock vault by removing key");
+
+        let _ci = ScopedEnvVar::remove("CI");
+        let _isolated =
+            ScopedEnvVar::remove(effigy_context::EXTERNAL_TASK_SOURCE_ISOLATION_ENV_NAME);
+        let _test_passphrase = ScopedEnvVar::remove("EFFIGY_TEST_SECRETS_PASSPHRASE");
+        let _internal_passphrase = ScopedEnvVar::remove("EFFIGY_INTERNAL_SECRET_PASSPHRASE");
+        let _public_passphrase = ScopedEnvVar::remove("EFFIGY_SECRET_PASSPHRASE");
+        crate::runner::secret_session::forget_session_passphrase_for_tests();
+        let _local_dev = crate::runner::secret_session::activate_local_dev_secret_access(true);
+
+        let locked = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
+            .expect("optional keys warn instead of failing when locked");
+        assert!(locked.env.is_empty());
+        assert!(!key_path.exists(), "must not recreate key when locked");
+        assert!(
+            locked
+                .warnings
+                .iter()
+                .all(|warning| warning.contains("locked")),
+            "warnings: {:?}",
+            locked.warnings
+        );
+
+        let _public_passphrase = ScopedEnvVar::set("EFFIGY_SECRET_PASSPHRASE", "vault-passphrase");
+        crate::runner::secret_session::forget_session_passphrase_for_tests();
+        let delivered = resolve_container_secret_runtime(root, &test_runtime_files_policy(), false)
+            .expect("session passphrase delivers optional container secrets");
+        assert!(delivered.warnings.is_empty(), "{:?}", delivered.warnings);
+        assert_eq!(delivered.env.len(), 3);
+        assert!(delivered
+            .env
+            .iter()
+            .any(|(key, value)| key == "OPENAI_API_KEY" && value.expose() == "fixture-dev-value"));
+        assert!(
+            !key_path.exists(),
+            "delivering with a session passphrase must not recreate the key"
+        );
+        crate::runner::secret_session::forget_session_passphrase_for_tests();
     }
 
     /// A declared key that cannot be delivered says which key and why, names

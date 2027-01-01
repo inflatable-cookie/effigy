@@ -191,23 +191,69 @@ impl VaultWrite {
         )?;
         Ok(())
     }
-    /// CLI writes keep the existing local-dev key. A missing key is installed
-    /// atomically before selecting the new envelope; the old passphrase
-    /// ciphertext stays readable even if that first installation is killed.
+    /// Writes `payload` encrypted with `passphrase`, keeping the existing
+    /// local-dev key when present. When the key file is absent:
+    /// - for a new vault or a legacy vault without a local-dev payload, a new
+    ///   key is installed atomically before selecting the new envelope; the old
+    ///   passphrase ciphertext stays readable even if that first installation
+    ///   is killed;
+    /// - for a locked vault (one whose envelope carries a local-dev payload
+    ///   with no key file beside it), no key file is created; the new
+    ///   generation keeps a local-dev payload encrypted with a discarded
+    ///   ephemeral key so it stays locked until `effigy secrets unlock` and a
+    ///   previously revoked key cannot open it.
     pub fn write_payload(
         &self,
         payload: &VaultPlaintextPayload,
         passphrase: &str,
     ) -> Result<(), VaultStorageError> {
+        self.write_payload_inner(payload, passphrase, false)
+    }
+
+    /// Writes `payload` for an explicit `effigy secrets unlock`, installing a
+    /// fresh local-dev key when none exists even if the vault is locked.
+    pub fn write_payload_unlocking(
+        &self,
+        payload: &VaultPlaintextPayload,
+        passphrase: &str,
+    ) -> Result<(), VaultStorageError> {
+        self.write_payload_inner(payload, passphrase, true)
+    }
+
+    fn write_payload_inner(
+        &self,
+        payload: &VaultPlaintextPayload,
+        passphrase: &str,
+        allow_rekey_locked: bool,
+    ) -> Result<(), VaultStorageError> {
         let key_path = local_dev_unlock_key_path(&self.path);
-        let key = match std::fs::read(&key_path) {
-            Ok(bytes) => LocalDevUnlockKey::from_bytes(bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        let key = match std::fs::symlink_metadata(&key_path) {
+            Ok(_) => Some(LocalDevUnlockKey::from_bytes(std::fs::read(&key_path)?)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let key = match key {
+            Some(key) => key,
+            None => {
+                let locked = if allow_rekey_locked {
+                    false
+                } else {
+                    match self.read() {
+                        Ok(envelope) => envelope.has_local_dev_payload(),
+                        Err(VaultStorageError::Io(e))
+                            if e.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            false
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
                 let key = LocalDevUnlockKey::generate()?;
-                self.write_private(&key_path, key.expose())?;
+                if !locked {
+                    self.write_private(&key_path, key.expose())?;
+                }
                 key
             }
-            Err(e) => return Err(e.into()),
         };
         self.commit(&payload.encrypt_with_passphrase_and_local_dev_key(passphrase, &key)?)
     }

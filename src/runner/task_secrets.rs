@@ -21,9 +21,10 @@ use crate::runner::error::RunnerError;
 use crate::runner::execute::preflight::ExecutionPreflight;
 use crate::runner::manifest::{load_task_manifest, TASK_MANIFEST_FILE};
 use crate::runner::secret_vault::{
-    begin_vault_write, read_effigy_vault_payload_for_local_dev,
-    read_effigy_vault_payload_with_local_dev_key, resolve_shared_effigy_vault_path,
-    vault_file_exists, write_effigy_vault_payload,
+    begin_vault_write, read_effigy_vault_for_local_dev_state,
+    read_effigy_vault_payload_for_local_dev, read_effigy_vault_payload_with_local_dev_key,
+    resolve_shared_effigy_vault_path, vault_file_exists, write_effigy_vault_payload,
+    LocalDevVaultRead,
 };
 use crate::runner::secrets_command::{
     decrypt_vault_with_progress, run_configured_vault_generate_task,
@@ -210,12 +211,18 @@ pub(in crate::runner) fn resolve_task_secret_env(
         }
     }
 
+    let mut used_local_dev_key = false;
     let mut payload = if local_dev {
-        // Only a machine with no local-dev key yet is answered by a passphrase
-        // upgrade; every other failure keeps its own error.
-        match read_effigy_vault_payload_with_local_dev_key(&vault_path)? {
-            Some(payload) => payload,
-            None => {
+        // Only a legacy vault that never had a local-dev payload upgrades on
+        // `effigy dev`. A locked vault (local-dev payload present, key file
+        // absent) stays locked and asks for a session passphrase without
+        // writing a key file.
+        match read_effigy_vault_for_local_dev_state(&vault_path)? {
+            LocalDevVaultRead::Unlocked(payload) => {
+                used_local_dev_key = true;
+                payload
+            }
+            LocalDevVaultRead::Legacy => {
                 let Some(passphrase) =
                     read_local_dev_upgrade_passphrase(required_names.is_empty())?
                 else {
@@ -224,7 +231,16 @@ pub(in crate::runner) fn resolve_task_secret_env(
                 let write = begin_vault_write(&vault_path)?;
                 let payload = decrypt_vault_with_progress(&vault_path, passphrase.expose())?;
                 write_effigy_vault_payload(&write, &payload, passphrase.expose())?;
+                used_local_dev_key = true;
                 payload
+            }
+            LocalDevVaultRead::Locked => {
+                let Some(passphrase) =
+                    read_task_secret_passphrase(&vault_path, required_names.is_empty())?
+                else {
+                    return Ok(Vec::new());
+                };
+                decrypt_vault_with_progress(&vault_path, passphrase.expose())?
             }
         }
     } else {
@@ -241,7 +257,7 @@ pub(in crate::runner) fn resolve_task_secret_env(
         && eager_load
         && run_configured_vault_generate_task(repo_root, Some(secrets))?
     {
-        payload = if local_dev {
+        payload = if used_local_dev_key {
             read_effigy_vault_payload_for_local_dev(&vault_path)?
         } else {
             let Some(passphrase) = read_task_secret_passphrase(&vault_path, false)? else {
