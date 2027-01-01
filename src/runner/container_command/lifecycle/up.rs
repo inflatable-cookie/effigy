@@ -183,18 +183,19 @@ fn run_container_up_inner(
         }
 
         operation.stage = Some("environment_handover");
-        let handed_over = handover::hand_over_conflicting_environments_with_volume_policy(
+        let handover_outcome = handover::hand_over_conflicting_environments_with_volume_policy(
             repo_root,
             &plan.policy,
             volume_policy,
             deregister_runtime_gateway_routes,
         )?;
+        let borrowed_volume_dispositions = handover_outcome.borrowed_volume_dispositions;
         if plan.attach_mode == EffectiveAttachMode::Attached {
-            for note in &handed_over {
+            for note in &handover_outcome.notes {
                 println!("{note}");
             }
         }
-        plan.handover_notes.extend(handed_over);
+        plan.handover_notes.extend(handover_outcome.notes);
 
         // A pinned or derived host port that another process holds refuses the
         // bring-up here, before a lease is taken or Compose applies anything. A
@@ -486,10 +487,18 @@ fn run_container_up_inner(
             }
             declared_persistent_volumes(&plan.policy, UpVolumeDisposition::Reused)?
         } else {
-            match recorded_volumes.into_inner() {
+            let mut entries = match recorded_volumes.into_inner() {
                 Some(volumes) => volumes,
                 None => declared_persistent_volumes(&plan.policy, UpVolumeDisposition::Unknown)?,
+            };
+            for entry in &mut entries {
+                if entry.ownership == effigy_containers::exec::UpVolumeOwnership::Borrowed {
+                    if let Some(disposition) = borrowed_volume_dispositions.get(&entry.name) {
+                        entry.disposition = *disposition;
+                    }
+                }
             }
+            entries
         };
         environment::refuse_held_detached_mounts(
             &bring_up,

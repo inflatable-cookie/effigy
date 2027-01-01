@@ -3,7 +3,7 @@
   "title": "effigy.container.up.v1 payload",
   "description": "Successful detached container activation, including Barge reservation and environment custody evidence.",
   "type": "object",
-  "required": ["schema", "schema_version", "ok", "container", "profile"],
+  "required": ["schema", "schema_version", "ok", "container", "profile", "volumes"],
   "properties": {
     "schema": {"const": "effigy.container.up.v1"},
     "schema_version": {"const": 1},

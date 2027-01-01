@@ -1391,10 +1391,12 @@ evidence. Check `barge_lease.status` and, for a lease, its `lease_id`,
 `environment.record.retention` and `environment.record.holders`. Check
 `volumes` for each declared persistent named volume (`name`, `service`,
 `ownership`: `checkout`, `borrowed`, `external` or `host_shared`, and
-`disposition`: `created`, `reused` or `unknown`). Only a volume found absent
-under the volume gate and created by this command is `created`; when that
-cannot be established it reports `unknown`, never `created`, and when `up`
-keeps a running stack held by other runs it reports `reused`. `created`
+`disposition`: `created`, `reused` or `unknown`). Only a volume found absent under the volume gate whose Effigy-labelled create
+is confirmed by re-inspecting its per-invocation `com.effigy.create-nonce`
+label is `created` (including borrowed volumes created by handover's gated
+ensure); host-shared volumes and any volume whose exclusive creation cannot be
+established report `unknown`, never `created`, and when `up` keeps a running
+stack held by other runs it reports `reused`. `created`
 describes the volume itself, not what the service later writes into it.
 Non-persistent cache volumes are omitted. Pass `--require-fresh-volumes` to
 `container up` or `container <NAME> up` to refuse before creating any volume

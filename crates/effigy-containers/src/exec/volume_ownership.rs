@@ -30,6 +30,28 @@ use crate::EffectiveContainerPolicy;
 use super::{run_backend_invocation_until, ContainerExecError};
 
 const VOLUME_CHECK_BUDGET: Duration = Duration::from_secs(20);
+const CREATE_NONCE_LABEL: &str = "com.effigy.create-nonce";
+
+fn next_create_nonce() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{pid:x}-{nanos:x}-{seq:x}")
+}
+
+fn attach_create_nonce(command: &mut effigy_catalog::volumes::DockerCommand, nonce: &str) {
+    if let Some(name) = command.args.pop() {
+        command.args.extend([
+            "--label".to_owned(),
+            format!("{CREATE_NONCE_LABEL}={nonce}"),
+            name,
+        ]);
+    }
+}
 
 /// Who owns a persistent named volume declared by an environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -363,7 +385,8 @@ fn check_compose_volumes(
         }
         listed_names = Some(listed);
         if lock && !remove {
-            let mut created_workspace_data = Vec::new();
+            let mut created_workspace_data: BTreeMap<String, String> = BTreeMap::new();
+            let mut created_checkout: BTreeMap<String, String> = BTreeMap::new();
             for (name, proof) in
                 workspace_data_volumes(policy).filter(|(name, _)| !present.contains_key(*name))
             {
@@ -372,30 +395,82 @@ fn check_compose_volumes(
                         "borrowed volume `{name}` is absent before Compose up"
                     )));
                 }
-                let command =
+                let nonce = next_create_nonce();
+                let mut command =
                     workspace_data_volume_create_command(policy, proof).map_err(refusal)?;
+                attach_create_nonce(&mut command, &nonce);
                 runtime.capture(&command.args, &command.description)?;
-                created_workspace_data.push(name.clone());
+                created_workspace_data.insert(name.clone(), nonce);
             }
             for creatable in volumes
                 .creatable
                 .values()
                 .filter(|entry| !present.contains_key(&entry.volume.name))
             {
-                let command = checkout_volume_create_command(
+                let nonce = next_create_nonce();
+                let mut command = checkout_volume_create_command(
                     policy,
                     &creatable.compose_key,
                     &creatable.volume,
                 )
                 .map_err(refusal)?;
+                attach_create_nonce(&mut command, &nonce);
                 runtime.capture(&command.args, &command.description)?;
-                dispositions.insert(creatable.volume.name.clone(), UpVolumeDisposition::Created);
+                created_checkout.insert(creatable.volume.name.clone(), nonce);
             }
             if !created_workspace_data.is_empty() {
                 let present = runtime.inspect(policy, &volumes.checked, false)?;
                 require_workspace_data_volumes(policy, &present)?;
-                for name in created_workspace_data {
-                    dispositions.insert(name, UpVolumeDisposition::Created);
+                for (name, nonce) in &created_workspace_data {
+                    let proved = present
+                        .get(name)
+                        .is_some_and(|vol| vol.label(CREATE_NONCE_LABEL) == Some(nonce.as_str()));
+                    if proved {
+                        dispositions.insert(name.clone(), UpVolumeDisposition::Created);
+                    } else if require_fresh {
+                        return Err(refusal(format!(
+                            "refusing to start with --require-fresh-volumes: volume `{name}` was already created by another client before this command could create it"
+                        )));
+                    } else {
+                        dispositions.insert(name.clone(), UpVolumeDisposition::Unknown);
+                    }
+                }
+            }
+            if !created_checkout.is_empty() {
+                let names = created_checkout.keys().cloned().collect::<BTreeSet<_>>();
+                let inspected = runtime.inspect_raw_names(&names);
+                match inspected {
+                    Ok(inspected) => {
+                        for (name, nonce) in &created_checkout {
+                            let proved = inspected.get(name).is_some_and(|vol| {
+                                vol.label(CREATE_NONCE_LABEL) == Some(nonce.as_str())
+                            });
+                            if proved {
+                                dispositions.insert(name.clone(), UpVolumeDisposition::Created);
+                            } else if require_fresh {
+                                return Err(refusal(format!(
+                                    "refusing to start with --require-fresh-volumes: volume `{name}` was already created by another client before this command could create it"
+                                )));
+                            } else {
+                                dispositions.insert(name.clone(), UpVolumeDisposition::Unknown);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if require_fresh {
+                            let list = created_checkout
+                                .keys()
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            return Err(refusal(format!(
+                                "refusing to start with --require-fresh-volumes: cannot verify exclusive creation of persistent volume(s) ({list}): {error}"
+                            )));
+                        }
+                        for name in created_checkout.keys() {
+                            dispositions.insert(name.clone(), UpVolumeDisposition::Unknown);
+                        }
+                    }
                 }
             }
         }
@@ -524,8 +599,18 @@ pub fn ensure_borrowed_data_volumes(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
 ) -> Result<(), ContainerExecError> {
+    ensure_borrowed_data_volumes_with_dispositions(repo_root, policy).map(|_| ())
+}
+
+/// Like [`ensure_borrowed_data_volumes`], returning per-volume dispositions
+/// proved under the volume gate via a per-invocation create nonce label.
+pub fn ensure_borrowed_data_volumes_with_dispositions(
+    repo_root: &Path,
+    policy: &EffectiveContainerPolicy,
+) -> Result<BTreeMap<String, UpVolumeDisposition>, ContainerExecError> {
+    let mut dispositions = BTreeMap::new();
     if policy.borrowed_volumes.is_empty() {
-        return Ok(());
+        return Ok(dispositions);
     }
     let targets = policy
         .borrowed_volumes
@@ -535,15 +620,21 @@ pub fn ensure_borrowed_data_volumes(
     let runtime = VolumeRuntime::new(repo_root, policy, None)?;
     let _gate = runtime.lock(targets.keys())?;
     let present = runtime.inspect(policy, &targets, false)?;
+    for name in present.keys() {
+        dispositions.insert(name.clone(), UpVolumeDisposition::Reused);
+    }
     if present.len() != targets.len() {
+        let mut created_nonces: BTreeMap<String, String> = BTreeMap::new();
         let commands = borrowed_volume_ensure_commands(policy).map_err(refusal)?;
-        for command in commands {
-            if command
-                .args
-                .last()
-                .is_some_and(|name| !present.contains_key(name))
-            {
+        for mut command in commands {
+            let Some(name) = command.args.last().cloned() else {
+                continue;
+            };
+            if !present.contains_key(&name) {
+                let nonce = next_create_nonce();
+                attach_create_nonce(&mut command, &nonce);
                 runtime.capture(&command.args, &command.description)?;
+                created_nonces.insert(name, nonce);
             }
         }
         let present = runtime.inspect(policy, &targets, false)?;
@@ -552,8 +643,21 @@ pub fn ensure_borrowed_data_volumes(
                 "borrowed volume `{missing}` is absent after creation"
             )));
         }
+        for (name, nonce) in &created_nonces {
+            let proved = present
+                .get(name)
+                .is_some_and(|vol| vol.label(CREATE_NONCE_LABEL) == Some(nonce.as_str()));
+            dispositions.insert(
+                name.clone(),
+                if proved {
+                    UpVolumeDisposition::Created
+                } else {
+                    UpVolumeDisposition::Unknown
+                },
+            );
+        }
     }
-    Ok(())
+    Ok(dispositions)
 }
 
 /// The rendered definitions are the names Compose actually uses. Workspace
@@ -1121,17 +1225,50 @@ impl<'a> VolumeRuntime<'a> {
             if listed.contains(name) {
                 dispositions.insert(name.clone(), UpVolumeDisposition::Reused);
             } else {
-                // `volume create` is idempotent and its exit status is the whole proof
-                // needed here: the volume is external, so Compose itself refuses `up`
-                // when it is still missing, naming the volume.
+                // Host-shared volumes carry no Effigy labels, so an idempotent
+                // `volume create` cannot prove this invocation created it.
                 self.capture(
                     &["volume", "create", name.as_str()],
                     &format!("create shared volume `{name}`"),
                 )?;
-                dispositions.insert(name.clone(), UpVolumeDisposition::Created);
+                dispositions.insert(name.clone(), UpVolumeDisposition::Unknown);
             }
         }
         Ok(dispositions)
+    }
+
+    fn inspect_raw_names(
+        &self,
+        names: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, VolumeInspection>, ContainerExecError> {
+        if names.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let command = inspect_volumes_command(&names.iter().cloned().collect::<Vec<_>>());
+        let label = format!(
+            "inspect runtime volumes {}",
+            names.iter().cloned().collect::<Vec<_>>().join(", ")
+        );
+        let output = self.capture(&command.args, &label)?;
+        let metadata: Vec<VolumeInspection> = serde_json::from_slice(&output.stdout)
+            .map_err(|error| refusal(format!("{label}: {error}")))?;
+        let mut remaining = names.clone();
+        let mut inspected = BTreeMap::new();
+        for volume in metadata {
+            if !remaining.remove(&volume.name) {
+                return Err(refusal(format!(
+                    "unexpected or duplicate volume `{}` in inspection",
+                    volume.name
+                )));
+            }
+            inspected.insert(volume.name.clone(), volume);
+        }
+        if let Some(name) = remaining.first() {
+            return Err(refusal(format!(
+                "runtime inspection omitted listed volume `{name}`"
+            )));
+        }
+        Ok(inspected)
     }
 
     fn inspect(
@@ -2900,17 +3037,46 @@ volumes:
         let script = format!(
             r#"  *' volume ls --quiet '*) for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done ;;
   *' volume create '*)
-    for name do :; done
-    : > '{store}'/"$name"
+    name=''
+    for arg do name="$arg"; done
+    if [ ! -f '{store}'/"$name" ]; then
+      : > '{store}'/"$name".tmp
+      expect_label=0
+      for arg do
+        if [ "$expect_label" -eq 1 ]; then
+          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
+          expect_label=0
+        elif [ "$arg" = "--label" ]; then
+          expect_label=1
+        fi
+      done
+      mv '{store}'/"$name".tmp '{store}'/"$name"
+    fi
     ;;
   *' volume inspect '*)
     printf '['
     sep=''
+    ready=0
     for arg do
+      if [ "$ready" -eq 0 ]; then
+        [ "$arg" = inspect ] && ready=1
+        continue
+      fi
       case "$arg" in
-        volume|inspect) ;;
+        --format) ;;
         *)
-          printf '%s{{"Name":"%s","Labels":{{"com.docker.compose.project":"{project}"}}}}' "$sep" "$arg"
+          labels=''
+          lsep=''
+          if [ -f '{store}'/"$arg" ]; then
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              k="${{line%%=*}}"
+              v="${{line#*=}}"
+              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
+              lsep=','
+            done < '{store}'/"$arg"
+          fi
+          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
           sep=','
           ;;
       esac
@@ -2919,7 +3085,6 @@ volumes:
     ;;
 "#,
             store = store.display(),
-            project = policy.project_name,
         );
         let _ = inspect;
         let bin = fake_runtime(&root, &calls, &script);
@@ -3120,22 +3285,55 @@ volumes:
 
         let store = root.join("store");
         std::fs::create_dir(&store).unwrap();
-        std::fs::write(store.join("cache-vol"), "").unwrap();
+        std::fs::write(
+            store.join("cache-vol"),
+            format!("com.docker.compose.project={}\n", policy.project_name),
+        )
+        .unwrap();
         let calls = root.join("calls");
         let script = format!(
             r#"  *' volume ls --quiet '*) [ ! -f '{root}/fail-ls' ] || {{ echo 'daemon down' >&2; exit 1; }}; for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done ;;
   *' volume create '*)
-    for name do :; done
-    : > '{store}'/"$name"
+    name=''
+    for arg do name="$arg"; done
+    if [ ! -f '{store}'/"$name" ]; then
+      : > '{store}'/"$name".tmp
+      expect_label=0
+      for arg do
+        if [ "$expect_label" -eq 1 ]; then
+          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
+          expect_label=0
+        elif [ "$arg" = "--label" ]; then
+          expect_label=1
+        fi
+      done
+      mv '{store}'/"$name".tmp '{store}'/"$name"
+    fi
     ;;
   *' volume inspect '*)
     printf '['
     sep=''
+    ready=0
     for arg do
+      if [ "$ready" -eq 0 ]; then
+        [ "$arg" = inspect ] && ready=1
+        continue
+      fi
       case "$arg" in
-        volume|inspect) ;;
+        --format) ;;
         *)
-          printf '%s{{"Name":"%s","Labels":{{"com.docker.compose.project":"{project}"}}}}' "$sep" "$arg"
+          labels=''
+          lsep=''
+          if [ -f '{store}'/"$arg" ]; then
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              k="${{line%%=*}}"
+              v="${{line#*=}}"
+              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
+              lsep=','
+            done < '{store}'/"$arg"
+          fi
+          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
           sep=','
           ;;
       esac
@@ -3145,7 +3343,6 @@ volumes:
 "#,
             root = root.display(),
             store = store.display(),
-            project = policy.project_name,
         );
         let bin = fake_runtime(&root, &calls, &script);
         let _guard = PathGuard::with_docker_bin(&bin);
@@ -3296,6 +3493,238 @@ volumes:
                 ownership: UpVolumeOwnership::Checkout,
                 disposition: UpVolumeDisposition::Reused,
             }]
+        );
+    }
+
+    #[test]
+    fn race_between_listing_and_create_reports_unknown_and_refuses_fresh_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let compose = root.join("compose.yml");
+        std::fs::write(
+            &compose,
+            r#"services:
+  db:
+    image: postgres:16
+    volumes:
+      - 'db-data:/var/lib/postgresql/data'
+volumes:
+  db-data: {}
+"#,
+        )
+        .unwrap();
+        let mut policy = crate::policy::model::test_policy(&root);
+        policy.primary_service = "db".to_owned();
+        policy.compose_files = vec![compose];
+        let db_name = format!("{}_db-data", policy.project_name);
+
+        let store = root.join("store");
+        std::fs::create_dir(&store).unwrap();
+        let calls = root.join("calls");
+        // Simulate an outside client creating `db-data` right after `volume ls --quiet`
+        // returns empty and before `volume create` executes. Because `volume create` is
+        // idempotent, the pre-existing volume keeps the racing client's labels (no nonce).
+        let script = format!(
+            r#"  *' volume ls --quiet '*)
+    for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done
+    printf 'com.docker.compose.project={project}\n' > '{store}/{db_name}'
+    ;;
+  *' volume create '*)
+    name=''
+    for arg do name="$arg"; done
+    if [ ! -f '{store}'/"$name" ]; then
+      : > '{store}'/"$name".tmp
+      expect_label=0
+      for arg do
+        if [ "$expect_label" -eq 1 ]; then
+          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
+          expect_label=0
+        elif [ "$arg" = "--label" ]; then
+          expect_label=1
+        fi
+      done
+      mv '{store}'/"$name".tmp '{store}'/"$name"
+    fi
+    ;;
+  *' volume inspect '*)
+    printf '['
+    sep=''
+    ready=0
+    for arg do
+      if [ "$ready" -eq 0 ]; then
+        [ "$arg" = inspect ] && ready=1
+        continue
+      fi
+      case "$arg" in
+        --format) ;;
+        *)
+          labels=''
+          lsep=''
+          if [ -f '{store}'/"$arg" ]; then
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              k="${{line%%=*}}"
+              v="${{line#*=}}"
+              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
+              lsep=','
+            done < '{store}'/"$arg"
+          fi
+          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
+          sep=','
+          ;;
+      esac
+    done
+    printf ']\n'
+    ;;
+"#,
+            store = store.display(),
+            project = policy.project_name,
+            db_name = db_name,
+        );
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+        let home = tempfile::tempdir().unwrap();
+
+        // In AllowExisting mode, the raced volume must be reported as `unknown`, never `created`.
+        let raced = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::AllowExisting, None)
+                .expect("allow existing succeeds with unknown disposition")
+        });
+        assert_eq!(
+            raced.volumes,
+            vec![UpVolumeEntry {
+                name: db_name.clone(),
+                service: "db".to_owned(),
+                ownership: UpVolumeOwnership::Checkout,
+                disposition: UpVolumeDisposition::Unknown,
+            }]
+        );
+        drop(raced);
+
+        // In RequireFresh mode, the same race must fail closed naming the volume.
+        std::fs::remove_file(store.join(&db_name)).unwrap();
+        let err = crate::policy_support::with_test_effigy_home(home.path(), || {
+            admit_compose_volume_up(&root, &policy, VolumeReusePolicy::RequireFresh, None)
+        })
+        .err()
+        .expect("fresh mode must refuse when another client created the volume");
+        let msg = err.to_string();
+        assert!(msg.contains(&db_name), "{msg}");
+    }
+
+    #[test]
+    fn ensure_borrowed_data_volumes_reports_created_reused_and_unknown_on_race() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut policy = crate::policy::model::test_policy(&root);
+        policy.data_from = Some("owner".to_owned());
+        policy.data_peers = vec![crate::policy::model::EffectiveDataPeer {
+            environment: "owner".to_owned(),
+            project_name: "owner-proj".to_owned(),
+            services: vec!["db".to_owned()],
+        }];
+        policy.borrowed_volumes = vec![ManagedVolume {
+            name: "owner-db-data".to_owned(),
+            service: "db".to_owned(),
+            persist: true,
+            size_bytes: None,
+            mount_point: None,
+            mount_target: Some("/var/lib/postgresql/data".to_owned()),
+        }];
+
+        let store = root.join("store");
+        std::fs::create_dir(&store).unwrap();
+        let calls = root.join("calls");
+        let race_flag = root.join("race");
+        let script = format!(
+            r#"  *' volume ls --quiet '*)
+    for p in '{store}'/*; do [ ! -f "$p" ] || printf '%s\n' "${{p##*/}}"; done
+    if [ -f '{race}' ]; then
+      printf 'com.docker.compose.project=owner-proj\n' > '{store}/owner-db-data'
+    fi
+    ;;
+  *' volume create '*)
+    name=''
+    for arg do name="$arg"; done
+    if [ ! -f '{store}'/"$name" ]; then
+      : > '{store}'/"$name".tmp
+      expect_label=0
+      for arg do
+        if [ "$expect_label" -eq 1 ]; then
+          printf '%s\n' "$arg" >> '{store}'/"$name".tmp
+          expect_label=0
+        elif [ "$arg" = "--label" ]; then
+          expect_label=1
+        fi
+      done
+      mv '{store}'/"$name".tmp '{store}'/"$name"
+    fi
+    ;;
+  *' volume inspect '*)
+    printf '['
+    sep=''
+    ready=0
+    for arg do
+      if [ "$ready" -eq 0 ]; then
+        [ "$arg" = inspect ] && ready=1
+        continue
+      fi
+      case "$arg" in
+        --format) ;;
+        *)
+          labels=''
+          lsep=''
+          if [ -f '{store}'/"$arg" ]; then
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              k="${{line%%=*}}"
+              v="${{line#*=}}"
+              labels="${{labels}}${{lsep}}\"${{k}}\":\"${{v}}\""
+              lsep=','
+            done < '{store}'/"$arg"
+          fi
+          printf '%s{{"Name":"%s","Labels":{{%s}}}}' "$sep" "$arg" "$labels"
+          sep=','
+          ;;
+      esac
+    done
+    printf ']\n'
+    ;;
+"#,
+            store = store.display(),
+            race = race_flag.display(),
+        );
+        let bin = fake_runtime(&root, &calls, &script);
+        let _guard = PathGuard::with_docker_bin(&bin);
+        let home = tempfile::tempdir().unwrap();
+
+        let created = crate::policy_support::with_test_effigy_home(home.path(), || {
+            ensure_borrowed_data_volumes_with_dispositions(&root, &policy)
+                .expect("create absent borrowed volume")
+        });
+        assert_eq!(
+            created.get("owner-db-data"),
+            Some(&UpVolumeDisposition::Created)
+        );
+
+        let reused = crate::policy_support::with_test_effigy_home(home.path(), || {
+            ensure_borrowed_data_volumes_with_dispositions(&root, &policy)
+                .expect("reuse existing borrowed volume")
+        });
+        assert_eq!(
+            reused.get("owner-db-data"),
+            Some(&UpVolumeDisposition::Reused)
+        );
+
+        std::fs::remove_file(store.join("owner-db-data")).unwrap();
+        std::fs::write(&race_flag, "").unwrap();
+        let raced = crate::policy_support::with_test_effigy_home(home.path(), || {
+            ensure_borrowed_data_volumes_with_dispositions(&root, &policy)
+                .expect("race on borrowed volume reports unknown")
+        });
+        assert_eq!(
+            raced.get("owner-db-data"),
+            Some(&UpVolumeDisposition::Unknown)
         );
     }
 }

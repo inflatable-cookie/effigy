@@ -274,23 +274,28 @@ Each `barge_lease` object uses a `status` discriminator.
   environment declares, with `name`, `service`, `ownership` (`checkout`,
   `borrowed`, `external` or `host_shared`) and `disposition` (`created`,
   `reused` or `unknown`). Results are recorded during the single gated
-  admission pass in `check_compose_volumes` (no second inspection pass runs).
-  Only a volume observed absent under the gate and created by this command
-  (and re-verified for workspace data volumes) is `created`; anything that
-  cannot be established is `unknown`, never `created`. `created` describes the
-  volume itself, not what the service later writes into it. When `up` keeps a
-  running stack held by other runs and applies nothing, its declared
-  persistent volumes are reported as `reused`. Non-persistent cache volumes are
-  omitted.
+  admission pass in `check_compose_volumes` (no second inspection pass runs),
+  with borrowed-volume dispositions carried from handover's gated
+  `ensure_borrowed_data_volumes_with_dispositions` call. Each Effigy-labelled
+  `volume create` carries a fresh per-invocation `com.effigy.create-nonce`
+  label and is re-inspected under the gate: only a volume observed absent under
+  the gate whose post-create inspection echoes that nonce is `created`.
+  Host-shared volumes (which carry no Effigy labels) and any volume whose
+  exclusive creation cannot be established report `unknown`, never `created`.
+  `created` describes the volume itself, not what the service later writes
+  into it. When `up` keeps a running stack held by other runs and applies
+  nothing, its declared persistent volumes are reported as `reused`.
+  Non-persistent cache volumes are omitted.
 - `container up` and `container <NAME> up` accept `--require-fresh-volumes`.
   When set, `up` refuses with a non-zero exit naming the offending volumes
   before creating any volume or running Compose if the environment is already
   running, if it declares any `borrowed`, `external` or `host_shared`
-  persistent volume, or if any persistent volume is not absent under the gate
-  or its state cannot be read. It never deletes volumes, and any reservation
-  taken by the command is returned through the failed-`up` path.
-  Non-persistent cache volumes neither appear nor cause a refusal. Without the
-  flag, behaviour is unchanged.
+  persistent volume, if any persistent volume is not absent under the gate or
+  its state cannot be read, or if a volume is created concurrently between
+  listing and `volume create` (nonce check fails closed). It never deletes
+  volumes, and any reservation taken by the command is returned through the
+  failed-`up` path. Non-persistent cache volumes neither appear nor cause a
+  refusal. Without the flag, behaviour is unchanged.
 - `status` reads Barge without opening a writable account, returning
   `leased` with `lease_id`, `revision`, `owner`, `ended` and `held`, `none`
   for a managed profile with no reservation, `unmanaged` for a stack outside

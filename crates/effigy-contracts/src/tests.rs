@@ -844,6 +844,43 @@ fn changed_only_compares_whole_row_documents_not_schema_id() {
     assert_eq!(selected[1].command, added.command);
 }
 
+#[test]
+fn container_up_payload_schema_requires_volumes() {
+    let schema = repo_payload_schema("effigy.container.up.v1");
+    let valid = json!({
+        "schema": "effigy.container.up.v1",
+        "schema_version": 1,
+        "ok": true,
+        "container": "web",
+        "profile": "effigy",
+        "volumes": [
+            {
+                "name": "app-data",
+                "service": "app",
+                "ownership": "checkout",
+                "disposition": "created"
+            }
+        ]
+    });
+    assert!(
+        schema.validate(&valid).is_empty(),
+        "valid payload with volumes should pass: {:?}",
+        schema.validate(&valid)
+    );
+
+    let missing_volumes = json!({
+        "schema": "effigy.container.up.v1",
+        "schema_version": 1,
+        "ok": true,
+        "container": "web",
+        "profile": "effigy"
+    });
+    assert!(
+        !schema.validate(&missing_volumes).is_empty(),
+        "payload omitting volumes must fail effigy.container.up.v1 validation"
+    );
+}
+
 /// Compile one of the shipped payload schema documents.
 fn repo_payload_schema(schema_id: &str) -> effigy_json_schema::CompiledSchema {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))

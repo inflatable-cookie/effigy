@@ -22,7 +22,8 @@ mod process;
 mod retained;
 mod volume_ownership;
 pub use volume_ownership::{
-    declared_persistent_volumes, ensure_borrowed_data_volumes, remove_managed_reset_volumes,
+    declared_persistent_volumes, ensure_borrowed_data_volumes,
+    ensure_borrowed_data_volumes_with_dispositions, remove_managed_reset_volumes,
     rendered_volume_ownership, verify_compose_volume_reuse,
     verify_compose_volume_reuse_with_policy, verify_reset_volumes, RenderedVolumeOwnership,
     UpVolumeDisposition, UpVolumeEntry, UpVolumeOwnership, VolumeReusePolicy,
