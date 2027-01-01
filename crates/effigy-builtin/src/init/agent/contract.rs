@@ -101,6 +101,10 @@ pub(super) const SKILL_FILES: &[(&str, &str)] = &[
         include_str!("../../../../../skills/effigy/references/json-envelope.md"),
     ),
     (
+        "references/project-setup.md",
+        include_str!("../../../../../skills/effigy/references/project-setup.md"),
+    ),
+    (
         "references/release-protocol.md",
         include_str!("../../../../../skills/effigy/references/release-protocol.md"),
     ),
