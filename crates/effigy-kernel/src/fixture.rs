@@ -88,6 +88,7 @@ pub(crate) fn effects(
         .expect("effect context")
 }
 
+#[cfg(feature = "fault-injection")]
 pub(crate) fn observe(
     deadline: std::time::Duration,
     limits: crate::ctx::Limits,

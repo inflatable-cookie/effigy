@@ -969,6 +969,31 @@ impl ManifestDefer {
     }
 }
 
+/// Deserialize and canonicalize a platform requirement using Barge's grammar.
+pub(crate) fn deserialize_platform<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    use serde::Deserialize;
+    let value = Option::<String>::deserialize(deserializer)?;
+    value
+        .map(|value| {
+            ManifestTaskPlatform::parse(&value)
+                .map(|platform| platform.to_string())
+                .map_err(serde::de::Error::custom)
+        })
+        .transpose()
+}
+
+/// Parse a manifest platform value, using Barge's local requirement when omitted.
+pub fn parse_platform_requirement(value: Option<&str>) -> ManifestTaskPlatform {
+    value
+        .map(|value| {
+            ManifestTaskPlatform::parse(value)
+                .expect("platform was validated during deserialization")
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod validation_tests {
     use super::*;
@@ -1316,29 +1341,4 @@ catalog = "postgres"
             Some(at_limit.as_str())
         );
     }
-}
-
-/// Deserialize and canonicalize a platform requirement using Barge's grammar.
-pub(crate) fn deserialize_platform<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    use serde::Deserialize;
-    let value = Option::<String>::deserialize(deserializer)?;
-    value
-        .map(|value| {
-            ManifestTaskPlatform::parse(&value)
-                .map(|platform| platform.to_string())
-                .map_err(serde::de::Error::custom)
-        })
-        .transpose()
-}
-
-/// Parse a manifest platform value, using Barge's local requirement when omitted.
-pub fn parse_platform_requirement(value: Option<&str>) -> ManifestTaskPlatform {
-    value
-        .map(|value| {
-            ManifestTaskPlatform::parse(value)
-                .expect("platform was validated during deserialization")
-        })
-        .unwrap_or_default()
 }

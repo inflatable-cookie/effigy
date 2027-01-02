@@ -65,12 +65,15 @@ fn host_log_message_leaves_plain_text_unchanged_without_color() {
     assert_eq!(rendered, "plain\n[warn] careful\n");
 }
 
+/// Whether a script, given its repo-relative path and text, breaks a rule.
+type Violates = Box<dyn Fn(&str, &str) -> bool>;
+
 /// One rule over the first-party script inventory. `violates` gets the
 /// repo-relative path and the script text.
 struct ScriptRule {
     label: &'static str,
     message: &'static str,
-    violates: Box<dyn Fn(&str, &str) -> bool>,
+    violates: Violates,
 }
 
 #[test]
