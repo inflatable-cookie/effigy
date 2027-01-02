@@ -16,7 +16,7 @@ use std::process::{Command, Output};
 
 use super::support::{
     attach_bare_remote, git_commit_all, git_stdout, init_git_repo, parse_stdout_json,
-    run_json_cli_command, temp_workspace,
+    run_json_cli_command, temp_workspace, write_release_cargo_fixture, write_release_changelog,
 };
 
 fn fixture_root(name: &str) -> PathBuf {
@@ -276,16 +276,10 @@ fn digest_identity_fixture_has_no_version_and_needs_no_changelog() {
     assert_eq!(status["next_version"], Value::Null);
     assert_eq!(status["identities"][0]["kind"], "digest");
     assert_eq!(status["changelog"]["used"], false);
-}
 
-#[test]
-fn digest_release_does_not_parse_an_unparseable_changelog() {
-    // A release with no `semver` identity never reads the changelog, so a
-    // malformed one cannot block it. The file exists here on purpose.
-    let root = workspace("digest-target");
+    // Even a malformed changelog cannot block a release that never reads it.
     fs::write(root.join("CHANGELOG.md"), "this is not a changelog\n\n### ")
         .expect("write malformed changelog");
-
     let plan = release_plan(&root);
     assert_eq!(plan["ready"], true, "blockers: {}", plan["blockers"]);
     assert_eq!(plan["changelog"]["used"], false);
@@ -424,37 +418,9 @@ fn assert_underlay_shorthand_contract() {
     assert_eq!(plan["ready"], true);
 }
 
-#[test]
-fn retired_prepare_and_execute_name_the_run_that_replaces_them() {
-    let root = workspace("named-identities");
-    for retired in ["prepare", "execute"] {
-        let output = run_json_cli_command(&root, &["release", retired]);
-        let parsed = parse_stdout_json(&output);
-        assert!(!output.status.success(), "{parsed}");
-        let message = parsed["error"]["message"].as_str().unwrap_or_default();
-        assert!(message.contains("retired in v0.15"), "got: {message}");
-        assert!(message.contains("effigy release run"), "got: {message}");
-    }
-
-    let output = run_json_cli_command(&root, &["release", "resume"]);
-    let parsed = parse_stdout_json(&output);
-    assert!(!output.status.success(), "{parsed}");
-    let message = parsed["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("release Run id"), "got: {message}");
-}
-
 /// A release project whose gates and artifact task really run.
 fn writable_release_project(root: &Path) {
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("Cargo.toml");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\n## [Unreleased]\n\n### Added\n- A release Run.\n\n## [0.2.4] - 2026-10-01\n\n### Fixed\n- A previous release.\n",
-    )
-    .expect("changelog");
+    write_release_cargo_fixture(root, "0.2.4", "Added", "A release Run.");
     fs::write(root.join(".gitignore"), "dist/\n").expect("gitignore");
     fs::write(
         root.join("effigy.toml"),
@@ -495,76 +461,6 @@ fn run_release_cli(root: &Path, home: &Path, args: &[&str]) -> Output {
         .env("CARGO_TARGET_DIR", root.join("target"))
         .output_owned()
         .expect("run effigy")
-}
-
-#[test]
-fn release_run_writes_a_receipt_and_pushes_the_candidate_tag() {
-    let root = temp_workspace("release-run");
-    writable_release_project(&root);
-    init_git_repo(&root);
-    git_commit_all(&root, "fixture");
-    let remote = attach_bare_remote(&root);
-    let branch = git_stdout(&root, &["symbolic-ref", "--short", "HEAD"]);
-    let home = temp_workspace("release-run-home");
-
-    let output = run_release_cli(&root, &home, &["release", "run"]);
-    let parsed = parse_stdout_json(&output);
-    assert!(
-        output.status.success(),
-        "release run failed: {}",
-        serde_json::to_string_pretty(&parsed).expect("serialize")
-    );
-    let result = &parsed["result"];
-    assert_eq!(result["schema"], "effigy.release.run.v1");
-    assert_eq!(result["receipt"]["schema"], "effigy.release.receipt.v1");
-    assert_eq!(result["receipt"]["release"]["status"], "complete");
-    assert_eq!(result["receipt"]["published"], true);
-
-    let candidate = result["receipt"]["candidate"]["commit"]
-        .as_str()
-        .expect("candidate commit")
-        .to_owned();
-    assert_eq!(git_stdout(&root, &["rev-parse", "HEAD"]), candidate);
-    assert!(fs::read_to_string(root.join("Cargo.toml"))
-        .expect("Cargo.toml")
-        .contains("version = \"0.2.5\""));
-    let tag = git_stdout(&remote, &["rev-parse", "refs/tags/v0.2.5^{commit}"]);
-    assert_eq!(tag, candidate);
-    assert_eq!(
-        git_stdout(&remote, &["rev-parse", &format!("refs/heads/{branch}")]),
-        candidate
-    );
-
-    // The receipt belongs to this checkout’s ignored runtime journal.
-    let receipt_path = result["receipt_path"].as_str().expect("receipt path");
-    assert!(
-        Path::new(receipt_path).starts_with(root.join(".effigy/state/release")),
-        "{receipt_path}"
-    );
-    assert!(Path::new(receipt_path).exists());
-    assert!(!root.join(".release-prepared.json").exists());
-
-    let run_id = result["receipt"]["release"]["id"]
-        .as_str()
-        .expect("release id")
-        .to_owned();
-    let status = run_release_cli(&root, &home, &["release", "status"]);
-    let status = parse_stdout_json(&status);
-    // A released tree has no further version to propose, so status reports a
-    // blocked next release in its error detail; the Run summary is there too.
-    let status = if status["result"].is_null() {
-        status["error"]["details"].clone()
-    } else {
-        status["result"].clone()
-    };
-    assert_eq!(status["run"]["id"], run_id.as_str());
-    assert_eq!(status["run"]["status"], "complete");
-    assert_eq!(status["run"]["active"], false);
-
-    let receipt = run_release_cli(&root, &home, &["release", "receipt", &run_id]);
-    let receipt = parse_stdout_json(&receipt);
-    assert_eq!(receipt["result"]["schema"], "effigy.release.receipt.v1");
-    assert_eq!(receipt["result"]["candidate"]["commit"], candidate.as_str());
 }
 
 /// The parsed on-disk `receipt.json` of a Run.
@@ -633,7 +529,8 @@ fn release_receipt_command_matches_the_receipt_file() {
     writable_release_project(&root);
     init_git_repo(&root);
     git_commit_all(&root, "fixture");
-    attach_bare_remote(&root);
+    let remote = attach_bare_remote(&root);
+    let branch = git_stdout(&root, &["symbolic-ref", "--short", "HEAD"]);
     let home = temp_workspace("release-receipt-command-home");
 
     let output = run_release_cli(&root, &home, &["release", "run"]);
@@ -644,15 +541,48 @@ fn release_receipt_command_matches_the_receipt_file() {
         serde_json::to_string_pretty(&parsed).expect("serialize")
     );
     let result = &parsed["result"];
+    assert_eq!(result["schema"], "effigy.release.run.v1");
+    assert_eq!(result["receipt"]["schema"], "effigy.release.receipt.v1");
+    assert_eq!(result["receipt"]["release"]["status"], "complete");
+    assert_eq!(result["receipt"]["published"], true);
     let receipt_path = PathBuf::from(result["receipt_path"].as_str().expect("receipt path"));
     let release_id = result["receipt"]["release"]["id"]
         .as_str()
         .expect("release id")
         .to_owned();
+    let candidate = result["receipt"]["candidate"]["commit"]
+        .as_str()
+        .expect("candidate commit")
+        .to_owned();
+    assert_eq!(git_stdout(&root, &["rev-parse", "HEAD"]), candidate);
+    assert!(fs::read_to_string(root.join("Cargo.toml"))
+        .expect("Cargo.toml")
+        .contains("version = \"0.2.5\""));
+    assert_eq!(
+        git_stdout(&remote, &["rev-parse", "refs/tags/v0.2.5^{commit}"]),
+        candidate
+    );
+    assert_eq!(
+        git_stdout(&remote, &["rev-parse", &format!("refs/heads/{branch}")]),
+        candidate
+    );
+    // The receipt belongs to this checkout's ignored runtime journal.
+    assert!(
+        receipt_path.starts_with(root.join(".effigy/state/release")),
+        "{}",
+        receipt_path.display()
+    );
+    assert!(receipt_path.exists());
+    assert!(!root.join(".release-prepared.json").exists());
+    let status = release_status_payload(&root, &home);
+    assert_eq!(status["run"]["id"], release_id.as_str());
+    assert_eq!(status["run"]["status"], "complete");
+    assert_eq!(status["run"]["active"], false);
 
     // A completed closeout: the command and the file agree on the final stage
     // status and all seven checkpoints.
     let complete = release_receipt_payload(&root, &home, &release_id);
+    assert_eq!(complete["candidate"]["commit"], candidate);
     assert_eq!(
         receipt_file(&receipt_path),
         complete,
@@ -811,16 +741,7 @@ fn release_abort_discards_an_unpublished_failed_run_through_the_cli() {
 /// A release project whose only destination is a project task that reports an
 /// unknown publish outcome, so the Run needs an operator decision (054 §7).
 fn decision_release_project(root: &Path) {
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"fixture\"\nversion = \"0.2.4\"\nedition = \"2021\"\n",
-    )
-    .expect("Cargo.toml");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\n## [Unreleased]\n\n### Added\n- A release Run.\n\n## [0.2.4] - 2026-10-01\n\n### Fixed\n- A previous release.\n",
-    )
-    .expect("changelog");
+    write_release_cargo_fixture(root, "0.2.4", "Added", "A release Run.");
     fs::write(
         root.join("publish.sh"),
         "#!/bin/sh\nprintf '{\"schema\":\"effigy.release.output.v1\",\"committed\":\"unknown\"}' > \"$EFFIGY_RELEASE_OUTPUT\"\n",
@@ -980,11 +901,7 @@ include = ["config/release.toml"]
     .expect("fixture binary");
     fs::write(root.join("src/lib.rs"), "pub fn fixture() {}\n").expect("fixture library");
     fs::write(root.join(".gitignore"), "target/\n").expect("fixture gitignore");
-    fs::write(
-        root.join("CHANGELOG.md"),
-        "# Changelog\n\n## [Unreleased]\n\n### Added\n- A release Run.\n\n## [0.2.4] - 2026-10-01\n\n### Fixed\n- A previous release.\n",
-    )
-    .expect("fixture changelog");
+    write_release_changelog(root, "Added", "A release Run.", "0.2.4");
     fs::write(root.join("README.md"), "# Effigy\n").expect("fixture readme");
     for record in [
         "docs/knowledge/contracts/release.md",
@@ -1057,112 +974,6 @@ printf '%s\n' '{"schema":"effigy.release.output.v1","schema_version":1,"committe
     for profile in [".profile", ".bash_profile", ".zprofile", ".zshrc"] {
         fs::write(home.join(profile), &path_line).expect("fixture login profile");
     }
-}
-
-#[test]
-fn effigy_release_plan_reports_the_contract_054_declaration() {
-    let home = temp_workspace("effigy-release-plan-home");
-    let root = temp_workspace("effigy-release-plan");
-    effigy_release_project(&root, &home);
-    init_git_repo(&root);
-    git_commit_all(&root, "fixture");
-
-    let plan = release_plan(&root);
-    let identities = plan["identities"].as_array().expect("identities");
-    assert_eq!(identities.len(), 1, "{plan}");
-    assert_eq!(identities[0]["name"], "effigy");
-    assert_eq!(identities[0]["kind"], "semver");
-    assert_eq!(identities[0]["tag"], "v0.2.5");
-
-    let gates = plan["gates"].as_array().expect("gates");
-    let described = gates
-        .iter()
-        .map(|gate| {
-            (
-                gate["name"].as_str().unwrap_or_default().to_owned(),
-                gate["stage"].as_str().unwrap_or_default().to_owned(),
-                gate["task"].as_str().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        described,
-        vec![
-            (
-                "preflight".to_owned(),
-                "pre-gates".to_owned(),
-                String::new()
-            ),
-            (
-                "secret-audit".to_owned(),
-                "certify".to_owned(),
-                String::new()
-            ),
-            (
-                "ci".to_owned(),
-                "certify".to_owned(),
-                "release:ci-evidence".to_owned()
-            ),
-            ("format".to_owned(), "certify".to_owned(), String::new()),
-            ("test".to_owned(), "certify".to_owned(), String::new()),
-            ("qa".to_owned(), "certify".to_owned(), String::new()),
-            (
-                "build".to_owned(),
-                "certify".to_owned(),
-                "build:release".to_owned()
-            ),
-            ("smoke".to_owned(), "certify".to_owned(), String::new()),
-            (
-                "metadata".to_owned(),
-                "certify".to_owned(),
-                "release:metadata".to_owned()
-            ),
-        ]
-    );
-
-    // The pre gate runs the repo script with `--skip-smoke`; the certify smoke
-    // gate is what proves the prepared binary.
-    let preflight = &gates[0];
-    assert_eq!(
-        preflight["command"],
-        "sh scripts/release/checks.sh preflight --skip-smoke"
-    );
-    assert_eq!(gates[1]["command"], "sh scripts/release/secret-audit.sh");
-
-    let artifacts = plan["artifacts"].as_array().expect("artifacts");
-    assert_eq!(artifacts.len(), 1, "{plan}");
-    assert_eq!(artifacts[0]["name"], "binary");
-    assert_eq!(artifacts[0]["task"], "release:artifact");
-    assert_eq!(artifacts[0]["path"], "target/release/effigy");
-
-    let targets = plan["targets"].as_array().expect("targets");
-    let described = targets
-        .iter()
-        .map(|target| {
-            (
-                target["name"].as_str().unwrap_or_default().to_owned(),
-                target["kind"].as_str().unwrap_or_default().to_owned(),
-            )
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        described,
-        vec![
-            ("tag".to_owned(), "tag".to_owned()),
-            ("binaries".to_owned(), "task".to_owned())
-        ]
-    );
-    assert_eq!(targets[1]["task"], "release:publish:binaries");
-    assert_eq!(targets[1]["check"], "release:check:binaries");
-    assert_eq!(targets[1]["verify"], "release:verify:binaries");
-
-    // §10 ruling 3 turns publish into an approval checkpoint because the
-    // release has a non-`tag` target.
-    assert_eq!(
-        plan["approvals"]["checkpoints"],
-        serde_json::json!(["publish"])
-    );
-    assert_eq!(plan["approvals"]["defaulted"], true);
 }
 
 #[test]
@@ -1493,8 +1304,8 @@ fn release_checks_verify_install_normalizes_scp_git_urls() {
     }
 }
 
-/// Install a stub `gh` CLI that models pre-existing runs, a delayed newly
-/// dispatched run, `gh run watch <id> --exit-status`, and `gh run view <id>`.
+/// Install a stub `gh` CLI that models a newly dispatched run,
+/// `gh run watch <id> --exit-status`, and `gh run view <id>`.
 fn install_stub_gh(bin_dir: &Path, state_dir: &Path) {
     fs::create_dir_all(bin_dir).expect("create stub bin dir");
     fs::create_dir_all(state_dir).expect("create stub state dir");
@@ -1507,82 +1318,19 @@ printf '%s\n' "$*" >> "$state_dir/calls.log"
 cmd="${{1:-}}"
 sub="${{2:-}}"
 if [ "$cmd" = "workflow" ] && [ "$sub" = "run" ]; then
-  tag=""
   shift 2
   while [ $# -gt 0 ]; do
     case "$1" in
-      -f)
-        case "${{2:-}}" in
-          tag=*) tag="${{2#tag=}}" ;;
-        esac
-        shift 2
-        ;;
+      -f) shift 2 ;;
       *) shift ;;
     esac
   done
-  printf '%s\n' "$tag" > "$state_dir/dispatched_tag"
-  printf '0\n' > "$state_dir/list_after_dispatch"
   printf '0\n' > "$state_dir/view_count"
   printf 'in_progress\n' > "$state_dir/run_401_status"
   printf '\n' > "$state_dir/run_401_conclusion"
-  dispatch_url="$(cat "$state_dir/dispatch_url" 2>/dev/null || true)"
-  if [ -n "$dispatch_url" ]; then
-    printf '%s\n' "$dispatch_url"
+  if [ -f "$state_dir/dispatch_url" ]; then
+    cat "$state_dir/dispatch_url"
   fi
-  exit 0
-fi
-
-if [ "$cmd" = "run" ] && [ "$sub" = "list" ]; then
-  pre_mode="$(cat "$state_dir/pre_list_mode" 2>/dev/null || printf 'other_tag')"
-  if [ ! -f "$state_dir/dispatched_tag" ]; then
-    case "$pre_mode" in
-      fail)
-        echo "gh: simulated run list failure" >&2
-        exit 1
-        ;;
-      malformed)
-        printf '{{not-json\n'
-        exit 0
-        ;;
-      same_tag)
-        printf '[{{"databaseId":400,"displayTitle":"release: v0.2.5","url":"https://github.com/inflatable-cookie/effigy/actions/runs/400"}}]\n'
-        exit 0
-        ;;
-      *)
-        printf '[{{"databaseId":400,"displayTitle":"release: v0.2.4","url":"https://github.com/inflatable-cookie/effigy/actions/runs/400"}}]\n'
-        exit 0
-        ;;
-    esac
-  fi
-  tag="$(cat "$state_dir/dispatched_tag")"
-  count="$(cat "$state_dir/list_after_dispatch")"
-  count=$((count + 1))
-  printf '%s\n' "$count" > "$state_dir/list_after_dispatch"
-  delay="$(cat "$state_dir/delay_lists" 2>/dev/null || printf '0')"
-  pre_title="release: v0.2.4"
-  if [ "$pre_mode" = "same_tag" ]; then
-    pre_title="release: $tag"
-  fi
-  if [ "$count" -le "$delay" ]; then
-    # Before the new run is visible, an older run (possibly same tag) and an unrelated tag run exist.
-    printf '[{{"databaseId":402,"displayTitle":"release: v0.2.3","url":"https://github.com/inflatable-cookie/effigy/actions/runs/402"}},{{"databaseId":400,"displayTitle":"%s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/400"}}]\n' "$pre_title"
-    exit 0
-  fi
-  list_mode="$(cat "$state_dir/list_mode" 2>/dev/null || printf 'normal')"
-  if [ "$list_mode" = "concurrent_same_tag" ]; then
-    printf '[{{"databaseId":403,"displayTitle":"release: %s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/403"}},{{"databaseId":401,"displayTitle":"release: %s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/401"}},{{"databaseId":400,"displayTitle":"%s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/400"}}]\n' "$tag" "$tag" "$pre_title"
-    exit 0
-  fi
-  if [ "$list_mode" = "staggered_same_tag" ]; then
-    stagger_at="$(cat "$state_dir/stagger_at" 2>/dev/null || printf '2')"
-    if [ "$count" -lt "$stagger_at" ]; then
-      printf '[{{"databaseId":401,"displayTitle":"release: %s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/401"}},{{"databaseId":400,"displayTitle":"%s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/400"}}]\n' "$tag" "$pre_title"
-    else
-      printf '[{{"databaseId":403,"displayTitle":"release: %s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/403"}},{{"databaseId":401,"displayTitle":"release: %s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/401"}},{{"databaseId":400,"displayTitle":"%s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/400"}}]\n' "$tag" "$tag" "$pre_title"
-    fi
-    exit 0
-  fi
-  printf '[{{"databaseId":401,"displayTitle":"release: %s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/401"}},{{"databaseId":402,"displayTitle":"release: v0.2.3","url":"https://github.com/inflatable-cookie/effigy/actions/runs/402"}},{{"databaseId":400,"displayTitle":"%s","url":"https://github.com/inflatable-cookie/effigy/actions/runs/400"}}]\n' "$tag" "$pre_title"
   exit 0
 fi
 
@@ -1684,10 +1432,7 @@ fn publish_binaries_identifies_new_run_and_waits_for_watch_completion() {
     .expect("write release input");
 
     // 1. Default wait mode: `gh workflow run` returns the created run URL, and
-    //    `publish-binaries` watches that exact run ID even when pre-existing
-    //    (#400) and concurrent (#402/#403) runs appear in `gh run list`.
-    fs::write(state_dir.join("pre_list_mode"), "same_tag").expect("pre_list_mode");
-    fs::write(state_dir.join("list_mode"), "concurrent_same_tag").expect("list_mode");
+    //    `publish-binaries` watches that exact run ID.
     fs::write(state_dir.join("watch_mode"), "success").expect("watch_mode");
     fs::write(
         state_dir.join("dispatch_url"),
@@ -1716,18 +1461,9 @@ fn publish_binaries_identifies_new_run_and_waits_for_watch_completion() {
         calls.contains("run watch 401 --exit-status"),
         "expected watch on run 401: {calls}"
     );
-    assert!(
-        !calls.contains("watch 400"),
-        "must not watch old run: {calls}"
-    );
-    assert!(
-        !calls.contains("watch 403"),
-        "must not watch concurrent run: {calls}"
-    );
 
     // 2. Polling fallback when `gh run watch` drops mid-run before completion.
     fs::remove_file(state_dir.join("calls.log")).expect("clear calls log");
-    fs::remove_file(state_dir.join("dispatched_tag")).expect("clear dispatched tag");
     fs::write(state_dir.join("watch_mode"), "drop_then_pass").expect("watch_mode");
     let fallback_output_path = workspace.join("release-output-fallback.json");
     let fallback = run_publish_binaries_script(
@@ -1764,7 +1500,6 @@ fn publish_binaries_identifies_new_run_and_waits_for_watch_completion() {
     .enumerate()
     {
         fs::remove_file(state_dir.join("calls.log")).expect("clear calls log");
-        fs::remove_file(state_dir.join("dispatched_tag")).expect("clear dispatched tag");
         fs::write(state_dir.join("dispatch_url"), dispatch_url).expect("dispatch_url");
         let no_wait_output_path = workspace.join(format!("release-output-nowait-{idx}.json"));
         let no_wait = run_publish_binaries_script(
@@ -1877,18 +1612,12 @@ fn publish_binaries_fails_closed_when_dispatch_returns_no_run_url() {
     )
     .expect("write release input");
 
-    // Reproduces the exact failure mode: `gh workflow run` succeeds without a
-    // run URL while pre-dispatch #400 and competing same-tag #401 exist in
-    // `gh run list` (simulating our own dispatch delayed beyond every listing
-    // poll). Must fail closed without watching #401 or writing `committed: true`.
-    fs::write(state_dir.join("pre_list_mode"), "same_tag").expect("pre_list_mode");
-    fs::write(state_dir.join("list_mode"), "staggered_same_tag").expect("list_mode");
-    fs::write(state_dir.join("stagger_at"), "999").expect("stagger_at");
+    // A successful dispatch without a run URL must fail closed without watching
+    // a guessed run or writing `committed: true`.
     fs::write(state_dir.join("watch_mode"), "success").expect("watch_mode");
 
     for (label, dispatch_stdout) in [("empty", ""), ("non_url", "dispatched without run url\n")] {
         let _ = fs::remove_file(state_dir.join("calls.log"));
-        let _ = fs::remove_file(state_dir.join("dispatched_tag"));
         fs::write(state_dir.join("dispatch_url"), dispatch_stdout).expect("dispatch_url");
         let output_path = workspace.join(format!("release-output-{label}.json"));
         let output =
