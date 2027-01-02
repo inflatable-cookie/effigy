@@ -219,6 +219,15 @@ refresh, or verification fails, Effigy restores every affected lockfile along
 with its own config and ignore-file changes, so the consumer checkout is left
 exactly as it was.
 
+The link records its desired state before writing the Cargo patch and marks
+the record verified only after Cargo resolution checks pass. If `effigy deps
+link cargo` is killed at any point, `effigy deps status cargo` reports the
+record as an unfinished link and `effigy deps unlink cargo <library-path>`
+removes the managed block, ledger record, and lockfile baseline to restore the
+original Cargo config and `Cargo.lock` bytes. Unlink also handles a record
+whose patch was never written, and links recorded by older versions still
+unlink. A failed link that was not interrupted rolls back its record too.
+
 Cargo verification or a consumer build can rewrite affected `Cargo.lock`
 entries while the patch is active. That is expected local state, but it is a
 do-not-commit condition:

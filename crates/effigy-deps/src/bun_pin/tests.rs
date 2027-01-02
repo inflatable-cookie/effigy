@@ -738,6 +738,7 @@ fn active_nested_root_link_refuses_pin_from_the_nested_root() {
         }],
         cargo_resolutions: Vec::new(),
         cargo_ownership: None,
+        cargo_pending_verification: false,
     });
     RepoLinkStateStore::for_repo(&checkout)
         .write(&state)
@@ -782,6 +783,7 @@ fn active_effigy_link_refuses_pin_before_consumer_inventory_or_manifest_write() 
         }],
         cargo_resolutions: Vec::new(),
         cargo_ownership: None,
+        cargo_pending_verification: false,
     });
     RepoLinkStateStore::for_repo(&consumer)
         .write(&state)
