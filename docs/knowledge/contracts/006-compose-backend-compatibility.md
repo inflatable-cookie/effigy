@@ -225,11 +225,12 @@ Target compatibility case:
 ### Container secret runtime files
 
 Docker Compose and Colima use the same file delivery for Effigy vault values.
-Effigy stages owner-only runtime files before a generated stack starts and
+Effigy stages owner-only runtime files before a generated stack or inline workspace starts and
 mounts the directory read-only at the primary service's configured secret path
 (`/run/effigy/secrets` by default). The generated Compose document contains the
 mount and its paths. Vault values stay out of Compose interpolation,
-environment overrides, argv and labels.
+environment overrides, argv and labels. The private host store lives outside
+the checkout, and Compose build inputs that overlap the store are refused.
 
 A Colima VM can read only paths its profile shares. The preflight reads that
 profile's `colima.yaml`. The default share is the operator's home. A nonempty

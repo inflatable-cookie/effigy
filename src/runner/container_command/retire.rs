@@ -469,8 +469,18 @@ fn cleanup_retired_secrets(
     checkout: &Path,
     projects: Option<&BTreeSet<String>>,
 ) -> Result<(), RunnerError> {
-    let root = checkout.join(".effigy/runtime/secrets");
-    let entries = match std::fs::read_dir(&root) {
+    let current = effigy_containers::runtime_secret_checkout_dir(checkout)?;
+    for root in [current, checkout.join(".effigy/runtime/secrets")] {
+        cleanup_retired_secret_root(&root, projects)?;
+    }
+    Ok(())
+}
+
+fn cleanup_retired_secret_root(
+    root: &Path,
+    projects: Option<&BTreeSet<String>>,
+) -> Result<(), RunnerError> {
+    let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {

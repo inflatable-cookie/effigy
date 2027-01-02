@@ -4,15 +4,13 @@
 pub enum WorkspaceIntegrationStep {
     Readiness,
     Permissions,
-    Secrets,
     Routes,
     HostIntegrations,
 }
 
-pub(super) const STEPS: [WorkspaceIntegrationStep; 5] = [
+pub(super) const STEPS: [WorkspaceIntegrationStep; 4] = [
     WorkspaceIntegrationStep::Readiness,
     WorkspaceIntegrationStep::Permissions,
-    WorkspaceIntegrationStep::Secrets,
     WorkspaceIntegrationStep::Routes,
     WorkspaceIntegrationStep::HostIntegrations,
 ];

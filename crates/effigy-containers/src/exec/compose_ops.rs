@@ -204,6 +204,18 @@ fn build_compose_for_up(
             stderr: reason,
         }
     })?;
+    crate::validate_secret_build_contexts(
+        repo_root,
+        policy,
+        &spec.files,
+        spec.working_dir.as_deref(),
+    )
+    .map_err(|error| ContainerExecError::Failure {
+        command: command.to_owned(),
+        code: None,
+        stdout: String::new(),
+        stderr: error.to_string(),
+    })?;
     Compose::new(spec).map_err(|error| map_barge_error(command, error))
 }
 
@@ -409,6 +421,7 @@ pub fn run_compose_up_with_volumes(
 ) -> Result<(Output, Vec<UpVolumeEntry>), ContainerExecError> {
     let _bringup_guard =
         super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
+    let compose = build_compose_for_up(repo_root, policy, request, label)?;
     let admission = admit_compose_volume_up(repo_root, policy, reuse_policy, deadline)?;
     if let Some(callback) = on_admitted {
         callback(&admission.volumes);
@@ -417,7 +430,6 @@ pub fn run_compose_up_with_volumes(
         compose_target_for_repo(repo_root, policy),
         Ok(ComposeTarget::Nerdctl(_))
     );
-    let compose = build_compose_for_up(repo_root, policy, request, label)?;
     let output = run_barge_compose_up_observed(
         repo_root,
         policy,

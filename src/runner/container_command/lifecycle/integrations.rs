@@ -1,8 +1,5 @@
 use super::report::detached_activation_error;
 use crate::runner::container_command::closeout::finish_container_up_failure;
-use crate::runner::container_command::secret_env::{
-    materialize_container_secret_runtime, ResolvedContainerSecretRuntime,
-};
 use crate::runner::container_command::steps::ProgressSource;
 use crate::runner::container_command::support::install_primary_service_tcp_alias_hosts;
 use crate::runner::container_command::{
@@ -112,7 +109,6 @@ pub(super) struct RuntimeIntegrationState {
 pub(super) struct RuntimeIntegrationContext<'a> {
     pub(super) root: &'a Path,
     pub(super) policy: &'a EffectiveContainerPolicy,
-    pub(super) secrets: &'a ResolvedContainerSecretRuntime,
     pub(super) host_process_secrets: &'a [(String, effigy_env::secret::SecretString)],
     pub(super) container_name: Option<&'a str>,
     pub(super) outcome: IntegrationOutcomePolicy,
@@ -134,12 +130,7 @@ impl RuntimeIntegrationContext<'_> {
         deadline: Option<std::time::Instant>,
     ) -> Result<(), RunnerError> {
         use workspace_integrations::WorkspaceIntegrationStep as Step;
-        let Self {
-            root,
-            policy,
-            secrets,
-            ..
-        } = *self;
+        let Self { root, policy, .. } = *self;
         if step == Step::Readiness {
             // Readiness has already decided Running and health. Binding shares
             // its observation budget rather than asking a fresh question.
@@ -157,8 +148,8 @@ impl RuntimeIntegrationContext<'_> {
         match step {
             Step::Readiness => unreachable!("binding was handled above"),
             Step::Permissions => {
-                // Repair disposable cache/build volume ownership before secrets
-                // or exposure, on first creation, reuse and handover alike.
+                // Repair disposable cache/build volume ownership before
+                // exposure, on first creation, reuse and handover alike.
                 self.stage(1, "preparing workspace permissions");
                 let prepare = || {
                     crate::runner::workspace_command::ensure_workspace_permissions_ready(
@@ -169,16 +160,6 @@ impl RuntimeIntegrationContext<'_> {
                     )
                 };
                 ensure_up_workspace_permissions(policy, prepare)?;
-            }
-            Step::Secrets => {
-                self.stage(2, "materializing secrets");
-                let delivered =
-                    materialize_container_secret_runtime(root, policy, secrets, binding)?;
-                // A service this bring-up started read nothing yet: the
-                // delivery names the keys it would have to restart for.
-                for warning in delivered {
-                    eprintln!("[warn] {warning}");
-                }
             }
             Step::Routes => {
                 self.stage(3, "checking pinned host ports");

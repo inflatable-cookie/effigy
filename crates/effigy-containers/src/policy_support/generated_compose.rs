@@ -549,10 +549,17 @@ pub(crate) fn resolve_compose_source(
     if let Some(secrets) = &config.secrets {
         let runtime_dir = secrets.runtime_dir();
         let primary = config.primary_service.as_deref().unwrap_or_default();
-        let stage_root = repo_root.join(".effigy/runtime/secrets");
+        let source = crate::runtime_secret_stage_dir(repo_root, container_name)?;
+        let stage_root = crate::runtime_secrets::runtime_secret_store()?;
         for (name, service) in &mut compose_document.services {
             if name != primary {
                 hide_staged_secrets(repo_root, &stage_root, name, service)?;
+                hide_staged_secrets(
+                    repo_root,
+                    &repo_root.join(".effigy/runtime/secrets"),
+                    name,
+                    service,
+                )?;
             }
         }
         let service = compose_document.services.get_mut(primary).ok_or_else(|| {
@@ -582,7 +589,6 @@ pub(crate) fn resolve_compose_source(
                 YamlValue::String("1".to_owned()),
             );
         }
-        let source = stage_root.join(container_name);
         service.append_mounts(&[format!("{}:{runtime_dir}:ro", source.display())]);
     }
     // The checkout label, fence and generation name the checkout that owns
@@ -2407,7 +2413,9 @@ catalog = "nginx"
         let service = &document["services"]["app"];
         let mount = format!(
             "{}:/run/effigy/secrets:ro",
-            root.join(".effigy/runtime/secrets/web").display()
+            crate::runtime_secret_stage_dir(&root, "web")
+                .expect("secret stage")
+                .display()
         );
         assert!(service["volumes"]
             .as_sequence()

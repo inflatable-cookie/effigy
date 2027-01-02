@@ -138,8 +138,14 @@ fn validate_compose_backend_host_paths(
     let Some(shares) = colima_profile_shares(&policy.profile) else {
         return Ok(());
     };
+    let secret_stage = policy
+        .secret_runtime_dir
+        .as_ref()
+        .map(|_| crate::runtime_secret_stage_dir(repo_root, &policy.name))
+        .transpose()?;
     for path in std::iter::once(host_source)
         .chain(policy.compose_files.iter().map(std::path::PathBuf::as_path))
+        .chain(secret_stage.as_deref())
     {
         if shares.covers(path) {
             continue;

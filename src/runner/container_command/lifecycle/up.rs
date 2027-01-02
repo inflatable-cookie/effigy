@@ -818,7 +818,6 @@ pub(super) fn complete_container_up_runtime_integrations(
     let context = RuntimeIntegrationContext {
         root: repo_root,
         policy: &plan.policy,
-        secrets: &plan.secret_runtime,
         host_process_secrets: &plan.host_process_secrets,
         container_name: plan.requested_container.as_deref(),
         outcome: match plan.attach_mode {

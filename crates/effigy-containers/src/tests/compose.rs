@@ -1523,7 +1523,9 @@ working_dir = "/var/www/html"
         assert!(
             compose.contains(&format!(
                 "{}:/run/effigy/secrets:ro",
-                root.join(".effigy/runtime/secrets/web").display()
+                crate::runtime_secret_stage_dir(&root, "web")
+                    .expect("secret stage")
+                    .display()
             )),
             "{compose}"
         );

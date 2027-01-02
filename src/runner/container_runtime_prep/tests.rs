@@ -1,10 +1,9 @@
 use super::{
     activate_container_runtime_plan_for_task_using, candidate_host_mount_paths,
-    deliver_applied_runtime_secret_files_with, ensure_exec_container_running_with,
-    ensure_runtime_gateway_readiness_stage_using, ensure_runtime_running_stage,
-    prepare_host_bind_mount_dirs, run_runtime_compose_up_stage, run_runtime_prep_steps,
-    run_task_apply, runtime_activation_plan_from_request, runtime_activation_report_for_result,
-    validate_policy_runtime, ActivationRequest,
+    ensure_exec_container_running_with, ensure_runtime_gateway_readiness_stage_using,
+    ensure_runtime_running_stage, prepare_host_bind_mount_dirs, run_runtime_compose_up_stage,
+    run_runtime_prep_steps, run_task_apply, runtime_activation_plan_from_request,
+    runtime_activation_report_for_result, validate_policy_runtime, ActivationRequest,
 };
 use crate::runner::container_command::secret_env::ResolvedContainerSecretRuntime;
 use crate::runner::error::RunnerError;
@@ -499,99 +498,143 @@ fn runtime_compose_up_stage_propagates_a_compose_failure() {
 }
 
 #[test]
-fn task_apply_stages_runtime_secrets_before_compose_and_preserves_failed_apply() {
+fn task_apply_stages_and_clears_runtime_secrets_before_compose_on_both_sources() {
     let repo = tempfile::tempdir().expect("checkout");
+    let home = tempfile::tempdir().expect("private Effigy home");
     let root = repo.path();
-    let mut policy = test_policy(root.join("compose.yml"));
-    policy.repo_root = root.to_path_buf();
-    policy.compose_source = EffectiveComposeSource::Generated;
-    policy.secret_runtime_dir = Some(effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR.into());
-    let secret = || resolved_runtime(vec![("TOKEN".to_owned(), OsString::from("startup-value"))]);
-    let apply = |fail| {
-        run_task_apply(
-            root,
-            &policy,
-            false,
-            |_| Ok(Vec::new()),
-            |_| Ok(secret()),
-            |_, _, _, _| {
-                assert!(std::fs::read_to_string(
-                    root.join(".effigy/runtime/secrets/web/runtime.json")
+    fs::write(
+        root.join("effigy.toml"),
+        "[secrets]\nbackend = 'effigy-vault'\n[secrets.keys.token]\ntargets = ['containers']\n",
+    )
+    .unwrap();
+    effigy_containers::with_test_effigy_home(home.path(), || {
+        for (name, source) in [
+            ("web", EffectiveComposeSource::Generated),
+            ("inline", EffectiveComposeSource::Direct),
+        ] {
+            let dir = effigy_containers::runtime_secret_stage_dir(root, name).unwrap();
+            let policy = if source == EffectiveComposeSource::Direct {
+                effigy_containers::load_inline_workspace_container_policy(
+                    root,
+                    name,
+                    &effigy_manifest::ManifestInlineWorkspaceContainerConfig {
+                        image: Some("alpine:3.20".to_owned()),
+                        ..Default::default()
+                    },
+                    Some("/workspace"),
                 )
-                .unwrap()
-                .contains("startup-value"));
-                if fail {
-                    Err(RunnerError::task_invocation("compose failed"))
+                .expect("inline Compose render")
+            } else {
+                let mut policy = test_policy(root.join("compose.yml"));
+                policy.repo_root = root.to_path_buf();
+                policy.name = name.to_owned();
+                policy.compose_source = source;
+                policy.secret_runtime_dir =
+                    Some(effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR.into());
+                policy
+            };
+            let apply = |populated, fail| {
+                let env = if populated {
+                    vec![("TOKEN".to_owned(), OsString::from("startup-value"))]
                 } else {
-                    Ok(())
-                }
-            },
-        )
-    };
-    apply(false).expect("apply");
-    assert!(root
-        .join(".effigy/runtime/secrets/web/runtime.env")
-        .exists());
-    apply(true).expect_err("failed apply");
-    assert!(root
-        .join(".effigy/runtime/secrets/web/runtime.json")
-        .exists());
+                    Vec::new()
+                };
+                run_task_apply(
+                    root,
+                    &policy,
+                    false,
+                    |_| Ok(Vec::new()),
+                    |_| Ok(resolved_runtime(env)),
+                    |_, policy, _, _| {
+                        if source == EffectiveComposeSource::Direct {
+                            let compose = policy.read_compose(&policy.compose_files[0]).unwrap();
+                            assert!(compose
+                                .contains(&format!("{}:/run/effigy/secrets:ro", dir.display())));
+                        }
+                        let env = fs::read_to_string(dir.join("runtime.env")).unwrap();
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&fs::read(dir.join("runtime.json")).unwrap())
+                                .unwrap();
+                        if populated {
+                            assert!(env.contains("startup-value"));
+                            assert_eq!(json["TOKEN"], "startup-value");
+                        } else {
+                            assert!(env.is_empty());
+                            assert_eq!(json, serde_json::json!({}));
+                        }
+                        if fail {
+                            Err(RunnerError::task_invocation("compose failed"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+            };
+            apply(true, false).expect("startup sees the populated files");
+            apply(true, true).expect_err("failed apply still leaves a consistent pair");
+            apply(false, false).expect("startup sees the cleared files");
+        }
+    });
 }
 
 #[test]
 fn task_apply_starts_shared_services_and_delivers_secrets_before_the_one_apply() {
-    let repo_root = temp_test_dir("task-apply-secrets");
-    let mut policy = test_policy(PathBuf::from("docker-compose.yml"));
-    policy.secret_runtime_dir = Some(effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR.into());
-    let order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let home = tempfile::tempdir().expect("private Effigy home");
+    effigy_containers::with_test_effigy_home(home.path(), || {
+        let repo_root = temp_test_dir("task-apply-secrets");
+        let mut policy = test_policy(PathBuf::from("docker-compose.yml"));
+        policy.secret_runtime_dir =
+            Some(effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR.into());
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    let shared_order = Arc::clone(&order);
-    let secrets_order = Arc::clone(&order);
-    run_task_apply(
-        &repo_root,
-        &policy,
-        true,
-        move |_| {
-            shared_order
-                .lock()
-                .expect("order lock")
-                .push("shared".to_owned());
-            Ok(vec!["db [mariadb] -> host.docker.internal:49153".to_owned()])
-        },
-        move |_| {
-            secrets_order
-                .lock()
-                .expect("order lock")
-                .push("secrets".to_owned());
-            Ok(resolved_runtime(vec![(
-                "DB_PASSWORD".to_owned(),
-                OsString::from("from-the-vault"),
-            )]))
-        },
-        {
-            let apply_order = Arc::clone(&order);
-            move |_, policy, args, label| {
-                apply_order
+        let shared_order = Arc::clone(&order);
+        let secrets_order = Arc::clone(&order);
+        run_task_apply(
+            &repo_root,
+            &policy,
+            true,
+            move |_| {
+                shared_order
                     .lock()
                     .expect("order lock")
-                    .push("apply".to_owned());
-                assert_eq!(label, "docker compose up");
-                assert_eq!(args, effigy_containers::compose::compose_up_args(policy));
-                Ok(())
-            }
-        },
-    )
-    .expect("the task apply succeeds");
+                    .push("shared".to_owned());
+                Ok(vec!["db [mariadb] -> host.docker.internal:49153".to_owned()])
+            },
+            move |_| {
+                secrets_order
+                    .lock()
+                    .expect("order lock")
+                    .push("secrets".to_owned());
+                Ok(resolved_runtime(vec![(
+                    "DB_PASSWORD".to_owned(),
+                    OsString::from("from-the-vault"),
+                )]))
+            },
+            {
+                let apply_order = Arc::clone(&order);
+                move |_, policy, args, label| {
+                    apply_order
+                        .lock()
+                        .expect("order lock")
+                        .push("apply".to_owned());
+                    assert_eq!(label, "docker compose up");
+                    assert_eq!(args, effigy_containers::compose::compose_up_args(policy));
+                    Ok(())
+                }
+            },
+        )
+        .expect("the task apply succeeds");
 
-    assert_eq!(
-        *order.lock().expect("order lock"),
-        vec![
-            "secrets".to_owned(),
-            "shared".to_owned(),
-            "apply".to_owned()
-        ],
-        "resolve secrets before starting any services"
-    );
+        assert_eq!(
+            *order.lock().expect("order lock"),
+            vec![
+                "secrets".to_owned(),
+                "shared".to_owned(),
+                "apply".to_owned()
+            ],
+            "resolve secrets before starting any services"
+        );
+    });
 }
 
 #[test]
@@ -1160,39 +1203,6 @@ fn resolved_runtime(env: Vec<(String, OsString)>) -> ResolvedContainerSecretRunt
     }
 }
 
-/// A reused stack still receives the runtime files this session resolved: a
-/// direct `container up` outside a `dev` session cannot resolve the session's
-/// optional keys, so the apply's own values are what a borrowed stack must be
-/// given (effigy#1036).
-#[test]
-fn a_task_apply_delivers_runtime_files_it_resolved_and_never_writes_empty_ones() {
-    let delivered = std::cell::Cell::new(0usize);
-    let warnings = deliver_applied_runtime_secret_files_with(
-        &resolved_runtime(vec![(
-            "MAILCHIMP_API_KEY".to_owned(),
-            OsString::from("mc-value"),
-        )]),
-        |secrets| {
-            delivered.set(secrets.env.len());
-            Ok(vec!["a restart names MAILCHIMP_API_KEY".to_owned()])
-        },
-    )
-    .expect("a resolved runtime-file delivery writes");
-    assert_eq!(delivered.get(), 1, "the resolved key is delivered");
-    assert_eq!(
-        warnings,
-        vec!["a restart names MAILCHIMP_API_KEY".to_owned()],
-        "the delivery's refresh warnings reach its caller"
-    );
-
-    // An empty delivery is never written: the undelivered keys already warned,
-    // and an empty runtime file reads as "no secrets configured".
-    deliver_applied_runtime_secret_files_with(&resolved_runtime(Vec::new()), |_| {
-        panic!("an empty runtime-file delivery must not write")
-    })
-    .expect("an empty delivery is not a failure");
-}
-
 /// Exec preparation ensures the resolved backend, never Colima (effigy#1087).
 ///
 /// This fixture declares no `effigy.toml`, so preparation stops at the exec
@@ -1674,11 +1684,15 @@ exit 0
     }
 
     fn secret_env_path(&self) -> PathBuf {
-        self.repo.join(".effigy/runtime/secrets/web/runtime.env")
+        effigy_containers::runtime_secret_stage_dir(&self.repo, "web")
+            .unwrap()
+            .join("runtime.env")
     }
 
     fn secret_json_path(&self) -> PathBuf {
-        self.repo.join(".effigy/runtime/secrets/web/runtime.json")
+        effigy_containers::runtime_secret_stage_dir(&self.repo, "web")
+            .unwrap()
+            .join("runtime.json")
     }
 }
 

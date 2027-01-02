@@ -4737,19 +4737,56 @@ fn cli_container_up_default_secret_delivery_uses_runtime_files_on_both_backends(
         let root = fs::canonicalize(private.path()).expect("canonical fixture root");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health");
         let port = listener.local_addr().expect("addr").port();
-        write_container_fixture_without_host_ports(
-            &root,
-            Some(&format!("tcp://127.0.0.1:{port}")),
-            "./app:/workspace",
-        );
+        fs::create_dir_all(root.join("app")).expect("checkout source");
+        fs::write(
+            root.join("effigy.toml"),
+            format!(
+                r#"
+[containers]
+default = "web"
+[containers.web]
+driver = "colima"
+profile = "dev"
+project_name = "fixture-web-dev"
+primary_service = "app"
+working_dir = "/workspace"
+[containers.web.health]
+check = "tcp://127.0.0.1:{port}"
+timeout_secs = 2
+[containers.web.host]
+mounts = ["./app:/workspace"]
+[containers.web.services.app]
+catalog = "checkout-copy"
+"#
+            ),
+        )
+        .expect("manifest");
+        let catalog = root.join("infra/dev/catalog/checkout-copy");
+        fs::create_dir_all(&catalog).expect("catalog");
+        fs::write(
+            catalog.join("service.toml"),
+            "[service]\nname = 'checkout-copy'\ndescription = 'Fixture build'\n",
+        )
+        .unwrap();
+        fs::write(
+            catalog.join("compose.fragment.yml"),
+            format!("services:\n  '{{{{ service_name }}}}':\n    build:\n      context: '{}'\n      dockerfile: Dockerfile\n    command: [sh, -lc, 'sleep 3600']\n", root.display()),
+        ).expect("write checkout build");
+        fs::write(root.join("Dockerfile"), "FROM alpine:3.20\nCOPY . /app\n")
+            .expect("write checkout-copying Dockerfile");
         append_required_container_secret(&root);
         let (bin_dir, colima_state) = install_fake_container_runtime(&root);
         let docker_args = root.join("docker-args.log");
         let colima_args = root.join("colima-args.log");
         let log_follow = root.join("log-follow.marker");
-        let runtime_dir = root.join(".effigy/runtime/secrets/web");
         let read_marker = root.join("backend-saw-runtime-files");
-        let home = private_home(&root);
+        let private_home = tempfile::tempdir().expect("private home outside the build context");
+        let home = private_home.path().canonicalize().expect("canonical home");
+        let runtime_dir = effigy_containers::with_test_effigy_home(&home.join(".effigy"), || {
+            effigy_containers::runtime_secret_stage_dir(&root, "web")
+        })
+        .expect("runtime directory");
+        assert!(!runtime_dir.starts_with(&root));
         let path = format!(
             "{}:{}",
             bin_dir.display(),
@@ -4838,13 +4875,39 @@ fn cli_container_up_default_secret_delivery_uses_runtime_files_on_both_backends(
                 VALUES.iter().all(|value| !rendered.contains(value)),
                 "secret in Compose"
             );
+            let compose: serde_yaml::Value = serde_yaml::from_str(&rendered).unwrap();
+            let build = &compose["services"]["app"]["build"];
+            let context = build["context"].as_str().map(std::path::PathBuf::from);
             rendered.contains(&mount)
+                && context.as_deref() == Some(root.as_path())
+                && build["dockerfile"].as_str() == Some("Dockerfile")
         }));
         assert!(!home.join(".effigy/compose-env").exists());
         assert_runtime_fixture_only_has_secrets_in_delivery_files(&root, &runtime_dir, &VALUES);
+        assert_runtime_fixture_only_has_secrets_in_delivery_files(&home, &runtime_dir, &VALUES);
         let down = run("down");
         assert!(down.status.success(), "{backend} down failed: {down:?}");
         assert!(!runtime_dir.exists());
+
+        let fragment = catalog.join("compose.fragment.yml");
+        let previous = fs::read_to_string(&fragment).expect("read build fragment");
+        fs::write(
+            &fragment,
+            previous.replace(root.to_str().unwrap(), home.to_str().unwrap()),
+        )
+        .expect("point the build at an ancestor of the secret store");
+        let refused = run("up");
+        assert!(!refused.status.success(), "unsafe build reached Compose");
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            output.contains("build context overlaps Effigy runtime secret storage"),
+            "{output}"
+        );
+        assert_eq!(fs::read_to_string(&read_marker).unwrap().lines().count(), 2);
     }
 }
 

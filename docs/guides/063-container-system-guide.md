@@ -49,7 +49,7 @@ Local container bring-ups can use the adjacent local-dev vault key without a
 prompt, including `container up` and tasks that start the container. CI and
 isolated external task sources do not use that key.
 
-Generated stacks mount staged secret files read-only at `/run/effigy/secrets`
+Generated stacks and inline workspaces mount staged secret files read-only at `/run/effigy/secrets`
 before the primary service starts. They survive container restarts and teardown
 removes them. See the [secrets guide](075-secrets-and-vault-guide.md) for
 configuration and refresh behavior.

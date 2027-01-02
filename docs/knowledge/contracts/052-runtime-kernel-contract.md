@@ -3036,9 +3036,9 @@ workspace is admitted:
   guest path, an entry whose source cannot be proven, and anything overlapping
   the guest's `/run/effigy` store are refused by name. The sole exception is
   the runtime secrets mount: its target must be
-  `/run/effigy/secrets`, its source the checkout's
-  `.effigy/runtime/secrets/<container>` (and not a dangling symlink), and its
-  mount read-only.
+  `/run/effigy/secrets`, its source the environment’s private staging directory
+  under `~/.effigy/container-runtime-secrets/`, and its mount read-only. Its
+  source must resolve without dangling symlinks.
 
 Ordinary source edits and task outputs in the mounted checkout are workspace
 files, not host records. The context's authoritative inputs are host
