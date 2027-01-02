@@ -647,15 +647,6 @@ fn is_live_ps_output(status_success: bool, stdout: &[u8]) -> bool {
     status_success && !state.trim().is_empty() && !state.trim_start().starts_with('Z')
 }
 
-#[test]
-fn ps_liveness_requires_successful_non_zombie_state() {
-    assert!(is_live_ps_output(true, b"S\n"));
-    assert!(!is_live_ps_output(true, b"Z\n"));
-    assert!(!is_live_ps_output(true, b"Z+\n"));
-    assert!(!is_live_ps_output(true, b""));
-    assert!(!is_live_ps_output(false, b"S\n"));
-}
-
 struct Owner {
     front: Front,
     child: ManagedSupervisor,

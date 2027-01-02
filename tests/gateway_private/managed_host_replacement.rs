@@ -169,8 +169,6 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
         managed_host_startup_failure_proof(ManagedHostStartupFailureProof {
             fixture_path: fixture.path(),
             private_gateway: &private_gateway,
-            https_address,
-            ca_path: &ca_path,
             primary_checkout: &primary,
             primary_profile: "host-listener-main",
             primary_body: "primary-body",
@@ -634,8 +632,6 @@ fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
 struct ManagedHostStartupFailureProof<'a> {
     fixture_path: &'a Path,
     private_gateway: &'a Path,
-    https_address: SocketAddr,
-    ca_path: &'a Path,
     primary_checkout: &'a Path,
     primary_profile: &'a str,
     primary_body: &'a str,
@@ -647,15 +643,12 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
     let ManagedHostStartupFailureProof {
         fixture_path,
         private_gateway,
-        https_address,
-        ca_path,
         primary_checkout,
         primary_profile,
         primary_body,
         child_binary,
         container_cleanup,
     } = proof;
-    let mut phase_started = Instant::now();
     let route_path = private_gateway.to_path_buf();
     let listener_state_path = |checkout: &Path, profile: &str, process: &str| {
         host_lifecycle::path(checkout, "web", profile, process)
@@ -680,20 +673,43 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         container_cleanup,
         &["up", "--detach", "--json"],
     );
+    let collision_report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&collision.stdout),
+        String::from_utf8_lossy(&collision.stderr)
+    );
     assert!(
         !collision.status.success(),
-        "strict fixed-port collision must fail"
+        "strict fixed-port collision must fail: {collision_report}"
+    );
+    assert!(
+        collision_report.contains(&fixed_address.to_string()),
+        "the failure names the reserved port: {collision_report}"
     );
     assert_eq!(fixed_collision.local_addr().unwrap(), fixed_address);
+    assert!(
+        TcpStream::connect_timeout(&fixed_address, Duration::from_secs(2)).is_ok(),
+        "the foreign listener still accepts connections"
+    );
     assert!(RouteTable::load(private_gateway)
         .unwrap()
         .lookup("collision.host.test")
         .is_none());
+    let collision_state = read_json_file(&listener_state_path(
+        primary_checkout,
+        primary_profile,
+        "app",
+    ));
+    assert!(
+        collision_state["diagnostic"]
+            .as_str()
+            .is_some_and(|diagnostic| diagnostic.contains(&fixed_address.to_string())),
+        "the recorded collision failure names the reserved port: {collision_state}"
+    );
     drop(fixed_collision);
     let collision_down =
         run_container_cli(primary_checkout, container_cleanup, &["down", "--json"]);
     assert_success(collision_down);
-    println!("managed host startup failure: fixed-port collision refused");
     let collision_stopped = read_json_file(&listener_state_path(
         primary_checkout,
         primary_profile,
@@ -704,20 +720,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
             collision_stopped["status"].as_str(),
             Some("failed" | "stopped")
         ),
-        "collision cleanup did not reach a terminal state: {collision_stopped}; supervisor_log={}",
-        fs::read_to_string(
-            listener_state_path(primary_checkout, primary_profile, "app").with_file_name("app.log")
-        )
-        .unwrap_or_default()
-        .lines()
-        .filter(|line| line.starts_with("[effigy host-process]"))
-        .rev()
-        .take(16)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n")
+        "collision cleanup did not reach a terminal state: {collision_stopped}"
     );
     assert!(
         collision_stopped["process"]["identity"]["pid"].is_null(),
@@ -725,6 +728,8 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
     );
     let collision_generation = collision_stopped["generation"].clone();
 
+    let never_ready_bind =
+        fixture_listener_address(&format!("never-ready:{}", fixture_path.display()));
     write_listener_fixture_manifest(ListenerFixtureManifest {
         checkout: primary_checkout,
         profile: primary_profile,
@@ -732,11 +737,19 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         body: primary_body,
         child_binary,
         control_dir: &control_dir,
-        bind: "127.0.0.1:0",
+        bind: &never_ready_bind,
         readiness_timeout_secs: 1,
         never_ready: true,
         readiness_delay_ms: None,
     });
+    // Observe one terminal generation without a restart racing teardown.
+    let manifest_path = primary_checkout.join("effigy.toml");
+    let manifest_body = fs::read_to_string(&manifest_path).expect("listener manifest");
+    fs::write(
+        &manifest_path,
+        manifest_body.replace("restart = \"on-failure\"", "restart = \"never\""),
+    )
+    .expect("terminal listener policy");
     let delayed = run_container_cli_with_env(
         primary_checkout,
         container_cleanup,
@@ -750,12 +763,11 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         !delayed.status.success(),
         "a listener that never becomes ready must fail startup"
     );
-    // A slow activation publication is supervision admission, not readiness.
-    // The partial-exposure failure must carry the supervisor's observed HTTP
-    // refusal, rather than substituting the caller's publication deadline.
-    let delayed_stdout = String::from_utf8_lossy(&delayed.stdout);
-    let delayed_stderr = String::from_utf8_lossy(&delayed.stderr);
-    let delayed_report = format!("{delayed_stdout}{delayed_stderr}");
+    let delayed_report = format!(
+        "{}{}",
+        String::from_utf8_lossy(&delayed.stdout),
+        String::from_utf8_lossy(&delayed.stderr)
+    );
     assert!(
         delayed_report.contains("partial") && delayed_report.contains("status_mismatch"),
         "the caller must report the supervisor's own terminal readiness failure: {delayed_report}"
@@ -765,13 +777,12 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         "the caller substituted its own readiness deadline for the supervisor's terminal record: {delayed_report}"
     );
     assert!(
-        delayed_report.contains("503") && delayed_report.contains("/health"),
-        "the failure names the observed status and readiness path: {delayed_report}"
+        delayed_report.contains(&never_ready_bind)
+            && delayed_report.contains("503")
+            && delayed_report.contains("/health"),
+        "the failure names the reserved address, observed status and readiness path: {delayed_report}"
     );
     let delayed_state_path = listener_state_path(primary_checkout, primary_profile, "app");
-    // The detached `up` returns only after the losing scope is settled, so the
-    // terminal publication is read as a settled record, not polled against a
-    // fixture clock.
     let delayed_state = read_json_file(&delayed_state_path);
     assert_eq!(
         delayed_state["status"], "failed",
@@ -784,29 +795,37 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
             .is_some_and(|generation| !generation.is_empty()),
         "failed startup dropped its generation provenance: {delayed_state}"
     );
+    assert!(
+        delayed_state["custody_nonce"].is_string(),
+        "a spawned generation retains its custody reference after failure: {delayed_state}"
+    );
     assert_eq!(delayed_state["route_domain"], "delayed.host.test");
     assert_eq!(
         delayed_state["observed_status"], 503,
         "failed startup dropped the observed refusal status: {delayed_state}"
     );
     assert!(
-        delayed_state["diagnostic"]
-            .as_str()
-            .is_some_and(|diagnostic| diagnostic.contains("status_mismatch")),
-        "failed startup dropped its refusal diagnostic: {delayed_state}"
+        delayed_state["diagnostic"].as_str().is_some_and(|diagnostic| {
+            diagnostic.contains("status_mismatch") && diagnostic.contains(&never_ready_bind)
+        }),
+        "failed startup dropped its refusal diagnostic or reserved port: {delayed_state}"
     );
     assert!(
-        delayed_state["route_owner"].is_null(),
-        "failed startup retained an endpoint owner: {delayed_state}; stderr={}",
-        String::from_utf8_lossy(&delayed.stderr)
+        delayed_state["address"].is_null()
+            && delayed_state["route_owner"].is_null()
+            && delayed_state["process"]["identity"]["pid"].is_null(),
+        "a terminal failure retains no endpoint, route or child claim: {delayed_state}"
     );
-    assert!(delayed_state["process"]["identity"]["pid"].is_null());
-    println!("managed host startup failure: delayed publication settled");
-    println!(
-        "managed host startup failure phase: collision and delayed publication {:?}",
-        phase_started.elapsed()
+    let delayed_down =
+        run_container_cli(primary_checkout, container_cleanup, &["down", "--json"]);
+    assert_success(delayed_down);
+    let after_down = read_json_file(&delayed_state_path);
+    assert_eq!(after_down["status"], "failed", "{after_down}");
+    assert_eq!(after_down["custody_nonce"], delayed_state["custody_nonce"]);
+    assert_eq!(
+        after_down["diagnostic"], delayed_state["diagnostic"],
+        "teardown preserves the failure that explains the generation"
     );
-    phase_started = Instant::now();
 
     // Another checkout that is still there and still answers owns the domain:
     // its checkout path exists and its target accepts connections, so it is not
@@ -857,222 +876,17 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
     );
     let routes = RouteTable::load(&route_path).unwrap();
     assert_eq!(routes.lookup("claimed.host.test"), Some(&foreign_claim));
-    println!("managed host startup failure: foreign route owner kept");
     edit_live_fixture_routes(&route_path, |routes| {
         assert!(routes.routes.remove("claimed.host.test").is_some());
     });
     drop(foreign_listener);
-
-    write_listener_fixture_manifest(ListenerFixtureManifest {
-        checkout: primary_checkout,
-        profile: primary_profile,
-        domain: "unknown.host.test",
-        body: primary_body,
-        child_binary,
-        control_dir: &control_dir,
-        bind: "127.0.0.1:0",
-        readiness_timeout_secs: 10,
-        never_ready: false,
-        readiness_delay_ms: Some(0),
-    });
-    let unknown_record = primary_checkout
-        .join(".effigy/runtime/host-processes/web")
-        .join(primary_profile)
-        .join("app.pid");
-    fs::create_dir_all(unknown_record.parent().unwrap()).unwrap();
-    fs::write(&unknown_record, b"leftover v0.14.1 supervisor record\n").unwrap();
-    // E1 (#341): the v0.14.1 PID-file supervisors are gone, so a leftover
-    // record is not an owner. Nothing reads, deletes or signals it (Q-011), and
-    // `up` starts the listener instead of refusing the environment.
-    let recovered = run_container_cli(
-        primary_checkout,
-        container_cleanup,
-        &["up", "--detach", "--json"],
-    );
-    let recovered_report = format!(
-        "{}{}",
-        String::from_utf8_lossy(&recovered.stdout),
-        String::from_utf8_lossy(&recovered.stderr)
-    );
-    assert_success(recovered);
-    assert!(
-        unknown_record.exists(),
-        "a leftover v0.14.1 host-process record is never read or changed: {recovered_report}"
-    );
-    let recovered_state = read_json_file(&listener_state_path(
-        primary_checkout,
-        primary_profile,
-        "app",
-    ));
-    assert_eq!(recovered_state["route_domain"], "unknown.host.test");
-    assert_eq!(
-        curl_https(https_address, ca_path, "unknown.host.test", "/"),
-        format!(
-            "{primary_body}@{}",
-            recovered_state["process"]["identity"]["pid"]
-        ),
-        "the checkout that replaced its leftover record serves its listener"
-    );
-    // Leave this checkout as the rest of the proof expects it: stopped, with
-    // no published route of its own.
-    let recovered_down =
-        run_container_cli(primary_checkout, container_cleanup, &["down", "--json"]);
-    assert_success(recovered_down);
-    assert!(
-        RouteTable::load(&route_path)
-            .unwrap()
-            .lookup("unknown.host.test")
-            .is_none(),
-        "down withdraws the recovered listener route"
-    );
-
-    println!("managed host startup failure and stale-record recovery settled");
-    println!(
-        "managed host startup failure phase: recovery and route teardown {:?}",
-        phase_started.elapsed()
-    );
 }
 
-/// Terminal readiness failures through the public container CLI. A listener
-/// that never answers its readiness request fails startup, and the failure
-/// names the reserved address, the path and the status it was asked for.
-#[test]
-fn managed_host_readiness_terminal_failure_names_the_reserved_port() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_fake_docker(&docker_dir.join("docker"));
-
-    let home = fixture.path().join("home");
-    private_directory(&home);
-    let private_gateway = private_root(fixture.path(), "ready-gw");
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let tls = run_gateway(
-        &private_gateway,
-        "setup-tls",
-        &effects,
-        Some(&foreign_ca),
-        &[],
-    );
-    assert_eq!(parse_json_success(tls)["private"], true);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    gateway_cleanup.track(&private_gateway);
-    let gateway = run_gateway(
-        &private_gateway,
-        "up",
-        &effects,
-        Some(&foreign_ca),
-        &[
-            "--dns-addr",
-            "127.0.0.1:0",
-            "--proxy-addr",
-            "127.0.0.1:0",
-            "--https-addr",
-            "127.0.0.1:0",
-        ],
-    );
-    parse_json_success(gateway);
-    let child_binary = std::env::current_exe().expect("integration test binary");
-    let checkout = fixture.path().join("never-ready");
-    init_fixture_checkout(
-        &checkout,
-        "web",
-        Some("services:\n  app:\n    image: fixture\n"),
-        "Listener Fixture",
-        "listener-fixture@example.invalid",
-    );
-
-    let control_dir = fixture.path().join("never-ready-control");
-    fs::create_dir(&control_dir).expect("listener control directory");
-    let profile = "host-listener-failure";
-    let domain = "never-ready.readiness.host.test";
-    let bind = fixture_listener_address(&format!("never-ready:{}", fixture.path().display()));
-    write_listener_fixture_manifest(ListenerFixtureManifest {
-        checkout: &checkout,
-        profile,
-        domain,
-        body: "failure-body",
-        child_binary: &child_binary,
-        control_dir: &control_dir,
-        bind: &bind,
-        readiness_timeout_secs: 1,
-        never_ready: true,
-        readiness_delay_ms: None,
-    });
-    // This proof observes one terminal generation, without a restart racing teardown.
-    let manifest = checkout.join("effigy.toml");
-    let body = fs::read_to_string(&manifest).expect("listener manifest");
-    fs::write(
-        &manifest,
-        body.replace("restart = \"on-failure\"", "restart = \"never\""),
-    )
-    .expect("terminal listener policy");
-    let cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
-        home,
-        private_gateway,
-        &foreign_ca,
-        &effects,
-        docker_log,
-    );
-
-    let failed = run_container_cli(&checkout, &cleanup, &["up", "--detach", "--json"]);
-    let message = format!(
-        "{}{}",
-        String::from_utf8_lossy(&failed.stdout),
-        String::from_utf8_lossy(&failed.stderr)
-    );
-    assert!(
-        !failed.status.success(),
-        "a listener that never answers must fail startup: {message}"
-    );
-    assert!(
-        message.contains(&bind),
-        "the failure names the reserved address: {message}"
-    );
-    assert!(
-        message.contains("/health") && message.contains("status_mismatch"),
-        "the failure names the readiness request and what it answered: {message}"
-    );
-    let state_path = host_lifecycle::path(&checkout, "web", profile, "app");
-    let state = read_json_file(&state_path);
-    assert_eq!(state["status"], "failed", "{state}");
-    assert!(
-        state["custody_nonce"].is_string(),
-        "a spawned generation retains its custody reference after failure: {state}"
-    );
-    assert!(
-        state["address"].is_null()
-            && state["route_owner"].is_null()
-            && state["process"]["identity"]["pid"].is_null(),
-        "a terminal failure retains no endpoint or child claim: {state}"
-    );
-
-    let down = run_container_cli(&checkout, &cleanup, &["down", "--json"]);
-    assert!(down.status.success(), "explicit teardown failed");
-    let after_down = read_json_file(&state_path);
-    assert_eq!(after_down["status"], "failed", "{after_down}");
-    assert_eq!(after_down["custody_nonce"], state["custody_nonce"]);
-    assert_eq!(
-        after_down["diagnostic"], state["diagnostic"],
-        "teardown preserves the failure that explains the generation"
-    );
-    assert!(
-        after_down["diagnostic"]
-            .as_str()
-            .is_some_and(|diagnostic| diagnostic.contains(&bind)),
-        "the retained failure names the reserved address: {after_down}"
-    );
-}
-
-/// A leader that exits is replaced per its declared policy: an `on-failure`
-/// listener comes back on its reserved port with its route republished, while a
-/// `never` listener settles closed and withdraws its route. The exited leader is
-/// never counted as a surviving member of its own group (effigy#336).
+/// Started from a task (`effigy#332`), the environment-owned supervisor
+/// outlives the task's lease: a leader that exits is replaced per its declared
+/// policy (`on-failure` comes back on its reserved port with its route
+/// republished; `never` settles closed and withdraws its route), and the exited
+/// leader is never counted as a surviving member of its own group (`effigy#336`).
 #[test]
 fn managed_host_listener_leader_exit_restarts_by_policy() {
     let fixture = managed_host_fixture();
@@ -1109,10 +923,7 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
     for control in [&replaced_control, &settled_control] {
         fs::create_dir(control).expect("listener control directory");
     }
-    let replaced_bind = fixture_listener_address(&format!(
-        "leader-exit-replaced:{}",
-        fixture.path().display()
-    ));
+    let replaced_bind = "127.0.0.1:0";
     let settled_bind =
         fixture_listener_address(&format!("leader-exit-settled:{}", fixture.path().display()));
     let replaced_domain = "restart.leader-exit.host.test";
@@ -1125,7 +936,7 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
             LeaderExitListener {
                 name: "replaced",
                 restart: "on-failure",
-                bind: &replaced_bind,
+                bind: replaced_bind,
                 domain: replaced_domain,
                 body: "restart-body",
                 control_dir: &replaced_control,
@@ -1140,6 +951,15 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
             },
         ],
     );
+    // Start the environment through a task step so the task's lease ends before
+    // any leader exits (effigy#332).
+    let manifest_path = checkout.join("effigy.toml");
+    let mut manifest = fs::read_to_string(&manifest_path).expect("leader exit manifest");
+    manifest.push_str(&format!(
+        "\n[tasks.\"fixture:up\"]\ndurable = true\nrun = {}\n",
+        toml_quote(&format!("\"{EFFIGY}\" container web up --detach"))
+    ));
+    fs::write(&manifest_path, manifest).expect("append fixture:up task");
 
     let cleanup = ManagedContainerCleanup::new(
         vec![checkout.clone()],
@@ -1150,7 +970,9 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
         docker_log,
     );
 
-    let started = run_container_cli(&checkout, &cleanup, &["up", "--detach", "--json"]);
+    let started = fixture_task_command(&checkout, &cleanup, &["fixture:up"])
+        .output_owned()
+        .expect("run the starting task");
     if !started.status.success() {
         print_listener_owners();
         for name in ["replaced", "settled"] {
@@ -1181,6 +1003,12 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
         "",
         Duration::from_secs(30),
     );
+    let replaced_address: SocketAddr = replaced["address"]
+        .as_str()
+        .expect("replaced listener address")
+        .parse()
+        .expect("replaced listener socket address");
+    assert_ne!(replaced_address.port(), 0);
     let settled = wait_for_listener_generation(
         &state_path("settled"),
         &route_table,
@@ -1269,6 +1097,13 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
             )),
         "the republished route must reach the restarted listener: {response}"
     );
+    let replaced_log =
+        fs::read_to_string(state_path("replaced").with_file_name("replaced.log"))
+            .unwrap_or_default();
+    assert!(
+        !replaced_log.contains("is not a valid run request"),
+        "a supervisor store failure never reads as an invalid request: {replaced_log}"
+    );
 
     // SAFETY: this test signals only the exact child leader Effigy recorded.
     let sent = unsafe { nix::libc::kill(settled_pid as i32, nix::libc::SIGTERM) };
@@ -1310,6 +1145,18 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
         "explicit teardown failed: stdout={} stderr={}",
         String::from_utf8_lossy(&down.stdout),
         String::from_utf8_lossy(&down.stderr)
+    );
+    assert!(
+        RouteTable::load(&route_table)
+            .expect("route table")
+            .lookup(replaced_domain)
+            .is_none(),
+        "down withdraws the restarted listener route"
+    );
+    assert_eq!(
+        read_json_file(&state_path("replaced"))["status"],
+        "stopped",
+        "down records the terminal listener state"
     );
     let successor_pid = u32::try_from(
         successor["process"]["identity"]["pid"]

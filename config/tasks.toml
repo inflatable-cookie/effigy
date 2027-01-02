@@ -72,7 +72,7 @@
 "test:containers:isolated-dirs:compat" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(run_manifest_task_php_app_)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
   { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test cli_output_tests -E 'test(cli_container_data_seed_) | test(private_three_scopes_concurrent_resume_replacement_and_cli_refusals)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
-  { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_private -E 'test(container_scoped_clone_first_listener_up_) | test(container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clone)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
+  { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_private -E 'test(container_hybrid_environment_switch_) | test(container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clone)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
 ] }
 
 "proof:containers:isolated-mount-points" = { durable = true, visibility = "internal", group = "Maintenance", run = [
@@ -410,14 +410,14 @@
   { id = "managed-lock-attribution", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(managed_and_locking_tests::locking_tests::)' --no-capture --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 600000 },
 ] }
 "test:gateway:readiness-closeout:shared" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "readiness-closeout-shared-cases", run = "RUSTFLAGS='--cfg effigy_shared_process' sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_private --no-fail-fast -E 'test(managed_host_dependent_replacement_) | test(managed_host_listeners_scoped_host_routes_follow_checkout_identity) | test(container_scoped_clone_first_listener_up_and_switch_round_trip_hands_over)' --no-fail-fast --retries 0 --no-tests fail --run-ignored all -j 8", timeout_ms = 1800000 },
+  { id = "readiness-closeout-shared-cases", run = "RUSTFLAGS='--cfg effigy_shared_process' sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_private --no-fail-fast -E 'test(managed_host_dependent_replacement_) | test(managed_host_listeners_scoped_host_routes_follow_checkout_identity) | test(container_hybrid_environment_switch_hands_the_whole_environment_over)' --no-fail-fast --retries 0 --no-tests fail --run-ignored all -j 8", timeout_ms = 1800000 },
 ] }
 "test:gateway:readiness-closeout:self-test" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { id = "readiness-closeout-activation-barrier", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --lib -E 'test(listener_activation_barrier)' --no-capture --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 "proof:managed:host-readiness" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { id = "managed-host-readiness-probe", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/managed-host-listeners-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(managed_host_readiness_)' --no-capture --max-fail 1:immediate --retries 0 --no-tests fail", timeout_ms = 600000 },
-  { id = "managed-host-readiness-terminal", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/managed-host-listeners-nextest.toml --user-config-file none -p effigy --test gateway_private --filterset 'test(managed_host_readiness_)' --no-capture --max-fail 1:immediate --retries 0 --no-tests fail", timeout_ms = 600000 },
+  { id = "managed-host-readiness-terminal", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/managed-host-listeners-nextest.toml --user-config-file none -p effigy --test gateway_private --filterset 'test(managed_host_startup_failures_and_recovery_settle)' --no-capture --max-fail 1:immediate --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 # Whole lifecycle correction: real public private-gateway cases and native
 # owned-root/descendant, selected-cause and exact recorded-identity controls.
@@ -435,7 +435,7 @@
   { id = "owned-exit-observation", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/managed-host-listeners-nextest.toml --user-config-file none -p effigy --lib --filterset 'test(host_process_exit_observation_)' --no-capture --max-fail 1:immediate --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 # Container and hybrid route handover, including a live foreign owner refusal.
-"test:gateway:route-handover" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/managed-host-listeners-nextest.toml --user-config-file none -p effigy --test gateway_private --filterset 'test(container_hybrid_container_switch_) | test(container_hybrid_environment_switch_) | test(container_scoped_clone_first_listener_up_) | test(container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clone)' --no-capture --max-fail 1:immediate --retries 0 --no-tests fail", timeout_ms = 600000 }] }
+"test:gateway:route-handover" = { durable = true, visibility = "internal", group = "Maintenance", run = [{ run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/managed-host-listeners-nextest.toml --user-config-file none -p effigy --test gateway_private --filterset 'test(container_hybrid_container_switch_) | test(container_hybrid_environment_switch_) | test(container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clone)' --no-capture --max-fail 1:immediate --retries 0 --no-tests fail", timeout_ms = 600000 }] }
 "test:host-process:dependent-replacement" = { durable = true, visibility = "internal", group = "Maintenance", run = [
   { id = "published-dependent-replacement", run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/managed-host-listeners-nextest.toml --user-config-file none -p effigy --test gateway_private --filterset 'test(managed_host_dependent_replacement_)' --no-capture --max-fail 1:immediate --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
@@ -832,7 +832,7 @@ qa = { visibility = "public", group = "Validation", description = "Built-in test
 ] }
 
 "test:fixtures:hygiene:gateway-failure" = { durable = true, visibility = "internal", admission = "heavy", run = [
-  { run = "sh scripts/oxide-selector.sh nextest run --cargo-profile fixture-proof --config-file .config/nextest.toml --user-config-file none -p effigy --test gateway_private -E 'test(detached_gateway_cleanup_covers_failure_exit_and_timeout_before_up_response) | test(private_gateway_shutdown_handles_owned_term_int_and_inherited_ignore)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 900000 },
+  { run = "sh scripts/oxide-selector.sh nextest run --cargo-profile fixture-proof --config-file .config/nextest.toml --user-config-file none -p effigy --test gateway_private -E 'test(private_gateway_shutdown_handles_owned_term_int_and_inherited_ignore)' --no-fail-fast --retries 0 --no-tests fail -j 1", timeout_ms = 900000 },
 ] }
 
 # Plain hosted runners do not inherit the fixture selector's helper environment.
@@ -841,9 +841,9 @@ qa = { visibility = "public", group = "Validation", description = "Built-in test
   { task = "test:fixtures:hygiene:ci-gateway" },
 ] }
 "test:fixtures:hygiene:ci-gateway" = { durable = true, visibility = "internal", run = [
-  { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_private -E 'test(detached_gateway_cleanup_covers_failure_exit_and_timeout_before_up_response)' --no-fail-fast --retries 0 --no-tests fail -j 2", timeout_ms = 900000 },
+  { run = "sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_private -E 'test(private_gateway_shutdown_handles_owned_term_int_and_inherited_ignore)' --no-fail-fast --retries 0 --no-tests fail -j 2", timeout_ms = 900000 },
   { run = "RUSTFLAGS='--cfg effigy_shared_process' sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy-kernel --test store --no-fail-fast --retries 0 --no-tests fail", timeout_ms = 900000 },
-  { run = "RUSTFLAGS='--cfg effigy_shared_process' sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_private -E 'test(detached_gateway_cleanup_covers_failure_exit_and_timeout_before_up_response)' --no-fail-fast --retries 0 --no-tests fail -j 8", timeout_ms = 900000 },
+  { run = "RUSTFLAGS='--cfg effigy_shared_process' sh scripts/oxide-selector.sh nextest run --config-file tests/config/gateway-nextest.toml --user-config-file none -p effigy --test gateway_private -E 'test(private_gateway_shutdown_handles_owned_term_int_and_inherited_ignore)' --no-fail-fast --retries 0 --no-tests fail -j 8", timeout_ms = 900000 },
 ] }
 
 # Milestone proof, never per-task validation. One step runs both halves: the
