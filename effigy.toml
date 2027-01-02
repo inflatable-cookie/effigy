@@ -20,3 +20,10 @@ setup = ["install:local"]
 [contracts]
 schema_index = "docs/knowledge/contracts/json-schema-index.json"
 selection_contract = "docs/knowledge/contracts/json-selection-contract.json"
+
+# ---- Built-in `effigy test` ----------------------------------------------------
+# Runs the detected suite through the script every test selector uses, so one
+# guard, `tests/scripts/suite_guard.py`, cleans up after a killed test.
+
+[test.runners.cargo-nextest]
+command = "sh scripts/workspace-tests.sh"

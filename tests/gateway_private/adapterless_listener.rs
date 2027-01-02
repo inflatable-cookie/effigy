@@ -9,8 +9,8 @@
 //! before the reserved port opens, and a reserved port another process already
 //! holds. Disposable loopback fixtures, a private gateway and a fake Docker
 //! backend only; every child is stopped by the fixture that started it.
-use super::fixture_sweep::read_live_process_identity;
 use super::*;
+use effigy_test_support::process::python_exit_with_fixture;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 
@@ -161,22 +161,16 @@ pub(super) fn listener_declaration(domain: &str, bind: &str, timeout_secs: u64) 
 }
 
 /// Fixture scaffolding shared by these proofs: the shared private gateway
-/// stand plus the watchdog that stops recorded generations if this process is
-/// killed.
+/// stand and the waits for a route it serves.
 pub(super) struct AdapterlessSetup {
     pub(super) stand: GatewayFixture,
-    /// Stops the fixture's recorded generations if this process is killed.
-    watchdog: std::process::Child,
 }
 
 impl AdapterlessSetup {
     pub(super) fn new() -> Self {
-        let stand = GatewayFixture::with_gateway();
-        let status = private_gateway_status(&stand.gateway).expect("private host control");
-        let identity = read_live_process_identity(status.pid).expect("owned private host");
-        fixture_sweep::record_process(&stand.gateway, &identity);
-        let watchdog = fixture_sweep::spawn_watchdog(stand.path());
-        Self { stand, watchdog }
+        Self {
+            stand: GatewayFixture::with_gateway(),
+        }
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -219,52 +213,25 @@ impl AdapterlessSetup {
     }
 }
 
-/// The fixture directory goes away when `self.stand.fixture` drops, which is
-/// after this `Drop`. Stopping the daemon while its private root still exists
-/// is what keeps a suite sweep from finding an orphaned gateway; `self.stand`'s
-/// `GatewayCleanup` also covers the panic path. Recorded generations are
-/// signalled first, by identity, so a failed or unwinding proof cannot leave
-/// its plain server running. The watchdog covers the case where this `Drop`
-/// never runs at all.
-impl Drop for AdapterlessSetup {
-    fn drop(&mut self) {
-        let status = Command::new(EFFIGY)
-            .args([
-                "gateway",
-                "down",
-                "--private-state-root",
-                self.stand
-                    .gateway
-                    .to_str()
-                    .expect("UTF-8 private gateway root"),
-                "--json",
-            ])
-            .env("HOME", &self.stand.gateway)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status_owned();
-        if let Err(error) = status {
-            eprintln!("adapterless fixture could not stop its private gateway: {error}");
-        }
-        self.stand.gateway_cleanup.untrack(&self.stand.gateway);
-        // The recorded identity covers a failed control-socket shutdown.
-        fixture_sweep::terminate_root(self.stand.path());
-        // Nothing is left for the watchdog to guard once the sweeps have run.
-        let _ = self.watchdog.kill();
-        let _ = self.watchdog.wait();
-    }
-}
-
 // Keep the standard directory handler and threaded server without its ambient
 // reverse-DNS lookup between bind and listen. The fixture owns a numeric HOST.
-const DIRECTORY_SERVER: &str = r#"import http.server, os, socketserver
+const DIRECTORY_SERVER: &str = r#"
+import http.server, os, socketserver
 class Server(http.server.ThreadingHTTPServer):
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 http.server.test(HandlerClass=http.server.SimpleHTTPRequestHandler, ServerClass=Server, port=int(os.environ["PORT"]), bind=os.environ["HOST"])
 "#;
+
+/// The directory server, in `checkout` as `directory-server.py`.
+pub(super) fn write_directory_server(checkout: &Path) {
+    fs::write(
+        checkout.join("directory-server.py"),
+        python_exit_with_fixture() + DIRECTORY_SERVER,
+    )
+    .expect("directory server");
+}
 
 /// A plain Python directory server reading only `HOST` and `PORT` needs no
 /// adapter: Effigy verifies its reserved address against the child generation,
@@ -281,7 +248,7 @@ fn managed_host_adapterless_listener_publishes_a_plain_servers_route_and_restart
         listener_declaration(domain, "127.0.0.1:0", 30)
     );
     let checkout = adapterless_environment(setup.path(), profile, &manifest);
-    fs::write(checkout.join("directory-server.py"), DIRECTORY_SERVER).expect("directory server");
+    write_directory_server(&checkout);
     let cleanup = setup.cleanup(&checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
     let log_path = listener_log_path(&checkout, profile, LISTENER_NAME);
@@ -476,7 +443,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 "#;
 
 pub(super) fn plain_server(body: &str) -> String {
-    PLAIN_SERVER_PRELUDE.replace("BODY", &format!("b{body:?}"))
+    python_exit_with_fixture() + &PLAIN_SERVER_PRELUDE.replace("BODY", &format!("b{body:?}"))
 }
 
 /// Watch-mode respawn: the generation's leader stays, and the process serving
@@ -492,7 +459,7 @@ fn managed_host_listener_watch_mode_respawn_keeps_the_route_served() {
         listener_declaration(domain, "127.0.0.1:0", 30)
     );
     let checkout = adapterless_environment(setup.path(), profile, &manifest);
-    fs::write(checkout.join("directory-server.py"), DIRECTORY_SERVER).expect("directory server");
+    write_directory_server(&checkout);
     fs::write(
         checkout.join("watch.py"),
         r#"import os, pathlib, subprocess, sys, time

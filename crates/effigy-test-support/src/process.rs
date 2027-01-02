@@ -4,6 +4,8 @@
 //! `tests/scripts/suite_guard.py` covers what `Drop` cannot: a killed runner,
 //! or a fixture that deliberately leaves its group.
 pub use crate::kernel_helpers::{wait_kernel_helpers, wait_kernel_helpers_within};
+use effigy_kernel::ident::{self, ProcessIdentity, ProcessState};
+use effigy_kernel::observe::Observed;
 use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -19,6 +21,52 @@ const OUTPUT_DEADLINE: Duration = Duration::from_secs(180);
 /// The runner owns the pipe writer; its death closes it without polling.
 pub fn parent_exit_guard() -> &'static str {
     "cat >/dev/null"
+}
+
+/// How long a listener fixture may serve, whatever else happens to its test.
+/// It is above every per-test limit that applies to a listener proof.
+const LISTENER_LIMIT: Duration = Duration::from_secs(600);
+
+/// The suite guard's identity, for a fixture command that clears its
+/// environment. Without it the guard cannot find what that command starts.
+pub fn suite_identity() -> impl Iterator<Item = (&'static str, std::ffi::OsString)> {
+    ["EFFIGY_TEST_SUITE", "EFFIGY_TEST_SUITE_MARKER"]
+        .into_iter()
+        .filter_map(|key| Some((key, std::env::var_os(key)?)))
+}
+
+/// End this listener fixture once `folder` or the suite guard's marker is gone,
+/// or after [`LISTENER_LIMIT`]. Kernel custody closes the guard's descriptor in
+/// every managed child, so on macOS the guard cannot see a listener directly.
+pub fn exit_with_fixture(folder: &Path) {
+    let mut paths = vec![folder.to_path_buf()];
+    paths.extend(std::env::var_os("EFFIGY_TEST_SUITE_MARKER").map(Into::into));
+    let deadline = Instant::now() + LISTENER_LIMIT;
+    std::thread::spawn(move || {
+        while Instant::now() < deadline && paths.iter().all(|path| path.exists()) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        std::process::exit(3);
+    });
+}
+
+/// [`exit_with_fixture`] for a Python listener, watching its working directory.
+/// A forked child keeps no threads, so it calls `exit_with_fixture()` again.
+pub fn python_exit_with_fixture() -> String {
+    format!(
+        r#"import os, threading, time
+def exit_with_fixture():
+    paths = [os.getcwd()] + [p for p in [os.environ.get("EFFIGY_TEST_SUITE_MARKER")] if p]
+    def watch():
+        deadline = time.monotonic() + {}
+        while time.monotonic() < deadline and all(map(os.path.exists, paths)):
+            time.sleep(0.25)
+        os._exit(3)
+    threading.Thread(target=watch, daemon=True).start()
+exit_with_fixture()
+"#,
+        LISTENER_LIMIT.as_secs()
+    )
 }
 
 /// Observe kernel-owned writers before removing a private fixture HOME.
@@ -91,7 +139,13 @@ fn spawn_owned_inner(command: &mut Command, establish_group: bool) -> io::Result
                 .filter(|name| !name.is_empty())
                 .map(std::ffi::OsString::from)
         });
-        if let Some(test_name) = test_name {
+        if let Some(mut test_name) = test_name {
+            // Effigy repeats this name in each helper's arguments. The token
+            // lets the guard find a helper that lost its descriptor.
+            if let Some(suite) = std::env::var_os("EFFIGY_TEST_SUITE") {
+                test_name.push("@");
+                test_name.push(suite);
+            }
             let marker = test_name.to_string_lossy();
             let arg0 = format!(
                 "{} --effigy-suite-test={marker}",
@@ -116,6 +170,31 @@ fn spawn_owned_inner(command: &mut Command, establish_group: bool) -> io::Result
         helpers: Vec::new(),
         watches_helpers,
     })
+}
+
+/// Whether a recorded process is still running. Only a reading that shows it
+/// gone, replaced or a zombie says no: an unreadable process counts as running.
+pub fn still_running(recorded: &ProcessIdentity) -> bool {
+    runs_as(
+        recorded,
+        &ident::process_identity(recorded.pid),
+        &ident::process_state(recorded.pid),
+    )
+}
+
+fn runs_as(
+    recorded: &ProcessIdentity,
+    current: &Observed<ProcessIdentity>,
+    state: &Observed<ProcessState>,
+) -> bool {
+    match current {
+        Observed::Absent(_) => false,
+        Observed::Verified(current, _) if current != recorded => false,
+        _ => !matches!(
+            state,
+            Observed::Absent(_) | Observed::Verified(ProcessState::Zombie, _)
+        ),
+    }
 }
 
 fn is_effigy_executable(program: &std::ffi::OsStr) -> bool {
@@ -145,7 +224,7 @@ pub struct OwnedChild {
     pub stdout: Option<ChildStdout>,
     pub stderr: Option<ChildStderr>,
     deadline: Instant,
-    helpers: Vec<effigy_kernel::ident::ProcessIdentity>,
+    helpers: Vec<ProcessIdentity>,
     watches_helpers: bool,
 }
 
@@ -277,14 +356,14 @@ impl OwnedChild {
             if !is_kernel_helper || !belongs_to_fixture {
                 continue;
             }
-            match effigy_kernel::ident::process_identity(pid) {
-                effigy_kernel::observe::Observed::Absent(_) => {}
-                effigy_kernel::observe::Observed::Verified(identity, _) => {
+            match ident::process_identity(pid) {
+                Observed::Absent(_) => {}
+                Observed::Verified(identity, _) => {
                     if !self.helpers.contains(&identity) {
                         self.helpers.push(identity);
                     }
                 }
-                effigy_kernel::observe::Observed::Unknown(_) => {
+                Observed::Unknown(_) => {
                     return Err(io::Error::other(format!(
                         "test {}: cannot establish Effigy helper identity for PID {pid}",
                         current_test_name().as_deref().unwrap_or("unknown test")
@@ -298,24 +377,7 @@ impl OwnedChild {
     fn wait_for_helpers(&mut self) -> io::Result<()> {
         loop {
             self.capture_kernel_helpers()?;
-            self.helpers.retain(|identity| {
-                match effigy_kernel::ident::process_identity(identity.pid) {
-                    effigy_kernel::observe::Observed::Absent(_) => false,
-                    effigy_kernel::observe::Observed::Verified(current, _)
-                        if current != *identity =>
-                    {
-                        false
-                    }
-                    effigy_kernel::observe::Observed::Verified(..) => !matches!(
-                        effigy_kernel::ident::process_state(identity.pid),
-                        effigy_kernel::observe::Observed::Verified(
-                            effigy_kernel::ident::ProcessState::Zombie,
-                            _
-                        )
-                    ),
-                    effigy_kernel::observe::Observed::Unknown(_) => true,
-                }
-            });
+            self.helpers.retain(still_running);
             if self.helpers.is_empty() {
                 return Ok(());
             }
@@ -614,7 +676,7 @@ pub fn run_recorded(command: &mut Command, done: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::FixtureCommandExt;
+    use super::{runs_as, still_running, FixtureCommandExt, Observed};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
@@ -647,5 +709,41 @@ mod tests {
             started.elapsed() >= Duration::from_millis(300),
             "the owned waiter returned before the reparented helper exited"
         );
+    }
+
+    #[test]
+    fn an_unreadable_process_counts_as_running() {
+        use effigy_kernel::{ident, observe::UnknownReason as Reason};
+        let Observed::Verified(own, _) = ident::process_identity(std::process::id()) else {
+            panic!("this process has an identity");
+        };
+        for reason in [Reason::PermissionDenied, Reason::Injected] {
+            assert!(runs_as(
+                &own,
+                &Observed::Unknown(reason.clone()),
+                &Observed::Unknown(reason),
+            ));
+        }
+    }
+
+    #[test]
+    fn an_exited_child_is_not_running_before_it_is_reaped() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("owned child");
+        let Observed::Verified(identity, _) = effigy_kernel::ident::process_identity(child.id())
+        else {
+            panic!("live child identity");
+        };
+        assert!(still_running(&identity));
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while still_running(&identity) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let running = still_running(&identity);
+        child.wait().expect("reap owned child");
+        assert!(!running, "an unreaped child counted as running");
     }
 }

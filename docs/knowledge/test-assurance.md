@@ -9,8 +9,8 @@ Queue artifacts, not here.
 
 ## What the suite promises
 
-The default workspace suite is `oxide nextest run --workspace` (built-in
-`effigy test`, `effigy test --plan`) plus doc tests through
+The default workspace suite is `nextest run --workspace` through
+`scripts/workspace-tests.sh` (built-in `effigy test`, `effigy test --plan`) plus doc tests through
 `sh scripts/oxide-selector.sh test --workspace --doc` in the CI mirrors. The
 suite is counted from nextest's own collection: `nextest list` reports the IDs
 this host selects, and those IDs are the census. A collected snapshot at
@@ -28,7 +28,7 @@ per-family audit decides what survives.
 
 Milestone failure collection: canonical `effigy qa` runs its built-in default
 suite as `test -- --no-fail-fast`, so the resolved default command is
-`oxide nextest run --workspace --no-fail-fast` and a milestone run collects
+`sh scripts/workspace-tests.sh --no-fail-fast` and a milestone run collects
 every remaining selected default-suite failure instead of cancelling the
 selection at the first one, while still exiting non-zero (effigy#630).
 The generic `effigy test` default keeps nextest's own fail-fast behavior;

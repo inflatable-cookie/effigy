@@ -36,7 +36,8 @@ diagnostics on an owned synthetic tree; it does not replace the live check.
   `oxide.pool.describe/1`, and plain Cargo otherwise. `EFFIGY_OXIDE_ESCAPE=cargo`
   and a host without `oxide` keep the plain-Cargo route; a present but unusable
   `oxide` fails the run naming the escape. Container-runtime targets and
-  `[test.runners]` overrides keep their own command. See
+  `[test.runners]` overrides keep their own command; this repository's runs
+  `scripts/workspace-tests.sh`, which calls the selector script. See
   [contract 038](../knowledge/contracts/038-unified-test-orchestration-contract.md#host-cargo-route).
 - The same script owns the private-HOME pool pass-through: when `OXIDE_POOL` is
   unset and `$HOME` is not the account's real home, it resolves the real pool

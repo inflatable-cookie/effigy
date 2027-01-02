@@ -3,14 +3,18 @@
 
 The guard owns one suite identifier. It exports it as `EFFIGY_TEST_SUITE` and
 holds a marker descriptor that every descendant inherits, including a process
-that starts its own session. When the runner ends - passing, failing, killed by
-this guard's timeout, or killed with this guard - the guard kills whatever still
-carries the identifier and fails the run. Nothing is recorded and nothing is
+that starts its own session. Kernel custody closes that descriptor, so an Effigy
+process also carries the identifier in its test-name argument, and a listener
+fixture exits when the guard removes the file `EFFIGY_TEST_SUITE_MARKER` names.
+When the runner ends - passing, failing, killed by this guard's timeout, or
+killed with this guard - the guard kills whatever still carries the identifier
+and fails the run. Nothing is recorded and nothing is
 repaired: the sweep reads live kernel state once.
 """
 import argparse
 import ctypes
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -77,7 +81,7 @@ def _test_marker(command):
     marker = "--effigy-suite-test="
     if marker not in command:
         return None
-    return command.split(marker, 1)[1].split()[0]
+    return command.split(marker, 1)[1].split()[0].split("@")[0]
 
 
 def _record_test_owners():
@@ -122,7 +126,8 @@ def _test_name(pid, test_owners, process_table):
         marker = b"--effigy-suite-test="
         for entry in entries:
             if marker in entry:
-                return entry.split(marker, 1)[1].decode(errors="replace").split()[0]
+                name = entry.split(marker, 1)[1].decode(errors="replace")
+                return name.split()[0].split("@")[0]
         if sys.platform == "darwin":
             for prefix in (b"NEXTEST_TEST_NAME=", b"EFFIGY_TEST_NAME="):
                 match = next(
@@ -185,9 +190,20 @@ def _holders_linux(marker):
     return pids
 
 
+def _named_helpers(marker):
+    """Effigy processes whose test name carries this suite. Kernel custody
+    closes the marker descriptor, so macOS can see these only by argument."""
+    name = re.compile(rf"--effigy-suite-test=\S+@{marker}(\s|$)")
+    return {
+        pid for pid, (_, _, command) in _process_table().items()
+        if name.search(command)
+    }
+
+
 def holders(marker, marker_path):
     """Live PIDs of the current user carrying this suite's identifier."""
     pids = _holders_macos(marker_path) if sys.platform == "darwin" else _holders_linux(marker)
+    pids |= _named_helpers(marker)
     pids.discard(os.getpid())
     return {pid for pid in pids if not _installed_effigy(_describe(pid))}
 
@@ -262,7 +278,9 @@ def main():
         os.environ.get("TMPDIR") or "/tmp", f"effigy-suite-{marker}.marker"
     )
     descriptor = os.open(marker_path, os.O_RDWR | os.O_CREAT, 0o600)
-    env = dict(os.environ, EFFIGY_TEST_SUITE=marker)
+    env = dict(
+        os.environ, EFFIGY_TEST_SUITE=marker, EFFIGY_TEST_SUITE_MARKER=marker_path
+    )
     # Fixture launches must not inherit an outer command's custody nonce.
     for key in ("EFFIGY_CUSTODY_NONCE", "EFFIGY_PROBE_NONCE"):
         env.pop(key, None)

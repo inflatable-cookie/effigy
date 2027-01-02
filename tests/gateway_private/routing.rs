@@ -83,7 +83,7 @@ base_domain = "z374-consumer-shapes.test"
 routes = [{ domain = "app.z374-consumer-shapes.test", service = "client", port = 3306 }]
 [[containers.z374proof.host_processes]]
 name = "listener"
-run = 'exec python3 -m http.server "$PORT" --bind "$HOST"'
+run = 'exec python3 directory-server.py'
 [containers.z374proof.host_processes.listener]
 bind = "127.0.0.1:0"
 [containers.z374proof.host_processes.listener.readiness]
@@ -96,6 +96,7 @@ tls = false
 "#
         .to_owned();
         fs::write(checkout.join("effigy.toml"), manifest).unwrap();
+        super::adapterless_listener::write_directory_server(checkout);
     }
     let mut cleanup = stand.container_cleanup(vec![primary.clone(), linked.clone()]);
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
