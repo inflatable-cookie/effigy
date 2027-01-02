@@ -288,7 +288,7 @@ impl MemoryGuard {
             pending_terminal_commit: None,
             finish_sent: false,
             terminal_expected: false,
-            protocol: true,
+            protocol: false,
             input,
             output,
             stderr,
@@ -328,6 +328,7 @@ impl MemoryGuard {
                 crate::fault_point!(WorkspaceBackupAfterConfig)?;
             }
             guard.ready()?;
+            guard.protocol = true;
             if purpose == MemoryPurpose::CheckoutLease {
                 crate::fault_point!(WorkspaceBackupAfterAck)?;
             }

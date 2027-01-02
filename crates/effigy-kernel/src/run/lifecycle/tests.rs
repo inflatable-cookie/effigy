@@ -738,7 +738,7 @@ fn check_backup_start_fault(point: crate::fault::Point) {
     let start_count = starts.load(Ordering::SeqCst);
     crate::fault::hook(None);
     let cleanup = run.settle_recoverable(&super::super::tests::cleanup(&cx), &mut fake);
-    let cleanup_failed = cleanup.is_err();
+    let gate_after = Gate::probe(&cx.operation().observe().unwrap(), &root, &owner);
     assert!(enabled.is_err());
     assert!(fired, "the backup startup fault must fire: {point:?}");
     assert!(sentinel.is_some());
@@ -767,29 +767,20 @@ fn check_backup_start_fault(point: crate::fault::Point) {
         Observed::Verified(crate::gate::GateState::Held(_), _)
     ));
     if let Err((error, owner)) = cleanup {
-        let detail = error.to_string();
-        assert!(
-            detail.contains("checkout backup cleanup remains unsettled:")
-                && detail.contains("Effigy is broken: foreground guard left residue"),
-            "partial cleanup must preserve the underlying close error: {detail}"
-        );
-        assert!(
-            owner.has_partial_checkout_backup(),
-            "unknown cleanup must retain the same partial backup"
-        );
-        assert_eq!(owner.partial_checkout_backup_identity(), backup_identity);
-        assert_eq!(
-            owner.sentinel.as_ref().map(|lease| lease.identity.clone()),
-            sentinel,
-            "unknown cleanup must retain the same sentinel lease"
-        );
-        // Fixture teardown only: this is not a production settlement proof.
         drop(owner);
+        panic!("backup startup fault at {point:?} must settle cleanly: {error}");
     }
-    if point == crate::fault::Point::WorkspaceBackupAfterSpawn {
+    assert!(
+        matches!(
+            gate_after,
+            Observed::Verified(crate::gate::GateState::Free, _)
+        ),
+        "settled backup startup fault at {point:?} must release gate: {gate_after:?}"
+    );
+    if let Some(backup) = backup_identity.as_ref() {
         assert!(
-            cleanup_failed,
-            "the pre-config child must exercise unresolved cleanup"
+            layered_helper_gone(backup),
+            "partial backup helper must exit on close at {point:?}"
         );
     }
 }
@@ -802,6 +793,77 @@ fn backup_start_fault_retains_partial_owner_with_same_sentinel() {
         crate::fault::Point::WorkspaceBackupAfterAck,
     ] {
         check_backup_start_fault(point);
+    }
+}
+
+#[test]
+fn killed_partial_backup_cleanup_preserves_underlying_close_error() {
+    let home = effigy_test_support::short_tempdir("lk-").unwrap();
+    let cx = super::super::tests::context();
+    let root = StateRoot::effects(&cx, home.path()).unwrap();
+    let checkout = crate::id::CheckoutId::new(crate::id::CheckoutKind::EphemeralClone, [7; 16]);
+    let owner = ResourceId::environment(checkout, "workspace-backup-killed").unwrap();
+    let mut fake = super::super::tests::Fake::new(home.path());
+    let mut run = Run::begin(
+        &cx,
+        &root,
+        &super::super::tests::inv(owner),
+        super::super::tests::opts(1),
+        &super::super::tests::cleanup(&cx),
+        &mut fake,
+    )
+    .unwrap();
+    let plan = LifecyclePlan {
+        executable: crate::supervise::Executable::capture(&crate::fixture::custody_fixture())
+            .unwrap(),
+        placement: crate::supervise::Placement::Detached,
+    };
+    crate::fault::arm_point(
+        crate::fault::Point::WorkspaceBackupAfterSpawn,
+        crate::fault::Fault::Enospc,
+    );
+    let enabled = run.enable_custody(&plan);
+    crate::fault::arm(None);
+    assert!(enabled.is_err());
+    let sentinel = run.sentinel.as_ref().map(|lease| lease.identity.clone());
+    let backup_identity = run
+        .partial_checkout_backup_identity()
+        .expect("partial backup identity must be recorded");
+    // SAFETY: exact unreaped backup helper spawned by this test.
+    assert_eq!(
+        unsafe { libc::kill(backup_identity.pid as i32, libc::SIGKILL) },
+        0
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !layered_helper_gone(&backup_identity) {
+        assert!(Instant::now() < deadline, "killed partial backup must exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let cleanup = run.settle_recoverable(&super::super::tests::cleanup(&cx), &mut fake);
+    let (error, owner) = cleanup.expect_err("killed partial backup must fail cleanup");
+    let detail = error.to_string();
+    assert!(
+        detail.contains("checkout backup cleanup remains unsettled:")
+            && detail.contains("Effigy is broken: foreground guard left residue"),
+        "partial cleanup must preserve the underlying close error: {detail}"
+    );
+    assert!(
+        owner.has_partial_checkout_backup(),
+        "unknown cleanup must retain the same partial backup"
+    );
+    assert_eq!(
+        owner.partial_checkout_backup_identity(),
+        Some(backup_identity.clone())
+    );
+    assert_eq!(
+        owner.sentinel.as_ref().map(|lease| lease.identity.clone()),
+        sentinel,
+        "unknown cleanup must retain the same sentinel lease"
+    );
+    drop(owner);
+    reap_test_child(&backup_identity);
+    if let Some(sentinel) = sentinel {
+        reap_test_child(&sentinel);
     }
 }
 
