@@ -14,13 +14,12 @@ use effigy_catalog::volumes::{
     remove_volume_command, DockerCommand, ManagedVolume, VolumeIdentity,
 };
 use effigy_containers::{
-    annotate_workspace_extra_mount_decisions, cache_list_global_report, cache_list_report,
-    cache_prune_report, data_list_report, data_transfer_report,
+    cache_list_global_report, cache_list_report, cache_prune_report, data_list_report,
+    data_transfer_report,
     exec::{runtime_backend_is_running, selected_backend_label, RunningComposeContainerInventory},
-    load_container_policy, load_container_policy_for_creation, validate_compose_backend_runtime,
-    validate_container_policy, volume_list_report, volume_prune_report, ContainerCachePruneEntry,
-    ContainerCacheVolumeEntry, ContainerCommandReport, ContainerDataTransferAction,
-    ContainerDataVolumeEntry, ContainerVolumePruneEntry, EffectiveContainerPolicy,
+    load_container_policy, validate_container_policy, volume_list_report, volume_prune_report,
+    ContainerCachePruneEntry, ContainerCacheVolumeEntry, ContainerCommandReport,
+    ContainerDataTransferAction, ContainerDataVolumeEntry, ContainerVolumePruneEntry,
     VolumeDiscoveryFailure,
 };
 
@@ -28,11 +27,7 @@ use crate::EffigyRuntimeError;
 use cache::{collect_global_cache_inventory, project_is_running, verify_cache_prune_checkout};
 use planning::{cache_kind_label, cache_scope_label, ensure_cache_prune_target_is_stopped};
 use progress::{CacheVolumeProgress, PROBE_VOLUME_INSPECT, PROBE_VOLUME_REMOVE};
-pub use report::RegisteredGatewayRoute;
-use report::{
-    annotate_registered_gateway_routes, annotate_shared_service_notes, annotate_warning_lines,
-    render_container_report,
-};
+use report::{annotate_warning_lines, render_container_report};
 use transfer::{resolve_managed_volume, validate_transfer_path};
 pub use volume_io::volume_identities;
 use volume_io::{hydrate_managed_volumes, run_volume_transfer};
@@ -963,99 +958,6 @@ where
     Ok(render_container_report(report, output_json))
 }
 
-pub fn run_container_data_pull_production<FShared, FReady, FGateway, FHook>(
-    repo_root: &Path,
-    name: Option<&str>,
-    output_json: bool,
-    ensure_shared_services_running: FShared,
-    wait_for_container_ready: FReady,
-    register_gateway_routes: FGateway,
-    execute_pull_production_hook: FHook,
-) -> Result<String, EffigyRuntimeError>
-where
-    FShared: Fn(&EffectiveContainerPolicy) -> Result<Vec<String>, EffigyRuntimeError>,
-    FReady: Fn(&EffectiveContainerPolicy) -> Result<Option<&'static str>, EffigyRuntimeError>,
-    FGateway: Fn(
-        &Path,
-        &EffectiveContainerPolicy,
-    ) -> Result<Vec<RegisteredGatewayRoute>, EffigyRuntimeError>,
-    FHook: Fn(&Path, &EffectiveContainerPolicy, &str) -> Result<(), EffigyRuntimeError>,
-{
-    let mut policy = effigy_containers::prepare_container_policy(repo_root, name)
-        .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    validate_container_policy(repo_root, &policy)
-        .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    // Pull-production starts the stack, so the apply-time backend preflight
-    // (temp-root sharing, nerdctl mounts budget) admits before that apply.
-    validate_compose_backend_runtime(repo_root, &policy)
-        .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    let hook = policy.pull_production_hook.clone().ok_or_else(|| {
-        EffigyRuntimeError::task_invocation(format!(
-            "container `{}` does not declare `[containers.{}.data].pull_production`",
-            policy.name, policy.name
-        ))
-    })?;
-
-    let (colima_started, _colima_bringup_guard) =
-        effigy_containers::exec::ensure_runtime_backend_running_for_bringup(&policy, repo_root)
-            .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    let shared_service_notes = ensure_shared_services_running(&policy)?;
-    let (creation_policy, workspace_mount_decisions) =
-        load_container_policy_for_creation(repo_root, Some(policy.name.as_str()))
-            .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    policy = creation_policy;
-    validate_container_policy(repo_root, &policy)
-        .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    validate_compose_backend_runtime(repo_root, &policy)
-        .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    let up_request = effigy_containers::exec::ComposeUpRequest {
-        detached: true,
-        build: true,
-        remove_orphans: true,
-        force_recreate: false,
-        no_deps: false,
-        services: Vec::new(),
-        compose_files_override: None,
-    };
-    effigy_containers::exec::run_compose_up(
-        repo_root,
-        &policy,
-        &up_request,
-        "docker compose up",
-        None,
-        &mut |_| {},
-        None,
-    )
-    .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))?;
-    // The stack is started, so the runtime can be told to keep it up without
-    // racing Compose's create/start (effigy#383).
-    effigy_containers::policy::restart::apply_after_start(
-        repo_root,
-        &policy,
-        &policy.project_name,
-        &policy.compose_files,
-        None,
-    );
-    let health = wait_for_container_ready(&policy)?;
-    let gateway_routes = register_gateway_routes(repo_root, &policy)?;
-    execute_pull_production_hook(repo_root, &policy, &hook)?;
-
-    let mut report = effigy_containers::data_pull_production_report(
-        &policy,
-        &effigy_containers::ContainerDataHookResult { hook },
-        colima_started,
-        health,
-    );
-    annotate_shared_service_notes(&mut report, &shared_service_notes);
-    annotate_registered_gateway_routes(&mut report, &gateway_routes);
-    annotate_workspace_extra_mount_decisions(&mut report, &workspace_mount_decisions);
-    annotate_warning_lines(
-        &mut report,
-        &effigy_containers::exec::colima_profile_warnings(&policy, repo_root),
-    );
-    Ok(render_container_report(report, output_json))
-}
-
 fn cache_volume_entry(volume: ManagedVolume) -> Option<ContainerCacheVolumeEntry> {
     let kind = volume.cache_kind()?;
     Some(ContainerCacheVolumeEntry {
@@ -1066,57 +968,6 @@ fn cache_volume_entry(volume: ManagedVolume) -> Option<ContainerCacheVolumeEntry
         mount_point: volume.mount_point,
         mount_target: volume.mount_target,
     })
-}
-
-#[cfg(test)]
-mod workspace_mount_report_tests {
-    use super::annotate_workspace_extra_mount_decisions;
-    use effigy_containers::{
-        ContainerCommandReport, WorkspaceExtraMountDecision, WorkspaceExtraMountDecisionKind,
-    };
-
-    #[test]
-    fn data_pull_workspace_mount_decisions_are_bounded_and_explicit() {
-        let long_path = format!("/workspace/{}", "x".repeat(500));
-        let mut report = ContainerCommandReport {
-            json: serde_json::json!({"schema": "effigy.container.data-pull-production.v1"}),
-            success_text: "pulled production data".to_owned(),
-        };
-
-        annotate_workspace_extra_mount_decisions(
-            &mut report,
-            &[WorkspaceExtraMountDecision {
-                source: long_path,
-                target: "/workspace/extra".to_owned(),
-                decision: WorkspaceExtraMountDecisionKind::IncludedInComposeSpec,
-            }],
-        );
-
-        assert_eq!(
-            report.json["workspace_extra_mounts"]["compose_up_dispatch"],
-            "succeeded"
-        );
-        assert_eq!(
-            report.json["workspace_extra_mounts"]["runtime_mount_verification"],
-            "not_performed"
-        );
-        assert_eq!(
-            report.json["workspace_extra_mounts"]["decisions"][0]["decision"],
-            "included_in_compose_spec"
-        );
-        assert_eq!(
-            report.json["workspace_extra_mounts"]["decisions"][0]["source"]
-                .as_str()
-                .expect("source is string")
-                .chars()
-                .count(),
-            385
-        );
-        assert!(report
-            .success_text
-            .contains("actual runtime mount state was not verified"));
-        assert!(!report.success_text.contains("applied"));
-    }
 }
 
 /// Producer regressions for `container cache prune --global` (contract 005):

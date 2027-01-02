@@ -289,7 +289,7 @@
         },
         "data": {
           "$ref": "#/$defs/ManifestContainerDataConfig",
-          "description": "Data service media and production pull configuration."
+          "description": "Data service media configuration."
         },
         "data_from": {
           "description": "Borrow this environment's service data volumes from another\nenvironment: services present in both environments with the same\ncatalog entry mount the target environment's named volumes, so the\ntwo environments see one database per checkout. Validated at manifest\nload; see `TaskManifest::validate`.",
@@ -371,10 +371,6 @@
             "type": "string"
           },
           "type": "array"
-        },
-        "pull_production": {
-          "description": "Production source used to pull data into this environment.",
-          "type": "string"
         }
       },
       "type": "object"

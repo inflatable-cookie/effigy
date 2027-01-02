@@ -442,7 +442,7 @@ One named container environment.
 | `aliases` | table of (string or table ([ContainerExecAliasTableConfig](#containerexecaliastableconfig))) | Named exec aliases for this container environment. |
 | `checkout_scoped_identity` | boolean | Own one Compose identity per checkout even when the checkout keeps primary-checkout behaviour. The identity's suffix is derived from the canonical checkout path, so two primary checkouts on one host never share this environment's project while repeated commands in one checkout reuse it. Runtime-scoped checkouts keep their generation token. Contradicts `share_runtime_identity`. Default `false`. |
 | `compose_file` | string | Compose file for a direct Compose environment, relative to the repository root. |
-| `data` | table ([ContainerDataConfig](#containerdataconfig)) | Data service media and production pull configuration. |
+| `data` | table ([ContainerDataConfig](#containerdataconfig)) | Data service media configuration. |
 | `data_from` | string | Borrow this environment's service data volumes from another environment: services present in both environments with the same catalog entry mount the target environment's named volumes, so the two environments see one database per checkout. Validated at manifest load; see `TaskManifest::validate`. |
 | `dns` | table ([ContainerDnsConfig](#containerdnsconfig)) | DNS routes published for this environment. |
 | `driver` | `"colima"` | Container runtime driver; Colima is the supported driver. |
@@ -721,7 +721,6 @@ At `containers.<name>.data`.
 | Key | Value | Notes |
 | --- | --- | --- |
 | `media` | list of string | Data media kinds this environment can seed or dump. |
-| `pull_production` | string | Production source used to pull data into this environment. |
 
 ## ContainerDnsConfig
 

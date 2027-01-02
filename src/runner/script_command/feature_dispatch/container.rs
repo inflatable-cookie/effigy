@@ -18,7 +18,6 @@ pub(super) fn handles(feature: &str) -> bool {
             | FEATURE_CONTAINER_DATA
             | FEATURE_CONTAINER_DATA_DUMP
             | FEATURE_CONTAINER_DATA_SEED
-            | FEATURE_CONTAINER_DATA_PULL_PRODUCTION
             | FEATURE_CONTAINER_CACHE_LIST
             | FEATURE_CONTAINER_CACHE_PRUNE
             | FEATURE_CONTAINER_VOLUME_LIST
@@ -120,13 +119,9 @@ pub(super) fn dispatch(
                         },
                     },
                 ),
-                "pull_production" => run_container_json(
-                    repo_root,
-                    ContainerSubcommand::Data {
-                        name: Some(name),
-                        subcommand: ContainerDataSubcommand::PullProduction { yes: true },
-                    },
-                ),
+                "pull_production" => Err(RunnerError::task_invocation(
+                    "`container::data(\"pull_production\", ...)` was removed. Use an ordinary task.",
+                )),
                 other => Err(RunnerError::task_invocation(format!(
                     "`container::data(...)` does not support operation `{other}`"
                 ))),
@@ -149,15 +144,6 @@ pub(super) fn dispatch(
                 subcommand: ContainerDataSubcommand::Seed {
                     db_seeds: bootstrap_db_seed_inputs(&options, "db_seeds")?,
                     no_prompt: bool_option(&options, "no_prompt")?.unwrap_or(true),
-                    yes: bool_option(&options, "yes")?.unwrap_or(true),
-                },
-            },
-        ),
-        FEATURE_CONTAINER_DATA_PULL_PRODUCTION => run_container_json(
-            repo_root,
-            ContainerSubcommand::Data {
-                name: Some(required_string(&options, "name")?),
-                subcommand: ContainerDataSubcommand::PullProduction {
                     yes: bool_option(&options, "yes")?.unwrap_or(true),
                 },
             },

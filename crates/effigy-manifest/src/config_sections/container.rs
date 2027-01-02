@@ -472,7 +472,7 @@ pub struct ManifestContainerConfig {
     /// Host port publishing and bind mount configuration.
     #[serde(default)]
     pub host: Option<ManifestContainerHostConfig>,
-    /// Data service media and production pull configuration.
+    /// Data service media configuration.
     #[serde(default)]
     pub data: Option<ManifestContainerDataConfig>,
     /// Host-side processes that follow this container's lifecycle.
@@ -1005,9 +1005,6 @@ pub struct ManifestContainerDataConfig {
     /// Data media kinds this environment can seed or dump.
     #[serde(default)]
     pub media: Vec<String>,
-    /// Production source used to pull data into this environment.
-    #[serde(default)]
-    pub pull_production: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]

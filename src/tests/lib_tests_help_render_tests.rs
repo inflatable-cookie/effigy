@@ -250,11 +250,8 @@ fn render_command_help_preserves_each_option_panel() {
         (
             "container",
             HelpTopic::Container,
-            &[
-                "data pull-production",
-                "effigy container web data pull-production",
-            ][..],
-            &[][..],
+            &["data dump", "data seed"][..],
+            &["data pull-production"][..],
         ),
         (
             "test",

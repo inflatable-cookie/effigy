@@ -123,8 +123,6 @@ fn execute_rhai_script_exposes_extended_rhai_feature_surface() {
             });
             if seed["feature"] != "container.data_seed" || seed["options"]["db_seeds"][0] != "main=tmp/main.sql" { throw("data seed"); }
 
-            let pull = container::data_pull_production("web");
-            if pull["feature"] != "container.data_pull_production" || pull["options"]["name"] != "web" { throw("data pull production"); }
 
         "#;
 

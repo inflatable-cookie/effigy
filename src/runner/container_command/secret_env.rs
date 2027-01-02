@@ -1654,7 +1654,6 @@ catalog = "php-fpm"
             ports_declared_explicitly: false,
             declared_mounts: Vec::new(),
             declared_media_mounts: Vec::new(),
-            pull_production_hook: None,
             health_check: None,
             health_timeout_secs: 60,
             secret_runtime_dir: Some("/run/effigy/secrets".to_owned()),

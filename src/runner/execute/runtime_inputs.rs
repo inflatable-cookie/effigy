@@ -310,7 +310,7 @@ primary_service = "workspace"
             manifest_from_toml(
                 r#"
 [containers.services.data]
-pull_production = "rhai:scripts/tasks/pull-production-post-sql.rhai"
+media = ["storage"]
 
 [tasks."db:migrate"]
 run = "cargo run -p farmyard-db --bin migrate_dev_db"

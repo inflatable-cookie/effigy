@@ -890,7 +890,6 @@ fn build_effective_policy(
         ports_declared_explicitly: !host.ports.is_empty(),
         declared_mounts: resolved_host_mounts,
         declared_media_mounts: data.media,
-        pull_production_hook: data.pull_production,
         health_check: health.check,
         health_timeout_secs: health.timeout_secs.unwrap_or(DEFAULT_HEALTH_TIMEOUT_SECS),
         secret_runtime_dir: secrets.map(|config| config.runtime_dir().to_owned()),

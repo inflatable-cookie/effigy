@@ -1143,7 +1143,6 @@ esac
             ports_declared_explicitly: false,
             declared_mounts: vec![],
             declared_media_mounts: vec![],
-            pull_production_hook: None,
             health_check: None,
             health_timeout_secs: 60,
             secret_runtime_dir: None,

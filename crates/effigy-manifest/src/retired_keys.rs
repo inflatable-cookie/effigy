@@ -61,6 +61,15 @@ fn reject_retired_keys(value: &Value) -> Result<(), String> {
                     "`[containers.{name}].workspace_source` was removed. Delete `workspace_source`. Effigy always uses the checkout."
                 ));
             }
+            if container
+                .get("data")
+                .and_then(|data| data.get("pull_production"))
+                .is_some()
+            {
+                return Err(format!(
+                    "`[containers.{name}.data].pull_production` was removed. Use an ordinary task."
+                ));
+            }
         }
     }
     if let Some(systems) = root.get("systems").and_then(Value::as_table) {

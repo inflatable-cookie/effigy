@@ -96,7 +96,6 @@
       "managed_run",
       "managed_wait",
       "scratch",
-      "script_command",
       "secret_session",
       "secret_vault",
       "state_command_artifact",

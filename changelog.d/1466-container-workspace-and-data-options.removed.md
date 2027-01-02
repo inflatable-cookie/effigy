@@ -1,0 +1,1 @@
+Removed staged workspace sources, inline workspace containers, and `container data pull-production`. Workspaces use the checkout and refer to named container environments. Use an ordinary task for production data workflows. To remove a stack from an older inline workspace while keeping its volumes, run `effigy container down --project <PROJECT> --profile <PROFILE>`.

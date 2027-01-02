@@ -60,15 +60,15 @@ pub use policy::model::{
 };
 pub use report::{
     annotate_workspace_extra_mount_decisions, cache_list_global_report, cache_list_report,
-    cache_prune_report, data_list_report, data_pull_production_report, data_transfer_report,
-    down_noop_report, down_report, hosts_report, logs_report, reset_report, retire_report,
-    stats_global_report, status_global_report, status_report, up_detached_report,
-    volume_list_report, volume_prune_report, workspace_extra_mount_decision_lines,
-    worktree_retire_report, ContainerCacheGlobalEntry, ContainerCachePruneEntry,
-    ContainerCacheVolumeEntry, ContainerCommandReport, ContainerDataHookResult,
-    ContainerDataTransferAction, ContainerDataVolumeEntry, ContainerServiceHealth,
-    ContainerStatsAllEntry, ContainerStatsService, ContainerStatusAllEntry, ContainerStatusService,
-    ContainerVolumeGlobalEntry, ContainerVolumePruneEntry, VolumeDiscoveryFailure,
+    cache_prune_report, data_list_report, data_transfer_report, down_noop_report, down_report,
+    hosts_report, logs_report, reset_report, retire_report, stats_global_report,
+    status_global_report, status_report, up_detached_report, volume_list_report,
+    volume_prune_report, workspace_extra_mount_decision_lines, worktree_retire_report,
+    ContainerCacheGlobalEntry, ContainerCachePruneEntry, ContainerCacheVolumeEntry,
+    ContainerCommandReport, ContainerDataTransferAction, ContainerDataVolumeEntry,
+    ContainerServiceHealth, ContainerStatsAllEntry, ContainerStatsService, ContainerStatusAllEntry,
+    ContainerStatusService, ContainerVolumeGlobalEntry, ContainerVolumePruneEntry,
+    VolumeDiscoveryFailure,
 };
 pub use workspace::{compact_named_volume_name, resolve_operator_workspace_for_container};
 /// The Effigy state home for this process: `~/.effigy`, or the private

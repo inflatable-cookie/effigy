@@ -44,8 +44,7 @@ artifact-source choice. These values cross the cleared kernel environment; no
 arbitrary environment key or credential does. Paths must be absolute without
 parent traversal. A changed routing declaration refuses before publication.
 
-Before Compose applies on any bring-up path (including `container data
-pull-production`), volume-ownership admission pre-creates each absent
+Before Compose applies on any bring-up path, volume-ownership admission pre-creates each absent
 checkout-owned named volume under its gate with both Effigy's ownership labels
 (`com.effigy.managed`, `com.effigy.project`, `com.effigy.service`,
 `com.effigy.volume-name` set to the actual runtime name, `com.effigy.persist`,
@@ -150,7 +149,7 @@ the measured reserve does not establish a universal bound. The guard does not
 consolidate mounts, relax workspace isolation or make a consumer whose declared
 mounts exceed the budget runnable. Real Colima and consumer qualification
 remain required. The preflight is apply-time admission: surfaces that may cause
-Compose to create or replace containers (activation and `up`, pull-production,
+Compose to create or replace containers (activation and `up`,
 workspace artifact builds, runtime activation prep and workspace sessions) run
 it before the apply; read-only surfaces (`container status`, `container logs`,
 data list, cache list, cache prune, data export and import) and attach-only

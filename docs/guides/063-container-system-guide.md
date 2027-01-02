@@ -76,8 +76,7 @@ Use `effigy <catalog>/<task> --plan` to inspect the selected runtime and rendere
 command. Catalog and `cwd` metadata still describe host selection. Arbitrary
 literal host paths and arguments are preserved, so a hard-coded host path is
 not automatically portable. Mapping a command does not prove that its service
-mounted the workspace. Mixed container sequences keep their existing handoff
-behavior; this does not add inline standard-task support or Linux admission.
+mounted the workspace. Mixed container sequences use the existing handoff.
 
 ## Host prerequisites (macOS)
 
@@ -169,7 +168,6 @@ effigy container <NAME> shell
 effigy container <NAME> data list
 effigy container <NAME> data export <VOLUME> <PATH>
 effigy container <NAME> data import <VOLUME> <PATH>
-effigy container <NAME> data pull-production
 effigy container <NAME> reset --keep-data [--no-vm-cache-drop]
 effigy container migrate <NAME>
 effigy container hosts
@@ -1716,7 +1714,6 @@ Generated-compose environments support:
 - `data list`
 - `data export`
 - `data import`
-- `data pull-production`
 - `data dump`
 - `data seed`
 - data-safe `reset`
@@ -1725,11 +1722,13 @@ Generated-compose environments support:
 These stay on the generated-compose path so Effigy can keep the runtime data
 behavior predictable.
 
-`data import`, `data pull-production`, and `reset --wipe-data` are guarded
+`data import` and `reset --wipe-data` are guarded
 because they can overwrite or delete local generated-compose data. In a real
 interactive terminal, Effigy asks for confirmation and defaults to no. In
 non-interactive or JSON mode it does not prompt; automation must pass `--yes`
 when the data change is intentional.
+
+Production data workflows can use ordinary tasks in `[tasks]`.
 
 ### Data Dump and Push
 

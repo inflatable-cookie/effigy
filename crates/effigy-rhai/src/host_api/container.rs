@@ -337,28 +337,8 @@ fn build_container_module(context: Arc<ScriptContext>, callbacks: HostCallbacks)
         &mut module,
         "data_seed",
         FEATURE_CONTAINER_DATA_SEED,
-        context.clone(),
-        callbacks.clone(),
-    );
-    let data_pull_context = context.clone();
-    let data_pull_callbacks = callbacks.clone();
-    module.set_native_fn(
-        "data_pull_production",
-        move |name: ImmutableString| -> Result<Dynamic, Box<EvalAltResult>> {
-            run_feature_dynamic(
-                &data_pull_context,
-                &data_pull_callbacks,
-                FEATURE_CONTAINER_DATA_PULL_PRODUCTION,
-                json!({ "name": name.as_str() }),
-            )
-        },
-    );
-    module_feature_options(
-        &mut module,
-        "data_pull_production",
-        FEATURE_CONTAINER_DATA_PULL_PRODUCTION,
-        context.clone(),
-        callbacks.clone(),
+        context,
+        callbacks,
     );
     module
 }

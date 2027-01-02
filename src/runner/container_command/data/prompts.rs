@@ -5,26 +5,6 @@ use effigy_builtin::{PromptDecision, PromptPolicy};
 
 use super::RunnerError;
 
-pub(super) fn maybe_confirm_container_data_pull_production(
-    container_name: &str,
-    output_json: bool,
-    yes: bool,
-) -> Result<(), RunnerError> {
-    if !container_data_pull_production_prompt_required(
-        container_name,
-        output_json,
-        yes,
-        io::stdin().is_terminal() && crate::runner::interactive_prompt_allowed(false),
-        io::stdout().is_terminal() && crate::runner::interactive_prompt_allowed(false),
-    )? {
-        return Ok(());
-    }
-
-    effigy_ui::steps::prompt_terminal_stdio(|stdin, stdout| {
-        confirm_container_data_pull_production_from_io(container_name, stdin, stdout)
-    })
-}
-
 pub(super) fn maybe_confirm_container_data_seed(
     container_name: &str,
     staged_db_seeds: &[crate::runner::db_seed::StagedDbSeed],
@@ -45,31 +25,6 @@ pub(super) fn maybe_confirm_container_data_seed(
     effigy_ui::steps::prompt_terminal_stdio(|stdin, stdout| {
         confirm_container_data_seed_from_io(container_name, staged_db_seeds, stdin, stdout)
     })
-}
-
-pub(super) fn container_data_pull_production_prompt_required(
-    container_name: &str,
-    output_json: bool,
-    yes: bool,
-    stdin_is_tty: bool,
-    stdout_is_tty: bool,
-) -> Result<bool, RunnerError> {
-    let policy = PromptPolicy {
-        output_json,
-        plan: false,
-        explicit_non_interactive: yes,
-        stdin_is_tty,
-        stdout_is_tty,
-    };
-    match policy.decide() {
-        PromptDecision::Prompt => Ok(true),
-        PromptDecision::SuppressedByExplicitNonInteractive => Ok(false),
-        PromptDecision::SuppressedByJson
-        | PromptDecision::SuppressedByPlan
-        | PromptDecision::SuppressedByNonTty => Err(RunnerError::task_invocation(format!(
-            "`effigy container {container_name} data pull-production` requires confirmation before pulling production data into the local generated-compose environment. Rerun from an interactive terminal to confirm, or pass --yes when automation intentionally accepts this action."
-        ))),
-    }
 }
 
 pub(super) fn container_data_import_prompt_required(
@@ -177,23 +132,6 @@ pub(super) fn confirm_container_data_import_from_io<R: BufRead, W: Write>(
         ),
     )?;
     read_confirmation(input, "container data import cancelled during confirmation")
-}
-
-pub(super) fn confirm_container_data_pull_production_from_io<R: BufRead, W: Write>(
-    container_name: &str,
-    input: &mut R,
-    output: &mut W,
-) -> Result<(), RunnerError> {
-    write_confirmation_prompt(
-        output,
-        &format!(
-            "Pull production data into local container `{container_name}`.\nThis may overwrite local generated-compose data.\n"
-        ),
-    )?;
-    read_confirmation(
-        input,
-        "container data pull-production cancelled during confirmation",
-    )
 }
 
 pub(super) fn confirm_container_data_seed_from_io<R: BufRead, W: Write>(

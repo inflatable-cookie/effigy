@@ -275,11 +275,6 @@ pub enum ContainerDataTransferAction {
     Import,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContainerDataHookResult {
-    pub hook: String,
-}
-
 /// Build the `container up` detached-mode report.
 pub fn up_detached_report(
     policy: &EffectiveContainerPolicy,
@@ -426,50 +421,6 @@ pub fn reset_report(
             volume_actions.remove.join(", ")
         ));
     }
-    ContainerCommandReport {
-        json,
-        success_text: lines.join("\n"),
-    }
-}
-
-/// Build the `container data pull-production` report.
-pub fn data_pull_production_report(
-    policy: &EffectiveContainerPolicy,
-    result: &ContainerDataHookResult,
-    colima_started: bool,
-    health: Option<&'static str>,
-) -> ContainerCommandReport {
-    let json = json!({
-        "schema": "effigy.container.data-pull-production.v1",
-        "schema_version": 1,
-        "ok": true,
-        "container": policy.name,
-        "profile": policy.profile,
-        "compose_file": policy.compose_file_display(),
-        "project_name": policy.project_name,
-        "primary_service": policy.primary_service,
-        "shared_services": shared_services_json(policy),
-        "hook": result.hook,
-        "colima_started": colima_started,
-        "health": health,
-    });
-    let mut lines = Vec::new();
-    if colima_started {
-        lines.push(format!("[ok] started Colima profile `{}`", policy.profile));
-    }
-    lines.push(format!(
-        "[ok] ran production data hook for container `{}`",
-        policy.name
-    ));
-    lines.push(format!("hook: {}", result.hook));
-    if let Some(health) = health {
-        lines.push(format!("health: {health}"));
-    }
-    append_shared_service_lines(&mut lines, policy);
-    lines.push(format!(
-        "[next] inspect state with `effigy container {} status`",
-        policy.name
-    ));
     ContainerCommandReport {
         json,
         success_text: lines.join("\n"),
