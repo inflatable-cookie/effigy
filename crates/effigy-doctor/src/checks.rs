@@ -6,14 +6,12 @@ mod catalog_checks;
 mod definitions;
 #[path = "checks/executor.rs"]
 mod executor;
-#[path = "checks/scan_checks.rs"]
-mod scan_checks;
 #[path = "checks/source_checks.rs"]
 mod source_checks;
 
 use super::progress::{DoctorProgressReporter, ScanLabel, ScanOutcome};
-use crate::{manifest_snapshot::ManifestSnapshot, DoctorRuntimePorts, DoctorState};
-use definitions::{DoctorCheckContext, DoctorCheckDefinition};
+use crate::{manifest_snapshot::ManifestSnapshot, DoctorState};
+use definitions::{DeepCheckDefinition, DoctorCheckContext};
 use std::time::{Duration, Instant};
 
 pub(super) fn run_structural_checks(
@@ -21,10 +19,9 @@ pub(super) fn run_structural_checks(
     manifest: &ManifestSnapshot,
     state: &mut DoctorState,
     progress: Option<&mut DoctorProgressReporter>,
-    ports: &dyn DoctorRuntimePorts,
     deadline: Option<Instant>,
 ) -> bool {
-    let context = DoctorCheckContext::new(resolved_root, manifest, ports, deadline);
+    let context = DoctorCheckContext::new(resolved_root, manifest, deadline);
     executor::run_registered_checks(
         definitions::structural_check_definitions(),
         &context,
@@ -39,7 +36,7 @@ pub(super) fn record_deep_checks_skipped(state: &mut DoctorState) {
     }
 }
 
-fn health_check_definition() -> &'static DoctorCheckDefinition {
+fn health_check_definition() -> &'static DeepCheckDefinition {
     definitions::deep_check_definitions()
         .last()
         .expect("health_task is the last deep check")
@@ -74,7 +71,7 @@ pub(super) fn begin_health_check(
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return None;
     }
-    let label = health_check_definition().progress_label;
+    let label = Some(health_check_definition().progress_label);
     if let (Some(progress), Some(label)) = (progress, label) {
         progress.start_scan(label);
     }

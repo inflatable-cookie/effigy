@@ -50,9 +50,8 @@ pub use text::{
     render_release_gate_run_text, render_release_pipeline_plan_text, render_release_status_text,
 };
 pub use version::{
-    build_diff_preview, build_version_mutation_detail_lines, detect_cargo_version_path,
-    detect_pyproject_version_path, detect_version_file_kind, json_value_at_path,
-    read_current_version, render_updated_version_contents, render_version_preview_line,
+    detect_cargo_version_path, detect_pyproject_version_path, detect_version_file_kind,
+    json_value_at_path, read_current_version, render_updated_version_contents,
     replace_json_string_at_path_preserving_layout, resolve_version_field_path, toml_value_at_path,
 };
 

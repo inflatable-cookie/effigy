@@ -278,26 +278,6 @@ serde = "1"
     assert!(after_contents.contains(
         "fixture-git = { git = \"https://example.invalid/fixture.git\", version = \"0.3.1\" }"
     ));
-    assert!(version_mutation
-        .diff_preview
-        .iter()
-        .any(|line| line.contains("fixture-core") && line.contains("0.3.2")));
-    assert!(version_mutation
-        .detail_lines
-        .contains(&"coordinated workspace dependency: fixture-core -> 0.3.2".to_owned()));
-    assert!(version_mutation
-        .detail_lines
-        .contains(&"coordinated workspace dependency: fixture-renamed -> 0.3.2".to_owned()));
-    for dependency in ["fixture-core", "fixture-renamed"] {
-        assert!(
-            version_mutation
-                .detail_lines
-                .iter()
-                .any(|line| line.contains(dependency)),
-            "{:?}",
-            version_mutation.detail_lines
-        );
-    }
     assert!(mutations.iter().any(|mutation| matches!(
         mutation.apply,
         FileMutationApply::SyncCargoLock { ref workspace_version }
@@ -351,10 +331,6 @@ fn prepare_plan_syncs_secondary_package_json_version() {
         .find(|mutation| mutation.path == root.join("package.json"))
         .expect("package mutation");
     assert_eq!(package_mutation.kind, "sync-version-file");
-    assert!(package_mutation
-        .diff_preview
-        .iter()
-        .any(|line| line.contains("\"0.3.2\"")));
 
     apply_release_mutations(&root, &mutations).expect("apply release mutations");
     let package_json = fs::read_to_string(root.join("package.json")).expect("read package");
@@ -610,10 +586,6 @@ fn snapshot_mutation_paths_reads_unique_paths() {
             path: file.clone(),
             kind: "version-file",
             summary: "test".to_owned(),
-            before_preview: String::new(),
-            after_preview: String::new(),
-            detail_lines: Vec::new(),
-            diff_preview: Vec::new(),
             apply: FileMutationApply::Write {
                 after_contents: "0.3.0\n".to_owned(),
             },
@@ -622,10 +594,6 @@ fn snapshot_mutation_paths_reads_unique_paths() {
             path: file.clone(),
             kind: "version-file",
             summary: "duplicate".to_owned(),
-            before_preview: String::new(),
-            after_preview: String::new(),
-            detail_lines: Vec::new(),
-            diff_preview: Vec::new(),
             apply: FileMutationApply::Write {
                 after_contents: "0.3.1\n".to_owned(),
             },
@@ -1309,13 +1277,6 @@ fn prepare_plan_reports_the_nested_sync_workspace() {
         "{}",
         mutation.summary
     );
-    assert!(mutation
-        .detail_lines
-        .contains(&"sync workspace: prototypes/fixture".to_owned()));
-    assert!(mutation
-        .detail_lines
-        .iter()
-        .any(|line| line.contains("cargo update --quiet -p <release package>")));
 
     fs::remove_dir_all(&root).ok();
 }
@@ -1338,10 +1299,6 @@ fn sync_refuses_a_lockfile_owned_by_another_workspace() {
         path: root.join("crates/core/Cargo.lock"),
         kind: "sync-file",
         summary: String::new(),
-        before_preview: String::new(),
-        after_preview: String::new(),
-        detail_lines: Vec::new(),
-        diff_preview: Vec::new(),
         apply: FileMutationApply::SyncCargoLock {
             workspace_version: "0.3.2".to_owned(),
         },
@@ -1385,10 +1342,6 @@ fn sync_moves_release_packages_in_a_workspace_excluded_lockfile() {
         path: root.join("prototypes/fixture/Cargo.lock"),
         kind: "sync-file",
         summary: String::new(),
-        before_preview: String::new(),
-        after_preview: String::new(),
-        detail_lines: Vec::new(),
-        diff_preview: Vec::new(),
         apply: FileMutationApply::SyncCargoLock {
             workspace_version: "0.3.2".to_owned(),
         },
@@ -1514,23 +1467,11 @@ fn nested_cargo_workspace_syncs_without_root_cargo_toml() {
         let plan = plan_release_pipeline(&root).expect("release plan");
         assert!(plan.ready, "{label}: {:?}", plan.blockers);
         let mutations = plan_prepare_mutations(&plan).expect("prepare mutations");
-        let lock_mutation = mutations
-            .iter()
-            .find(|mutation| mutation.path == root.join("engine/Cargo.lock"))
-            .expect("engine lockfile mutation");
         assert!(
-            lock_mutation
-                .detail_lines
-                .contains(&"sync workspace: engine".to_owned()),
-            "{:?}",
-            lock_mutation.detail_lines
-        );
-        assert!(
-            lock_mutation
-                .detail_lines
-                .contains(&"sync command: cargo update --workspace --quiet".to_owned()),
-            "{:?}",
-            lock_mutation.detail_lines
+            mutations
+                .iter()
+                .any(|mutation| mutation.path == root.join("engine/Cargo.lock")),
+            "engine lockfile mutation"
         );
 
         apply_release_mutations(&root, &mutations).expect("apply release mutations");

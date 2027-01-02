@@ -6,7 +6,7 @@ use super::definitions::doctor_check_definitions;
 fn doctor_check_registry_order_and_progress_labels_are_stable() {
     let order = doctor_check_definitions()
         .iter()
-        .map(|check| check.name)
+        .map(|(name, _)| *name)
         .collect::<Vec<&str>>();
     assert_eq!(
         order,
@@ -24,7 +24,7 @@ fn doctor_check_registry_order_and_progress_labels_are_stable() {
 
     let labels = doctor_check_definitions()
         .iter()
-        .filter_map(|check| check.progress_label.map(|label| label.active))
+        .filter_map(|(_, label)| label.map(|label| label.active))
         .collect::<Vec<&str>>();
     assert_eq!(
         labels,

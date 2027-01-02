@@ -90,7 +90,6 @@ impl phases::WorkflowPhaseHandler for DefaultWorkflowPhaseHandler<'_> {
             manifest,
             state,
             self.progress.as_deref_mut(),
-            self.ports,
             deadline,
         );
         if !structural_complete || self.config.mode == DoctorMode::Fast {

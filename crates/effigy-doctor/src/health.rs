@@ -102,6 +102,7 @@ impl HealthPlan {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn check_health_task(
     scope_root: &Path,
     workspace_root: &Path,

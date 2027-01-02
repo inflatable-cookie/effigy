@@ -1,4 +1,4 @@
-use super::super::{conflicts, environment, health, references};
+use super::super::{conflicts, environment, references};
 use super::definitions::DoctorCheckContext;
 use crate::DoctorState;
 
@@ -23,15 +23,4 @@ pub(super) fn run_environment_tools_check(
 
 pub(super) fn run_task_references_check(context: &DoctorCheckContext<'_>, state: &mut DoctorState) {
     references::check_task_references(&context.manifest.parsed_catalogs, state);
-}
-
-pub(super) fn run_health_task_check(context: &DoctorCheckContext<'_>, state: &mut DoctorState) {
-    health::check_health_task(
-        context.resolved_root,
-        context.resolved_root,
-        &context.manifest.parsed_catalogs,
-        state,
-        context.ports,
-        context.remaining_budget(),
-    );
 }

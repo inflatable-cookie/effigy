@@ -1,6 +1,5 @@
 use crate::{ReleaseError, ResolvedVersionSource, VersionFileKind};
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use std::collections::BTreeMap;
 use std::path::Path;
 
 pub fn detect_version_file_kind(path: &Path) -> Option<VersionFileKind> {
@@ -91,105 +90,6 @@ pub fn render_updated_version_contents(
         VersionFileKind::PackageJson => render_updated_json_contents(source, new_version),
         VersionFileKind::PlainText => Ok(format!("{new_version}\n")),
     }
-}
-
-pub fn render_version_preview_line(
-    source: &ResolvedVersionSource,
-    content: &str,
-    version: &str,
-) -> String {
-    match source.kind {
-        VersionFileKind::PlainText => version.to_owned(),
-        _ => line_containing(content, version).unwrap_or_else(|| format!("version = {version}")),
-    }
-}
-
-pub fn build_version_mutation_detail_lines(
-    source: &ResolvedVersionSource,
-    selected_version: &semver::Version,
-    before: &str,
-    after: &str,
-) -> Vec<String> {
-    let mut details = vec![format!("format: {}", source.kind.format_label())];
-    if let Some(field_path) = &source.field_path {
-        details.push(format!("field path: {field_path}"));
-    } else {
-        details.push("field path: direct file contents".to_owned());
-    }
-    details.push(format!("selected version: {selected_version}"));
-    for dependency in coordinated_workspace_dependency_changes(before, after) {
-        details.push(format!(
-            "coordinated workspace dependency: {dependency} -> {selected_version}"
-        ));
-    }
-    details
-}
-
-fn coordinated_workspace_dependency_changes(before: &str, after: &str) -> Vec<String> {
-    let versions = |raw: &str| {
-        toml::from_str::<toml::Value>(raw)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("workspace")?
-                    .get("dependencies")?
-                    .as_table()
-                    .map(|dependencies| {
-                        dependencies
-                            .iter()
-                            .filter_map(|(name, dependency)| {
-                                dependency
-                                    .get("version")
-                                    .and_then(toml::Value::as_str)
-                                    .map(|version| (name.clone(), version.to_owned()))
-                            })
-                            .collect::<BTreeMap<_, _>>()
-                    })
-            })
-            .unwrap_or_default()
-    };
-    let before = versions(before);
-    versions(after)
-        .into_iter()
-        .filter_map(|(name, version)| (before.get(&name) != Some(&version)).then_some(name))
-        .collect()
-}
-
-pub fn build_diff_preview(before: &str, after: &str) -> Vec<String> {
-    const MAX_CHANGED_PAIRS: usize = 3;
-
-    let before_lines: Vec<&str> = before.lines().collect();
-    let after_lines: Vec<&str> = after.lines().collect();
-    let max_len = before_lines.len().max(after_lines.len());
-    let mut preview = Vec::new();
-    let mut changed_pairs = 0usize;
-    let mut remaining_pairs = 0usize;
-
-    for index in 0..max_len {
-        let before_line = before_lines.get(index).copied();
-        let after_line = after_lines.get(index).copied();
-        if before_line == after_line {
-            continue;
-        }
-
-        if changed_pairs < MAX_CHANGED_PAIRS {
-            if let Some(line) = before_line {
-                preview.push(format!("- {}", truncate_diff_line(line)));
-            }
-            if let Some(line) = after_line {
-                preview.push(format!("+ {}", truncate_diff_line(line)));
-            }
-            changed_pairs += 1;
-        } else {
-            remaining_pairs += 1;
-        }
-    }
-
-    if remaining_pairs > 0 {
-        preview.push(format!("... {remaining_pairs} more changed line(s)"));
-    }
-
-    preview
 }
 
 pub fn toml_value_at_path<'a>(value: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
@@ -910,22 +810,4 @@ fn skip_json_whitespace(raw: &str, mut index: usize) -> usize {
         index += 1;
     }
     index
-}
-
-fn truncate_diff_line(line: &str) -> String {
-    const MAX_CHARS: usize = 100;
-    let mut chars = line.chars();
-    let truncated: String = chars.by_ref().take(MAX_CHARS).collect();
-    if chars.next().is_some() {
-        format!("{truncated}...")
-    } else {
-        truncated
-    }
-}
-
-fn line_containing(content: &str, needle: &str) -> Option<String> {
-    content
-        .lines()
-        .find(|line| line.contains(needle))
-        .map(|line| line.trim().to_owned())
 }

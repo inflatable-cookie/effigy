@@ -31,7 +31,8 @@ pub(crate) fn plan_prepare_mutations(
         if identity.current_version.as_ref() == Some(next) {
             continue;
         }
-        let before = std::fs::read_to_string(&source.path).map_err(|error| {
+        // The version file must exist and be readable text before it is rewritten.
+        std::fs::read_to_string(&source.path).map_err(|error| {
             ReleaseError::TaskInvocation(format!(
                 "failed to read release version file {}: {error}",
                 source.path.display()
@@ -40,7 +41,6 @@ pub(crate) fn plan_prepare_mutations(
         let after = render_updated_version_contents(source, next)?;
         mutations.push(version_write_mutation(
             source,
-            &before,
             &after,
             identity.current_version.as_ref(),
             next,
@@ -78,18 +78,11 @@ pub(crate) fn plan_prepare_mutations(
         let date = OffsetDateTime::now_utc().date().to_string();
         let after = render_prepared_changelog_contents(&source.changelog, &version, &date)?;
         if after != source.raw {
-            let feeds = if plan.changelogs.len() == 1 {
-                "one changelog feeds every identity (contract 054 §4.2)".to_owned()
-            } else {
-                format!("this changelog feeds {}", group.identities.join(", "))
-            };
             mutations.push(changelog_write_mutation(
                 &group.path,
-                &source.raw,
                 &after,
                 &version,
                 &date,
-                feeds,
             ));
         }
         if !group.fragments.is_empty() {
@@ -118,13 +111,6 @@ pub(crate) fn plan_prepare_mutations(
 
 /// Write each sync file at the version of the identities that declare it.
 fn plan_sync_mutations(plan: &ReleasePipelinePlan) -> Result<Vec<FileMutationPlan>, ReleaseError> {
-    let cargo_version_paths: Vec<PathBuf> = plan
-        .identities
-        .iter()
-        .filter_map(|identity| identity.version_source.as_ref())
-        .filter(|source| matches!(source.kind, crate::VersionFileKind::CargoToml))
-        .map(|source| source.path.clone())
-        .collect();
     let mut sync_files: Vec<(&ResolvedSyncFile, Vec<&ReleaseIdentityPlan>)> = Vec::new();
     for identity in &plan.identities {
         for sync in &identity.sync_files {
@@ -163,7 +149,6 @@ fn plan_sync_mutations(plan: &ReleasePipelinePlan) -> Result<Vec<FileMutationPla
             &plan.repo_root,
             std::slice::from_ref(sync),
             version,
-            &cargo_version_paths,
         )?);
     }
     Ok(mutations)
@@ -222,7 +207,7 @@ use crate::pipeline::{
     ReleasePipelinePlan, TargetKind,
 };
 use crate::prepare_helpers::build_sync_mutations;
-use crate::version::{build_version_mutation_detail_lines, render_updated_version_contents};
+use crate::version::render_updated_version_contents;
 use crate::ResolvedGate;
 use crate::{
     render_prepared_changelog_contents, run_release_gates_with_observer, same_identity_selection,
@@ -2171,7 +2156,6 @@ fn stderr_suffix(response: &TaskResponse) -> String {
 
 fn version_write_mutation(
     source: &crate::ResolvedVersionSource,
-    before: &str,
     after: &str,
     current: Option<&semver::Version>,
     next: &semver::Version,
@@ -2184,15 +2168,6 @@ fn version_write_mutation(
             Some(current) => format!("update version from {current} to {next}"),
             None => format!("write version {next}"),
         },
-        before_preview: format!(
-            "version {}",
-            current
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "unknown".to_owned())
-        ),
-        after_preview: format!("version {next}"),
-        detail_lines: build_version_mutation_detail_lines(source, next, before, after),
-        diff_preview: crate::build_diff_preview(before, after),
         apply: FileMutationApply::Write {
             after_contents: after.to_owned(),
         },
@@ -2201,23 +2176,14 @@ fn version_write_mutation(
 
 fn changelog_write_mutation(
     path: &Path,
-    before: &str,
     after: &str,
     version: &semver::Version,
     date: &str,
-    feeds: String,
 ) -> FileMutationPlan {
     FileMutationPlan {
         path: path.to_path_buf(),
         kind: "changelog",
         summary: format!("promote [Unreleased] into [{version}] - {date} and reset [Unreleased]"),
-        before_preview: "[Unreleased] holds the notes this release promotes".to_owned(),
-        after_preview: format!("[{version}] - {date} added; [Unreleased] reset"),
-        detail_lines: vec![
-            format!("{} records the release notes", path.display()),
-            feeds,
-        ],
-        diff_preview: crate::build_diff_preview(before, after),
         apply: FileMutationApply::Write {
             after_contents: after.to_owned(),
         },
@@ -2241,18 +2207,10 @@ fn fragment_fold_mutation(
     fragment: &effigy_changelog::Fragment,
     version: &semver::Version,
 ) -> FileMutationPlan {
-    let before = String::from_utf8_lossy(&fragment.contents).into_owned();
     FileMutationPlan {
         path: fragment.path.clone(),
         kind: "changelog-fragment",
         summary: format!("fold {} into [{version}]", fragment.file_name),
-        before_preview: "fragment holds one unreleased entry".to_owned(),
-        after_preview: format!("folded into [{version}]"),
-        detail_lines: vec![format!(
-            "{} is consumed by this release",
-            fragment.file_name
-        )],
-        diff_preview: crate::build_diff_preview(&before, ""),
         apply: FileMutationApply::Remove,
     }
 }
@@ -2262,10 +2220,6 @@ fn gitkeep_mutation(path: &Path) -> FileMutationPlan {
         path: path.to_path_buf(),
         kind: "changelog-fragment",
         summary: "keep changelog.d adopted with .gitkeep".to_owned(),
-        before_preview: "changelog.d/.gitkeep is missing".to_owned(),
-        after_preview: "changelog.d/.gitkeep present".to_owned(),
-        detail_lines: vec!["the adoption marker survives in Git".to_owned()],
-        diff_preview: Vec::new(),
         apply: FileMutationApply::Write {
             after_contents: String::new(),
         },
