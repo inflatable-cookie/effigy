@@ -706,7 +706,7 @@ pub(super) fn spawn_generation(
     dependency_env: &[(String, String)],
     listener: Option<&str>,
 ) -> Result<effigy_kernel::custody::OwnedProcess, effigy_kernel::custody::SpawnError> {
-    use effigy_kernel::custody::{Custody, Lifetime, ProcessSpec, Terminal};
+    use effigy_kernel::custody::{Custody, Lifetime, ProcessSpec, SpawnOptions, Terminal};
     let (mut environment, provenance) =
         environment.generation_with_provenance(spec, dependency_env, listener)?;
     let mut argv = spawn_argv(&spec.run);
@@ -744,7 +744,12 @@ pub(super) fn spawn_generation(
     let output = spec.output.clone().ok_or_else(|| {
         effigy_kernel::custody::SpawnError::Refused("host canonical writer is not installed".into())
     })?;
-    Custody::spawn_logged_auxiliary_with_handoff(run, process, cx, output, handoff)
+    Custody::spawn(
+        run,
+        process,
+        cx,
+        SpawnOptions::logged_auxiliary(output).with_handoff(handoff),
+    )
 }
 
 /// Schema facts and typed inputs captured once at the supervisor's child boundary.

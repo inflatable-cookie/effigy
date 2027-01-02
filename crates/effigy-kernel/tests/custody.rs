@@ -201,11 +201,21 @@ fn custody_prepare_source_requires_its_class_and_settles_with_a_sentinel() {
         )
         .unwrap();
         assert!(matches!(
-            Custody::spawn(&mut run, spec(home.path(), "exit 0"), &cx),
+            Custody::spawn(
+                &mut run,
+                spec(home.path(), "exit 0"),
+                &cx,
+                SpawnOptions::workload()
+            ),
             Err(SpawnError::Refused(_))
         ));
         assert!(matches!(
-            Custody::spawn_source(&mut run, spec(home.path(), "exit 0"), &mutate),
+            Custody::spawn(
+                &mut run,
+                spec(home.path(), "exit 0"),
+                &mutate,
+                SpawnOptions::source()
+            ),
             Err(SpawnError::Refused(_))
         ));
         let script = match expected {
@@ -217,7 +227,7 @@ fn custody_prepare_source_requires_its_class_and_settles_with_a_sentinel() {
         if expected.is_none() {
             process.lifetime = Lifetime::Finite(Duration::from_millis(50));
         }
-        let mut child = Custody::spawn_source(&mut run, process, &cx).unwrap();
+        let mut child = Custody::spawn(&mut run, process, &cx, SpawnOptions::source()).unwrap();
         match (expected, child.wait(cx.operation())) {
             (Some(code), Observed::Verified(exit, _)) => {
                 assert_eq!(exit.code, code);
@@ -301,6 +311,7 @@ fn custody_unreaped_leader_keeps_descendant_owned_until_stream_close() {
         &mut run,
         spec(home.path(), "/bin/sh -c 'trap \"\" TERM; echo $$ > descendant; exec /bin/sleep 30' & while [ ! -f descendant ]; do :; done; exit 0"),
         &cx,
+        SpawnOptions::workload(),
     )
     .unwrap();
     let receipt = child.identity();
@@ -369,7 +380,7 @@ fn custody_secrets_stay_in_spawn_env_and_redact_split_chunks_before_all_sinks() 
         "TOKEN".into(),
         EnvValue::Secret(SecretValue::new(secret.to_vec()).unwrap()),
     );
-    let mut child = Custody::spawn(&mut run, process, &cx).unwrap();
+    let mut child = Custody::spawn(&mut run, process, &cx, SpawnOptions::workload()).unwrap();
     let args = Command::new("/bin/ps")
         .args([
             "-o",
@@ -412,7 +423,7 @@ fn custody_secret_in_argv_is_refused_before_fork() {
         EnvValue::Secret(SecretValue::new(b"private999".to_vec()).unwrap()),
     );
     assert!(matches!(
-        Custody::spawn(&mut run, process, &cx),
+        Custody::spawn(&mut run, process, &cx, SpawnOptions::workload()),
         Err(SpawnError::Refused(_))
     ));
     assert!(run.effects().unwrap().is_empty());
@@ -933,7 +944,13 @@ fn a_completed_invocation_leaves_no_custody_anchor() {
     let cx = context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     let mut run = begin(&cx, &root);
-    let mut child = Custody::spawn(&mut run, spec(home.path(), "exit 0"), &cx).unwrap();
+    let mut child = Custody::spawn(
+        &mut run,
+        spec(home.path(), "exit 0"),
+        &cx,
+        SpawnOptions::workload(),
+    )
+    .unwrap();
     let anchor = child.anchor().expect("the run is anchored");
     // The workload is finite and may already have exited, in which case the
     // anchor retires itself. While a workload member is live it is the group's
@@ -979,7 +996,13 @@ fn custody_settles_an_empty_group_after_its_anchor_exits() {
     let cx = context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     let mut run = begin(&cx, &root);
-    let mut child = Custody::spawn(&mut run, spec(home.path(), "exit 0"), &cx).unwrap();
+    let mut child = Custody::spawn(
+        &mut run,
+        spec(home.path(), "exit 0"),
+        &cx,
+        SpawnOptions::workload(),
+    )
+    .unwrap();
     let anchor = child.anchor().expect("the run is anchored");
     let exit = *child.wait(cx.operation()).verified().unwrap();
     assert_eq!(exit.code, 0);
@@ -1099,7 +1122,8 @@ fn custody_settles_two_setup_probes_from_a_capability_bearing_image() {
             terminal: Terminal::None,
             label: "gateway setup adapter: effigy".into(),
         };
-        let mut child = Custody::spawn(&mut run, process, &budget).unwrap();
+        let mut child =
+            Custody::spawn(&mut run, process, &budget, SpawnOptions::workload()).unwrap();
         anchors.push(child.anchor().expect("the run is anchored"));
         let exit = *child
             .wait(budget.operation())
@@ -1144,7 +1168,13 @@ fn custody_retires_an_anchor_whose_image_cleared_its_evidence() {
     let cx = context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     let mut run = begin(&cx, &root);
-    let mut child = Custody::spawn(&mut run, spec(home.path(), "exit 0"), &cx).unwrap();
+    let mut child = Custody::spawn(
+        &mut run,
+        spec(home.path(), "exit 0"),
+        &cx,
+        SpawnOptions::workload(),
+    )
+    .unwrap();
     let anchor = child.anchor().expect("the run is anchored");
     let exit = *child.wait(cx.operation()).verified().unwrap();
     assert_eq!(exit.code, 0);
@@ -1247,7 +1277,7 @@ fn custody_pty_is_a_controlling_terminal_and_drains_before_reap() {
         "test -t 0 && test -t 1 && test -t 2 && printf terminal-ok",
     );
     process.terminal = Terminal::Pty;
-    let mut child = Custody::spawn(&mut run, process, &cx).unwrap();
+    let mut child = Custody::spawn(&mut run, process, &cx, SpawnOptions::workload()).unwrap();
     let exit = *child.wait(cx.operation()).verified().unwrap();
     assert_eq!(exit.code, 0);
     child.complete(&mut run, exit).unwrap();
@@ -1702,7 +1732,7 @@ fn custody_merged_streams_cannot_reconstruct_a_secret_before_any_sink() {
         "TOKEN".into(),
         EnvValue::Secret(SecretValue::new(b"private999".to_vec()).unwrap()),
     );
-    let mut child = Custody::spawn(&mut run, process, &cx).unwrap();
+    let mut child = Custody::spawn(&mut run, process, &cx, SpawnOptions::workload()).unwrap();
     let exit = *child.wait(cx.operation()).verified().unwrap();
     child.complete(&mut run, exit).unwrap();
     run.finish(WorkloadOutcome::Succeeded).unwrap();
@@ -2142,12 +2172,11 @@ fn foreground_custody_keeps_one_terminal_row_without_durable_history() {
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     for _ in 0..2 {
         let mut run = foreground_begin(&cx, &root);
-        let mut child = Custody::spawn_foreground_with_handoff(
+        let mut child = Custody::spawn(
             &mut run,
             spec(home.path(), "printf hello"),
             &cx,
-            true,
-            None,
+            SpawnOptions::workload().with_handoff(None),
         )
         .unwrap();
         let exit = child.wait(cx.operation()).verified().copied().unwrap();
@@ -2218,12 +2247,11 @@ fn foreground_begins_beside_a_journal_written_throughout() {
     let started = Instant::now();
     let mut run = foreground_begin(&cx, &root);
     let read = started.elapsed();
-    let mut child = Custody::spawn_foreground_with_handoff(
+    let mut child = Custody::spawn(
         &mut run,
         spec(home.path(), "printf hello"),
         &cx,
-        true,
-        None,
+        SpawnOptions::workload().with_handoff(None),
     )
     .unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
@@ -2253,12 +2281,11 @@ fn foreground_warns_and_runs_with_a_damaged_journal() {
     let journal = root.path().join(effigy_kernel::store::DB_NAME);
     std::fs::write(&journal, b"not a store").unwrap();
     let mut run = foreground_begin(&cx, &root);
-    let mut child = Custody::spawn_foreground_with_handoff(
+    let mut child = Custody::spawn(
         &mut run,
         spec(home.path(), "printf hello"),
         &cx,
-        true,
-        None,
+        SpawnOptions::workload().with_handoff(None),
     )
     .unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
@@ -2279,12 +2306,11 @@ fn foreground_leader_exit_keeps_descendant_custody_and_cleans_on_drop() {
     let cx = context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     let mut run = foreground_begin(&cx, &root);
-    let mut child = Custody::spawn_foreground_with_handoff(
+    let mut child = Custody::spawn(
         &mut run,
         spec(home.path(), "/bin/sleep 30 >/dev/null 2>&1 & exit 0"),
         &cx,
-        true,
-        None,
+        SpawnOptions::workload().with_handoff(None),
     )
     .unwrap();
     let receipt = child.identity();
@@ -2317,12 +2343,11 @@ fn foreground_guard_death_refuses_new_go_but_owner_closes_existing_custody() {
     let cx = context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     let mut run = foreground_begin(&cx, &root);
-    let child = Custody::spawn_foreground_with_handoff(
+    let child = Custody::spawn(
         &mut run,
         spec(home.path(), "exec /bin/sleep 30"),
         &cx,
-        true,
-        None,
+        SpawnOptions::workload().with_handoff(None),
     )
     .unwrap();
     let guard = run.guard_identity().unwrap().clone();
@@ -2339,12 +2364,11 @@ fn foreground_guard_death_refuses_new_go_but_owner_closes_existing_custody() {
             )
         )
     });
-    assert!(Custody::spawn_foreground_with_handoff(
+    assert!(Custody::spawn(
         &mut run,
         spec(home.path(), "printf forbidden > forbidden"),
         &cx,
-        true,
-        None
+        SpawnOptions::workload().with_handoff(None)
     )
     .is_err());
     assert!(!home.path().join("forbidden").exists());
@@ -3043,12 +3067,11 @@ fn foreground_parent_requires_positive_child_completion() {
         let mut child = foreground_child(&mut parent, &cx, &root);
         assert!(parent.finish(WorkloadOutcome::Succeeded).is_err());
         if complete {
-            let mut process = Custody::spawn_foreground_with_handoff(
+            let mut process = Custody::spawn(
                 &mut child,
                 spec(home.path(), "exit 0"),
                 &cx,
-                true,
-                None,
+                SpawnOptions::workload().with_handoff(None),
             )
             .unwrap();
             let exit = *process.wait(cx.operation()).verified().unwrap();
@@ -3076,12 +3099,11 @@ fn foreground_auxiliary_custody_is_not_a_completion_obligation() {
     let cx = context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     let mut run = foreground_begin(&cx, &root);
-    let process = Custody::spawn_foreground_with_handoff(
+    let process = Custody::spawn(
         &mut run,
         spec(home.path(), "exec /bin/sleep 30"),
         &cx,
-        false,
-        None,
+        SpawnOptions::auxiliary().with_handoff(None),
     )
     .unwrap();
     let identity = process.identity().identity.clone();
@@ -3117,8 +3139,13 @@ fn a_foreground_child_receives_no_parent_capability_and_opens_its_own_journal() 
     let mut spec = spec(home.path(), "unused");
     spec.argv = vec![fixture().into_os_string(), "capability-free".into()];
     spec.argv.push(journal_home.clone().into_os_string());
-    let mut child =
-        Custody::spawn_foreground_with_handoff(&mut run, spec, &cx, true, None).unwrap();
+    let mut child = Custody::spawn(
+        &mut run,
+        spec,
+        &cx,
+        SpawnOptions::workload().with_handoff(None),
+    )
+    .unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
     assert_eq!(exit.code, 0, "the child ran as an ordinary invocation");
     child.complete_foreground(&mut run, exit).unwrap();
@@ -3149,12 +3176,11 @@ fn foreground_retained_git_pointer_refuses_new_workload_go() {
     // A Git pointer rewritten under a live run is ordinary: nothing retained is
     // compared, so the run continues and spawns (F15).
     std::fs::write(home.path().join(".git"), "gitdir: git-two\n").unwrap();
-    let mut child = Custody::spawn_foreground_with_handoff(
+    let mut child = Custody::spawn(
         &mut run,
         spec(home.path(), "printf went"),
         &cx,
-        true,
-        None,
+        SpawnOptions::workload().with_handoff(None),
     )
     .unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
@@ -3185,12 +3211,11 @@ fn a_foreground_task_runs_in_a_linked_worktree_with_a_group_writable_git_file() 
     let root = StateRoot::foreground_effects(&cx, &location)
         .expect("a worktree's `.git` pointer is user data, not operator state");
     let mut run = foreground_begin(&cx, &root);
-    let mut child = Custody::spawn_foreground_with_handoff(
+    let mut child = Custody::spawn(
         &mut run,
         spec(&checkout, "printf linked"),
         &cx,
-        true,
-        None,
+        SpawnOptions::workload().with_handoff(None),
     )
     .unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
@@ -3802,6 +3827,7 @@ fn failing_custody_proof_prints_recorded_identities_before_fixture_cleanup() {
              engine-workload.pid && exec /bin/sleep 40",
         ),
         &cx,
+        SpawnOptions::workload(),
     )
     .unwrap();
     report(&format!(

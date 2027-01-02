@@ -201,8 +201,13 @@ fn main() {
                 run = child_run;
             }
         }
-        let mut child =
-            Custody::spawn_foreground_with_handoff(&mut run, spec(home), &cx, true, None).unwrap();
+        let mut child = Custody::spawn(
+            &mut run,
+            spec(home),
+            &cx,
+            SpawnOptions::workload().with_handoff(None),
+        )
+        .unwrap();
         std::fs::write(
             home.join("foreground.pending"),
             serde_json::to_vec(&serde_json::json!({
@@ -300,7 +305,7 @@ fn main() {
         .unwrap();
         let mut workload = spec(home);
         workload.label = "owner loss".into();
-        let child = Custody::spawn(&mut run, workload, &cx).unwrap();
+        let child = Custody::spawn(&mut run, workload, &cx, SpawnOptions::workload()).unwrap();
         run.advance(Phase::Active).unwrap();
         let observe = cx.operation().observe().unwrap();
         let meta = metadata(&observe, &root, id)
@@ -505,7 +510,7 @@ fn main() {
     } else {
         spec(home)
     };
-    let mut child = Custody::spawn(&mut run, workload, &cx).unwrap();
+    let mut child = Custody::spawn(&mut run, workload, &cx, SpawnOptions::workload()).unwrap();
     if matches!(entry, "inline-orphan" | "anchor-gone-orphan") {
         child.wait(&op);
     }
@@ -648,7 +653,7 @@ fn deleted_checkout_owner(home: &Path, kind: &str, op: &OperationContext) {
         Attachments::attach(&mut run, &fence, AttachMode::Borrow, Wait::FailFast).unwrap();
         run
     };
-    let _child = Custody::spawn(&mut run, spec(&checkout), &cx).unwrap();
+    let _child = Custody::spawn(&mut run, spec(&checkout), &cx, SpawnOptions::workload()).unwrap();
     run.advance(Phase::Active).unwrap();
     publish_marker(&home.join("owner-ready"), b"ready");
     loop {
@@ -680,7 +685,7 @@ fn sequence_foreground(run: &mut Run<'_>, cx: &EffectContext, op: &OperationCont
         terminal: Terminal::Foreground,
         ..spec(home)
     };
-    let mut child = Custody::spawn(run, write, cx).unwrap();
+    let mut child = Custody::spawn(run, write, cx, SpawnOptions::workload()).unwrap();
     let exit = *child.wait(op).verified().unwrap();
     assert_eq!(exit.code, 0);
     child.complete(run, exit).unwrap();
@@ -698,7 +703,7 @@ fn sequence_foreground(run: &mut Run<'_>, cx: &EffectContext, op: &OperationCont
         terminal: Terminal::Foreground,
         ..spec(home)
     };
-    let mut child = Custody::spawn(run, read, cx).unwrap();
+    let mut child = Custody::spawn(run, read, cx, SpawnOptions::workload()).unwrap();
     let exit = *child.wait(op).verified().unwrap();
     assert_eq!(exit.code, 0);
     child.complete(run, exit).unwrap();
@@ -813,6 +818,7 @@ fn fixture_engine(mut session: EngineSession, mut router: RouterHandle) -> Resul
             ..spec(&home)
         },
         &cx,
+        SpawnOptions::workload(),
     )
     .map_err(|error| RunError::unavailable(format!("the fixture workload spawn: {error:?}")))?;
     if std::env::var_os("FIXTURE_ENGINE_WITNESS").is_some() {

@@ -54,7 +54,7 @@ first workload effect:
 
 1. Effigy runs `/bin/sh -c "$EFFIGY_ADMISSION_HOOK"` in the invocation's
    working directory, as a process of the run under kernel custody
-   (`Custody::spawn_auxiliary`): intent first in the selected run class, in its
+   (`Custody::spawn` with `SpawnOptions::auxiliary`): intent first in the selected run class, in its
    own process group, guarded and settled with the run. Foreground hook
    custody uses the memory guard; a durable hook uses the journal sentinel.
 2. The request is one JSON object in `EFFIGY_ADMISSION_REQUEST`:

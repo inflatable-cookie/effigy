@@ -8,6 +8,8 @@ use crate::supervise::{Executable, LifecyclePlan};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
+mod anchor_overhead;
+
 fn cx() -> EffectContext {
     // The fixture's ambient operation budget, not a bound any proof asserts.
     // It keeps its original twenty seconds on a quiet host and stretches with
@@ -477,49 +479,59 @@ fn recovery_never_group_signals_without_a_verified_live_leader() {
         (result, group_signals.len())
     };
 
-    // Leader absent, no anchor: no group signal, and closure is never claimed.
-    let (result, group_signals) = run(
-        "leader absent",
-        Observed::Absent(AbsenceProof::NoSuchProcess { pid: identity.pid }),
-    );
-    assert_eq!(group_signals, 0, "leader absent: {result:?}");
-    assert!(
-        !matches!(result, Observed::Verified(..)),
-        "leader absent: closure must not be claimed without leader evidence"
-    );
-
-    // Leader unreadable: no group signal, fail closed.
-    let (result, group_signals) = run(
-        "leader unreadable",
-        Observed::Unknown(unknown("process table unreadable")),
-    );
-    assert_eq!(group_signals, 0, "leader unreadable: {result:?}");
-    assert!(matches!(result, Observed::Unknown(_)), "{result:?}");
-
-    // Leader replaced by another generation: no group signal.
-    let replaced = {
-        let mut other = identity.clone();
-        other.pid += 3;
-        Observed::Verified(other, evidence())
-    };
-    let (result, group_signals) = run("leader replaced", replaced);
-    assert_eq!(group_signals, 0, "leader replaced: {result:?}");
-    assert!(
-        !matches!(result, Observed::Verified(..)),
-        "leader replaced: closure must not be claimed"
-    );
-
-    // Leader live with the recorded generation: group authority, one member
-    // inventory retires the group and closure is reported.
-    let (result, group_signals) = run(
-        "leader verified",
-        Observed::Verified(identity.clone(), evidence()),
-    );
-    assert!(group_signals >= 1, "leader verified: {result:?}");
-    assert!(
-        matches!(result, Observed::Verified(..) | Observed::Absent(_)),
-        "leader verified: {result:?}"
-    );
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        NotClosed,
+        Unknown,
+        Closed,
+    }
+    let mut replaced = identity.clone();
+    replaced.pid += 3;
+    let cases = [
+        (
+            "leader absent",
+            Observed::Absent(AbsenceProof::NoSuchProcess { pid: identity.pid }),
+            Outcome::NotClosed,
+        ),
+        (
+            "leader unreadable",
+            Observed::Unknown(unknown("process table unreadable")),
+            Outcome::Unknown,
+        ),
+        (
+            "leader replaced",
+            Observed::Verified(replaced, evidence()),
+            Outcome::NotClosed,
+        ),
+        (
+            "leader verified",
+            Observed::Verified(identity.clone(), evidence()),
+            Outcome::Closed,
+        ),
+    ];
+    for (name, leader, expected) in cases {
+        let (result, group_signals) = run(name, leader);
+        match expected {
+            Outcome::NotClosed => {
+                assert_eq!(group_signals, 0, "{name}: {result:?}");
+                assert!(
+                    !matches!(result, Observed::Verified(..)),
+                    "{name}: closure must not be claimed"
+                );
+            }
+            Outcome::Unknown => {
+                assert_eq!(group_signals, 0, "{name}: {result:?}");
+                assert!(matches!(result, Observed::Unknown(_)), "{name}: {result:?}");
+            }
+            Outcome::Closed => {
+                assert!(group_signals >= 1, "{name}: {result:?}");
+                assert!(
+                    matches!(result, Observed::Verified(..) | Observed::Absent(_)),
+                    "{name}: {result:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -592,86 +604,109 @@ fn recovery_foreign_reused_group_unknown_and_nonce_evidence_oracle() {
         nonce: "run:effect".into(),
         grace_millis: 0,
     };
-    for case in 0..7 {
-        // Each case mints its own cleanup budget: a shared one would let an
-        // earlier case's descent decide a later case's outcome. The floor is the
-        // original second, stretched by the host's measured load.
-        let cleanup = cx()
-            .operation()
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Own,
+        Foreign,
+    }
+    use Outcome::*;
+    enum Outcome {
+        NoSignals,
+        OneKill,
+        OwnMember,
+        Unknown,
+    }
+    let foreign_only: &[Kind] = &[Kind::Foreign];
+    let own_only: &[Kind] = &[Kind::Own];
+    let both: &[Kind] = &[Kind::Own, Kind::Foreign];
+    let cases = [
+        ("absent/foreign", foreign_only, 0, Unknown),
+        ("absent/own", own_only, 0, OwnMember),
+        ("absent/own+foreign", both, 0, Unknown),
+        ("live race", foreign_only, 3, Unknown),
+        ("live vanish on CONT", foreign_only, 5, OneKill),
+        ("foreign member vanish", foreign_only, 8, NoSignals),
+    ];
+    let own_id = ProcessIdentity {
+        pid: identity.pid + 1,
+        ..identity.clone()
+    };
+    let foreign_id = ProcessIdentity {
+        pid: identity.pid + 2,
+        ..identity.clone()
+    };
+    let budget = || {
+        cx().operation()
             .cleanup(effigy_test_support::load_scaled_guard(Duration::from_secs(
                 1,
             )))
-            .unwrap();
-        let mut own = identity.clone();
-        own.pid += 1;
-        let mut foreign = identity.clone();
-        foreign.pid += 2;
-        let members = match case {
-            0 | 3 | 6 => vec![Member {
-                identity: foreign,
-                nonce: Observed::Unknown(unknown("foreign or cleared environment")),
-            }],
-            1 => vec![Member {
-                identity: own,
-                nonce: Observed::Verified(r.nonce.clone(), evidence()),
-            }],
-            2 => vec![
-                Member {
-                    identity: own,
+            .unwrap()
+    };
+    for (name, kinds, flags, outcome) in cases {
+        let leader_live = flags & 1 != 0;
+        let race = flags & 2 != 0;
+        let vanished_on_cont = flags & 4 != 0;
+        let vanished = flags & 8 != 0;
+        let cleanup = budget();
+        let members = kinds
+            .iter()
+            .map(|kind| match kind {
+                Kind::Own => Member {
+                    identity: own_id.clone(),
                     nonce: Observed::Verified(r.nonce.clone(), evidence()),
                 },
-                Member {
-                    identity: foreign,
-                    nonce: Observed::Unknown(unknown("foreign")),
+                Kind::Foreign => Member {
+                    identity: foreign_id.clone(),
+                    nonce: Observed::Unknown(unknown("foreign or cleared environment")),
                 },
-            ],
-            _ => vec![],
-        };
+            })
+            .collect();
         let mut fake = Fake {
-            leader: if (4..=5).contains(&case) {
+            leader: if leader_live {
                 Observed::Verified(identity.clone(), evidence())
             } else {
                 Observed::Absent(AbsenceProof::NoSuchProcess { pid: r.pgid })
             },
             members,
             signals: vec![],
-            race: case == 4,
-            vanished_on_cont: case == 5,
-            // Case 6 is the inventory/evidence race: the member without the
-            // nonce has left the group, so the re-inventory no longer lists
-            // it and recovery closes instead of reporting residue.
-            vanished: case == 6,
+            race,
+            vanished_on_cont,
+            vanished,
         };
         let result = platform::recover_with(&mut fake, &r, &cleanup, &mut || false);
-        if case == 5 {
-            assert!(matches!(result, Observed::Verified(..)));
-            assert_eq!(fake.signals.len(), 1);
-            assert_eq!(fake.signals[0].signal, libc::SIGKILL);
-        } else if case == 6 {
+        let own_only = fake
+            .signals
+            .iter()
+            .all(|s| !s.group && s.pid == identity.pid + 1);
+        let check = |ok: bool, expected: &str| {
             assert!(
-                matches!(result, Observed::Verified(..)),
-                "a vanished member is not residue: {result:?}"
-            );
-            assert!(
-                fake.signals.is_empty(),
-                "nothing to signal: {:?}",
+                ok,
+                "{name}: expected {expected}: {result:?} signals={:?}",
                 fake.signals
             );
-        } else if case == 1 {
-            assert!(matches!(result, Observed::Verified(..)));
-            assert!(fake
-                .signals
-                .iter()
-                .all(|s| !s.group && s.pid == identity.pid + 1));
-        } else {
-            assert!(matches!(result, Observed::Unknown(_)));
-            assert!(fake
-                .signals
-                .iter()
-                .all(|s| !s.group && s.pid == identity.pid + 1));
+        };
+        match outcome {
+            OneKill => {
+                check(matches!(result, Observed::Verified(..)), "verified");
+                check(fake.signals.len() == 1, "one signal");
+                check(fake.signals[0].signal == libc::SIGKILL, "KILL");
+            }
+            NoSignals => {
+                check(matches!(result, Observed::Verified(..)), "verified");
+                check(fake.signals.is_empty(), "no signals");
+            }
+            OwnMember => {
+                check(matches!(result, Observed::Verified(..)), "verified");
+                check(own_only, "only the own member signalled");
+            }
+            Unknown => {
+                check(matches!(result, Observed::Unknown(_)), "unknown");
+                check(own_only, "only the own member signalled");
+            }
         }
     }
 }
+
 #[test]
 fn redaction_never_exposes_prefixes_or_debug_bytes() {
     let mut r = Redactor::new(vec![b"abcdef".to_vec(), b"abcd".to_vec()]);
@@ -735,7 +770,7 @@ fn fault_child() {
                     terminal: Terminal::None,
                     label: "fault".into(),
                 };
-                let spawned = Custody::spawn(&mut run, process, &cx);
+                let spawned = Custody::spawn(&mut run, process, &cx, SpawnOptions::workload());
                 if matches!(point, Point::AnchorStop | Point::AnchorStopped) {
                     if let Ok(process) = &spawned {
                         let anchor = lock(&process.core).anchor.clone().expect("owned anchor");
@@ -956,6 +991,7 @@ fn kernel_nonce_is_observed_from_real_spawn_environment() {
             label: "nonce".into(),
         },
         &cx,
+        SpawnOptions::workload(),
     )
     .unwrap();
     let receipt = child.identity();
@@ -998,6 +1034,7 @@ fn styled_pty_eof_preserves_safe_colour_and_completes_capture() {
             label: "styled PTY".into(),
         },
         &cx,
+        SpawnOptions::workload(),
     )
     .unwrap();
     let exit = child.wait(cx.operation());
@@ -1051,6 +1088,7 @@ fn styled_capture_replacement_exhaustion_does_not_stop_the_workload() {
             label: "capture disabled".into(),
         },
         &cx,
+        SpawnOptions::workload(),
     )
     .unwrap();
     let exit = child.wait(cx.operation());
@@ -1186,6 +1224,7 @@ fn a_stop_after_a_spent_budget_still_escalates_and_verifies_closure() {
             label: "spent budget stop".into(),
         },
         &cx,
+        SpawnOptions::workload(),
     )
     .unwrap();
     // The caller's budget is minted before the stop begins and is gone by the
@@ -1245,6 +1284,7 @@ fn log_enospc_keeps_redacted_ring_and_success_outcome() {
             label: "capture proof".into(),
         },
         &cx,
+        SpawnOptions::workload(),
     )
     .unwrap();
     crate::fault::arm_point(
@@ -1534,84 +1574,75 @@ fn stop_recorded_anchor(log: &Path) -> crate::ident::ProcessIdentity {
 }
 
 #[test]
-fn anchor_lost_before_receipt_refuses_without_recording_one() {
-    let home = home();
-    let cx = cx();
-    let root = StateRoot::effects(&cx, home.path()).unwrap();
-    let mut run = begin(&cx, &root).unwrap();
-    let log = home.path().join("helpers.jsonl");
-    crate::fault::set_helper_log(Some(log.clone()));
-    let killed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let observed = Arc::clone(&killed);
-    let hook_log = log.clone();
-    crate::fault::hook(Some(Box::new(move |point| {
-        if point != crate::fault::Point::AnchorSpawn {
-            return;
+fn anchor_lost_before_or_after_receipt_refuses_without_go() {
+    use crate::fault::Point;
+    let cases = [
+        (
+            "before receipt",
+            Point::AnchorSpawn,
+            "an unproven anchor must refuse the spawn",
+            false,
+        ),
+        (
+            "after receipt",
+            Point::AnchorRecord,
+            "an anchor lost after the receipt must refuse before go",
+            true,
+        ),
+    ];
+    for (name, point, refusal, records_receipt) in cases {
+        let home = home();
+        let cx = cx();
+        let root = StateRoot::effects(&cx, home.path()).unwrap();
+        let mut run = begin(&cx, &root).unwrap();
+        let log = home.path().join("helpers.jsonl");
+        crate::fault::set_helper_log(Some(log.clone()));
+        let killed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = Arc::clone(&killed);
+        let hook_log = log.clone();
+        crate::fault::hook(Some(Box::new(move |hook| {
+            if hook != point {
+                return;
+            }
+            stop_recorded_anchor(&hook_log);
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        })));
+        let result = Custody::spawn(
+            &mut run,
+            anchored_spawn_spec(home.path()),
+            &cx,
+            SpawnOptions::workload(),
+        );
+        crate::fault::hook(None);
+        crate::fault::set_helper_log(None);
+        assert!(killed.load(std::sync::atomic::Ordering::SeqCst), "{}", name);
+        let error = result.expect_err(refusal);
+        assert!(error.to_string().contains("anchor"), "{}: {error}", name);
+        if !records_receipt {
+            let effects = run.effects().unwrap();
+            let custody: Vec<&Effect> = effects
+                .iter()
+                .filter(|effect| effect.spec.kind == KIND)
+                .collect();
+            assert_eq!(custody.len(), 1, "{}: {custody:?}", name);
+            assert_eq!(custody[0].state, EffectState::Intended, "{}", name);
+            assert!(
+                custody[0].receipt.is_none(),
+                "{}: an unproven anchor must not be recorded as a receipt",
+                name
+            );
         }
-        stop_recorded_anchor(&hook_log);
-        observed.store(true, std::sync::atomic::Ordering::SeqCst);
-    })));
-    let result = Custody::spawn(&mut run, anchored_spawn_spec(home.path()), &cx);
-    crate::fault::hook(None);
-    crate::fault::set_helper_log(None);
-    assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
-    let error = result.expect_err("an unproven anchor must refuse the spawn");
-    assert!(error.to_string().contains("anchor"), "{error}");
-    let effects = run.effects().unwrap();
-    let custody: Vec<&Effect> = effects
-        .iter()
-        .filter(|effect| effect.spec.kind == KIND)
-        .collect();
-    assert_eq!(custody.len(), 1, "{custody:?}");
-    assert_eq!(custody[0].state, EffectState::Intended);
-    assert!(
-        custody[0].receipt.is_none(),
-        "an unproven anchor must not be recorded as a receipt"
-    );
-    assert!(
-        !home.path().join("ran").exists(),
-        "a refused spawn must never reach exec"
-    );
-    let cleanup = run.settle(
-        &cx.operation().cleanup(Duration::from_secs(10)).unwrap(),
-        &mut Strict,
-    );
-    assert!(cleanup.is_ok(), "refusal cleanup: {cleanup:?}");
-}
-
-#[test]
-fn anchor_lost_after_receipt_refuses_before_go() {
-    let home = home();
-    let cx = cx();
-    let root = StateRoot::effects(&cx, home.path()).unwrap();
-    let mut run = begin(&cx, &root).unwrap();
-    let log = home.path().join("helpers.jsonl");
-    crate::fault::set_helper_log(Some(log.clone()));
-    let killed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let observed = Arc::clone(&killed);
-    let hook_log = log.clone();
-    crate::fault::hook(Some(Box::new(move |point| {
-        if point != crate::fault::Point::AnchorRecord {
-            return;
-        }
-        stop_recorded_anchor(&hook_log);
-        observed.store(true, std::sync::atomic::Ordering::SeqCst);
-    })));
-    let result = Custody::spawn(&mut run, anchored_spawn_spec(home.path()), &cx);
-    crate::fault::hook(None);
-    crate::fault::set_helper_log(None);
-    assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
-    let error = result.expect_err("an anchor lost after the receipt must refuse before go");
-    assert!(error.to_string().contains("anchor"), "{error}");
-    assert!(
-        !home.path().join("ran").exists(),
-        "the barrier must not open for an unproven anchor"
-    );
-    let cleanup = run.settle(
-        &cx.operation().cleanup(Duration::from_secs(10)).unwrap(),
-        &mut Strict,
-    );
-    assert!(cleanup.is_ok(), "refusal cleanup: {cleanup:?}");
+        assert!(
+            !home.path().join("ran").exists(),
+            "{}: a refused spawn must never reach exec",
+            name
+        );
+        let cleanup = run.settle(
+            &cx.operation().cleanup(Duration::from_secs(10)).unwrap(),
+            &mut Strict,
+        );
+        assert!(cleanup.is_ok(), "{}: refusal cleanup: {cleanup:?}", name);
+    }
 }
 
 /// The verifier's cells (effigy#476): only the recorded generation, the
@@ -2151,141 +2182,6 @@ fn fork_only_anchor_cannot_obtain_the_effect_nonce_or_join_a_pty_session() {
     assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
 }
 
-#[test]
-#[ignore = "on-demand measurement utility; run only for the anchor timing report"]
-fn anchor_spawn_overhead_is_measured() {
-    let mut host_load = [0f64; 3];
-    // SAFETY: getloadavg writes at most three initialized doubles here.
-    assert_eq!(unsafe { libc::getloadavg(host_load.as_mut_ptr(), 3) }, 3);
-    let output = std::env::var_os("EFFIGY_KERNEL_ANCHOR_BENCH");
-    assert!(
-        output.is_none() || !cfg!(debug_assertions),
-        "acceptance benchmark requires --release"
-    );
-    let samples = if output.is_some() { 24 } else { 2 };
-    let load: usize = std::env::var("EFFIGY_KERNEL_ANCHOR_LOAD")
-        .unwrap_or_else(|_| "0".into())
-        .parse()
-        .unwrap();
-    assert!(load <= 4, "bound this proof's owned CPU load");
-    let _load: Vec<_> = (0..load)
-        .map(|_| {
-            OwnedChild(
-                Command::new("/usr/bin/yes")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap(),
-            )
-        })
-        .collect();
-    let home = home();
-    let spec = ProcessSpec {
-        argv: vec![
-            executable_path().into_os_string(),
-            "anchor-no-children".into(),
-        ],
-        cwd: home.path().into(),
-        env: BTreeMap::new(),
-        grace: Duration::ZERO,
-        lifetime: Lifetime::Finite(Duration::from_secs(1)),
-        terminal: Terminal::None,
-        label: "overhead".into(),
-    };
-    let image_path = std::env::var_os("EFFIGY_KERNEL_ANCHOR_IMAGE")
-        .map(PathBuf::from)
-        .unwrap_or_else(executable_path);
-    let executable = Executable::capture(&image_path).unwrap();
-    let mut baseline = Vec::new();
-    let mut anchored = Vec::new();
-    let mut added = Vec::new();
-    // Paired samples alternate order; two complete pairs warm both paths.
-    for pair in 0..samples + 2 {
-        let mut times = [0i64; 2];
-        for enabled in if pair % 2 == 0 {
-            [false, true]
-        } else {
-            [true, false]
-        } {
-            let cx = self::cx();
-            let started = Instant::now();
-            let image =
-                enabled.then(|| crate::supervise::anchor::Image::prepare(&executable).unwrap());
-            let mut child = if enabled {
-                spawn::Blocked::fork(
-                    &spec,
-                    "overhead",
-                    cx.operation(),
-                    image.as_ref().unwrap(),
-                    None,
-                    None,
-                )
-            } else {
-                spawn::Blocked::fork_with_nonce(
-                    &spec,
-                    "EFFIGY_PROBE_NONCE",
-                    "overhead",
-                    cx.operation(),
-                )
-            }
-            .unwrap();
-            let r = ProcessReceipt {
-                identity: fixture_identity(child.pid),
-                pgid: child.pid,
-                nonce: "overhead".into(),
-                grace_millis: 0,
-            };
-            let anchor = child.anchor.map(fixture_identity);
-            let mut fixture = AnchorFixture(vec![r.identity.clone()]);
-            fixture.0.extend(anchor.clone());
-            child.go().unwrap();
-            child.executed(cx.operation()).unwrap();
-            times[usize::from(enabled)] = started.elapsed().as_micros() as i64;
-            let mut exit = None;
-            wait(|| {
-                exit = spawn::reap(child.pid).unwrap();
-                exit.is_some()
-            });
-            assert_eq!(
-                exit.unwrap().code,
-                0,
-                "the workload must have no hidden child"
-            );
-            assert!(matches!(
-                anchor::stop(
-                    &r,
-                    anchor.as_ref(),
-                    &cx.operation().cleanup(Duration::from_secs(2)).unwrap()
-                ),
-                Observed::Verified(..) | Observed::Absent(_)
-            ));
-        }
-        if pair >= 2 {
-            baseline.push(times[0]);
-            anchored.push(times[1]);
-            added.push(times[1] - times[0]);
-        }
-    }
-    baseline.sort();
-    anchored.sort();
-    added.sort();
-    // The measurement completed: every path produced positive samples, so
-    // the percentile report below cannot be an empty or zeroed table.
-    assert_eq!(baseline.len(), samples);
-    assert_eq!(anchored.len(), samples);
-    assert!(baseline.iter().all(|&elapsed| elapsed > 0));
-    assert!(anchored.iter().all(|&elapsed| elapsed > 0));
-    let percentiles = |v: &[i64]| serde_json::json!({"p50_us":v[(v.len()-1)/2], "p90_us":v[(v.len()*9).div_ceil(10)-1]});
-    let result = serde_json::json!({"samples":samples,"load_workers":load,"host_load":host_load,
-        "release":!cfg!(debug_assertions),"image":image_path,"image_bytes":std::fs::metadata(&image_path).unwrap().len(),
-        "baseline":percentiles(&baseline),"anchored":percentiles(&anchored),"added":percentiles(&added)});
-    eprintln!("anchor spawn overhead: {result}");
-    if let Some(path) = output {
-        std::fs::write(path, result.to_string()).unwrap();
-    }
-}
-
 /// The no-anchor path (`Blocked::fork_with_nonce`) in its own session with a
 /// real controlling terminal. The owner gives the terminal to one foreground
 /// child and then to a second while the first still holds it: a `tcsetpgrp`
@@ -2659,6 +2555,16 @@ impl FakeCapture {
             ("json".into(), json.into_bytes()),
         ]
     }
+    fn assert_absent_from_sinks(&self, cx: &EffectContext, label: &str, secret: &[u8]) {
+        for (what, bytes) in self.sinks(cx) {
+            let what = if label.is_empty() {
+                what
+            } else {
+                format!("{label}: {what}")
+            };
+            assert_absent(&what, &bytes, secret);
+        }
+    }
 }
 
 /// The bytes a reader drops or a renderer moves, so the rendered text is not
@@ -2728,191 +2634,197 @@ fn assert_absent(what: &str, bytes: &[u8], secret: &[u8]) {
     );
 }
 
-/// One scripted child: merged arrival order is the order of these steps.
-struct FakeWrite {
-    name: &'static str,
-    steps: Vec<(Stream, &'static [u8])>,
-    eof: bool,
-    /// Whether the whole known secret is present in the visible stream, so
-    /// the sink must show the redaction marker.
-    marker: bool,
-}
-
 const STD: Stream = Stream::Stdout;
 const ERR: Stream = Stream::Stderr;
 
+/// Terminal controls, line/stream breaks, malformed bytes and TABs are
+/// sanitized before redaction, so no split can reassemble a secret in any
+/// sink. Each row names the input shape and the exact tail expectation; a
+/// secret that itself carries a control is matched in its visible form.
 #[test]
-fn redaction_sanitizes_controls_split_into_known_secrets_before_every_sink() {
-    // The value a managed task hands its child: one token, no controls.
+fn redaction_control_and_encoding_shapes_never_expose_secrets() {
+    enum Tail {
+        Marker(bool),
+        CrlfMarker,
+        Exact(&'static str),
+        Projected,
+    }
+    struct Case {
+        name: &'static str,
+        secret: &'static [u8],
+        forbidden: &'static [u8],
+        steps: Vec<(Stream, &'static [u8])>,
+        eof: bool,
+        tail: Tail,
+    }
+    type Steps = Vec<(Stream, &'static [u8])>;
     const SECRET: &[u8] = b"custody-split-secret-value";
-    let shapes = [
-        // The counterexample: a front end's own parser reassembles these two
-        // runs into one visible value, so a redactor over raw bytes misses it.
-        FakeWrite {
-            name: "csi",
-            steps: vec![(STD, b"custody-split-\x1b[1msecret-value\n")],
-            eof: true,
-            marker: true,
-        },
-        FakeWrite {
-            name: "osc-bel",
-            steps: vec![(STD, b"custody-split-\x1b]0;title\x07secret-value\n")],
-            eof: true,
-            marker: true,
-        },
-        FakeWrite {
-            name: "osc-st",
-            steps: vec![(STD, b"custody-split-\x1b]0;title\x1b\\secret-value\n")],
-            eof: true,
-            marker: true,
-        },
+    let marker = |name: &'static str, steps: Steps| Case {
+        name,
+        secret: SECRET,
+        forbidden: SECRET,
+        steps,
+        eof: true,
+        tail: Tail::Marker(true),
+    };
+    let one = |name: &'static str, stream: Stream, bytes: &'static [u8]| {
+        marker(name, vec![(stream, bytes)])
+    };
+    let exact = |name: &'static str, steps: Steps, expected: &'static str| Case {
+        name,
+        secret: SECRET,
+        forbidden: SECRET,
+        steps,
+        eof: true,
+        tail: Tail::Exact(expected),
+    };
+    let visible = |name: &'static str, steps: Steps| Case {
+        name,
+        secret: b"visible-\x1b[1mform",
+        forbidden: b"visible-form",
+        steps,
+        eof: true,
+        tail: Tail::Exact("[REDACTED]"),
+    };
+    let projected = |name: &'static str, steps: Steps| Case {
+        name,
+        secret: SECRET,
+        forbidden: SECRET,
+        steps,
+        eof: true,
+        tail: Tail::Projected,
+    };
+    #[rustfmt::skip]
+    let cases = vec![
+        one("csi", STD, b"custody-split-\x1b[1msecret-value\n"),
+        one("osc-bel", STD, b"custody-split-\x1b]0;title\x07secret-value\n"),
+        one("osc-st", STD, b"custody-split-\x1b]0;title\x1b\\secret-value\n"),
         // A read boundary inside the sequence.
-        FakeWrite {
-            name: "csi-across-reads",
-            steps: vec![(STD, b"custody-split-\x1b[3"), (STD, b"1msecret-value\n")],
-            eof: true,
-            marker: true,
-        },
-        FakeWrite {
-            name: "osc-across-reads",
-            steps: vec![
-                (STD, b"custody-\x1b]0;ti"),
-                (STD, b"tle\x07split-secret-value\n"),
-            ],
-            eof: true,
-            marker: true,
-        },
+        marker("csi-across-reads", vec![(STD, &b"custody-split-\x1b[3"[..]), (STD, &b"1msecret-value\n"[..])]),
+        marker("osc-across-reads", vec![(STD, &b"custody-\x1b]0;ti"[..]), (STD, &b"tle\x07split-secret-value\n"[..])]),
         // A stream boundary inside the sequence: stdout opens it, stderr ends it.
-        FakeWrite {
-            name: "osc-across-streams",
-            steps: vec![
-                (STD, b"custody-split-\x1b]0;ti"),
-                (ERR, b"tle\x07secret-value\n"),
-            ],
-            eof: true,
-            marker: true,
-        },
-        FakeWrite {
-            name: "csi-across-streams",
-            steps: vec![(STD, b"custody-split-\x1b["), (ERR, b"0msecret-value\n")],
-            eof: true,
-            marker: true,
-        },
+        marker("osc-across-streams", vec![(STD, &b"custody-split-\x1b]0;ti"[..]), (ERR, &b"tle\x07secret-value\n"[..])]),
+        marker("csi-across-streams", vec![(STD, &b"custody-split-\x1b["[..]), (ERR, &b"0msecret-value\n"[..])]),
         // Interleaved streams with a control between the halves.
-        FakeWrite {
-            name: "interleaved",
-            steps: vec![
-                (STD, b"custody-split"),
-                (ERR, b"-\x1b[0m"),
-                (STD, b"secret-value\n"),
-            ],
-            eof: true,
-            marker: true,
-        },
-        // Malformed: the control aborts and its bytes are dropped, so the
-        // halves still meet inside one redaction frame.
-        FakeWrite {
-            name: "malformed-csi",
-            steps: vec![(STD, b"custody\x1b[\x01-split-secret-value\n")],
-            eof: true,
-            marker: true,
-        },
-        // A two-byte escape between the halves: the whole sequence is dropped.
-        FakeWrite {
-            name: "two-byte-escape",
-            steps: vec![(STD, b"custody-split-\x1bs secret-value\n")],
-            eof: true,
-            // The escape eats one byte, so the two halves are not the value.
-            marker: false,
-        },
+        marker("interleaved", vec![(STD, &b"custody-split"[..]), (ERR, &b"-\x1b[0m"[..]), (STD, &b"secret-value\n"[..])]),
+        // Malformed: the control aborts and its bytes are dropped, so the halves still meet inside one redaction frame.
+        one("malformed-csi", STD, b"custody\x1b[\x01-split-secret-value\n"),
+        // A two-byte escape eats one byte, so the two halves are not the value.
+        Case { name: "two-byte-escape", secret: SECRET, forbidden: SECRET, steps: vec![(STD, &b"custody-split-\x1bs secret-value\n"[..])], eof: true, tail: Tail::Marker(false) },
         // No control at all: a secret split across streams stays whole.
-        FakeWrite {
-            name: "split-streams",
-            steps: vec![(STD, b"custody-split-"), (ERR, b"secret-value\n")],
-            eof: true,
-            marker: true,
-        },
+        marker("split-streams", vec![(STD, &b"custody-split-"[..]), (ERR, &b"secret-value\n"[..])]),
+        // Fail closed: an unterminated control swallows its tail at EOF, and a later read never resumes inside it.
+        exact("unterminated-osc", vec![(STD, &b"custody-split-\x1b]0;title-sec"[..]), (ERR, &b"ret-value"[..])], "custody-split-"),
+        exact("unterminated-csi", vec![(STD, &b"custody-split-\x1b[1;2"[..])], "custody-split-"),
+        exact("unterminated-string", vec![(STD, &b"custody-split-\x1bP1;2secret-value"[..])], "custody-split-"),
+        Case { name: "unterminated-at-a-read", secret: SECRET, forbidden: SECRET, steps: vec![(STD, &b"custody-split-\x1b]0;title"[..]), (STD, &b"secret-value\n"[..]), (STD, &b"later\n"[..])], eof: false, tail: Tail::Exact("") },
+        // A secret may itself hold a control; stripping it is the visible form.
+        visible("visible-control", vec![(STD, &b"visible-\x1b[1mform"[..])]),
+        visible("visible-control-stripped", vec![(STD, &b"visible-form"[..])]),
+        visible("visible-control-split", vec![(STD, &b"visi"[..]), (STD, &b"ble-\x1b[1mfo"[..]), (STD, &b"rm"[..])]),
+        // A renderer drops a C1 control or invalid byte and joins the runs either side; they are dropped before redaction.
+        one("c1-csi", STD, b"custody-split-\xc2\x9bsecret-value\n"),
+        one("c1-osc", STD, b"custody-split-\xc2\x9d\xc2\x9csecret-value\n"),
+        one("c1-nel", STD, b"custody-split-\xc2\x85\xc2\x80secret-value\n"),
+        marker("c1-across-reads", vec![(STD, &b"custody-split-\xc2"[..]), (STD, &b"\x9bsecret-value\n"[..])]),
+        marker("c1-across-streams", vec![(STD, &b"custody-split-\xc2\x9b"[..]), (ERR, &b"secret-value\n"[..])]),
+        one("invalid-byte", STD, b"custody-split-\xffsecret-value\n"),
+        // A bare continuation byte, an overlong lead, a surrogate and a scalar beyond U+10FFFF.
+        one("stray-continuation", STD, b"custody-split-\x9bsecret-value\n"),
+        one("overlong-lead", STD, b"custody-split-\xc0\x9bsecret-value\n"),
+        one("surrogate", STD, b"custody-split-\xed\xa0\x80secret-value\n"),
+        one("beyond-unicode", STD, b"custody-split-\xf4\x90\x80\x80secret-value\n"),
+        // A TAB shifts the bytes after it and wraps a row; a value split by one is dropped before redaction, including with wrapping padding.
+        one("tab-one-read", STD, b"custody-split-\tsecret-value\n"),
+        marker("tab-across-reads", vec![(STD, &b"custody-split-\t"[..]), (STD, &b"secret-value\n"[..])]),
+        marker("tab-across-streams", vec![(STD, &b"custody-split-\t"[..]), (ERR, &b"secret-value\n"[..])]),
+        one("tab-padding", STD, b"custody-split-\t\t\tsecret-value\n"),
+        // A lone CR is dropped before redaction; the CR of a line ending stays.
+        Case { name: "lone-cr-one-read", secret: SECRET, forbidden: SECRET, steps: vec![(STD, &b"custody-split-\rsecret-value\r\n"[..])], eof: true, tail: Tail::CrlfMarker },
+        marker("lone-cr-across-reads", vec![(STD, &b"custody-split-\r"[..]), (STD, &b"secret-value\n"[..])]),
+        marker("lone-cr-across-streams", vec![(STD, &b"custody-split-\r"[..]), (ERR, &b"secret-value\n"[..])]),
+        marker("lone-cr-then-control", vec![(STD, &b"custody-split-\r"[..]), (STD, &b"\x1b[1msecret-value\n"[..])]),
+        exact("lone-cr-at-eof", vec![(STD, &b"custody-split-\r"[..])], "custody-split-"),
+        // A projected stream is redacted on its own bytes: interrupting with the other stream's visible bytes must not rebuild the value there.
+        projected("projection-stderr-between-halves", vec![(STD, &b"custody-split-"[..]), (ERR, &b"noise"[..]), (STD, &b"secret-value\n"[..])]),
+        projected("projection-multiple-interleaves", vec![(STD, &b"custody-"[..]), (ERR, &b"x"[..]), (STD, &b"split-"[..]), (ERR, &b"\x1b[1my\n"[..]), (STD, &b"secret-value"[..])]),
+        projected("projection-control-in-other-stream", vec![(STD, &b"prefix custody-split-"[..]), (ERR, &b"a whole stderr line\n"[..]), (STD, &b"secret-value suffix\n"[..])]),
     ];
     let cx = cx();
-    for shape in shapes {
-        let capture = FakeCapture::new(home(), &cx, vec![SECRET.to_vec()]);
-        for (stream, bytes) in &shape.steps {
+    for case in cases {
+        let capture = FakeCapture::new(home(), &cx, vec![case.secret.to_vec()]);
+        for (stream, bytes) in &case.steps {
             capture.feed(*stream, bytes);
         }
-        if shape.eof {
+        if case.eof {
             capture.close();
         }
-        for (what, bytes) in capture.sinks(&cx) {
-            assert_absent(&format!("{}: {what}", shape.name), &bytes, SECRET);
-        }
+        capture.assert_absent_from_sinks(&cx, case.name, case.forbidden);
         let tail = String::from_utf8_lossy(&capture.tail()).into_owned();
-        assert_eq!(
-            tail.contains("[REDACTED]"),
-            shape.marker,
-            "{}: marker expectation: {tail:?}",
-            shape.name
-        );
+        match case.tail {
+            Tail::Marker(expected) => assert_eq!(
+                tail.contains("[REDACTED]"),
+                expected,
+                "{}: marker expectation: {tail:?}",
+                case.name
+            ),
+            Tail::Exact(expected) => assert_eq!(tail, expected, "{}", case.name),
+            Tail::CrlfMarker => {
+                assert!(
+                    tail.contains("[REDACTED]"),
+                    "{}: marker expectation: {tail:?}",
+                    case.name
+                );
+                assert!(tail.ends_with("\r\n"), "{}: {tail:?}", case.name);
+            }
+            Tail::Projected => {
+                assert!(
+                    !capture
+                        .tail()
+                        .windows(SECRET.len())
+                        .any(|window| window == SECRET),
+                    "{}: merged capture must never hold the value",
+                    case.name
+                );
+                let (stdout, _) = capture.streams();
+                assert!(
+                    String::from_utf8_lossy(&stdout).contains("[REDACTED]"),
+                    "{}: the projection must be redacted on its own bytes",
+                    case.name
+                );
+            }
+        }
     }
 }
 
 #[test]
-fn redaction_drops_an_unterminated_control_and_its_tail_at_eof() {
+fn redaction_preserves_well_formed_text() {
     const SECRET: &[u8] = b"custody-split-secret-value";
     let cx = cx();
-    for shape in [
-        FakeWrite {
-            name: "unterminated-osc",
-            steps: vec![
-                (STD, b"custody-split-\x1b]0;title-sec"),
-                (ERR, b"ret-value"),
-            ],
-            eof: true,
-            marker: false,
-        },
-        FakeWrite {
-            name: "unterminated-csi",
-            steps: vec![(STD, b"custody-split-\x1b[1;2")],
-            eof: true,
-            marker: false,
-        },
-        FakeWrite {
-            name: "unterminated-string",
-            steps: vec![(STD, b"custody-split-\x1bP1;2secret-value")],
-            eof: true,
-            marker: false,
-        },
-        FakeWrite {
-            name: "unterminated-at-a-read",
-            // No EOF: a later read after the open sequence stays inside it.
-            steps: vec![
-                (STD, b"custody-split-\x1b]0;title"),
-                (STD, b"secret-value\n"),
-                (STD, b"later\n"),
-            ],
-            eof: false,
-            marker: false,
-        },
-    ] {
-        let capture = FakeCapture::new(home(), &cx, vec![SECRET.to_vec()]);
-        for (stream, bytes) in &shape.steps {
-            capture.feed(*stream, bytes);
-        }
-        if shape.eof {
-            capture.close();
-        }
-        for (what, bytes) in capture.sinks(&cx) {
-            assert_absent(&format!("{}: {what}", shape.name), &bytes, SECRET);
-        }
-        // Fail closed: the open control swallowed the rest, and the redactor
-        // is still holding a possible prefix when the stream has not ended.
-        let expected = if shape.eof { "custody-split-" } else { "" };
-        assert_eq!(
-            String::from_utf8_lossy(&capture.tail()),
-            expected,
-            "{}",
-            shape.name
-        );
-    }
+    let capture = FakeCapture::new(home(), &cx, vec![SECRET.to_vec()]);
+    capture.feed(Stream::Stdout, "s\u{e9}par\u{e9} \u{1f642}\n".as_bytes());
+    capture.close();
+    assert_eq!(capture.tail(), "s\u{e9}par\u{e9} \u{1f642}\n".as_bytes());
+    capture.assert_absent_from_sinks(&cx, "", SECRET);
+}
+
+#[test]
+fn redaction_matches_a_c1_control_bearing_secret_visibly() {
+    let cx = cx();
+    let capture = FakeCapture::new(home(), &cx, vec![b"c1-\xc2\x9binside".to_vec()]);
+    capture.feed(Stream::Stdout, b"c1-\xc2\x9binside\n");
+    capture.close();
+    assert_eq!(&capture.tail()[..], b"[REDACTED]\n");
+    capture.assert_absent_from_sinks(&cx, "", b"c1-inside");
+}
+
+#[test]
+fn redaction_preserves_tabs_for_a_process_without_secrets() {
+    let cx = cx();
+    let capture = FakeCapture::new(home(), &cx, vec![]);
+    capture.feed(Stream::Stdout, b"name\tvalue\n");
+    capture.close();
+    assert_eq!(&capture.tail()[..], b"name\tvalue\n");
 }
 
 #[test]
@@ -2928,172 +2840,16 @@ fn redaction_keeps_terminal_colour_for_a_process_without_secrets() {
 }
 
 #[test]
-fn redaction_covers_the_visible_form_of_a_secret_that_carries_a_control() {
-    // A secret may itself hold a terminal control. Stripping the control is
-    // what a reader shows, so that visible form is a pattern too: otherwise
-    // sanitizing would hand the redactor a value no pattern matches.
-    const SECRET: &[u8] = b"visible-\x1b[1mform";
-    let cx = cx();
-    for shape in [
-        vec![(STD, SECRET)],
-        // The same value with the control already removed.
-        vec![(STD, &b"visible-form"[..])],
-        // Split so the control falls in the middle of a read.
-        vec![
-            (STD, &b"visi"[..]),
-            (STD, &b"ble-\x1b[1mfo"[..]),
-            (STD, &b"rm"[..]),
-        ],
-    ] {
-        let capture = FakeCapture::new(home(), &cx, vec![SECRET.to_vec()]);
-        for (stream, bytes) in shape {
-            capture.feed(stream, bytes);
-        }
-        capture.close();
-        assert_eq!(&capture.tail()[..], b"[REDACTED]");
-        for (what, bytes) in capture.sinks(&cx) {
-            assert_absent(&what, &bytes, b"visible-form");
-        }
-    }
-}
-
-#[test]
-fn redaction_redacts_a_projection_that_joins_a_secret_across_an_interleaved_stream() {
-    // Arrival order never carries this value contiguously — the other stream's
-    // visible bytes sit between the halves — so the merged redaction correctly
-    // leaves it alone. Projecting one stream's bytes into its own log removes
-    // the other stream's bytes, which would put the halves back together, so
-    // each projection is redacted again over its own byte stream.
-    const SECRET: &[u8] = b"custody-split-secret-value";
-    let cx = cx();
-    for steps in [
-        // stdout holds both halves, stderr sits between them.
-        vec![
-            (STD, &b"custody-split-"[..]),
-            (ERR, &b"noise"[..]),
-            (STD, &b"secret-value\n"[..]),
-        ],
-        // Several interleaves, and the halves split further.
-        vec![
-            (STD, &b"custody-"[..]),
-            (ERR, &b"x"[..]),
-            (STD, &b"split-"[..]),
-            (ERR, &b"\x1b[1my\n"[..]),
-            (STD, &b"secret-value"[..]),
-        ],
-        // The other stream interleaves with its own newline-terminated line.
-        vec![
-            (STD, &b"prefix custody-split-"[..]),
-            (ERR, &b"a whole stderr line\n"[..]),
-            (STD, &b"secret-value suffix\n"[..]),
-        ],
-    ] {
-        let capture = FakeCapture::new(home(), &cx, vec![SECRET.to_vec()]);
-        for (stream, bytes) in steps {
-            capture.feed(stream, bytes);
-        }
-        capture.close();
-        for (what, bytes) in capture.sinks(&cx) {
-            assert_absent(&what, &bytes, SECRET);
-        }
-        // The merged capture keeps arrival order, so it never held the value.
-        assert!(!capture
-            .tail()
-            .windows(SECRET.len())
-            .any(|window| window == SECRET));
-        // The projected stream the halves landed in shows the marker instead.
-        let (stdout, _) = capture.streams();
-        assert!(
-            String::from_utf8_lossy(&stdout).contains("[REDACTED]"),
-            "the projection must be redacted on its own bytes"
-        );
-    }
-}
-
-#[test]
-fn redaction_drops_a_lone_carriage_return_and_keeps_a_line_ending() {
-    // A lone CR is a horizontal control: a display erases what it covers, and
-    // a reader that strips it joins the runs either side, so a value split by
-    // one is hidden from a redactor over the retained bytes. It is dropped
-    // before redaction, which joins the halves in the frame a display could
-    // show. The CR of a line ending stays, so a PTY's rows still return to
-    // column 0.
-    const SECRET: &[u8] = b"custody-split-secret-value";
-    let cx = cx();
-    for (name, steps, marker) in [
-        // One read: a CR inside the value, then a CRLF line ending.
-        (
-            "lone-cr-one-read",
-            vec![(STD, &b"custody-split-\rsecret-value\r\n"[..])],
-            true,
-        ),
-        // The CR at a read boundary.
-        (
-            "lone-cr-across-reads",
-            vec![
-                (STD, &b"custody-split-\r"[..]),
-                (STD, &b"secret-value\n"[..]),
-            ],
-            true,
-        ),
-        // The CR at a stream boundary.
-        (
-            "lone-cr-across-streams",
-            vec![
-                (STD, &b"custody-split-\r"[..]),
-                (ERR, &b"secret-value\n"[..]),
-            ],
-            true,
-        ),
-        // A CR followed by a control byte in the next read: the byte after the
-        // CR is still read as text.
-        (
-            "lone-cr-then-control",
-            vec![
-                (STD, &b"custody-split-\r"[..]),
-                (STD, &b"\x1b[1msecret-value\n"[..]),
-            ],
-            true,
-        ),
-        // A CR that never reaches a line ending is dropped at EOF.
-        (
-            "lone-cr-at-eof",
-            vec![(STD, &b"custody-split-\r"[..])],
-            false,
-        ),
-    ] {
-        let capture = FakeCapture::new(home(), &cx, vec![SECRET.to_vec()]);
-        for (stream, bytes) in steps {
-            capture.feed(stream, bytes);
-        }
-        capture.close();
-        for (what, bytes) in capture.sinks(&cx) {
-            assert_absent(&format!("{name}: {what}"), &bytes, SECRET);
-        }
-        let tail = String::from_utf8_lossy(&capture.tail()).into_owned();
-        assert_eq!(
-            tail.contains("[REDACTED]"),
-            marker,
-            "{name}: marker expectation: {tail:?}"
-        );
-        if name == "lone-cr-at-eof" {
-            assert_eq!(tail, "custody-split-", "{name}");
-        }
-        if name == "lone-cr-one-read" {
-            // The line ending itself is untouched, so a PTY row still returns
-            // to column 0.
-            assert!(tail.ends_with("\r\n"), "{name}: {tail:?}");
-        }
-    }
+fn redaction_keeps_crlf_and_matches_a_cr_bearing_secret_visibly() {
     // A CRLF that separates the halves is a line ending, not a hidden split:
     // it stays, and the two lines never become one value.
+    const SECRET: &[u8] = b"custody-split-secret-value";
+    let cx = cx();
     let capture = FakeCapture::new(home(), &cx, vec![SECRET.to_vec()]);
     capture.feed(Stream::Stdout, b"custody-split-\r\nsecret-value\r\n");
     capture.close();
     let tail = capture.tail();
-    for (what, bytes) in capture.sinks(&cx) {
-        assert_absent(&what, &bytes, SECRET);
-    }
+    capture.assert_absent_from_sinks(&cx, "", SECRET);
     assert!(
         tail.windows(2).any(|window| window == b"\r\n"),
         "a line ending keeps its carriage return"
@@ -3118,9 +2874,7 @@ fn redaction_drops_a_lone_carriage_return_and_keeps_a_line_ending() {
     capture.feed(Stream::Stdout, b"cr-\rinside\n");
     capture.close();
     assert_eq!(&capture.tail()[..], b"[REDACTED]\n");
-    for (what, bytes) in capture.sinks(&cx) {
-        assert_absent(&what, &bytes, b"cr-inside");
-    }
+    capture.assert_absent_from_sinks(&cx, "", b"cr-inside");
 }
 
 #[test]
@@ -3149,9 +2903,7 @@ fn redaction_replaces_a_reformed_secret_with_a_byte_no_reader_drops() {
         capture.close();
         let tail = capture.tail();
         for secret in &secrets {
-            for (what, bytes) in capture.sinks(&cx) {
-                assert_absent(&format!("{name}: {what}"), &bytes, secret);
-            }
+            capture.assert_absent_from_sinks(&cx, name, secret);
         }
         // What the pass removed is replaced by a printable byte, so the sink
         // holds nothing a reader drops, and the reader's view is the sink.
@@ -3203,150 +2955,6 @@ fn redaction_stops_capture_when_no_reader_safe_replacement_exists() {
         }
         assert!(bytes.is_empty(), "{what} must hold nothing when blocked");
     }
-}
-
-#[test]
-fn redaction_drops_utf8_c1_controls_and_invalid_bytes_before_redaction() {
-    // A renderer does not print a C1 control (U+0080..=U+009F) or an invalid
-    // byte: it drops it and joins the runs either side, so a value split by one
-    // is a split a redactor over the retained bytes never sees. They are
-    // dropped before redaction, which joins the halves in the frame a display
-    // could show, and what reaches a sink is well-formed text only.
-    const SECRET: &[u8] = b"custody-split-secret-value";
-    type Steps = Vec<(Stream, &'static [u8])>;
-    type Shape = (&'static str, Steps);
-    let cx = cx();
-    let shapes: Vec<Shape> = vec![
-        // U+009B CSI between the halves: the renderer drops it.
-        (
-            "c1-csi",
-            vec![(STD, &b"custody-split-\xc2\x9bsecret-value\n"[..])],
-        ),
-        // U+009D OSC and U+009C ST, both dropped, so the halves meet.
-        (
-            "c1-osc",
-            vec![(STD, &b"custody-split-\xc2\x9d\xc2\x9csecret-value\n"[..])],
-        ),
-        // U+0085 NEL and U+0080 padding.
-        (
-            "c1-nel",
-            vec![(STD, &b"custody-split-\xc2\x85\xc2\x80secret-value\n"[..])],
-        ),
-        // Across reads, and across streams.
-        (
-            "c1-across-reads",
-            vec![
-                (STD, &b"custody-split-\xc2"[..]),
-                (STD, &b"\x9bsecret-value\n"[..]),
-            ],
-        ),
-        (
-            "c1-across-streams",
-            vec![
-                (STD, &b"custody-split-\xc2\x9b"[..]),
-                (ERR, &b"secret-value\n"[..]),
-            ],
-        ),
-        // An invalid byte is dropped by the renderer too.
-        (
-            "invalid-byte",
-            vec![(STD, &b"custody-split-\xffsecret-value\n"[..])],
-        ),
-        // A bare continuation byte, and an overlong lead.
-        (
-            "stray-continuation",
-            vec![(STD, &b"custody-split-\x9bsecret-value\n"[..])],
-        ),
-        (
-            "overlong-lead",
-            vec![(STD, &b"custody-split-\xc0\x9bsecret-value\n"[..])],
-        ),
-        // A surrogate and a scalar beyond U+10FFFF.
-        (
-            "surrogate",
-            vec![(STD, &b"custody-split-\xed\xa0\x80secret-value\n"[..])],
-        ),
-        (
-            "beyond-unicode",
-            vec![(STD, &b"custody-split-\xf4\x90\x80\x80secret-value\n"[..])],
-        ),
-    ];
-    for (name, steps) in shapes {
-        let capture = FakeCapture::new(home(), &cx, vec![SECRET.to_vec()]);
-        for (stream, bytes) in steps {
-            capture.feed(stream, bytes);
-        }
-        capture.close();
-        for (what, bytes) in capture.sinks(&cx) {
-            assert_absent(&format!("{name}: {what}"), &bytes, SECRET);
-        }
-        let tail = String::from_utf8_lossy(&capture.tail()).into_owned();
-        assert!(
-            tail.contains("[REDACTED]"),
-            "{name}: tail keeps the marker: {tail:?}"
-        );
-    }
-    // A well-formed, control-free character survives untouched.
-    let capture = FakeCapture::new(home(), &cx, vec![SECRET.to_vec()]);
-    capture.feed(Stream::Stdout, "s\u{e9}par\u{e9} \u{1f642}\n".as_bytes());
-    capture.close();
-    assert_eq!(capture.tail(), "s\u{e9}par\u{e9} \u{1f642}\n".as_bytes());
-    for (what, bytes) in capture.sinks(&cx) {
-        assert_absent(&what, &bytes, SECRET);
-    }
-    // A secret that itself carries a C1 control is matched in the form a
-    // display shows, which is the C1-free one.
-    let capture = FakeCapture::new(home(), &cx, vec![b"c1-\xc2\x9binside".to_vec()]);
-    capture.feed(Stream::Stdout, b"c1-\xc2\x9binside\n");
-    capture.close();
-    assert_eq!(&capture.tail()[..], b"[REDACTED]\n");
-    for (what, bytes) in capture.sinks(&cx) {
-        assert_absent(&what, &bytes, b"c1-inside");
-    }
-}
-
-#[test]
-fn redaction_drops_a_tab_that_a_renderer_would_shift_the_next_bytes_with() {
-    // A renderer expands a TAB to the next tab stop, and a TAB that reaches the
-    // right edge wraps the row, so the bytes after it are shifted rather than
-    // printed after it — and a soft wrap is a join no separator breaks. A value
-    // split by one is dropped here, before redaction, where the halves meet in
-    // the frame the redactor sees.
-    const SECRET: &[u8] = b"custody-split-secret-value";
-    let cx = cx();
-    let shapes: Vec<Vec<(Stream, &'static [u8])>> = vec![
-        vec![(STD, &b"custody-split-\tsecret-value\n"[..])],
-        vec![
-            (STD, &b"custody-split-\t"[..]),
-            (STD, &b"secret-value\n"[..]),
-        ],
-        vec![
-            (STD, &b"custody-split-\t"[..]),
-            (ERR, &b"secret-value\n"[..]),
-        ],
-        // Padding, then a TAB, then the value: the shape that wraps a row.
-        vec![(STD, &b"custody-split-\t\t\tsecret-value\n"[..])],
-    ];
-    for steps in shapes {
-        let capture = FakeCapture::new(home(), &cx, vec![SECRET.to_vec()]);
-        for (stream, bytes) in steps {
-            capture.feed(stream, bytes);
-        }
-        capture.close();
-        for (what, bytes) in capture.sinks(&cx) {
-            assert_absent(&what, &bytes, SECRET);
-        }
-        assert!(
-            String::from_utf8_lossy(&capture.tail()).contains("[REDACTED]"),
-            "the tail keeps the marker"
-        );
-    }
-    // Only a secret-bearing process loses its TABs: an ordinary process keeps
-    // its layout, exactly as before this pipeline existed.
-    let capture = FakeCapture::new(home(), &cx, vec![]);
-    capture.feed(Stream::Stdout, b"name\tvalue\n");
-    capture.close();
-    assert_eq!(&capture.tail()[..], b"name\tvalue\n");
 }
 
 #[test]
@@ -3453,12 +3061,11 @@ fn a_truncated_host_generation_can_spawn_a_safe_real_successor() {
         terminal: Terminal::None,
         label: "host generation".into(),
     };
-    let mut first = Custody::spawn_logged_auxiliary_with_handoff(
+    let mut first = Custody::spawn(
         &mut run,
         spec("printf 'safe\\nsuper\\033]unfinished'; exec /bin/sleep 60"),
         &cx,
-        output.clone(),
-        None,
+        SpawnOptions::logged_auxiliary(output.clone()).with_handoff(None),
     )
     .unwrap();
     wait(|| {
@@ -3478,12 +3085,11 @@ fn a_truncated_host_generation_can_spawn_a_safe_real_successor() {
     }
     assert!(matches!(first_report.capture, CaptureState::Truncated(_)));
     assert!(!output.is_failed());
-    let mut next = Custody::spawn_logged_auxiliary_with_handoff(
+    let mut next = Custody::spawn(
         &mut run,
         spec("printf 'secret\\nnext generation\\n'"),
         &cx,
-        output.clone(),
-        None,
+        SpawnOptions::logged_auxiliary(output.clone()).with_handoff(None),
     )
     .unwrap();
     let exit = next.wait(cx.operation()).verified().copied();
@@ -3535,7 +3141,7 @@ fn full_disk_on_host_log_write_reports_clear_error_and_leaves_no_process_running
     let path = home.path().join("app.log");
     let log = MergedLog::prepare(&mut run, &path).unwrap();
     let output = CanonicalOutput::with_secrets(log, vec![], 4096, 4096).unwrap();
-    let mut child = Custody::spawn_logged_auxiliary_with_handoff(
+    let mut child = Custody::spawn(
         &mut run,
         ProcessSpec {
             argv: vec![
@@ -3551,8 +3157,7 @@ fn full_disk_on_host_log_write_reports_clear_error_and_leaves_no_process_running
             label: "enospc-host".into(),
         },
         &cx,
-        output.clone(),
-        None,
+        SpawnOptions::logged_auxiliary(output.clone()).with_handoff(None),
     )
     .unwrap();
     let pid = child.identity().identity.pid;
@@ -4005,6 +3610,7 @@ fn source_capture_case(mode: &str) {
             label: "capture boundary proof".into(),
         },
         &cx,
+        SpawnOptions::workload(),
     )
     .unwrap();
     let pid = child.identity().identity.pid;
@@ -4543,6 +4149,7 @@ fn exited_leader_stop(retire_anchor: bool) -> (StopReport, AnchorFixture) {
             label: "exited leader".into(),
         },
         &cx,
+        SpawnOptions::workload(),
     )
     .unwrap();
     let anchor = child.anchor().expect("recorded anchor");
@@ -4877,77 +4484,101 @@ mod mixed_scheme_generation {
     }
 }
 
-/// Regression: an anchor self-retiring after its workload ends can transiently
-/// fail verification with an unreadable or missing observation while tearing down
-/// its address space before becoming zombie or absent. Recovery re-observes within
-/// a bounded window and still proves full-group closure before returning.
+/// Anchor recovery re-observes transient mid-exit unreadable or missing
+/// observations within a bounded window and still proves full-group closure.
+/// A permanently unreadable live anchor is never treated as retired; recovery
+/// fails closed with the exact refusal and leaves the anchor unsignalled.
 #[test]
-fn anchored_recovery_reobserves_transient_mid_exit_unreadable_anchor() {
-    for (stage, category) in [
-        ("nonce", "unreadable"),
-        ("nonce", "missing"),
-        ("current-group", "unreadable"),
-        ("state", "unreadable"),
-        ("generation", "unreadable"),
-    ] {
+fn anchored_recovery_table_of_transient_and_permanent_observations() {
+    enum Expect {
+        Recovers,
+        Refuses {
+            reason: &'static str,
+            detail: &'static str,
+        },
+    }
+    use Expect::*;
+    let transient = |name: &'static str, stage: &'static str, category: &'static str| {
+        (name, stage, category, 3usize, true, Recovers)
+    };
+    let cases = [
+        transient("transient nonce unreadable", "nonce", "unreadable"),
+        transient("transient nonce missing", "nonce", "missing"),
+        transient(
+            "transient current group unreadable",
+            "current-group",
+            "unreadable",
+        ),
+        transient("transient state unreadable", "state", "unreadable"),
+        transient(
+            "transient generation unreadable",
+            "generation",
+            "unreadable",
+        ),
+        (
+            "permanently unreadable live anchor",
+            "nonce",
+            "unreadable",
+            usize::MAX,
+            false,
+            Refuses {
+                reason: "unproven group closure; anchor=nonce:unreadable",
+                detail: "unproven group closure; anchor=nonce:unreadable; refusal=anchor-verification:inconsistent; stop=TERM attempt=TERM closure=fallback:live row=anchor",
+            },
+        ),
+    ];
+    for (name, stage, category, attempts, unpin, expect) in cases {
         let (_child, mut r, anchor, _fixture) = anchored_group_with_pinned_anchor(true);
         r.grace_millis = 3000;
-        assert!(matches!(
-            platform::numeric(anchor.pid, false, libc::SIGCONT),
-            Observed::Verified(..)
-        ));
+        if unpin {
+            assert!(
+                matches!(
+                    platform::numeric(anchor.pid, false, libc::SIGCONT),
+                    Observed::Verified(..)
+                ),
+                "{}",
+                name
+            );
+        }
         anchor::seam::arm_verification(
             anchor.pid,
             anchor::VerificationFailure { stage, category },
-            3,
+            attempts,
         );
         let cleanup = cx().operation().cleanup(Duration::from_secs(5)).unwrap();
         let mut refusal = None;
         let result = anchor::recover(&r, &anchor, &cleanup, &mut || false, &mut refusal);
         anchor::seam::disarm_verification();
-        assert!(
-            matches!(result, Observed::Verified(..) | Observed::Absent(_)),
-            "{stage}:{category} result={result:?} refusal={refusal:?}"
-        );
-        assert!(refusal.is_none(), "{stage}:{category} refusal={refusal:?}");
+        let check = |ok: bool, expected: &str| {
+            assert!(
+                ok,
+                "{name}: expected {expected}: result={result:?} refusal={refusal:?}"
+            );
+        };
+        match expect {
+            Recovers => {
+                check(
+                    matches!(result, Observed::Verified(..) | Observed::Absent(_)),
+                    "recovery",
+                );
+                check(refusal.is_none(), "no refusal");
+            }
+            Refuses { reason, detail } => {
+                check(
+                    matches!(result, Observed::Unknown(UnknownReason::Inconsistent(ref msg)) if msg == reason),
+                    "unproven group closure refusal",
+                );
+                check(refusal.as_deref() == Some(detail), "bounded refusal detail");
+                check(
+                    matches!(
+                        crate::ident::process_state(anchor.pid),
+                        Observed::Verified(crate::ident::ProcessState::Stopped, _)
+                    ),
+                    "live unreadable anchor unsignalled",
+                );
+            }
+        }
     }
-}
-
-/// Negative control: a permanently unreadable live anchor is never treated as
-/// retired; after the bounded re-observation window, recovery still fails closed
-/// with the exact `unproven group closure` refusal and leaves the group intact.
-#[test]
-fn anchored_recovery_permanently_unreadable_live_anchor_still_refuses_closure() {
-    let (_child, mut r, anchor, _fixture) = anchored_group_with_pinned_anchor(true);
-    r.grace_millis = 3000;
-    anchor::seam::arm_verification(
-        anchor.pid,
-        anchor::VerificationFailure {
-            stage: "nonce",
-            category: "unreadable",
-        },
-        usize::MAX,
-    );
-    let cleanup = cx().operation().cleanup(Duration::from_secs(5)).unwrap();
-    let mut refusal = None;
-    let result = anchor::recover(&r, &anchor, &cleanup, &mut || false, &mut refusal);
-    anchor::seam::disarm_verification();
-    assert!(
-        matches!(result, Observed::Unknown(UnknownReason::Inconsistent(ref msg)) if msg == "unproven group closure; anchor=nonce:unreadable"),
-        "expected unproven group closure refusal: {result:?}"
-    );
-    assert_eq!(
-        refusal.as_deref(),
-        Some("unproven group closure; anchor=nonce:unreadable; refusal=anchor-verification:inconsistent; stop=TERM attempt=TERM closure=fallback:live row=anchor"),
-        "expected bounded refusal detail"
-    );
-    assert!(
-        matches!(
-            crate::ident::process_state(anchor.pid),
-            Observed::Verified(crate::ident::ProcessState::Stopped, _)
-        ),
-        "live unreadable anchor must not be signalled"
-    );
 }
 
 /// Negative control: when an anchor transitions from a transient unreadable

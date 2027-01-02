@@ -1153,13 +1153,15 @@ pub struct ProcessSpec {
 // DirFd::prepare_child(cx, name) creates source directories no-follow and syncs
 // their parent; SourceDirOpen/SourceDirSync are its fault boundaries.
 impl Custody {
-    pub fn spawn(run: &mut Run, spec: ProcessSpec, cx: &EffectContext)
+    pub fn spawn(run: &mut Run, spec: ProcessSpec, cx: &EffectContext, options: SpawnOptions)
         -> Result<OwnedProcess, SpawnError>;
-    pub fn spawn_source(run: &mut Run, spec: ProcessSpec, cx: &EffectContext)
-        -> Result<OwnedProcess, SpawnError>;               // Prepare: AcquireSource
     pub fn spawn_all(run: &mut Run, specs: Vec<ProcessSpec>, cx: &EffectContext)
         -> Result<Vec<OwnedProcess>, PartialSpawn>;          // rolls back on failure
 }
+// SpawnOptions constructors: workload(), auxiliary(), source() (Prepare:
+// AcquireSource), logged_auxiliary(output), and with_handoff(Option<OwnedFd>).
+// Fields stay private so a capability, obligation, registration and output
+// destination cannot be combined outside those legal roles.
 
 impl OwnedProcess {
     pub fn identity(&self) -> &ProcessIdentity;   // pid, pgid, start identity, boot identity
@@ -1588,8 +1590,8 @@ normalization path would recreate the split. A consumer that needs both
 streams reads the merged capture, never a concatenation of the projections,
 and a consumer that wants a bounded tail takes the merged tail.
 
-Host producers use `Custody::spawn_logged_auxiliary_with_handoff` with captured
-pipes and one `CanonicalOutput` shared across child generations and supervisor messages. The
+Host producers use `Custody::spawn` with `SpawnOptions::logged_auxiliary` and a
+handoff reader, with captured pipes and one `CanonicalOutput` shared across child generations and supervisor messages. The
 existing custody sanitizer records style data and feeds the existing two-pass
 redactor in merged observed arrival order. Child EOF resets terminal framing;
 only supervisor completion finishes the shared redactor. CR is removed from
@@ -1763,10 +1765,11 @@ A writer primitive alone does not qualify the delivered path.
   helpers before recovery and requires all recorded nonwriting anchors to
   retire after recovery, including anchors that never reached registration.
 - `custody_prepare_source_requires_its_class_and_settles_with_a_sentinel`
-  qualifies Prepare acquisition through `Custody::spawn_source`: successful,
-  failed and deadline-expired children settle through the registered sentinel.
-  Prepare cannot use ordinary `spawn`, and Mutate cannot use `spawn_source`.
-  Both entry points share the custody fault points and recovery machinery.
+  qualifies Prepare acquisition through `Custody::spawn` with
+  `SpawnOptions::source`: successful, failed and deadline-expired children
+  settle through the registered sentinel. Prepare cannot use a workload
+  `SpawnOptions`, and Mutate cannot acquire source. Both roles share the
+  custody fault points and recovery machinery.
 - SIGINT, SIGTERM, SIGHUP and SIGKILL to the client, crossed with plain,
   sequence, managed and container runs: settle reports `Complete` and no
   fixture-tagged process survives (O1a). The signal matrix runs on Linux
@@ -1819,37 +1822,33 @@ A writer primitive alone does not qualify the delivered path.
   gateway setup`) through `command(…, terminal = true)` twice in one run
   against fake absolute programs, settling with `Complete` cleanup.
 - No secret bytes appear in `ps -o args` during any run.
-- `redaction_sanitizes_controls_split_into_known_secrets_before_every_sink`
-  drives the shipping capture pipeline and capture logs with no live child:
-  a known secret split by CSI, OSC (BEL and ST), a CSI or an OSC split across
-  reads, a CSI or an OSC split across streams, interleaved streams, a
-  malformed CSI and a two-byte escape. Every sink — both per-stream logs,
-  both queues, the merged output, the merged tail, the settle excerpt and a
-  JSON envelope — is free of the value and of any terminal control, and the
-  merged tail keeps the redaction marker.
-- `redaction_drops_an_unterminated_control_and_its_tail_at_eof` shows the
-  fail-closed rule: an unterminated OSC, CSI or DCS word drops everything
-  after its introducer, and a later read never resumes inside it.
-- `redaction_redacts_a_projection_that_joins_a_secret_across_an_interleaved_stream`
-  pins the projection rule: with the halves on one stream and the other
-  stream's visible bytes between them, the merged capture never held the
-  value, and the stream's own log and queue show the marker instead of the
-  joined halves.
-- `redaction_drops_utf8_c1_controls_and_invalid_bytes_before_redaction` splits
-  a value with a C1 CSI, a C1 OSC/ST pair, C1 padding, an invalid byte, a
-  stray continuation, an overlong lead, a surrogate and a scalar past
-  `U+10FFFF`, across reads and across streams: every sink is well-formed,
-  control-free and free of the value, ordinary non-ASCII text survives, and a
-  secret that itself carries a C1 control is matched in its C1-free form.
-- `redaction_drops_a_tab_that_a_renderer_would_shift_the_next_bytes_with` splits
-  a value with a TAB in one read, across reads and across streams, and with
-  padding that wraps a row: every sink is free of the value and of the TAB, and
-  an ordinary process keeps its own TABs.
-- `redaction_drops_a_lone_carriage_return_and_keeps_a_line_ending` drops a CR
-  inside a value, at a read boundary, at a stream boundary and at EOF, so the
-  halves reach redaction as one value and no sink holds a lone CR; a `CR LF`
-  line ending keeps its CR, and a secret that itself carries a CR is matched
-  in the CR-free form a display shows.
+- `redaction_control_and_encoding_shapes_never_expose_secrets` drives the
+  shipping capture pipeline and capture logs with no live child over one table:
+  rows `csi`, `osc-bel`, `osc-st`, `csi-across-reads`, `osc-across-reads`,
+  `osc-across-streams`, `csi-across-streams`, `interleaved`, `malformed-csi`,
+  `two-byte-escape` and `split-streams` cover control-split secrets; rows
+  `unterminated-osc`, `unterminated-csi`, `unterminated-string` and
+  `unterminated-at-a-read` cover fail-closed unterminated controls; rows
+  `visible-control`, `visible-control-stripped` and `visible-control-split`
+  cover a secret carrying a control; rows `c1-csi`, `c1-osc`, `c1-nel`,
+  `c1-across-reads`, `c1-across-streams`, `invalid-byte`, `stray-continuation`,
+  `overlong-lead`, `surrogate` and `beyond-unicode` cover C1 controls and
+  invalid UTF-8; rows `tab-one-read`, `tab-across-reads`,
+  `tab-across-streams` and `tab-padding` cover TAB shifts; rows
+  `lone-cr-one-read`, `lone-cr-across-reads`, `lone-cr-across-streams`,
+  `lone-cr-then-control` and `lone-cr-at-eof` cover lone carriage returns; and
+  rows `projection-stderr-between-halves`, `projection-multiple-interleaves`
+  and `projection-control-in-other-stream` cover interleaved-stream
+  projections. Every sink — both per-stream logs, both queues, the merged
+  output, the merged tail, the settle excerpt and a JSON envelope — is free of
+  the value and of any control a reader drops or renderer moves, and the tail
+  keeps the redaction marker. Compliant input remains intact: the companion
+  `redaction_preserves_well_formed_text` keeps ordinary non-ASCII text,
+  `redaction_matches_a_c1_control_bearing_secret_visibly` redacts a secret
+  carrying a C1 control in its visible form, `redaction_preserves_tabs_for_a_process_without_secrets`
+  keeps an ordinary process's TABs, and
+  `redaction_keeps_crlf_and_matches_a_cr_bearing_secret_visibly` keeps a CRLF
+  line ending and matches a secret carrying a CR in its CR-free form.
 - `redaction_replaces_a_reformed_secret_with_a_byte_no_reader_drops` puts a
   secret that is a substring of the display marker, and a marker that joins
   adjacent bytes into another secret, through the shipping pipeline: every sink
@@ -1858,10 +1857,8 @@ A writer primitive alone does not qualify the delivered path.
 - `redaction_stops_capture_when_no_reader_safe_replacement_exists` covers the
   corner where the secrets cover every kept replacement byte: every stored sink
   is empty and the capture reports `Truncated`.
-- `redaction_keeps_terminal_colour_for_a_process_without_secrets` and
-  `redaction_covers_the_visible_form_of_a_secret_that_carries_a_control`
-  keep ordinary colour intact and redact a secret that itself holds a
-  control, in its visible form.
+- `redaction_keeps_terminal_colour_for_a_process_without_secrets` keeps
+  ordinary colour intact.
 - `managed_delivery_redaction_sanitizes_terminal_controls_before_the_tui_reads_them`
   is the end-to-end counterexample on the managed path: a live secret-bearing
   child writes the split value, and the managed TUI's own reader

@@ -582,166 +582,108 @@ fn retained_leader(receipt: &ProcessReceipt) -> Result<(), SpawnError> {
     Ok(())
 }
 
-impl Custody {
-    pub fn spawn(
-        run: &mut Run<'_>,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-    ) -> Result<OwnedProcess, SpawnError> {
-        Self::spawn_inner(
-            run,
-            spec,
-            cx,
-            None,
-            crate::ctx::Capability::AdapterEffect,
-            true,
-            None,
-            None,
-        )
+/// What one custody spawn is for. Every field is private so a caller can only
+/// ask for a coherent combination: a role's capability and workload obligation,
+/// a remote registration, or canonical output never vary independently.
+#[derive(Debug)]
+pub struct SpawnOptions {
+    mode: SpawnMode,
+    handoff: Option<OwnedFd>,
+}
+#[derive(Debug)]
+enum SpawnMode {
+    Workload,
+    Auxiliary,
+    Source,
+    Remote(Arc<Mutex<crate::remote::stream::RegistrationStream>>),
+    Logged(CanonicalOutput),
+}
+impl SpawnOptions {
+    fn role(mode: SpawnMode) -> Self {
+        Self {
+            mode,
+            handoff: None,
+        }
+    }
+    /// An ordinary workload process under the adapter-effect capability.
+    pub fn workload() -> Self {
+        Self::role(SpawnMode::Workload)
     }
     /// A process the run keeps in custody without making its exit a workload
     /// obligation: an admission holder that runs until settle stops it. It
-    /// is journalled, sentinelled and settled exactly like `spawn`.
-    pub fn spawn_auxiliary(
-        run: &mut Run<'_>,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-    ) -> Result<OwnedProcess, SpawnError> {
-        Self::spawn_inner(
-            run,
-            spec,
-            cx,
-            None,
-            crate::ctx::Capability::AdapterEffect,
-            false,
-            None,
-            None,
-        )
+    /// is journalled, sentinelled and settled exactly like `workload`.
+    pub fn auxiliary() -> Self {
+        Self::role(SpawnMode::Auxiliary)
     }
     /// Acquire executable source under a Prepare run. This uses the same
     /// journal, sentinel, deadlines and settlement as ordinary process custody;
     /// it does not grant Prepare permission to perform adapter mutations.
-    pub fn spawn_source(
-        run: &mut Run<'_>,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-    ) -> Result<OwnedProcess, SpawnError> {
-        Self::spawn_inner(
-            run,
-            spec,
-            cx,
-            None,
-            crate::ctx::Capability::AcquireSource,
-            true,
-            None,
-            None,
-        )
+    pub fn source() -> Self {
+        Self::role(SpawnMode::Source)
     }
-    pub(crate) fn spawn_remote(
-        run: &mut Run<'_>,
-        spec: ProcessSpec,
-        cx: &EffectContext,
+    pub(crate) fn remote(
         registration: Arc<Mutex<crate::remote::stream::RegistrationStream>>,
-    ) -> Result<OwnedProcess, SpawnError> {
-        Self::spawn_inner(
-            run,
-            spec,
-            cx,
-            Some(registration),
-            crate::ctx::Capability::AdapterEffect,
-            true,
-            None,
-            None,
-        )
-    }
-    /// A spawn that hands its child one short-lived reader at [`HANDOFF_FD`];
-    /// the caller keeps no copy after this returns. `required` distinguishes
-    /// workload and auxiliary custody.
-    pub fn spawn_with_handoff(
-        run: &mut Run<'_>,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-        required: bool,
-        handoff: Option<OwnedFd>,
-    ) -> Result<OwnedProcess, SpawnError> {
-        Self::spawn_inner(
-            run,
-            spec,
-            cx,
-            None,
-            crate::ctx::Capability::AdapterEffect,
-            required,
-            handoff,
-            None,
-        )
-    }
-    pub fn spawn_foreground_with_handoff(
-        run: &mut crate::run::ForegroundRun,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-        required: bool,
-        handoff: Option<OwnedFd>,
-    ) -> Result<OwnedProcess, SpawnError> {
-        Self::spawn_inner(
-            run,
-            spec,
-            cx,
-            None,
-            crate::ctx::Capability::AdapterEffect,
-            required,
-            handoff,
-            None,
-        )
+    ) -> Self {
+        Self::role(SpawnMode::Remote(registration))
     }
     /// Capture both child pipes into one append-only plain log. The destination
     /// is installed before the child passes its execution barrier; inherited
-    /// output descriptors are refused rather than bypassing custody. The child
-    /// may also read one short-lived payload at [`HANDOFF_FD`].
-    pub fn spawn_logged_auxiliary_with_handoff(
-        run: &mut Run<'_>,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-        output: CanonicalOutput,
-        handoff: Option<OwnedFd>,
-    ) -> Result<OwnedProcess, SpawnError> {
-        if !matches!(spec.terminal, Terminal::None | Terminal::Pipe) {
-            return Err(SpawnError::Refused(
-                "merged logs require captured pipes".into(),
-            ));
-        }
-        if spec
-            .validated_secrets()?
-            .iter()
-            .any(|secret| std::str::from_utf8(secret).is_err())
-        {
-            return Err(SpawnError::Refused(
-                "plain styled capture requires UTF-8 secrets".into(),
-            ));
-        }
-        output.validate(&spec)?;
-        Self::spawn_inner(
-            run,
-            spec,
-            cx,
-            None,
-            crate::ctx::Capability::AdapterEffect,
-            false,
-            handoff,
-            Some(output),
-        )
+    /// output descriptors are refused rather than bypassing custody.
+    pub fn logged_auxiliary(output: CanonicalOutput) -> Self {
+        Self::role(SpawnMode::Logged(output))
     }
-    // Every parameter is a distinct spawn knob the public entry points set.
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_inner(
+    /// Hand the child one short-lived reader at [`HANDOFF_FD`]; the caller
+    /// keeps no copy after the spawn returns.
+    pub fn with_handoff(mut self, handoff: Option<OwnedFd>) -> Self {
+        self.handoff = handoff;
+        self
+    }
+}
+impl Custody {
+    /// Start one supervised process. The options name the legal combination of
+    /// purpose, capability, handoff, registration and output destination.
+    #[allow(private_bounds)]
+    pub fn spawn(
         run: &mut impl ProcessOwner,
         spec: ProcessSpec,
         cx: &EffectContext,
-        registration: Option<Arc<Mutex<crate::remote::stream::RegistrationStream>>>,
-        capability: crate::ctx::Capability,
-        required: bool,
-        handoff: Option<OwnedFd>,
-        canonical_output: Option<CanonicalOutput>,
+        options: SpawnOptions,
     ) -> Result<OwnedProcess, SpawnError> {
+        let SpawnOptions { mode, handoff } = options;
+        let (registration, capability, required, canonical_output) = match mode {
+            SpawnMode::Workload => (None, crate::ctx::Capability::AdapterEffect, true, None),
+            SpawnMode::Auxiliary => (None, crate::ctx::Capability::AdapterEffect, false, None),
+            SpawnMode::Source => (None, crate::ctx::Capability::AcquireSource, true, None),
+            SpawnMode::Remote(registration) => (
+                Some(registration),
+                crate::ctx::Capability::AdapterEffect,
+                true,
+                None,
+            ),
+            SpawnMode::Logged(output) => {
+                if !matches!(spec.terminal, Terminal::None | Terminal::Pipe) {
+                    return Err(SpawnError::Refused(
+                        "merged logs require captured pipes".into(),
+                    ));
+                }
+                if spec
+                    .validated_secrets()?
+                    .iter()
+                    .any(|secret| std::str::from_utf8(secret).is_err())
+                {
+                    return Err(SpawnError::Refused(
+                        "plain styled capture requires UTF-8 secrets".into(),
+                    ));
+                }
+                output.validate(&spec)?;
+                (
+                    None,
+                    crate::ctx::Capability::AdapterEffect,
+                    false,
+                    Some(output),
+                )
+            }
+        };
         cx.require(capability)
             .map_err(|_| SpawnError::Refused(format!("spawn needs {capability:?}")))?;
         if crate::store::in_transaction() {
@@ -941,7 +883,7 @@ impl Custody {
     ) -> Result<Vec<OwnedProcess>, PartialSpawn> {
         let mut children: Vec<OwnedProcess> = Vec::new();
         for spec in specs {
-            match Self::spawn(run, spec, cx) {
+            match Self::spawn(run, spec, cx, SpawnOptions::workload()) {
                 Ok(child) => children.push(child),
                 Err(primary) => {
                     let cleanup = match cx.operation().cleanup(Duration::from_secs(30)) {

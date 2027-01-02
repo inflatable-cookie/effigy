@@ -7,7 +7,9 @@
 use super::*;
 use effigy_kernel::{
     ctx::{CleanupContext, EffectContext},
-    custody::{Custody, EnvValue, Lifetime, ProcessSpec, SecretValue, SpawnError, Terminal},
+    custody::{
+        Custody, EnvValue, Lifetime, ProcessSpec, SecretValue, SpawnError, SpawnOptions, Terminal,
+    },
     gate::Wait,
     id::{
         CheckoutId, CheckoutKind, ExecutionTarget, InvocationSpec, ResolvedInvocation, ResourceId,
@@ -1873,7 +1875,7 @@ fn command(
         classify_source_environment(std::env::vars_os()).map_err(|err| io_error(manifest, err))?;
     env.insert("HOME".into(), EnvValue::Plain(home.as_os_str().into()));
     env.insert("GIT_TERMINAL_PROMPT".into(), EnvValue::Plain("0".into()));
-    let mut child = Custody::spawn_source(
+    let mut child = Custody::spawn(
         run,
         ProcessSpec {
             argv,
@@ -1885,6 +1887,7 @@ fn command(
             label: "source acquisition".into(),
         },
         cx,
+        SpawnOptions::source(),
     )
     .map_err(|err| error(manifest, spawn_refusal_text(&err)))?;
     let streaming = progress.filter(|progress| progress.output_enabled());

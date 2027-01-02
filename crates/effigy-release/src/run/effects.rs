@@ -413,9 +413,10 @@ impl GitEffects {
         };
         // Stages interpret adapter statuses (for example, a missing tag exits
         // 1). Every process remains in custody; the stage owns workload success.
-        let mut process = Custody::spawn_auxiliary(run, spec, &cx).map_err(|error| {
-            ReleaseError::TaskInvocation(format!("release process admission: {error:?}"))
-        })?;
+        let mut process =
+            Custody::spawn(run, spec, &cx, SpawnOptions::auxiliary()).map_err(|error| {
+                ReleaseError::TaskInvocation(format!("release process admission: {error:?}"))
+            })?;
         if matches!(
             run.phase().map_err(|error| refused(&error))?,
             Phase::Admitted | Phase::Starting

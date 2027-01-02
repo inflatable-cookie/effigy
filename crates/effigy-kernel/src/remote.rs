@@ -8,7 +8,7 @@ mod tests;
 
 use crate::ctx::{Capability, CleanupContext, EffectContext, OperationContext, Placement};
 use crate::custody::{
-    Custody, EnvValue, OwnedProcess, ProcessSpec, SecretValue, SpawnError, Terminal,
+    Custody, EnvValue, OwnedProcess, ProcessSpec, SecretValue, SpawnError, SpawnOptions, Terminal,
 };
 use crate::observe::{Evidence, Observed, UnknownReason};
 use crate::run::{Effect, EffectSpec, EffectState, EffectTicket, Fence, Run, RunError, Settlement};
@@ -391,8 +391,13 @@ impl RemoteCustody {
             terminal == RemoteTerminal::Tty,
         )));
         progress().map_err(RemoteError::Unknown)?;
-        let mut client = Custody::spawn_remote(run, client_spec, &launch, stream.clone())
-            .map_err(RemoteError::Spawn)?;
+        let mut client = Custody::spawn(
+            run,
+            client_spec,
+            &launch,
+            SpawnOptions::remote(stream.clone()),
+        )
+        .map_err(RemoteError::Spawn)?;
         let result = (|| {
             crate::fault_point!(RemoteBeforeAck).map_err(RunError::from)?;
             // Registration shares the launch window and adds its own budget:

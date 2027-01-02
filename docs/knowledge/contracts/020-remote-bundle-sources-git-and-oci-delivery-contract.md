@@ -185,7 +185,7 @@ Preparation runs as a kernel Prepare operation under the declaring checkout's
 `Gate(Store bundles)` and `.effigy/state/kernel.db`, with a persisted checkout
 identity. It never journals source acquisition in the machine store.
 Gate admission and source acquisition share a 120-second deadline. Git and ORAS
-run through `Custody::spawn_source`, with journalled intent and a registered
+run through `Custody::spawn` with `SpawnOptions::source`, with journalled intent and a registered
 sentinel. Source command output is consumed only after both captured streams reach
 EOF within the original command deadline; incomplete or truncated capture fails
 the acquisition or check. Failure and cancellation settle through the kernel. Guests consume
