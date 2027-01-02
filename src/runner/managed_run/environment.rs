@@ -1606,7 +1606,7 @@ mod tests {
     #[test]
     fn route_health_waits_for_a_route_its_workloads_serve() {
         let serving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut health = health(route(serving.clone()), Duration::from_secs(3600));
+        let mut health = health(route(serving.clone()), Duration::from_secs(600));
         let liveness = WorkloadLiveness::default();
         let origin = Instant::now();
         let mut seconds = 0;
