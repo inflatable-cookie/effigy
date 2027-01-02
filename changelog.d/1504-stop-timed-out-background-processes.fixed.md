@@ -1,0 +1,1 @@
+Timed-out and cancelled container commands now wait for their whole process group to stop, force-stopping any background process that ignores or defers the stop request instead of returning while it is still running.
