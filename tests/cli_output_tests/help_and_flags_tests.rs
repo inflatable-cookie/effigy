@@ -152,39 +152,25 @@ fn command_help(command: &str) -> std::process::Output {
 }
 
 #[test]
-fn cli_tasks_help_is_command_specific() {
-    let output = command_help("tasks");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert_cli_help_matches_topic(&stdout, effigy_cli::HelpTopic::Tasks, false);
-    assert!(stdout.contains("tasks Help"));
-    assert!(stdout.contains(
-        "effigy tasks [--all] [--repo <PATH>] [--task <TASK_NAME>] [--resolve <SELECTOR>]"
-    ));
-    assert!(!stdout.contains("doctor Help"));
-}
-
-#[test]
-fn cli_doctor_help_is_command_specific() {
-    let output = command_help("doctor");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert_cli_help_matches_topic(&stdout, effigy_cli::HelpTopic::Doctor, false);
-    assert!(stdout.contains("doctor Help"));
-    assert!(stdout.contains("effigy doctor [--repo <PATH>] [--fix] [--verbose] [--json]"));
-    assert!(!stdout.contains("tasks Help"));
-}
-
-#[test]
-fn cli_docs_help_is_command_specific() {
-    let output = command_help("docs");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert_cli_help_matches_topic(&stdout, effigy_cli::HelpTopic::Docs, false);
-    for marker in [
+fn cli_command_help_is_specific() {
+    let cases: &[(&str, fn(&str))] = &[
+        ("tasks", |stdout: &str| {
+            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Tasks, false);
+            assert!(stdout.contains("tasks Help"));
+            assert!(stdout.contains(
+                "effigy tasks [--all] [--repo <PATH>] [--task <TASK_NAME>] [--resolve <SELECTOR>]"
+            ));
+            assert!(!stdout.contains("doctor Help"));
+        }),
+        ("doctor", |stdout: &str| {
+            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Doctor, false);
+            assert!(stdout.contains("doctor Help"));
+            assert!(stdout.contains("effigy doctor [--repo <PATH>] [--fix] [--verbose] [--json]"));
+            assert!(!stdout.contains("tasks Help"));
+        }),
+        ("docs", |stdout: &str| {
+            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Docs, false);
+            for marker in [
         "docs Help",
         "effigy docs check links [--repo <PATH>] [<FILE>...] [--json]",
         "effigy docs check headings [--repo <PATH>] <FILE>... --require-heading <TEXT>... [--json]",
@@ -198,79 +184,70 @@ fn cli_docs_help_is_command_specific() {
     ] {
         assert!(stdout.contains(marker), "missing {marker}");
     }
-    assert!(!stdout.contains("contracts Help"));
-}
-
-#[test]
-fn cli_contracts_help_is_command_specific() {
-    let output = command_help("contracts");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert_cli_help_matches_topic(&stdout, effigy_cli::HelpTopic::Contracts, false);
-    assert!(stdout.contains("contracts Help"));
-    assert!(stdout.contains(
+            assert!(!stdout.contains("contracts Help"));
+        }),
+        ("contracts", |stdout: &str| {
+            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Contracts, false);
+            assert!(stdout.contains("contracts Help"));
+            assert!(stdout.contains(
         "effigy contracts check-json [--repo <PATH>] [--index <PATH>] [--contract <PATH>] [--changed-only <BASE>] [--print-selected[=text|json]] [--validate-selection] [--artifact <PATH>] [--json]"
     ));
-    assert!(!stdout.contains("effigy contracts validate-selection"));
-    assert!(stdout.contains("--validate-selection"));
-    assert!(!stdout.contains("docs Help"));
-}
-
-#[test]
-fn cli_release_help_includes_distribution_evidence_commands() {
-    let output = command_help("release");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert_cli_help_matches_topic(&stdout, effigy_cli::HelpTopic::Release, false);
-    assert!(stdout.contains("release Help"));
-    assert!(stdout.contains("effigy release:preflight"));
-    assert!(stdout.contains("effigy release:metadata"));
-    assert!(stdout.contains("effigy release receipt"));
-    assert!(!stdout.contains("contracts Help"));
-}
-
-#[test]
-fn cli_container_help_is_command_specific() {
-    let output = command_help("container");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
-    assert_cli_help_matches_topic(&stdout, effigy_cli::HelpTopic::Container, false);
-    assert!(stdout.contains("container Help"));
-    assert!(stdout.contains(
+            assert!(!stdout.contains("effigy contracts validate-selection"));
+            assert!(stdout.contains("--validate-selection"));
+            assert!(!stdout.contains("docs Help"));
+        }),
+        ("release", |stdout: &str| {
+            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Release, false);
+            assert!(stdout.contains("release Help"));
+            assert!(stdout.contains("effigy release:preflight"));
+            assert!(stdout.contains("effigy release:metadata"));
+            assert!(stdout.contains("effigy release receipt"));
+            assert!(!stdout.contains("contracts Help"));
+        }),
+        ("container", |stdout: &str| {
+            assert_cli_help_matches_topic(stdout, effigy_cli::HelpTopic::Container, false);
+            assert!(stdout.contains("container Help"));
+            assert!(stdout.contains(
         "effigy container <NAME> up [--repo <PATH>] [--attach|--detach] [--no-vm-cache-drop] [--require-fresh-volumes] [--json]"
     ));
-    assert!(stdout.contains(
+            assert!(stdout.contains(
         "effigy container <NAME> logs [--repo <PATH>] [--service <NAME>] [--follow] [--json]"
     ));
-    assert!(stdout.contains(
+            assert!(stdout.contains(
         "effigy container <NAME> shell [--repo <PATH>] [--service <NAME>] [--command <CMD>]"
     ));
-    assert!(stdout.contains(
+            assert!(stdout.contains(
         "effigy container cache list [--repo <PATH>] [--global] [--project <NAME>] [--kind <KIND>] [--json]"
     ));
-    assert!(
+            assert!(
         stdout.contains(
             "effigy container cache prune [--repo <PATH>] [--global] [--project <NAME>] [--kind <KIND>] [--yes] [--json]"
         )
     );
-    assert!(stdout.contains("effigy container volume list --global [--orphans] [--json]"));
-    assert!(stdout.contains("effigy container <NAME> cache list [--repo <PATH>] [--json]"));
-    assert!(stdout.contains("effigy container <NAME> data list [--repo <PATH>] [--json]"));
-    assert!(stdout
-        .contains("effigy container <NAME> data export <VOLUME> <PATH> [--repo <PATH>] [--json]"));
-    assert!(stdout.contains(
+            assert!(stdout.contains("effigy container volume list --global [--orphans] [--json]"));
+            assert!(stdout.contains("effigy container <NAME> cache list [--repo <PATH>] [--json]"));
+            assert!(stdout.contains("effigy container <NAME> data list [--repo <PATH>] [--json]"));
+            assert!(stdout.contains(
+                "effigy container <NAME> data export <VOLUME> <PATH> [--repo <PATH>] [--json]"
+            ));
+            assert!(stdout.contains(
         "effigy container [<NAME>] data dump [<FILE>|<TARGET>|<TARGET>=<FILE|OCI>]... [--db-dump <FILE>|<TARGET>|<TARGET>=<FILE|OCI>]... [--push] [--repo <PATH>] [--json]"
     ));
-    assert!(stdout.contains(
+            assert!(stdout.contains(
         "effigy container <NAME> data import <VOLUME> <PATH> [--repo <PATH>] [--yes] [--json]"
     ));
-    assert!(stdout.contains(
+            assert!(stdout.contains(
         "effigy container data seed [--db-seed <FILE|OCI>|<TARGET>=<FILE|OCI>]... [--no-prompt] [--yes] [--repo <PATH>] [--json]"
     ));
-    assert!(!stdout.contains("distribution Help"));
+            assert!(!stdout.contains("distribution Help"));
+        }),
+    ];
+    for &(command, check) in cases {
+        let output = command_help(command);
+        assert!(output.status.success(), "{command}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        check(&stdout);
+    }
 }
 
 #[test]
