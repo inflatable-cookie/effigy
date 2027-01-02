@@ -1,7 +1,7 @@
 pub(super) use crate::render_cli_header;
 pub(super) use effigy_cli::help::ui::{render_help, render_help_group_with_deferred_builtins};
 pub(super) use effigy_cli::{
-    parse_command, BootstrapArgs, Command, HelpGroup, HelpTopic, ReleaseArgs, ReleaseSubcommand,
+    parse_command, Command, HelpGroup, HelpTopic, ReleaseArgs, ReleaseSubcommand,
 };
 pub(super) use effigy_ui::PlainRenderer;
 pub(super) use std::path::PathBuf;
