@@ -4,5 +4,3 @@ mod bootstrap_option_tests;
 mod refusal_command_tests;
 #[path = "lib_tests_parse_tests/selector_restoration_tests.rs"]
 mod selector_restoration_tests;
-#[path = "lib_tests_parse_tests/state_option_tests.rs"]
-mod state_option_tests;

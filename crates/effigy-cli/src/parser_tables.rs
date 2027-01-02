@@ -12,6 +12,7 @@ mod retired;
 mod rhai;
 mod secrets;
 mod skill;
+mod state;
 
 use crate::{parse_command, Command, DoctorArgs, GlobalCliOptions, TaskInvocation};
 

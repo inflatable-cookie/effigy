@@ -166,6 +166,13 @@ fn retired_spellings_refuse_with_actionable_messages() {
         (&["deploy"], &["`effigy deploy` was removed", "[tasks.deploy]"]),
         (&["deploy", "model"], &["`effigy deploy` was removed", "[tasks.deploy]"]),
         (&["deploy", "plan", "uat"], &["`effigy deploy` was removed", "[tasks.deploy]"]),
+        // state stack verbs & top-level artifact
+        (&["state", "plan"], &["`effigy state plan` was removed in v0.16", "docs/knowledge/deployment-data-workflows.md"]),
+        (&["state", "apply"], &["`effigy state apply` was removed in v0.16", "docs/knowledge/deployment-data-workflows.md"]),
+        (&["state", "capture"], &["`effigy state capture` was removed in v0.16", "docs/knowledge/deployment-data-workflows.md"]),
+        (&["state", "capture-set"], &["`effigy state capture-set` was removed in v0.16", "docs/knowledge/deployment-data-workflows.md"]),
+        (&["state", "history"], &["`effigy state history` was removed in v0.16", "docs/knowledge/deployment-data-workflows.md"]),
+        (&["artifact", "inspect", "seed.sql"], &["removed in v0.15", "effigy state artifact inspect|stage|capture", "CHANGELOG.md"]),
     ];
     super::assert_err_contains(cases);
 }
