@@ -85,13 +85,7 @@ fn leading_repo_and_version_argv_parse() {
         (&["--version"], Command::Version),
         (&["version"], Command::Version),
     ];
-    for (args, expected) in cases {
-        assert_eq!(
-            &parse_command(args.iter().map(|arg| (*arg).to_owned())).expect("parse should succeed"),
-            expected,
-            "{args:?}"
-        );
-    }
+    super::assert_rows(cases);
 }
 
 #[test]
@@ -371,18 +365,13 @@ fn parse_migrate_tasks_word_is_retired_with_guidance() {
 
 #[test]
 fn parse_bare_help_renders_general_help() {
-    // No argv at all, the `help` word, its own --help, and the global
-    // --help all render the general panel.
-    assert_eq!(
-        parse_command(Vec::<String>::new()).expect("parse should succeed"),
-        Command::Help(HelpTopic::General)
-    );
-    assert_eq!(parse(&["help"]), Command::Help(HelpTopic::General));
-    assert_eq!(
-        parse(&["help", "--help"]),
-        Command::Help(HelpTopic::General)
-    );
-    assert_eq!(parse(&["--help"]), Command::Help(HelpTopic::General));
+    let cases: &[(&[&str], Command)] = &[
+        (&[], Command::Help(HelpTopic::General)),
+        (&["help"], Command::Help(HelpTopic::General)),
+        (&["help", "--help"], Command::Help(HelpTopic::General)),
+        (&["--help"], Command::Help(HelpTopic::General)),
+    ];
+    super::assert_rows(cases);
 }
 
 #[test]
