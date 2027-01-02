@@ -5,6 +5,7 @@ mod gateway;
 mod help_and_flag;
 mod json_mode;
 mod passthrough;
+mod qa_group;
 mod release;
 mod retired;
 mod rhai;

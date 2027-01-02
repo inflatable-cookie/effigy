@@ -2,8 +2,6 @@
 mod bootstrap_option_tests;
 #[path = "lib_tests_parse_tests/deps_option_tests.rs"]
 mod deps_option_tests;
-#[path = "lib_tests_parse_tests/qa_group_option_tests.rs"]
-mod qa_group_option_tests;
 #[path = "lib_tests_parse_tests/refusal_command_tests.rs"]
 mod refusal_command_tests;
 #[path = "lib_tests_parse_tests/secrets_option_tests.rs"]
