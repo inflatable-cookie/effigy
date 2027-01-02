@@ -5,12 +5,15 @@
 
 #![cfg(unix)]
 
+use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use nix::pty::{openpty, Winsize};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SUITES: [&str; 3] = ["one", "two", "three"];
@@ -86,28 +89,49 @@ fn ctrl_c_on_a_terminal_stops_every_concurrent_suite_and_reports_them_cancelled(
         });
     }
     let mut child = command.spawn().expect("spawn effigy test");
+    // The command holds its own copies of the slave until it is dropped, and a
+    // copy held here keeps the terminal open after every process has exited.
+    drop(command);
     drop(slave);
+    // The master reads without blocking and the reader stops on request, so a
+    // leftover holder of the slave can never hang the test at end of input.
+    fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).expect("master nonblocking");
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
     let mut reader_master = master.try_clone().expect("clone PTY master");
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        while let Ok(read) = reader_master.read(&mut buffer) {
-            if read == 0 {
-                break;
+    let reader = {
+        let captured = Arc::clone(&captured);
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut buffer = [0_u8; 4096];
+            loop {
+                match reader_master.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => captured
+                        .lock()
+                        .expect("capture")
+                        .extend_from_slice(&buffer[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
             }
-            bytes.extend_from_slice(&buffer[..read]);
-        }
-        bytes
-    });
+        })
+    };
+    let output = || String::from_utf8_lossy(&captured.lock().expect("capture")).into_owned();
 
     let deadline = Instant::now() + Duration::from_secs(60);
     let pids = loop {
         if let Some(pids) = recorded_pids(repo.path()) {
             break pids;
         }
-        if Instant::now() >= deadline {
+        if child.try_wait().expect("poll effigy").is_some() || Instant::now() >= deadline {
             let _ = child.kill();
-            panic!("the suites never all started");
+            panic!("the suites never all started:\n{}", output());
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -124,15 +148,22 @@ fn ctrl_c_on_a_terminal_stops_every_concurrent_suite_and_reports_them_cancelled(
                 // SAFETY: each pid is a suite this test started.
                 unsafe { libc::kill(*pid, libc::SIGKILL) };
             }
-            panic!("effigy test kept running after Ctrl-C");
+            panic!("effigy test kept running after Ctrl-C:\n{}", output());
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    // Drain what the terminal still holds, briefly, then stop the reader.
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::Relaxed);
+    reader.join().expect("PTY reader");
     drop(master);
-    let text = String::from_utf8_lossy(&reader.join().expect("PTY reader")).into_owned();
+    let text = output();
 
     for pid in pids {
-        assert!(!alive(pid), "suite process {pid} survived Ctrl-C:\n{text}");
+        let survived = alive(pid);
+        // SAFETY: the pid is a suite this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(!survived, "suite process {pid} survived Ctrl-C:\n{text}");
     }
     for name in SUITES {
         assert!(
