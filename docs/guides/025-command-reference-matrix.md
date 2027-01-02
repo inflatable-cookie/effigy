@@ -141,7 +141,7 @@ through the help route.
 | `effigy rhai` | Inspect the registered Rhai host API surface available to scripts, including module/function names and side-effect posture | `surface`, `--json` | `effigy.rhai.surface.v1` | `061-rhai-script-steps-guide.md`, `068-rhai-host-surface-audit.md` |
 | `effigy bootstrap` | Clone or update a repo from a git URL (or use this checkout with no URL), materialise its pinned bundle, catalog and `[sources.<name>]` sources, initialise submodules when `[bootstrap] submodules = true`, run `setup`, optional ordered `seed`, and `start` selectors | `[<git-url>]`, `--path`, `--branch`, `--seed`, `--no-seed`, `--no-start`, `--ephemeral`, `--plan`, `--json` | `effigy.bootstrap.v1` | `057-bootstrap-repo-bringup.md` |
 | `effigy scan` | Run the built-in repo scanners `god-files` (oversized code files, per-language size defaults) and `duplicate-blocks` (repeated code spans, opt-in) | `god-files`, `duplicate-blocks`, `--threshold/--warn`, `--high`, `--critical`, `--include`, `--exclude`, `--show-warnings`, `--no-gitignore`, `--fail-on-findings`, `--markdown`, `--out`, `--json` | `effigy.scan.god-files.v1`, `effigy.scan.duplicate-blocks.v1` | `022-manifest-cookbook.md` |
-| `effigy test` | Plan or run detected and configured test suites | `--plan`, `--verbose-results`, `--tui`, `--json` | `effigy.test.plan.v1`, `effigy.test.results.v1` | `013-testing-orchestration.md` |
+| `effigy test` | Plan or run detected and configured test suites | `--plan`, `--verbose-results`, `--json` | `effigy.test.plan.v1`, `effigy.test.results.v1` | `013-testing-orchestration.md` |
 | `effigy init` | Create a starter manifest and point to the Effigy skill | `--dry-run`, `--force`, `--json` | `effigy.init.v1` | `019-init-foundation.md` |
 | `effigy config` | Render config reference/schema snippets, inspect the effective composed manifest, or manage user-global container defaults | `inspect`, `schema`, `path`, `get`, `set`, `unset`, `--inspect`, `--path`, `--schema`, `--minimal`, `--target`, `--runner`, `--user-inspect`, `--json` | `effigy.config.v1` | `021-quick-start-and-command-cookbook.md` |
 | `effigy state artifact` | Inspect, stage, capture, and push versioned data artifacts to OCI registries or local staging (moved from the retired top-level `effigy artifact` in v0.15) | `inspect`, `stage`, `capture`, `--ref`, `--kind`, `--environment`, `--push`, `--farmyard-handoff`, `--json` | `effigy.artifact.inspect.v1`, `effigy.artifact.stage.v1`, `effigy.artifact.capture.v1` | `072-artifact-commands-guide.md` |
@@ -335,7 +335,7 @@ effigy bootstrap [<GIT_URL>] [--path <DIR>] [--branch <NAME>] [--no-start] [--pl
 ### Testing and Project Workflow
 
 ```sh
-effigy test [--plan] [--verbose-results] [--tui] [suite] [runner args]
+effigy test [--plan] [--verbose-results] [suite] [runner args]
 effigy init [--dry-run] [--force] [--json]
 effigy <task> [--repo <PATH>] [--verbose-root] [--env-schema <PATH>] [--lock-wait-ms <MS>] [--plan] [--json] [task args]
 effigy <catalog>/<task> [--repo <PATH>] [--verbose-root] [--env-schema <PATH>] [--lock-wait-ms <MS>] [--plan] [--json] [task args]

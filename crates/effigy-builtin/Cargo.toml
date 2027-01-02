@@ -17,7 +17,6 @@ effigy-process = { path = "../effigy-process" }
 effigy-routing = { path = "../effigy-routing" }
 effigy-scan = { path = "../effigy-scan" }
 effigy-tasks = { path = "../effigy-tasks" }
-effigy-tui = { path = "../effigy-tui" }
 effigy-ui = { path = "../effigy-ui" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

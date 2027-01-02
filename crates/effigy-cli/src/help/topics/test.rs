@@ -15,7 +15,7 @@ pub(crate) fn render_test_help<R: HelpRenderer + ?Sized>(renderer: &mut R) -> He
     render_usage_section(
         renderer,
         &[
-            "effigy test [--plan] [--verbose-results] [--tui] [suite] [runner args]",
+            "effigy test [--plan] [--verbose-results] [suite] [runner args]",
             "effigy test --help",
         ],
     )?;
@@ -51,10 +51,6 @@ pub(crate) fn render_test_help<R: HelpRenderer + ?Sized>(renderer: &mut R) -> He
             (
                 "--verbose-results",
                 "Include runner/root/command fields in Test Results output",
-            ),
-            (
-                "--tui",
-                "Force TUI mode when interactive (auto-enabled when multiple suites are detected)",
             ),
             ("-h, --help", "Print command help"),
         ],
@@ -126,7 +122,6 @@ pub(crate) fn render_test_help<R: HelpRenderer + ?Sized>(renderer: &mut R) -> He
             "effigy test --plan user-service",
             "effigy test --plan viteest user-service",
             "effigy test --verbose-results",
-            "effigy test --tui",
             "effigy test -- --runInBand",
             "effigy test -- --watch",
         ],

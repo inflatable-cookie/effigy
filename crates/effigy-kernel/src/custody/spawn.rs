@@ -191,14 +191,18 @@ impl TerminalLease {
     /// Best-effort terminal hand-over for `Terminal::Inherit { capture }`:
     /// suspend spinners whenever the child inherits stdout/stderr (`!capture`)
     /// or takes a foreground process-group lease on stdin.
-    fn for_inherit(pid: u32, capture: bool) -> Option<Self> {
+    fn for_inherit(pid: u32, capture: bool, lease: bool) -> Option<Self> {
         // SAFETY: isatty only observes this process's own stdin.
         let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
         if capture && !stdin_is_tty {
             return None;
         }
         let steps = effigy_ui::steps::suspend_terminal();
-        let pgrp = ForegroundPgrpLease::take(pid).ok().flatten();
+        let pgrp = if lease {
+            ForegroundPgrpLease::take(pid).ok().flatten()
+        } else {
+            None
+        };
         if !capture || pgrp.is_some() {
             Some(Self {
                 _pgrp: pgrp,
@@ -231,7 +235,7 @@ impl TerminalLease {
 pub(crate) fn isolates_session(terminal: &Terminal, stdin_is_terminal: bool) -> bool {
     match terminal {
         Terminal::Foreground => false,
-        Terminal::Inherit { .. } => !stdin_is_terminal,
+        Terminal::Inherit { lease, .. } => !lease || !stdin_is_terminal,
         Terminal::None | Terminal::Pipe | Terminal::Styled { .. } | Terminal::Pty => true,
     }
 }
@@ -367,10 +371,13 @@ impl Blocked {
             Terminal::Pipe => {
                 input_keep = Some(input_write);
             }
-            Terminal::Inherit { capture } => {
-                // A closed owner descriptor keeps the EOF pipe or capture pipe.
-                if let Ok(fd) = duplicate(libc::STDIN_FILENO) {
-                    input_read = fd;
+            Terminal::Inherit { capture, lease } => {
+                // A closed owner descriptor keeps the EOF pipe or capture pipe,
+                // and a child without the terminal's lease keeps the EOF pipe.
+                if lease {
+                    if let Ok(fd) = duplicate(libc::STDIN_FILENO) {
+                        input_read = fd;
+                    }
                 }
                 if !capture {
                     if let Ok(fd) = duplicate(libc::STDOUT_FILENO) {
@@ -684,12 +691,12 @@ impl Blocked {
             child.streams.as_mut().expect("streams present").2 =
                 Some(TerminalLease::for_foreground(pid as u32)?);
         }
-        if let Terminal::Inherit { capture } = spec.terminal {
+        if let Terminal::Inherit { capture, lease } = spec.terminal {
             // Best effort: without the terminal an interactive child stops on
             // its first read, but a non-interactive one is unaffected. A
             // foreign foreground program or a non-terminal stdin takes no lease.
             child.streams.as_mut().expect("streams present").2 =
-                TerminalLease::for_inherit(pid as u32, capture);
+                TerminalLease::for_inherit(pid as u32, capture, lease);
         }
         Ok(child)
     }

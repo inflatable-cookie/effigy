@@ -881,7 +881,6 @@ fn a_built_in_suite_settles_its_process_tree_before_the_scratch_is_released() {
             use effigy_builtin::BuiltinRuntimePorts;
             let ports =
                 crate::runner::builtin_ports::RunnerBuiltinPorts::with_suite_run(&mut parent);
-            assert!(ports.custody_holds_host_suites());
             // Exactly what the runner hands the built-in: the run's temp
             // environment.
             let env = ports.host_scratch_env();

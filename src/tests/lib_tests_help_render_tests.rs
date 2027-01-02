@@ -267,7 +267,6 @@ fn render_command_help_preserves_each_option_panel() {
                 "Detection Order",
                 "passthrough like `-p <package>` narrows to the named packages",
                 "--verbose-results",
-                "--tui",
                 "[suite] [runner args]",
                 "effigy test vitest user-service",
                 "effigy <catalog>/test",

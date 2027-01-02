@@ -103,14 +103,7 @@ pub(super) fn command_options(command: &str) -> &'static [&'static str] {
             "--help",
             "-h",
         ],
-        "test" => &[
-            "--plan",
-            "--verbose-results",
-            "--tui",
-            "--json",
-            "--help",
-            "-h",
-        ],
+        "test" => &["--plan", "--verbose-results", "--json", "--help", "-h"],
         "init" => &[
             "--check",
             "--apply",

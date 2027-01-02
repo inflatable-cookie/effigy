@@ -69,7 +69,6 @@ pub(crate) struct BuiltinTestTarget {
 pub(crate) struct BuiltinTestCliFlags {
     pub(crate) plan_mode: bool,
     pub(crate) verbose_results: bool,
-    pub(crate) tui: bool,
     pub(crate) output_json: bool,
 }
 
