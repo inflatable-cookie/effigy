@@ -34,12 +34,11 @@ fn fixture_commands_without_a_private_root_refuse_operator_mutations() {
 
 #[test]
 fn private_gateway_start_reuse_and_explicit_down_up_keep_lifecycle_control() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let root = private_root(fixture.path(), "gateway");
-    let mut cleanup = GatewayCleanup::new(&effects, fixture.path());
-    cleanup.track(&root);
-    let run = |subcommand| parse_json_success(run_gateway(&root, subcommand, &effects, None, &[]));
+    let mut stand = GatewayFixture::bare();
+    let root = private_root(stand.path(), "gateway");
+    stand.gateway_cleanup.track(&root);
+    let run =
+        |subcommand| parse_json_success(run_gateway(&root, subcommand, &stand.effects, None, &[]));
     assert_eq!(run("status")["running"], false);
     let started = run("up");
     assert_eq!(run("up")["pid"], started["pid"]);
@@ -69,13 +68,12 @@ fn private_gateway_setup_and_start_are_safe_under_a_permissive_umask() {
     use std::os::unix::fs::PermissionsExt;
 
     for umask in [0o002, 0o022] {
-        let fixture = managed_host_fixture();
-        let effects = HostEffectSentinels::new(fixture.path());
-        let root = private_root(fixture.path(), "gateway");
-        let mut cleanup = GatewayCleanup::new(&effects, fixture.path());
-        cleanup.track(&root);
-        let run =
-            |subcommand| run_gateway_with_umask(&root, subcommand, &effects, None, &[], umask);
+        let mut stand = GatewayFixture::bare();
+        let root = private_root(stand.path(), "gateway");
+        stand.gateway_cleanup.track(&root);
+        let run = |subcommand| {
+            run_gateway_with_umask(&root, subcommand, &stand.effects, None, &[], umask)
+        };
         parse_json_success(run("setup-tls"));
         let up = parse_json_success(run("up"));
         assert_eq!(parse_json_success(run("up"))["pid"], up["pid"]);
@@ -106,8 +104,7 @@ fn private_gateway_shutdown_handles_owned_term_int_and_inherited_ignore() {
     use nix::unistd::Pid;
 
     let foreign = Upstream::start("foreign-listener");
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
+    let stand = GatewayFixture::bare();
     for (index, (signal, ignore_term)) in [
         (Signal::SIGTERM, false),
         (Signal::SIGINT, false),
@@ -116,14 +113,14 @@ fn private_gateway_shutdown_handles_owned_term_int_and_inherited_ignore() {
     .into_iter()
     .enumerate()
     {
-        let root = private_root(fixture.path(), &format!("g{index}"));
-        let mut child = spawn_private_gateway_daemon(&root, &effects, ignore_term);
+        let root = private_root(stand.path(), &format!("g{index}"));
+        let mut child = spawn_private_gateway_daemon(&root, &stand.effects, ignore_term);
         let status = wait_for_gateway_status(&root, &mut child);
         assert_eq!(status.pid, child.id());
         kill(Pid::from_raw(child.id().try_into().unwrap()), signal).unwrap();
         assert!(child.wait().expect("reap private host").success());
         assert!(!root.join("control.sock").exists());
-        let status = parse_json_success(run_gateway(&root, "status", &effects, None, &[]));
+        let status = parse_json_success(run_gateway(&root, "status", &stand.effects, None, &[]));
         assert_eq!(status["running"], false);
         assert!(private_gateway_http_response(foreign.address)
             .unwrap()
@@ -136,10 +133,9 @@ fn private_gateway_shutdown_handles_owned_term_int_and_inherited_ignore() {
 fn pinned_reader_reads_a_store_this_build_wrote() {
     let pinned = std::env::var_os("EFFIGY_PINNED_READER_EFC1478")
         .expect("EFFIGY_PINNED_READER_EFC1478 must name the pinned build's binary for this proof");
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let root = private_root(fixture.path(), "pinned-reader");
-    parse_json_success(run_gateway(&root, "setup-tls", &effects, None, &[]));
+    let stand = GatewayFixture::bare();
+    let root = private_root(stand.path(), "pinned-reader");
+    parse_json_success(run_gateway(&root, "setup-tls", &stand.effects, None, &[]));
     let upstream = Upstream::start("pinned-reader");
     save_private_routes(&root, &[("pinned.test", upstream.address, true)]);
 
@@ -173,17 +169,15 @@ fn pinned_reader_reads_a_store_this_build_wrote() {
 
 #[test]
 fn private_gateway_keeps_a_route_whose_target_is_down() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let root = private_root(fixture.path(), "gateway");
+    let mut stand = GatewayFixture::bare();
+    let root = private_root(stand.path(), "gateway");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let target = listener.local_addr().unwrap();
     drop(listener);
     save_private_routes(&root, &[("localhost", target, false)]);
 
-    let mut cleanup = GatewayCleanup::new(&effects, fixture.path());
-    cleanup.track(&root);
-    let up = parse_json_success(run_gateway(&root, "up", &effects, None, &[]));
+    stand.gateway_cleanup.track(&root);
+    let up = parse_json_success(run_gateway(&root, "up", &stand.effects, None, &[]));
     let proxy = socket_field(&up, "proxy_addr");
     let failure = private_gateway_http_response(proxy).expect("gateway upstream failure");
     assert!(failure.contains("502 Bad Gateway"), "{failure}");
@@ -191,17 +185,16 @@ fn private_gateway_keeps_a_route_whose_target_is_down() {
     let _upstream = Upstream::from_listener(listener, "recovered-upstream");
     let response = private_gateway_http_response(proxy).expect("gateway response");
     assert!(response.contains("recovered-upstream"), "{response}");
-    parse_json_success(run_gateway(&root, "down", &effects, None, &[]));
+    parse_json_success(run_gateway(&root, "down", &stand.effects, None, &[]));
 }
 
 #[test]
 fn private_gateway_prunes_an_orphan_certificate_and_keeps_a_routed_one() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let root = private_root(fixture.path(), "gateway");
-    let mut cleanup = GatewayCleanup::new(&effects, fixture.path());
-    cleanup.track(&root);
-    let run = |subcommand| parse_json_success(run_gateway(&root, subcommand, &effects, None, &[]));
+    let mut stand = GatewayFixture::bare();
+    let root = private_root(stand.path(), "gateway");
+    stand.gateway_cleanup.track(&root);
+    let run =
+        |subcommand| parse_json_success(run_gateway(&root, subcommand, &stand.effects, None, &[]));
     let upstream = Upstream::start("retained-certificate");
     run("setup-tls");
     save_private_routes(
@@ -236,12 +229,11 @@ fn private_gateway_prunes_an_orphan_certificate_and_keeps_a_routed_one() {
 
 #[test]
 fn private_gateway_leaves_a_tls_route_desired_until_issuance_succeeds() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let root = private_root(fixture.path(), "gateway");
-    let mut cleanup = GatewayCleanup::new(&effects, fixture.path());
-    cleanup.track(&root);
-    let run = |subcommand| parse_json_success(run_gateway(&root, subcommand, &effects, None, &[]));
+    let mut stand = GatewayFixture::bare();
+    let root = private_root(stand.path(), "gateway");
+    stand.gateway_cleanup.track(&root);
+    let run =
+        |subcommand| parse_json_success(run_gateway(&root, subcommand, &stand.effects, None, &[]));
     let upstream = Upstream::start("issued-certificate");
     run("setup-tls");
     let up = run("up");
@@ -278,29 +270,25 @@ fn private_gateway_leaves_a_tls_route_desired_until_issuance_succeeds() {
 
 #[test]
 fn private_gateway_cli_serves_verified_https_and_isolates_concurrent_instances() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    write_sentinel(&foreign_ca.join("unchanged"));
-    let foreign_before = fingerprint(&foreign_ca);
+    let mut stand = GatewayFixture::bare();
+    write_sentinel(&stand.foreign_ca.join("unchanged"));
+    let foreign_before = fingerprint(&stand.foreign_ca);
 
-    let first = private_root(fixture.path(), "first");
-    let second = private_root(fixture.path(), "second");
+    let first = private_root(stand.path(), "first");
+    let second = private_root(stand.path(), "second");
     let first_upstream = Upstream::start("first-response");
     let second_upstream = Upstream::start("second-response");
-    let mut cleanup = GatewayCleanup::new(&effects, &foreign_ca);
     let run = |root, subcommand| {
         parse_json_success(run_gateway(
             root,
             subcommand,
-            &effects,
-            Some(&foreign_ca),
+            &stand.effects,
+            Some(&stand.foreign_ca),
             &[],
         ))
     };
     for (root, upstream) in [(&first, &first_upstream), (&second, &second_upstream)] {
-        cleanup.track(root);
+        stand.gateway_cleanup.track(root);
         assert_eq!(
             run(root, "setup-tls")["client_trust"],
             "explicit_fixture_ca"
@@ -329,7 +317,7 @@ fn private_gateway_cli_serves_verified_https_and_isolates_concurrent_instances()
     assert_eq!(run(&first, "status")["desired_route_count"], 1);
     let replacement = Upstream::start("reconciled-response");
     save_private_routes(&first, &[("localhost", replacement.address, true)]);
-    let mut host = spawn_private_gateway_daemon(&first, &effects, false);
+    let mut host = spawn_private_gateway_daemon(&first, &stand.effects, false);
     let status = wait_for_gateway_status(&first, &mut host);
     wait_for_https_body(status.endpoints.https, &first_ca, "reconciled-response");
     wait_for_https_body(second_https, &second_ca, "second-response");
@@ -338,9 +326,9 @@ fn private_gateway_cli_serves_verified_https_and_isolates_concurrent_instances()
     assert!(host.wait().expect("reap restarted private host").success());
     run(&second, "down");
 
-    assert_eq!(fingerprint(&foreign_ca), foreign_before);
+    assert_eq!(fingerprint(&stand.foreign_ca), foreign_before);
     assert!(
-        !effects.log.exists(),
+        !stand.effects.log.exists(),
         "private gateway attempted a host-side effect"
     );
 }

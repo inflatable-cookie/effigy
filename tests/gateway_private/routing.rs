@@ -47,25 +47,16 @@ fn create_listener_worktree_fixture(
 
 #[test]
 fn linked_base_domain_alias_with_dns_route() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path).next().unwrap();
-    let docker_log = fixture.path().join("docker.log");
-    let docker = docker_dir.join("docker");
+    let mut stand = GatewayFixture::with_gateway();
+    let docker = stand.bin_dir().join("docker");
     fs::copy("tests/fixtures/gateway-scope-docker.py", &docker).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let home = fixture.path().join("home");
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&home).unwrap();
-    fs::create_dir(&foreign_ca).unwrap();
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (gateway, _) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let (primary, linked) = create_listener_worktree_fixture(fixture.path(), &["linked"]);
+    let gateway = stand.gateway.clone();
+    let (primary, linked) = create_listener_worktree_fixture(stand.path(), &["linked"]);
     let linked = &linked[0];
     for checkout in [&primary, linked] {
         let catalog = checkout.join("infra/dev/catalog/z374-client");
@@ -108,14 +99,7 @@ tls = false
         fs::write(checkout.join("effigy.toml"), manifest).unwrap();
         crate::compose_migration::migrate_declared(checkout);
     }
-    let mut cleanup = ManagedContainerCleanup::new(
-        vec![primary.clone(), linked.clone()],
-        home,
-        gateway.clone(),
-        &foreign_ca,
-        &effects,
-        docker_log,
-    );
+    let mut cleanup = stand.container_cleanup(vec![primary.clone(), linked.clone()]);
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
     fs::write(
         cleanup.home.join("fake-db-port"),
@@ -302,16 +286,18 @@ tls = false
     assert_success(run_gateway(
         &gateway,
         "down",
-        &effects,
-        Some(&foreign_ca),
+        &stand.effects,
+        Some(&stand.foreign_ca),
         &[],
     ));
-    gateway_cleanup.untrack(&gateway);
+    stand.gateway_cleanup.untrack(&gateway);
     assert!(
         !gateway.join("control.sock").exists(),
         "gateway {gateway_pid} survived down"
     );
-    assert!(!effects.log.exists() || fs::read(&effects.log).unwrap_or_default().is_empty());
+    assert!(
+        !stand.effects.log.exists() || fs::read(&stand.effects.log).unwrap_or_default().is_empty()
+    );
     println!("fixture cleanup: listener pids={listener_pids:?}; gateway pid={gateway_pid}");
 }
 
@@ -321,27 +307,15 @@ tls = false
 #[test]
 fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
     const DECLARED_HOST: &str = "api.acme.test";
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_fake_docker(&docker_dir.join("docker"));
-
-    let home = fixture.path().join("home");
-    private_directory(&home);
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
+    let mut stand = GatewayFixture::with_gateway();
+    let private_gateway = stand.gateway.clone();
+    let https_address = stand.https_addr();
     let gateway_pid: u32 = private_gateway_daemon_pid(&private_gateway);
-    let ca_path = private_gateway.join("ca/rootCA.pem");
+    let ca_path = stand.ca_path();
     let routes_path = private_gateway.to_path_buf();
 
     let (primary, worktrees) = create_listener_worktree_fixture(
-        fixture.path(),
+        stand.path(),
         &[
             "worktree-one",
             "worktree-two",
@@ -357,7 +331,7 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
         (worktrees[1].clone(), "scoped-two", "two-body"),
     ];
     for (index, (checkout, profile, body)) in checkouts.iter().enumerate() {
-        let control_dir = fixture.path().join(format!("scoped-control-{index}"));
+        let control_dir = stand.path().join(format!("scoped-control-{index}"));
         fs::create_dir(&control_dir).expect("scoped listener control directory");
         write_listener_fixture_manifest(ListenerFixtureManifest {
             checkout,
@@ -377,7 +351,7 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
         });
     }
     let shared_checkout = &worktrees[2];
-    let shared_control = fixture.path().join("scoped-control-shared");
+    let shared_control = stand.path().join("scoped-control-shared");
     fs::create_dir(&shared_control).expect("shared control directory");
     write_listener_fixture_manifest(ListenerFixtureManifest {
         checkout: shared_checkout,
@@ -403,7 +377,7 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
     .expect("write shared-identity manifest");
 
     for (index, name) in [(3, "restart"), (4, "stack")] {
-        let control = fixture.path().join(format!("scoped-control-{name}"));
+        let control = stand.path().join(format!("scoped-control-{name}"));
         fs::create_dir(&control).unwrap();
         write_listener_fixture_manifest(ListenerFixtureManifest {
             checkout: &worktrees[index],
@@ -426,17 +400,12 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
         }
     }
 
-    let mut container_cleanup = ManagedContainerCleanup::new(
+    let mut container_cleanup = stand.container_cleanup(
         checkouts
             .iter()
             .map(|(checkout, ..)| checkout.clone())
             .chain(worktrees[2..].iter().cloned())
             .collect(),
-        home,
-        private_gateway.clone(),
-        &foreign_ca,
-        &effects,
-        docker_log,
     );
     // The primary must already own the declared route before the fresh linked
     // checkout first resolves its policy. No preparatory scope command runs.
@@ -578,7 +547,7 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
             body,
             Instant::now() + Duration::from_secs(5),
         );
-        let requests = fs::read_to_string(fixture.path().join(format!(
+        let requests = fs::read_to_string(stand.path().join(format!(
             "scoped-control-{index}/readiness-refused.requests.log"
         )))
         .unwrap_or_default();
@@ -759,7 +728,7 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
     // endpoint stays and the primary and sibling worktree keep their
     // generations.
     let (restart_checkout, restart_profile, restart_body) = &checkouts[1];
-    let restart_control = fixture.path().join("scoped-control-1");
+    let restart_control = stand.path().join("scoped-control-1");
     let old_state = read_json_file(&state_path(restart_checkout, restart_profile));
     fs::write(restart_control.join("restart"), "restart\n").expect("request real child restart");
     wait_for_path_exists(
@@ -856,7 +825,7 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
         );
     }
     assert!(
-        !effects.log.exists() || fs::read(&effects.log).unwrap_or_default().is_empty(),
+        !stand.effects.log.exists() || fs::read(&stand.effects.log).unwrap_or_default().is_empty(),
         "scoped listener proof invoked a host-global effect"
     );
     for index in [0, 2] {
@@ -891,35 +860,27 @@ fn managed_host_listeners_scoped_host_routes_follow_checkout_identity() {
     assert_success(run_gateway(
         &private_gateway,
         "down",
-        &effects,
-        Some(&foreign_ca),
+        &stand.effects,
+        Some(&stand.foreign_ca),
         &[],
     ));
-    gateway_cleanup.untrack(&private_gateway);
+    stand.gateway_cleanup.untrack(&private_gateway);
     assert!(!private_gateway.join("control.sock").exists());
-    println!("scoped listener proof: declared={DECLARED_HOST}, effective={effective:?}, shared_refused=true, private_host_effects=none; listener pids={pids:?} stopped, gateway pid={gateway_pid} down, routes removed");
+    println!(
+        "scoped listener proof: declared={DECLARED_HOST}, effective={effective:?}, shared_refused=true, private_host_effects=none; listener pids={pids:?} stopped, gateway pid={gateway_pid} down, routes removed"
+    );
 }
 
 #[test]
 fn fresh_linked_hybrid_dev_prepares_scope_before_policy() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path).next().unwrap();
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_fake_docker(&docker_dir.join("docker"));
-    let home = fixture.path().join("home");
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&home);
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, _) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
+    let mut stand = GatewayFixture::with_gateway();
+    let private_gateway = stand.gateway.clone();
     let gateway_pid: u32 = private_gateway_daemon_pid(&private_gateway);
-    let (primary, worktrees) = create_listener_worktree_fixture(fixture.path(), &["dev-linked"]);
+    let (primary, worktrees) = create_listener_worktree_fixture(stand.path(), &["dev-linked"]);
     let linked = &worktrees[0];
     let binary = std::env::current_exe().unwrap();
     for (checkout, profile) in [(&primary, "primary"), (linked, "dev-linked")] {
-        let control = fixture.path().join(format!("control-{profile}"));
+        let control = stand.path().join(format!("control-{profile}"));
         fs::create_dir(&control).unwrap();
         write_listener_fixture_manifest(ListenerFixtureManifest {
             checkout,
@@ -940,14 +901,7 @@ fn fresh_linked_hybrid_dev_prepares_scope_before_policy() {
         "\n[tasks.dev]\nmode = \"tui\"\nworkspace = \"app\"\nrun = \"sleep 60\"\n\n[systems]\ndefault = \"dev\"\n\n[systems.dev]\ndefault_workspace = \"app\"\n\n[systems.dev.workspaces.app]\ncontainer = \"web\"\nworking_dir = \"/workspace\"\nuser = \"dev\"\nhome = \"/home/dev\"\n",
     );
     fs::write(&manifest, source).unwrap();
-    let mut cleanup = ManagedContainerCleanup::new(
-        vec![primary.clone(), linked.clone()],
-        home,
-        private_gateway.clone(),
-        &foreign_ca,
-        &effects,
-        docker_log,
-    );
+    let mut cleanup = stand.container_cleanup(vec![primary.clone(), linked.clone()]);
     assert!(
         effigy_core::worktree_scope::load_scoped(linked)
             .unwrap()
@@ -965,14 +919,14 @@ fn fresh_linked_hybrid_dev_prepares_scope_before_policy() {
             .is_none(),
         "primary startup must not allocate the linked scope"
     );
-    let output_path = fixture.path().join("dev.log");
+    let output_path = stand.path().join("dev.log");
     let mut dev = fresh_container_command(linked, &cleanup)
         .env("FAKE_WORKSPACE_PERMISSION_PROOF", "1")
         .env("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", "1")
         .args(["dev", "--headless"])
         .stdout(Stdio::from(fs::File::create(&output_path).unwrap()))
         .stderr(Stdio::from(
-            fs::File::create(fixture.path().join("dev.err")).unwrap(),
+            fs::File::create(stand.path().join("dev.err")).unwrap(),
         ))
         .spawn_owned()
         .unwrap();
@@ -986,7 +940,7 @@ fn fresh_linked_hybrid_dev_prepares_scope_before_policy() {
         assert!(
             dev.try_wait().unwrap().is_none(),
             "dev exited: {output}; stderr={}",
-            fs::read_to_string(fixture.path().join("dev.err")).unwrap_or_default()
+            fs::read_to_string(stand.path().join("dev.err")).unwrap_or_default()
         );
         assert!(Instant::now() < deadline, "dev did not start: {output}");
         thread::sleep(Duration::from_millis(50));
@@ -1030,11 +984,13 @@ fn fresh_linked_hybrid_dev_prepares_scope_before_policy() {
     assert_success(run_gateway(
         &private_gateway,
         "down",
-        &effects,
-        Some(&foreign_ca),
+        &stand.effects,
+        Some(&stand.foreign_ca),
         &[],
     ));
-    gateway_cleanup.untrack(&private_gateway);
+    stand.gateway_cleanup.untrack(&private_gateway);
     assert!(!private_gateway.join("control.sock").exists());
-    println!("hybrid fixture cleanup: dev pid={dev_pid}, listener pid={listener_pid}, gateway pid={gateway_pid}; session and listener stopped, gateway down, primary and linked routes removed");
+    println!(
+        "hybrid fixture cleanup: dev pid={dev_pid}, listener pid={listener_pid}, gateway pid={gateway_pid}; session and listener stopped, gateway down, primary and linked routes removed"
+    );
 }

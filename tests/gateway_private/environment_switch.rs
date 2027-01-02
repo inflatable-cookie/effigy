@@ -18,39 +18,18 @@ use super::*;
 /// ephemeral clone whose first detached `up` is the listener environment (#196).
 #[test]
 fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_switch_fake_docker(&docker_dir.join("docker"));
+    let stand = GatewayFixture::with_gateway();
+    let guest_adapter = write_switch_fake_guest(stand.path());
+    let local_host = seed_local_effigy_host(stand.path());
+    let routes_path = stand.gateway.clone();
 
-    let home = fixture.path().join("home");
-    private_directory(&home);
-    let guest_adapter = write_switch_fake_guest(fixture.path());
-    let local_host = seed_local_effigy_host(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, _https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let routes_path = private_gateway.to_path_buf();
-
-    let control = fixture.path().join("switch-control");
+    let control = stand.path().join("switch-control");
     fs::create_dir(&control).expect("listener control directory");
     let child_binary = std::env::current_exe().expect("integration test binary");
-    let listener_env = format!(
-        "FIXTURE_BINARY = {}\nFIXTURE_BODY = \"hybrid-body\"\nFIXTURE_READINESS_DELAY_MS = \"0\"\nFIXTURE_PREVIOUS_PORT_FILE = {}\nFIXTURE_RESTART_FILE = {}\nFIXTURE_PAUSED_FILE = {}\nFIXTURE_CONTINUE_FILE = {}\nFIXTURE_READINESS_REFUSED_FILE = {}\n",
-        toml_quote(&child_binary.display().to_string()),
-        toml_quote(&control.join("previous-port").display().to_string()),
-        toml_quote(&control.join("restart").display().to_string()),
-        toml_quote(&control.join("listener-paused").display().to_string()),
-        toml_quote(&control.join("continue-exit").display().to_string()),
-        toml_quote(&control.join("readiness-refused").display().to_string()),
-    );
+    let listener_env =
+        listener_fixture_env_toml(&child_binary, "hybrid-body", &control, false, Some(0));
 
-    let unscoped = fixture.path().join("checkout-unscoped");
+    let unscoped = stand.path().join("checkout-unscoped");
     init_fixture_checkout(
         &unscoped,
         "stack",
@@ -82,7 +61,7 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
     let unscoped_token = effigy_core::worktree_scope::load_or_create(&unscoped)
         .expect("checkout scope")
         .map(|token| token.trim().to_owned());
-    let unscoped_state = fixture.path().join("switch-docker-state-unscoped");
+    let unscoped_state = stand.path().join("switch-docker-state-unscoped");
     fs::create_dir(&unscoped_state).expect("switch docker state directory");
     for project in [&stack_project, &hybrid_project] {
         let container = format!("{project}-app-1");
@@ -124,10 +103,10 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
 
     let bundle_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("crates/effigy-manifest/tests/fixtures/workspace-app-bundle");
-    copy_dir_all(&bundle_src, &fixture.path().join("bundles/workspace-app"));
-    seed_bundle_pinned_sources(fixture.path());
+    copy_dir_all(&bundle_src, &stand.path().join("bundles/workspace-app"));
+    seed_bundle_pinned_sources(stand.path());
 
-    let scoped = fixture.path().join("checkout-scoped");
+    let scoped = stand.path().join("checkout-scoped");
     init_fixture_checkout(
         &scoped,
         "stack",
@@ -175,7 +154,7 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
         .expect("an ephemeral clone is runtime-scoped")
         .trim()
         .to_owned();
-    let scoped_state = fixture.path().join("switch-docker-state-scoped");
+    let scoped_state = stand.path().join("switch-docker-state-scoped");
     fs::create_dir(&scoped_state).expect("scoped docker state directory");
     seed_bundle_docker_state(
         &scoped_state,
@@ -185,14 +164,7 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
         &scoped_hybrid_project,
     );
 
-    let cleanup = ManagedContainerCleanup::new(
-        vec![unscoped.clone(), scoped.clone()],
-        home,
-        private_gateway,
-        &foreign_ca,
-        &effects,
-        docker_log.clone(),
-    );
+    let cleanup = stand.container_cleanup(vec![unscoped.clone(), scoped.clone()]);
 
     let build_container =
         |checkout: &std::path::Path, state: &std::path::Path, use_local_host: bool, env: &str| {
@@ -201,28 +173,14 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
             } else {
                 Command::new(EFFIGY)
             };
+            apply_fixture_env(&mut command, checkout, &cleanup);
             command
                 .env("FAKE_OWNED_STATE", state)
-                .args(["container", env])
-                .current_dir(checkout)
-                .env("HOME", &cleanup.home)
-                .env("EFFIGY_TEST_CONTAINERS_HOME", cleanup.home.join(".effigy"))
-                .env("PATH", &cleanup.effects_path)
-                .env("EFFIGY_COMPOSE_BACKEND", "docker")
-                .env(
-                    "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
-                    &cleanup.private_gateway,
-                )
-                .env("EFFIGY_GATEWAY_MKCERT_BIN", &cleanup.mkcert)
-                .env("EFFECT_LOG", &cleanup.effect_log)
-                .env("MKCERT_CALLS", &cleanup.mkcert_calls)
-                .env("CAROOT", &cleanup.foreign_ca)
-                .env("FOREIGN_CAROOT", &cleanup.foreign_ca)
-                .env("FAKE_DOCKER_LOG", &cleanup.docker_log);
+                .args(["container", env]);
             if use_local_host {
                 command
                     .env("FAKE_GUEST_ADAPTER", &guest_adapter)
-                    .env("FAKE_GUEST_ROOT", fixture.path().join("guest"))
+                    .env("FAKE_GUEST_ROOT", stand.path().join("guest"))
                     .env("FAKE_GUEST_BOOT_ID", "fake-handover-boot")
                     .env("FAKE_GUEST_CONTAINER_ID", "a".repeat(64))
                     .env_remove("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF")
@@ -288,7 +246,7 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
     assert!(active(&unscoped_state, &stack_project));
     assert_eq!(route_source("switch.test"), Some(RouteSource::Container));
 
-    let foreign = fixture.path().join("foreign-checkout");
+    let foreign = stand.path().join("foreign-checkout");
     fs::create_dir_all(&foreign).expect("foreign checkout dir");
     let manifest = fs::read_to_string(unscoped.join("effigy.toml")).unwrap();
     fs::write(
@@ -384,7 +342,7 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
         Some(RouteSource::Task)
     );
 
-    let log = fs::read_to_string(&docker_log).expect("docker fixture log");
+    let log = fs::read_to_string(&stand.docker_log).expect("docker fixture log");
     assert!(
         !log.contains(" down -v") && !log.contains("down --volumes"),
         "the handover never removes volumes: {log}"
@@ -414,21 +372,16 @@ fn container_hybrid_environment_switch_hands_the_whole_environment_over() {
 /// loads stand in for the probes; the teardown keeps volumes.
 #[test]
 fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clone() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_switch_fake_docker(&docker_dir.join("docker"));
+    let stand = GatewayFixture::with_gateway();
+    let docker_dir = stand.bin_dir();
 
     // A short private HOME: the run's control socket path must fit the
     // platform's Unix socket limit.
     let short_home =
         effigy_test_support::Fixture::short_home("e235g.").expect("short private home");
     let home = short_home.path().to_path_buf();
-    let guest_adapter = write_switch_fake_guest(fixture.path());
-    let local_host = seed_local_effigy_host(fixture.path());
+    let guest_adapter = write_switch_fake_guest(stand.path());
+    let local_host = seed_local_effigy_host(stand.path());
     // Managed process commands run through `sh -lc`, whose login profile
     // reorders PATH behind the developer's real docker; the fixture home's
     // profile pins the sentinel docker first for every spawned shell.
@@ -437,22 +390,17 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
         format!("PATH='{}':$PATH\nexport PATH\n", docker_dir.display()),
     )
     .expect("write fixture login profile");
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, _https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let routes_path = private_gateway.to_path_buf();
+    let routes_path = stand.gateway.clone();
 
     let bundle_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("crates/effigy-manifest/tests/fixtures/workspace-app-bundle");
-    copy_dir_all(&bundle_src, &fixture.path().join("bundles/workspace-app"));
+    copy_dir_all(&bundle_src, &stand.path().join("bundles/workspace-app"));
     // The bundle declares pinned sibling sources. Seed their working copies,
     // as a consumer of that bundle has them, so this private fixture never
     // needs the network or credentials to reach them.
-    seed_bundle_pinned_sources(fixture.path());
+    seed_bundle_pinned_sources(stand.path());
 
-    let checkout = fixture.path().join("checkout");
+    let checkout = stand.path().join("checkout");
     init_fixture_checkout(
         &checkout,
         "stack",
@@ -489,7 +437,7 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
         .expect("checkout scope")
         .expect("an ephemeral clone is runtime-scoped");
     let scope_token = scope_token.trim().to_owned();
-    let state = fixture.path().join("managed-docker-state");
+    let state = stand.path().join("managed-docker-state");
     fs::create_dir(&state).expect("managed docker state directory");
     seed_bundle_docker_state(
         &state,
@@ -499,20 +447,13 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
         &hybrid_project,
     );
 
-    let cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
-        home,
-        private_gateway,
-        &foreign_ca,
-        &effects,
-        docker_log.clone(),
-    );
+    let cleanup = stand.container_cleanup_with_home(vec![checkout.clone()], home);
 
     // Deterministic DNS rendering across the test process and the CLI
     // children: an empty COLIMA_HOME makes every policy resolution use the
     // fallback resolver list, so the admitted DNS override never depends on
     // the developer's Colima configuration.
-    let colima_home = fixture.path().join("empty-colima-home");
+    let colima_home = stand.path().join("empty-colima-home");
     fs::create_dir(&colima_home).expect("empty colima home");
     let containers_home = cleanup.home.join(".effigy");
     let _env = env_test_support::EnvGuard::set_many(&[
@@ -525,30 +466,16 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
     ]);
 
     let managed_env = |command: &mut Command| {
+        apply_fixture_env(command, &checkout, &cleanup);
         command
             .env("FAKE_OWNED_STATE", &state)
             .env("FAKE_GUEST_ADAPTER", &guest_adapter)
-            .env("FAKE_GUEST_ROOT", fixture.path().join("guest"))
+            .env("FAKE_GUEST_ROOT", stand.path().join("guest"))
             .env("FAKE_GUEST_BOOT_ID", "fake-handover-boot")
             .env("FAKE_GUEST_CONTAINER_ID", "a".repeat(64))
             .env_remove("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF")
             .env("EFFIGY_WORKSPACE_EFFIGY_ARTIFACT_SOURCE", "local")
-            .current_dir(&checkout)
-            .env("HOME", &cleanup.home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", cleanup.home.join(".effigy"))
-            .env("PATH", &cleanup.effects_path)
             .env("COLIMA_HOME", &colima_home)
-            .env("EFFIGY_COMPOSE_BACKEND", "docker")
-            .env(
-                "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
-                &cleanup.private_gateway,
-            )
-            .env("EFFIGY_GATEWAY_MKCERT_BIN", &cleanup.mkcert)
-            .env("EFFECT_LOG", &cleanup.effect_log)
-            .env("MKCERT_CALLS", &cleanup.mkcert_calls)
-            .env("CAROOT", &cleanup.foreign_ca)
-            .env("FOREIGN_CAROOT", &cleanup.foreign_ca)
-            .env("FAKE_DOCKER_LOG", &cleanup.docker_log)
             // The managed run's process and lifecycle children re-exec through
             // this variable, and an outer `effigy test` sets it to the QA binary.
             .env("EFFIGY_EXECUTABLE", &local_host.binary);
@@ -572,7 +499,7 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
         })
     };
 
-    let managed_out = fs::File::create(fixture.path().join("managed-supervisor.out"))
+    let managed_out = fs::File::create(stand.path().join("managed-supervisor.out"))
         .expect("managed supervisor output file");
     let managed_err = managed_out
         .try_clone()
@@ -595,7 +522,7 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
     let managed = &mut managed_guard.0;
 
     let supervisor_output =
-        || fs::read_to_string(fixture.path().join("managed-supervisor.out")).unwrap_or_default();
+        || fs::read_to_string(stand.path().join("managed-supervisor.out")).unwrap_or_default();
     // Environment publication alone precedes guest preparation. Wait for
     // the owning managed run to finish startup before attempting takeover.
     let managed_status = || {
@@ -670,9 +597,9 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
         "the private guest artifact is the one published"
     );
     assert!(
-        !effects.log.exists() || fs::read(&effects.log).expect("effect log").is_empty(),
+        !stand.effects.log.exists() || fs::read(&stand.effects.log).expect("effect log").is_empty(),
         "the managed run touched a host effect: {}",
-        fs::read_to_string(&effects.log).unwrap_or_default()
+        fs::read_to_string(&stand.effects.log).unwrap_or_default()
     );
     assert!(
         state.join(format!("active-{stack_project}")).exists(),
@@ -741,7 +668,7 @@ fn container_headless_managed_lifecycle_publishes_routes_in_scoped_data_from_clo
     managed_env(&mut stop);
     let _ = stop.output_owned();
 
-    let log = fs::read_to_string(&docker_log).expect("docker fixture log");
+    let log = fs::read_to_string(&stand.docker_log).expect("docker fixture log");
     assert!(
         !log.contains(" down -v") && !log.contains("down --volumes"),
         "the handover never removes volumes: {log}"

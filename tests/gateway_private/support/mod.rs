@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
@@ -23,6 +24,135 @@ pub(crate) const EFFIGY: &str = env!("CARGO_BIN_EXE_effigy");
 // Container-facing CLI fixtures need an external shared parent on macOS.
 pub(crate) fn managed_host_fixture() -> effigy_test_support::Fixture {
     effigy_test_support::Fixture::short_home("gw-").expect("owned external managed host fixture")
+}
+
+/// One shared stand for private-gateway tests: owns the fixture root,
+/// host-effect sentinels, fake Docker, private home, foreign CA, and gateway
+/// cleanup in explicit teardown order (effigy#617).
+///
+/// Field declaration order IS drop order:
+/// 1. `gateway_cleanup` stops every tracked private gateway while the
+///    sentinels, foreign CA, and fixture directory still exist.
+/// 2. `fixture` removes the temporary directory only after every tracked
+///    gateway (and any `ManagedContainerCleanup` declared after this stand)
+///    has stopped.
+pub(crate) struct GatewayFixture {
+    pub(crate) gateway_cleanup: GatewayCleanup,
+    pub(crate) effects: HostEffectSentinels,
+    pub(crate) home: PathBuf,
+    pub(crate) foreign_ca: PathBuf,
+    pub(crate) docker_log: PathBuf,
+    pub(crate) gateway: PathBuf,
+    pub(crate) https_addr: Option<SocketAddr>,
+    pub(crate) proxy_addr: Option<SocketAddr>,
+    pub(crate) fixture: effigy_test_support::Fixture,
+}
+
+impl GatewayFixture {
+    /// Bare stand with host-effect sentinels, foreign CA, and gateway cleanup
+    /// (no fake Docker or running gateway yet).
+    pub(crate) fn bare() -> Self {
+        let fixture = managed_host_fixture();
+        let effects = HostEffectSentinels::new(fixture.path());
+        let home = fixture.path().join("home");
+        private_directory(&home);
+        let foreign_ca = fixture.path().join("foreign-ca");
+        private_directory(&foreign_ca);
+        let gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+        let docker_log = fixture.path().join("docker-fixture.log");
+        Self {
+            gateway_cleanup,
+            effects,
+            home,
+            foreign_ca,
+            docker_log,
+            gateway: PathBuf::new(),
+            https_addr: None,
+            proxy_addr: None,
+            fixture,
+        }
+    }
+
+    /// Stand with the unified fake Docker installed and a running private
+    /// managed-listener gateway.
+    pub(crate) fn with_gateway() -> Self {
+        let mut stand = Self::bare();
+        write_fake_docker(&stand.bin_dir().join("docker"));
+        let (gateway, https_addr, proxy_addr) = start_managed_listener_gateway_addresses(
+            stand.fixture.path(),
+            &stand.effects,
+            &stand.foreign_ca,
+            &mut stand.gateway_cleanup,
+        );
+        stand.gateway = gateway;
+        stand.https_addr = Some(https_addr);
+        stand.proxy_addr = Some(proxy_addr);
+        stand
+    }
+
+    /// Stand with the unified fake Docker installed and a running
+    /// plain-environment private gateway (reporting control CLI PIDs).
+    pub(crate) fn with_plain_gateway(scope: &str) -> Self {
+        let mut stand = Self::bare();
+        write_fake_docker(&stand.bin_dir().join("docker"));
+        stand.gateway = start_plain_environment_gateway(
+            stand.fixture.path(),
+            &stand.effects,
+            &stand.foreign_ca,
+            &mut stand.gateway_cleanup,
+            scope,
+        );
+        stand
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.fixture.path()
+    }
+
+    pub(crate) fn bin_dir(&self) -> PathBuf {
+        self.effects.bin_dir()
+    }
+
+    pub(crate) fn ca_path(&self) -> PathBuf {
+        self.gateway.join("ca/rootCA.pem")
+    }
+
+    pub(crate) fn https_addr(&self) -> SocketAddr {
+        self.https_addr.expect("private gateway was started")
+    }
+
+    pub(crate) fn proxy_addr(&self) -> SocketAddr {
+        self.proxy_addr.expect("private gateway was started")
+    }
+
+    pub(crate) fn container_cleanup(&self, checkouts: Vec<PathBuf>) -> ManagedContainerCleanup {
+        self.container_cleanup_with_home(checkouts, self.home.clone())
+    }
+
+    pub(crate) fn container_cleanup_with_home(
+        &self,
+        checkouts: Vec<PathBuf>,
+        home: PathBuf,
+    ) -> ManagedContainerCleanup {
+        ManagedContainerCleanup::new(
+            checkouts,
+            home,
+            self.gateway.clone(),
+            &self.foreign_ca,
+            &self.effects,
+            self.docker_log.clone(),
+        )
+    }
+
+    pub(crate) fn stop_gateway(&mut self, scope: &str) {
+        stop_private_gateway(
+            &mut self.gateway_cleanup,
+            &self.effects,
+            &self.foreign_ca,
+            &self.gateway,
+            scope,
+        );
+    }
 }
 
 pub(crate) fn print_listener_owners() {
@@ -292,18 +422,14 @@ pub(crate) fn fixture_task_command_for_env(
     command
 }
 
-/// One private fixture environment: a home, backend, effect sentinels and
-/// gateway root, with the caller's own arguments.
-pub(crate) fn fixture_environment_command(
+/// Apply the shared private fixture environment (home, backend, effect
+/// sentinels, gateway root, and fake Docker log) to any Effigy command.
+pub(crate) fn apply_fixture_env(
+    command: &mut Command,
     checkout: &Path,
     cleanup: &ManagedContainerCleanup,
-) -> Command {
-    let mut command = Command::new(EFFIGY);
+) {
     command
-        .env_clear()
-        .env("TMPDIR", std::env::temp_dir())
-        .env("TMP", std::env::temp_dir())
-        .env("TEMP", std::env::temp_dir())
         .current_dir(checkout)
         .env("HOME", &cleanup.home)
         .env("EFFIGY_TEST_CONTAINERS_HOME", cleanup.home.join(".effigy"))
@@ -319,6 +445,21 @@ pub(crate) fn fixture_environment_command(
         .env("CAROOT", &cleanup.foreign_ca)
         .env("FOREIGN_CAROOT", &cleanup.foreign_ca)
         .env("FAKE_DOCKER_LOG", &cleanup.docker_log);
+}
+
+/// One private fixture environment: a home, backend, effect sentinels and
+/// gateway root, with the caller's own arguments.
+pub(crate) fn fixture_environment_command(
+    checkout: &Path,
+    cleanup: &ManagedContainerCleanup,
+) -> Command {
+    let mut command = Command::new(EFFIGY);
+    command
+        .env_clear()
+        .env("TMPDIR", std::env::temp_dir())
+        .env("TMP", std::env::temp_dir())
+        .env("TEMP", std::env::temp_dir());
+    apply_fixture_env(&mut command, checkout, cleanup);
     command
 }
 

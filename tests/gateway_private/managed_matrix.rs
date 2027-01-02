@@ -193,7 +193,9 @@ impl<'a> Case<'a> {
             "services:\n  app:\n    image: alpine\n  db:\n    image: alpine\n",
         )
         .expect("compose");
-        let mut manifest = String::from("[tasks.serve]\nmode = \"tui\"\nworkspace = \"app\"\ncontainer_lifecycle = true\nconcurrent = [\n  { role = \"lifecycle\", start = 1 },\n");
+        let mut manifest = String::from(
+            "[tasks.serve]\nmode = \"tui\"\nworkspace = \"app\"\ncontainer_lifecycle = true\nconcurrent = [\n  { role = \"lifecycle\", start = 1 },\n",
+        );
         for child in ["api", "jobs"] {
             let run = format!(
                 "env EFFIGY_INTERNAL_CONTAINER_HANDOFF=1 '{}' hold-{child}",
@@ -206,7 +208,10 @@ impl<'a> Case<'a> {
         }
         manifest.push_str("]\n");
         for child in ["api", "jobs"] {
-            let run = format!("printf '%s\\n' \"$$\" > '{root}/work-{child}.pid.tmp' && mv '{root}/work-{child}.pid.tmp' '{root}/work-{child}.pid'; if [ -f '{root}/fail-{child}' ]; then exit 7; fi; exec sleep 3600", root = root.display());
+            let run = format!(
+                "printf '%s\\n' \"$$\" > '{root}/work-{child}.pid.tmp' && mv '{root}/work-{child}.pid.tmp' '{root}/work-{child}.pid'; if [ -f '{root}/fail-{child}' ]; then exit 7; fi; exec sleep 3600",
+                root = root.display()
+            );
             manifest.push_str(&format!(
                 "[tasks.hold-{child}]\nrun_in = \"host\"\nrun = {}\n",
                 toml_quote(&run)
@@ -758,25 +763,15 @@ fn supervisor_pid(status: &Value) -> i32 {
 }
 
 fn matrix(front: Front, stop: Stop) {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let bin = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("fake directory");
-    write_switch_fake_docker(&bin.join("docker"));
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("foreign CA");
-    let mut cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (gateway, _) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut cleanup);
+    let stand = GatewayFixture::with_gateway();
     // One representative cell per front end and stop (Q-013 ruling 2):
     // partial prior, one failed child. The kernel model test carries the full
     // prior × children cross product.
     let case = Case::new(
-        &fixture.path().join("case-representative"),
-        &gateway,
-        &effects,
-        &foreign_ca,
+        &stand.path().join("case-representative"),
+        &stand.gateway,
+        &stand.effects,
+        &stand.foreign_ca,
     );
     case.prepare_partial();
     let children = 1;
@@ -895,22 +890,12 @@ enum Death {
 /// Every owning-client death stops and settles the run: one down, no owned
 /// process left, cleanup complete, and the next run starts immediately.
 fn client_death(front: Front, death: Death) {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let bin = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("fake directory");
-    write_switch_fake_docker(&bin.join("docker"));
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("foreign CA");
-    let mut cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (gateway, _) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut cleanup);
+    let stand = GatewayFixture::with_gateway();
     let case = Case::new(
-        &fixture.path().join("death"),
-        &gateway,
-        &effects,
-        &foreign_ca,
+        &stand.path().join("death"),
+        &stand.gateway,
+        &stand.effects,
+        &stand.foreign_ca,
     );
     eprintln!("client death front={front:?} death={death:?}");
     let down_before = case.down_count();
@@ -1021,22 +1006,12 @@ death_case!(
 /// following run settles it first (K5) and stops cleanly.
 #[test]
 fn managed_matrix_failed_down_keeps_residue_until_the_next_run_settles_it() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let bin = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("fake directory");
-    write_switch_fake_docker(&bin.join("docker"));
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("CA");
-    let mut cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (gateway, _) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut cleanup);
+    let stand = GatewayFixture::with_gateway();
     let case = Case::new(
-        &fixture.path().join("failed-down"),
-        &gateway,
-        &effects,
-        &foreign_ca,
+        &stand.path().join("failed-down"),
+        &stand.gateway,
+        &stand.effects,
+        &stand.foreign_ca,
     );
     let mut owner = case.spawn(Front::Text, "failed-owner");
     let old_pids = case.ready(&mut owner, 0);
@@ -1084,22 +1059,12 @@ fn managed_matrix_failed_down_keeps_residue_until_the_next_run_settles_it() {
 /// only after the environment is down.
 #[test]
 fn managed_matrix_slow_down_is_awaited_by_the_stop() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let bin = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("fake directory");
-    write_switch_fake_docker(&bin.join("docker"));
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("CA");
-    let mut cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (gateway, _) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut cleanup);
+    let stand = GatewayFixture::with_gateway();
     let case = Case::new(
-        &fixture.path().join("slow"),
-        &gateway,
-        &effects,
-        &foreign_ca,
+        &stand.path().join("slow"),
+        &stand.gateway,
+        &stand.effects,
+        &stand.foreign_ca,
     );
     let mut owner = case.spawn(Front::Text, "slow-owner");
     let pids = case.ready(&mut owner, 0);
@@ -1123,22 +1088,12 @@ fn managed_matrix_slow_down_is_awaited_by_the_stop() {
 /// Holder protection (R4): an explicit `container down` does not bring an
 /// environment down under its live bound run.
 fn authority_matrix() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let bin = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("fake directory");
-    write_switch_fake_docker(&bin.join("docker"));
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("CA");
-    let mut cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (gateway, _) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut cleanup);
+    let stand = GatewayFixture::with_gateway();
     let case = Case::new(
-        &fixture.path().join("authority"),
-        &gateway,
-        &effects,
-        &foreign_ca,
+        &stand.path().join("authority"),
+        &stand.gateway,
+        &stand.effects,
+        &stand.foreign_ca,
     );
     let mut owner = case.spawn(Front::Text, "live-owner");
     let pids = case.ready(&mut owner, 0);
