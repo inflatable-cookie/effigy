@@ -24,8 +24,6 @@ mod output_assertions;
 mod parsing_resolution;
 #[path = "prelude/run_array.rs"]
 mod run_array;
-#[path = "prelude/run_array_execution.rs"]
-mod run_array_execution;
 #[path = "prelude/support.rs"]
 mod support;
 #[path = "prelude/tasks_listing.rs"]
@@ -60,7 +58,6 @@ pub(in crate::runner::tests) use managed::*;
 pub(in crate::runner::tests) use output_assertions::*;
 pub(in crate::runner::tests) use parsing_resolution::*;
 pub(in crate::runner::tests) use run_array::*;
-pub(in crate::runner::tests) use run_array_execution::*;
 pub(in crate::runner::tests) use runtime::*;
 pub(in crate::runner::tests) use tasks_listing::*;
 

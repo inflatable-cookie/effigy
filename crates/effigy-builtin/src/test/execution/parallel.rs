@@ -1,10 +1,9 @@
-//! The parallel runner: a bounded worker pool, the caller's per-suite custody,
-//! and the child evidence a test-only caller can collect.
+//! The parallel runner: a bounded worker pool and the caller's per-suite
+//! custody.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effigy_core::shell::with_local_node_bin_path;
@@ -13,13 +12,10 @@ use super::command::{
     begin_sweep, finish_sweep, is_remote_placement_eligible, remote_suite_env,
     render_remote_suite_command, render_suite_execution_command, runs_on_host, suite_host_env,
 };
-use crate::ports::{BuiltinTestChildEvidence, HostSuiteRun};
+use crate::ports::HostSuiteRun;
 use crate::test::planning::BuiltinTestRunnable;
 use crate::test::{BuiltinError, BuiltinTestExecResult, BuiltinTestOutcome};
 use crate::{BuiltinRuntimePorts, HostSuiteCustody};
-
-static NEXT_TEST_INVOCATION_GENERATION: AtomicU64 = AtomicU64::new(1);
-static NEXT_TEST_CHILD_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// One suite's terminal status before the run that owns it says whether the
 /// run's stop ended it. Workers record only what they observed.
@@ -59,12 +55,6 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
     if runnable.is_empty() {
         return Ok(Vec::new());
     }
-    let capture_child_evidence = ports.builtin_test_child_evidence_enabled();
-    let invocation_generation = if capture_child_evidence {
-        NEXT_TEST_INVOCATION_GENERATION.fetch_add(1, Ordering::Relaxed)
-    } else {
-        0
-    };
     // The suites run on worker threads, which cannot see the caller's thread
     // scope: read the run's host environment here and carry it across.
     let mut host_env = suite_host_env(ports);
@@ -86,15 +76,10 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
             };
             // A suite the caller's run owns runs under that run's custody: one
             // child run per suite, moved to the worker that runs it, so the run
-            // settles the suite's whole process group. Child evidence is the
-            // built-in's own diagnostic spawn, so it keeps the plain path.
-            // Remote suites still have a host control client. Its process
-            // group and inherited runtime capability belong to this run too.
-            let custody = if !capture_child_evidence {
-                ports.host_suite_custody(&job.name)?
-            } else {
-                None
-            };
+            // settles the suite's whole process group. Remote suites still
+            // have a host control client. Its process group and inherited
+            // runtime capability belong to this run too.
+            let custody = ports.host_suite_custody(&job.name)?;
             Ok((
                 job.name,
                 job.root,
@@ -131,17 +116,10 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
     let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
 
     let statuses = std::thread::scope(|scope| -> Result<Vec<SuiteStatus>, BuiltinError> {
-        let (child_evidence_sender, child_evidence_receiver) = if capture_child_evidence {
-            let (sender, receiver) = std::sync::mpsc::channel::<BuiltinTestChildEvidence>();
-            (Some(sender), Some(receiver))
-        } else {
-            (None, None)
-        };
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
             let queue_ref = Arc::clone(&queue);
             let host_env = host_env.clone();
-            let child_evidence_sender = child_evidence_sender.clone();
             handles.push(scope.spawn(move || {
                 let mut local = Vec::<SuiteStatus>::new();
                 loop {
@@ -165,11 +143,6 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                     )) = job
                     else {
                         break;
-                    };
-                    let child_generation = if capture_child_evidence {
-                        NEXT_TEST_CHILD_GENERATION.fetch_add(1, Ordering::Relaxed)
-                    } else {
-                        0
                     };
                     if let Some(mut custody) = custody {
                         // The suite stays in this run's process group when
@@ -233,12 +206,6 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                                 command: execution_command.clone(),
                                 error,
                             })?;
-                    let child_pid = child.id();
-                    let process_group_result = if capture_child_evidence {
-                        Some(effigy_process::process_group_id(child_pid))
-                    } else {
-                        None
-                    };
                     let wait_result = if capture_output {
                         child
                             .wait_with_output()
@@ -256,48 +223,6 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                                 error,
                             })
                     };
-                    if capture_child_evidence {
-                        let (process_group, process_group_error) = match process_group_result {
-                            Some(Ok(process_group)) => (Some(process_group), None),
-                            Some(Err(error)) => (None, Some(error.to_string())),
-                            None => (None, None),
-                        };
-                        let exit_code = wait_result
-                            .as_ref()
-                            .ok()
-                            .and_then(std::process::ExitStatus::code);
-                        let signal = wait_result.as_ref().ok().and_then(|status| {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::process::ExitStatusExt;
-                                status.signal()
-                            }
-                            #[cfg(not(unix))]
-                            {
-                                let _ = status;
-                                None
-                            }
-                        });
-                        let wait_error = wait_result.as_ref().err().map(ToString::to_string);
-                        child_evidence_sender
-                            .as_ref()
-                            .expect("evidence capture creates its receiver")
-                            .send(BuiltinTestChildEvidence {
-                                invocation_generation,
-                                child_generation,
-                                suite_name: name.clone(),
-                                root: root.display().to_string(),
-                                pid: child_pid,
-                                parent_pid: std::process::id(),
-                                process_group,
-                                process_group_error,
-                                spawned: true,
-                                exit_code,
-                                signal,
-                                wait_error,
-                            })
-                            .expect("child evidence receiver remains active until workers finish");
-                    }
                     let status = wait_result?;
                     // These suites are the built-in's own children, not the
                     // run's: nothing the run records can say a stop ended one,
@@ -314,12 +239,6 @@ pub(in crate::test) fn run_builtin_test_targets_parallel(
                 }
                 Ok::<Vec<SuiteStatus>, BuiltinError>(local)
             }));
-        }
-        drop(child_evidence_sender);
-        if let Some(child_evidence_receiver) = child_evidence_receiver {
-            for evidence in child_evidence_receiver {
-                ports.record_builtin_test_child_evidence(evidence);
-            }
         }
 
         let mut combined = Vec::<SuiteStatus>::new();

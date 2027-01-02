@@ -139,50 +139,25 @@ fn doctor_explain_text_and_json_reasoning_fields_and_order_are_consistent() {
         ]
     );
 
-    assert_eq!(
-        explain_row_value(&rows, "selection-status"),
-        parsed["selection"]["status"]
-            .as_str()
-            .expect("selection.status"),
-    );
-    assert_eq!(
-        explain_row_value(&rows, "selected-catalog"),
-        parsed["selection"]["catalog"]
-            .as_str()
-            .expect("selection.catalog"),
-    );
-    assert_eq!(
-        explain_row_value(&rows, "selected-mode"),
-        parsed["selection"]["mode"]
-            .as_str()
-            .expect("selection.mode"),
-    );
-    assert_eq!(
-        explain_row_value(&rows, "selection-reasoning"),
-        parsed["reasoning"]["selection"]
-            .as_str()
-            .expect("reasoning.selection"),
-    );
-    assert_eq!(
-        explain_row_value(&rows, "deferral-considered"),
-        &parsed["deferral"]["considered"]
-            .as_bool()
-            .expect("deferral.considered")
-            .to_string(),
-    );
-    assert_eq!(
-        explain_row_value(&rows, "deferral-selected"),
-        &parsed["deferral"]["selected"]
-            .as_bool()
-            .expect("deferral.selected")
-            .to_string(),
-    );
-    assert_eq!(
-        explain_row_value(&rows, "deferral-reasoning"),
-        parsed["reasoning"]["deferral"]
-            .as_str()
-            .expect("reasoning.deferral"),
-    );
+    for (row, pointer) in [
+        ("selection-status", "/selection/status"),
+        ("selected-catalog", "/selection/catalog"),
+        ("selected-mode", "/selection/mode"),
+        ("selection-reasoning", "/reasoning/selection"),
+        ("deferral-considered", "/deferral/considered"),
+        ("deferral-selected", "/deferral/selected"),
+        ("deferral-reasoning", "/reasoning/deferral"),
+    ] {
+        let value = parsed
+            .pointer(pointer)
+            .unwrap_or_else(|| panic!("{pointer} is missing"));
+        let rendered = match value {
+            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::Bool(flag) => flag.to_string(),
+            other => panic!("{pointer} is neither text nor a flag: {other}"),
+        };
+        assert_eq!(explain_row_value(&rows, row), rendered, "{row}");
+    }
 
     let reasoning_keys = parsed["reasoning"]
         .as_object()

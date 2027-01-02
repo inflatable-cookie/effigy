@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use effigy_cli::{DoctorArgs, TasksArgs};
 use effigy_manifest::LoadedCatalog;
-use serde::Serialize;
 
 use crate::BuiltinError;
 
@@ -79,24 +78,6 @@ impl std::fmt::Debug for BuiltinLockGuards {
             .field("scopes", &self.scopes)
             .finish_non_exhaustive()
     }
-}
-
-/// Process facts for one built-in suite command, delivered only when the
-/// runtime port explicitly enables test diagnostics.
-#[derive(Debug, Clone, Serialize)]
-pub struct BuiltinTestChildEvidence {
-    pub invocation_generation: u64,
-    pub child_generation: u64,
-    pub suite_name: String,
-    pub root: String,
-    pub pid: u32,
-    pub parent_pid: u32,
-    pub process_group: Option<i32>,
-    pub process_group_error: Option<String>,
-    pub spawned: bool,
-    pub exit_code: Option<i32>,
-    pub signal: Option<i32>,
-    pub wait_error: Option<String>,
 }
 
 /// One host suite's result under the caller's process custody.
@@ -213,18 +194,6 @@ pub trait BuiltinRuntimePorts {
     ) -> Result<(), BuiltinError> {
         let _ = (root, label, texts);
         Ok(())
-    }
-
-    /// Whether the caller wants test-only child evidence for built-in suite
-    /// executions. Production implementations leave this disabled.
-    fn builtin_test_child_evidence_enabled(&self) -> bool {
-        false
-    }
-
-    /// Receive child evidence without influencing command execution. The
-    /// default implementation intentionally discards it.
-    fn record_builtin_test_child_evidence(&self, evidence: BuiltinTestChildEvidence) {
-        let _ = evidence;
     }
 
     /// Host environment the caller's run gives the host processes a built-in
@@ -426,7 +395,6 @@ mod tests {
         ports
             .prove_host_suite_aliases(Path::new("/repo"), "suite", &["text"])
             .expect("a port that delivers no alias proves nothing");
-        assert!(!ports.builtin_test_child_evidence_enabled());
         assert!(ports.host_suite_custody("suite").unwrap().is_none());
     }
 

@@ -1,4 +1,3 @@
-use super::suite_selection_tests::run_builtin_ok_with_child_evidence;
 use crate::runner::tests::prelude::{
     assert_output_contains_all, assert_output_excludes_all, assert_path_exists,
     assert_path_missing, fs, install_local_vitest, install_local_vitest_marker, plain_cargo_route,
@@ -109,7 +108,7 @@ unit = "sh -lc 'printf configured > \"{}\"'"
     assert_output_contains_all(&plan, &["suite-source: configured", "test.suites.unit"]);
     assert_output_excludes_all(&plan, &["vitest run --dir", "auto-detected"]);
 
-    let out = run_builtin_ok_with_child_evidence(root, &["--verbose-results"]);
+    let out = run_builtin_ok(root, "test", &["--verbose-results"]);
     assert_output_contains_all(&out, &["Test Results", "runner:unit"]);
     assert_path_exists(&configured_marker, "configured suite marker");
     assert_path_missing(&vitest_marker, "auto-detected vitest marker");

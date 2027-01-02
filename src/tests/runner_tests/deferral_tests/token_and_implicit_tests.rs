@@ -498,6 +498,34 @@ base = { type = "path", dir = "bundles/php-library" }
     );
 }
 
+/// Installs a fake `composer` under `<root>/composer-home/vendor/bin` and
+/// returns the composer home and that bin directory.
+fn write_fake_composer(
+    root: &std::path::Path,
+    script: &str,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let composer_home = root.join("composer-home");
+    let composer_bin = composer_home.join("vendor/bin");
+    fs::create_dir_all(&composer_bin).expect("mkdir composer bin");
+    write_executable(&composer_bin.join("composer"), script);
+    (composer_home, composer_bin)
+}
+
+/// Defers `missing-task --watch` under the handoff-local runtime context.
+fn run_handoff_local_deferral(context: &EffigyRuntimeContext) -> Result<String, RunnerError> {
+    crate::runner::command_context::with_runtime_context(context, || {
+        crate::runner::run_defer(DeferArgs {
+            task: TaskInvocation {
+                options: None,
+                name: "missing-task".to_owned(),
+                args: vec!["--watch".to_owned()],
+            },
+            repo_override: None,
+            output_json: false,
+        })
+    })
+}
+
 /// A host deferral whose command is a `composer global exec …` invocation must
 /// resolve `composer` through the composer global vendor bin, which the local
 /// deferral path prepends to the child PATH ahead of the inherited value. The
@@ -512,12 +540,9 @@ fn run_manifest_task_composer_global_exec_deferral_resolves_the_global_vendor_bi
         Some("composer global exec effigy {request} {args}"),
         None,
     );
-    let composer_home = root.join("composer-home");
-    let composer_bin = composer_home.join("vendor/bin");
-    fs::create_dir_all(&composer_bin).expect("mkdir composer bin");
     let composer_log = root.join("fake-composer-global-bin.log");
-    write_executable(
-        &composer_bin.join("composer"),
+    let (composer_home, composer_bin) = write_fake_composer(
+        &root,
         &format!(
             "#!/bin/sh\nprintf 'argv0=%s\\n' \"$0\" >> '{log}'\nprintf 'path=%s\\n' \"$PATH\" >> '{log}'\nprintf 'depth=%s\\n' \"${{EFFIGY_DEFER_DEPTH:-unset}}\" >> '{log}'\nprintf 'args=%s\\n' \"$*\" >> '{log}'\nexit 0\n",
             log = composer_log.display(),
@@ -574,12 +599,9 @@ fn run_manifest_task_composer_global_exec_handoff_local_deferral_resolves_the_gl
         &root,
         "composer global exec effigy {request} {args}",
     );
-    let composer_home = root.join("composer-home");
-    let composer_bin = composer_home.join("vendor/bin");
-    fs::create_dir_all(&composer_bin).expect("mkdir composer bin");
     let composer_log = root.join("fake-composer-global-bin-handoff.log");
-    write_executable(
-        &composer_bin.join("composer"),
+    let (composer_home, composer_bin) = write_fake_composer(
+        &root,
         &format!(
             "#!/bin/sh\nprintf 'argv0=%s\\n' \"$0\" >> '{log}'\nprintf 'path=%s\\n' \"$PATH\" >> '{log}'\nprintf 'cwd=%s\\n' \"$PWD\" >> '{log}'\nprintf 'depth=%s\\n' \"${{EFFIGY_DEFER_DEPTH:-unset}}\" >> '{log}'\nprintf 'args=%s\\n' \"$*\" >> '{log}'\nexit 0\n",
             log = composer_log.display(),
@@ -595,18 +617,8 @@ fn run_manifest_task_composer_global_exec_handoff_local_deferral_resolves_the_gl
         ("PATH", Some("/usr/bin:/bin".to_owned())),
     ]);
 
-    let output = crate::runner::command_context::with_runtime_context(&context, || {
-        crate::runner::run_defer(DeferArgs {
-            task: TaskInvocation {
-                options: None,
-                name: "missing-task".to_owned(),
-                args: vec!["--watch".to_owned()],
-            },
-            repo_override: None,
-            output_json: false,
-        })
-    })
-    .expect("composer global exec handoff-local deferral should resolve the global vendor bin");
+    let output = run_handoff_local_deferral(&context)
+        .expect("composer global exec handoff-local deferral should resolve the global vendor bin");
     assert_eq!(output, "");
 
     let log = fs::read_to_string(&composer_log).expect("read fake composer log");
@@ -647,12 +659,9 @@ fn run_manifest_task_container_handoff_wrapped_composer_gets_no_vendor_bin_path(
         &root,
         "printf wrapped; composer global exec effigy {request} {args}",
     );
-    let composer_home = root.join("composer-home");
-    let composer_bin = composer_home.join("vendor/bin");
-    fs::create_dir_all(&composer_bin).expect("mkdir composer bin");
     let composer_log = root.join("fake-composer-global-bin-wrapped.log");
-    write_executable(
-        &composer_bin.join("composer"),
+    let (composer_home, composer_bin) = write_fake_composer(
+        &root,
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nexit 0\n",
             log = composer_log.display(),
@@ -677,18 +686,8 @@ fn run_manifest_task_container_handoff_wrapped_composer_gets_no_vendor_bin_path(
         ("PATH", Some("/usr/bin:/bin".to_owned())),
     ]);
 
-    let err = crate::runner::command_context::with_runtime_context(&context, || {
-        crate::runner::run_defer(DeferArgs {
-            task: TaskInvocation {
-                options: None,
-                name: "missing-task".to_owned(),
-                args: vec!["--watch".to_owned()],
-            },
-            repo_override: None,
-            output_json: false,
-        })
-    })
-    .expect_err("a wrapped composer command must not gain the vendor bin PATH preference");
+    let err = run_handoff_local_deferral(&context)
+        .expect_err("a wrapped composer command must not gain the vendor bin PATH preference");
     match err {
         RunnerError::TaskCommandFailure { code, .. } => assert_eq!(code, Some(127)),
         other => panic!("unexpected error: {other}"),
