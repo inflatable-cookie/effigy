@@ -55,23 +55,9 @@ fn wait_for_nested_app_pid(pid_file: &Path, host_process_log: &Path, timeout: Du
 /// than being cut short by the requester's own window (effigy#357, #370).
 #[test]
 fn nested_effigy_host_process_stops_with_closure_verified() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_fake_docker(&docker_dir.join("docker"));
+    let stand = GatewayFixture::with_gateway();
 
-    let home = fixture.path().join("home");
-    private_directory(&home);
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, _https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-
-    let checkout = fixture.path().join("checkout");
+    let checkout = stand.path().join("checkout");
     init_fixture_checkout(
         &checkout,
         "web",
@@ -80,7 +66,7 @@ fn nested_effigy_host_process_stops_with_closure_verified() {
         "nested-effigy@example.invalid",
     );
 
-    let control = fixture.path().join("nested-effigy-control");
+    let control = stand.path().join("nested-effigy-control");
     fs::create_dir(&control).expect("nested effigy control directory");
     let app = control.join("app.py");
     fs::write(&app, NESTED_EFFIGY_APP).expect("write the fixture app");
@@ -112,14 +98,7 @@ fn nested_effigy_host_process_stops_with_closure_verified() {
     fs::write(checkout.join("effigy.toml"), manifest).expect("write the nested effigy config");
     crate::compose_migration::migrate_declared(&checkout);
 
-    let cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
-        home,
-        private_gateway,
-        &foreign_ca,
-        &effects,
-        docker_log.clone(),
-    );
+    let cleanup = stand.container_cleanup(vec![checkout.clone()]);
     // This environment's only host process declares no listener, so the
     // runtime directory is the plain `host-processes/<container>` shape the
     // supervisor writes for it (effigy#567: the timeout evidence used to read
@@ -206,19 +185,9 @@ fn plain_host_process_start_refusal_handles_both_activation_modes() {
 }
 
 fn check_plain_host_process_start_refusal(detached: bool) {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let stand = GatewayFixture::with_gateway();
     let manifest = "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = \"exec sleep 1000\"\nrestart = \"never\"\n\n";
-    let (cleanup, checkout, _) = hung_listener_scaffold(
-        &fixture,
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-        manifest,
-    );
+    let (cleanup, checkout, _) = hung_listener_scaffold(&stand, manifest);
 
     // The same identity work the fixture CLI performs before every run, so
     // the gate this test holds names the resource the supervisor child will
@@ -304,13 +273,9 @@ fn check_plain_host_process_start_refusal(detached: bool) {
 #[test]
 fn plain_host_workload_refused_before_exec_fails_up_then_a_clean_up_starts() {
     const CANARY: &str = "fixture-canary-token-7c41a9";
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
+    let stand = GatewayFixture::with_gateway();
 
-    let control = fixture.path().join("preflight-control");
+    let control = stand.path().join("preflight-control");
     fs::create_dir(&control).expect("preflight control directory");
     let pid_file = control.join("api-pid");
     let run = format!(
@@ -321,13 +286,7 @@ fn plain_host_workload_refused_before_exec_fails_up_then_a_clean_up_starts() {
         "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"api\"\nrun = {run}\nrestart = \"never\"\n\n",
         run = toml_quote(&run),
     );
-    let (cleanup, checkout, _) = hung_listener_scaffold(
-        &fixture,
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-        &manifest,
-    );
+    let (cleanup, checkout, _) = hung_listener_scaffold(&stand, &manifest);
     let log_path = checkout
         .join(".effigy/runtime/host-processes/web")
         .join("api.log");
@@ -423,13 +382,11 @@ fn independent_listeners_are_rolled_back_when_api_is_stopped() {
 }
 
 fn independent_listener_barrier(stop_api: bool) {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let release = fixture.path().join("release-api");
+    let mut stand = GatewayFixture::with_gateway();
+    let fixture_path = stand.path();
+    let release = fixture_path.join("release-api");
     let names = ["api", "dependent", "front", "admin"];
+    let child_binary = std::env::current_exe().unwrap();
     let mut manifest = String::from(
         "[containers.web]\ndriver = \"colima\"\nprofile = \"fixture\"\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n",
     );
@@ -438,37 +395,25 @@ fn independent_listener_barrier(stop_api: bool) {
         if name == "api" {
             run.push_str("while [ ! -f \"$FIXTURE_API_RELEASE\" ]; do sleep 0.05; done; ");
         }
-        run.push_str(
-            "exec \"$FIXTURE_BINARY\" --ignored --exact managed_listener_fixture_child --nocapture",
-        );
+        run.push_str(LISTENER_FIXTURE_RUN);
+        let control_dir = fixture_path.join(format!("{name}-control"));
+        fs::create_dir(&control_dir).expect("listener control dir");
+        let listener_env =
+            listener_fixture_env_toml(&child_binary, name, &control_dir, false, Some(0));
         manifest.push_str(&format!(
             "\n[[containers.web.host_processes]]\nname = \"{name}\"\nrun = {}\nrestart = \"never\"\n{}\
-             [containers.web.host_processes.env]\nFIXTURE_BINARY = {}\nFIXTURE_BODY = \"{name}\"\n\
-             FIXTURE_PID_FILE = {}\nFIXTURE_API_RELEASE = {}\nFIXTURE_READINESS_DELAY_MS = \"0\"\n\
-             FIXTURE_PREVIOUS_PORT_FILE = {}\nFIXTURE_RESTART_FILE = {}\nFIXTURE_PAUSED_FILE = {}\n\
-             FIXTURE_CONTINUE_FILE = {}\nFIXTURE_READINESS_REFUSED_FILE = {}\n\
+             [containers.web.host_processes.env]\n{listener_env}\
+             FIXTURE_PID_FILE = {}\nFIXTURE_API_RELEASE = {}\n\
              [containers.web.host_processes.listener]\nbind = \"127.0.0.1:0\"\n\
              [containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = 20\n\
              [containers.web.host_processes.listener.route]\ndomain = \"{name}.barrier.host.test\"\ntls = false\n",
             toml_quote(&run),
             if name == "dependent" { "depends_on = [\"api\"]\n" } else { "" },
-            toml_quote(&std::env::current_exe().unwrap().display().to_string()),
-            toml_quote(&fixture.path().join(format!("{name}.pid")).display().to_string()),
+            toml_quote(&fixture_path.join(format!("{name}.pid")).display().to_string()),
             toml_quote(&release.display().to_string()),
-            toml_quote(&fixture.path().join("unused-previous-port").display().to_string()),
-            toml_quote(&fixture.path().join("unused-restart").display().to_string()),
-            toml_quote(&fixture.path().join("unused-paused").display().to_string()),
-            toml_quote(&fixture.path().join("unused-continue").display().to_string()),
-            toml_quote(&fixture.path().join(format!("{name}-refused")).display().to_string()),
         ));
     }
-    let (mut cleanup, checkout, api_state) = hung_listener_scaffold(
-        &fixture,
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-        &manifest,
-    );
+    let (mut cleanup, checkout, api_state) = hung_listener_scaffold(&stand, &manifest);
     let mut up = spawn_container_cli(&checkout, &cleanup, &["up", "--detach", "--json"]);
     let up_pid = up.id();
     let route_published = |name: &str| {
@@ -478,7 +423,7 @@ fn independent_listener_barrier(stop_api: bool) {
             .is_some()
     };
     let deadline = Instant::now() + Duration::from_secs(60);
-    let pid_file = |name: &str| fixture.path().join(format!("{name}.pid"));
+    let pid_file = |name: &str| stand.path().join(format!("{name}.pid"));
     loop {
         if pid_file("api").exists() && route_published("front") && route_published("admin") {
             break;
@@ -559,14 +504,8 @@ fn independent_listener_barrier(stop_api: bool) {
         assert_success(run_container_cli(&checkout, &cleanup, &["down", "--json"]));
     }
     cleanup.checkouts.clear();
-    stop_private_gateway(
-        &mut gateway_cleanup,
-        &effects,
-        &foreign_ca,
-        &cleanup.private_gateway,
-        "listener barrier",
-    );
-    assert!(!effects.log.exists() || fs::read(&effects.log).unwrap().is_empty());
+    stand.stop_gateway("listener barrier");
+    assert!(!stand.effects.log.exists() || fs::read(&stand.effects.log).unwrap().is_empty());
     println!("listener barrier cleanup: up={up_pid}, children={pids:?}");
 }
 
@@ -576,18 +515,9 @@ fn independent_listener_barrier(stop_api: bool) {
 /// consumer's API takes when it waits on a database that never comes up.
 #[test]
 fn hung_listener_does_not_block_down_from_another_shell() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (cleanup, checkout, state_path) = hung_listener_scaffold(
-        &fixture,
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-        &hung_listener_manifest("hung.host.test"),
-    );
+    let stand = GatewayFixture::with_gateway();
+    let (cleanup, checkout, state_path) =
+        hung_listener_scaffold(&stand, &hung_listener_manifest("hung.host.test"));
 
     let state_now = || host_lifecycle::read(&state_path);
     let mut up = spawn_container_cli(&checkout, &cleanup, &["up", "--detach"]);
@@ -640,18 +570,9 @@ fn hung_listener_does_not_block_down_from_another_shell() {
 /// waiting out the restart's gate budget.
 #[test]
 fn hung_restart_does_not_block_down_from_another_shell() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (cleanup, checkout, state_path) = hung_listener_scaffold(
-        &fixture,
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-        &hung_listener_base_manifest(),
-    );
+    let stand = GatewayFixture::with_gateway();
+    let (cleanup, checkout, state_path) =
+        hung_listener_scaffold(&stand, &hung_listener_base_manifest());
 
     // The environment comes up first, so the restart has a record to hold.
     let up = run_container_cli(&checkout, &cleanup, &["up", "--detach"]);
@@ -754,29 +675,14 @@ fn hung_listener_manifest(domain: &str) -> String {
     )
 }
 
-/// The shared scaffold for the hung-listener proofs: the fake backend, a
-/// disposable private gateway and one git checkout whose manifest is
-/// `manifest`. Returns the owned cleanup, the checkout and `api`'s listener
-/// state file.
+/// The shared scaffold for the hung-listener proofs: one git checkout whose
+/// manifest is `manifest`, bound to `stand`. Returns the owned cleanup, the
+/// checkout and `api`'s listener state file.
 fn hung_listener_scaffold(
-    fixture: &effigy_test_support::Fixture,
-    effects: &HostEffectSentinels,
-    foreign_ca: &Path,
-    gateway_cleanup: &mut GatewayCleanup<'_>,
+    stand: &GatewayFixture,
     manifest: &str,
 ) -> (ManagedContainerCleanup, PathBuf, PathBuf) {
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_fake_docker(&docker_dir.join("docker"));
-
-    let home = fixture.path().join("home");
-    private_directory(&home);
-    let (private_gateway, _https_address) =
-        start_managed_listener_gateway(fixture.path(), effects, foreign_ca, gateway_cleanup);
-
-    let checkout = fixture.path().join("checkout");
+    let checkout = stand.path().join("checkout");
     init_fixture_checkout(
         &checkout,
         "web",
@@ -787,14 +693,7 @@ fn hung_listener_scaffold(
     fs::write(checkout.join("effigy.toml"), manifest).expect("write the hung listener config");
     crate::compose_migration::migrate_declared(&checkout);
 
-    let cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
-        home,
-        private_gateway,
-        foreign_ca,
-        effects,
-        docker_log,
-    );
+    let cleanup = stand.container_cleanup(vec![checkout.clone()]);
     let state_path = host_lifecycle::path(&checkout, "web", "fixture", "api");
     (cleanup, checkout, state_path)
 }

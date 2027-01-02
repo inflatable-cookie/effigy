@@ -3,28 +3,17 @@ use std::net::{Ipv4Addr, UdpSocket};
 
 #[test]
 fn sibling_environment_routes_survive_up_reset_and_down_in_both_orders() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    write_switch_fake_docker(&docker_dir.join("docker"));
-    let home = private_root(fixture.path(), "home");
-    let foreign_ca = private_root(fixture.path(), "foreign-ca");
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (gateway, https, proxy) = start_managed_listener_gateway_addresses(
-        fixture.path(),
-        &effects,
-        &foreign_ca,
-        &mut gateway_cleanup,
-    );
+    let mut stand = GatewayFixture::with_gateway();
+    let gateway = stand.gateway.clone();
+    let https = stand.https_addr();
+    let proxy = stand.proxy_addr();
     let dns = private_gateway_status(&gateway)
         .expect("private gateway status")
         .endpoints
         .dns;
-    let ca = gateway.join("ca/rootCA.pem");
-    let checkout = private_root(fixture.path(), "checkout");
-    let state = private_root(fixture.path(), "docker-state");
+    let ca = stand.ca_path();
+    let checkout = private_root(stand.path(), "checkout");
+    let state = private_root(stand.path(), "docker-state");
     let upstreams = [
         Upstream::start("hybrid-upstream"),
         Upstream::start("test-db-upstream"),
@@ -86,38 +75,14 @@ routes = [{{ domain = "ui.{name}.test", target_host = "{}", tls = true }}]
             upstream.address.port(),
         );
     }
-    let mut cleanup = ManagedContainerCleanup {
-        checkouts: vec![checkout.clone()],
-        home,
-        private_gateway: gateway.clone(),
-        foreign_ca: foreign_ca.clone(),
-        effects_path: effects.env_path.clone(),
-        mkcert: effects.private_mkcert.clone(),
-        effect_log: effects.log.clone(),
-        mkcert_calls: effects.mkcert_calls.clone(),
-        docker_log: fixture.path().join("docker.log"),
-    };
+    let mut cleanup = stand.container_cleanup(vec![checkout.clone()]);
     let container = |name: &str, args: &[&str]| {
         let mut command = Command::new(EFFIGY);
+        apply_fixture_env(&mut command, &checkout, &cleanup);
         command
-            .current_dir(&checkout)
             .args(["container", name])
             .args(args)
-            .env("HOME", &cleanup.home)
-            .env("EFFIGY_TEST_CONTAINERS_HOME", cleanup.home.join(".effigy"))
-            .env("PATH", &cleanup.effects_path)
-            .env("EFFIGY_COMPOSE_BACKEND", "docker")
             .env("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", "1")
-            .env(
-                "EFFIGY_GATEWAY_PRIVATE_STATE_ROOT",
-                &cleanup.private_gateway,
-            )
-            .env("EFFIGY_GATEWAY_MKCERT_BIN", &cleanup.mkcert)
-            .env("EFFECT_LOG", &cleanup.effect_log)
-            .env("MKCERT_CALLS", &cleanup.mkcert_calls)
-            .env("CAROOT", &cleanup.foreign_ca)
-            .env("FOREIGN_CAROOT", &cleanup.foreign_ca)
-            .env("FAKE_DOCKER_LOG", &cleanup.docker_log)
             .env("FAKE_OWNED_STATE", &state)
             .env("EFFIGY_EXECUTABLE", EFFIGY);
         run_fixture_cli(
@@ -273,39 +238,28 @@ routes = [{{ domain = "ui.{name}.test", target_host = "{}", tls = true }}]
     assert_success(container("test-db", &["down", "--json"]));
     assert!(table().routes.is_empty());
     cleanup.checkouts.clear();
-    stop_private_gateway(
-        &mut gateway_cleanup,
-        &effects,
-        &foreign_ca,
-        &gateway,
-        "sibling environments",
-    );
-    assert!(fs::read(&effects.log).unwrap_or_default().is_empty());
+    stand.stop_gateway("sibling environments");
+    assert!(fs::read(&stand.effects.log).unwrap_or_default().is_empty());
 }
 
 fn listener_manifest(checkout: &Path, name: &str, bind: SocketAddr, fails: bool) -> String {
-    let readiness_override = if fails {
-        "FIXTURE_NEVER_READY = \"1\"
-"
-    } else {
-        ""
-    };
+    let control_dir = checkout.join(format!("{name}-control"));
+    fs::create_dir_all(&control_dir).expect("listener control dir");
+    let env = listener_fixture_env_toml(
+        &std::env::current_exe().expect("test binary"),
+        "hybrid-listener",
+        &control_dir,
+        fails,
+        Some(0),
+    );
     format!(
         r#"
 [[containers.hybrid.host_processes]]
 name = "{name}"
-run = "exec \"$FIXTURE_BINARY\" --ignored --exact managed_listener_fixture_child --nocapture"
+run = {}
 restart = "never"
 [containers.hybrid.host_processes.env]
-FIXTURE_BINARY = {}
-FIXTURE_BODY = "hybrid-listener"
-FIXTURE_READINESS_DELAY_MS = "0"
-{readiness_override}FIXTURE_PREVIOUS_PORT_FILE = {}
-FIXTURE_RESTART_FILE = {}
-FIXTURE_PAUSED_FILE = {}
-FIXTURE_CONTINUE_FILE = {}
-FIXTURE_READINESS_REFUSED_FILE = {}
-[containers.hybrid.host_processes.listener]
+{env}[containers.hybrid.host_processes.listener]
 bind = "{bind}"
 [containers.hybrid.host_processes.listener.readiness]
 path = "/health"
@@ -315,42 +269,7 @@ timeout_secs = 20
 domain = "{name}.hybrid.test"
 tls = true
 "#,
-        toml_quote(
-            &std::env::current_exe()
-                .expect("test binary")
-                .display()
-                .to_string()
-        ),
-        toml_quote(
-            &checkout
-                .join(format!("{name}-previous-port"))
-                .display()
-                .to_string()
-        ),
-        toml_quote(
-            &checkout
-                .join(format!("{name}-restart"))
-                .display()
-                .to_string()
-        ),
-        toml_quote(
-            &checkout
-                .join(format!("{name}-paused"))
-                .display()
-                .to_string()
-        ),
-        toml_quote(
-            &checkout
-                .join(format!("{name}-continue"))
-                .display()
-                .to_string()
-        ),
-        toml_quote(
-            &checkout
-                .join(format!("{name}-readiness-refused"))
-                .display()
-                .to_string()
-        ),
+        toml_quote(LISTENER_FIXTURE_RUN),
     )
 }
 

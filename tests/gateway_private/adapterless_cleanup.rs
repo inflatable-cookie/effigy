@@ -187,12 +187,7 @@ impl Drop for DoubleForkServer {
 /// group; its reserved port answering is the whole readiness proof.
 #[test]
 fn managed_host_listener_double_forked_server_is_ready() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("foreign CA sentinel");
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let setup = AdapterlessSetup::start(fixture, &effects, &foreign_ca, &mut gateway_cleanup);
+    let setup = AdapterlessSetup::new();
     let profile = "adapterless-double-fork";
     let domain = "adapterless-double-fork.host.test";
     let manifest = format!(
@@ -200,13 +195,13 @@ fn managed_host_listener_double_forked_server_is_ready() {
         toml_quote(LISTENER_NAME),
         listener_declaration(domain, "127.0.0.1:0", 30)
     );
-    let checkout = adapterless_environment(setup.fixture.path(), profile, &manifest);
+    let checkout = adapterless_environment(setup.path(), profile, &manifest);
     fs::write(
         checkout.join("server.py"),
         double_fork_server_script("double-forked"),
     )
     .expect("fixture server script");
-    let cleanup = setup.cleanup(&effects, &checkout, profile);
+    let cleanup = setup.cleanup(&checkout, profile);
     let state_path = listener_state_path(&checkout, profile, LISTENER_NAME);
     // Record the server's live identity before any probe runs, so this proof
     // (and its unwinding path) owns the exact process and never a reused PID.
@@ -613,15 +608,10 @@ fn managed_host_adapterless_cleanup_leaves_an_uncaptured_descendant_after_its_le
 #[ignore = "started by the interrupted-parent cleanup proof"]
 fn managed_host_adapterless_cleanup_owner_helper() {
     let out = PathBuf::from(std::env::var_os(OWNER_OUT_ENV).expect("owner output path"));
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("foreign CA sentinel");
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let setup = AdapterlessSetup::start(fixture, &effects, &foreign_ca, &mut gateway_cleanup);
+    let setup = AdapterlessSetup::new();
     let profile = "adapterless-owner";
     let domain = "adapterless-owner.host.test";
-    let pidfile = setup.fixture.path().join("owner-descendant.pid");
+    let pidfile = setup.path().join("owner-descendant.pid");
     let run = format!(
         "sleep 300 & echo $! > '{}'; exec python3 -m http.server \"$PORT\" --bind \"$HOST\"",
         pidfile.display()
@@ -632,8 +622,8 @@ fn managed_host_adapterless_cleanup_owner_helper() {
         toml_quote(&run),
         listener_declaration(domain, "127.0.0.1:0", 30)
     );
-    let checkout = adapterless_environment(setup.fixture.path(), profile, &manifest);
-    let cleanup = setup.cleanup(&effects, &checkout, profile);
+    let checkout = adapterless_environment(setup.path(), profile, &manifest);
+    let cleanup = setup.cleanup(&checkout, profile);
 
     let report = parse_json_success(run_container_cli(
         &checkout,
@@ -645,7 +635,7 @@ fn managed_host_adapterless_cleanup_owner_helper() {
         "{report}"
     );
     wait_for_pid(&pidfile);
-    fs::write(&out, setup.fixture.path().display().to_string()).expect("owner fixture root");
+    fs::write(&out, setup.path().display().to_string()).expect("owner fixture root");
     // No `Drop` runs in a killed process, so this owner just waits to be killed.
     thread::sleep(Duration::from_secs(300));
 }
@@ -991,13 +981,8 @@ fn managed_host_adapterless_cleanup_stops_a_descendant_captured_before_its_leade
 /// lived must still be stopped after the leader is gone and its record cleared.
 #[test]
 fn managed_host_adapterless_cleanup_drop_stops_a_descendant_captured_before_its_leader_stopped() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let foreign_ca = fixture.path().join("foreign-ca");
-    fs::create_dir(&foreign_ca).expect("foreign CA sentinel");
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let setup = AdapterlessSetup::start(fixture, &effects, &foreign_ca, &mut gateway_cleanup);
-    let checkout = setup.fixture.path().join("checkout-drop");
+    let setup = AdapterlessSetup::new();
+    let checkout = setup.path().join("checkout-drop");
     fs::create_dir(&checkout).expect("drop checkout");
     let pidfile = checkout.join("descendant.pid");
     let mut leader = spawn_shell_group(&format!(
@@ -1006,7 +991,7 @@ fn managed_host_adapterless_cleanup_drop_stops_a_descendant_captured_before_its_
     ));
     record_listener_child(&checkout, &leader, None);
     let descendant = wait_for_pid(&pidfile);
-    wait_for_ledger_member(setup.fixture.path(), descendant);
+    wait_for_ledger_member(setup.path(), descendant);
 
     // A settled `down` stops the leader and clears its listener record.
     leader.kill().expect("end the recorded leader");

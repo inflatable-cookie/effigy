@@ -29,13 +29,8 @@ enum ManagedHostDependentProof {
 
 fn managed_host_dependent_replacement_proof(proof: ManagedHostDependentProof) {
     let mut phase_started = Instant::now();
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_fake_docker(&docker_dir.join("docker"));
+    let stand = GatewayFixture::with_gateway();
+    let docker_dir = stand.bin_dir();
     let refuse_process_listing = docker_dir.join("refuse-process-listing");
     if proof == ManagedHostDependentProof::Replacement {
         let ps = docker_dir.join("ps");
@@ -52,16 +47,11 @@ exec /bin/ps "$@"
         fs::set_permissions(ps, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    let home = fixture.path().join("home");
-    private_directory(&home);
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let ca_path = private_gateway.join("ca/rootCA.pem");
+    let private_gateway = stand.gateway.clone();
+    let https_address = stand.https_addr();
+    let ca_path = stand.ca_path();
 
-    let primary = fixture.path().join("primary");
+    let primary = stand.path().join("primary");
     init_fixture_checkout(
         &primary,
         "web",
@@ -78,7 +68,7 @@ exec /bin/ps "$@"
         "primary-body",
     )];
     if proof == ManagedHostDependentProof::Replacement {
-        let first_worktree = fixture.path().join("worktree-one");
+        let first_worktree = stand.path().join("worktree-one");
         git(
             &primary,
             &[
@@ -98,7 +88,7 @@ exec /bin/ps "$@"
         ));
     }
     for (index, (checkout, profile, domain, body)) in checkouts.iter().enumerate() {
-        let state_dir = fixture.path().join(format!("listener-control-{index}"));
+        let state_dir = stand.path().join(format!("listener-control-{index}"));
         fs::create_dir(&state_dir).expect("listener control directory");
         write_listener_fixture_manifest(ListenerFixtureManifest {
             checkout,
@@ -118,39 +108,20 @@ exec /bin/ps "$@"
     // startup-failure cases use only the app listener they exercise.
     let dependent_count = usize::from(proof == ManagedHostDependentProof::Replacement);
     for (index, (checkout, _, domain, _)) in checkouts.iter().take(dependent_count).enumerate() {
-        let controls = fixture.path().join(format!("dependent-control-{index}"));
+        let controls = stand.path().join(format!("dependent-control-{index}"));
         fs::create_dir(&controls).unwrap();
         let path = checkout.join("effigy.toml");
         let mut manifest: toml::Value =
             toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let consumer = &mut manifest["containers"]["web"]["host_processes"][0];
-        consumer["run"] = toml::Value::String(
-            "printf 'internal=%s public=%s generation=%s\\n' \"$EFFIGY_MANAGED_HOST_APP_INTERNAL_URL\" \"$EFFIGY_MANAGED_HOST_APP_PUBLIC_URL\" \"$EFFIGY_MANAGED_HOST_APP_GENERATION\"; exec \"$FIXTURE_BINARY\" --ignored --exact managed_listener_fixture_child --nocapture".into());
-        let mut env = toml::map::Map::new();
-        env.insert(
-            "FIXTURE_BINARY".into(),
-            toml::Value::String(child_binary.display().to_string()),
-        );
-        env.insert(
-            "FIXTURE_BODY".into(),
-            toml::Value::String("dependent".into()),
-        );
-        env.insert(
-            "FIXTURE_READINESS_DELAY_MS".into(),
-            toml::Value::String("0".into()),
-        );
-        for (key, file) in [
-            ("FIXTURE_PREVIOUS_PORT_FILE", "previous-port"),
-            ("FIXTURE_RESTART_FILE", "restart"),
-            ("FIXTURE_PAUSED_FILE", "paused"),
-            ("FIXTURE_CONTINUE_FILE", "continue"),
-            ("FIXTURE_READINESS_REFUSED_FILE", "readiness-refused"),
-        ] {
-            env.insert(
-                key.into(),
-                toml::Value::String(controls.join(file).display().to_string()),
-            );
-        }
+        consumer["run"] = toml::Value::String(format!(
+            "printf 'internal=%s public=%s generation=%s\\n' \"$EFFIGY_MANAGED_HOST_APP_INTERNAL_URL\" \"$EFFIGY_MANAGED_HOST_APP_PUBLIC_URL\" \"$EFFIGY_MANAGED_HOST_APP_GENERATION\"; {LISTENER_FIXTURE_RUN}"
+        ));
+        let env: toml::map::Map<String, toml::Value> =
+            listener_fixture_env_pairs(&child_binary, "dependent", &controls, false, Some(0))
+                .into_iter()
+                .map(|(key, value)| (key.into(), toml::Value::String(value)))
+                .collect();
         consumer
             .as_table_mut()
             .unwrap()
@@ -160,7 +131,7 @@ exec /bin/ps "$@"
         // traffic cannot take its address before its child starts. The app
         // above still proves :0 allocation in every scope and both CLI fronts.
         let bind =
-            fixture_listener_address(&format!("dependent:{index}:{}", fixture.path().display()));
+            fixture_listener_address(&format!("dependent:{index}:{}", stand.path().display()));
         let listener: toml::Value = toml::from_str(&format!(
             "bind = {}\n[readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = 20\n[route]\ndomain = {}\ntls = true\n", toml_quote(&bind), toml_quote(&format!("dependent.{domain}")))).unwrap();
         consumer
@@ -170,20 +141,15 @@ exec /bin/ps "$@"
         fs::write(path, toml::to_string(&manifest).unwrap()).unwrap();
     }
 
-    let mut container_cleanup = ManagedContainerCleanup::new(
+    let mut container_cleanup = stand.container_cleanup(
         checkouts
             .iter()
             .map(|(checkout, ..)| checkout.clone())
             .collect(),
-        home.clone(),
-        private_gateway.clone(),
-        &foreign_ca,
-        &effects,
-        docker_log.clone(),
     );
     if proof == ManagedHostDependentProof::StartupFailures {
         managed_host_startup_failure_proof(ManagedHostStartupFailureProof {
-            fixture_path: fixture.path(),
+            fixture_path: stand.path(),
             private_gateway: &private_gateway,
             primary_checkout: &primary,
             primary_profile: "host-listener-main",
@@ -192,7 +158,8 @@ exec /bin/ps "$@"
             container_cleanup: &container_cleanup,
         });
         assert!(
-            !effects.log.exists() || fs::read(&effects.log).unwrap_or_default().is_empty(),
+            !stand.effects.log.exists()
+                || fs::read(&stand.effects.log).unwrap_or_default().is_empty(),
             "managed listener proof invoked a host-global effect"
         );
         return;
@@ -263,7 +230,7 @@ exec /bin/ps "$@"
     let mut effective_domains = Vec::with_capacity(checkouts.len());
     for (index, (checkout, profile, declared_domain, _)) in checkouts.iter().enumerate() {
         assert!(
-            fixture
+            stand
                 .path()
                 .join(format!("listener-control-{index}/readiness-refused"))
                 .is_file(),
@@ -392,10 +359,17 @@ exec /bin/ps "$@"
         assert!(
             gateway_response.contains("200 OK") && gateway_response.contains(&expected_body),
             "gateway request for {domain} did not reach its owned listener: response={gateway_response}; state={state}; route={route:?}; app_log={}; requests={}; gateway_stderr={}",
-            fs::read_to_string(checkout.join(".effigy/runtime/host-processes/web").join(profile).join("app.log"))
-                .unwrap_or_default(),
-            fs::read_to_string(fixture.path().join(format!("listener-control-{index}/readiness-refused.requests.log")))
-                .unwrap_or_default(),
+            fs::read_to_string(
+                checkout
+                    .join(".effigy/runtime/host-processes/web")
+                    .join(profile)
+                    .join("app.log")
+            )
+            .unwrap_or_default(),
+            fs::read_to_string(stand.path().join(format!(
+                "listener-control-{index}/readiness-refused.requests.log"
+            )))
+            .unwrap_or_default(),
             fs::read_to_string(private_gateway.join("gateway.stderr.log")).unwrap_or_default()
         );
         let consumer_log = checkout
@@ -424,7 +398,7 @@ exec /bin/ps "$@"
     let (primary_checkout, primary_profile, primary_domain, primary_body) = &checkouts[0];
     let old_state = &app_states[0];
     let old_address = addresses[0];
-    let state_dir = fixture.path().join("listener-control-0");
+    let state_dir = stand.path().join("listener-control-0");
     // The OS custody observation stays available, but a separate `ps` command
     // cannot read the table during the replacement.
     fs::write(
@@ -516,8 +490,14 @@ exec /bin/ps "$@"
         &dependent_successor,
         "dependent replacement",
     );
-    println!("published dependent replacement: predecessor={} old_child={} successor={} new_child={} dependency_generation={} selected_phase=published native_exit_and_group_settlement=true",
-        old_dependent["generation"], old_dependent["process"]["identity"]["pid"], dependent_successor["generation"], dependent_successor["process"]["identity"]["pid"], new_state["generation"]);
+    println!(
+        "published dependent replacement: predecessor={} old_child={} successor={} new_child={} dependency_generation={} selected_phase=published native_exit_and_group_settlement=true",
+        old_dependent["generation"],
+        old_dependent["process"]["identity"]["pid"],
+        dependent_successor["generation"],
+        dependent_successor["process"]["identity"]["pid"],
+        new_state["generation"]
+    );
     println!(
         "dependent replacement phase: app and dependent replacement {:?}",
         phase_started.elapsed()
@@ -637,12 +617,15 @@ exec /bin/ps "$@"
         .collect::<Vec<_>>();
 
     assert!(
-        !effects.log.exists() || fs::read(&effects.log).unwrap_or_default().is_empty(),
+        !stand.effects.log.exists() || fs::read(&stand.effects.log).unwrap_or_default().is_empty(),
         "managed listener proof invoked a host-global effect"
     );
     println!(
         "managed listener proof: profiles={:?}, addresses={addresses:?}, restarted={} -> {new_address}, private_https={}, sibling_routes_preserved=true",
-        checkouts.iter().map(|(_, profile, ..)| profile).collect::<Vec<_>>(),
+        checkouts
+            .iter()
+            .map(|(_, profile, ..)| profile)
+            .collect::<Vec<_>>(),
         old_address,
         https_address
     );
@@ -913,25 +896,12 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
 /// leader is never counted as a surviving member of its own group (`effigy#336`).
 #[test]
 fn managed_host_listener_leader_exit_restarts_by_policy() {
-    let fixture = managed_host_fixture();
-    let effects = HostEffectSentinels::new(fixture.path());
-    let docker_dir = std::env::split_paths(&effects.env_path)
-        .next()
-        .expect("sentinel PATH directory");
-    let docker_log = fixture.path().join("docker-fixture.log");
-    write_fake_docker(&docker_dir.join("docker"));
+    let stand = GatewayFixture::with_gateway();
+    let https_address = stand.https_addr();
+    let ca_path = stand.ca_path();
+    let route_table = stand.gateway.clone();
 
-    let home = fixture.path().join("home");
-    private_directory(&home);
-    let foreign_ca = fixture.path().join("foreign-ca");
-    private_directory(&foreign_ca);
-    let mut gateway_cleanup = GatewayCleanup::new(&effects, &foreign_ca);
-    let (private_gateway, https_address) =
-        start_managed_listener_gateway(fixture.path(), &effects, &foreign_ca, &mut gateway_cleanup);
-    let ca_path = private_gateway.join("ca/rootCA.pem");
-    let route_table = private_gateway.to_path_buf();
-
-    let checkout = fixture.path().join("leader-exit");
+    let checkout = stand.path().join("leader-exit");
     init_fixture_checkout(
         &checkout,
         "web",
@@ -942,14 +912,14 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
 
     let profile = "host-listener-leader-exit";
     let child_binary = std::env::current_exe().expect("integration test binary");
-    let replaced_control = fixture.path().join("replaced-control");
-    let settled_control = fixture.path().join("settled-control");
+    let replaced_control = stand.path().join("replaced-control");
+    let settled_control = stand.path().join("settled-control");
     for control in [&replaced_control, &settled_control] {
         fs::create_dir(control).expect("listener control directory");
     }
     let replaced_bind = "127.0.0.1:0";
     let settled_bind =
-        fixture_listener_address(&format!("leader-exit-settled:{}", fixture.path().display()));
+        fixture_listener_address(&format!("leader-exit-settled:{}", stand.path().display()));
     let replaced_domain = "restart.leader-exit.host.test";
     let settled_domain = "settled.leader-exit.host.test";
     write_leader_exit_manifest(
@@ -985,14 +955,7 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
     ));
     fs::write(&manifest_path, manifest).expect("append fixture:up task");
 
-    let cleanup = ManagedContainerCleanup::new(
-        vec![checkout.clone()],
-        home,
-        private_gateway,
-        &foreign_ca,
-        &effects,
-        docker_log,
-    );
+    let cleanup = stand.container_cleanup(vec![checkout.clone()]);
 
     let started = fixture_task_command(&checkout, &cleanup, &["fixture:up"])
         .output_owned()

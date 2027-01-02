@@ -240,6 +240,70 @@ pub(crate) struct ListenerFixtureManifest<'a> {
     pub(crate) readiness_delay_ms: Option<u64>,
 }
 
+pub(crate) const LISTENER_FIXTURE_RUN: &str =
+    "exec \"$FIXTURE_BINARY\" --ignored --exact managed_listener_fixture_child --nocapture";
+
+/// The environment entries every managed listener fixture child expects.
+pub(crate) fn listener_fixture_env_pairs(
+    child_binary: &Path,
+    body: &str,
+    control_dir: &Path,
+    never_ready: bool,
+    readiness_delay_ms: Option<u64>,
+) -> Vec<(&'static str, String)> {
+    let mut pairs = vec![
+        ("FIXTURE_BINARY", child_binary.display().to_string()),
+        ("FIXTURE_BODY", body.to_owned()),
+        (
+            "FIXTURE_PREVIOUS_PORT_FILE",
+            control_dir.join("previous-port").display().to_string(),
+        ),
+        (
+            "FIXTURE_RESTART_FILE",
+            control_dir.join("restart").display().to_string(),
+        ),
+        (
+            "FIXTURE_PAUSED_FILE",
+            control_dir.join("listener-paused").display().to_string(),
+        ),
+        (
+            "FIXTURE_CONTINUE_FILE",
+            control_dir.join("continue-exit").display().to_string(),
+        ),
+        (
+            "FIXTURE_READINESS_REFUSED_FILE",
+            control_dir.join("readiness-refused").display().to_string(),
+        ),
+    ];
+    if never_ready {
+        pairs.push(("FIXTURE_NEVER_READY", "1".to_owned()));
+    }
+    if let Some(ms) = readiness_delay_ms {
+        pairs.push(("FIXTURE_READINESS_DELAY_MS", ms.to_string()));
+    }
+    pairs
+}
+
+/// Format [`listener_fixture_env_pairs`] as TOML key/value lines.
+pub(crate) fn listener_fixture_env_toml(
+    child_binary: &Path,
+    body: &str,
+    control_dir: &Path,
+    never_ready: bool,
+    readiness_delay_ms: Option<u64>,
+) -> String {
+    listener_fixture_env_pairs(
+        child_binary,
+        body,
+        control_dir,
+        never_ready,
+        readiness_delay_ms,
+    )
+    .into_iter()
+    .map(|(key, value)| format!("{key} = {}\n", toml_quote(&value)))
+    .collect()
+}
+
 pub(crate) fn write_listener_fixture_manifest(fixture: ListenerFixtureManifest<'_>) {
     let ListenerFixtureManifest {
         checkout,
@@ -254,31 +318,18 @@ pub(crate) fn write_listener_fixture_manifest(fixture: ListenerFixtureManifest<'
         readiness_delay_ms,
     } = fixture;
     let consumer_run = "printf 'internal=%s public=%s generation=%s\\n' \"$EFFIGY_MANAGED_HOST_APP_INTERNAL_URL\" \"$EFFIGY_MANAGED_HOST_APP_PUBLIC_URL\" \"$EFFIGY_MANAGED_HOST_APP_GENERATION\"; exec sleep 60";
-    let app_run =
-        "exec \"$FIXTURE_BINARY\" --ignored --exact managed_listener_fixture_child --nocapture";
-    let never_ready_env = if never_ready {
-        "FIXTURE_NEVER_READY = \"1\"\n"
-    } else {
-        ""
-    };
-    let readiness_delay_env = readiness_delay_ms
-        .map(|ms| format!("FIXTURE_READINESS_DELAY_MS = \"{ms}\"\n"))
-        .unwrap_or_default();
-    let fixture_env = format!(
-        "FIXTURE_READINESS_REFUSED_FILE = {}\n{never_ready_env}{readiness_delay_env}",
-        toml_quote(&control_dir.join("readiness-refused").display().to_string()),
+    let fixture_env = listener_fixture_env_toml(
+        child_binary,
+        body,
+        control_dir,
+        never_ready,
+        readiness_delay_ms,
     );
     let manifest = format!(
-        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"consumer\"\nrun = {}\ndepends_on = [\"app\"]\nrestart = \"always\"\nrestart_delay_ms = 100\n\n[[containers.web.host_processes]]\nname = \"app\"\nrun = {}\nrestart = \"on-failure\"\nrestart_delay_ms = 100\n\n[containers.web.host_processes.env]\nFIXTURE_BINARY = {}\nFIXTURE_BODY = {}\nFIXTURE_PREVIOUS_PORT_FILE = {}\nFIXTURE_RESTART_FILE = {}\nFIXTURE_PAUSED_FILE = {}\nFIXTURE_CONTINUE_FILE = {}\n{}\n[containers.web.host_processes.listener]\nbind = {}\n\n[containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = {}\n\n[containers.web.host_processes.listener.route]\ndomain = {}\ntls = true\n",
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"consumer\"\nrun = {}\ndepends_on = [\"app\"]\nrestart = \"always\"\nrestart_delay_ms = 100\n\n[[containers.web.host_processes]]\nname = \"app\"\nrun = {}\nrestart = \"on-failure\"\nrestart_delay_ms = 100\n\n[containers.web.host_processes.env]\n{}\n[containers.web.host_processes.listener]\nbind = {}\n\n[containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = {}\n\n[containers.web.host_processes.listener.route]\ndomain = {}\ntls = true\n",
         toml_quote(profile),
         toml_quote(consumer_run),
-        toml_quote(app_run),
-        toml_quote(&child_binary.display().to_string()),
-        toml_quote(body),
-        toml_quote(&control_dir.join("previous-port").display().to_string()),
-        toml_quote(&control_dir.join("restart").display().to_string()),
-        toml_quote(&control_dir.join("listener-paused").display().to_string()),
-        toml_quote(&control_dir.join("continue-exit").display().to_string()),
+        toml_quote(LISTENER_FIXTURE_RUN),
         fixture_env,
         toml_quote(bind),
         readiness_timeout_secs,
@@ -314,38 +365,19 @@ pub(crate) fn write_leader_exit_manifest(
         toml_quote(profile)
     );
     for listener in listeners {
+        let env = listener_fixture_env_toml(
+            child_binary,
+            listener.body,
+            listener.control_dir,
+            false,
+            Some(0),
+        );
         manifest.push_str(&format!(
-            "\n[[containers.web.host_processes]]\nname = {}\nrun = {}\nrestart = {}\nrestart_delay_ms = 100\n\n[containers.web.host_processes.env]\nFIXTURE_BINARY = {}\nFIXTURE_BODY = {}\nFIXTURE_READINESS_DELAY_MS = \"0\"\nFIXTURE_PREVIOUS_PORT_FILE = {}\nFIXTURE_RESTART_FILE = {}\nFIXTURE_PAUSED_FILE = {}\nFIXTURE_CONTINUE_FILE = {}\nFIXTURE_READINESS_REFUSED_FILE = {}\n\n[containers.web.host_processes.listener]\nbind = {}\n\n[containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = 20\n\n[containers.web.host_processes.listener.route]\ndomain = {}\ntls = true\n",
+            "\n[[containers.web.host_processes]]\nname = {}\nrun = {}\nrestart = {}\nrestart_delay_ms = 100\n\n[containers.web.host_processes.env]\n{}\n[containers.web.host_processes.listener]\nbind = {}\n\n[containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = 20\n\n[containers.web.host_processes.listener.route]\ndomain = {}\ntls = true\n",
             toml_quote(listener.name),
-            toml_quote(
-                "exec \"$FIXTURE_BINARY\" --ignored --exact managed_listener_fixture_child --nocapture"
-            ),
+            toml_quote(LISTENER_FIXTURE_RUN),
             toml_quote(listener.restart),
-            toml_quote(&child_binary.display().to_string()),
-            toml_quote(listener.body),
-            toml_quote(&listener.control_dir.join("previous-port").display().to_string()),
-            toml_quote(&listener.control_dir.join("restart").display().to_string()),
-            toml_quote(
-                &listener
-                    .control_dir
-                    .join("listener-paused")
-                    .display()
-                    .to_string()
-            ),
-            toml_quote(
-                &listener
-                    .control_dir
-                    .join("continue-exit")
-                    .display()
-                    .to_string()
-            ),
-            toml_quote(
-                &listener
-                    .control_dir
-                    .join("readiness-refused")
-                    .display()
-                    .to_string()
-            ),
+            env,
             toml_quote(listener.bind),
             toml_quote(listener.domain),
         ));
