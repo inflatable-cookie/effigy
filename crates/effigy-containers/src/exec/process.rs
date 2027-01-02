@@ -378,10 +378,11 @@ fn run_detached_command_controlled(
         return Err(timeout_error(label));
     }
     #[cfg(unix)]
-    if deadline.is_some() {
+    if deadline.is_some() || stop_requested.is_some() {
         // SAFETY: only async-signal-safe setpgid runs between fork and exec.
-        // The new group's ID is this child's PID; timeout cleanup signals
-        // only that owned group, never the caller's or another task's group.
+        // The new group's ID is this child's PID; timeout and stop cleanup
+        // signal only that owned group, never the caller's or another task's
+        // group.
         unsafe {
             command.pre_exec(|| {
                 setpgid(Pid::from_raw(0), Pid::from_raw(0)).map_err(std::io::Error::from)
@@ -397,7 +398,7 @@ fn run_detached_command_controlled(
     let mut offset = 0_u64;
     let status = loop {
         if deadline.is_some_and(|until| Instant::now() >= until) {
-            terminate_unreaped_process_group(&mut child);
+            let _ = terminate_child_process_tree(&mut child);
             let _ = child.wait();
             record.report_new_lines(&mut offset, on_line);
             let _ = record.retain_tail();
@@ -412,7 +413,7 @@ fn run_detached_command_controlled(
             });
         }
         if stop_requested.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-            terminate_child_process_tree(&mut child);
+            let _ = terminate_child_process_tree(&mut child);
             break child.wait().map_err(|error| ContainerExecError::Launch {
                 command: label.to_owned(),
                 error,
@@ -426,7 +427,7 @@ fn run_detached_command_controlled(
             }
             Err(error) => {
                 if deadline.is_some() {
-                    terminate_unreaped_process_group(&mut child);
+                    let _ = terminate_child_process_tree(&mut child);
                     let _ = child.wait();
                 }
                 return Err(ContainerExecError::Launch {
@@ -808,7 +809,7 @@ fn capture_child(
         .take()
         .ok_or_else(|| std::io::Error::other("capture stderr missing"))?;
     if let Err(error) = make_nonblocking(&stdout).and_then(|()| make_nonblocking(&stderr)) {
-        terminate_child_process_tree(&mut child);
+        let _ = terminate_child_process_tree(&mut child);
         let _ = child.wait();
         return Err(error);
     }
@@ -840,7 +841,7 @@ fn capture_child(
             )
         }) {
             if exited.is_none() {
-                terminate_child_process_tree(&mut child);
+                let _ = terminate_child_process_tree(&mut child);
             }
             let _ = child.wait();
             return Err(error);
@@ -852,14 +853,14 @@ fn capture_child(
                     drain_deadline = Some(Instant::now() + eof_grace);
                 }
                 Ok(None) if deadline.is_some_and(|deadline| capture_deadline_now() >= deadline) => {
-                    terminate_child_process_tree(&mut child);
+                    let _ = terminate_child_process_tree(&mut child);
                     exited = Some(child.wait()?);
                     drain_deadline = Some(Instant::now() + eof_grace);
                     timed_out = true;
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    terminate_child_process_tree(&mut child);
+                    let _ = terminate_child_process_tree(&mut child);
                     let _ = child.wait();
                     return Err(error);
                 }
@@ -1196,7 +1197,7 @@ fn run_command_stream_with_timeout(
             }
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
             Ok(None) => {
-                terminate_child_process_tree(&mut child);
+                let _ = terminate_child_process_tree(&mut child);
                 let status = child.wait().map_err(|error| ContainerExecError::Launch {
                     command: format!("{program} {}", args.join(" ")),
                     error,
@@ -1212,7 +1213,7 @@ fn run_command_stream_with_timeout(
                 });
             }
             Err(error) => {
-                terminate_child_process_tree(&mut child);
+                let _ = terminate_child_process_tree(&mut child);
                 let _ = child.wait();
                 return Err(ContainerExecError::Launch {
                     command: format!("{program} {}", args.join(" ")),
@@ -1354,55 +1355,77 @@ fn spawn_stream_child(
     Ok((child, terminal))
 }
 
-/// The finite detached runner has not reaped its leader. Keep that PID
-/// reserved through escalation, even if TERM makes the leader exit before a
-/// descendant. Only ESRCH proves its owned group has disappeared.
-fn terminate_unreaped_process_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        if pid <= 0 {
-            return;
-        }
-        let group = Pid::from_raw(-pid);
-        let _ = kill(group, Signal::SIGTERM);
-        let deadline = Instant::now() + Duration::from_millis(800);
-        while Instant::now() < deadline {
-            if matches!(kill(group, None), Err(nix::errno::Errno::ESRCH)) {
-                return;
+/// How long an owned group gets to stop after SIGTERM before force-stop, and
+/// how long the kernel gets to confirm the force-stop left no running member.
+#[cfg(unix)]
+const TERMINATE_GRACE: Duration = Duration::from_millis(800);
+#[cfg(unix)]
+const TERMINATE_CONFIRM: Duration = Duration::from_millis(800);
+#[cfg(unix)]
+const TERMINATE_POLL: Duration = Duration::from_millis(20);
+
+/// Stop every running process in the child's owned group without reaping the
+/// child. The unreaped child pins the group id against reuse, so escalation
+/// can never signal another process's group. The leader exiting is not enough:
+/// a background member can defer or ignore TERM and outlive it. Ask the group
+/// to stop, keep the existing 800ms grace, then force-stop what remains and
+/// return only when the kernel confirms no member is running (or report that
+/// the group could not be confirmed).
+#[cfg(unix)]
+fn terminate_child_process_tree(child: &mut std::process::Child) -> std::io::Result<()> {
+    let pid = i32::try_from(child.id())
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "owned child has no process id",
+            )
+        })?;
+    let pgid = pid as u32;
+    let group = Pid::from_raw(-pid);
+    let _ = kill(group, Signal::SIGTERM);
+    let mut grace = Some(Instant::now() + TERMINATE_GRACE);
+    let mut confirmation = None;
+    let mut last;
+    loop {
+        match effigy_kernel::supervise::park::inventory_groups(&[pgid]) {
+            Ok(inventory) if inventory.proved_empty() => return Ok(()),
+            Ok(inventory) => {
+                last = if inventory.unproven {
+                    format!(
+                        "unproven members alongside live pids {:?}",
+                        inventory.live_pids
+                    )
+                } else {
+                    format!("live members remain: {:?}", inventory.live_pids)
+                };
             }
-            thread::sleep(Duration::from_millis(40));
+            Err(error) => last = format!("group inventory failed: {error}"),
         }
-        let _ = kill(group, Signal::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
+        let now = Instant::now();
+        if let Some(until) = grace {
+            if now >= until {
+                let _ = kill(group, Signal::SIGKILL);
+                grace = None;
+                confirmation = Some(now + TERMINATE_CONFIRM);
+                continue;
+            }
+            thread::sleep(TERMINATE_POLL.min(until.saturating_duration_since(now)));
+        } else if let Some(until) = confirmation {
+            if now >= until {
+                return Err(std::io::Error::other(format!(
+                    "could not confirm process group {pgid} stopped: {last}"
+                )));
+            }
+            thread::sleep(TERMINATE_POLL.min(until.saturating_duration_since(now)));
+        }
     }
 }
 
-fn terminate_child_process_tree(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as i32;
-        if pid > 0 {
-            let _ = kill(Pid::from_raw(-pid), Signal::SIGTERM);
-        }
-        let deadline = Instant::now() + Duration::from_millis(800);
-        while Instant::now() < deadline {
-            if child.try_wait().ok().flatten().is_some() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        if pid > 0 {
-            let _ = kill(Pid::from_raw(-pid), Signal::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
+#[cfg(not(unix))]
+fn terminate_child_process_tree(child: &mut std::process::Child) -> std::io::Result<()> {
+    child.kill()
 }
 
 pub(crate) fn error_is_timeout(error: &ContainerExecError) -> bool {
@@ -1701,6 +1724,134 @@ time.sleep(5)
             }
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn termination_stops_ignoring_descendant_after_the_leader_exits() {
+        use effigy_kernel::ident::ProcessState;
+        use effigy_kernel::observe::Observed;
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        use std::fs;
+
+        struct OwnedGroup {
+            child: Option<std::process::Child>,
+            pgid: i32,
+        }
+        impl OwnedGroup {
+            fn reap(&mut self) -> std::process::ExitStatus {
+                self.child
+                    .take()
+                    .expect("owned child")
+                    .wait()
+                    .expect("reap leader")
+            }
+        }
+        impl Drop for OwnedGroup {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    let _ = kill(Pid::from_raw(-self.pgid), Signal::SIGKILL);
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let fixture = tempfile::tempdir().expect("fresh termination fixture");
+        let root = fixture.path();
+        let pid_file = root.join("descendant.pid");
+        let script = root.join("descendant.py");
+        fs::write(
+            &script,
+            r#"import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+reader, writer = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(reader)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open(sys.argv[1], "w") as pid_file:
+        pid_file.write(str(os.getpid()))
+    os.write(writer, b"r")
+    os.close(writer)
+    time.sleep(60)
+    os._exit(0)
+os.close(writer)
+assert os.read(reader, 1) == b"r"
+os.close(reader)
+sys.exit(42)
+"#,
+        )
+        .expect("write descendant script");
+        let mut command = Command::new("python3");
+        command.arg(&script).arg(&pid_file);
+        command.process_group(0);
+        let child = command.spawn().expect("owned child group");
+        let leader_pid = child.id();
+        let mut owned = OwnedGroup {
+            child: Some(child),
+            pgid: leader_pid as i32,
+        };
+
+        let ready_bound = Instant::now() + Duration::from_secs(20);
+        let descendant_pid = loop {
+            if let Some(pid) = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            assert!(
+                Instant::now() < ready_bound,
+                "descendant did not publish its identity"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        loop {
+            match effigy_kernel::ident::process_state(leader_pid) {
+                Observed::Verified(ProcessState::Zombie, _) => break,
+                state => {
+                    assert!(
+                        Instant::now() < ready_bound,
+                        "leader did not exit first; last observation: {state:?}"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        assert!(
+            matches!(
+                effigy_kernel::ident::process_state(descendant_pid),
+                Observed::Verified(ProcessState::Active | ProcessState::Stopped, _)
+            ),
+            "descendant is running before the stop request"
+        );
+
+        let started = Instant::now();
+        terminate_child_process_tree(owned.child.as_mut().expect("owned child"))
+            .expect("owned group settled");
+        let settled_for = started.elapsed();
+        assert!(
+            matches!(
+                effigy_kernel::ident::process_state(descendant_pid),
+                Observed::Absent(_) | Observed::Verified(ProcessState::Zombie, _)
+            ),
+            "a descendant that ignored TERM is stopped before return"
+        );
+        let status = owned.reap();
+        assert_eq!(
+            status.code(),
+            Some(42),
+            "the leader's own exit status is still reported"
+        );
+        assert!(
+            settled_for >= Duration::from_millis(700),
+            "the group got its TERM grace before force-stop: {settled_for:?}"
+        );
+        assert!(
+            settled_for < Duration::from_secs(5),
+            "termination stayed bounded: {settled_for:?}"
+        );
     }
 
     // ------------------------------------------------------------------
