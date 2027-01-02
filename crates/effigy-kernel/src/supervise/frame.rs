@@ -123,6 +123,25 @@ pub(super) fn read(reader: &mut impl Read, op: &OperationContext) -> Result<Vec<
     read_body(reader, prefix, op)
 }
 
+/// Read one frame body, returning `Ok(None)` when the peer closes the pipe
+/// before sending any byte. A mid-frame EOF remains an error.
+pub(super) fn read_optional(
+    reader: &mut impl Read,
+    op: &OperationContext,
+) -> Result<Option<Vec<u8>>, FrameError> {
+    let mut first = [0u8; 1];
+    loop {
+        op.check("the frame read")
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        match reader.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return read_after_first(reader, first[0], op).map(Some),
+            Err(error) if retryable(&error) => std::thread::sleep(RETRY),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// Read one frame body whose first prefix byte an open wait already consumed.
 pub(super) fn read_after_first(
     reader: &mut impl Read,
@@ -282,6 +301,29 @@ mod tests {
         let mut closed = Drip { bytes: Vec::new() };
         assert!(matches!(
             read(&mut closed, &op()),
+            Err(FrameError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn optional_read_treats_clean_eof_as_none_and_partial_frame_as_eof_error() {
+        let mut empty = Drip { bytes: Vec::new() };
+        assert_eq!(read_optional(&mut empty, &op()).expect("clean eof"), None);
+
+        let frame = framed_body(b"{\"a\":1}").expect("bounded body");
+        let mut whole = Drip {
+            bytes: frame.clone(),
+        };
+        assert_eq!(
+            read_optional(&mut whole, &op()).expect("whole frame"),
+            Some(b"{\"a\":1}".to_vec())
+        );
+
+        let mut truncated = Drip {
+            bytes: frame[..2].to_vec(),
+        };
+        assert!(matches!(
+            read_optional(&mut truncated, &op()),
             Err(FrameError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
         ));
     }
