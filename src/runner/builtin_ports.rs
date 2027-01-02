@@ -171,6 +171,18 @@ impl SuiteCustody {
                 "the suite's run was already settled",
             ));
         };
+        // A run an interrupt is ending starts no further suite: it is stopped,
+        // never started and never failed.
+        if let Some(signal) = crate::runner::task_engine::interrupted_by() {
+            self.attempt = Some(effigy_kernel::outcome::WorkloadOutcome::Cancelled {
+                cause: effigy_kernel::ctx::StopCause::Signal(signal),
+                signal: Some(signal),
+            });
+            return Ok(effigy_builtin::HostSuiteOutcome {
+                code: Some(128 + signal),
+                stopped: true,
+            });
+        }
         let _scope = run.enter();
         let mut plain_env: Vec<(String, crate::runner::task_engine::EnvOverride)> = env
             .iter()

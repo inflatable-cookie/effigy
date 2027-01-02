@@ -147,8 +147,14 @@ pub enum Terminal {
     /// the operator's terminal or pipe, never an Effigy sink. The child's
     /// group takes the terminal only when the owner is that terminal's
     /// foreground group. Captured streams are bounded and redacted as usual.
+    ///
+    /// Without `lease` the child never takes the terminal and reads none: its
+    /// stdin is at EOF and the owner stays the terminal's foreground group, so
+    /// the owner itself receives Ctrl-C. Children that run side by side use it,
+    /// since a terminal has one foreground group.
     Inherit {
         capture: bool,
+        lease: bool,
     },
 }
 /// An environment key as a refusal names it: ASCII word characters only, at

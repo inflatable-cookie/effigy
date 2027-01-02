@@ -260,7 +260,11 @@ Terminal output is the same plain output agents and CI read. Suites run in
 parallel, up to `max_parallel` at a time; each prints its own output as it runs,
 and the `Test Results` list follows once every suite has finished. There are no
 live test panes, and `--tui` is refused with a note that it is no longer needed.
-Ctrl-C stops every suite and leaves nothing running.
+Effigy keeps the terminal, so Ctrl-C reaches Effigy itself: it stops every
+running suite, starts no further one, and leaves nothing running. A suite that
+was stopped is reported `cancelled` and the run exits `130`, unless another
+suite had already failed. A suite reads no terminal input: its stdin is at
+end-of-file.
 
 ## Locked Focused Runs
 
