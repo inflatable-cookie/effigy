@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use effigy_containers::policy::render::InterpolationFile;
 use effigy_containers::{ContainerComposeInvocationPlan, ContainerRuntimeInvocationPlan};
 #[cfg(unix)]
 use nix::libc;
@@ -30,19 +29,11 @@ pub enum ComposeRunOutcome {
 pub fn run_compose_plan_capture(
     plan: &ContainerComposeInvocationPlan,
 ) -> Result<Output, EffigyRuntimeError> {
-    run_compose_plan_capture_with_env(plan, &[])
-}
-
-pub fn run_compose_plan_capture_with_env(
-    plan: &ContainerComposeInvocationPlan,
-    env: &[(String, OsString)],
-) -> Result<Output, EffigyRuntimeError> {
-    effigy_containers::exec::run_compose_invocation_capture_with_env(
+    effigy_containers::exec::run_compose_invocation_capture(
         &plan.repo_root,
         &plan.program,
         &plan.args,
         &plan.label,
-        env,
     )
     .map_err(|error| EffigyRuntimeError::task_invocation(error.to_string()))
 }
@@ -65,13 +56,6 @@ pub fn run_runtime_plan_capture(
         })
 }
 
-/// Keeps any temporary interpolation file and the terminal suspension guard
-/// alive for the full lifetime of an inherited-stdio child process.
-pub struct InheritedChildGuard {
-    _interpolation: Option<InterpolationFile>,
-    _terminal: effigy_ui::steps::TerminalGuard,
-}
-
 pub fn spawn_runtime_plan_inherit(
     plan: &ContainerRuntimeInvocationPlan,
 ) -> Result<(std::process::Child, effigy_ui::steps::TerminalGuard), EffigyRuntimeError> {
@@ -80,9 +64,7 @@ pub fn spawn_runtime_plan_inherit(
         &plan.program.to_string_lossy(),
         &plan.args,
         &plan.label,
-        &[],
     )
-    .map(|(child, guard)| (child, guard._terminal))
 }
 
 /// Spawn Barge-prepared `compose logs` with inherited terminal stdio and
@@ -106,24 +88,7 @@ pub fn spawn_compose_logs_inherit(
     } else {
         "docker compose logs"
     };
-    spawn_command_inherit_os(repo_root, &program.to_string_lossy(), &args, label, &[])
-        .map(|(child, guard)| (child, guard._terminal))
-}
-
-/// The child and, when a VM-hosted backend needed interpolation, the file it
-/// reads plus the terminal suspension guard. Keep the guard alive until the
-/// child has exited and been reaped.
-pub fn spawn_compose_plan_inherit_with_env(
-    plan: &ContainerComposeInvocationPlan,
-    env: &[(String, OsString)],
-) -> Result<(std::process::Child, InheritedChildGuard), EffigyRuntimeError> {
-    spawn_command_inherit_os(
-        &plan.repo_root,
-        &plan.program.to_string_lossy(),
-        &plan.args,
-        &plan.label,
-        env,
-    )
+    spawn_command_inherit_os(repo_root, &program.to_string_lossy(), &args, label)
 }
 
 fn spawn_command_inherit_os(
@@ -131,33 +96,15 @@ fn spawn_command_inherit_os(
     program: &str,
     args: &[OsString],
     label: &str,
-    env: &[(String, OsString)],
-) -> Result<(std::process::Child, InheritedChildGuard), EffigyRuntimeError> {
-    let launch = |error: std::io::Error| EffigyRuntimeError::TaskCommandLaunch {
-        command: format!("{label} ({program} {})", format_args(args)),
-        error,
-    };
-    // A VM-hosted Compose backend cannot inherit the host environment; the
-    // shared transform names a file its VM can read. A host backend keeps the
-    // process environment unchanged.
-    let invocation =
-        effigy_containers::policy::render::compose_invocation_args(program.as_ref(), args, env)
-            .map_err(&launch)?;
-    invocation
-        .require_retained_custody_for_interpolation()
-        .map_err(launch)?;
-    let args = invocation.args;
+) -> Result<(std::process::Child, effigy_ui::steps::TerminalGuard), EffigyRuntimeError> {
     let terminal = effigy_ui::steps::suspend_terminal();
     let mut command = Command::new(program);
     command
         .current_dir(repo_root)
-        .args(&args)
+        .args(args)
         .stdin(terminal.inherit_stdio())
         .stdout(terminal.inherit_stdio())
         .stderr(terminal.inherit_stdio());
-    for (key, value) in env {
-        command.env(key, value);
-    }
     #[cfg(unix)]
     // SAFETY: `pre_exec` runs this closure in the forked child before `exec`,
     // where only async-signal-safe work is allowed. `setpgid` is
@@ -172,16 +119,10 @@ fn spawn_command_inherit_os(
     let child = command
         .spawn()
         .map_err(|error| EffigyRuntimeError::TaskCommandLaunch {
-            command: format!("{label} ({program} {})", format_args(&args)),
+            command: format!("{label} ({program} {})", format_args(args)),
             error,
         })?;
-    Ok((
-        child,
-        InheritedChildGuard {
-            _interpolation: invocation.interpolation,
-            _terminal: terminal,
-        },
-    ))
+    Ok((child, terminal))
 }
 
 pub fn terminate_inherited_child_graceful(child: &mut std::process::Child) {
@@ -274,15 +215,12 @@ pub fn run_compose_plan_inherit_with_stop_flag(
     plan: &ContainerComposeInvocationPlan,
     stop_flag: &AtomicBool,
 ) -> Result<ComposeRunOutcome, EffigyRuntimeError> {
-    run_compose_plan_inherit_with_stop_flag_and_env(plan, stop_flag, &[])
-}
-
-pub fn run_compose_plan_inherit_with_stop_flag_and_env(
-    plan: &ContainerComposeInvocationPlan,
-    stop_flag: &AtomicBool,
-    env: &[(String, OsString)],
-) -> Result<ComposeRunOutcome, EffigyRuntimeError> {
-    let (child, _interpolation) = spawn_compose_plan_inherit_with_env(plan, env)?;
+    let (child, _terminal) = spawn_command_inherit_os(
+        &plan.repo_root,
+        &plan.program.to_string_lossy(),
+        &plan.args,
+        &plan.label,
+    )?;
     run_compose_inherit_child_with_stop_flag(child, &plan.label, stop_flag)
 }
 

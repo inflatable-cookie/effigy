@@ -16,6 +16,11 @@ mod policy_support;
 pub mod record_file;
 pub mod report;
 mod runtime;
+mod runtime_secrets;
+pub use runtime_secrets::{
+    runtime_secret_checkout_dir, runtime_secret_stage_dir, validate_runtime_secret_mount,
+    validate_secret_build_contexts,
+};
 pub mod session;
 mod workspace;
 

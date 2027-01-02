@@ -2397,7 +2397,7 @@ volumes:
         let home = tempfile::tempdir().unwrap();
 
         crate::policy_support::with_test_effigy_home(home.path(), || {
-            crate::exec::compose_ops::run_compose_up_with_env_owner(
+            crate::exec::compose_ops::run_compose_up(
                 &root,
                 &policy,
                 &crate::exec::ComposeUpRequest {
@@ -2405,10 +2405,8 @@ volumes:
                     ..Default::default()
                 },
                 "docker compose up",
-                &[],
                 None,
                 &mut |_| {},
-                None,
                 None,
             )
             .expect("compose up succeeds")
@@ -2852,7 +2850,7 @@ volumes:
         let home = tempfile::tempdir().unwrap();
 
         crate::policy_support::with_test_effigy_home(home.path(), || {
-            crate::exec::compose_ops::run_compose_up_with_env_owner(
+            crate::exec::compose_ops::run_compose_up(
                 &root,
                 &policy,
                 &crate::exec::ComposeUpRequest {
@@ -2860,10 +2858,8 @@ volumes:
                     ..Default::default()
                 },
                 "docker compose up",
-                &[],
                 None,
                 &mut |_| {},
-                None,
                 None,
             )
             .expect("existing unlabelled volumes still start")
@@ -3055,7 +3051,7 @@ volumes:
             let home = tempfile::tempdir().unwrap();
 
             let result = crate::policy_support::with_test_effigy_home(home.path(), || {
-                crate::exec::compose_ops::run_compose_up_with_env_owner(
+                crate::exec::compose_ops::run_compose_up(
                     &root,
                     &policy,
                     &crate::exec::ComposeUpRequest {
@@ -3063,10 +3059,8 @@ volumes:
                         ..Default::default()
                     },
                     "docker compose up",
-                    &[],
                     None,
                     &mut |_| {},
-                    None,
                     None,
                 )
             });

@@ -67,7 +67,6 @@ pub(super) fn test_policy(shared_services: Vec<SharedServiceBinding>) -> Effecti
         pull_production_hook: None,
         health_check: None,
         health_timeout_secs: 60,
-        secret_delivery: effigy_manifest::ManifestContainerSecretDelivery::ComposeEnv,
         secret_runtime_dir: None,
         source_secret_runtime_for_deferrals: false,
         workspace_user: None,

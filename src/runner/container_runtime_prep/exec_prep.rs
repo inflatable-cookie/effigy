@@ -5,8 +5,7 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use effigy_containers::exec::{
-    ensure_runtime_backend_running_for_bringup, run_compose_capture_with_env_owner,
-    RetainedComposeOwner,
+    ensure_runtime_backend_running_for_bringup, run_compose_capture_until,
 };
 use effigy_containers::{load_container_exec_working_dir, EffectiveContainerPolicy};
 
@@ -26,7 +25,7 @@ use super::validation::validate_policy_runtime;
 /// context publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runner) enum ExecPrepDisposition {
-    /// Reconcile via `reconcile_owned` and activate or republish the guest context.
+    /// Reconcile via `reconcile_with_reuse` and activate or republish the guest context.
     Reconcile,
     /// This command's own bring-up already applied Compose, staged secrets,
     /// published guest context, and attached `start.holders`.
@@ -75,21 +74,13 @@ pub(in crate::runner) fn prepare_container_exec_runtime(
 fn refresh_reused_runtime_secret_files(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
-    applied_secrets: &std::cell::RefCell<Option<ResolvedContainerSecretRuntime>>,
 ) -> Result<(), RunnerError> {
     use crate::runner::container_command::secret_env;
-    if policy.compose_source != effigy_containers::EffectiveComposeSource::Generated
-        || policy.secret_delivery != effigy_manifest::ManifestContainerSecretDelivery::RuntimeFiles
-    {
-        return Ok(());
-    }
-    let secrets = secret_env::resolve_secret_runtime_for_apply(repo_root, policy)?;
-    secret_env::stage_container_secret_runtime(repo_root, policy, &secrets)?;
-    *applied_secrets.borrow_mut() = Some(secrets);
-    Ok(())
+    let secrets = secret_env::resolve_secret_runtime_for_apply(repo_root)?;
+    secret_env::stage_container_secret_runtime(repo_root, policy, &secrets)
 }
 
-/// Whether `reconcile_owned` repairs colliding ephemeral gateway host ports
+/// Whether `reconcile_with_reuse` repairs colliding ephemeral gateway host ports
 /// before closing its retained custody.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExecPrepGatewayPorts {
@@ -129,9 +120,6 @@ pub(super) fn prepare_container_exec_runtime_for_activation(
     let working_dir = load_container_exec_working_dir(repo_root, container_name)
         .map_err(|error| RunnerError::task_invocation(error.to_string()))?;
     let mut bring_up = None;
-    // The runtime this apply resolved, kept for the runtime-file delivery that
-    // follows exec readiness.
-    let applied_secrets = std::cell::RefCell::new(None::<ResolvedContainerSecretRuntime>);
     run_runtime_prep_steps(
         || Ok(()),
         || {
@@ -147,43 +135,34 @@ pub(super) fn prepare_container_exec_runtime_for_activation(
                                 &policy.name,
                                 None,
                             )?;
-                            refresh_reused_runtime_secret_files(repo_root, policy, &applied_secrets)
+                            refresh_reused_runtime_secret_files(repo_root, policy)
                         },
                     );
                 }
                 ExecPrepDisposition::Reconcile => {}
             }
-            // Task preparation runs the same apply as `container up`: the
-            // shared services are ready before Compose, the same secrets reach the
-            // same Compose args, and Compose recreates only changed services
-            // (effigy#371).
-            // The apply owns this reconcile run's custody, so a secret-bearing
-            // VM Compose launch spawns under it instead of refusing (effigy#1003).
+            // Task preparation and `container up` stage the same runtime files
+            // and ready shared services before Compose. Compose recreates only
+            // services whose configuration changed (effigy#371).
             let failure = std::cell::RefCell::new(None);
-            let result = crate::runner::environment::reconcile_owned(
+            let result = crate::runner::environment::reconcile_with_reuse(
                 repo_root,
                 policy,
                 start.retention,
-                |run, effect, deadline| {
+                |deadline| {
                     prepare_runtime_mounts_stage(repo_root, policy).and_then(|()| run_task_apply(
                         repo_root,
                         policy,
                         start.reconcile_shared_services,
                         crate::runner::container_command::support::ensure_shared_services_running,
-                        |repo_root, policy| {
-                            let secrets = crate::runner::container_command::secret_env::resolve_secret_runtime_for_apply(repo_root, policy)?;
-                            *applied_secrets.borrow_mut() = Some(secrets.clone());
-                            Ok(secrets)
-                        },
-                        |repo_root, policy, args, label, env| {
-                            run_compose_capture_with_env_owner(
+                        crate::runner::container_command::secret_env::resolve_secret_runtime_for_apply,
+                        |repo_root, policy, args, label| {
+                            run_compose_capture_until(
                                 repo_root,
                                 policy,
                                 args,
                                 label,
-                                env,
                                 deadline,
-                                &mut RetainedComposeOwner::new(run, effect),
                             )
                             .map(|_| ())
                             .map_err(RunnerError::from)
@@ -210,12 +189,9 @@ pub(super) fn prepare_container_exec_runtime_for_activation(
                                 crate::runner::environment::ensure_mount_repair_unheld(policy)?;
                                 eprintln!("[info] detached named-volume mount(s) {}; recreating service `{}` to reattach them while preserving named volumes", mounts.join(", "), policy.primary_service);
                                 let args = crate::runner::container_command::detached_recreate_args(policy)?;
-                                let env = applied_secrets.borrow().as_ref()
-                                    .map(crate::runner::container_command::secret_env::compose_env)
-                                    .unwrap_or_default();
-                                run_compose_capture_with_env_owner(
+                                run_compose_capture_until(
                                     repo_root, policy, &args, "docker compose recreate detached volume",
-                                    &env, deadline, &mut RetainedComposeOwner::new(run, effect),
+                                    deadline,
                                 ).map_err(RunnerError::from)?;
                                 Ok(())
                             },
@@ -227,11 +203,6 @@ pub(super) fn prepare_container_exec_runtime_for_activation(
                         {
                             return Ok(());
                         }
-                        let env = applied_secrets
-                            .borrow()
-                            .as_ref()
-                            .map(crate::runner::container_command::secret_env::compose_env)
-                            .unwrap_or_default();
                         let port_repair_deadline = deadline.min(
                             std::time::Instant::now()
                                 + std::time::Duration::from_secs(policy.health_timeout_secs.max(1)),
@@ -239,10 +210,8 @@ pub(super) fn prepare_container_exec_runtime_for_activation(
                         crate::runner::container_command::gateway_registration::repair_ephemeral_gateway_port_collisions_for_bringup(
                             repo_root,
                             policy,
-                            &env,
                             None,
                             Some(port_repair_deadline),
-                            &mut RetainedComposeOwner::new(run, effect),
                             &mut || crate::runner::environment::ensure_mount_repair_unheld(policy),
                         )
                         .map(|_| ())
@@ -254,12 +223,11 @@ pub(super) fn prepare_container_exec_runtime_for_activation(
                     })
                 },
                 || {
-                    refresh_reused_runtime_secret_files(repo_root, policy, &applied_secrets)
-                        .map_err(|error| {
-                            let message = error.to_string();
-                            *failure.borrow_mut() = Some(error);
-                            effigy_containers::environment::BackendError::NotStarted(message)
-                        })
+                    refresh_reused_runtime_secret_files(repo_root, policy).map_err(|error| {
+                        let message = error.to_string();
+                        *failure.borrow_mut() = Some(error);
+                        effigy_containers::environment::BackendError::NotStarted(message)
+                    })
                 },
             );
             let applied = result.map_err(|error| failure.into_inner().unwrap_or(error))?;
@@ -273,12 +241,6 @@ pub(super) fn prepare_container_exec_runtime_for_activation(
         },
         || {
             let binding = ensure_runtime_exec_readiness_stage(repo_root, policy)?;
-            deliver_applied_runtime_secret_files(
-                repo_root,
-                policy,
-                applied_secrets.borrow().as_ref(),
-                &binding,
-            )?;
             if effigy_core::worktree_scope::load_or_create(repo_root)
                 .map_err(|error| {
                     RunnerError::task_invocation(format!("cannot identify checkout scope: {error}"))
@@ -319,81 +281,20 @@ pub(super) fn run_task_apply(
     policy: &EffectiveContainerPolicy,
     reconcile_shared_services: bool,
     ensure_shared: impl FnOnce(&EffectiveContainerPolicy) -> Result<Vec<String>, RunnerError>,
-    secret_env: impl FnOnce(
-        &Path,
-        &EffectiveContainerPolicy,
-    ) -> Result<ResolvedContainerSecretRuntime, RunnerError>,
+    secret_env: impl FnOnce(&Path) -> Result<ResolvedContainerSecretRuntime, RunnerError>,
     run_compose: impl FnOnce(
         &Path,
         &EffectiveContainerPolicy,
         &[OsString],
         &str,
-        &[(String, OsString)],
     ) -> Result<(), RunnerError>,
 ) -> Result<(), RunnerError> {
-    let secrets = secret_env(repo_root, policy)?;
+    let secrets = secret_env(repo_root)?;
     apply_shared_services(policy, reconcile_shared_services, ensure_shared)?;
     crate::runner::container_command::secret_env::stage_container_secret_runtime(
         repo_root, policy, &secrets,
     )?;
-    let env = crate::runner::container_command::secret_env::compose_env(&secrets);
-    let delivery = crate::runner::container_command::secret_env::ComposeDelivery::prepare(
-        repo_root, policy, &secrets,
-    )?;
-    run_runtime_compose_up_stage(repo_root, policy, &env, |root, policy, args, label, env| {
-        let mut args = args.to_vec();
-        if delivery.as_ref().is_some_and(|delivery| delivery.recreate) {
-            args.push("--force-recreate".into());
-        }
-        run_compose(root, policy, &args, label, env)
-    })?;
-    if let Some(delivery) = delivery {
-        delivery.record()?;
-    }
-    Ok(())
-}
-
-/// Write the runtime files this apply resolved, now that the primary service
-/// binding is verified, and report the keys this apply changed under it.
-///
-/// A stack this session started already received them from its `container up`.
-/// A stack this session *reused* may have started when its secrets were
-/// unavailable. Writing the files delivers
-/// them to every process that starts next; a service already running keeps the
-/// values it read, so the delivery names the keys it changed, once, and says
-/// how a startup-only reader gets them. Nothing is carried between applies.
-/// Restarting a live service from inside the apply would stop the very stack
-/// this task is about to run in, so the report is the safe half of "rewrite and
-/// refresh" here.
-pub(super) fn deliver_applied_runtime_secret_files(
-    repo_root: &Path,
-    policy: &EffectiveContainerPolicy,
-    secrets: Option<&ResolvedContainerSecretRuntime>,
-    binding: &effigy_containers::exec::VerifiedComposeContainer,
-) -> Result<(), RunnerError> {
-    let Some(secrets) = secrets else {
-        return Ok(());
-    };
-    let warnings = deliver_applied_runtime_secret_files_with(secrets, |secrets| {
-        crate::runner::container_command::secret_env::materialize_container_secret_runtime(
-            repo_root, policy, secrets, binding,
-        )
-    })?;
-    for warning in warnings {
-        eprintln!("[warn] {warning}");
-    }
-    Ok(())
-}
-
-/// A runtime-file delivery with resolved values writes them after readiness.
-pub(super) fn deliver_applied_runtime_secret_files_with(
-    secrets: &ResolvedContainerSecretRuntime,
-    write: impl FnOnce(&ResolvedContainerSecretRuntime) -> Result<Vec<String>, RunnerError>,
-) -> Result<Vec<String>, RunnerError> {
-    if !crate::runner::container_command::secret_env::writes_runtime_secret_files(secrets) {
-        return Ok(Vec::new());
-    }
-    write(secrets)
+    run_runtime_compose_up_stage(repo_root, policy, run_compose)
 }
 
 /// Start the environment's shared services, unless this apply must leave them

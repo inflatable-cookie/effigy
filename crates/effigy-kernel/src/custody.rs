@@ -235,42 +235,31 @@ struct ProcessRecord {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 enum StoredProcessRecord {
-    Interpolated {
-        interpolation_v1: ProcessRecord,
-        binding: Value,
-    },
+    // Read receipts from earlier journals for process liveness checks.
+    Interpolated { interpolation_v1: ProcessRecord },
     Legacy(ProcessRecord),
 }
 impl StoredProcessRecord {
-    fn into_parts(self) -> (ProcessRecord, Option<Value>) {
-        match self {
-            Self::Interpolated {
-                interpolation_v1,
-                binding,
-            } => (interpolation_v1, Some(binding)),
-            Self::Legacy(record) => (record, None),
-        }
-    }
-
     fn into_record(self) -> ProcessRecord {
-        self.into_parts().0
+        match self {
+            Self::Interpolated { interpolation_v1 } => interpolation_v1,
+            Self::Legacy(record) => record,
+        }
     }
 }
 
 pub(crate) struct ResidueReceipt {
     pub process: ProcessReceipt,
     pub anchor: Option<ProcessIdentity>,
-    pub binding: Option<Value>,
 }
 
 pub(crate) fn residue_receipt(effect: &Effect) -> Option<ResidueReceipt> {
     let value = effect.receipt.as_ref()?;
     let record: StoredProcessRecord = serde_json::from_value(value.clone()).ok()?;
-    let (record, binding) = record.into_parts();
+    let record = record.into_record();
     Some(ResidueReceipt {
         process: record.process,
         anchor: record.anchor,
-        binding,
     })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,7 +334,6 @@ pub struct OwnedProcess {
 #[derive(Debug)]
 pub(crate) struct ProcessCore {
     receipt: ProcessReceipt,
-    pub(crate) interpolation: Option<crate::interpolation::RetainedInterpolation>,
     anchor: Option<ProcessIdentity>,
     /// stdout and stderr logs, fed from the one merged, sanitized redaction.
     logs: [Option<capture::Log>; 2],
@@ -410,20 +398,6 @@ trait ProcessOwner {
     fn intend_process(&mut self, spec: EffectSpec) -> Result<EffectTicket, RunError>;
     fn applied(&mut self, ticket: &EffectTicket, receipt: Value) -> Result<(), RunError>;
     fn ack_process(&mut self, ticket: &EffectTicket) -> Result<(), RunError>;
-    fn retain_interpolation(
-        &mut self,
-        _ticket: &EffectTicket,
-        _file: &mut crate::interpolation::RetainedInterpolation,
-    ) -> Result<(), RunError> {
-        Err(RunError::refused(
-            "interpolation requires a durable checkout Run",
-        ))
-    }
-    fn complete_prelaunch_interpolation(&mut self, _sequence: i64) -> Result<(), RunError> {
-        Err(RunError::refused(
-            "prelaunch interpolation requires a checkout Run",
-        ))
-    }
     fn anchor_image(&self) -> Result<crate::supervise::anchor::Image, RunError>;
     fn capture_log(
         &self,
@@ -434,10 +408,6 @@ trait ProcessOwner {
     fn retain_process(&mut self, sequence: i64, core: Arc<Mutex<ProcessCore>>);
 }
 impl ProcessOwner for Run<'_> {
-    fn complete_prelaunch_interpolation(&mut self, sequence: i64) -> Result<(), RunError> {
-        self.complete_prelaunch_interpolation(sequence)
-    }
-
     fn closure_pin(&self) -> Result<Option<crate::closure::ClosurePin>, RunError> {
         self.checkout_closure_pin()
     }
@@ -459,13 +429,6 @@ impl ProcessOwner for Run<'_> {
     }
     fn ack_process(&mut self, ticket: &EffectTicket) -> Result<(), RunError> {
         self.acknowledge_checkout_process(ticket)
-    }
-    fn retain_interpolation(
-        &mut self,
-        ticket: &EffectTicket,
-        file: &mut crate::interpolation::RetainedInterpolation,
-    ) -> Result<(), RunError> {
-        self.retain_checkout_interpolation(ticket, file)
     }
     fn anchor_image(&self) -> Result<crate::supervise::anchor::Image, RunError> {
         self.anchor_image()
@@ -768,28 +731,6 @@ impl Custody {
             Some(output),
         )
     }
-    /// Spawn only after the same checkout backup holds the exact prepared file
-    /// descriptions and their synced process binding. Drop never unlinks it.
-    pub fn spawn_interpolated(
-        run: &mut Run<'_>,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-        file: crate::interpolation::RetainedInterpolation,
-    ) -> Result<OwnedProcess, SpawnError> {
-        let file = run.retain_prelaunch_interpolation(file)?;
-        run.hold_prelaunch_interpolation(&file)?;
-        Self::spawn_inner_retained(
-            run,
-            spec,
-            cx,
-            None,
-            crate::ctx::Capability::AdapterEffect,
-            true,
-            None,
-            None,
-            Some(file),
-        )
-    }
     // Every parameter is a distinct spawn knob the public entry points set.
     #[allow(clippy::too_many_arguments)]
     fn spawn_inner(
@@ -801,31 +742,6 @@ impl Custody {
         required: bool,
         handoff: Option<OwnedFd>,
         canonical_output: Option<CanonicalOutput>,
-    ) -> Result<OwnedProcess, SpawnError> {
-        Self::spawn_inner_retained(
-            run,
-            spec,
-            cx,
-            registration,
-            capability,
-            required,
-            handoff,
-            canonical_output,
-            None,
-        )
-    }
-    // Every parameter is a distinct spawn knob the public entry points set.
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_inner_retained(
-        run: &mut impl ProcessOwner,
-        spec: ProcessSpec,
-        cx: &EffectContext,
-        registration: Option<Arc<Mutex<crate::remote::stream::RegistrationStream>>>,
-        capability: crate::ctx::Capability,
-        required: bool,
-        handoff: Option<OwnedFd>,
-        canonical_output: Option<CanonicalOutput>,
-        interpolation: Option<Arc<Mutex<crate::interpolation::PrelaunchInterpolation>>>,
     ) -> Result<OwnedProcess, SpawnError> {
         cx.require(capability)
             .map_err(|_| SpawnError::Refused(format!("spawn needs {capability:?}")))?;
@@ -861,9 +777,6 @@ impl Custody {
         let nonce = format!("{}:{}", run.id(), ticket.sequence());
         let image = run.anchor_image()?;
         let closure = run.closure_pin()?;
-        if let Some(file) = &interpolation {
-            lock(file).fork_attempted = true;
-        }
         let mut pending = spawn::Blocked::fork(
             &spec,
             &nonce,
@@ -904,10 +817,10 @@ impl Custody {
             // cannot positively prove. The child is still behind its barrier,
             // so a refusal is a pre-exec reaping, not an unknown workload.
             qualify_anchor(&receipt, anchor.as_ref())?;
-            let record = StoredProcessRecord::Legacy(ProcessRecord {
+            let record = ProcessRecord {
                 process: receipt.clone(),
                 anchor: anchor.clone(),
-            });
+            };
             run.applied(
                 &ticket,
                 serde_json::to_value(record)
@@ -949,9 +862,6 @@ impl Custody {
             };
             let core = Arc::new(Mutex::new(ProcessCore {
                 receipt: receipt.clone(),
-                interpolation: interpolation
-                    .as_ref()
-                    .and_then(|slot| lock(slot).file.take()),
                 anchor,
                 logs,
                 canonical_output,
@@ -993,18 +903,6 @@ impl Custody {
             // After transfer, Blocked no longer reaps; ordinary live custody
             // applies even if `go` has not yet succeeded.
             let admitted = (|| {
-                {
-                    let mut retained = lock(&core);
-                    if let Some(file) = retained.interpolation.as_mut() {
-                        run.retain_interpolation(&ticket, file)?;
-                    }
-                }
-                if let Some(slot) = &interpolation {
-                    let sequence = lock(slot).sequence.ok_or_else(|| {
-                        SpawnError::Refused("prelaunch binding unavailable".into())
-                    })?;
-                    run.complete_prelaunch_interpolation(sequence)?;
-                }
                 // Install live custody before the caller's handoff. A refusal leaves
                 // this exact core in the Run; Blocked still owns the closed barrier
                 // and reaps the pre-exec group. Neither receipt publication nor a
@@ -1741,13 +1639,24 @@ pub(crate) fn settle_effect(
     cx: &CleanupContext,
     mut escalate: impl FnMut() -> bool,
 ) -> (EffectState, Option<String>) {
+    if effect.spec.payload.get("interpolation_prelaunch_v1") == Some(&Value::Bool(true)) {
+        return (
+            EffectState::Residue,
+            Some("legacy Compose interpolation prelaunch requires operator acknowledgement".into()),
+        );
+    }
     let receipt = match effect
         .receipt
         .as_ref()
         .map(|v| serde_json::from_value::<StoredProcessRecord>(v.clone()))
     {
-        Some(Ok(StoredProcessRecord::Interpolated { .. })) if live.is_none() => {
-            return (EffectState::Residue, Some("retained interpolation requires its live descriptor owner; crash residue is Unknown".into()));
+        Some(Ok(StoredProcessRecord::Interpolated { .. })) => {
+            return (
+                EffectState::Residue,
+                Some(
+                    "legacy Compose interpolation residue requires operator acknowledgement".into(),
+                ),
+            );
         }
         Some(Ok(r)) => r.into_record(),
         None if matches!(effect.state, EffectState::Unknown | EffectState::Residue) => {

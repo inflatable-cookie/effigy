@@ -16,11 +16,6 @@ const STDERR_TAIL_MAX: usize = 4 * 1024;
 #[derive(Debug)]
 pub(crate) struct MemoryGuard {
     child: Child,
-    descriptors: Option<std::os::unix::net::UnixDatagram>,
-    has_interpolation: bool,
-    unconfirmed_files: std::collections::BTreeSet<String>,
-    confirmed_files: std::collections::BTreeSet<String>,
-    pending_files: std::collections::BTreeMap<String, u64>,
     pending_finish: Option<u64>,
     pending_terminal_commit: Option<u64>,
     finish_sent: bool,
@@ -74,8 +69,6 @@ pub(super) struct Config {
     pub(super) run: RunId,
     pub(super) fence: Fence,
     pub(super) watch: RawFd,
-    #[serde(default)]
-    pub(super) descriptors: Option<RawFd>,
     /// The checkout this guard settles into when its owner is verifiably gone:
     /// the journal it records the run's honest outcome in (effigy#986).
     pub(super) home: PathBuf,
@@ -97,37 +90,13 @@ pub(super) struct Config {
 enum Message {
     /// A receipt frame names the request it answers, so its acknowledgement
     /// cannot be confused with a late acknowledgement of an earlier frame.
-    Register {
-        effect: Effect,
-        request: u64,
-    },
-    Interpolation {
-        binding: crate::interpolation::Binding,
-        request: u64,
-    },
-    /// Hold-only SCM_RIGHTS custody. This is never process or cleanup authority.
-    Prelaunch {
-        sequence: i64,
-        original: String,
-        location: crate::interpolation::Location,
-        request: u64,
-    },
-    ReleasePrelaunch {
-        sequence: i64,
-        request: u64,
-    },
+    Register { effect: Box<Effect>, request: u64 },
     /// Explicitly close a guard session after the owner has settled its work.
-    Finish {
-        request: u64,
-    },
+    Finish { request: u64 },
     /// The owner committed its foreground terminal row after `Finish`.
-    TerminalRecordCommitted {
-        request: u64,
-    },
+    TerminalRecordCommitted { request: u64 },
     /// The owner confirms settled custody can close without a terminal row.
-    Close {
-        request: u64,
-    },
+    Close { request: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,7 +160,7 @@ impl MemoryGuard {
             purpose,
             deadline_nanos,
         } = start;
-        let (mut child, closure, config, descriptors) = (|| -> Result<_, RunError> {
+        let (mut child, closure, config) = (|| -> Result<_, RunError> {
             // Memory custody never pins or copies an image into runtime state, and
             // never refuses over one: a rebuilt or missing binary beside a
             // foreground run is not a reason to stop it (K1).
@@ -213,9 +182,6 @@ impl MemoryGuard {
                 return Err(RunError::broken("too many foreground gates"));
             }
             let (watch, closure) = ClosurePin::new()?;
-            let (descriptors, receiver) = std::os::unix::net::UnixDatagram::pair()?;
-            let receiver = crate::gate::duplicate_custody(&receiver)?;
-            descriptors.set_write_timeout(Some(ACK_BUDGET))?;
             let config = Config {
                 protocol: HELPER_PROTOCOL,
                 memory: true,
@@ -225,7 +191,6 @@ impl MemoryGuard {
                 run,
                 fence,
                 watch: watch.as_raw_fd(),
-                descriptors: Some(receiver.as_raw_fd()),
                 // The checkout this guard must reopen to record a run whose
                 // owner dies while the guard still holds its gates.
                 home: root.owning_directory().path().to_path_buf(),
@@ -251,14 +216,11 @@ impl MemoryGuard {
                     if libc::fcntl(watch.as_raw_fd(), libc::F_SETFD, 0) < 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    if libc::fcntl(receiver.as_raw_fd(), libc::F_SETFD, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
                     Ok(())
                 });
             }
             let child = command.spawn()?;
-            Ok((child, closure, config, descriptors))
+            Ok((child, closure, config))
         })()
         .map_err(|error| (error, None))?;
         #[cfg(all(test, feature = "fault-injection"))]
@@ -279,11 +241,6 @@ impl MemoryGuard {
         // exact child and its pipes on any subsequent error.
         let mut guard = Self {
             child,
-            descriptors: Some(descriptors),
-            has_interpolation: false,
-            unconfirmed_files: Default::default(),
-            confirmed_files: Default::default(),
-            pending_files: Default::default(),
             pending_finish: None,
             pending_terminal_commit: None,
             finish_sent: false,
@@ -360,11 +317,6 @@ impl MemoryGuard {
         let identity = ident::process_identity(child.id()).verified().cloned();
         Self {
             child,
-            descriptors: None,
-            has_interpolation: false,
-            unconfirmed_files: Default::default(),
-            confirmed_files: Default::default(),
-            pending_files: Default::default(),
             pending_finish: None,
             pending_terminal_commit: None,
             finish_sent: false,
@@ -415,105 +367,12 @@ impl MemoryGuard {
         memory_frame(
             input,
             &Message::Register {
-                effect: effect.clone(),
+                effect: Box::new(effect.clone()),
                 request,
             },
             self.cx.child(Duration::from_secs(30)).operation(),
         )?;
         self.ack(request)
-    }
-    pub(crate) fn owns_interpolation(
-        &self,
-        file: &crate::interpolation::RetainedInterpolation,
-    ) -> bool {
-        file.binding().is_ok_and(|binding| {
-            self.confirmed_files.contains(binding.invocation())
-                && !self.unconfirmed_files.contains(binding.invocation())
-        })
-    }
-    pub(crate) fn has_unconfirmed_files(&self) -> bool {
-        !self.unconfirmed_files.is_empty()
-    }
-    pub(crate) fn has_interpolation(&self) -> bool {
-        self.has_interpolation
-    }
-    pub(crate) fn retain_prelaunch(
-        &mut self,
-        sequence: i64,
-        file: &crate::interpolation::RetainedInterpolation,
-    ) -> Result<(), RunError> {
-        self.verify_retained()?;
-        let request = self.requests.reserve()?;
-        self.has_interpolation = true;
-        let socket = self
-            .descriptors
-            .as_ref()
-            .ok_or_else(|| RunError::refused("helper has no descriptor custody channel"))?;
-        crate::interpolation::channel::send(socket, request, &file.prelaunch_descriptors()?)?;
-        let (original, location) = file.prelaunch_name();
-        memory_frame(
-            self.input
-                .as_mut()
-                .ok_or_else(|| RunError::unavailable("custody input closed"))?,
-            &Message::Prelaunch {
-                sequence,
-                original: original.into(),
-                location: location.clone(),
-                request,
-            },
-            self.cx.child(ACK_BUDGET).operation(),
-        )?;
-        self.ack(request)
-    }
-    pub(crate) fn release_prelaunch(&mut self, sequence: i64) -> Result<(), RunError> {
-        self.verify_retained()?;
-        let request = self.requests.reserve()?;
-        memory_frame(
-            self.input
-                .as_mut()
-                .ok_or_else(|| RunError::unavailable("custody input closed"))?,
-            &Message::ReleasePrelaunch { sequence, request },
-            self.cx.child(ACK_BUDGET).operation(),
-        )?;
-        self.ack(request)
-    }
-    pub(crate) fn retain_interpolation(
-        &mut self,
-        file: &crate::interpolation::RetainedInterpolation,
-    ) -> Result<(), RunError> {
-        self.verify_retained()?;
-        let invocation = file.binding()?.invocation().to_owned();
-        self.unconfirmed_files.insert(invocation.clone());
-        let request = match self.pending_files.get(&invocation) {
-            Some(request) => *request,
-            None => {
-                let request = self.requests.reserve()?;
-                self.pending_files.insert(invocation.clone(), request);
-                request
-            }
-        };
-        let socket = self
-            .descriptors
-            .as_ref()
-            .ok_or_else(|| RunError::refused("helper has no descriptor custody channel"))?;
-        self.has_interpolation = true;
-        crate::interpolation::channel::send(socket, request, &file.descriptors()?)?;
-        memory_frame(
-            self.input
-                .as_mut()
-                .ok_or_else(|| RunError::unavailable("custody input closed"))?,
-            &Message::Interpolation {
-                binding: file.binding()?.clone(),
-                request,
-            },
-            self.cx.child(ACK_BUDGET).operation(),
-        )?;
-        self.ack(request)?;
-        self.pending_files.remove(&invocation);
-        self.unconfirmed_files.remove(&invocation);
-        self.confirmed_files.insert(invocation);
-        crate::fault_point!(InterpolationRegistered)?;
-        Ok(())
     }
     /// Read-only proof that the retained guard is still the exact process this
     /// owner started and that its pipe is still ours.
@@ -621,20 +480,12 @@ impl MemoryGuard {
         self.terminal_expected = true;
     }
 
-    /// Send the owner-settled marker and wait for retained cleanup. The helper
+    /// Send the owner-settled marker and wait for acknowledgement. The helper
     /// keeps its gates after this acknowledgement until the terminal row is
     /// committed or a non-run guard explicitly closes.
     pub(crate) fn finish(&mut self, cx: &CleanupContext) -> Result<(), RunError> {
         if !self.protocol || self.finish_sent {
             return Ok(());
-        }
-        if self.has_unconfirmed_files() {
-            return Err(RunError::unavailable(
-                "interpolation handoff remains unconfirmed",
-            ));
-        }
-        if self.has_interpolation {
-            self.verify_retained()?;
         }
         let request = match self.pending_finish {
             Some(request) => request,
@@ -660,23 +511,7 @@ impl MemoryGuard {
             read_acknowledgement(output, request, cx.operation())
         };
         acknowledgement.map_err(|error| self.with_stderr(error))?;
-        let mut answer = [0];
-        let answer_result = {
-            let output = self.output.as_mut().expect("output checked");
-            frame::read_exact(output, &mut answer, cx.operation())
-        };
-        answer_result.map_err(|_| {
-            self.with_stderr(RunError::unavailable(
-                "foreground sentinel cleanup answer unavailable",
-            ))
-        })?;
-        crate::fault_point!(InterpolationFinishReply)?;
         self.pending_finish = None;
-        if answer != [1] {
-            return Err(RunError::unavailable(
-                "foreground sentinel cleanup remains Unknown",
-            ));
-        }
         self.finish_sent = true;
         Ok(())
     }
@@ -988,9 +823,6 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
     }
     let mut inherited = config.gate_fds.clone();
     inherited.push(config.watch);
-    if let Some(descriptors) = config.descriptors {
-        inherited.push(descriptors);
-    }
     inherited.sort_unstable();
     if config.gate_fds.len() != config.gates
         || inherited.iter().any(|fd| *fd < 128)
@@ -1000,28 +832,6 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
             "invalid or aliased foreground custody descriptors",
         ));
     }
-    let descriptors = match config.descriptors {
-        Some(fd) if fd >= 128 && fd != config.watch => {
-            let stat = crate::fs::fstat(fd)?;
-            if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK
-                || stat.st_uid != crate::fs::operator_uid()
-            {
-                return Err(RunError::refused("untrusted descriptor custody socket"));
-            }
-            // SAFETY: startup created this distinct inherited socket descriptor;
-            // it is outside stdio/gate slots and has no other Rust owner here.
-            let socket = unsafe { std::os::unix::net::UnixDatagram::from_raw_fd(fd) };
-            nix::fcntl::fcntl(
-                &socket,
-                nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
-            )
-            .map_err(io::Error::from)?;
-            socket.set_read_timeout(Some(ACK_BUDGET))?;
-            Some(socket)
-        }
-        None => None,
-        _ => return Err(RunError::refused("invalid descriptor custody socket")),
-    };
     let mut watch = inherited_pipe(config.watch, libc::O_RDONLY)?;
     let mut gates: Vec<OwnedFd> = Vec::new();
     for &raw in &config.gate_fds {
@@ -1047,16 +857,9 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
     output.write_all(&[1])?;
     output.flush()?;
     let mut effects: Vec<Effect> = Vec::new();
-    let mut files: Vec<crate::interpolation::RetainedInterpolation> = Vec::new();
-    let mut prelaunch_files: std::collections::BTreeMap<
-        i64,
-        crate::interpolation::RetainedInterpolation,
-    > = Default::default();
     let mut last_request = 0u64;
     let mut finishing = false;
     let mut terminal_resolved = false;
-    let mut retained_completed = false;
-    let mut last_file: Option<(u64, String)> = None;
     // Registration frames are length-prefixed. Reading the first byte is the
     // only intentionally open wait: owner EOF triggers cleanup, never unlock.
     let mut protocol_error = None;
@@ -1070,17 +873,11 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
                     let request = match serde_json::from_slice(&bytes)? {
                         Message::Finish { request } => {
                             if terminal_resolved || request < last_request || request == 0 {
-                                return Err(RunError::refused("stale retained cleanup request"));
+                                return Err(RunError::refused("stale foreground finish request"));
                             }
                             finishing = true;
-                            let complete = prelaunch_files.is_empty()
-                                && (retained_completed
-                                    || files.is_empty()
-                                    || finish_interpolations(&effects, &mut files, &config)?);
-                            retained_completed |= complete;
                             last_request = request;
                             output.write_all(&request.to_be_bytes())?;
-                            output.write_all(&[u8::from(complete)])?;
                             output.flush()?;
                             return Ok(());
                         }
@@ -1111,52 +908,6 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
                             output.flush()?;
                             return Ok(());
                         }
-                        Message::Prelaunch {
-                            sequence,
-                            original,
-                            location,
-                            request,
-                        } => {
-                            if finishing || request <= last_request || sequence <= 0 {
-                                return Err(RunError::refused("invalid prelaunch custody request"));
-                            }
-                            let socket = descriptors
-                                .as_ref()
-                                .ok_or_else(|| RunError::refused("no descriptor custody socket"))?;
-                            let file =
-                                crate::interpolation::RetainedInterpolation::receive_prelaunch(
-                                    original,
-                                    location,
-                                    crate::interpolation::channel::receive(socket, request)?,
-                                )?;
-                            if let Some(retained) = prelaunch_files.get(&sequence) {
-                                if !retained.same_object(&file) {
-                                    return Err(RunError::refused(
-                                        "prelaunch retry changed its owner",
-                                    ));
-                                }
-                            } else {
-                                if prelaunch_files.len() >= 64 {
-                                    return Err(RunError::refused("too many prelaunch owners"));
-                                }
-                                prelaunch_files.insert(sequence, file);
-                            }
-                            request
-                        }
-                        Message::ReleasePrelaunch { sequence, request } => {
-                            if finishing || request <= last_request {
-                                return Err(RunError::refused("invalid prelaunch release request"));
-                            }
-                            if let Some(file) = prelaunch_files.get(&sequence) {
-                                if !file.prelaunch_unlinked()? {
-                                    return Err(RunError::refused(
-                                        "prelaunch file is not positively unlinked",
-                                    ));
-                                }
-                                prelaunch_files.remove(&sequence);
-                            }
-                            request
-                        }
                         Message::Register { effect, request } => {
                             if finishing {
                                 return Err(RunError::refused("custody is already closing"));
@@ -1168,54 +919,7 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
                                 effects.last().map_or(0, |last| last.sequence),
                                 &config,
                             )?;
-                            effects.push(effect);
-                            request
-                        }
-                        Message::Interpolation { binding, request } => {
-                            if finishing {
-                                return Err(RunError::refused("custody is already closing"));
-                            }
-                            if request < last_request
-                                || (request == last_request
-                                    && last_file.as_ref()
-                                        != Some(&(request, binding.invocation().to_owned())))
-                            {
-                                return Err(RunError::refused("stale interpolation request"));
-                            }
-                            let invocation = binding.invocation().to_owned();
-                            let socket = descriptors
-                                .as_ref()
-                                .ok_or_else(|| RunError::refused("no descriptor custody socket"))?;
-                            let received = crate::interpolation::channel::receive(socket, request)?;
-                            let file = crate::interpolation::RetainedInterpolation::receive(
-                                binding, received,
-                            )?;
-                            if !effects.iter().any(|effect| {
-                                file.matches_effect(effect, config.run, &config.fence)
-                            }) {
-                                return Err(RunError::refused(
-                                    "interpolation binding names no retained process effect",
-                                ));
-                            }
-                            if request == last_request
-                                && !files.iter().any(|retained| retained.same_binding(&file))
-                            {
-                                return Err(RunError::refused(
-                                    "interpolation retry changed its owner",
-                                ));
-                            }
-                            // The actual process receipt and synced binding above are
-                            // required before replacing any hold-only descriptions.
-                            prelaunch_files.retain(|_, retained| !retained.same_object(&file));
-                            if !files.iter().any(|retained| retained.same_binding(&file)) {
-                                if files.len() >= 64 {
-                                    return Err(RunError::refused(
-                                        "too many retained interpolation owners",
-                                    ));
-                                }
-                                files.push(file);
-                            }
-                            last_file = Some((request, invocation));
+                            effects.push(*effect);
                             request
                         }
                     };
@@ -1244,38 +948,12 @@ pub(crate) fn serve(config: serde_json::Value, input: &mut impl Read) -> Result<
         }
     }
     drop(output);
-    let mut interpolation_incomplete = false;
-    if !files.is_empty() || !prelaunch_files.is_empty() {
-        // Retain exact descriptions across caller loss and every Unknown. Each
-        // retry re-enters identity-qualified kernel settlement; no idle lock,
-        // EOF or remembered PGID grants closure or signal authority. The
-        // owner's original ceiling bounds the retry: past it the guard stops,
-        // records incomplete and never presents the retained files as closed.
-        while !prelaunch_files.is_empty() || !finish_interpolations(&effects, &mut files, &config)?
-        {
-            if config.deadline_passed() {
-                interpolation_incomplete = true;
-                break;
-            }
-            let sleep = config
-                .deadline_left()
-                .map_or(Duration::from_millis(100), |left| {
-                    left.min(Duration::from_millis(100))
-                });
-            if sleep.is_zero() {
-                interpolation_incomplete = true;
-                break;
-            }
-            std::thread::sleep(sleep);
-        }
-        retained_completed = !interpolation_incomplete;
-    }
     let budget = config.settlement_budget();
     let cleanup = context(CancelToken::default(), budget)
         .cleanup(budget)
         .map_err(|_| RunError::broken("foreground cleanup overflow"))?;
-    let mut residue = interpolation_incomplete;
-    for effect in effects.iter().rev().filter(|_| !retained_completed) {
+    let mut residue = false;
+    for effect in effects.iter().rev().filter(|_| !finishing) {
         // Exact identity and ready-anchor evidence only. Existing custody
         // settlement never treats a remembered PGID as signalling authority.
         let (state, _) = crate::custody::settle_effect(effect, None, &cleanup, || false);
@@ -1604,34 +1282,6 @@ fn record_owner_loss(
     let _ = crate::run::record_terminal(&cx, &root, &record);
 }
 
-fn finish_interpolations(
-    effects: &[Effect],
-    files: &mut Vec<crate::interpolation::RetainedInterpolation>,
-    config: &Config,
-) -> Result<bool, RunError> {
-    let cleanup = context(CancelToken::default(), Duration::from_secs(5))
-        .cleanup(Duration::from_secs(5))
-        .map_err(|_| RunError::broken("retained cleanup overflow"))?;
-    let mut closed = Vec::new();
-    for effect in effects {
-        closed.push(
-            crate::custody::settle_effect(effect, None, &cleanup, || false).0
-                == EffectState::Released,
-        );
-    }
-    let mut pending = Vec::new();
-    for mut file in files.drain(..) {
-        let authorized = effects.iter().zip(&closed).any(|(effect, closed)| {
-            *closed && file.matches_effect(effect, config.run, &config.fence)
-        });
-        if !authorized || file.cleanup_after_verified_closure().is_err() {
-            pending.push(file);
-        }
-    }
-    *files = pending;
-    Ok(files.is_empty() && closed.iter().all(|closed| *closed))
-}
-
 /// One registration frame's whole validation. Pure, so the request binding and
 /// the retained-receipt rules are provable without a live helper. The request
 /// must strictly advance: a late acknowledgement cannot answer a later frame.
@@ -1876,7 +1526,6 @@ mod tests {
                 generation: crate::id::Generation::new(0),
             },
             watch: 3,
-            descriptors: None,
             home: PathBuf::from("/nonexistent"),
             foreground: true,
             deadline_nanos: None,
@@ -1905,7 +1554,6 @@ mod tests {
                 generation: crate::id::Generation::new(0),
             },
             watch: -1,
-            descriptors: None,
             home: PathBuf::from("/nonexistent"),
             foreground: true,
             deadline_nanos: None,
@@ -1964,7 +1612,6 @@ mod tests {
                 generation: crate::id::Generation::new(0),
             },
             watch: 3,
-            descriptors: None,
             home: PathBuf::from("/nonexistent"),
             foreground: true,
             deadline_nanos: None,

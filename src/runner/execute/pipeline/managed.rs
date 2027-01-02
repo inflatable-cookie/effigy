@@ -1273,6 +1273,14 @@ fn environment_plan(
     }
     let repo = context.repo().to_path_buf();
     let inline = inline_policy(context)?;
+    if inline
+        .as_ref()
+        .is_some_and(|policy| policy.secret_runtime_dir.is_some())
+    {
+        return Err(RunnerError::task_invocation(
+            "managed inline workspaces cannot stage container secrets before Compose starts; use a named container environment for this workspace",
+        ));
+    }
     let named = match context.binding_resolution.binding() {
         ContainerExecutionBinding::Container { name, workspace } if !observe_runtime => Some(
             effigy_containers::load_workspace_policy_for_inspection(
@@ -2040,16 +2048,18 @@ mod tests {
     #[test]
     fn managed_placements_keep_task_values_out_of_commands_and_public_plans() {
         use super::*;
-        for placement in ["host", "inline", "named"] {
+        for placement in ["host", "inline", "named", "inline-container-secrets"] {
             let fixture =
                 effigy_test_support::Fixture::workspace("managed-delivery-plan-").unwrap();
             let root = fixture.path().canonicalize().unwrap();
             let workspace = if placement == "host" {
                 "run_in = \"host\"\n"
+            } else if placement == "inline-container-secrets" {
+                "workspace = \"app\"\ncontainer_lifecycle = true\n"
             } else {
                 "workspace = \"app\"\n"
             };
-            let container = if placement == "inline" {
+            let container = if placement.starts_with("inline") {
                 "container = { image = \"alpine\", mount = \"./:/workspace\" }"
             } else {
                 "container = \"web\""
@@ -2073,6 +2083,10 @@ primary_service = "app"
 working_dir = "/workspace"
 "#
             );
+            let mut manifest = manifest;
+            if placement == "inline-container-secrets" {
+                manifest.push_str("\n[secrets]\nbackend = 'effigy-vault'\n[secrets.keys.token]\ntargets = ['containers']\n");
+            }
             fs::write(root.join("effigy.toml"), manifest).unwrap();
             fs::write(
                 root.join("compose.yaml"),
@@ -2134,6 +2148,26 @@ working_dir = "/workspace"
                 container_handoff: false,
                 host_aliases: &mut host_aliases,
             };
+            if placement == "inline-container-secrets" {
+                assert!(plan.owns_environment);
+                let home = tempfile::tempdir().expect("private Effigy home");
+                effigy_containers::with_test_effigy_home(home.path(), || {
+                    for observe_runtime in [false, true] {
+                        let error = environment_plan(
+                            &context,
+                            &plan,
+                            "run-proof",
+                            &BTreeMap::new(),
+                            observe_runtime,
+                        )
+                        .expect_err("the raw Compose path must refuse before startup");
+                        assert!(error
+                            .to_string()
+                            .contains("use a named container environment"));
+                    }
+                });
+                continue;
+            }
             let secret = "plan-proof-task-secret";
             let workloads = managed_workloads(
                 &context,
@@ -2409,7 +2443,6 @@ working_dir = "/workspace"
             pull_production_hook: None,
             health_check: None,
             health_timeout_secs: 60,
-            secret_delivery: effigy_manifest::ManifestContainerSecretDelivery::ComposeEnv,
             secret_runtime_dir: None,
             source_secret_runtime_for_deferrals: false,
             workspace_user: None,

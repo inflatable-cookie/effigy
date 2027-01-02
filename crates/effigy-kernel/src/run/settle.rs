@@ -166,7 +166,6 @@ impl Run<'_> {
         adapter: &mut impl SettlementAdapter,
         successor: Option<(RunId, Generation)>,
     ) -> Result<Outcome<Settled>, RunError> {
-        self.cleanup_prelaunch_interpolations()?;
         let cx = cleanup_effects(cleanup)?;
         if !self.holds_owner_gate()? {
             return Err(RunError::broken("a settle without its owner gate"));
@@ -253,51 +252,15 @@ impl Run<'_> {
                         EffectState::Released
                     }
                 } else if effect.spec.kind == crate::custody::KIND {
-                    if effect.spec.payload.get("interpolation_prelaunch_v1")
-                        == Some(&Value::Bool(true))
-                    {
-                        let complete = self.prelaunch_interpolations.iter().any(|slot| {
-                            let slot = slot
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            slot.sequence == Some(effect.sequence) && slot.file.is_none()
-                        });
-                        if !complete {
-                            return Err(RunError::unavailable(
-                                "prelaunch interpolation requires its exact live owner",
-                            ));
-                        }
-                        self.store.transaction_within(
-                            &cx,
-                            BusyWait::AtLeast(SETTLE_BUSY_WAIT),
-                            |txn| {
-                                journal::write_effect(
-                                    txn,
-                                    self.id,
-                                    effect.sequence,
-                                    EffectState::Released,
-                                    None,
-                                    None,
-                                )
-                            },
-                        )?;
-                        continue;
-                    }
                     // The same core must survive an Unknown or a lost settlement
                     // response while a recoverable Run is returned to its caller.
                     // The Run owns it until the Run itself is released.
                     let live = self.processes.get(&effect.sequence).cloned();
                     let diagnostic = live.clone();
-                    let has_interpolation = live.as_ref().is_some_and(|core| {
-                        core.lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .interpolation
-                            .is_some()
-                    });
                     // Stop can be inside its grace wait when a front end sends its
                     // second interrupt. Read the fenced durable mailbox here too;
                     // no transaction or new writer spans process I/O (K4/K14).
-                    let (mut state, mut reason) =
+                    let (state, reason) =
                         crate::custody::settle_effect(effect, live, cleanup, || {
                             if let Some((run, generation)) = successor {
                                 return self.recovery_escalated(run, generation).unwrap_or(false);
@@ -308,18 +271,6 @@ impl Run<'_> {
                                     .any(|r| matches!(r.action, RequestAction::Escalate))
                             })
                         });
-                    if state == EffectState::Released
-                        && (has_interpolation
-                            || effect
-                                .receipt
-                                .as_ref()
-                                .is_some_and(|receipt| receipt.get("interpolation_v1").is_some()))
-                    {
-                        if let Err(error) = self.finish_interpolation_custody(cleanup) {
-                            state = EffectState::Residue;
-                            reason = Some(error.to_string());
-                        }
-                    }
                     if let Some(core) = diagnostic {
                         stderr_tail = crate::custody::diagnostic_tail(&core);
                     }
@@ -715,7 +666,6 @@ pub(crate) fn settle_interrupted_wait(
         machine_startup: None,
         checkout_custody: None,
         ancestor_closure: None,
-        prelaunch_interpolations: Default::default(),
         processes: Default::default(),
     }
     .settle(cleanup, adapter)

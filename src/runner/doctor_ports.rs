@@ -204,6 +204,10 @@ fn collect_runtime_diagnostics_with_advice_mode(
     // in force, or why Effigy fell back to the default temp directory.
     append_scratch_diagnostics(&mut diagnostics);
 
+    if let Some(home) = effigy_containers::effigy_home() {
+        append_legacy_compose_env_diagnostics(&home, &mut diagnostics);
+    }
+
     // A parked sentinel holds this checkout's gates after owner-loss with an
     // unproved closure (effigy#1034). Report it before any container-policy
     // early return so `doctor` still names the holder.
@@ -572,6 +576,48 @@ fn append_parked_sentinel_diagnostics(
     }
 }
 
+/// Inspect directory entries only. This directory may contain plaintext secrets
+/// and can still belong to an invocation started with an older Effigy.
+fn append_legacy_compose_env_diagnostics(
+    effigy_home: &Path,
+    diagnostics: &mut DoctorRuntimeDiagnostics,
+) {
+    use std::fs;
+    use std::io;
+
+    let directory = effigy_home.join("compose-env");
+    let count = (|| {
+        if !fs::symlink_metadata(&directory)?.is_dir() {
+            return Err(io::Error::other("expected a directory without a symlink"));
+        }
+        fs::read_dir(&directory)?.try_fold(0, |count, entry| {
+            Ok(count + usize::from(entry?.file_type()?.is_file()))
+        })
+    })();
+    let evidence = match count {
+        Ok(0) => return,
+        Ok(count) => format!(
+            "{count} file(s) remain in the retired Compose environment directory `{}`. They may contain secrets.",
+            directory.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => format!(
+            "Could not count files in the retired Compose environment directory `{}` ({error}).",
+            directory.display()
+        ),
+    };
+    diagnostics.findings.push(DoctorFinding {
+        check_id: check_id::RUNTIME_LEGACY_COMPOSE_ENV.to_owned(),
+        severity: DoctorSeverity::Warning,
+        evidence,
+        remediation: format!(
+            "After all older Effigy and Compose invocations have stopped, verify the directory belongs to you and remove it manually with `rm -r -- {}`.",
+            effigy_core::shell::shell_quote(&directory.to_string_lossy()),
+        ),
+        fixable: false,
+    });
+}
+
 /// Report the user-configured per-run scratch root: what runs under it, or
 /// why Effigy fell back to the default temp directory. The reason is an
 /// observation, never a failure.
@@ -732,9 +778,9 @@ mod tests {
     use effigy_doctor::{check_id, DoctorRuntimeDiagnostics, DoctorSeverity};
 
     use super::{
-        append_workspace_ownership_diagnostics, colima_list_reports_running,
-        docker_context_mismatch_warning, is_primary_service_running_with_deadline,
-        workspace_ownership_finding,
+        append_legacy_compose_env_diagnostics, append_workspace_ownership_diagnostics,
+        colima_list_reports_running, docker_context_mismatch_warning,
+        is_primary_service_running_with_deadline, workspace_ownership_finding,
     };
     use crate::contract_test_support::{lock_test, EnvGuard};
     use crate::runner::scripted_doctor::{
@@ -745,6 +791,31 @@ mod tests {
         compose_backend_with_deadline, diagnose_workspace_ownership, rust_nested_probe_paths,
         WorkspaceOwnershipProbeStatus,
     };
+
+    #[test]
+    fn doctor_counts_legacy_secret_files_without_reading_or_deleting_them() {
+        let home = tempfile::tempdir().expect("fixture home");
+        let directory = home.path().join("compose-env");
+        std::fs::create_dir(&directory).unwrap();
+        let interpolation = directory.join("compose-fixture.env");
+        let quarantine = directory.join(".rm-fixture");
+        let contents = "fixture-content-must-stay-private";
+        effigy_test_support::write_private_fixture(&interpolation, contents.as_bytes()).unwrap();
+        effigy_test_support::write_private_fixture(&quarantine, contents.as_bytes()).unwrap();
+
+        let mut diagnostics = DoctorRuntimeDiagnostics::default();
+        append_legacy_compose_env_diagnostics(home.path(), &mut diagnostics);
+        let [finding] = diagnostics.findings.as_slice() else {
+            panic!("expected one legacy Compose finding");
+        };
+        assert_eq!(finding.check_id, check_id::RUNTIME_LEGACY_COMPOSE_ENV);
+        assert!(finding.evidence.starts_with("2 file(s)"));
+        assert!(!finding.evidence.contains(contents));
+        assert!(!finding.remediation.contains(contents));
+        assert!(finding.remediation.contains("rm -r --"));
+        assert!(!finding.fixable);
+        assert!(interpolation.is_file() && quarantine.is_file());
+    }
 
     #[test]
     fn fs_events_warn_while_the_colima_profile_relays_through_mount_inotify_too() {

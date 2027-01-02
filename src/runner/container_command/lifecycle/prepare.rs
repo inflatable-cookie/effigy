@@ -130,12 +130,11 @@ fn prepare_container_up_with_loader(
     validate_container_policy(repo_root, &policy)?;
     crate::runner::host_process::validate_host_process_preflight(repo_root, &policy)?;
     validate_compose_backend_runtime(repo_root, &policy)?;
-    let secret_runtime = resolve_container_secret_runtime(repo_root, &policy, secrets_required())?;
+    let secret_runtime = resolve_container_secret_runtime(repo_root, secrets_required())?;
     // Resolved here, before the runtime starts anything, and held in memory
     // until the host processes start at the end of the bring-up.
     let host_process_secrets =
         crate::runner::task_secrets::resolve_declared_host_process_secrets(repo_root, &policy)?;
-    let compose_secret_env = secret_env::compose_env(&secret_runtime);
     let mut warnings = colima_profile_warnings(&policy, repo_root);
     // A declared container key this bring-up could not deliver is reported
     // here, before the slow Compose work, and again in the bring-up's JSON
@@ -188,7 +187,6 @@ fn prepare_container_up_with_loader(
         requested_container: name.map(str::to_owned),
         secret_runtime,
         host_process_secrets,
-        compose_secret_env,
         warnings,
         attach_mode,
         colima_started,

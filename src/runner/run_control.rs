@@ -918,11 +918,13 @@ fn release(
 }
 
 /// `effigy run acknowledge <run>`: verify a `closed` + `incomplete` run has no
-/// live recorded processes or process groups, remove any orphaned temporary
-/// interpolation file, and record `runs.residue_ack`.
+/// live recorded processes or process groups and record `runs.residue_ack`.
 fn acknowledge(checkout: &Path, selector: &str, json: bool) -> Result<String, RunnerError> {
     let record = find(checkout, selector)?;
     let outcome = acknowledge_run(&record)?;
+    let legacy_notice = outcome.legacy_interpolation_recorded.then_some(
+        "the journal records retired Compose interpolation; run `effigy doctor` for manual cleanup instructions",
+    );
     if json {
         return Ok(json_text(&AcknowledgedPayload {
             schema: RUN_SCHEMA,
@@ -931,18 +933,10 @@ fn acknowledge(checkout: &Path, selector: &str, json: bool) -> Result<String, Ru
             task: &record.task,
             acknowledged: true,
             acknowledged_at_epoch_ms: outcome.acknowledged_at_ms,
-            removed_interpolation_files: outcome
-                .removed_interpolation_files
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect(),
-            skipped_interpolation_files: outcome
-                .skipped_interpolation_files
-                .iter()
-                .map(|entry| SkippedCleanupView {
-                    path: entry.path.as_ref().map(|path| path.display().to_string()),
-                    reason: entry.reason.clone(),
-                })
+            removed_interpolation_files: [],
+            skipped_interpolation_files: legacy_notice
+                .map(|reason| SkippedCleanupView { path: None, reason })
+                .into_iter()
                 .collect(),
         }));
     }
@@ -951,35 +945,11 @@ fn acknowledge(checkout: &Path, selector: &str, json: bool) -> Result<String, Ru
     } else {
         format!(" (task {})", record.task)
     };
-    let mut lines = vec![if outcome.removed_interpolation_files.is_empty() {
-        format!("run {}{} residue acknowledged", outcome.run, task_note)
-    } else {
-        let paths = outcome
-            .removed_interpolation_files
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "run {}{} residue acknowledged; removed {} orphaned interpolation file(s): {}",
-            outcome.run,
-            task_note,
-            outcome.removed_interpolation_files.len(),
-            paths
-        )
-    }];
-    for skipped in &outcome.skipped_interpolation_files {
-        let location = skipped
-            .path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "<compose-env>".to_owned());
-        lines.push(format!(
-            "warning: skipped interpolation cleanup for {location}: {}",
-            skipped.reason
-        ));
+    let mut text = format!("run {}{} residue acknowledged", outcome.run, task_note);
+    if let Some(notice) = legacy_notice {
+        text.push_str(&format!("\nwarning: {notice}"));
     }
-    Ok(lines.join("\n"))
+    Ok(text)
 }
 
 fn parked_holder(
@@ -1413,14 +1383,14 @@ struct AcknowledgedPayload<'a> {
     task: &'a str,
     acknowledged: bool,
     acknowledged_at_epoch_ms: i64,
-    removed_interpolation_files: Vec<String>,
+    removed_interpolation_files: [&'static str; 0],
     skipped_interpolation_files: Vec<SkippedCleanupView>,
 }
 
 #[derive(Serialize)]
 struct SkippedCleanupView {
-    path: Option<String>,
-    reason: String,
+    path: Option<&'static str>,
+    reason: &'static str,
 }
 
 /// Retained foreground custody for an unknown outcome with no readable

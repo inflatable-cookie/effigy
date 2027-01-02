@@ -2621,6 +2621,17 @@ fn install_fake_container_runtime(
         shell_quote(&fixture_inspect),
         shell_quote(&fixture_volumes)
     );
+    let fixture_context = fixture_context
+        + r#"
+check_runtime_secret_files() {
+  if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ]; then
+    test -z "${DATABASE_URL+x}"
+    test -s "$EFFIGY_TEST_RUNTIME_SECRET_DIR/runtime.env"
+    test -s "$EFFIGY_TEST_RUNTIME_SECRET_DIR/runtime.json"
+    printf 'runtime files ready\n' >> "$EFFIGY_TEST_RUNTIME_SECRET_READ"
+  fi
+}
+"#;
 
     write_executable(
         &colima,
@@ -2657,20 +2668,6 @@ if [ "${1:-}" = "ssh" ]; then
 fi
 case "$*" in
   *"nerdctl --profile "*)
-    if [ -n "${EFFIGY_TEST_COLIMA_ENV_FILE_LOG:-}" ]; then
-      env_pending=0
-      for env_arg in "$@"; do
-        if [ "$env_pending" = 1 ]; then
-          {
-            printf "env-file %s\n" "$env_arg"
-            /bin/cat "$env_arg" 2>/dev/null || true
-          } >> "$EFFIGY_TEST_COLIMA_ENV_FILE_LOG"
-          env_pending=0
-          continue
-        fi
-        if [ "$env_arg" = "--env-file" ]; then env_pending=1; fi
-      done
-    fi
     subcmd=""
     for arg in "$@"; do
       case "$arg" in
@@ -2682,6 +2679,7 @@ case "$*" in
     done
     case "$subcmd" in
       up)
+        check_runtime_secret_files
         # Acowtancy #756's race: nerdctl's restart manager settled a container
         # between Compose's create and start when the file it was handed named a
         # restart policy, and Compose reported the create as failed.
@@ -3106,9 +3104,16 @@ if [ "${1:-}" = "volume" ] && [ "${2:-}" = "inspect" ]; then
 fi
 case "$subcmd" in
   up)
+    check_runtime_secret_files
+    if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ]; then
+      : > "$EFFIGY_TEST_SERVICE_STATE_FILE"
+    fi
     printf "compose-up\n"
     ;;
   ps)
+    if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ] && [ ! -f "$EFFIGY_TEST_SERVICE_STATE_FILE" ]; then
+      exit 0
+    fi
     case "$*" in
       *"--format"*)
         case "$*" in
@@ -3237,6 +3242,9 @@ case "$subcmd" in
     esac
     ;;
   down)
+    if [ -n "${EFFIGY_TEST_RUNTIME_SECRET_DIR:-}" ]; then
+      rm -f "$EFFIGY_TEST_SERVICE_STATE_FILE"
+    fi
     printf "compose-down\n"
     ;;
   update)
@@ -4235,6 +4243,7 @@ fn cli_container_data_pull_production_json_reports_hook_contract() {
         std::env::var("PATH").expect("PATH")
     );
 
+    let home = effigy_test_support::short_tempdir("pull-prod-home-").expect("private home");
     let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
         .arg("container")
         .arg("data")
@@ -4244,11 +4253,8 @@ fn cli_container_data_pull_production_json_reports_hook_contract() {
         .arg(&root)
         .arg("--json")
         .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
-        )
+        .env("HOME", home.path())
+        .env("EFFIGY_TEST_CONTAINERS_HOME", home.path().join(".effigy"))
         .env("PATH", path)
         .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
         .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
@@ -4453,8 +4459,6 @@ fn cli_container_up_detached_starts_colima_and_reports_ready() {
     assert_eq!(parsed["result"]["colima_started"], true);
     assert_eq!(parsed["result"]["health"], "ready");
     let colima_invocations = fs::read_to_string(&colima_args).expect("read colima args");
-    // v0.15 renders an isolated Compose env file, so the `--env-file` input
-    // sits between `compose` and the first `-f` generation input.
     let compose_up = colima_invocations
         .lines()
         .find(|line| line.contains("nerdctl --profile dev -- compose "))
@@ -4469,93 +4473,216 @@ fn cli_container_up_detached_starts_colima_and_reports_ready() {
     );
 }
 
-/// A secret-bearing Compose launch on the Colima fallback runs in retained
-/// kernel custody: the VM reader is handed its interpolation file, the value
-/// never reaches Effigy's output, and the file is gone once the group closed
-/// (Tom's #534 ruling, effigy#1003).
 #[test]
-fn cli_container_up_detached_delivers_a_secret_bearing_compose_env_through_custody() {
-    const SENTINEL: &str = "postgres://fixture/effigy-retained-1003";
-    let private = effigy_test_support::Fixture::workspace("effigy-158-private-")
-        .expect("exclusive fake runtime fixture");
-    let root = fs::canonicalize(private.path()).expect("canonical fixture root");
-    fs::write(root.join("package.json"), "{}\n").expect("fixture marker");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health");
-    let port = listener.local_addr().expect("addr").port();
-    write_container_fixture_without_host_ports(
-        &root,
-        Some(&format!("tcp://127.0.0.1:{port}")),
-        "./app:/workspace",
-    );
-    append_required_container_secret(&root);
-    write_locked_test_vault(&root, "vault-passphrase", &[("database_url", SENTINEL)]);
-    let (bin_dir, colima_state) = install_fake_container_runtime(&root);
-    let docker_args = root.join("docker-args.log");
-    let colima_args = root.join("colima-args.log");
-    let env_files = root.join("colima-env-files.log");
-    let log_follow = root.join("log-follow.marker");
-    let path = format!(
-        "{}:{}",
-        bin_dir.display(),
-        std::env::var("PATH").expect("PATH")
-    );
-    let output = Command::new(env!("CARGO_BIN_EXE_effigy"))
-        .arg("container")
-        .arg("up")
-        .arg("--repo")
-        .arg(&root)
-        .arg("--detach")
-        .arg("--json")
-        .env("NO_COLOR", "1")
-        .env("HOME", private_home(&root))
-        .env(
-            "EFFIGY_TEST_CONTAINERS_HOME",
-            private_home(&root).join(".effigy"),
+fn cli_container_up_default_secret_delivery_uses_runtime_files_on_both_backends() {
+    const VALUES: [&str; 2] = ["container-fixture-value-one", "container-fixture-value-two"];
+    for backend in ["docker", "colima"] {
+        let private = effigy_test_support::Fixture::workspace("effigy-runtime-files-")
+            .expect("exclusive fake runtime fixture");
+        let root = fs::canonicalize(private.path()).expect("canonical fixture root");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind health");
+        let port = listener.local_addr().expect("addr").port();
+        fs::create_dir_all(root.join("app")).expect("checkout source");
+        fs::write(
+            root.join("effigy.toml"),
+            format!(
+                r#"
+[containers]
+default = "web"
+[containers.web]
+driver = "colima"
+profile = "dev"
+project_name = "fixture-web-dev"
+primary_service = "app"
+working_dir = "/workspace"
+[containers.web.health]
+check = "tcp://127.0.0.1:{port}"
+timeout_secs = 2
+[containers.web.host]
+mounts = ["./app:/workspace"]
+[containers.web.services.app]
+catalog = "checkout-copy"
+"#
+            ),
         )
-        .env("EFFIGY_SECRET_PASSPHRASE", "vault-passphrase")
-        .env("PATH", path)
-        .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
-        .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
-        .env("EFFIGY_TEST_COLIMA_ENV_FILE_LOG", &env_files)
-        .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
-        .env(
-            "EFFIGY_TEST_SERVICE_STATE_FILE",
-            root.join("service-running"),
+        .expect("manifest");
+        let catalog = root.join("infra/dev/catalog/checkout-copy");
+        fs::create_dir_all(&catalog).expect("catalog");
+        fs::write(
+            catalog.join("service.toml"),
+            "[service]\nname = 'checkout-copy'\ndescription = 'Fixture build'\n",
         )
-        .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
-        .env("EFFIGY_TEST_CONTAINER_UP_UNBOUNDED_OBSERVATIONS", "1")
-        .output_owned()
-        .expect("run effigy");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "up failed: {output:?}");
-    let parsed = parse_stdout_json(&output);
-    assert_eq!(parsed["result"]["schema"], "effigy.container.up.v1");
-    assert_eq!(parsed["result"]["health"], "ready");
-    assert!(
-        !stdout.contains(SENTINEL) && !stderr.contains(SENTINEL),
-        "the value never reaches Effigy's own output: {stdout}\n{stderr}"
-    );
-    let handed = fs::read_to_string(&env_files).expect("the fake VM reader ran");
-    assert!(
-        handed.contains(&format!("DATABASE_URL={SENTINEL}")),
-        "the VM reader was handed the value through its env file: {handed}"
-    );
-    let compose_env = private_home(&root).join(".effigy/compose-env");
-    let leftover: Vec<String> = fs::read_dir(&compose_env)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|name| name.starts_with("compose-") && name.ends_with(".env"))
-                .collect()
+        .unwrap();
+        fs::write(
+            catalog.join("compose.fragment.yml"),
+            format!("services:\n  '{{{{ service_name }}}}':\n    build:\n      context: '{}'\n      dockerfile: Dockerfile\n    command: [sh, -lc, 'sleep 3600']\n", root.display()),
+        ).expect("write checkout build");
+        fs::write(root.join("Dockerfile"), "FROM alpine:3.20\nCOPY . /app\n")
+            .expect("write checkout-copying Dockerfile");
+        append_required_container_secret(&root);
+        let (bin_dir, colima_state) = install_fake_container_runtime(&root);
+        let docker_args = root.join("docker-args.log");
+        let colima_args = root.join("colima-args.log");
+        let log_follow = root.join("log-follow.marker");
+        let read_marker = root.join("backend-saw-runtime-files");
+        let private_home = tempfile::tempdir().expect("private home outside the build context");
+        let home = private_home.path().canonicalize().expect("canonical home");
+        let runtime_dir = effigy_containers::with_test_effigy_home(&home.join(".effigy"), || {
+            effigy_containers::runtime_secret_stage_dir(&root, "web")
         })
-        .unwrap_or_default();
-    assert!(
-        leftover.is_empty(),
-        "verified closure removed the interpolation file: {leftover:?}"
-    );
+        .expect("runtime directory");
+        assert!(!runtime_dir.starts_with(&root));
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").expect("PATH")
+        );
+        let run = |command: &str| {
+            Command::new(env!("CARGO_BIN_EXE_effigy"))
+                .args(["container", command, "--repo"])
+                .arg(&root)
+                .args(if command == "up" {
+                    &["--detach", "--json"][..]
+                } else {
+                    &["--json"]
+                })
+                .env("NO_COLOR", "1")
+                .env("HOME", &home)
+                .env("EFFIGY_TEST_CONTAINERS_HOME", home.join(".effigy"))
+                .env("EFFIGY_COMPOSE_BACKEND", backend)
+                .env("EFFIGY_SECRET_PASSPHRASE", "vault-passphrase")
+                .env_remove("DATABASE_URL")
+                .env("PATH", &path)
+                .env("EFFIGY_TEST_DOCKER_ARGS_FILE", &docker_args)
+                .env("EFFIGY_TEST_COLIMA_ARGS_FILE", &colima_args)
+                .env("EFFIGY_TEST_COLIMA_STATE_FILE", &colima_state)
+                .env(
+                    "EFFIGY_TEST_SERVICE_STATE_FILE",
+                    root.join("service-running"),
+                )
+                .env("EFFIGY_TEST_LOG_FOLLOW_FILE", &log_follow)
+                .env("EFFIGY_TEST_CONTAINER_UP_UNBOUNDED_OBSERVATIONS", "1")
+                .env("EFFIGY_TEST_RUNTIME_SECRET_DIR", &runtime_dir)
+                .env("EFFIGY_TEST_RUNTIME_SECRET_READ", &read_marker)
+                .output_owned()
+                .expect("run effigy")
+        };
+
+        for value in VALUES {
+            write_locked_test_vault(&root, "vault-passphrase", &[("database_url", value)]);
+            let output = run("up");
+            assert!(output.status.success(), "{backend} up failed: {output:?}");
+            let report = parse_stdout_json(&output);
+            assert_eq!(report["result"]["schema"], "effigy.container.up.v1");
+            assert_eq!(report["result"]["health"], "ready");
+            let env_file = runtime_dir.join("runtime.env");
+            let json_file = runtime_dir.join("runtime.json");
+            let env = fs::read_to_string(&env_file).expect("runtime.env");
+            let json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&json_file).expect("runtime.json"))
+                    .expect("runtime JSON");
+            assert!(env.contains(value), "the env file holds the current value");
+            assert!(
+                json["DATABASE_URL"] == value,
+                "the JSON file holds the current value"
+            );
+            for (path, mode) in [
+                (&runtime_dir, 0o700),
+                (&env_file, 0o600),
+                (&json_file, 0o600),
+            ] {
+                assert_eq!(
+                    fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    mode
+                );
+            }
+            for stream in [&output.stdout, &output.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(
+                    VALUES.iter().all(|value| !text.contains(value)),
+                    "secret in output"
+                );
+            }
+        }
+        assert_eq!(fs::read_to_string(&read_marker).unwrap().lines().count(), 2);
+        let invocations = fs::read_to_string(if backend == "docker" {
+            &docker_args
+        } else {
+            &colima_args
+        })
+        .expect("selected backend received argv");
+        assert!(!invocations.contains("--env-file"));
+        assert!(!invocations.contains("--force-recreate"));
+        let mount = format!("{}:/run/effigy/secrets:ro", runtime_dir.display());
+        assert!(compose_inputs(&invocations).iter().any(|path| {
+            let rendered = fs::read_to_string(path).expect("rendered Compose file");
+            assert!(
+                VALUES.iter().all(|value| !rendered.contains(value)),
+                "secret in Compose"
+            );
+            let compose: serde_yaml::Value = serde_yaml::from_str(&rendered).unwrap();
+            let build = &compose["services"]["app"]["build"];
+            let context = build["context"].as_str().map(std::path::PathBuf::from);
+            rendered.contains(&mount)
+                && context.as_deref() == Some(root.as_path())
+                && build["dockerfile"].as_str() == Some("Dockerfile")
+        }));
+        assert!(!home.join(".effigy/compose-env").exists());
+        assert_runtime_fixture_only_has_secrets_in_delivery_files(&root, &runtime_dir, &VALUES);
+        assert_runtime_fixture_only_has_secrets_in_delivery_files(&home, &runtime_dir, &VALUES);
+        let down = run("down");
+        assert!(down.status.success(), "{backend} down failed: {down:?}");
+        assert!(!runtime_dir.exists());
+
+        let fragment = catalog.join("compose.fragment.yml");
+        let previous = fs::read_to_string(&fragment).expect("read build fragment");
+        fs::write(
+            &fragment,
+            previous.replace(root.to_str().unwrap(), home.to_str().unwrap()),
+        )
+        .expect("point the build at an ancestor of the secret store");
+        let refused = run("up");
+        assert!(!refused.status.success(), "unsafe build reached Compose");
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(
+            output.contains("build context overlaps Effigy runtime secret storage"),
+            "{output}"
+        );
+        assert_eq!(fs::read_to_string(&read_marker).unwrap().lines().count(), 2);
+    }
+}
+
+/// Check the fake backend's argv and retained logs, the render, and the
+/// fixture's journals and reports without printing any matched bytes.
+fn assert_runtime_fixture_only_has_secrets_in_delivery_files(
+    directory: &std::path::Path,
+    runtime_dir: &std::path::Path,
+    values: &[&str],
+) {
+    for entry in fs::read_dir(directory).expect("fixture directory") {
+        let entry = entry.expect("fixture entry");
+        let path = entry.path();
+        let kind = entry.file_type().expect("fixture entry type");
+        if kind.is_dir() {
+            assert_runtime_fixture_only_has_secrets_in_delivery_files(&path, runtime_dir, values);
+        } else if kind.is_file()
+            && path != runtime_dir.join("runtime.env")
+            && path != runtime_dir.join("runtime.json")
+        {
+            let bytes = fs::read(&path).expect("fixture entry bytes");
+            assert!(
+                values.iter().all(|value| !bytes
+                    .windows(value.len())
+                    .any(|candidate| candidate == value.as_bytes())),
+                "a secret reached {}",
+                path.display()
+            );
+        }
+    }
 }
 
 #[test]
@@ -4674,9 +4801,7 @@ fn compose_inputs(log: &str) -> std::collections::BTreeSet<String> {
 
 /// Keep the fake-runtime up proofs in one libtest process so concurrent
 /// cold activations exercise their original budgets and report full JSON errors.
-/// The secret-bearing case is here on purpose: it runs the same cold activation
-/// and adds retained custody, so a custody admission that serialised the
-/// cohort would fail here rather than in a quiet isolated process.
+/// The runtime-file case covers secret staging during concurrent activations.
 #[test]
 fn shared_cli_container_up_cohort() {
     let mut command = Command::new(std::env::current_exe().expect("CLI test binary"));
@@ -4702,7 +4827,7 @@ fn shared_cli_container_up_cohort() {
     let stdout = String::from_utf8(output.stdout).expect("cohort stdout");
     for test in [
         "cli_container_up_detached_starts_colima_and_reports_ready",
-        "cli_container_up_detached_delivers_a_secret_bearing_compose_env_through_custody",
+        "cli_container_up_default_secret_delivery_uses_runtime_files_on_both_backends",
         "cli_container_up_null_dns_overlay_reaches_fake_colima_and_keeps_budget_refusal",
         "cli_container_up_applies_the_restart_policy_after_compose_started_the_stack",
     ] {

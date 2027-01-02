@@ -365,7 +365,7 @@ const GUEST_PRIVATE_ROOT: &str = "/run/effigy";
 /// secrets mount may target (§8.2). Other descendants (`/run/effigy/bin`,
 /// `/run/effigy/context`, `/run/effigy/context.json`, etc.) stay reserved for
 /// Effigy's guest runtime.
-pub(super) const GUEST_RUNTIME_SECRETS_TARGET: &str = "/run/effigy/secrets";
+pub(super) use effigy_manifest::DEFAULT_CONTAINER_SECRET_RUNTIME_DIR as GUEST_RUNTIME_SECRETS_TARGET;
 
 /// Empty read-only masks over the host-only checkout families (§8.2).
 ///
@@ -430,6 +430,7 @@ fn guest_protected_host_paths(canonical_repo_root: &Path) -> Vec<PathBuf> {
         protected.push(home.join("state"));
         protected.push(home.join("gateway"));
         protected.push(home.join("config.toml"));
+        protected.push(home.join("container-runtime-secrets"));
     }
     protected
 }
@@ -452,7 +453,7 @@ struct ExpectedRuntimeSecretMount {
 }
 
 /// Resolve existing ancestors even when the final staging directory does not exist.
-fn resolve_mount_source(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_mount_source(path: &Path) -> Option<PathBuf> {
     if let Ok(resolved) = path.canonicalize() {
         return Some(resolved);
     }
@@ -863,7 +864,6 @@ fn check_guest_mount(
     let target = Path::new(&mount.target);
     let allowed_secret = expected_secret.is_some_and(|expected| {
         mount.read_only
-            && mount.target == GUEST_RUNTIME_SECRETS_TARGET
             && mount.target == expected.target
             && mount
                 .source
@@ -874,7 +874,7 @@ fn check_guest_mount(
     });
     if (path_is_within(target, Path::new(GUEST_PRIVATE_ROOT))
         || path_is_within(Path::new(GUEST_PRIVATE_ROOT), target))
-        && !allowed_secret
+        && !(allowed_secret && mount.target == GUEST_RUNTIME_SECRETS_TARGET)
     {
         return Err(ContainerPolicyError::TaskInvocation(format!(
             "container `{container_name}` mount target `{target}` overlaps the guest's own \
@@ -897,6 +897,9 @@ fn check_guest_mount(
                 .unwrap_or_default(),
             target = mount.target,
         )));
+    }
+    if allowed_secret {
+        return Ok(());
     }
     let Some(source) = mount.source.as_ref() else {
         return Ok(());

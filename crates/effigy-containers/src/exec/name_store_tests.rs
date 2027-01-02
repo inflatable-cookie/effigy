@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use super::implementation::{run_compose_invocation_streaming_with_env, ContainerExecError};
+use super::implementation::{run_compose_capture, ContainerExecError};
 
 const PROJECT: &str = "app-dev-wt-abcdef012345";
 const ID: &str = "c0ffee1234567890c0ffee1234567890c0ffee1234567890c0ffee1234567890";
@@ -96,10 +96,9 @@ fn up(root: &Path) -> Result<std::process::Output, ContainerExecError> {
     let mut policy = crate::policy::model::test_policy(root);
     policy.project_name = PROJECT.to_owned();
     policy.compose_files = vec![root.join("compose.yml")];
-    let result = run_compose_invocation_streaming_with_env(
+    let result = run_compose_capture(
         root,
         &policy,
-        std::ffi::OsStr::new("docker"),
         &[
             OsString::from("compose"),
             OsString::from("-p"),
@@ -108,9 +107,6 @@ fn up(root: &Path) -> Result<std::process::Output, ContainerExecError> {
             OsString::from("-d"),
         ],
         "docker compose up",
-        &[],
-        None,
-        &mut |_| {},
     );
     unsafe {
         match previous.0 {

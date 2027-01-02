@@ -1,14 +1,8 @@
 //! Route Compose execution (`up`, `down`, `kill`, `ps`, `logs`, `exec`)
 //! through [`barge_containers::compose::Compose`].
 //!
-//! Direct-child Docker and empty-env Colima invocations execute through Barge's
-//! `Compose` API while mirroring streaming lines into Effigy's
-//! [`DetachedOutputRecord`]. Secret-bearing Colima launches (`compose-env`)
-//! prepare their argv via [`Compose::up_invocation`] and spawn through
-//! [`super::retained`] under Effigy kernel custody (`RetainedComposeOwner`).
-
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -26,8 +20,9 @@ use effigy_ui::steps::ContainerPhase;
 use super::implementation::{
     name_store_conflict, take_stale_owned_container, ContainerExecError, CONTAINER_SHUTDOWN_TIMEOUT,
 };
-use super::process::{detached_failure, error_is_timeout, DetachedOutputRecord};
-use super::retained::{detached as retained_detached, launch_budget, RetainedComposeOwner};
+use super::process::{
+    deadline_already_elapsed, detached_failure, error_is_timeout, DetachedOutputRecord,
+};
 use super::volume_ownership::{
     admit_compose_volume_effect, admit_compose_volume_up, UpVolumeEntry, VolumeReusePolicy,
 };
@@ -209,6 +204,18 @@ fn build_compose_for_up(
             stderr: reason,
         }
     })?;
+    crate::validate_secret_build_contexts(
+        repo_root,
+        policy,
+        &spec.files,
+        spec.working_dir.as_deref(),
+    )
+    .map_err(|error| ContainerExecError::Failure {
+        command: command.to_owned(),
+        code: None,
+        stdout: String::new(),
+        stderr: error.to_string(),
+    })?;
     Compose::new(spec).map_err(|error| map_barge_error(command, error))
 }
 
@@ -224,22 +231,14 @@ fn timeout_from_deadline(
     deadline: Option<Instant>,
     label: &str,
 ) -> Result<Duration, ContainerExecError> {
-    match deadline {
-        Some(limit) => launch_budget(limit, label).map_err(|error| match error {
-            ContainerExecError::Launch { error: io_err, .. }
-                if io_err.to_string().contains("deadline expired") =>
-            {
-                ContainerExecError::Failure {
-                    command: label.to_owned(),
-                    code: None,
-                    stdout: String::new(),
-                    stderr: format!("{label} command timed out"),
-                }
-            }
-            other => other,
-        }),
-        None => Ok(DEFAULT_COMPOSE_CAPTURE_TIMEOUT),
+    let Some(limit) = deadline else {
+        return Ok(DEFAULT_COMPOSE_CAPTURE_TIMEOUT);
+    };
+    let remaining = limit.saturating_duration_since(effigy_core::run_deadline::now());
+    if remaining.is_zero() {
+        return Err(deadline_already_elapsed(label));
     }
+    Ok(remaining)
 }
 
 /// Tear down a Compose stack via Barge `Compose::{kill, down_with_progress}`.
@@ -376,20 +375,16 @@ pub struct ComposeUpRequest {
     pub compose_files_override: Option<Vec<PathBuf>>,
 }
 
-/// Run `compose up` via Barge, preserving Colima bring-up serialization, K12
-/// kernel-custody interpolation when `env` carries VM values, raw line
-/// streaming, [`DetachedOutputRecord`] log retention, and cancellation.
-#[allow(clippy::too_many_arguments)]
-pub fn run_compose_up_with_env_owner(
+/// Run `compose up` via Barge with Colima serialization, line streaming,
+/// retained output and cancellation.
+pub fn run_compose_up(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     request: &ComposeUpRequest,
     label: &str,
-    env: &[(String, OsString)],
     stop_requested: Option<&AtomicBool>,
     on_line: &mut dyn FnMut(&str),
     deadline: Option<Instant>,
-    owner: Option<&mut RetainedComposeOwner<'_, '_>>,
 ) -> Result<Output, ContainerExecError> {
     run_compose_up_with_volumes(
         repo_root,
@@ -397,11 +392,9 @@ pub fn run_compose_up_with_env_owner(
         request,
         VolumeReusePolicy::AllowExisting,
         label,
-        env,
         stop_requested,
         on_line,
         deadline,
-        owner,
         None,
     )
     .map(|(output, _volumes)| output)
@@ -411,7 +404,7 @@ pub fn run_compose_up_with_env_owner(
 /// before Compose executes.
 pub type VolumeAdmissionCallback<'a> = &'a mut dyn FnMut(&[UpVolumeEntry]);
 
-/// Like [`run_compose_up_with_env_owner`], enforcing `reuse_policy` under the
+/// Like [`run_compose_up`], enforcing `reuse_policy` under the
 /// volume gate, invoking `on_admitted` right before Compose runs, and returning
 /// the persistent named volume dispositions captured under that gate.
 #[allow(clippy::too_many_arguments)]
@@ -421,15 +414,14 @@ pub fn run_compose_up_with_volumes(
     request: &ComposeUpRequest,
     reuse_policy: VolumeReusePolicy,
     label: &str,
-    env: &[(String, OsString)],
     stop_requested: Option<&AtomicBool>,
     on_line: &mut dyn FnMut(&str),
     deadline: Option<Instant>,
-    owner: Option<&mut RetainedComposeOwner<'_, '_>>,
     on_admitted: Option<VolumeAdmissionCallback<'_>>,
 ) -> Result<(Output, Vec<UpVolumeEntry>), ContainerExecError> {
     let _bringup_guard =
         super::colima_runtime::acquire_colima_profile_bringup_guard(policy, repo_root)?;
+    let compose = build_compose_for_up(repo_root, policy, request, label)?;
     let admission = admit_compose_volume_up(repo_root, policy, reuse_policy, deadline)?;
     if let Some(callback) = on_admitted {
         callback(&admission.volumes);
@@ -438,65 +430,17 @@ pub fn run_compose_up_with_volumes(
         compose_target_for_repo(repo_root, policy),
         Ok(ComposeTarget::Nerdctl(_))
     );
-    let compose = build_compose_for_up(repo_root, policy, request, label)?;
-    let timeout = timeout_from_deadline(deadline, label)?;
-    let mut up_options = UpOptions::default();
-    up_options.detached = request.detached;
-    up_options.build = request.build;
-    up_options.pull = PullPolicy::Default;
-    up_options.remove_orphans = request.remove_orphans;
-    up_options.force_recreate = request.force_recreate;
-    up_options.no_deps = request.no_deps;
-    up_options.services = request.services.clone();
-
-    let output = if is_colima && !env.is_empty() {
-        let invocation = compose
-            .up_invocation(&up_options, timeout)
-            .map_err(|error| map_barge_error(label, error))?;
-        let program = invocation.program().to_os_string();
-        let args = invocation
-            .arguments()
-            .map(OsStr::to_os_string)
-            .collect::<Vec<_>>();
-        let Some(owner) = owner else {
-            // Direct-child callers without kernel Run custody must still refuse
-            // VM interpolation before spawning.
-            crate::policy::render::compose_invocation_args(&program, &args, env)
-                .and_then(|prepared| prepared.require_retained_custody_for_interpolation())
-                .map_err(|error| ContainerExecError::Launch {
-                    command: label.to_owned(),
-                    error,
-                })?;
-            unreachable!("colima with non-empty env always requires retained custody");
-        };
-        let deadline = deadline.unwrap_or_else(|| Instant::now() + DEFAULT_COMPOSE_CAPTURE_TIMEOUT);
-        ContainerPhase::measure("compose_up", &policy.project_name, || {
-            retained_detached(
-                repo_root,
-                &program,
-                &args,
-                label,
-                env,
-                stop_requested,
-                on_line,
-                deadline,
-                owner,
-            )
-        })?
-    } else {
-        run_barge_compose_up_observed(
-            repo_root,
-            policy,
-            &compose,
-            request,
-            label,
-            env,
-            stop_requested,
-            on_line,
-            deadline,
-            is_colima,
-        )?
-    };
+    let output = run_barge_compose_up_observed(
+        repo_root,
+        policy,
+        &compose,
+        request,
+        label,
+        stop_requested,
+        on_line,
+        deadline,
+        is_colima,
+    )?;
     Ok((output, admission.volumes))
 }
 
@@ -507,39 +451,11 @@ fn run_barge_compose_up_observed(
     compose: &Compose,
     request: &ComposeUpRequest,
     label: &str,
-    env: &[(String, OsString)],
     stop_requested: Option<&AtomicBool>,
     on_line: &mut dyn FnMut(&str),
     deadline: Option<Instant>,
     is_colima: bool,
 ) -> Result<Output, ContainerExecError> {
-    // Re-attach host env into the spec when Docker runs with non-empty secret env.
-    let compose_with_env = if !env.is_empty() {
-        let mut spec = compose_spec_for_up(repo_root, policy, request).map_err(|reason| {
-            ContainerExecError::Failure {
-                command: label.to_owned(),
-                code: None,
-                stdout: String::new(),
-                stderr: reason,
-            }
-        })?;
-        let mut env_map = BTreeMap::new();
-        for (key, value) in env {
-            let text = value.to_str().ok_or_else(|| ContainerExecError::Failure {
-                command: label.to_owned(),
-                code: None,
-                stdout: String::new(),
-                stderr: format!("environment override `{key}` must be valid UTF-8"),
-            })?;
-            env_map.insert(key.clone(), text.to_owned());
-        }
-        spec.env = barge_containers::Environment::from(env_map);
-        Some(Compose::new(spec).map_err(|error| map_barge_error(label, error))?)
-    } else {
-        None
-    };
-    let compose_ref = compose_with_env.as_ref().unwrap_or(compose);
-
     let attempt = |sink: &mut dyn FnMut(&str)| -> Result<Output, ContainerExecError> {
         let remaining = timeout_from_deadline(deadline, label)?;
         let record = DetachedOutputRecord::for_project(repo_root, &policy.project_name).map_err(
@@ -577,7 +493,7 @@ fn run_barge_compose_up_observed(
         options.on_output_line = Some(&callback);
         options.stop_requested = stop_requested;
         let result = ContainerPhase::measure("compose_up", &policy.project_name, || {
-            compose_ref.up(&options, remaining, |_| {})
+            compose.up(&options, remaining, |_| {})
         });
         let retention_error = record.retain_tail().err();
         match result {
@@ -779,30 +695,25 @@ pub(super) fn parse_compose_subcommand(args: &[OsString]) -> Option<ParsedCompos
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_parsed_compose_via_barge(
     repo_root: &Path,
     policy: &EffectiveContainerPolicy,
     parsed: ParsedComposeSubcommand,
     label: &str,
-    env: &[(String, OsString)],
     stop_requested: Option<&AtomicBool>,
     on_line: &mut dyn FnMut(&str),
     deadline: Option<Instant>,
-    owner: Option<&mut RetainedComposeOwner<'_, '_>>,
 ) -> Result<Output, ContainerExecError> {
     let timeout = timeout_from_deadline(deadline, label)?;
     match parsed {
-        ParsedComposeSubcommand::Up(request) => run_compose_up_with_env_owner(
+        ParsedComposeSubcommand::Up(request) => run_compose_up(
             repo_root,
             policy,
             &request,
             label,
-            env,
             stop_requested,
             on_line,
             deadline,
-            owner,
         ),
         ParsedComposeSubcommand::Down {
             remove_volumes,

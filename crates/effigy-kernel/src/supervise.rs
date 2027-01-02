@@ -87,7 +87,9 @@ impl Executable {
 /// record the run it settles (effigy#986). 6: the guard's start frame carries
 /// the owner's absolute deadline and its closure wait is bounded by it
 /// (effigy#992), so a pre-992 guard cannot settle a post-992 owner's run.
-pub const HELPER_PROTOCOL: u32 = 6;
+/// 7: the foreground guard no longer accepts Compose interpolation frames and
+/// acknowledges `Finish` with the request number alone (effigy#1462).
+pub const HELPER_PROTOCOL: u32 = 7;
 /// Refuse a helper frame this binary cannot read, naming both versions.
 fn check_protocol(version: u32) -> Result<(), RunError> {
     if version == HELPER_PROTOCOL {

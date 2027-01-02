@@ -26,8 +26,8 @@ pub use hold::{
     IdleArmFence, Session,
 };
 pub use ops::{
-    activate, activate_with, down, reconcile, reconcile_observing, reconcile_observing_owned,
-    reconcile_owned, reset, Applied, Up,
+    activate, activate_with, down, reconcile, reconcile_observing, reconcile_with_reuse, reset,
+    Applied, Up,
 };
 pub use reconcile::{
     EnvContext, EnvError, EnvRef, EnvRun, EnvSettlement, Operation, CLEANUP_BUDGET, GATE_WAIT,

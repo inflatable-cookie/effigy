@@ -372,13 +372,17 @@ Injection rules:
   exec belongs to `tasks`
 - a declared container key that is not delivered is reported once, naming the
   key, the reason and the fix, and recorded under `warnings` in the bring-up's
-  JSON envelope; required keys still fail the bring-up, and no bring-up writes
-  an empty runtime secret file
-- generated runtime-file delivery stages owner-only files under the ignored
-  `.effigy/runtime/secrets/<environment>/` before Compose starts, and mounts
-  that directory read-only at the configured runtime path. Refreshes replace
-  the files, restarts retain them, and teardown removes them. Secret values
-  never enter generated Compose
+  JSON envelope. Required keys still fail the bring-up. An empty resolution
+  clears previously staged values
+- container secrets use runtime files. Omit `delivery` or set
+  `delivery = "runtime-files"`. Manifest loading refuses `"compose-env"`.
+  Generated stacks and guarded workspace activations stage owner-only files
+  outside the checkout under `~/.effigy/container-runtime-secrets/` before Compose starts.
+  The primary service mounts the directory read-only at `/run/effigy/secrets`
+  by default. Build contexts that overlap the store are refused. Refresh
+  replaces the files, restarts retain them, and teardown removes them
+- `effigy doctor` counts legacy files in `~/.effigy/compose-env/` by directory
+  entry. Operators remove the files after any older invocation has stopped
 - container operations unlock `targets = ["containers"]` values only when the
   selected operation starts a runtime (`container up`); read, exec, logs,
   stats, reset, and teardown stay secret-free. Reset tears down runtime
@@ -554,8 +558,8 @@ Target changes govern future resolution. A live holder can keep a Compose
 service and its old environment running. Reapply refuses before reusing or
 refreshing Effigy-staged host runtime files when a staged environment name
 matches a declared secret and no declaration for that name still targets
-containers. An empty delivery by itself leaves the previous files in place,
-including when an unchanged optional container secret is unavailable.
+containers. When an unchanged optional container secret is unavailable, an
+apply replaces or clears its previous staged value.
 
 Finish the affected sessions and tear down the old environment before changing
 targets. Verify that the old services are gone and remove remaining Effigy

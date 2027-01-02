@@ -763,7 +763,6 @@
     },
     "ManifestContainerSecretDelivery": {
       "enum": [
-        "compose-env",
         "runtime-files"
       ],
       "type": "string"
@@ -773,10 +772,10 @@
       "properties": {
         "delivery": {
           "$ref": "#/$defs/ManifestContainerSecretDelivery",
-          "description": "How secrets reach the container: compose environment or runtime files."
+          "description": "Container secrets use runtime files. The explicit `runtime-files` value is optional."
         },
         "runtime_dir": {
-          "description": "Directory for runtime-file secret delivery.",
+          "description": "Container directory for runtime secret files. Defaults to `/run/effigy/secrets`.",
           "type": "string"
         },
         "source_for_deferrals": {

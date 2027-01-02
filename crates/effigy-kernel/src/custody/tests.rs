@@ -101,7 +101,6 @@ fn assert_recoverable_settlement_retains_core(lost_response: bool) {
             nonce: "test".into(),
             grace_millis: 0,
         },
-        interpolation: None,
         anchor: None,
         logs: [None, None],
         canonical_output: None,
@@ -2546,7 +2545,6 @@ impl FakeCapture {
         };
         let core = ProcessCore {
             receipt,
-            interpolation: None,
             anchor: None,
             logs,
             canonical_output: None,
@@ -3827,7 +3825,6 @@ fn a_full_drain_commits_one_window_per_stream() {
     let stderr_bytes = fill(&stderr_write, "stderr window payload 0123456789\n");
     let mut core = ProcessCore {
         receipt,
-        interpolation: None,
         anchor: None,
         logs: [None, None],
         canonical_output: Some(output.clone()),
@@ -3912,7 +3909,6 @@ fn a_poll_that_observes_the_exit_keeps_the_output_written_just_before_it() {
     }
     let mut core = ProcessCore {
         receipt,
-        interpolation: None,
         anchor: None,
         logs: [None, None],
         canonical_output: None,

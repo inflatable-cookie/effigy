@@ -471,6 +471,7 @@ shared = true
 
     struct FixtureRepo {
         _fixture: Fixture,
+        _home_fixture: tempfile::TempDir,
         root: PathBuf,
         home: PathBuf,
         log: PathBuf,
@@ -482,12 +483,15 @@ shared = true
             let fixture = Fixture::workspace(prefix).expect("fixture");
             let root = fixture.path().canonicalize().expect("canonical fixture");
             fs::write(root.join("effigy.toml"), manifest).expect("write manifest");
-            let home = root.join("home");
+            let home_fixture =
+                effigy_test_support::short_tempdir("data-home-").expect("fixture home");
+            let home = home_fixture.path().canonicalize().expect("canonical home");
             let bin = home.join("bin");
             let log = home.join("runtime.log");
             fs::create_dir_all(&bin).expect("mkdir fake runtime bin");
             Self {
                 _fixture: fixture,
+                _home_fixture: home_fixture,
                 root,
                 home,
                 log,
