@@ -39,6 +39,7 @@ pub struct ManifestDocsPolicyIndexConfig {
     pub file: String,
     /// Directory the index routes over.
     pub dir: String,
+    /// Optional heading in the index file that lists the routed entries.
     #[serde(default)]
     pub section: Option<String>,
     /// Optional repository-relative paths excluded from the index.

@@ -23,6 +23,7 @@ pub struct ManifestIsolationConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestIsolationAdoption {
+    /// Path to another checked-out repository whose declared isolation paths are adopted.
     pub repo: String,
 }
 
@@ -83,8 +84,10 @@ pub struct ManifestGodFilesConfig {
     /// Optional glob overrides for excluded paths.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Output format for the scan report: text or markdown.
     #[serde(default)]
     pub format: Option<ManifestScanOutputFormat>,
+    /// Optional file path to write the scan report to.
     #[serde(default)]
     pub out: Option<String>,
 }
@@ -120,8 +123,10 @@ pub struct ManifestDuplicateBlocksConfig {
     /// Optional glob overrides for excluded paths.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// Output format for the scan report: text or markdown.
     #[serde(default)]
     pub format: Option<ManifestScanOutputFormat>,
+    /// Optional file path to write the scan report to.
     #[serde(default)]
     pub out: Option<String>,
 }
@@ -175,13 +180,17 @@ impl ManifestJsPackageManager {
     }
 }
 
+/// Env schema resolution for task environments.
 #[derive(Debug, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestEnvSchemaConfig {
+    /// Enable env schema resolution; `false` skips it unless a command-line schema override is supplied.
     #[serde(default)]
     pub enabled: Option<bool>,
+    /// Env schema file path relative to the catalog root; defaults to `.env.schema`.
     #[serde(default)]
     pub schema: Option<String>,
+    /// Timeout in seconds for commands run by env schema resolution (default 30; minimum 1).
     #[serde(default)]
     pub exec_timeout: Option<u64>,
 }

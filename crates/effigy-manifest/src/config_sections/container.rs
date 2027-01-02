@@ -21,6 +21,7 @@ pub struct ManifestSystemsConfig {
     pub systems: BTreeMap<String, ManifestSystemConfig>,
 }
 
+/// One named system and its workspaces.
 #[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestSystemConfig {
@@ -191,18 +192,25 @@ enum SystemMountShape {
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawManifestSystemMountTable {
+    /// Catalog member name to mount; exactly one of member, source, shared_volume, or shared_cache is set.
     #[serde(default)]
     member: Option<String>,
+    /// Host path to mount; exactly one of member, source, shared_volume, or shared_cache is set.
     #[serde(default)]
     source: Option<String>,
+    /// Host-shared named volume to mount; requires `target`.
     #[serde(default)]
     shared_volume: Option<String>,
+    /// Effigy-managed cache under `<effigy_home>/shared/<name>` to mount; requires `target`.
     #[serde(default)]
     shared_cache: Option<String>,
+    /// Container-side absolute target path; required for shared_volume and shared_cache mounts.
     #[serde(default)]
     target: Option<String>,
+    /// Extra mount options passed to Compose, such as `ro`.
     #[serde(default)]
     options: Vec<String>,
+    /// Whether a legacy source mount is treated as a catalog member; ignored for member mounts.
     #[serde(default)]
     catalog: Option<bool>,
 }
@@ -409,8 +417,10 @@ pub enum ManifestWorkspaceContainerRef {
 
 #[derive(Debug, Clone, serde::Deserialize, Default, PartialEq, schemars::JsonSchema)]
 pub struct ManifestInlineWorkspaceContainerConfig {
+    /// Container image used by an inline workspace container.
     #[serde(default)]
     pub image: Option<String>,
+    /// Workspace bind mount in `source:target[:options]` form; required unless the workspace sets `working_dir`.
     #[serde(default)]
     pub mount: Option<String>,
     #[serde(flatten)]
@@ -418,6 +428,7 @@ pub struct ManifestInlineWorkspaceContainerConfig {
     pub extra: BTreeMap<String, toml::Value>,
 }
 
+/// One named container environment.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerConfig {
@@ -807,16 +818,21 @@ pub struct ManifestManagedHostListener {
     /// Loopback preference passed to the adapter. Port 0 asks the adapter and
     /// OS for a dynamic port; fixed ports must be bound strictly.
     pub bind: String,
+    /// HTTP readiness probe that must succeed before the listener route is published.
     pub readiness: ManifestManagedHostListenerReadiness,
+    /// Gateway route published for this listener.
     pub route: ManifestManagedHostListenerRoute,
 }
 
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedHostListenerReadiness {
+    /// Absolute HTTP path polled for readiness.
     pub path: String,
+    /// HTTP status that marks the listener ready (default 200).
     #[serde(default = "default_listener_status")]
     pub status: u16,
+    /// Readiness timeout in seconds (default 60).
     #[serde(default = "default_listener_timeout_secs")]
     pub timeout_secs: u64,
 }
@@ -824,7 +840,9 @@ pub struct ManifestManagedHostListenerReadiness {
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestManagedHostListenerRoute {
+    /// Canonical gateway domain published for the listener.
     pub domain: String,
+    /// Serve the listener route over TLS (default false).
     #[serde(default)]
     pub tls: bool,
 }
@@ -859,7 +877,7 @@ impl ManifestContainerHostProcessRestart {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestContainerHealthConfig {
-    /// HTTP URL or command used to probe container health.
+    /// Health check address: an `http://` URL or a `tcp://host:port` address; commands are not executed.
     #[serde(default)]
     pub check: Option<String>,
     /// Health check timeout in seconds.
@@ -998,6 +1016,7 @@ pub struct ManifestContainerDataConfig {
 #[derive(Debug, Clone, serde::Deserialize, Default, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDataConfig {
+    /// Named database targets, keyed by target name.
     #[serde(default)]
     pub targets: BTreeMap<String, ManifestDataTargetConfig>,
 }

@@ -32,9 +32,11 @@
       "type": "object"
     },
     "ManifestBundleBase": {
+      "description": "Bundle source selection: a repo-local path, Git repository, or OCI artifact.",
       "oneOf": [
         {
           "additionalProperties": false,
+          "description": "Repo-local bundle directory; requires `dir`.",
           "properties": {
             "dir": {
               "description": "Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template.",
@@ -53,6 +55,7 @@
         },
         {
           "additionalProperties": false,
+          "description": "Git-hosted bundle repository; requires `url`, with optional `ref` and `rev`.",
           "properties": {
             "ref": {
               "description": "Branch, tag, or ref name to select; defaults to the bundle repository's default branch.",
@@ -79,6 +82,7 @@
         },
         {
           "additionalProperties": false,
+          "description": "OCI-hosted bundle artifact; requires an OCI artifact `url`.",
           "properties": {
             "type": {
               "const": "oci",
@@ -153,9 +157,11 @@
       "type": "object"
     },
     "ManifestCatalogSourceConfig": {
+      "description": "Bundle source selection: a repo-local path, Git repository, or OCI artifact.",
       "oneOf": [
         {
           "additionalProperties": false,
+          "description": "Repo-local bundle directory; requires `dir`.",
           "properties": {
             "dir": {
               "description": "Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template.",
@@ -166,7 +172,8 @@
               "type": "string"
             },
             "update": {
-              "$ref": "#/$defs/ManifestSourceUpdate"
+              "$ref": "#/$defs/ManifestSourceUpdate",
+              "description": "How Prepare paths treat a pin that is behind its declaration or upstream: auto (default) or manual."
             }
           },
           "required": [
@@ -177,6 +184,7 @@
         },
         {
           "additionalProperties": false,
+          "description": "Git-hosted bundle repository; requires `url`, with optional `ref` and `rev`.",
           "properties": {
             "ref": {
               "description": "Branch, tag, or ref name to select; defaults to the bundle repository's default branch.",
@@ -191,7 +199,8 @@
               "type": "string"
             },
             "update": {
-              "$ref": "#/$defs/ManifestSourceUpdate"
+              "$ref": "#/$defs/ManifestSourceUpdate",
+              "description": "How Prepare paths treat a pin that is behind its declaration or upstream: auto (default) or manual."
             },
             "url": {
               "description": "Git URL of the bundle repository.",
@@ -206,13 +215,15 @@
         },
         {
           "additionalProperties": false,
+          "description": "OCI-hosted bundle artifact; requires an OCI artifact `url`.",
           "properties": {
             "type": {
               "const": "oci",
               "type": "string"
             },
             "update": {
-              "$ref": "#/$defs/ManifestSourceUpdate"
+              "$ref": "#/$defs/ManifestSourceUpdate",
+              "description": "How Prepare paths treat a pin that is behind its declaration or upstream: auto (default) or manual."
             },
             "url": {
               "description": "OCI artifact reference of the bundle.",
@@ -258,6 +269,7 @@
     },
     "ManifestContainerConfig": {
       "additionalProperties": false,
+      "description": "One named container environment.",
       "properties": {
         "aliases": {
           "additionalProperties": {
@@ -557,7 +569,7 @@
       "additionalProperties": false,
       "properties": {
         "check": {
-          "description": "HTTP URL or command used to probe container health.",
+          "description": "Health check address: an `http://` URL or a `tcp://host:port` address; commands are not executed.",
           "type": "string"
         },
         "timeout_secs": {
@@ -851,6 +863,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/ManifestDataTargetConfig"
           },
+          "description": "Named database targets, keyed by target name.",
           "type": "object"
         }
       },
@@ -948,6 +961,7 @@
           "type": "string"
         },
         "section": {
+          "description": "Optional heading in the index file that lists the routed entries.",
           "type": "string"
         }
       },
@@ -1007,7 +1021,8 @@
           "type": "boolean"
         },
         "format": {
-          "$ref": "#/$defs/ManifestScanOutputFormat"
+          "$ref": "#/$defs/ManifestScanOutputFormat",
+          "description": "Output format for the scan report: text or markdown."
         },
         "high": {
           "description": "High-severity threshold in normalized code-only lines.",
@@ -1030,6 +1045,7 @@
           "type": "integer"
         },
         "out": {
+          "description": "Optional file path to write the scan report to.",
           "type": "string"
         },
         "respect_gitignore": {
@@ -1076,16 +1092,20 @@
     },
     "ManifestEnvSchemaConfig": {
       "additionalProperties": false,
+      "description": "Env schema resolution for task environments.",
       "properties": {
         "enabled": {
+          "description": "Enable env schema resolution; `false` skips it unless a command-line schema override is supplied.",
           "type": "boolean"
         },
         "exec_timeout": {
+          "description": "Timeout in seconds for commands run by env schema resolution (default 30; minimum 1).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "schema": {
+          "description": "Env schema file path relative to the catalog root; defaults to `.env.schema`.",
           "type": "string"
         }
       },
@@ -1118,7 +1138,8 @@
           "type": "boolean"
         },
         "format": {
-          "$ref": "#/$defs/ManifestScanOutputFormat"
+          "$ref": "#/$defs/ManifestScanOutputFormat",
+          "description": "Output format for the scan report: text or markdown."
         },
         "high": {
           "description": "High-severity threshold in code-only lines.",
@@ -1135,6 +1156,7 @@
           "type": "array"
         },
         "out": {
+          "description": "Optional file path to write the scan report to.",
           "type": "string"
         },
         "respect_gitignore": {
@@ -1246,9 +1268,11 @@
       "additionalProperties": true,
       "properties": {
         "image": {
+          "description": "Container image used by an inline workspace container.",
           "type": "string"
         },
         "mount": {
+          "description": "Workspace bind mount in `source:target[:options]` form; required unless the workspace sets `working_dir`.",
           "type": "string"
         }
       },
@@ -1258,6 +1282,7 @@
       "additionalProperties": false,
       "properties": {
         "repo": {
+          "description": "Path to another checked-out repository whose declared isolation paths are adopted.",
           "type": "string"
         }
       },
@@ -1362,10 +1387,12 @@
           "type": "string"
         },
         "readiness": {
-          "$ref": "#/$defs/ManifestManagedHostListenerReadiness"
+          "$ref": "#/$defs/ManifestManagedHostListenerReadiness",
+          "description": "HTTP readiness probe that must succeed before the listener route is published."
         },
         "route": {
-          "$ref": "#/$defs/ManifestManagedHostListenerRoute"
+          "$ref": "#/$defs/ManifestManagedHostListenerRoute",
+          "description": "Gateway route published for this listener."
         }
       },
       "required": [
@@ -1379,10 +1406,12 @@
       "additionalProperties": false,
       "properties": {
         "path": {
+          "description": "Absolute HTTP path polled for readiness.",
           "type": "string"
         },
         "status": {
           "default": 200,
+          "description": "HTTP status that marks the listener ready (default 200).",
           "format": "uint16",
           "maximum": 65535,
           "minimum": 0,
@@ -1390,6 +1419,7 @@
         },
         "timeout_secs": {
           "default": 60,
+          "description": "Readiness timeout in seconds (default 60).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -1404,10 +1434,12 @@
       "additionalProperties": false,
       "properties": {
         "domain": {
+          "description": "Canonical gateway domain published for the listener.",
           "type": "string"
         },
         "tls": {
           "default": false,
+          "description": "Serve the listener route over TLS (default false).",
           "type": "boolean"
         }
       },
@@ -1616,12 +1648,15 @@
       "description": "One pinned extra source acquired beside the project checkout.\n\nExactly one of `rev` and `rev_file` selects the commit. An existing working\ncopy is never reset, fetched forward or cleaned: a different HEAD or local\nchanges are reported as drift and left untouched.",
       "properties": {
         "git": {
+          "description": "Git URL of the pinned source repository.",
           "type": "string"
         },
         "path": {
+          "description": "Pinned working-copy path, relative to the manifest.",
           "type": "string"
         },
         "rev": {
+          "description": "Exact commit revision to pin; mutually exclusive with `rev_file`.",
           "type": "string"
         },
         "rev_file": {
@@ -1639,9 +1674,11 @@
       "additionalProperties": false,
       "properties": {
         "input": {
+          "description": "Typed scope input token that has no trustworthy member mapping.",
           "type": "string"
         },
         "reason": {
+          "description": "Why this input cannot be mapped to a member.",
           "type": "string"
         }
       },
@@ -1669,50 +1706,62 @@
       "description": "Raw `[qa.groups.<name>]` / `[qa_group]` table before validation.",
       "properties": {
         "catalog": {
+          "description": "Owning catalog alias; required for temporary groups.",
           "type": "string"
         },
         "coverage_gaps": {
+          "description": "Known inputs with no trustworthy member mapping, each with `input` and `reason`.",
           "items": {
             "$ref": "#/$defs/ManifestQaCoverageGapTable"
           },
           "type": "array"
         },
         "created": {
+          "description": "Creation date (`YYYY-MM-DD`) for temporary groups.",
           "type": "string"
         },
         "expectation_basis": {
+          "description": "Conditions behind `expected_wall_ms`; the pair must appear together or not at all.",
           "type": "string"
         },
         "expected_wall_ms": {
+          "description": "Expected total group execution wall time in milliseconds; paired with `expectation_basis`.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "expires": {
+          "description": "Expiry date (`YYYY-MM-DD`) for temporary groups; expiry is advisory and never blocks selection.",
           "type": "string"
         },
         "lifecycle": {
+          "description": "Group lifecycle: `maintained` in the manifest or `temporary` in an explicit file.",
           "type": "string"
         },
         "members": {
+          "description": "Ordered non-empty list of member definitions, each with its own `id` and `task`.",
           "items": {
             "$ref": "#/$defs/ManifestQaMemberTable"
           },
           "type": "array"
         },
         "name": {
+          "description": "Group name; required for temporary groups and matched against the selector.",
           "type": "string"
         },
         "proof_limits": {
+          "description": "One or more concrete proof limits or gaps.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "purpose": {
+          "description": "Concise work context the group covers.",
           "type": "string"
         },
         "scope_policy": {
+          "description": "Whether explicit caller scope is `required` or `advisory`.",
           "type": "string"
         }
       },
@@ -1730,46 +1779,56 @@
       "properties": {
         "args": {
           "default": [],
+          "description": "Fixed argument vector passed to the member task.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "catalog": {
+          "description": "Optional effective-catalog alias pinning cross-catalog lookup.",
           "type": "string"
         },
         "companions": {
           "default": [],
+          "description": "Other member ids in the same group that accompany this member.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "covers": {
-          "$ref": "#/$defs/ManifestQaCovers"
+          "$ref": "#/$defs/ManifestQaCovers",
+          "description": "Scope patterns the member proves, or the exact shorthand `\"targets\"` to copy `targets`."
         },
         "id": {
+          "description": "Unique member id within the group, matching `[a-z][a-z0-9-]*`.",
           "type": "string"
         },
         "kind": {
+          "description": "Proof role: `test`, `compile`, `docs`, `proof`, or `setup`.",
           "type": "string"
         },
         "limits": {
+          "description": "Non-empty list of what this member does not prove.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "surface": {
+          "description": "Task surface: `published` (the default; legacy `draft` translates to `published`).",
           "type": "string"
         },
         "targets": {
+          "description": "Non-empty list of typed scope tokens naming what the member exercises.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "task": {
+          "description": "Exact task selector within the member's catalog.",
           "type": "string"
         }
       },
@@ -1790,6 +1849,7 @@
           "additionalProperties": {
             "$ref": "#/$defs/ManifestQaGroupTable"
           },
+          "description": "Maintained QA groups keyed by group name.",
           "type": "object"
         }
       },
@@ -1799,9 +1859,11 @@
       "additionalProperties": false,
       "properties": {
         "path": {
+          "description": "Path to the built artifact, relative to the repository root.",
           "type": "string"
         },
         "task": {
+          "description": "Task selector that builds this release artifact.",
           "type": "string"
         }
       },
@@ -1830,12 +1892,14 @@
           "type": "object"
         },
         "changelog": {
+          "description": "Changelog path for the shorthand identity; defaults to `CHANGELOG.md`.",
           "type": "string"
         },
         "gates": {
           "additionalProperties": {
             "$ref": "#/$defs/ManifestReleaseGateConfig"
           },
+          "description": "Release gates keyed by name: a shell command string or a table with command/task and stage.",
           "type": "object"
         },
         "identities": {
@@ -1846,21 +1910,26 @@
           "type": "object"
         },
         "initial-tag-current-version": {
+          "description": "Use the current version for the initial tag instead of bumping it.",
           "type": "boolean",
           "x-effigy-alias-of": "initial_tag_current_version"
         },
         "initial_tag_current_version": {
+          "description": "Use the current version for the initial tag instead of bumping it.",
           "type": "boolean"
         },
         "pre-1-0": {
+          "description": "Treat the shorthand identity as pre-1.0 for version bump rules.",
           "type": "boolean",
           "x-effigy-alias-of": "pre_1_0"
         },
         "pre_1_0": {
+          "description": "Treat the shorthand identity as pre-1.0 for version bump rules.",
           "type": "boolean"
         },
         "sync-files": {
           "default": [],
+          "description": "Files that carry the identity's version and are updated together with the version file.",
           "items": {
             "type": "string"
           },
@@ -1869,16 +1938,19 @@
         },
         "sync_files": {
           "default": [],
+          "description": "Files that carry the identity's version and are updated together with the version file.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "tag-format": {
+          "description": "Tag template with `{version}` placeholder; defaults to `v{version}`.",
           "type": "string",
           "x-effigy-alias-of": "tag_format"
         },
         "tag_format": {
+          "description": "Tag template with `{version}` placeholder; defaults to `v{version}`.",
           "type": "string"
         },
         "targets": {
@@ -1889,17 +1961,21 @@
           "type": "object"
         },
         "version-file": {
+          "description": "File carrying the single identity's version; the shorthand sets `kind = \"semver\"`.",
           "type": "string",
           "x-effigy-alias-of": "version_file"
         },
         "version-path": {
+          "description": "Dotted path to the version inside `version_file` when it is not at the root.",
           "type": "string",
           "x-effigy-alias-of": "version_path"
         },
         "version_file": {
+          "description": "File carrying the single identity's version; the shorthand sets `kind = \"semver\"`.",
           "type": "string"
         },
         "version_path": {
+          "description": "Dotted path to the version inside `version_file` when it is not at the root.",
           "type": "string"
         }
       },
@@ -1920,15 +1996,19 @@
       "description": "A gate runs either a shell `command` or an Effigy `task`, in one `stage`.",
       "properties": {
         "command": {
+          "description": "Shell command that runs the gate.",
           "type": "string"
         },
         "description": {
+          "description": "Optional human description of the gate.",
           "type": "string"
         },
         "stage": {
-          "$ref": "#/$defs/ManifestReleaseGateStage"
+          "$ref": "#/$defs/ManifestReleaseGateStage",
+          "description": "Stage that runs the gate: `pre` or `certify` (default `certify`)."
         },
         "task": {
+          "description": "Effigy task selector that runs the gate.",
           "type": "string"
         }
       },
@@ -1953,7 +2033,8 @@
           "type": "string"
         },
         "kind": {
-          "$ref": "#/$defs/ManifestReleaseIdentityKind"
+          "$ref": "#/$defs/ManifestReleaseIdentityKind",
+          "description": "Identity kind: `semver` (default), `digest`, `source`, or `task`."
         },
         "sync-files": {
           "default": [],
@@ -1973,10 +2054,12 @@
           "type": "array"
         },
         "tag-format": {
+          "description": "For `kind = \"semver\"`: tag template with `{version}` placeholder.",
           "type": "string",
           "x-effigy-alias-of": "tag_format"
         },
         "tag_format": {
+          "description": "For `kind = \"semver\"`: tag template with `{version}` placeholder.",
           "type": "string"
         },
         "task": {
@@ -1984,17 +2067,21 @@
           "type": "string"
         },
         "version-file": {
+          "description": "For `kind = \"semver\"`: file carrying this identity's version.",
           "type": "string",
           "x-effigy-alias-of": "version_file"
         },
         "version-path": {
+          "description": "For `kind = \"semver\"`: dotted path to the version inside `version_file`.",
           "type": "string",
           "x-effigy-alias-of": "version_path"
         },
         "version_file": {
+          "description": "For `kind = \"semver\"`: file carrying this identity's version.",
           "type": "string"
         },
         "version_path": {
+          "description": "For `kind = \"semver\"`: dotted path to the version inside `version_file`.",
           "type": "string"
         }
       },
@@ -2032,7 +2119,8 @@
           "type": "string"
         },
         "kind": {
-          "$ref": "#/$defs/ManifestReleaseTargetKind"
+          "$ref": "#/$defs/ManifestReleaseTargetKind",
+          "description": "Target kind: `tag` pushes one annotated tag per identity, `task` runs a project publish task."
         },
         "task": {
           "description": "For `kind = \"task\"`: the task that publishes the candidate.",
@@ -2212,7 +2300,7 @@
       "type": "object"
     },
     "ManifestSourceUpdate": {
-      "description": "How the Prepare paths treat a pin that is behind its declaration or its\nupstream (contract 020). `Auto` is the default: `dev`, `bootstrap` and\n`container up` refresh it themselves. `Manual` restores the strict rule\nwhere only `effigy bundle sync` moves selected bytes.",
+      "description": "How Prepare paths treat a pin that is behind its declaration or its upstream: auto (default) or manual. `Auto` refreshes on `dev`, `bootstrap` and `container up`; `Manual` restores the strict rule where only `effigy bundle sync` moves selected bytes.",
       "enum": [
         "auto",
         "manual"
@@ -2221,6 +2309,7 @@
     },
     "ManifestSystemConfig": {
       "additionalProperties": false,
+      "description": "One named system and its workspaces.",
       "properties": {
         "container": {
           "$ref": "#/$defs/ManifestWorkspaceContainerRef",
@@ -2280,28 +2369,35 @@
       "additionalProperties": false,
       "properties": {
         "catalog": {
+          "description": "Whether a legacy source mount is treated as a catalog member; ignored for member mounts.",
           "type": "boolean"
         },
         "member": {
+          "description": "Catalog member name to mount; exactly one of member, source, shared_volume, or shared_cache is set.",
           "type": "string"
         },
         "options": {
           "default": [],
+          "description": "Extra mount options passed to Compose, such as `ro`.",
           "items": {
             "type": "string"
           },
           "type": "array"
         },
         "shared_cache": {
+          "description": "Effigy-managed cache under `<effigy_home>/shared/<name>` to mount; requires `target`.",
           "type": "string"
         },
         "shared_volume": {
+          "description": "Host-shared named volume to mount; requires `target`.",
           "type": "string"
         },
         "source": {
+          "description": "Host path to mount; exactly one of member, source, shared_volume, or shared_cache is set.",
           "type": "string"
         },
         "target": {
+          "description": "Container-side absolute target path; required for shared_volume and shared_cache mounts.",
           "type": "string"
         }
       },

@@ -86,7 +86,7 @@ Optional named container environments for Colima-backed web/dev stacks.
 | Key | Value | Notes |
 | --- | --- | --- |
 | `default` | string | Default container environment name. |
-| `<name>` | table ([ContainerConfig](#containerconfig)) | |
+| `<name>` | table ([ContainerConfig](#containerconfig)) | One named container environment. |
 
 ## ContractsConfig
 
@@ -103,7 +103,7 @@ At `data`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `targets` | table of table ([DataTargetConfig](#datatargetconfig)) |  |
+| `targets` | table of table ([DataTargetConfig](#datatargetconfig)) | Named database targets, keyed by target name. |
 
 ## Defer
 
@@ -130,11 +130,13 @@ At `docs_policy`.
 
 At `env_schema`.
 
+Env schema resolution for task environments.
+
 | Key | Value | Notes |
 | --- | --- | --- |
-| `enabled` | boolean |  |
-| `exec_timeout` | integer |  |
-| `schema` | string |  |
+| `enabled` | boolean | Enable env schema resolution; `false` skips it unless a command-line schema override is supplied. |
+| `exec_timeout` | integer | Timeout in seconds for commands run by env schema resolution (default 30; minimum 1). |
+| `schema` | string | Env schema file path relative to the catalog root; defaults to `.env.schema`. |
 
 ## IsolationConfig
 
@@ -171,7 +173,7 @@ Bounded QA groups (contract 051).
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `groups` | table of table ([QaGroupTable](#qagrouptable)) |  |
+| `groups` | table of table ([QaGroupTable](#qagrouptable)) | Maintained QA groups keyed by group name. |
 
 ## ReleaseConfig
 
@@ -183,16 +185,16 @@ One `[release]` table (contract 054 §4).
 | --- | --- | --- |
 | `approve` | list of string | Stage boundaries that stop the Run for approval. `null` (the key is absent) means the §10 ruling 3 default: `publish` when any target is not a `tag` target, nothing otherwise. An explicit empty list means never. |
 | `artifacts` | table of table ([ReleaseArtifactConfig](#releaseartifactconfig)) | Build artifacts recorded by certify and carried by every target. |
-| `changelog` | string |  |
-| `gates` | table of (string or table ([ReleaseGateDetails](#releasegatedetails))) |  |
+| `changelog` | string | Changelog path for the shorthand identity; defaults to `CHANGELOG.md`. |
+| `gates` | table of (string or table ([ReleaseGateDetails](#releasegatedetails))) | Release gates keyed by name: a shell command string or a table with command/task and stage. |
 | `identities` | table of table ([ReleaseIdentityConfig](#releaseidentityconfig)) | Named identities (contract 054 §4.2, §4.3). Absent or empty means the shorthand's single identity. |
-| `initial_tag_current_version` | boolean | Also accepts `initial-tag-current-version`. |
-| `pre_1_0` | boolean | Also accepts `pre-1-0`. |
-| `sync_files` | list of string | Also accepts `sync-files`. |
-| `tag_format` | string | Also accepts `tag-format`. |
+| `initial_tag_current_version` | boolean | Use the current version for the initial tag instead of bumping it. Also accepts `initial-tag-current-version`. |
+| `pre_1_0` | boolean | Treat the shorthand identity as pre-1.0 for version bump rules. Also accepts `pre-1-0`. |
+| `sync_files` | list of string | Files that carry the identity's version and are updated together with the version file. Also accepts `sync-files`. |
+| `tag_format` | string | Tag template with `{version}` placeholder; defaults to `v{version}`. Also accepts `tag-format`. |
 | `targets` | table of table ([ReleaseTargetConfig](#releasetargetconfig)) | Publish destinations, in declared order (contract 054 §4.2). |
-| `version_file` | string | Also accepts `version-file`. |
-| `version_path` | string | Also accepts `version-path`. |
+| `version_file` | string | File carrying the single identity's version; the shorthand sets `kind = "semver"`. Also accepts `version-file`. |
+| `version_path` | string | Dotted path to the version inside `version_file` when it is not at the root. Also accepts `version-path`. |
 
 ## ScanConfig
 
@@ -232,9 +234,9 @@ One pinned extra source acquired beside the project checkout.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `git` (required) | string |  |
-| `path` (required) | string |  |
-| `rev` | string |  |
+| `git` (required) | string | Git URL of the pinned source repository. |
+| `path` (required) | string | Pinned working-copy path, relative to the manifest. |
+| `rev` | string | Exact commit revision to pin; mutually exclusive with `rev_file`. |
 | `rev_file` | string | A file holding the pinned commit, relative to the manifest. |
 
 ## SystemsConfig
@@ -244,7 +246,7 @@ At `systems`.
 | Key | Value | Notes |
 | --- | --- | --- |
 | `default` | string | Default system name. |
-| `<name>` | table ([SystemConfig](#systemconfig)) | |
+| `<name>` | table ([SystemConfig](#systemconfig)) | One named system and its workspaces. |
 
 ## TaskDefaultsConfig
 
@@ -372,30 +374,68 @@ Built-in test fanout and execution behavior.
 
 At `bundle.base`.
 
+Bundle source selection: a repo-local path, Git repository, or OCI artifact.
+
+### `type = "path"`
+
 | Key | Value | Notes |
 | --- | --- | --- |
-| `dir` | string | Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template. |
+| `dir` (required) | string | Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template. |
+| `type` (required) | `"path"` | Repo-local bundle directory; requires `dir`. |
+
+### `type = "git"`
+
+| Key | Value | Notes |
+| --- | --- | --- |
 | `ref` | string | Branch, tag, or ref name to select; defaults to the bundle repository's default branch. |
 | `rev` | string | Exact commit revision to pin. |
-| `type` (required) | `"path"` or `"git"` or `"oci"` |  |
-| `url` | string | Git URL of the bundle repository. |
+| `type` (required) | `"git"` | Git-hosted bundle repository; requires `url`, with optional `ref` and `rev`. |
+| `url` (required) | string | Git URL of the bundle repository. |
+
+### `type = "oci"`
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `type` (required) | `"oci"` | OCI-hosted bundle artifact; requires an OCI artifact `url`. |
+| `url` (required) | string | OCI artifact reference of the bundle. |
 
 ## CatalogSourceConfig
 
 At `catalog.sources.<name>`.
 
+Bundle source selection: a repo-local path, Git repository, or OCI artifact.
+
+### `type = "path"`
+
 | Key | Value | Notes |
 | --- | --- | --- |
-| `dir` | string | Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template. |
+| `dir` (required) | string | Repository-relative directory containing `bundle.toml` and its `effigy.toml` defaults template. |
+| `type` (required) | `"path"` | Repo-local bundle directory; requires `dir`. |
+| `update` | `"auto"` or `"manual"` | How Prepare paths treat a pin that is behind its declaration or upstream: auto (default) or manual. |
+
+### `type = "git"`
+
+| Key | Value | Notes |
+| --- | --- | --- |
 | `ref` | string | Branch, tag, or ref name to select; defaults to the bundle repository's default branch. |
 | `rev` | string | Exact commit revision to pin. |
-| `type` (required) | `"path"` or `"git"` or `"oci"` |  |
-| `update` | `"auto"` or `"manual"` |  |
-| `url` | string | Git URL of the bundle repository. |
+| `type` (required) | `"git"` | Git-hosted bundle repository; requires `url`, with optional `ref` and `rev`. |
+| `update` | `"auto"` or `"manual"` | How Prepare paths treat a pin that is behind its declaration or upstream: auto (default) or manual. |
+| `url` (required) | string | Git URL of the bundle repository. |
+
+### `type = "oci"`
+
+| Key | Value | Notes |
+| --- | --- | --- |
+| `type` (required) | `"oci"` | OCI-hosted bundle artifact; requires an OCI artifact `url`. |
+| `update` | `"auto"` or `"manual"` | How Prepare paths treat a pin that is behind its declaration or upstream: auto (default) or manual. |
+| `url` (required) | string | OCI artifact reference of the bundle. |
 
 ## ContainerConfig
 
 At `containers.<name>`.
+
+One named container environment.
 
 | Key | Value | Notes |
 | --- | --- | --- |
@@ -438,7 +478,7 @@ At `docs_policy.indexes.<name>`.
 | `dir` (required) | string | Directory the index routes over. |
 | `exclude` | list of string | Optional repository-relative paths excluded from the index. |
 | `file` (required) | string | Repository-owned docs index an agent reads first. |
-| `section` | string |  |
+| `section` | string | Optional heading in the index file that lists the routed entries. |
 
 ## DocsPolicyNextActionConfig
 
@@ -466,18 +506,18 @@ Raw `[qa.groups.<name>]` / `[qa_group]` table before validation.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `catalog` | string |  |
-| `coverage_gaps` | list of table ([QaCoverageGapTable](#qacoveragegaptable)) |  |
-| `created` | string |  |
-| `expectation_basis` | string |  |
-| `expected_wall_ms` | integer |  |
-| `expires` | string |  |
-| `lifecycle` (required) | string |  |
-| `members` (required) | list of table ([QaMemberTable](#qamembertable)) |  |
-| `name` | string |  |
-| `proof_limits` (required) | list of string |  |
-| `purpose` (required) | string |  |
-| `scope_policy` (required) | string |  |
+| `catalog` | string | Owning catalog alias; required for temporary groups. |
+| `coverage_gaps` | list of table ([QaCoverageGapTable](#qacoveragegaptable)) | Known inputs with no trustworthy member mapping, each with `input` and `reason`. |
+| `created` | string | Creation date (`YYYY-MM-DD`) for temporary groups. |
+| `expectation_basis` | string | Conditions behind `expected_wall_ms`; the pair must appear together or not at all. |
+| `expected_wall_ms` | integer | Expected total group execution wall time in milliseconds; paired with `expectation_basis`. |
+| `expires` | string | Expiry date (`YYYY-MM-DD`) for temporary groups; expiry is advisory and never blocks selection. |
+| `lifecycle` (required) | string | Group lifecycle: `maintained` in the manifest or `temporary` in an explicit file. |
+| `members` (required) | list of table ([QaMemberTable](#qamembertable)) | Ordered non-empty list of member definitions, each with its own `id` and `task`. |
+| `name` | string | Group name; required for temporary groups and matched against the selector. |
+| `proof_limits` (required) | list of string | One or more concrete proof limits or gaps. |
+| `purpose` (required) | string | Concise work context the group covers. |
+| `scope_policy` (required) | string | Whether explicit caller scope is `required` or `advisory`. |
 
 ## ReleaseArtifactConfig
 
@@ -485,8 +525,8 @@ At `release.artifacts.<name>`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `path` (required) | string |  |
-| `task` (required) | string |  |
+| `path` (required) | string | Path to the built artifact, relative to the repository root. |
+| `task` (required) | string | Task selector that builds this release artifact. |
 
 ## ReleaseGateDetails
 
@@ -496,10 +536,10 @@ A gate runs either a shell `command` or an Effigy `task`, in one `stage`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `command` | string |  |
-| `description` | string |  |
-| `stage` | `"pre"` or `"certify"` |  |
-| `task` | string |  |
+| `command` | string | Shell command that runs the gate. |
+| `description` | string | Optional human description of the gate. |
+| `stage` | `"pre"` or `"certify"` | Stage that runs the gate: `pre` or `certify` (default `certify`). |
+| `task` | string | Effigy task selector that runs the gate. |
 
 ## ReleaseIdentityConfig
 
@@ -509,12 +549,12 @@ At `release.identities.<name>`.
 | --- | --- | --- |
 | `changelog` | string | For `kind = "semver"`: this identity's own changelog. Its fragments live in `changelog.d/` beside it. Absent means `release.changelog`. |
 | `follows` | string | Bump together with this identity instead of independently. |
-| `kind` | `"semver"` or `"digest"` or `"source"` or `"task"` |  |
+| `kind` | `"semver"` or `"digest"` or `"source"` or `"task"` | Identity kind: `semver` (default), `digest`, `source`, or `task`. |
 | `sync_files` | list of string | For `kind = "semver"`: the files that carry this identity's version. Absent or empty means `release.sync_files`. Also accepts `sync-files`. |
-| `tag_format` | string | Also accepts `tag-format`. |
+| `tag_format` | string | For `kind = "semver"`: tag template with `{version}` placeholder. Also accepts `tag-format`. |
 | `task` | string | For `kind = "task"`: the task that prints this identity. |
-| `version_file` | string | Also accepts `version-file`. |
-| `version_path` | string | Also accepts `version-path`. |
+| `version_file` | string | For `kind = "semver"`: file carrying this identity's version. Also accepts `version-file`. |
+| `version_path` | string | For `kind = "semver"`: dotted path to the version inside `version_file`. Also accepts `version-path`. |
 
 ## ReleaseTargetConfig
 
@@ -523,7 +563,7 @@ At `release.targets.<name>`.
 | Key | Value | Notes |
 | --- | --- | --- |
 | `check` | string | For `kind = "task"`: the idempotency probe that reports whether this candidate is already at the destination (contract 054 §7). |
-| `kind` (required) | `"tag"` or `"task"` |  |
+| `kind` (required) | `"tag"` or `"task"` | Target kind: `tag` pushes one annotated tag per identity, `task` runs a project publish task. |
 | `task` | string | For `kind = "task"`: the task that publishes the candidate. |
 | `verify` | string | The task that verifies what was published. |
 
@@ -539,11 +579,11 @@ Duplicate-block scanner thresholds use normalized code-only line spans.
 | `doctor` | boolean | Keep this opt-in for `effigy doctor` until runtime/noise is validated. |
 | `exclude` | list of string | Optional glob overrides for excluded paths. |
 | `fail_on_findings` | boolean | Fail the scan when findings are present. |
-| `format` | `"text"` or `"markdown"` |  |
+| `format` | `"text"` or `"markdown"` | Output format for the scan report: text or markdown. |
 | `high` | integer | High-severity threshold in normalized code-only lines. |
 | `include` | list of string | Optional glob overrides for included paths. |
 | `min_occurrences` | integer | Minimum repeated occurrences before a block is reported. |
-| `out` | string |  |
+| `out` | string | Optional file path to write the scan report to. |
 | `respect_gitignore` | boolean | Respect `.gitignore` when collecting files. |
 | `warn` | integer | Warning threshold in normalized code-only lines. |
 
@@ -559,10 +599,10 @@ Oversized code-file scanner thresholds use code-only lines. Without explicit thr
 | `doctor` | boolean | Include this scanner in `effigy doctor` by default. |
 | `exclude` | list of string | Optional glob overrides for excluded paths. |
 | `fail_on_findings` | boolean | Fail the scan when findings are present. |
-| `format` | `"text"` or `"markdown"` |  |
+| `format` | `"text"` or `"markdown"` | Output format for the scan report: text or markdown. |
 | `high` | integer | High-severity threshold in code-only lines. |
 | `include` | list of string | Optional glob overrides for included paths. |
-| `out` | string |  |
+| `out` | string | Optional file path to write the scan report to. |
 | `respect_gitignore` | boolean | Respect `.gitignore` when collecting files. |
 | `warn` | integer | Warning threshold in code-only lines. |
 
@@ -598,6 +638,8 @@ Local encrypted Effigy vault configuration. The vault uses a passphrase by defau
 ## SystemConfig
 
 At `systems.<name>`.
+
+One named system and its workspaces.
 
 | Key | Value | Notes |
 | --- | --- | --- |
@@ -699,7 +741,7 @@ At `containers.<name>.health`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `check` | string | HTTP URL or command used to probe container health. |
+| `check` | string | Health check address: an `http://` URL or a `tcp://host:port` address; commands are not executed. |
 | `timeout_secs` | integer | Health check timeout in seconds. |
 
 ## ContainerHostConfig
@@ -773,8 +815,8 @@ At `qa.groups.<name>.coverage_gaps[]`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `input` (required) | string |  |
-| `reason` (required) | string |  |
+| `input` (required) | string | Typed scope input token that has no trustworthy member mapping. |
+| `reason` (required) | string | Why this input cannot be mapped to a member. |
 
 ## QaMemberTable
 
@@ -782,16 +824,16 @@ At `qa.groups.<name>.members[]`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `args` | list of string |  |
-| `catalog` | string |  |
-| `companions` | list of string |  |
-| `covers` | list of string or string |  |
-| `id` (required) | string |  |
-| `kind` (required) | string |  |
-| `limits` (required) | list of string |  |
-| `surface` | string |  |
-| `targets` (required) | list of string |  |
-| `task` (required) | string |  |
+| `args` | list of string | Fixed argument vector passed to the member task. |
+| `catalog` | string | Optional effective-catalog alias pinning cross-catalog lookup. |
+| `companions` | list of string | Other member ids in the same group that accompany this member. |
+| `covers` | list of string or string | Scope patterns the member proves, or the exact shorthand `"targets"` to copy `targets`. |
+| `id` (required) | string | Unique member id within the group, matching `[a-z][a-z0-9-]*`. |
+| `kind` (required) | string | Proof role: `test`, `compile`, `docs`, `proof`, or `setup`. |
+| `limits` (required) | list of string | Non-empty list of what this member does not prove. |
+| `surface` | string | Task surface: `published` (the default; legacy `draft` translates to `published`). |
+| `targets` (required) | list of string | Non-empty list of typed scope tokens naming what the member exercises. |
+| `task` (required) | string | Exact task selector within the member's catalog. |
 
 ## InlineTaskDefinition
 
@@ -811,8 +853,8 @@ At `systems.<name>.container`, `systems.<name>.workspaces.<name>.container`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `image` | string |  |
-| `mount` | string |  |
+| `image` | string | Container image used by an inline workspace container. |
+| `mount` | string | Workspace bind mount in `source:target[:options]` form; required unless the workspace sets `working_dir`. |
 | `<name>` | any value | Further keys are passed through. |
 
 ## IsolationAdoption
@@ -821,7 +863,7 @@ At `systems.<name>.isolation[]`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `repo` (required) | string |  |
+| `repo` (required) | string | Path to another checked-out repository whose declared isolation paths are adopted. |
 
 ## SystemMountTable
 
@@ -829,13 +871,13 @@ At `systems.<name>.mounts[]`, `systems.<name>.workspaces.<name>.mounts[]`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `catalog` | boolean |  |
-| `member` | string |  |
-| `options` | list of string |  |
-| `shared_cache` | string |  |
-| `shared_volume` | string |  |
-| `source` | string |  |
-| `target` | string |  |
+| `catalog` | boolean | Whether a legacy source mount is treated as a catalog member; ignored for member mounts. |
+| `member` | string | Catalog member name to mount; exactly one of member, source, shared_volume, or shared_cache is set. |
+| `options` | list of string | Extra mount options passed to Compose, such as `ro`. |
+| `shared_cache` | string | Effigy-managed cache under `<effigy_home>/shared/<name>` to mount; requires `target`. |
+| `shared_volume` | string | Host-shared named volume to mount; requires `target`. |
+| `source` | string | Host path to mount; exactly one of member, source, shared_volume, or shared_cache is set. |
+| `target` | string | Container-side absolute target path; required for shared_volume and shared_cache mounts. |
 
 ## WorkspaceConfig
 
@@ -904,8 +946,8 @@ At `containers.<name>.host_processes[].listener`.
 | Key | Value | Notes |
 | --- | --- | --- |
 | `bind` (required) | string | Loopback preference passed to the adapter. Port 0 asks the adapter and OS for a dynamic port; fixed ports must be bound strictly. |
-| `readiness` (required) | table ([ManagedHostListenerReadiness](#managedhostlistenerreadiness)) |  |
-| `route` (required) | table ([ManagedHostListenerRoute](#managedhostlistenerroute)) |  |
+| `readiness` (required) | table ([ManagedHostListenerReadiness](#managedhostlistenerreadiness)) | HTTP readiness probe that must succeed before the listener route is published. |
+| `route` (required) | table ([ManagedHostListenerRoute](#managedhostlistenerroute)) | Gateway route published for this listener. |
 
 ## ManagedHostListenerReadiness
 
@@ -913,9 +955,9 @@ At `containers.<name>.host_processes[].listener.readiness`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `path` (required) | string |  |
-| `status` | integer | Default `200`. |
-| `timeout_secs` | integer | Default `60`. |
+| `path` (required) | string | Absolute HTTP path polled for readiness. |
+| `status` | integer | HTTP status that marks the listener ready (default 200). Default `200`. |
+| `timeout_secs` | integer | Readiness timeout in seconds (default 60). Default `60`. |
 
 ## ManagedHostListenerRoute
 
@@ -923,5 +965,5 @@ At `containers.<name>.host_processes[].listener.route`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `domain` (required) | string |  |
-| `tls` | boolean | Default `false`. |
+| `domain` (required) | string | Canonical gateway domain published for the listener. |
+| `tls` | boolean | Serve the listener route over TLS (default false). Default `false`. |
