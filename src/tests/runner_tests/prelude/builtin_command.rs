@@ -16,6 +16,17 @@ pub(in crate::runner::tests) fn plain_cargo_route() -> EnvGuard {
     EnvGuard::set_many(&[("EFFIGY_OXIDE_ESCAPE", Some("cargo".to_owned()))])
 }
 
+/// Force the plain-Cargo route and isolate the fixture's Cargo home and outer
+/// build variables so detected Rust suites never write to `~/.cargo` or the
+/// caller's target/Oxide build directory.
+pub(in crate::runner::tests) fn isolated_cargo_route(fixture_root: &Path) -> EnvGuard {
+    let mut entries = effigy_test_support::cargo::isolated_env_entries(
+        &effigy_test_support::cargo::fixture_cargo_home(fixture_root),
+    );
+    entries.push(("EFFIGY_OXIDE_ESCAPE", Some("cargo".to_owned())));
+    EnvGuard::set_many(&entries)
+}
+
 pub(in crate::runner::tests) fn setup_fanout_catalog_repo(root: &Path) -> (PathBuf, PathBuf) {
     let catalog_a = root.join("catalog_a");
     let catalog_b = root.join("catalog_b");

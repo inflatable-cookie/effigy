@@ -5,9 +5,82 @@ use std::process::Command;
 use effigy_deps::{
     execute_cargo_link, execute_cargo_unlink, CargoLinkOutcome, CargoLockBaseline,
     CargoLockBaselineStore, CargoLockBaselines, CargoLockfileState, CargoUnlinkOutcome,
-    CargoVersionTransition, RepoLinkStateStore, StdReadOnlyProcess, VerificationStatus,
+    CargoVersionTransition, DepsError, ProcessOutput, ProcessRequest, ReadOnlyProcess,
+    RepoLinkStateStore, VerificationStatus,
 };
+use effigy_test_support::cargo::{fixture_cargo_home, isolate_command};
 use tempfile::TempDir;
+
+/// Keeps every `cargo` process started by `effigy_deps` inside a private
+/// `CARGO_HOME` sibling of the consumer repo (so `effigy_deps` never walks
+/// `cargo-home/git/checkouts` as a consumer manifest and `git status` stays
+/// clean) and out of the outer build directory.
+struct IsolatedReadOnlyProcess {
+    _cargo_home_dir: TempDir,
+    cargo_home: PathBuf,
+}
+
+impl IsolatedReadOnlyProcess {
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let cargo_home = fixture_cargo_home(dir.path());
+        Self {
+            _cargo_home_dir: dir,
+            cargo_home,
+        }
+    }
+
+    fn cargo_home(&self) -> &Path {
+        &self.cargo_home
+    }
+}
+
+impl ReadOnlyProcess for IsolatedReadOnlyProcess {
+    fn run(&self, request: &ProcessRequest) -> Result<ProcessOutput, DepsError> {
+        let mut command = Command::new(&request.program);
+        command.args(&request.args).current_dir(&request.cwd);
+        if request.program == "cargo" {
+            isolate_command(&mut command, &self.cargo_home);
+        }
+        let output = command.output().map_err(|source| DepsError::ProcessSpawn {
+            program: request.program.clone(),
+            cwd: request.cwd.clone(),
+            source,
+        })?;
+        let result = ProcessOutput {
+            status: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        };
+        if output.status.success() {
+            Ok(result)
+        } else {
+            Err(DepsError::ProcessFailed {
+                program: request.program.clone(),
+                cwd: request.cwd.clone(),
+                status: result.status,
+                stderr: result.stderr,
+            })
+        }
+    }
+}
+
+fn run_cargo(cwd: &Path, cargo_home: &Path, args: &[&str]) -> String {
+    let mut command = Command::new("cargo");
+    command.args(args).current_dir(cwd);
+    isolate_command(&mut command, cargo_home);
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("failed to run cargo: {error}"));
+    assert!(
+        output.status.success(),
+        "cargo {} failed in {}:\n{}",
+        args.join(" "),
+        cwd.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
 
 fn write(path: &Path, contents: &str) {
     if let Some(parent) = path.parent() {
@@ -113,7 +186,7 @@ fn consumer_manifest(name: &str, dependency: &str) -> String {
     )
 }
 
-fn prepare_consumer(repo: &Path, roots: &[PathBuf], dependency: &str) {
+fn prepare_consumer(repo: &Path, cargo_home: &Path, roots: &[PathBuf], dependency: &str) {
     for (index, root) in roots.iter().enumerate() {
         write(
             &root.join("Cargo.toml"),
@@ -123,9 +196,9 @@ fn prepare_consumer(repo: &Path, roots: &[PathBuf], dependency: &str) {
             &root.join("src/lib.rs"),
             "pub fn consumer() -> u8 { effigy_link_fixture_core::value() }\n",
         );
-        run(
+        run_cargo(
             repo,
-            "cargo",
+            cargo_home,
             &[
                 "generate-lockfile",
                 "--manifest-path",
@@ -150,13 +223,20 @@ fn assert_real_round_trip(roots: Vec<PathBuf>) {
     let git_url = format!("file://{}", library_root.display());
     let repo_temp = TempDir::new().unwrap();
     let repo = fs::canonicalize(repo_temp.path()).unwrap();
+    let process = IsolatedReadOnlyProcess::new();
+    let cargo_home = process.cargo_home();
     let roots = roots
         .into_iter()
         .map(|root| repo.join(root))
         .collect::<Vec<_>>();
-    prepare_consumer(&repo, &roots, &git_dependency(&git_url, "0.1.0"));
+    prepare_consumer(
+        &repo,
+        cargo_home,
+        &roots,
+        &git_dependency(&git_url, "0.1.0"),
+    );
 
-    let report = execute_cargo_link(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let report = execute_cargo_link(&repo, &library_root, false, &process).unwrap();
 
     assert_eq!(report.outcome, CargoLinkOutcome::Applied);
     assert_eq!(report.verification.status, VerificationStatus::Passed);
@@ -190,9 +270,9 @@ fn assert_real_round_trip(roots: Vec<PathBuf>) {
             &root.join("src/lib.rs"),
             "const _: [(); 2] = [(); effigy_link_fixture_core::LINK_PROBE as usize];\npub fn consumer() -> u8 { effigy_link_fixture_core::value() }\n",
         );
-        run(
+        run_cargo(
             &repo,
-            "cargo",
+            cargo_home,
             &[
                 "check",
                 "--manifest-path",
@@ -205,7 +285,7 @@ fn assert_real_round_trip(roots: Vec<PathBuf>) {
         );
     }
 
-    let unlink = execute_cargo_unlink(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let unlink = execute_cargo_unlink(&repo, &library_root, false, &process).unwrap();
     assert_eq!(unlink.outcome, CargoUnlinkOutcome::Unlinked, "{unlink:#?}");
     assert_eq!(unlink.verification.status, VerificationStatus::Passed);
     assert!(unlink
@@ -215,9 +295,9 @@ fn assert_real_round_trip(roots: Vec<PathBuf>) {
     assert!(!repo.join(".cargo/config.toml").exists());
     assert!(!RepoLinkStateStore::for_repo(&repo).path().exists());
     for root in &roots {
-        run(
+        run_cargo(
             &repo,
-            "cargo",
+            cargo_home,
             &[
                 "check",
                 "--manifest-path",
@@ -255,13 +335,15 @@ fn managed_link_can_be_planned_and_applied_again_after_library_head_changes() {
     let git_url = format!("file://{}", library_root.display());
     let repo_temp = TempDir::new().unwrap();
     let repo = fs::canonicalize(repo_temp.path()).unwrap();
+    let process = IsolatedReadOnlyProcess::new();
     prepare_consumer(
         &repo,
+        process.cargo_home(),
         std::slice::from_ref(&repo),
         &git_dependency(&git_url, "0.1.0"),
     );
 
-    let first = execute_cargo_link(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let first = execute_cargo_link(&repo, &library_root, false, &process).unwrap();
     assert_eq!(first.outcome, CargoLinkOutcome::Applied, "{first:#?}");
     assert_eq!(first.verification.status, VerificationStatus::Passed);
     let config_path = repo.join(".cargo/config.toml");
@@ -273,7 +355,7 @@ fn managed_link_can_be_planned_and_applied_again_after_library_head_changes() {
     let lock_before = fs::read(&lock_path).unwrap();
     let ignore_before = fs::read(&ignore_path).unwrap();
 
-    let dry_run = execute_cargo_link(&repo, &library_root, true, &StdReadOnlyProcess).unwrap();
+    let dry_run = execute_cargo_link(&repo, &library_root, true, &process).unwrap();
     assert_eq!(dry_run.outcome, CargoLinkOutcome::DryRun, "{dry_run:#?}");
     assert!(dry_run.plan.operation.changes.is_empty());
     assert_eq!(fs::read(&config_path).unwrap(), config_before);
@@ -281,7 +363,7 @@ fn managed_link_can_be_planned_and_applied_again_after_library_head_changes() {
     assert_eq!(fs::read(&lock_path).unwrap(), lock_before);
     assert_eq!(fs::read(&ignore_path).unwrap(), ignore_before);
 
-    let repeated = execute_cargo_link(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let repeated = execute_cargo_link(&repo, &library_root, false, &process).unwrap();
     assert_eq!(repeated.outcome, CargoLinkOutcome::Applied, "{repeated:#?}");
     assert_eq!(repeated.verification.status, VerificationStatus::Passed);
     assert!(repeated.plan.operation.changes.is_empty());
@@ -303,7 +385,7 @@ fn managed_link_can_be_planned_and_applied_again_after_library_head_changes() {
     );
     assert_ne!(run(&library_root, "git", &["rev-parse", "HEAD"]), old_head);
 
-    let refreshed = execute_cargo_link(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let refreshed = execute_cargo_link(&repo, &library_root, false, &process).unwrap();
     assert_eq!(
         refreshed.outcome,
         CargoLinkOutcome::Applied,
@@ -324,8 +406,10 @@ fn compatible_hand_managed_patch_is_adopted_without_dry_run_lock_churn() {
     let git_url = format!("file://{}", library_root.display());
     let repo_temp = TempDir::new().unwrap();
     let repo = fs::canonicalize(repo_temp.path()).unwrap();
+    let process = IsolatedReadOnlyProcess::new();
     prepare_consumer(
         &repo,
+        process.cargo_home(),
         std::slice::from_ref(&repo),
         &git_dependency(&git_url, "0.1.0"),
     );
@@ -341,8 +425,7 @@ fn compatible_hand_managed_patch_is_adopted_without_dry_run_lock_churn() {
     write(&repo.join(".cargo/config.toml"), &manual_config);
     let lock_before = fs::read(repo.join("Cargo.lock")).unwrap();
 
-    let unlink_dry_run =
-        execute_cargo_unlink(&repo, &library_root, true, &StdReadOnlyProcess).unwrap();
+    let unlink_dry_run = execute_cargo_unlink(&repo, &library_root, true, &process).unwrap();
     assert_eq!(unlink_dry_run.outcome, CargoUnlinkOutcome::DryRun);
     assert!(unlink_dry_run
         .plan
@@ -356,8 +439,7 @@ fn compatible_hand_managed_patch_is_adopted_without_dry_run_lock_churn() {
     );
     assert_eq!(fs::read(repo.join("Cargo.lock")).unwrap(), lock_before);
 
-    let direct_unlink =
-        execute_cargo_unlink(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let direct_unlink = execute_cargo_unlink(&repo, &library_root, false, &process).unwrap();
     assert_eq!(
         direct_unlink.outcome,
         CargoUnlinkOutcome::Unlinked,
@@ -373,7 +455,7 @@ fn compatible_hand_managed_patch_is_adopted_without_dry_run_lock_churn() {
     assert_eq!(fs::read(repo.join("Cargo.lock")).unwrap(), lock_before);
     write(&repo.join(".cargo/config.toml"), &manual_config);
 
-    let dry_run = execute_cargo_link(&repo, &library_root, true, &StdReadOnlyProcess).unwrap();
+    let dry_run = execute_cargo_link(&repo, &library_root, true, &process).unwrap();
 
     assert_eq!(dry_run.outcome, CargoLinkOutcome::DryRun);
     assert!(dry_run
@@ -389,7 +471,7 @@ fn compatible_hand_managed_patch_is_adopted_without_dry_run_lock_churn() {
     assert_eq!(fs::read(repo.join("Cargo.lock")).unwrap(), lock_before);
     assert!(!RepoLinkStateStore::for_repo(&repo).path().exists());
 
-    let link = execute_cargo_link(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let link = execute_cargo_link(&repo, &library_root, false, &process).unwrap();
     assert_eq!(link.outcome, CargoLinkOutcome::Applied, "{link:#?}");
     assert_eq!(link.verification.status, VerificationStatus::Passed);
     let managed_config = fs::read_to_string(repo.join(".cargo/config.toml")).unwrap();
@@ -397,7 +479,7 @@ fn compatible_hand_managed_patch_is_adopted_without_dry_run_lock_churn() {
     assert!(managed_config.contains("[net]"));
     assert_eq!(managed_config.matches("# >>> effigy deps cargo").count(), 1);
 
-    let unlink = execute_cargo_unlink(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let unlink = execute_cargo_unlink(&repo, &library_root, false, &process).unwrap();
     assert_eq!(unlink.outcome, CargoUnlinkOutcome::Unlinked, "{unlink:#?}");
     assert_eq!(unlink.verification.status, VerificationStatus::Passed);
     let unlinked_config = fs::read_to_string(repo.join(".cargo/config.toml")).unwrap();
@@ -423,6 +505,8 @@ fn unlink_preserves_foreign_cargo_state_and_another_active_library() {
     let second_url = format!("file://{}", second_root.display());
     let repo_temp = TempDir::new().unwrap();
     let repo = fs::canonicalize(repo_temp.path()).unwrap();
+    let process = IsolatedReadOnlyProcess::new();
+    let cargo_home = process.cargo_home();
     write(
         &repo.join("Cargo.toml"),
         &format!(
@@ -431,7 +515,7 @@ fn unlink_preserves_foreign_cargo_state_and_another_active_library() {
     );
     write(&repo.join("src/lib.rs"), "pub fn consumer() {}\n");
     write(&repo.join(".gitignore"), ".cargo/config.toml\n.effigy/\n");
-    run(&repo, "cargo", &["generate-lockfile"]);
+    run_cargo(&repo, cargo_home, &["generate-lockfile"]);
     run(&repo, "git", &["init", "-q"]);
     run(
         &repo,
@@ -446,8 +530,8 @@ fn unlink_preserves_foreign_cargo_state_and_another_active_library() {
     write(&repo.join(".cargo/config.toml"), foreign_config);
     write(&repo.join(".cargo/credentials.toml"), foreign_credentials);
 
-    let first_link = execute_cargo_link(&repo, &first_root, false, &StdReadOnlyProcess).unwrap();
-    let second_link = execute_cargo_link(&repo, &second_root, false, &StdReadOnlyProcess).unwrap();
+    let first_link = execute_cargo_link(&repo, &first_root, false, &process).unwrap();
+    let second_link = execute_cargo_link(&repo, &second_root, false, &process).unwrap();
     assert_eq!(
         first_link.outcome,
         CargoLinkOutcome::Applied,
@@ -463,7 +547,7 @@ fn unlink_preserves_foreign_cargo_state_and_another_active_library() {
     let second_block_start = before.find(&second_marker).unwrap();
     let second_block = before[second_block_start..].to_owned();
 
-    let unlink = execute_cargo_unlink(&repo, &first_root, false, &StdReadOnlyProcess).unwrap();
+    let unlink = execute_cargo_unlink(&repo, &first_root, false, &process).unwrap();
 
     assert_eq!(unlink.outcome, CargoUnlinkOutcome::Unlinked);
     assert_eq!(unlink.verification.status, VerificationStatus::Passed);
@@ -490,7 +574,7 @@ fn unlink_preserves_foreign_cargo_state_and_another_active_library() {
     assert!(lock.contains("version = 4"));
     write(&lock_path, &lock.replacen("version = 4", "version = 3", 1));
 
-    let refused = execute_cargo_unlink(&repo, &second_root, false, &StdReadOnlyProcess).unwrap();
+    let refused = execute_cargo_unlink(&repo, &second_root, false, &process).unwrap();
     assert_eq!(refused.outcome, CargoUnlinkOutcome::VerificationFailed);
     assert!(refused.applied_files.is_empty());
     assert_eq!(
@@ -524,8 +608,11 @@ fn real_version_transition_links_the_local_candidate_over_the_pinned_release() {
     let git_url = format!("file://{}", library_root.display());
     let repo_temp = TempDir::new().unwrap();
     let repo = fs::canonicalize(repo_temp.path()).unwrap();
+    let process = IsolatedReadOnlyProcess::new();
+    let cargo_home = process.cargo_home();
     prepare_consumer(
         &repo,
+        cargo_home,
         std::slice::from_ref(&repo),
         &git_dependency(&git_url, "0.4.3"),
     );
@@ -533,7 +620,7 @@ fn real_version_transition_links_the_local_candidate_over_the_pinned_release() {
     assert!(baseline.contains("version = \"0.4.3\""), "{baseline}");
     bump_library_version(&library_root, "0.4.3", "0.4.4");
 
-    let report = execute_cargo_link(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let report = execute_cargo_link(&repo, &library_root, false, &process).unwrap();
 
     assert_eq!(report.outcome, CargoLinkOutcome::Applied, "{report:#?}");
     assert_eq!(report.verification.status, VerificationStatus::Passed);
@@ -558,9 +645,9 @@ fn real_version_transition_links_the_local_candidate_over_the_pinned_release() {
     assert!(!linked.contains("[[patch.unused]]"), "{linked}");
     assert!(linked.contains("version = \"0.4.4\""), "{linked}");
     assert!(!linked.contains("tag=v0.4.3"), "{linked}");
-    run(
+    run_cargo(
         &repo,
-        "cargo",
+        cargo_home,
         &[
             "check",
             "--manifest-path",
@@ -568,7 +655,7 @@ fn real_version_transition_links_the_local_candidate_over_the_pinned_release() {
         ],
     );
 
-    let unlink = execute_cargo_unlink(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let unlink = execute_cargo_unlink(&repo, &library_root, false, &process).unwrap();
 
     assert_eq!(unlink.outcome, CargoUnlinkOutcome::Unlinked, "{unlink:#?}");
     assert_eq!(unlink.verification.status, VerificationStatus::Passed);
@@ -589,15 +676,21 @@ fn failed_verification_restores_every_affected_lockfile_across_the_version_trans
     let git_url = format!("file://{}", library_root.display());
     let repo_temp = TempDir::new().unwrap();
     let repo = fs::canonicalize(repo_temp.path()).unwrap();
+    let process = IsolatedReadOnlyProcess::new();
     let roots = vec![repo.join("apps/one"), repo.join("apps/two")];
-    prepare_consumer(&repo, &roots, &exact_git_dependency(&git_url, "0.4.3"));
+    prepare_consumer(
+        &repo,
+        process.cargo_home(),
+        &roots,
+        &exact_git_dependency(&git_url, "0.4.3"),
+    );
     let baselines = roots
         .iter()
         .map(|root| fs::read_to_string(root.join("Cargo.lock")).unwrap())
         .collect::<Vec<_>>();
     bump_library_version(&library_root, "0.4.3", "0.4.4");
 
-    let report = execute_cargo_link(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let report = execute_cargo_link(&repo, &library_root, false, &process).unwrap();
 
     assert_eq!(
         report.outcome,
@@ -631,6 +724,7 @@ fn failed_verification_restores_every_affected_lockfile_across_the_version_trans
 /// One consumer that both links a local library and depends on an unrelated
 /// library whose release tag moves after the consumer commit.
 fn prepare_consumer_with_moved_pin(
+    cargo_home: &Path,
     core_dependency: &str,
     unrelated_dependency: &str,
 ) -> (TempDir, PathBuf) {
@@ -646,9 +740,9 @@ fn prepare_consumer_with_moved_pin(
         &repo.join("src/lib.rs"),
         "pub fn consumer() -> u8 {\n    let _ = effigy_pin_fixture_core::value();\n    effigy_link_fixture_core::value()\n}\n",
     );
-    run(
+    run_cargo(
         &repo,
-        "cargo",
+        cargo_home,
         &["generate-lockfile", "--manifest-path", "Cargo.toml"],
     );
     run(&repo, "git", &["init", "-q"]);
@@ -670,14 +764,16 @@ fn unlink_restores_the_recorded_clean_lockfile_bytes() {
     let git_url = format!("file://{}", library_root.display());
     let repo_temp = TempDir::new().unwrap();
     let repo = fs::canonicalize(repo_temp.path()).unwrap();
+    let process = IsolatedReadOnlyProcess::new();
     prepare_consumer(
         &repo,
+        process.cargo_home(),
         std::slice::from_ref(&repo),
         &git_dependency(&git_url, "0.4.3"),
     );
     let baseline = fs::read_to_string(repo.join("Cargo.lock")).unwrap();
 
-    let link = execute_cargo_link(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let link = execute_cargo_link(&repo, &library_root, false, &process).unwrap();
     assert_eq!(link.outcome, CargoLinkOutcome::Applied, "{link:#?}");
     let record = CargoLockBaselineStore::for_checkout(&repo).read().unwrap();
     let recorded = record
@@ -693,7 +789,7 @@ fn unlink_restores_the_recorded_clean_lockfile_bytes() {
     assert_ne!(drifted, linked, "the fixture must move the linked bytes");
     fs::write(repo.join("Cargo.lock"), &drifted).unwrap();
 
-    let unlink = execute_cargo_unlink(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let unlink = execute_cargo_unlink(&repo, &library_root, false, &process).unwrap();
 
     assert_eq!(unlink.outcome, CargoUnlinkOutcome::Unlinked, "{unlink:#?}");
     assert_eq!(unlink.verification.status, VerificationStatus::Passed);
@@ -742,7 +838,10 @@ fn unlink_tolerates_a_committed_pin_advance_outside_the_linked_packages() {
     let unrelated_root = fs::canonicalize(unrelated.path()).unwrap();
     let unrelated_url = format!("file://{}", unrelated_root.display());
 
+    let process = IsolatedReadOnlyProcess::new();
+    let cargo_home = process.cargo_home();
     let (_repo_temp, repo) = prepare_consumer_with_moved_pin(
+        cargo_home,
         &git_dependency(&library_url, "0.4.3"),
         &git_dependency(&unrelated_url, "0.1.0"),
     );
@@ -752,16 +851,16 @@ fn unlink_tolerates_a_committed_pin_advance_outside_the_linked_packages() {
     bump_library_version(&unrelated_root, "0.1.0", "0.1.1");
     run(&unrelated_root, "git", &["tag", "-f", "v0.1.0"]);
 
-    let link = execute_cargo_link(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let link = execute_cargo_link(&repo, &library_root, false, &process).unwrap();
     assert_eq!(link.outcome, CargoLinkOutcome::Applied, "{link:#?}");
 
     // The operator advances that one package while the link is active, so the
     // lockfile legitimately differs from HEAD in a package the link does not
     // own. Before this change that unrelated drift refused the unlink and left
     // stale machine-local link state behind.
-    run(
+    run_cargo(
         &repo,
-        "cargo",
+        cargo_home,
         &[
             "update",
             "-p",
@@ -776,7 +875,7 @@ fn unlink_tolerates_a_committed_pin_advance_outside_the_linked_packages() {
         "the committed pin advance must move the lockfile off the baseline"
     );
 
-    let unlink = execute_cargo_unlink(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+    let unlink = execute_cargo_unlink(&repo, &library_root, false, &process).unwrap();
 
     assert_eq!(unlink.outcome, CargoUnlinkOutcome::Unlinked, "{unlink:#?}");
     assert_eq!(unlink.verification.status, VerificationStatus::Passed);
@@ -847,8 +946,10 @@ fn unlink_restores_every_write_prefix_of_an_interrupted_link() {
         let git_url = format!("file://{}", library_root.display());
         let repo_temp = TempDir::new().unwrap();
         let repo = fs::canonicalize(repo_temp.path()).unwrap();
+        let process = IsolatedReadOnlyProcess::new();
         prepare_consumer(
             &repo,
+            process.cargo_home(),
             std::slice::from_ref(&repo),
             &git_dependency(&git_url, "0.1.0"),
         );
@@ -859,7 +960,7 @@ fn unlink_restores_every_write_prefix_of_an_interrupted_link() {
         let original_gitignore = read_optional(&repo.join(".gitignore"));
         let original_lock = fs::read(repo.join("Cargo.lock")).unwrap();
         let baseline_blob = run(&repo, "git", &["rev-parse", "HEAD:Cargo.lock"]);
-        let plan = execute_cargo_link(&repo, &library_root, true, &StdReadOnlyProcess)
+        let plan = execute_cargo_link(&repo, &library_root, true, &process)
             .unwrap()
             .plan;
         let ledger_path = RepoLinkStateStore::for_checkout(&repo).path().to_path_buf();
@@ -933,8 +1034,7 @@ fn unlink_restores_every_write_prefix_of_an_interrupted_link() {
                 store.write(&state).unwrap();
             }
 
-            let unlink =
-                execute_cargo_unlink(&repo, &library_root, false, &StdReadOnlyProcess).unwrap();
+            let unlink = execute_cargo_unlink(&repo, &library_root, false, &process).unwrap();
             if stage == 0 {
                 assert_eq!(
                     unlink.outcome,
@@ -973,4 +1073,90 @@ fn unlink_restores_every_write_prefix_of_an_interrupted_link() {
             );
         }
     }
+}
+
+#[test]
+fn cargo_isolation_keeps_fixture_packages_out_of_inherited_outer_build_dirs() {
+    const CHILD_FLAG: &str = "EFFIGY_CARGO_ISOLATION_PROBE";
+    if let Ok(fixture_str) = std::env::var(CHILD_FLAG) {
+        let fixture = PathBuf::from(fixture_str);
+        let repo = fixture.join("repo");
+        let cargo_home = fixture_cargo_home(&fixture);
+        let process = IsolatedReadOnlyProcess {
+            _cargo_home_dir: TempDir::new().unwrap(),
+            cargo_home: cargo_home.clone(),
+        };
+        let library = create_library();
+        let library_root = fs::canonicalize(library.path()).unwrap();
+        let git_url = format!("file://{}", library_root.display());
+        prepare_consumer(
+            &repo,
+            &cargo_home,
+            std::slice::from_ref(&repo),
+            &git_dependency(&git_url, "0.1.0"),
+        );
+        let report = execute_cargo_link(&repo, &library_root, false, &process).unwrap();
+        assert_eq!(report.outcome, CargoLinkOutcome::Applied, "{report:#?}");
+        run_cargo(
+            &repo,
+            &cargo_home,
+            &[
+                "check",
+                "--manifest-path",
+                repo.join("Cargo.toml").to_str().unwrap(),
+            ],
+        );
+        return;
+    }
+
+    let outer = TempDir::new().unwrap();
+    let outer_home = outer.path().join("cargo-home");
+    let outer_target = outer.path().join("target");
+    let outer_build = outer.path().join("build");
+    for dir in [&outer_home, &outer_target, &outer_build] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let fixture_temp = TempDir::new().unwrap();
+    let fixture = fs::canonicalize(fixture_temp.path()).unwrap();
+    let repo = fixture.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cargo_link::cargo_isolation_keeps_fixture_packages_out_of_inherited_outer_build_dirs",
+        ])
+        .env(CHILD_FLAG, &fixture)
+        .env("CARGO_HOME", &outer_home)
+        .env("CARGO_TARGET_DIR", &outer_target)
+        .env("CARGO_BUILD_BUILD_DIR", &outer_build)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(
+        fs::read_dir(&outer_home).unwrap().next().is_none(),
+        "fixture wrote into inherited CARGO_HOME"
+    );
+    assert!(
+        fs::read_dir(&outer_target).unwrap().next().is_none(),
+        "fixture wrote into inherited CARGO_TARGET_DIR"
+    );
+    assert!(
+        fs::read_dir(&outer_build).unwrap().next().is_none(),
+        "fixture wrote into inherited CARGO_BUILD_BUILD_DIR"
+    );
+    assert!(
+        fixture_cargo_home(&fixture).join("git/db").is_dir(),
+        "fixture must store git dependencies in its private CARGO_HOME"
+    );
+    assert!(
+        repo.join("target").is_dir(),
+        "fixture build output must stay inside the fixture directory"
+    );
 }

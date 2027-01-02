@@ -4,7 +4,7 @@
 //! PATH explicitly.
 
 use crate::runner::tests::prelude::{
-    assert_builtin_test_non_zero, assert_output_contains_all, fs, lock_test,
+    assert_builtin_test_non_zero, assert_output_contains_all, fs, isolated_cargo_route, lock_test,
     parse_json_output_with_schema, read_file_text, run_builtin_err, run_builtin_ok, temp_workspace,
     write_executable, EnvGuard,
 };
@@ -153,10 +153,8 @@ fn builtin_test_escape_keeps_the_plain_cargo_route() {
     let _guard = lock_test();
     let fixture = Fixture::new("builtin-test-oxide-escape", POOL_SCHEMA_OK, true);
     // The oxide stub records any call, so an empty log proves it was not used.
-    let _env = EnvGuard::set_many(&[
-        ("PATH", Some(fixture.path_with(true))),
-        ("EFFIGY_OXIDE_ESCAPE", Some("cargo".to_owned())),
-    ]);
+    let _isolated = isolated_cargo_route(&fixture.root);
+    let _env = EnvGuard::set_many(&[("PATH", Some(fixture.path_with(true)))]);
 
     let plan = run_builtin_ok(fixture.root.clone(), "test", &["--plan", "--json"]);
     let parsed = parse_json_output_with_schema(&plan, "effigy.test.plan.v1");
