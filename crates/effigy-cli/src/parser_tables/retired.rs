@@ -136,6 +136,16 @@ fn retired_spellings_refuse_with_actionable_messages() {
         (&["graph", "explore", "x"], &["was removed in v0.15", "effigy test --plan", "CHANGELOG.md"]),
         // tasks migrate
         (&["tasks", "migrate"], &["`effigy tasks migrate` is retired"]),
+        // docs context
+        (
+            &["docs", "context", "release gates"],
+            &["was removed in v0.15", "docs/README.md", "effigy docs check", "CHANGELOG.md"],
+        ),
+        // contracts validate-selection
+        (
+            &["contracts", "validate-selection", "--artifact", "tmp/selected.json"],
+            &["validate-selection", "check-json --validate-selection", "--artifact", "CHANGELOG.md"],
+        ),
     ];
     super::assert_err_contains(cases);
 }
