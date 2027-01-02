@@ -1709,7 +1709,8 @@ fn a_parked_foreground_holder_names_the_stop_command() {
         details
             .details_json
             .as_deref()
-            .is_some_and(|json| json.contains("stop_command")),
+            .is_some_and(|json| json.contains("release_command")
+                && json.contains(&format!("effigy run stop {id}"))),
         "{details:?}"
     );
     let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
@@ -2180,9 +2181,9 @@ fn signalled_foreground_pending_custody_names_a_parked_holder() {
         "{envelope}"
     );
     assert!(
-        envelope["stop_command"]
+        envelope["release_command"]
             .as_str()
-            .is_some_and(|command| command.contains(&id.to_string())),
+            .is_some_and(|command| command == format!("effigy run stop {id}")),
         "{envelope}"
     );
     let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
@@ -2365,7 +2366,7 @@ fn interrupted_foreground_stop_without_a_parked_snapshot_surfaces_retained_custo
         "{envelope}"
     );
     assert!(envelope.get("holder").is_none(), "{envelope}");
-    assert!(envelope.get("stop_command").is_none(), "{envelope}");
+    assert!(envelope.get("release_command").is_none(), "{envelope}");
     let warnings = memory.close(effigy_kernel::outcome::WorkloadOutcome::Interrupted);
     assert!(warnings.is_empty(), "{warnings:?}");
 }
@@ -2995,6 +2996,44 @@ fn run_stop_escaped_pipe_holder_requires_abandon_flag_and_never_signals() {
     assert!(
         escaped.try_wait().expect("poll escaped").is_none(),
         "plain run stop must never signal the escaped process"
+    );
+
+    // A timed-out `--abandon-pipe-holders` request reports `abandoned_pipe_holders: true`
+    // and keeps the `release_command` JSON key pointing at `effigy run stop <run>`.
+    let pending = stop(
+        directory.path(),
+        run,
+        Duration::from_millis(50),
+        PipePolicy::AbandonEscaped,
+        true,
+    )
+    .expect_err("sentinel has not dropped yet");
+    let RunnerError::RunControl { details_json, .. } = pending else {
+        panic!("expected pending RunControl error, got {pending:?}");
+    };
+    let pending_payload: serde_json::Value =
+        serde_json::from_str(&details_json).expect("valid pending json");
+    assert_eq!(pending_payload["stop"], "pending");
+    assert_eq!(pending_payload["abandoned_pipe_holders"], true);
+    assert_eq!(
+        pending_payload["release_command"],
+        format!("effigy run stop {run}")
+    );
+
+    // Clear the release request from the timed-out call before testing the
+    // completing release so the stand-in sentinel waits for the second call.
+    let state = checkout_effects_root(directory.path()).expect("root");
+    effigy_kernel::supervise::park::remove_snapshot(state, run).expect("reset snapshot");
+    write_parked_snapshot_with(
+        directory.path(),
+        run,
+        "validate:escaped",
+        Vec::new(),
+        std::process::id(),
+        effigy_kernel::ident::process_identity(std::process::id())
+            .verified()
+            .cloned(),
+        Some(true),
     );
 
     let root = directory.path().to_path_buf();

@@ -1524,7 +1524,7 @@ fn conflict(
             Some(started.elapsed().as_millis() as u64)
         }),
         "status_command": status_command,
-        "stop_command": parked_stop_command.as_deref().or(stop_command.as_deref()),
+        "release_command": parked_stop_command,
         "next": status_command
             .iter()
             .map(|command| format!("inspect the live run with `{command}`"))

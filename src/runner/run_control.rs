@@ -924,40 +924,21 @@ fn stop_parked(
             task,
             checkout: _,
             sentinel_pid,
-        }) => {
-            if let Some(record) = record {
-                let refreshed = match record.refresh() {
-                    Lookup::Found(now) => Some(*now),
-                    _ => None,
-                };
-                let target = refreshed.as_ref().unwrap_or(record);
-                if is_unacknowledged_residue(target) {
-                    return clear_residue(target, json);
-                }
-                if json {
-                    return Ok(json_text(&RunStopPayload::simple(
-                        target,
-                        "cleared-dead-sentinel",
-                    )));
-                }
-            } else if json {
-                return Ok(json_text(&ParkedStopPayload {
-                    schema: RUN_SCHEMA,
-                    schema_version: 1,
-                    run: ParkedRunJson {
-                        run_id: &run,
-                        task: &task,
-                        state: "cleared",
-                    },
-                    stop: "cleared-dead-sentinel",
-                    sentinel_pid,
-                    abandoned_pipe_holders: None,
-                }));
-            }
-            Ok(format!(
-                "run {run} cleared (task {task}, dead sentinel pid {sentinel_pid}); stale parked snapshot removed"
-            ))
-        }
+        }) => finish_parked_stop(
+            record,
+            ParkedStopResult {
+                run: &run,
+                task: &task,
+                sentinel_pid,
+                stop_kind: "cleared-dead-sentinel",
+                parked_state: "cleared",
+                abandoned_pipe_holders: false,
+                text: format!(
+                    "run {run} cleared (task {task}, dead sentinel pid {sentinel_pid}); stale parked snapshot removed"
+                ),
+            },
+            json,
+        ),
         Ok(ReleaseOutcome::Requested {
             run,
             task,
@@ -966,43 +947,21 @@ fn stop_parked(
             abandoned_pipe_holders,
         }) => {
             if effigy_kernel::supervise::park::wait_released(root, &run, wait) {
-                if let Some(record) = record {
-                    let refreshed = match record.refresh() {
-                        Lookup::Found(now) => Some(*now),
-                        _ => None,
-                    };
-                    let target = refreshed.as_ref().unwrap_or(record);
-                    if is_unacknowledged_residue(target) {
-                        return clear_residue(target, json);
-                    }
-                    if json {
-                        return Ok(json_text(&RunStopPayload {
-                            schema: RUN_SCHEMA,
-                            schema_version: 1,
-                            run: RunJson::of(target),
-                            stop: "released-parked",
-                            abandoned_pipe_holders: abandoned_pipe_holders.then_some(true),
-                            acknowledged_at_epoch_ms: None,
-                            legacy_interpolation_notice: None,
-                        }));
-                    }
-                } else if json {
-                    return Ok(json_text(&ParkedStopPayload {
-                        schema: RUN_SCHEMA,
-                        schema_version: 1,
-                        run: ParkedRunJson {
-                            run_id: &run,
-                            task: &task,
-                            state: "released",
-                        },
-                        stop: "released-parked",
+                return finish_parked_stop(
+                    record,
+                    ParkedStopResult {
+                        run: &run,
+                        task: &task,
                         sentinel_pid,
-                        abandoned_pipe_holders: abandoned_pipe_holders.then_some(true),
-                    }));
-                }
-                return Ok(format!(
-                    "run {run} released (task {task}, sentinel pid {sentinel_pid}); custody dropped"
-                ));
+                        stop_kind: "released-parked",
+                        parked_state: "released",
+                        abandoned_pipe_holders,
+                        text: format!(
+                            "run {run} released (task {task}, sentinel pid {sentinel_pid}); custody dropped"
+                        ),
+                    },
+                    json,
+                );
             }
             let holder = parked_holder(checkout, &run);
             let named = holder
@@ -1031,12 +990,65 @@ fn stop_parked(
                     sentinel_pid,
                     stop: "pending",
                     holder: holder.as_ref().map(HolderView::of),
-                    stop_command: &command,
+                    release_command: &command,
+                    abandoned_pipe_holders: abandoned_pipe_holders.then_some(true),
                 }),
             })
         }
         Err(error) => Err(RunnerError::task_invocation(error.to_string())),
     }
+}
+
+struct ParkedStopResult<'a> {
+    run: &'a str,
+    task: &'a str,
+    sentinel_pid: u32,
+    stop_kind: &'static str,
+    parked_state: &'static str,
+    abandoned_pipe_holders: bool,
+    text: String,
+}
+
+fn finish_parked_stop(
+    record: Option<&RunRecord>,
+    result: ParkedStopResult<'_>,
+    json: bool,
+) -> Result<String, RunnerError> {
+    if let Some(record) = record {
+        let refreshed = match record.refresh() {
+            Lookup::Found(now) => Some(*now),
+            _ => None,
+        };
+        let target = refreshed.as_ref().unwrap_or(record);
+        if is_unacknowledged_residue(target) {
+            return clear_residue(target, json);
+        }
+        if json {
+            return Ok(json_text(&RunStopPayload {
+                schema: RUN_SCHEMA,
+                schema_version: 1,
+                run: RunJson::of(target),
+                stop: result.stop_kind,
+                abandoned_pipe_holders: result.abandoned_pipe_holders.then_some(true),
+                acknowledged_at_epoch_ms: None,
+                legacy_interpolation_notice: None,
+            }));
+        }
+    } else if json {
+        return Ok(json_text(&ParkedStopPayload {
+            schema: RUN_SCHEMA,
+            schema_version: 1,
+            run: ParkedRunJson {
+                run_id: result.run,
+                task: result.task,
+                state: result.parked_state,
+            },
+            stop: result.stop_kind,
+            sentinel_pid: result.sentinel_pid,
+            abandoned_pipe_holders: result.abandoned_pipe_holders.then_some(true),
+        }));
+    }
+    Ok(result.text)
 }
 
 /// Clear verified-dead `closed` + `incomplete` residue on a durable run inside
@@ -1172,7 +1184,7 @@ fn parked_or_unknown(record: &RunRecord, reason: &str) -> RunnerError {
                 state: "unknown",
                 reason,
                 holder: HolderView::of(holder),
-                stop_command: holder.stop_command(),
+                release_command: holder.stop_command(),
             }),
         };
     }
@@ -1224,7 +1236,7 @@ fn signalled_pending_custody(record: &RunRecord, wait: Duration, reason: &str) -
                 state: "unknown",
                 reason,
                 holder: HolderView::of(holder),
-                stop_command: holder.stop_command(),
+                release_command: holder.stop_command(),
             }),
         };
     }
@@ -1500,7 +1512,9 @@ struct ParkedPendingPayload<'a> {
     sentinel_pid: u32,
     stop: &'static str,
     holder: Option<HolderView<'a>>,
-    stop_command: &'a str,
+    release_command: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    abandoned_pipe_holders: Option<bool>,
 }
 
 /// The parked holder a pending release or an unknown outcome names.
@@ -1572,7 +1586,7 @@ struct UnknownHolderPayload<'a> {
     state: &'static str,
     reason: &'a str,
     holder: HolderView<'a>,
-    stop_command: String,
+    release_command: String,
 }
 
 #[derive(Serialize)]

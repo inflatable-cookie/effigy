@@ -278,13 +278,14 @@ signals. Live members are observed on demand, never cached in the snapshot, so
 an unchanged holder is never rewritten and a failed first publication is
 retried by the same loop (effigy#1054). `effigy run stop <run>`
 re-inventories a parked run's recorded groups now: when they are proven empty,
-it removes a dead sentinel's stale snapshot directly or writes
-`.effigy/state/parked/<run>.release`, which the parked loop honours by dropping
-the gates and recording `released`. When an escaped process still holds the
-watch pipe (or an older Effigy snapshot did not record watch-pipe state), plain
-`effigy run stop <run>` refuses without signalling and requires
-`--abandon-pipe-holders` to let the sentinel drop custody without signalling
-that process. Live members are named and nothing is signalled. KILL is not the
+it removes a dead sentinel's stale snapshot directly (even if the stale snapshot
+recorded `pipe_held: true`, since nothing holds custody once the sentinel is
+dead) or writes `.effigy/state/parked/<run>.release`, which the parked loop
+honours by dropping the gates and recording `released`. When a live sentinel
+still has an escaped process holding its watch pipe (or an older Effigy snapshot
+did not record watch-pipe state), plain `effigy run stop <run>` refuses without
+signalling and requires `--abandon-pipe-holders` to let the sentinel drop
+custody without signalling that process. Live members are named and nothing is signalled. KILL is not the
 supported path. It settles its registered effects and then releases its gate
 descriptions, and only after that release does it record the run's honest
 outcome (below). The order is deliberate: a reader that found both a held
