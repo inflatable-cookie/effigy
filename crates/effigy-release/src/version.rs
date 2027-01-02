@@ -104,15 +104,6 @@ pub fn render_version_preview_line(
     }
 }
 
-pub fn render_changelog_preview_line(
-    content: &str,
-    version: &semver::Version,
-    release_date: &str,
-) -> String {
-    let heading = format!("## [{version}] - {release_date}");
-    line_containing(content, &heading).unwrap_or(heading)
-}
-
 pub fn build_version_mutation_detail_lines(
     source: &ResolvedVersionSource,
     selected_version: &semver::Version,
@@ -162,21 +153,6 @@ fn coordinated_workspace_dependency_changes(before: &str, after: &str) -> Vec<St
         .into_iter()
         .filter_map(|(name, version)| (before.get(&name) != Some(&version)).then_some(name))
         .collect()
-}
-
-pub fn build_changelog_mutation_detail_lines(
-    unreleased_counts: &BTreeMap<String, usize>,
-    version: &semver::Version,
-    release_date: &str,
-) -> Vec<String> {
-    vec![
-        format!(
-            "unreleased entries before release: {}",
-            format_unreleased_counts(unreleased_counts)
-        ),
-        format!("release heading: ## [{version}] - {release_date}"),
-        "unreleased section remains present after promotion".to_owned(),
-    ]
 }
 
 pub fn build_diff_preview(before: &str, after: &str) -> Vec<String> {
@@ -952,16 +928,4 @@ fn line_containing(content: &str, needle: &str) -> Option<String> {
         .lines()
         .find(|line| line.contains(needle))
         .map(|line| line.trim().to_owned())
-}
-
-fn format_unreleased_counts(counts: &BTreeMap<String, usize>) -> String {
-    if counts.is_empty() {
-        "nothing".to_owned()
-    } else {
-        counts
-            .iter()
-            .map(|(kind, count)| format!("{count} {kind}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
 }

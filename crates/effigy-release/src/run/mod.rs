@@ -1248,7 +1248,8 @@ impl<'a, 's> Runner<'a, 's> {
     fn prepare(&mut self) -> Result<(), ReleaseError> {
         let source = self.record.source_commit.clone().ok_or_else(|| {
             ReleaseError::TaskInvocation(
-                "release prepare has no source commit; the validate stage records it".into(),
+                "the release `prepare` stage has no source commit; the validate stage records it"
+                    .into(),
             )
         })?;
         let mutations = self.prepare_mutations()?;
@@ -1266,7 +1267,7 @@ impl<'a, 's> Runner<'a, 's> {
         if let Err(error) = crate::apply_release_mutations(&self.plan.repo_root, &mutations) {
             let (unrestored, unstage_error) = self.rollback_prepared();
             return Err(ReleaseError::TaskInvocation(format!(
-                "release prepare failed and the working tree was rolled back: {error}{}",
+                "the release `prepare` stage failed and the working tree was rolled back: {error}{}",
                 rollback_note(&unrestored, unstage_error.as_deref())
             )));
         }
@@ -1301,7 +1302,7 @@ impl<'a, 's> Runner<'a, 's> {
             Err(error) => {
                 let (unrestored, unstage_error) = self.rollback_prepared();
                 Err(ReleaseError::TaskInvocation(format!(
-                    "release prepare could not commit the prepared tree: {error}{}",
+                    "the release `prepare` stage could not commit the prepared tree: {error}{}",
                     rollback_note(&unrestored, unstage_error.as_deref())
                 )))
             }

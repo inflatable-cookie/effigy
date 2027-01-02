@@ -22,9 +22,8 @@ pub use pipeline::{
     ResolvedIdentity, ResolvedTarget, TargetKind, RELEASE_STAGES,
 };
 pub use prepare_helpers::{
-    apply_release_mutations, gate_blockers, gate_blockers_if_checked,
-    render_prepared_changelog_contents, restore_mutation_snapshots, snapshot_mutation_paths,
-    suggested_bump,
+    apply_release_mutations, gate_blockers, render_prepared_changelog_contents,
+    restore_mutation_snapshots, snapshot_mutation_paths, suggested_bump,
 };
 pub use run::{
     abort_release, active_release_candidate, new_run_id, parse_release_task_output,
@@ -45,22 +44,15 @@ pub use run::{
 pub use selection::same_identity_selection;
 
 pub use effigy_changelog::BumpKind;
-pub use git::{
-    git_add_release_files, git_commit_release, git_create_tag, git_current_branch, git_head_sha,
-    git_modified_files, git_push_release, git_tag_exists, git_work_tree_clean,
-};
-pub use render_json::{
-    release_gate_run_payload, release_plan_payload, release_status_payload,
-    render_release_gate_run_json, render_release_plan_json, render_release_status_json,
-};
+pub use git::{git_head_sha, git_tag_exists, git_work_tree_clean};
+pub use render_json::{release_gate_run_payload, release_plan_payload, release_status_payload};
 pub use text::{
     render_release_gate_run_text, render_release_pipeline_plan_text, render_release_status_text,
 };
 pub use version::{
-    build_changelog_mutation_detail_lines, build_diff_preview, build_version_mutation_detail_lines,
-    detect_cargo_version_path, detect_pyproject_version_path, detect_version_file_kind,
-    json_value_at_path, read_current_version, render_changelog_preview_line,
-    render_updated_version_contents, render_version_preview_line,
+    build_diff_preview, build_version_mutation_detail_lines, detect_cargo_version_path,
+    detect_pyproject_version_path, detect_version_file_kind, json_value_at_path,
+    read_current_version, render_updated_version_contents, render_version_preview_line,
     replace_json_string_at_path_preserving_layout, resolve_version_field_path, toml_value_at_path,
 };
 
@@ -569,49 +561,8 @@ fn require_cargo_workspace_root(lockfile: &Path, field: &str) -> Result<(), Rele
     Ok(())
 }
 
-fn format_duration_ms(duration_ms: u128) -> String {
-    if duration_ms >= 1_000 {
-        format!("{:.1}s", duration_ms as f64 / 1_000.0)
-    } else {
-        format!("{duration_ms}ms")
-    }
-}
-
 pub fn format_release_tag(tag_format: &str, version: &semver::Version) -> String {
     tag_format.replace("{version}", &version.to_string())
-}
-
-pub fn run_release_gates(
-    root: &Path,
-    gates: &[ResolvedGate],
-    fail_fast: bool,
-) -> GateExecutionReport {
-    run_release_gates_with_progress(root, gates, fail_fast, |_| {})
-}
-
-pub fn run_release_gates_with_progress<F>(
-    root: &Path,
-    gates: &[ResolvedGate],
-    fail_fast: bool,
-    progress: F,
-) -> GateExecutionReport
-where
-    F: FnMut(&str),
-{
-    let mut observer = TextGateObserver { progress };
-    run_release_gates_observed(
-        root,
-        gates,
-        fail_fast,
-        gate_head_commit(root).as_deref(),
-        &mut observer,
-    )
-}
-
-/// The commit a one-off gate run gates: the work tree's HEAD, because a run
-/// outside a release Run has no recorded candidate.
-fn gate_head_commit(root: &Path) -> Option<String> {
-    git_head_sha(root).ok()
 }
 
 /// How a gate run says what it is doing, as it does it.
@@ -644,32 +595,6 @@ pub struct SilentGateObserver;
 
 impl GateObserver for SilentGateObserver {}
 
-/// The text observer: exactly the lines #290 streamed, for callers that draw
-/// plain lines rather than steps.
-struct TextGateObserver<F: FnMut(&str)> {
-    progress: F,
-}
-
-impl<F: FnMut(&str)> GateObserver for TextGateObserver<F> {
-    fn gate_started(&mut self, position: usize, total: usize, gate: &ResolvedGate) {
-        (self.progress)(&format!(
-            "gate {position}/{total} `{}` ({}) starting: {}",
-            gate.name,
-            gate.stage.stage_name(),
-            gate.command
-        ));
-    }
-
-    fn gate_finished(&mut self, position: usize, total: usize, result: &GateResult) {
-        (self.progress)(&format!(
-            "gate {position}/{total} `{}` {} ({})",
-            result.name,
-            gate_outcome_word(result),
-            format_duration_ms(result.duration_ms),
-        ));
-    }
-}
-
 /// The one word a finished gate reads as.
 pub fn gate_outcome_word(result: &GateResult) -> &'static str {
     if result.passed {
@@ -684,16 +609,6 @@ pub fn gate_outcome_word(result: &GateResult) -> &'static str {
 /// `commit` is the exact commit the gates' evidence must be for, exported to
 /// every gate command as [`RELEASE_GATE_COMMIT_ENV`] (contract 054 §3).
 pub fn run_release_gates_with_observer(
-    root: &Path,
-    gates: &[ResolvedGate],
-    fail_fast: bool,
-    commit: Option<&str>,
-    observer: &mut dyn GateObserver,
-) -> GateExecutionReport {
-    run_release_gates_observed(root, gates, fail_fast, commit, observer)
-}
-
-fn run_release_gates_observed(
     root: &Path,
     gates: &[ResolvedGate],
     fail_fast: bool,
@@ -813,8 +728,7 @@ fn run_release_gate_with_platform(
 /// the repository is unhealthy. `release status --check-gates` reports the
 /// configured gate verdict independently of this optional proposal, so these
 /// blockers stay visible in `blockers` but do not fail the gate check. The
-/// version-requiring operations (`simulate`, `prepare`, `execute`) still
-/// reject a missing version through their own readiness rules.
+/// version-requiring `release run` still refuses such a plan: it is not ready.
 pub fn is_optional_next_version_blocker(blocker: &str) -> bool {
     blocker.contains("unreleased changelog section has no entries")
         || blocker.contains("no next version could be derived")

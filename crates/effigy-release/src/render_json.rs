@@ -17,16 +17,6 @@ pub fn release_plan_payload(plan: &ReleasePipelinePlan) -> serde_json::Value {
     serde_json::to_value(ReleasePipelinePlanPayload::from(plan))
         .unwrap_or_else(|_| serde_json::json!({"schema":"effigy.release.plan.v1","ready":false}))
 }
-pub fn render_release_status_json(status: &ReleaseStatus) -> String {
-    serde_json::to_string_pretty(&release_status_payload(status)).expect("JSON value encodes")
-}
-pub fn render_release_gate_run_json(run: &ReleaseGateRun) -> String {
-    serde_json::to_string_pretty(&release_gate_run_payload(run)).expect("JSON value encodes")
-}
-pub fn render_release_plan_json(plan: &ReleasePipelinePlan) -> String {
-    serde_json::to_string_pretty(&release_plan_payload(plan)).expect("JSON value encodes")
-}
-
 fn optional_path(path: &Option<std::path::PathBuf>) -> Option<String> {
     path.as_ref().map(|value| value.display().to_string())
 }

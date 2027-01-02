@@ -1,9 +1,8 @@
 use effigy_release::{
     build_diff_preview, detect_pyproject_version_path, json_value_at_path, plan_release_pipeline,
-    render_changelog_preview_line as changelog_preview_line, render_prepared_changelog_contents,
-    render_updated_version_contents, replace_json_string_at_path_preserving_layout, suggested_bump,
-    toml_value_at_path, BumpKind, GateStage, IdentityKind, ResolvedVersionSource, TargetKind,
-    VersionFileKind,
+    render_prepared_changelog_contents, render_updated_version_contents,
+    replace_json_string_at_path_preserving_layout, suggested_bump, toml_value_at_path, BumpKind,
+    GateStage, IdentityKind, ResolvedVersionSource, TargetKind, VersionFileKind,
 };
 use effigy_ui::steps::ProgressFrame;
 
@@ -154,10 +153,6 @@ fn render_prepared_changelog_moves_unreleased_entries_into_new_release() {
 
     assert!(rendered.contains("## [Unreleased]"));
     assert!(rendered.contains("## [0.2.5] - 2026-03-11"));
-    assert_eq!(
-        changelog_preview_line(&rendered, &semver::Version::new(0, 2, 5), "2026-03-11"),
-        "## [0.2.5] - 2026-03-11"
-    );
 }
 
 #[test]
