@@ -406,9 +406,21 @@ mod tests {
     struct InjectedDeadline;
     impl InjectedDeadline {
         fn at(origin: Instant, ms: u64) -> Self {
+            effigy_core::run_deadline::clear_clock_for_tests();
+            Self::install(origin, ms)
+        }
+        /// The same deadline, with the clock held at the origin it is measured
+        /// from: no real time passes for any deadline reader until the test
+        /// advances it, so host load cannot spend a budget the proof reads.
+        fn held(ms: u64) -> Self {
+            effigy_core::run_deadline::clear_clock_for_tests();
+            effigy_core::run_deadline::freeze_clock_for_tests();
+            let origin = effigy_core::run_deadline::now();
+            Self::install(origin, ms)
+        }
+        fn install(origin: Instant, ms: u64) -> Self {
             let deadline = effigy_core::run_deadline::RunDeadline::from_origin(origin, ms)
                 .expect("injected deadline");
-            effigy_core::run_deadline::clear_clock_for_tests();
             effigy_core::run_deadline::clear_phases();
             effigy_core::run_deadline::inject_for_tests(Some(deadline));
             Self
@@ -472,33 +484,48 @@ mod tests {
         TaskRun::begin_foreground(request(target)).expect("foreground admitted")
     }
 
+    /// The clock alone ends the workload and then lets settlement finish.
+    ///
+    /// The clock is held, so no real time passes for the deadline until the
+    /// workload says it is running and the test moves the clock past the
+    /// workload boundary. That fixes the budget exactly, and it makes
+    /// "settlement fits inside the reserved allowance" a statement about the
+    /// clock: it holds however long the host takes to stop the process. The
+    /// workload's own `sleep 60` is the only real-time limit: without expiry the
+    /// run ends at 60 seconds with the workload's success, not `TimedOut`.
     #[test]
     fn the_clock_expires_the_workload_and_settlement_still_finishes() {
         let _lock = crate::contract_test_support::lock_test();
         let root = tempfile::tempdir().expect("root");
         let target = target(root.path(), "sleepy");
         let mut run = begin(&target);
-        let origin = Instant::now();
-        let _deadline = InjectedDeadline::at(origin, 12_000);
+        let _deadline = InjectedDeadline::held(12_000);
         let budget = effigy_core::run_deadline::workload_remaining().expect("configured");
-        assert!(
-            budget > Duration::from_millis(500) && budget <= Duration::from_secs(2),
-            "workload budget is the ceiling less the allowance: {budget:?}"
+        assert_eq!(
+            budget,
+            Duration::from_secs(2),
+            "workload budget is the ceiling less the allowance"
         );
         assert!(crate::runner::task_engine::remaining_lifetime().is_some());
-        // The clock, not a wall-clock sleep, ends the workload: a helper
-        // advances it past the workload boundary while the owner polls.
-        let advance = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(80));
-            InjectedDeadline::advance(Duration::from_secs(3));
-        });
+        // The workload reports that it runs, then the clock passes the
+        // workload boundary while the owner polls.
+        let running = root.path().join("running");
+        let advance = {
+            let running = running.clone();
+            std::thread::spawn(move || {
+                let hang = Instant::now() + Duration::from_secs(60);
+                while !running.exists() && Instant::now() < hang {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                InjectedDeadline::advance(Duration::from_secs(3));
+            })
+        };
         let _ = effigy_core::run_deadline::take_settlement_incomplete();
-        let started = Instant::now();
         let exit = run_plain(
             &mut run,
             PlainCommand {
                 remote_command: None,
-                command: "sleep 60",
+                command: &format!("touch '{}'; sleep 60", running.display()),
                 cwd: root.path(),
                 env: Vec::new(),
                 capture: true,
@@ -507,7 +534,6 @@ mod tests {
         )
         .expect("the workload ran");
         advance.join().expect("clock helper");
-        let elapsed = started.elapsed();
         assert_eq!(
             exit.workload,
             WorkloadOutcome::TimedOut {
@@ -515,10 +541,6 @@ mod tests {
             }
         );
         assert_eq!(exit.code, 124);
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "the injected clock, not a real wait, ended the workload: {elapsed:?}"
-        );
         let warnings = run.close(exit.workload);
         assert!(
             !effigy_core::run_deadline::take_settlement_incomplete(),

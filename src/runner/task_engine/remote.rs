@@ -357,17 +357,19 @@ fn launch_grace() -> Duration {
     GRACE
 }
 
-// The phase proof supplies a logical deadline and instant only after the real
-// registration has completed. Kernel contexts retain their real clocks.
+// A proof supplies the instant the post-registration decision reads, in place
+// of the wall clock, and only after the real registration has completed. The
+// decision still compares it with the deadline this run minted, so the proof
+// fixes how far the run has got without spending real time on it.
 #[cfg(test)]
 thread_local! {
-    static TEST_TIMEOUT_DECISION: std::cell::Cell<Option<(Instant, Instant)>> = const { std::cell::Cell::new(None) };
+    static TEST_TIMEOUT_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 fn post_registration_timeout_expired(deadline: Option<Instant>) -> bool {
     #[cfg(test)]
-    if let Some((at, now)) = TEST_TIMEOUT_DECISION.with(std::cell::Cell::get) {
-        return timeout_expired(Some(at), now);
+    if let Some(now) = TEST_TIMEOUT_NOW.with(std::cell::Cell::get) {
+        return timeout_expired(deadline, now);
     }
     timeout_expired(deadline, Instant::now())
 }
