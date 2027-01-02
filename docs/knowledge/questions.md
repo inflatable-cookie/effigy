@@ -38,36 +38,27 @@ documented TOCTOU and cross-UID proof limitation still visible. Decision:
 
 ## Q-003 — Production deployment ownership
 
-Status: open (partly settled)
+Status: answered
 Asked: 2026-10-18
+Answered: 2027-01-01 by Tom ("Yeah remove it.")
 
-Settled with Tom on 2026-10-18:
+Production deployment is out of scope for Effigy. Deployment belongs in each
+project's own scripts: consumers already deploy through their own tasks, and
+nothing has ever been deployed through the built-in `effigy deploy` surface.
 
-- Effigy's deploy commands are untested in the wild, and no consumer deploys
-  through them yet. Acowtancy needs a Render deployment soon (Tom: "I need
-  that sorted soon").
-- v0.15 keeps `deploy model` and `deploy export`. `deploy apply` and
-  `deploy redeploy` refuse cleanly rather than report success for obligations
-  they don't execute.
-- The direction is an end-to-end `effigy deploy <env>` that runs the same way
-  from a developer machine, CI or an agent (Tom: "Probably all three?").
+Implemented by effigy#1461 (2027-01-01):
+- The built-in `effigy deploy` commands (`model`, `export`, `plan`, `apply`,
+  `status`, `history`, `redeploy`), `crates/effigy-deploy`, the Rhai `deploy`
+  module, and the deploy contracts/guides are removed.
+- `deploy` is a retired shadowable built-in: a project that defines
+  `[tasks.deploy]` runs it with `effigy deploy …`; without one, `effigy deploy`
+  fails with a message explaining that the built-in feature was removed and a
+  project can define its own `deploy` task.
+- `[deploy…]` manifest tables still load and `[deploy.model]` continues to be
+  read for dev route ownership; the `deploy` secret target stays accepted.
 
-Settled with Tom on 2026-10-23:
-
-- v0.15 makes `deploy model` and `deploy export` environment-aware (Tom:
-  "Yes"). They take `<ENV>` like `plan`, `apply` and `status`, resolve
-  `[deploy.<env>]` over the shared `[deploy.model]`, and refuse an undeclared
-  environment. They never infer UAT or production values from the dev
-  profile. Acowtancy's Render readiness audit found the model could only
-  describe dev `.test` domains and dev task commands.
-- Previews run without network or secrets (effigy#279): pinned provider
-  revisions, offline plan, and the resolved provider commit in every report.
-
-Open: the full design. The starting shape is in Queue lane `deploy`: a kernel
-run with intent before each effect and explicit obligations (artifacts by
-digest, release gates, state and migrations, provider apply through an
-external adapter, health, history and rollback). Acowtancy on Render is the
-proving case.
+Earlier interim rulings (2026-10-18 and 2026-10-23, which kept `deploy model`
+and `deploy export` while refusing `apply`/`redeploy`) are superseded.
 
 ## Q-004 — Relationship to Compose
 

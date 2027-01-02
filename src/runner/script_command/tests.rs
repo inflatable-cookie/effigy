@@ -1,10 +1,7 @@
-use super::feature_dispatch::{is_runner_dispatch_feature, run_rhai_feature};
+use super::feature_dispatch::is_runner_dispatch_feature;
 use super::{container_exec_operation_from_options, parse_rhai_embedded_command};
 use effigy_cli::{Command, DocsArgs, DocsCheckKind, DocsSubcommand};
-use effigy_rhai::surface::{
-    rhai_feature_descriptors, RhaiFeatureDispatch, FEATURE_DEPLOY_APPLY, FEATURE_DEPLOY_MODEL,
-    FEATURE_DEPLOY_REDEPLOY,
-};
+use effigy_rhai::surface::{rhai_feature_descriptors, RhaiFeatureDispatch};
 use serde_json::json;
 use std::path::Path;
 use std::{ffi::OsString, path::PathBuf};
@@ -100,53 +97,4 @@ fn container_exec_operation_from_options_preserves_cwd_env_and_stdin_file() {
         Some(&OsString::from("secret"))
     );
     assert_eq!(operation.env.get("FOO"), Some(&OsString::from("bar")));
-}
-
-#[test]
-fn run_rhai_feature_dispatches_deploy_model_for_fixture_repo() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/render-provider-smoke");
-    // The fixture declares `uat` and `production`, so v0.15's environment rule
-    // (card 284) requires the caller to name one.
-    let output = run_rhai_feature(&repo_root, FEATURE_DEPLOY_MODEL, json!({"env": "uat"}))
-        .expect("deploy model feature should dispatch");
-    let payload: serde_json::Value = serde_json::from_str(&output).expect("json payload");
-
-    assert_eq!(payload["schema"], "deploy.model.v1");
-    assert_eq!(payload["app"]["project_name"], "render-provider-smoke-dev");
-    assert!(
-        payload["services"].is_array(),
-        "services should be array: {payload}"
-    );
-}
-
-#[test]
-fn run_rhai_feature_refuses_deploy_execution() {
-    let fixture = tempfile::tempdir().expect("create isolated deploy fixture");
-    let repo_root = fixture.path();
-    std::fs::write(repo_root.join("effigy.toml"), "").expect("write fixture manifest");
-    for (feature, operation) in [
-        (FEATURE_DEPLOY_APPLY, "apply"),
-        (FEATURE_DEPLOY_REDEPLOY, "redeploy"),
-    ] {
-        for yes in [false, true] {
-            let error = run_rhai_feature(
-                repo_root,
-                feature,
-                json!({ "env": "uat", "deployment": "missing", "yes": yes }),
-            )
-            .expect_err("Rhai deploy execution must refuse regardless of confirmation");
-            let details: serde_json::Value =
-                serde_json::from_str(error.json_error_details().expect("structured refusal"))
-                    .expect("JSON refusal");
-            assert_eq!(details["ok"], false);
-            assert_eq!(details["reason"], "not_supported");
-            assert_eq!(details["operation"], operation);
-            assert!(details["message"]
-                .as_str()
-                .expect("message")
-                .contains("not yet supported"));
-        }
-    }
-    assert!(!repo_root.join(".effigy/reports/deploy").exists());
-    assert!(!repo_root.join(".effigy/runtime/deploy").exists());
 }

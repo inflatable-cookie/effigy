@@ -9,7 +9,6 @@ pub enum HelpTopic {
     General,
     Bundle,
     Changelog,
-    Deploy,
     Deps,
     Secrets,
     Defer,
@@ -133,6 +132,7 @@ pub const BUILTIN_COMMAND_NAMES: &[BuiltinCommandName] = &[
     // these names, and a retirement must not start running the built-in over
     // the repository's own task.
     retired_shadowable("demo", true),
+    retired_shadowable("deploy", true),
     retired_shadowable("distribution", false),
     shadowable("bundle", Some("Inspect and sync bundle sources"), 1, true, None, Some(HelpTopic::Bundle)),
     shadowable("changelog", Some("Inspect and extract changelog release notes"), 2, true, None, Some(HelpTopic::Changelog)),
@@ -140,7 +140,6 @@ pub const BUILTIN_COMMAND_NAMES: &[BuiltinCommandName] = &[
     // The escape spelling for a shadowed `fmt` is itself an ordinary built-in,
     // so a repository task named `fmt-rust` shadows it in turn.
     shadowable("fmt-rust", None, usize::MAX, true, None, Some(HelpTopic::Fmt)),
-    shadowable("deploy", Some("Inspect, plan, apply, and export deployment flows"), 7, true, None, Some(HelpTopic::Deploy)),
     shadowable("deps", Some("Inspect dependency state, manage machine-local links, and author committed Bun pins"), 8, true, None, Some(HelpTopic::Deps)),
     shadowable("secrets", Some("Inspect and manage local secret and encrypted vault surfaces"), 18, true, None, Some(HelpTopic::Secrets)),
     shadowable("defer", Some("Run the configured `[defer]` fallback explicitly instead of relying on selector miss routing"), 6, true, None, Some(HelpTopic::Defer)),

@@ -1,6 +1,5 @@
 use crate::tests::prelude::{
-    parse_command, Command, DeployArgs, DeploySubcommand, DoctorArgs, PathBuf, TaskInvocation,
-    TasksArgs,
+    parse_command, Command, DoctorArgs, PathBuf, TaskInvocation, TasksArgs,
 };
 
 /// The default `DoctorArgs` shape; rows name the fields they set.
@@ -171,193 +170,21 @@ fn parse_tasks_routes_map_their_filters() {
     assert_eq!(error.to_string(), "`tasks status` requires a selector");
 }
 
-/// One row per distinct `deploy` subcommand mapping: environment positional
-/// and flag spellings per verb, the export provider/path/plan vocabulary,
-/// `--write-report`, `apply --yes`, `history --limit` and `redeploy`.
-/// `deploy status` is pinned too (it had no parse-level mapping test
-/// before; runner-core execution tests cover the action itself).
 #[test]
-fn parse_deploy_subcommands_map_their_flags() {
-    let cases: &[(&[&str], Command)] = &[
-        (
-            &["deploy", "model", "--repo", "/tmp/repo", "--json"],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::Model { env: None },
-                repo_override: Some(PathBuf::from("/tmp/repo")),
-                output_json: true,
-            }),
-        ),
-        (
-            &[
-                "deploy",
-                "export",
-                "acme-cloud",
-                "--repo",
-                "/tmp/repo",
-                "--path",
-                "infra/deploy",
-                "--plan",
-                "--json",
-            ],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::Export {
-                    provider: "acme-cloud".to_owned(),
-                    env: None,
-                    path: PathBuf::from("infra/deploy"),
-                    plan: true,
-                },
-                repo_override: Some(PathBuf::from("/tmp/repo")),
-                output_json: true,
-            }),
-        ),
-        (
-            &["deploy", "model", "production", "--json"],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::Model {
-                    env: Some("production".to_owned()),
-                },
-                repo_override: None,
-                output_json: true,
-            }),
-        ),
-        (
-            &["deploy", "model", "--env", "uat", "--json"],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::Model {
-                    env: Some("uat".to_owned()),
-                },
-                repo_override: None,
-                output_json: true,
-            }),
-        ),
-        (
-            &[
-                "deploy",
-                "export",
-                "acme-cloud",
-                "production",
-                "--path",
-                "infra/deploy",
-                "--plan",
-            ],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::Export {
-                    provider: "acme-cloud".to_owned(),
-                    env: Some("production".to_owned()),
-                    path: PathBuf::from("infra/deploy"),
-                    plan: true,
-                },
-                repo_override: None,
-                output_json: false,
-            }),
-        ),
-        (
-            &[
-                "deploy",
-                "export",
-                "acme-cloud",
-                "--env",
-                "uat",
-                "--path",
-                "infra/deploy",
-            ],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::Export {
-                    provider: "acme-cloud".to_owned(),
-                    env: Some("uat".to_owned()),
-                    path: PathBuf::from("infra/deploy"),
-                    plan: false,
-                },
-                repo_override: None,
-                output_json: false,
-            }),
-        ),
-        (
-            &["deploy", "plan", "uat", "--write-report", "--json"],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::Plan {
-                    env: "uat".to_owned(),
-                    write_report: true,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
-        ),
-        (
-            &["deploy", "apply", "production", "--yes", "--json"],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::Apply {
-                    env: "production".to_owned(),
-                    yes: true,
-                },
-                repo_override: None,
-                output_json: true,
-            }),
-        ),
-        (
-            &["deploy", "status", "uat", "--json"],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::Status {
-                    env: "uat".to_owned(),
-                },
-                repo_override: None,
-                output_json: true,
-            }),
-        ),
-        (
-            &["deploy", "history", "uat", "--limit", "5", "--json"],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::History {
-                    env: "uat".to_owned(),
-                    limit: Some(5),
-                },
-                repo_override: None,
-                output_json: true,
-            }),
-        ),
-        (
-            &[
-                "deploy",
-                "redeploy",
-                "uat",
-                "--deployment",
-                "deploy-1",
-                "--yes",
-            ],
-            Command::Deploy(DeployArgs {
-                subcommand: DeploySubcommand::Redeploy {
-                    env: "uat".to_owned(),
-                    deployment: "deploy-1".to_owned(),
-                    yes: true,
-                },
-                repo_override: None,
-                output_json: false,
-            }),
-        ),
-    ];
-    for (args, expected) in cases {
-        assert_eq!(
-            &parse_command(args.iter().map(|arg| (*arg).to_owned())).expect("parse should succeed"),
-            expected,
-            "{args:?}"
+fn parse_deploy_refuses_as_removed() {
+    for args in [
+        vec!["deploy".to_owned()],
+        vec!["deploy".to_owned(), "model".to_owned()],
+        vec!["deploy".to_owned(), "plan".to_owned(), "uat".to_owned()],
+    ] {
+        let error = parse_command(args).expect_err("deploy must fail when no project task exists");
+        assert!(
+            error.to_string().contains("`effigy deploy` was removed"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("[tasks.deploy]"),
+            "must explain project task option: {error}"
         );
     }
-}
-
-/// Export needs its `--path`; unknown deploy words are refused.
-#[test]
-fn parse_deploy_refuses_missing_export_path() {
-    let error = parse_command(vec![
-        "deploy".to_owned(),
-        "export".to_owned(),
-        "acme-cloud".to_owned(),
-    ])
-    .expect_err("export without --path must fail");
-    assert!(
-        error.to_string().contains("--path"),
-        "export refusal must name --path: {error}"
-    );
-    let unknown = parse_command(vec!["deploy".to_owned(), "wat".to_owned()])
-        .expect_err("unknown deploy subcommand must fail");
-    assert_eq!(unknown.to_string(), "unknown argument: wat");
 }

@@ -8,7 +8,6 @@ pub(in crate::runner) fn command_repo_override(cmd: &Command) -> Option<PathBuf>
         Command::Bundle(args) => args.repo_override.clone(),
         Command::Changelog(args) => args.repo_override.clone(),
         Command::Fmt(args) => args.repo_override.clone(),
-        Command::Deploy(args) => args.repo_override.clone(),
         Command::Deps(args) => args.repo_override.clone(),
         Command::Secrets(args) => args.repo_override.clone(),
         Command::Defer(args) => args.repo_override.clone(),
@@ -53,7 +52,6 @@ pub(in crate::runner) fn apply_repo_target_to_embedded_command(
 ) -> Command {
     let repo_root = repo_root.to_path_buf();
     match &mut command {
-        Command::Deploy(args) => assign_repo_override(&mut args.repo_override, &repo_root, mode),
         Command::Deps(args) => assign_repo_override(&mut args.repo_override, &repo_root, mode),
         Command::Secrets(args) => assign_repo_override(&mut args.repo_override, &repo_root, mode),
         Command::Defer(args) => assign_repo_override(&mut args.repo_override, &repo_root, mode),
@@ -228,7 +226,7 @@ mod tests {
     fn embedded_repo_target_assignment_has_one_owner() {
         let runner_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/runner");
         let sentinels = [
-            "Command::Deploy(args) => assign_repo_override",
+            "Command::Deps(args) => assign_repo_override",
             "Command::Container(args) => assign_repo_override",
             "Command::Tasks(args) => assign_repo_override",
         ];

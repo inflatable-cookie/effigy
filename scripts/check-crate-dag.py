@@ -14,7 +14,7 @@ LAYERS = [
     "manifest routing scan bootstrap docs-policy",
     "tasks execution",
     "containers release rhai managed contracts",
-    "runtime builtin doctor deploy",
+    "runtime builtin doctor",
 ]
 LAYER = {"effigy-" + name: rank for rank, names in enumerate(LAYERS) for name in names.split()}
 PEERS = {("effigy-kernel", "effigy-ui"), ("effigy-cli", "effigy-ui"),

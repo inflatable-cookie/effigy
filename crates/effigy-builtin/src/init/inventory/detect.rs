@@ -10,7 +10,6 @@ pub(super) struct RepoSetupContext {
     pub(super) has_secrets: bool,
     pub(super) has_bundle: bool,
     pub(super) has_containers: bool,
-    pub(super) has_deploy: bool,
     pub(super) has_release: bool,
     pub(super) has_qa_task: bool,
     pub(super) has_validate_task: bool,
@@ -26,7 +25,6 @@ pub(super) fn inspect_repo_setup_context(target_root: &Path) -> RepoSetupContext
         has_containers: manifest_declares(&manifest_snippets, "containers")
             || manifest_declares(&manifest_snippets, "systems")
             || manifest_declares(&manifest_snippets, "workspace"),
-        has_deploy: manifest_declares(&manifest_snippets, "deploy"),
         has_release: manifest_declares(&manifest_snippets, "release"),
         has_qa_task: manifest_snippets.contains("[tasks.qa]")
             || manifest_snippets.contains("\"qa\""),

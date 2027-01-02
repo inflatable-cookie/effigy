@@ -40,9 +40,6 @@ Tasks can be shell strings, refs to other tasks, or Rhai scripts. Examples:
 # Rhai script
 "db:seed" = { rhai = "scripts/seed-db.rhai" }
 
-# Rhai deploy plan wrapper
-"deploy:uat:plan" = { rhai = "scripts/deploy-uat-plan.rhai" }
-
 # Rhai distribution validation wrapper
 "release:artifacts:check" = { rhai = "scripts/check-release-artifacts.rhai" }
 
@@ -86,14 +83,8 @@ supervisor without the TUI. Use `effigy dev status`, `logs [process]
 routes started by the lifecycle entry. Forced local-dev secret unlock still
 skips missing keys declared `required = false`.
 
-Typical Rhai wrappers for typed deploy helpers (release checks are repo tasks,
-not Rhai features; the distribution Rhai module retired in v0.15):
-
-```rhai
-// scripts/deploy-uat-plan.rhai
-let plan = deploy::plan(#{ env: "uat", write_report: true });
-if !plan["ok"] { throw("deploy plan failed"); }
-```
+Release checks are repo tasks, not Rhai features (the distribution and deploy
+Rhai modules were removed):
 
 ```toml
 # Release checks are ordinary tasks, wired as gates or a target's `verify`.

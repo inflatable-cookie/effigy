@@ -23,8 +23,6 @@ Current authority surfaces:
 - [container runtime contract](../contracts/005-container-runtime-contract.md)
   for longer-form container design background, not the live runtime ownership
   map
-- [021-production-deployment-export-architecture.md](021-production-deployment-export-architecture.md)
-  for deploy/export architecture
 - `docs/knowledge/contracts/005-container-runtime-contract.md` for local runtime guarantees
 - `docs/knowledge/contracts/009-execution-surface-convergence.md` for cross-surface
   execution responsibility rules
@@ -73,7 +71,7 @@ this map. Dependencies point down through these layers:
 - **3 Task core and domains:** tasks and execution form the task core, with
   execution allowed to depend on tasks. Containers, release, rhai, managed and
   contracts are isolated domain peers above the task core.
-- **4 Facades:** runtime, builtin, doctor and deploy may depend on lower layers,
+- **4 Facades:** runtime, builtin and doctor may depend on lower layers,
   but not one another.
 
 All names above carry the `effigy-` prefix. The retired `effigy-gateway` is
@@ -116,7 +114,7 @@ moves out of the ratchet when it is indexed. The gate excludes test-only code.
 
 | Crate | Responsibility |
 | --- | --- |
-| `effigy-manifest` | manifest model, composition, explicit catalog-member schema, typed system/workspace mounts, bundles, and deploy-model derivation inputs |
+| `effigy-manifest` | manifest model, composition, explicit catalog-member schema, typed system/workspace mounts, and bundles |
 | `effigy-routing` | explicit catalog membership normalization, canonical member identity, catalog loading, selector routing, and task lookup order |
 | `effigy-tasks` | shared task model and task-shape helpers |
 | `effigy-builtin` | builtin task inventory and builtin-facing task helpers |
@@ -147,14 +145,13 @@ loader.
 | `effigy-runtime` | runtime metadata, data/read/write/shell adapter helpers, and manager-backed runtime IO wrappers |
 | `effigy-process` | host process/runtime process primitives used by runner surfaces |
 | `effigy-data` | data target resolution, seed/dump source normalization, artifact handoff planning, and database command rendering |
-| `effigy-state` | the artifact substrate (artifact refs, OCI adapter, staging/apply/capture plans, metadata, and operation reports; folded in from `effigy-artifacts` in v0.15) plus the two path-display helpers deployment reports share; the layered state-stack model retired in v0.16 |
+| `effigy-state` | the artifact substrate (artifact refs, OCI adapter, staging/apply/capture plans, metadata, and operation reports; folded in from `effigy-artifacts` in v0.15); the layered state-stack model retired in v0.16 |
 
 ### Operator and policy domains
 
 | Crate | Responsibility |
 | --- | --- |
 | `effigy-bootstrap` | bootstrap repo bring-up model and helpers |
-| `effigy-deploy` | deployment model derivation, external provider-package resolution and Rhai phase execution, plan/status/history/export surfaces, and deploy report schemas |
 | `effigy-release` | release orchestration helpers |
 | `effigy-changelog` | changelog parsing, extraction, and release-note support |
 | `effigy-contracts` | contract file loading, project `[contracts]` configuration, and contract-surface helpers |
@@ -218,22 +215,6 @@ loader.
 | [`src/runner/container_command/data.rs`](../../../src/runner/container_command/data.rs) | container data command glue over `effigy-data`, `effigy-state::artifact`, and runtime IO adapters |
 | [`src/runner/db_seed.rs`](../../../src/runner/db_seed.rs) | bootstrap and task-facing DB seed glue over `effigy-data` source normalization, artifact staging, and task execution requests |
 | [`src/runner/state_command_artifact.rs`](../../../src/runner/state_command_artifact.rs) | `effigy state artifact` command glue over `effigy_state::artifact` refs, OCI transport, staging, and capture plans |
-
-### Deploy surfaces
-
-| Module | Responsibility |
-| --- | --- |
-| [`src/runner/deploy_command.rs`](../../../src/runner/deploy_command.rs) | thin runner adapter: resolves active repo root, supplies the Rhai script runner callback, and maps `DeployError` to `RunnerError` |
-| [`crates/effigy-deploy/src/lib.rs`](../../../crates/effigy-deploy/src/lib.rs) | `deploy` dispatch only: one arm per subcommand, naming the module that answers it |
-| [`crates/effigy-deploy/src/model/`](../../../crates/effigy-deploy/src/model/mod.rs) | managed deployment-model vocabulary: `deploy.model.v1` output, `[deploy.model]` manifest wire shapes, per-environment override merging and provenance, derivation, the closed runtime/backing-service mode sets, development-value suppression |
-| [`crates/effigy-deploy/src/provider/`](../../../crates/effigy-deploy/src/provider/mod.rs) | external provider-package vocabulary: package identity and resolution, `provider.toml` descriptor, path/git source materialization and cache, Rhai phase invocation and its workspace, phase-report contract, phase context document |
-| [`crates/effigy-deploy/src/plan.rs`](../../../crates/effigy-deploy/src/plan.rs), [`status.rs`](../../../crates/effigy-deploy/src/status.rs), [`export.rs`](../../../crates/effigy-deploy/src/export.rs) | the read and transaction command surfaces; `deploy model` and `deploy export` stay static derivation and export |
-| [`crates/effigy-deploy/src/report.rs`](../../../crates/effigy-deploy/src/report.rs) | report schemas, active/latest/history path conventions, JSON read/write; `path_display` and `safe_path_component` come from `effigy-state` |
-| [`crates/effigy-deploy/src/text.rs`](../../../crates/effigy-deploy/src/text.rs) | human-facing deploy rendering |
-
-Report paths, JSON schemas and the provider context/report contracts are stable
-across internal moves. Provider-specific live behavior, resource provisioning
-and secret management stay outside Effigy core and outside these modules.
 
 ### Workspace/session ownership
 
@@ -300,9 +281,8 @@ The artifact substrate is the `effigy_state::artifact` module. It was the
 standalone `effigy-artifacts` crate until v0.15 folded it into `effigy-state`
 (Q-009), because `effigy-state` and the binary were its only consumers. v0.16
 retired the layered state-stack model around it (`state plan|apply|capture|
-history` and `[state.*]`), so `effigy-state` now holds the artifact substrate and
-the display helpers deployment reports use; see
-[deployment data workflows](../deployment-data-workflows.md).
+history` and `[state.*]`), so `effigy-state` now holds the artifact substrate;
+see [deployment data workflows](../deployment-data-workflows.md).
 
 | Module | Responsibility |
 | --- | --- |

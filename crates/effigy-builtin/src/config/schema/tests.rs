@@ -76,7 +76,6 @@ fn the_canonical_template_documents_every_section_once() {
         ("[package_manager]", 1),
         ("[containers]", 1),
         ("[secrets]", 1),
-        ("[deploy.uat]", 1),
     ] {
         assert_eq!(
             canonical.matches(heading).count(),

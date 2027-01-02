@@ -24,7 +24,7 @@ choose and `[]` for a list item.
 | `data` | table ([DataConfig](#dataconfig)) | Named database targets for data commands. |
 | `defer` | table ([Defer](#defer)) | Where selectors this catalog does not define are sent. |
 | `demos` | any value | Retired. Removed in v0.15. Loads and is ignored. |
-| `deploy` | table | Raw deployment transaction config keyed by environment. |
+| `deploy` | table | Raw `[deploy...]` tables retained for compatibility; `[deploy.model]` is read only for dev route ownership. |
 | `distribution` | any value | Retired. Removed in v0.15. Loads and is ignored. |
 | `docs_policy` | table ([DocsPolicyConfig](#docspolicyconfig)) | Documentation indexes and cross-repository sharing. |
 | `env` | table of (string or list of table of string) | Environment values and named environment profiles. |

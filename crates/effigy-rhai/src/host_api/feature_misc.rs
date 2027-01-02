@@ -6,9 +6,8 @@ use rhai::{Array, Dynamic, Engine, EvalAltResult, ImmutableString, Map};
 use crate::surface::*;
 
 use super::{
-    dynamic_array_to_strings, effigy_result_map, map_to_json, module_feature_no_args,
-    module_feature_options, module_feature_string_options, rhai_runtime_error, HostCallbacks,
-    ScriptContext,
+    dynamic_array_to_strings, effigy_result_map, module_feature_no_args, module_feature_options,
+    module_feature_string_options, rhai_runtime_error, HostCallbacks, ScriptContext,
 };
 
 pub(super) fn register_misc_feature_modules(
@@ -16,10 +15,6 @@ pub(super) fn register_misc_feature_modules(
     context: Arc<ScriptContext>,
     callbacks: HostCallbacks,
 ) {
-    engine.register_static_module(
-        MODULE_DEPLOY,
-        std::rc::Rc::new(build_deploy_module(context.clone(), callbacks.clone())),
-    );
     engine.register_static_module(
         MODULE_CHANGELOG,
         std::rc::Rc::new(build_changelog_module(context.clone(), callbacks.clone())),
@@ -60,108 +55,6 @@ pub(super) fn register_misc_feature_modules(
         MODULE_SECRETS,
         std::rc::Rc::new(build_secrets_module(context)),
     );
-}
-
-fn build_deploy_module(context: Arc<ScriptContext>, callbacks: HostCallbacks) -> rhai::Module {
-    let mut module = rhai::Module::new();
-    module_feature_no_args(
-        &mut module,
-        "model",
-        FEATURE_DEPLOY_MODEL,
-        context.clone(),
-        callbacks.clone(),
-    );
-    module_feature_options(
-        &mut module,
-        "emit",
-        FEATURE_DEPLOY_EMIT,
-        context.clone(),
-        callbacks.clone(),
-    );
-    module_feature_options(
-        &mut module,
-        "plan",
-        FEATURE_DEPLOY_PLAN,
-        context.clone(),
-        callbacks.clone(),
-    );
-    module_feature_options(
-        &mut module,
-        "apply",
-        FEATURE_DEPLOY_APPLY,
-        context.clone(),
-        callbacks.clone(),
-    );
-    module_feature_options(
-        &mut module,
-        "status",
-        FEATURE_DEPLOY_STATUS,
-        context.clone(),
-        callbacks.clone(),
-    );
-    module_feature_options(
-        &mut module,
-        "history",
-        FEATURE_DEPLOY_HISTORY,
-        context.clone(),
-        callbacks.clone(),
-    );
-    module_feature_options(
-        &mut module,
-        "redeploy",
-        FEATURE_DEPLOY_REDEPLOY,
-        context.clone(),
-        callbacks.clone(),
-    );
-    module.set_native_fn(
-        "provider_context",
-        || -> Result<Dynamic, Box<EvalAltResult>> {
-            let path = required_deploy_env("EFFIGY_DEPLOY_PROVIDER_CONTEXT")?;
-            let contents = std::fs::read_to_string(&path).map_err(|error| {
-                rhai_runtime_error(format!(
-                    "failed to read deploy provider context `{path}`: {error}"
-                ))
-            })?;
-            let value = serde_json::from_str::<serde_json::Value>(&contents).map_err(|error| {
-                rhai_runtime_error(format!(
-                    "failed to parse deploy provider context `{path}`: {error}"
-                ))
-            })?;
-            rhai::serde::to_dynamic(value).map_err(|error| rhai_runtime_error(error.to_string()))
-        },
-    );
-    module.set_native_fn(
-        "provider_context_path",
-        || -> Result<String, Box<EvalAltResult>> {
-            required_deploy_env("EFFIGY_DEPLOY_PROVIDER_CONTEXT")
-        },
-    );
-    module.set_native_fn(
-        "provider_report_path",
-        || -> Result<String, Box<EvalAltResult>> {
-            required_deploy_env("EFFIGY_DEPLOY_PROVIDER_REPORT")
-        },
-    );
-    module.set_native_fn(
-        "provider_report",
-        |report: Map| -> Result<Dynamic, Box<EvalAltResult>> {
-            let path = required_deploy_env("EFFIGY_DEPLOY_PROVIDER_REPORT")?;
-            let value = map_to_json(report)?;
-            let pretty = serde_json::to_string_pretty(&value)
-                .map_err(|error| rhai_runtime_error(error.to_string()))?;
-            std::fs::write(&path, pretty).map_err(|error| {
-                rhai_runtime_error(format!(
-                    "failed to write deploy provider report `{path}`: {error}"
-                ))
-            })?;
-            rhai::serde::to_dynamic(value).map_err(|error| rhai_runtime_error(error.to_string()))
-        },
-    );
-    module
-}
-
-fn required_deploy_env(name: &str) -> Result<String, Box<EvalAltResult>> {
-    crate::lookup_host_env(name).map_err(|_| rhai_runtime_error(format!("missing {name}")))
 }
 
 fn build_changelog_module(context: Arc<ScriptContext>, callbacks: HostCallbacks) -> rhai::Module {

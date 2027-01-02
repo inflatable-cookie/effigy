@@ -8,7 +8,6 @@ use super::super::run_bundle;
 use super::super::run_container_command;
 use super::super::run_contracts;
 use super::super::run_defer;
-use super::super::run_deploy;
 use super::super::run_deps;
 use super::super::run_docs;
 use super::super::run_exec;
@@ -102,7 +101,6 @@ pub(super) fn run_command_with_cwd(cmd: Command, cwd: &Path) -> Result<String, R
         Command::Help(_) | Command::HelpGroup(_) => Ok(String::new()),
         Command::Changelog(args) => run_changelog(args),
         Command::Fmt(args) => run_fmt(args),
-        Command::Deploy(args) => run_deploy(args),
         Command::Deps(args) => run_deps(args),
         Command::Secrets(args) => run_secrets(args),
         Command::Defer(args) => run_defer(args),

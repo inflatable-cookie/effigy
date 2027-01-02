@@ -54,14 +54,6 @@ thread_local! {
     static ACTIVE_RHAI_SECRETS: RefCell<Option<RhaiSecretStore>> = const { RefCell::new(None) };
 }
 
-thread_local! {
-    /// In-process overrides for host env keys normally supplied by a parent
-    /// process (deploy provider hooks and task-run context). Thread-local so
-    /// one script run's overrides are never visible to another run or thread.
-    static ACTIVE_HOST_ENV_OVERRIDES: RefCell<BTreeMap<String, String>> =
-        const { RefCell::new(BTreeMap::new()) };
-}
-
 type TaskRunner = Arc<dyn Fn(&Path, &str, &[String]) -> Result<String, String> + Send + Sync>;
 type EffigyRunner =
     Arc<dyn Fn(&Path, &[String], bool) -> Result<String, EffigyCommandError> + Send + Sync>;
@@ -184,8 +176,6 @@ pub struct HostCommandOutput {
 pub enum RhaiSecretTarget {
     /// General repo-owned Rhai scripts.
     Rhai,
-    /// Deployment provider package scripts.
-    Deploy,
     /// Artifact workflow scripts.
     Artifacts,
 }
@@ -194,20 +184,9 @@ impl RhaiSecretTarget {
     fn manifest_target(self) -> ManifestSecretTarget {
         match self {
             Self::Rhai => ManifestSecretTarget::Rhai,
-            Self::Deploy => ManifestSecretTarget::Deploy,
             Self::Artifacts => ManifestSecretTarget::Artifacts,
         }
     }
-}
-
-/// How one script run may read secrets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RhaiSecretPolicy<'a> {
-    /// Resolve the secrets declared for these manifest targets.
-    Targets(&'a [RhaiSecretTarget]),
-    /// Refuse every secret operation, naming the secret and this reason.
-    /// The manifest and vault are never read; plan-mode previews use this.
-    Refuse(&'a str),
 }
 
 pub(crate) struct ProcessExecutionOptions {
@@ -227,10 +206,6 @@ pub(crate) struct RhaiSecretStore {
     /// stays empty and every `secrets::*` helper is refused instead of
     /// resolving against the consumer vault.
     isolated: bool,
-    /// Set when the caller's policy refuses all secret access (for example a
-    /// deploy provider plan phase). Every refusal names the requested secret
-    /// and this reason, and the store never reads the manifest or vault.
-    refusal: Option<String>,
 }
 
 pub fn load_script(path: &Path, cwd: &Path) -> Result<String, RhaiHostError> {
@@ -306,60 +281,9 @@ pub fn execute_rhai_script_with_runtime_context_and_secret_targets(
     callbacks: &HostCallbacks,
     secret_targets: &[RhaiSecretTarget],
 ) -> Result<(), RhaiHostError> {
-    execute_rhai_script_with_runtime_context_and_secret_policy(
-        context,
-        runtime_context,
-        script,
-        script_args,
-        callbacks,
-        RhaiSecretPolicy::Targets(secret_targets),
-    )
-}
-
-/// Execute one script under an explicit secret policy. `Refuse` runs the script
-/// with no secret access at all: every `secrets::*` call fails, naming the
-/// secret and the caller's reason, before the manifest or vault is read.
-pub fn execute_rhai_script_with_runtime_context_and_secret_policy(
-    context: &ScriptContext,
-    runtime_context: Option<&EffigyRuntimeContext>,
-    script: &str,
-    script_args: &[String],
-    callbacks: &HostCallbacks,
-    policy: RhaiSecretPolicy<'_>,
-) -> Result<(), RhaiHostError> {
     with_rhai_runtime_context(runtime_context, || {
-        execute_rhai_script_inner(context, script, script_args, callbacks, policy)
+        execute_rhai_script_inner(context, script, script_args, callbacks, secret_targets)
     })
-}
-
-/// Execute one script under an explicit secret policy with additional
-/// host-env overrides visible only to this run's host callbacks.
-///
-/// Overrides live in thread-local storage scoped to the call: the process
-/// environment is never mutated, so concurrent runs on other threads cannot
-/// observe (or be poisoned by) another run's values.
-pub fn execute_rhai_script_with_runtime_context_and_secret_policy_and_host_env(
-    context: &ScriptContext,
-    runtime_context: Option<&EffigyRuntimeContext>,
-    script: &str,
-    script_args: &[String],
-    callbacks: &HostCallbacks,
-    policy: RhaiSecretPolicy<'_>,
-    host_env: &[(String, String)],
-) -> Result<(), RhaiHostError> {
-    let owned: Vec<(&str, String)> = host_env
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.clone()))
-        .collect();
-    let _overrides = ScopedHostEnvOverrides::set_many(&owned);
-    execute_rhai_script_with_runtime_context_and_secret_policy(
-        context,
-        runtime_context,
-        script,
-        script_args,
-        callbacks,
-        policy,
-    )
 }
 
 /// Build the shared Rhai engine with Effigy-owned, profile-independent parser
@@ -375,16 +299,13 @@ fn execute_rhai_script_inner(
     script: &str,
     script_args: &[String],
     callbacks: &HostCallbacks,
-    policy: RhaiSecretPolicy<'_>,
+    secret_targets: &[RhaiSecretTarget],
 ) -> Result<(), RhaiHostError> {
-    let secret_store = match policy {
-        RhaiSecretPolicy::Targets(secret_targets) => resolve_rhai_secret_store(
-            &context.repo_root,
-            secret_targets,
-            rhai_secrets::rhai_script_consumes_secrets(script),
-        )?,
-        RhaiSecretPolicy::Refuse(reason) => rhai_secrets::refused_rhai_secret_store(reason),
-    };
+    let secret_store = resolve_rhai_secret_store(
+        &context.repo_root,
+        secret_targets,
+        rhai_secrets::rhai_script_consumes_secrets(script),
+    )?;
     let context = Arc::new(context.clone());
     let callbacks = callbacks.clone();
     let mut engine = configured_rhai_engine();
@@ -526,47 +447,6 @@ fn with_rhai_runtime_context<T>(
         active.replace(previous);
         output
     })
-}
-
-pub(crate) fn lookup_host_env(name: &str) -> Result<String, std::env::VarError> {
-    if let Some(value) =
-        ACTIVE_HOST_ENV_OVERRIDES.with(|overrides| overrides.borrow().get(name).cloned())
-    {
-        return Ok(value);
-    }
-    std::env::var(name)
-}
-
-/// Thread-local host-env overrides scoped to one script execution.
-///
-/// Deploy provider phases pass their context/report paths this way instead
-/// of mutating the process environment, which other threads could observe.
-#[derive(Debug)]
-pub(crate) struct ScopedHostEnvOverrides {
-    previous: BTreeMap<String, String>,
-}
-
-impl ScopedHostEnvOverrides {
-    pub(crate) fn set_many(values: &[(&str, String)]) -> Self {
-        ACTIVE_HOST_ENV_OVERRIDES.with(|overrides| {
-            let previous = overrides.borrow().clone();
-            {
-                let mut map = overrides.borrow_mut();
-                for (key, value) in values {
-                    map.insert((*key).to_owned(), value.clone());
-                }
-            }
-            Self { previous }
-        })
-    }
-}
-
-impl Drop for ScopedHostEnvOverrides {
-    fn drop(&mut self) {
-        ACTIVE_HOST_ENV_OVERRIDES.with(|overrides| {
-            *overrides.borrow_mut() = std::mem::take(&mut self.previous);
-        });
-    }
 }
 
 fn with_rhai_secret_store<T>(store: RhaiSecretStore, run: impl FnOnce() -> T) -> T {

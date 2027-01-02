@@ -138,9 +138,9 @@ mod tests {
             let mut common = CommonArgs::default();
             assert_eq!(
                 common
-                    .take(spelling, &mut argv(&[]), HelpTopic::Deploy)
+                    .take(spelling, &mut argv(&[]), HelpTopic::Release)
                     .expect("help"),
-                CommonFlag::Help(HelpTopic::Deploy)
+                CommonFlag::Help(HelpTopic::Release)
             );
         }
     }
@@ -151,7 +151,7 @@ mod tests {
         let mut args = argv(&["value"]);
         assert_eq!(
             common
-                .take("--env", &mut args, HelpTopic::Deploy)
+                .take("--env", &mut args, HelpTopic::Release)
                 .expect("unclaimed"),
             CommonFlag::Unclaimed
         );

@@ -2015,9 +2015,6 @@ mod tests {
             ("release status", |command| {
                 matches!(command, Command::Release(_))
             }),
-            ("deploy model", |command| {
-                matches!(command, Command::Deploy(_))
-            }),
             (
                 "bundle inspect",
                 |command| matches!(command, Command::Bundle(args) if matches!(args.subcommand, effigy_cli::BundleSubcommand::Inspect)),

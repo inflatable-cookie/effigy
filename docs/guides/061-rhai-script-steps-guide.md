@@ -193,14 +193,6 @@ Current v1 helpers:
   - `semver::bump_major(version)`
   - `semver::bump_minor(version)`
   - `semver::bump_patch(version)`
-- deploy helpers (`apply`/`redeploy` refuse in v0.15):
-  - `deploy::model()`
-  - `deploy::emit(options_map)`
-  - `deploy::plan(options_map)`
-  - `deploy::apply(options_map)`
-  - `deploy::status(options_map)`
-  - `deploy::history(options_map)`
-  - `deploy::redeploy(options_map)`
 - state artifact helpers (moved from the retired `artifact` module in v0.15):
   - `state::artifact_inspect(source[, options_map])`
   - `state::artifact_stage(source[, options_map])`
@@ -264,8 +256,6 @@ Current v1 helpers:
   - `cache::inspect(options_map)`
   - `cache::invalidate(options_map)`
   - `contracts::check_json(options_map)` (`index`, `contract`, `artifact`, `mode`, `changed_only`, `print_selected`, `validate_selection`)
-  - `deploy::model()`
-  - `deploy::emit(#{ provider: "render", ... })`
   - `changelog::validate(options_map)`
   - `changelog::extract(options_map)`
   - `test::plan(options_map)`
@@ -545,23 +535,6 @@ if !published["ok"] {
     throw("publish failed");
 }
 ```
-
-Inspect a deployment plan:
-
-```rhai
-let plan = deploy::plan(#{ env: "uat", write_report: true });
-if !plan["ok"] {
-    throw("deploy plan failed");
-}
-```
-
-`deploy::apply` and `deploy::redeploy` remain exposed for compatibility but
-refuse as not yet supported in v0.15, including with `yes: true`. They return
-the same `not_supported` failure as the CLI and cannot execute a deployment.
-Model/export remain supported. Full execution design is in Queue's deploy lane
-([Q-003](../knowledge/questions.md#q-003--production-deployment-ownership)); see
-[guide 074](074-deployment-guide.md) and the
-[Rhai surface audit](068-rhai-host-surface-audit.md).
 
 Release checks are repo tasks, not Rhai features. The `distribution::` module
 retired in v0.15 with the `[distribution]` table (contract 054 §4.4): declare a

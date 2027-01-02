@@ -8,6 +8,8 @@ description: >
   release/CI footguns. Use when the user mentions effigy, effigy.toml, needs
   to set up a project with Effigy, or needs tests, dev, QA, repo navigation,
   deployment, or validation in an Effigy-adopting repo.
+metadata:
+  internal: true
 ---
 
 # Effigy Skill
@@ -268,7 +270,7 @@ is unchanged. The `[docs_policy.graph]` and `[docs_policy.sources]` profiles wer
 retired in v0.16: delete those tables if a manifest still carries them.
 
 **Config shapes** — `[tasks]`, `[systems]`, `[containers]`, `[bootstrap]`,
-`[release]`, `[bundle]`, `[secrets]`, and `[deploy]`.
+`[release]`, `[bundle]`, and `[secrets]`.
 Details: `references/config-shapes.md`.
 
 **Program fallbacks** — `[programs.<name>]` is user-config only
@@ -296,10 +298,9 @@ seeds/dumps through `effigy container data seed|dump`, and move payloads with
 `effigy state artifact inspect|stage|capture`.
 Note: `docs/knowledge/deployment-data-workflows.md`.
 
-**Deployment** — `effigy deploy model <ENV> --json` and `deploy export <PROVIDER> <ENV>` describe a declared environment (shared `[deploy.model]` with `[deploy.<env>.model]` overrides).
-`deploy apply` and `deploy redeploy` are not yet supported in v0.15, even with
-`--yes`; plan/status/history remain available. Full execution design is in the
-Nucleus deploy lane (Q-003). Guide: `docs/guides/074-deployment-guide.md`.
+**Deployment** — built-in `effigy deploy` commands were removed (Q-003):
+deployment belongs in each project's own scripts, which a project can wire
+under `[tasks.deploy]` or any other task selector.
 
 **Local dependencies** — use `effigy deps link <cargo|bun> <PATH>` for
 ephemeral machine-local state. Use `effigy deps pin bun <PATH>` for a committed

@@ -1,10 +1,9 @@
 use super::command_kind_and_name;
 use effigy_cli::{
     BootstrapArgs, BundleArgs, BundleSubcommand, Command, ContainerArgs, ContainerSubcommand,
-    ContractsArgs, ContractsSelectionPrintMode, ContractsSubcommand, DeployArgs, DeploySubcommand,
-    DoctorArgs, ExecArgs, GatewayArgs, GatewaySubcommand, HelpTopic, ReleaseArgs,
-    ReleaseSubcommand, SecretsArgs, SecretsSubcommand, ServiceArgs, ServiceSubcommand,
-    TaskInvocation, TasksArgs, WorkspaceArgs,
+    ContractsArgs, ContractsSelectionPrintMode, ContractsSubcommand, DoctorArgs, ExecArgs,
+    GatewayArgs, GatewaySubcommand, HelpTopic, ReleaseArgs, ReleaseSubcommand, SecretsArgs,
+    SecretsSubcommand, ServiceArgs, ServiceSubcommand, TaskInvocation, TasksArgs, WorkspaceArgs,
 };
 
 #[test]
@@ -16,11 +15,6 @@ fn command_kind_and_name_maps_command_variants() {
         output_json: false,
     });
     let help = Command::Help(HelpTopic::Doctor);
-    let deploy = Command::Deploy(DeployArgs {
-        subcommand: DeploySubcommand::Model { env: None },
-        repo_override: None,
-        output_json: false,
-    });
     let exec = Command::Exec(ExecArgs {
         repo_override: None,
         output_json: false,
@@ -125,10 +119,6 @@ fn command_kind_and_name_maps_command_variants() {
         ("bundle", "bundle".to_owned())
     );
     assert_eq!(command_kind_and_name(&help), ("help", "doctor".to_owned()));
-    assert_eq!(
-        command_kind_and_name(&deploy),
-        ("deploy", "deploy".to_owned())
-    );
     assert_eq!(command_kind_and_name(&exec), ("exec", "exec".to_owned()));
     assert_eq!(
         command_kind_and_name(&secrets),

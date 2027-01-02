@@ -1,9 +1,8 @@
 use super::{
-    execute_rhai_script, execute_rhai_script_with_runtime_context,
-    execute_rhai_script_with_runtime_context_and_secret_targets, install_stop_requested_flag,
+    execute_rhai_script, execute_rhai_script_with_runtime_context, install_stop_requested_flag,
     load_script, load_script_args_from_env, render_host_log_message, resolve_script_path,
-    EffigyCommandError, HostCallbacks, HostCommandOutput, RhaiSecretTarget, ScriptContext,
-    EFFIGY_RHAI_ARGS_JSON, EFFIGY_RHAI_CATALOG_ROOT, EFFIGY_RHAI_INVOCATION_CWD,
+    EffigyCommandError, HostCallbacks, HostCommandOutput, ScriptContext, EFFIGY_RHAI_ARGS_JSON,
+    EFFIGY_RHAI_CATALOG_ROOT, EFFIGY_RHAI_INVOCATION_CWD,
 };
 use crate::surface::{rhai_feature_descriptors, RhaiFeatureDispatch, FEATURE_NAMES, MODULE_NAMES};
 use effigy_secrets::{SecretValue, VaultPlaintextPayload, VaultSecretRecord};

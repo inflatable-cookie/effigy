@@ -5,7 +5,6 @@ use super::harness_workspace::{
     create_workspace_dir, write_catalog_tasks, write_manifest, write_root_manifest,
 };
 use super::runtime::{fs, run_doctor, DoctorArgs, Path, PathBuf, RunnerError, TaskInvocation};
-use crate::deploy_fixture_support::setup_workspace_app_path_bundle as setup_workspace_app_path_bundle_shared;
 
 pub(in crate::runner::tests) fn write_root_dev_task_manifest(root: &Path) {
     write_root_manifest(root, "[tasks.dev]\nrun = \"printf root\"\n");
@@ -139,10 +138,6 @@ pub(in crate::runner::tests) fn workspace_with_empty_manifest(name: &str) -> Pat
     let root = temp_workspace(name);
     write_root_manifest(&root, "");
     root
-}
-
-pub(in crate::runner::tests) fn setup_workspace_app_path_bundle(root: &Path) -> PathBuf {
-    setup_workspace_app_path_bundle_shared(root)
 }
 
 pub(in crate::runner::tests) fn run_config_ok(root: PathBuf, args: &[&str]) -> String {

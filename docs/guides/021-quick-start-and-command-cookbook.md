@@ -347,7 +347,7 @@ effigy secrets list              # inspect declarations
 effigy secrets doctor            # check vault health
 ```
 
-Secrets are injected into tasks, containers, Rhai scripts, and deploy hooks
+Secrets are injected into tasks, containers, and Rhai scripts
 without writing plaintext to repo files. See
 [`075-secrets-and-vault-guide.md`](075-secrets-and-vault-guide.md).
 
@@ -390,7 +390,6 @@ After this guide, you should be able to:
 - [`059-manifest-composition-guide.md`](059-manifest-composition-guide.md)
 - [`075-secrets-and-vault-guide.md`](075-secrets-and-vault-guide.md)
 - [Deployment data workflows](../knowledge/deployment-data-workflows.md)
-- [`074-deployment-guide.md`](074-deployment-guide.md)
 
 ## Next Step
 

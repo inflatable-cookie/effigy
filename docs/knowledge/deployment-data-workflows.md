@@ -154,5 +154,5 @@ needs translating.
 - Artifact transport, metadata and digests: [contract 014](contracts/014-artifact-substrate-contract.md).
 - Database target selection and destructive data operations: [container runtime contract](contracts/005-container-runtime-contract.md) and [artifact substrate contract](contracts/014-artifact-substrate-contract.md).
 - Container data commands: [guide 063](../guides/063-container-system-guide.md) and [guide 072](../guides/072-artifact-commands-guide.md).
-- Deploy keeps `[deploy.<env>].state` only as its environment state label; it
-  never applies data: [contract 019](contracts/019-deployment-transaction-system-contract.md).
+- Built-in `effigy deploy` commands were removed (Q-003, effigy#1461); projects
+  run deployment through their own tasks.

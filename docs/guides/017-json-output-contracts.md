@@ -197,12 +197,6 @@ Operator workflow and recovery: [`077-local-dependency-linking.md`](077-local-de
 - `effigy.bundle.sync.v1`
 - `effigy.test.plan.v1`
 - `effigy.test.results.v1`
-- `deploy.model.v1`
-- `effigy.deploy.export.v1`
-- `effigy.deploy.plan.v1`
-- `effigy.deploy.apply.v1` (v0.15 apply/redeploy refusal in `error.details`)
-- `effigy.deploy.status.v1`
-- `effigy.deploy.history.v1`
 - `effigy.init.v1`
 - `effigy.init.list.v1`
 - `effigy.init.checklist.v1`
@@ -235,11 +229,6 @@ Operator workflow and recovery: [`077-local-dependency-linking.md`](077-local-de
 - `effigy.admission.v1` (error details when a heavy run is not admitted)
 - `effigy.admission-request.v1` (the `EFFIGY_ADMISSION_REQUEST` hook input)
 
-In v0.15, `deploy apply` and `deploy redeploy` exit nonzero with the existing
-`effigy.command.v1` envelope, `ok: false`, and `error.details.reason` set to
-`not_supported`. Supplying `--yes` does not enable execution. Full execution
-design is in the deploy lane (Q-003); see [guide 074](074-deployment-guide.md).
-
 Task inventory JSON always includes public and internal tasks. Catalog task
 rows add `visibility`, `visibility_reason` and `group`; `--all` does not change
 JSON. Internal tasks use ordinary task-run and task-plan schemas.
@@ -263,10 +252,6 @@ effigy --json service list
 effigy --json config path
 effigy --json config get containers.backend
 effigy --json config --schema --target test
-effigy --json deploy model production --repo /path/to/workspace
-effigy --json deploy export <PROVIDER> production --repo /path/to/workspace --path infra/deploy --plan
-effigy --json deploy plan uat --repo /path/to/workspace
-effigy --json deploy history uat --repo /path/to/workspace
 effigy --json test --plan
 effigy --json test
 effigy --json init --dry-run

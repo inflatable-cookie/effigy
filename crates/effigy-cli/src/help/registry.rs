@@ -18,7 +18,6 @@ pub(crate) fn render_help_topic(
     match topic {
         HelpTopic::General => render_general(renderer, deferred_builtins),
         HelpTopic::Bundle => render_bundle(renderer, deferred_builtins),
-        HelpTopic::Deploy => render_deploy(renderer, deferred_builtins),
         HelpTopic::Deps => render_deps(renderer, deferred_builtins),
         HelpTopic::Secrets => render_secrets(renderer, deferred_builtins),
         HelpTopic::Defer => render_defer(renderer, deferred_builtins),
@@ -62,10 +61,6 @@ fn render_changelog(renderer: &mut dyn HelpRenderer, _: &BTreeSet<String>) -> He
 
 fn render_fmt(renderer: &mut dyn HelpRenderer, _: &BTreeSet<String>) -> HelpResult<()> {
     topics::render_fmt_help(renderer)
-}
-
-fn render_deploy(renderer: &mut dyn HelpRenderer, _: &BTreeSet<String>) -> HelpResult<()> {
-    topics::render_deploy_help(renderer)
 }
 
 fn render_deps(renderer: &mut dyn HelpRenderer, _: &BTreeSet<String>) -> HelpResult<()> {

@@ -1081,7 +1081,7 @@ fn legacy_payload_human(
             }
             human.next_action(TASK_COMMAND_FAILURE_NEXT)
         }
-        Some("effigy.run.v1" | "effigy.deploy.apply.v1") => {
+        Some("effigy.run.v1") => {
             let message = details
                 .get("message")
                 .and_then(serde_json::Value::as_str)

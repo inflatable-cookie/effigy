@@ -269,34 +269,19 @@ pub(super) fn validation_jobs(context: &RepoSetupContext) -> Vec<SetupJob> {
 }
 
 pub(super) fn advanced_jobs(context: &RepoSetupContext) -> Vec<SetupJob> {
-    vec![
-        contextual_job(
-            "deploy_surface.inspect",
-            JobClass::new(
-                SetupCategory::Advanced,
-                SetupExecutionKind::Inspect,
-                SetupSafetyClass::SafeCheck,
-            ),
-            context.has_deploy,
-            "Inspect declared deployment environments.".to_owned(),
-            "`[deploy]` is declared; init does not mutate deployments".to_owned(),
-            Some("effigy deploy plan <env>".to_owned()),
-            false,
+    vec![contextual_job(
+        "release_surface.inspect",
+        JobClass::new(
+            SetupCategory::Advanced,
+            SetupExecutionKind::Inspect,
+            SetupSafetyClass::SafeCheck,
         ),
-        contextual_job(
-            "release_surface.inspect",
-            JobClass::new(
-                SetupCategory::Advanced,
-                SetupExecutionKind::Inspect,
-                SetupSafetyClass::SafeCheck,
-            ),
-            context.has_release,
-            "Inspect release readiness.".to_owned(),
-            "`[release]` is declared; init does not execute release mutations".to_owned(),
-            Some("effigy release status --check-gates".to_owned()),
-            false,
-        ),
-    ]
+        context.has_release,
+        "Inspect release readiness.".to_owned(),
+        "`[release]` is declared; init does not execute release mutations".to_owned(),
+        Some("effigy release status --check-gates".to_owned()),
+        false,
+    )]
 }
 
 fn contextual_job(
