@@ -86,7 +86,14 @@ pub(super) fn listener_output_tail(log_path: &Path) -> Option<String> {
             raw.drain(..=newline);
         }
     }
-    let text = std::str::from_utf8(&raw).ok()?;
+    let text = match std::str::from_utf8(&raw) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() => {
+            raw.truncate(error.valid_up_to());
+            std::str::from_utf8(&raw).ok()?
+        }
+        Err(_) => return None,
+    };
     if text.chars().any(|ch| ch.is_control() && ch != '\n') {
         return None;
     }

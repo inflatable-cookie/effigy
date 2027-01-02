@@ -104,10 +104,12 @@ when the real cause was two named services failing their health checks.
   review qualify the boundary. Host supervisor message appends and environment
   provenance still require that qualification; a child-pipe capture alone is
   insufficient.
-  Tom's same-day durability ruling distinguishes presentation from commit:
-  Effigy-owned readers honor the durable committed extent and hide failed or
-  torn suffixes; Underlay/direct file reads can show already-safe bytes awaiting
-  sync, acknowledge no durability and may show a line later lost on crash.
+  Under the 2027-01-02 supervision plan ruling, host logs append already-redacted
+  bytes directly to a fresh private 0600 file per supervisor run (rotating the
+  previous run's redacted file beside it and setting aside any older raw log
+  without deleting or serving it); readers use the file's length, hold back an
+  incomplete trailing UTF-8 character, and reset on replacement or shrink. A
+  power cut can lose the last few lines, and a damaged log never blocks a start.
 - **A spinner must carry live state.** Tom confirmed on 2026-10-29 that a
   canned label fixed for the whole wait is noise. Show the current sub-step or
   object (service, image, dependency, layer or gate), known counts or ratios,

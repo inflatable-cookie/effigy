@@ -149,12 +149,10 @@ pub(in crate::runner) fn supervise(mut session: EngineSession) -> Result<(), Run
     .inspect_err(|error| session.refused_message(error.category(), error.to_string()))?;
     // Admission retains Gate(HostProcess) after every predecessor settled.
     spec.run_id = Some(run.id());
-    // Publish a fresh canonical inode before the client can follow this run.
+    // Publish a fresh private log inode before the client can follow this run.
     let log =
         effigy_kernel::custody::MergedLog::prepare(&mut run, &spec.log_file).map_err(|error| {
             match error {
-                // Starting again meets this log unchanged, so its own sentence
-                // replaces the category's advice to retry (effigy#1432).
                 effigy_kernel::custody::SpawnError::Refused(reason) => {
                     let message =
                         format!("host process `{}` was refused: {reason}", spec.process_name);
@@ -164,7 +162,6 @@ pub(in crate::runner) fn supervise(mut session: EngineSession) -> Result<(), Run
                 error => RunError::step_failed("host log admission", error),
             }
         })?;
-    let recovered = log.recovered().map(recovered_append_line);
     let environment = HostEnvironment::resolve(&spec)
         .map_err(|error| RunError::step_failed("host output environment provenance", error))?;
     let classified = environment
@@ -174,9 +171,6 @@ pub(in crate::runner) fn supervise(mut session: EngineSession) -> Result<(), Run
         effigy_kernel::custody::CanonicalOutput::new(log, &classified, cx.operation().limits())
             .map_err(|error| RunError::step_failed("host canonical output", error))?;
     spec.output = Some(output.clone());
-    if let Some(line) = recovered {
-        append_log_line(spec.output.as_ref(), &line);
-    }
     session.admitted(&mut run)?;
     let supervisor_pid = std::process::id();
     let watch = session.owner_watch().ok();
@@ -566,12 +560,32 @@ fn supervise_plain_host_process<'a>(
             child.identity().identity.pid
         ),
     );
+    let (wait, report) =
+        wait_and_stop_plain_child(run, spec, &mut child, &dependency_generations, watch)?;
+    *last = Some(report);
+    Ok(match wait {
+        HostChildWait::Shutdown => GenerationEnd::Stopped,
+        HostChildWait::DependencyChanged => GenerationEnd::DependencyChanged,
+        HostChildWait::Exited(code) => GenerationEnd::Exited(code),
+    })
+}
+
+/// Waits on one running plain host child until it exits, a dependency changes,
+/// or `stop_requested` fires (including a failed output log), then stops the
+/// generation through kernel custody.
+fn wait_and_stop_plain_child(
+    run: &mut Run<'_>,
+    spec: &HostProcessRuntimeSpec,
+    child: &mut effigy_kernel::custody::OwnedProcess,
+    dependency_generations: &[String],
+    watch: Option<&effigy_kernel::supervise::OwnerWatch>,
+) -> Result<(HostChildWait, CustodyStop), RunnerError> {
     let wait = {
         let mut stop = || stop_requested(run, watch, spec);
-        wait_for_host_child(&mut child, spec, &dependency_generations, &mut stop)?
+        wait_for_host_child(child, spec, dependency_generations, &mut stop)?
     };
     let stopping = matches!(wait, HostChildWait::Shutdown) || stop_requested(run, watch, spec);
-    let report = stop_generation(run, spec, &mut child, stopping);
+    let report = stop_generation(run, spec, child, stopping);
     append_log_line(
         spec.output.as_ref(),
         &format!(
@@ -580,13 +594,12 @@ fn supervise_plain_host_process<'a>(
             report.exit.unwrap_or(-1)
         ),
     );
-    *last = Some(report);
-    Ok(match wait {
-        _ if stopping => GenerationEnd::Stopped,
-        HostChildWait::DependencyChanged => GenerationEnd::DependencyChanged,
-        HostChildWait::Exited(code) => GenerationEnd::Exited(code),
-        HostChildWait::Shutdown => GenerationEnd::Stopped,
-    })
+    let outcome = if stopping {
+        HostChildWait::Shutdown
+    } else {
+        wait
+    };
+    Ok((outcome, report))
 }
 
 pub(super) fn signal_for(kind: HostProcessSignal) -> Signal {
@@ -872,22 +885,6 @@ pub(super) fn append_log_line(
     }
 }
 
-/// What the log itself says about output its interrupted writer never committed.
-fn recovered_append_line(recovered: &effigy_kernel::custody::RecoveredAppend) -> String {
-    let kept = if recovered.retained.is_empty() {
-        "it had written nothing".to_owned()
-    } else {
-        let files = recovered
-            .retained
-            .iter()
-            .map(|file| format!("`{}` ({} bytes)", file.name, file.bytes))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("its uncommitted output was kept out of this log, beside it in {files}")
-    };
-    format!("[effigy host-process] an earlier run was interrupted while writing this log; {kept}")
-}
-
 /// The replacement wait after one ended generation. A stop request ends it at
 /// once: the backoff is a wait between generations, not a deaf window
 /// (effigy#370).
@@ -928,5 +925,164 @@ mod tests {
             .expect("read the grant");
         assert_eq!(frame[9], 0, "no local-dev flag");
         assert!(frame.ends_with(b"vault-passphrase"));
+    }
+
+    /// A host-log write failure drives the supervisor's own `stop_reason` /
+    /// `wait_for_host_child` / `stop_generation` path so the child is stopped
+    /// automatically without any external stop call, leaving no process
+    /// running and reporting a clear failure on `output.finish()`.
+    #[test]
+    fn output_log_failure_drives_supervisor_stop_and_leaves_no_process_running() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let checkout = dir.path().canonicalize().expect("canonical checkout");
+        let home = checkout.join("home");
+        fs::create_dir_all(&home).expect("home");
+        let log_dir = checkout.join("logs");
+        fs::create_dir_all(&log_dir).expect("logs");
+        let log_file = log_dir.join("app.log");
+        let listener_state_file = log_dir.join("app.listener.json");
+
+        let checkout_id =
+            effigy_kernel::id::CheckoutId::new(effigy_kernel::id::CheckoutKind::Primary, [1; 16]);
+        let resource =
+            effigy_kernel::id::ResourceId::host_process(checkout_id, "web", "default", "app")
+                .expect("resource");
+        let cx =
+            crate::runner::task_engine::effect_context(effigy_kernel::ctx::OpenReason::DevServer);
+        let location = effigy_kernel::location::CheckoutLocation {
+            root: checkout.clone(),
+        };
+        let root = effigy_kernel::root::StateRoot::checkout_effects(&cx, &home, &location)
+            .expect("state root");
+
+        let mut spec = HostProcessRuntimeSpec {
+            schema: HOST_PROCESS_SPEC_SCHEMA.to_owned(),
+            project_path: checkout.to_string_lossy().into_owned(),
+            original_paths: Vec::new(),
+            runtime_generation: "gen-1".to_owned(),
+            cwd: checkout.clone(),
+            env: BTreeMap::new(),
+            ansi_front: false,
+            listener: None,
+            owner: "test".to_owned(),
+            dependencies: Vec::new(),
+            listener_state_file,
+            gateway_root: None,
+            environment: "web".to_owned(),
+            profile: "default".to_owned(),
+            process_name: "app".to_owned(),
+            container_name: "web".to_owned(),
+            run: "echo ready; while :; do echo tick; sleep 0.05; done".to_owned(),
+            log_file: log_file.clone(),
+            restart: HostProcessRestart::Always,
+            restart_delay_ms: 50,
+            shutdown_signal: HostProcessSignal::Sigterm,
+            shutdown_grace_secs: 2,
+            checkout: Some(checkout_id),
+            state_home: home,
+            temp_dir: PathBuf::new(),
+            secret_names: Vec::new(),
+            secrets: Vec::new(),
+            run_id: None,
+            output: None,
+        };
+
+        let invocation = kernel_run::invocation(checkout_id, &resource, &spec).expect("invocation");
+        let executable =
+            crate::runner::task_engine::startup_executable().expect("startup executable");
+        let options = effigy_kernel::run::BeginOpts {
+            id: kernel_run::fresh_run_id().expect("run id"),
+            wait: effigy_kernel::gate::Wait::FailFast,
+            acknowledge: Vec::new(),
+            next: kernel_run::recovery_invocation("web").expect("recovery"),
+            custody: Some(effigy_kernel::supervise::LifecyclePlan {
+                executable,
+                placement: effigy_kernel::supervise::Placement::Inline,
+            }),
+        };
+        let mut adapter = kernel_run::HostProcessSettlement;
+        let mut run = Run::begin(
+            &cx,
+            &root,
+            &invocation,
+            options,
+            &cleanup_budget(),
+            &mut adapter,
+        )
+        .expect("run begin");
+        spec.run_id = Some(run.id());
+
+        let log = effigy_kernel::custody::MergedLog::prepare(&mut run, &spec.log_file)
+            .expect("prepare log");
+        let environment = HostEnvironment::resolve(&spec).expect("env");
+        let classified = environment
+            .generation(&spec, &[], None)
+            .expect("classified");
+        let output =
+            effigy_kernel::custody::CanonicalOutput::new(log, &classified, cx.operation().limits())
+                .expect("canonical output");
+        spec.output = Some(output.clone());
+
+        let mut child = spawn_generation(&mut run, &cx, &spec, &environment, &[], None)
+            .expect("spawn generation");
+        let pid = child.identity().identity.pid;
+        let child_identity = child.identity().identity.clone();
+
+        // Wait for the child to emit its first line, verify it is alive, then
+        // close the shared output writer so the child's next write fails
+        // `CanonicalOutput::feed` and sets `output.is_failed()`.
+        let trigger_output = output.clone();
+        let trigger_log = log_file.clone();
+        let trigger = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if effigy_kernel::custody::MergedLog::read_plain(&trigger_log, None, 0, 4096)
+                    .is_ok_and(|read| read.bytes.windows(6).any(|w| w == b"ready\n"))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "child never wrote ready line");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                matches!(
+                    effigy_kernel::ident::process_identity(pid),
+                    effigy_kernel::observe::Observed::Verified(found, _) if found == child_identity
+                ),
+                "child must still be alive before output failure"
+            );
+            // Closing output while the child is still writing causes the next
+            // drained chunk to fail `CanonicalOutput::feed` and poison `output`.
+            trigger_output.finish().expect("close output");
+        });
+
+        // Drive the real supervisor wait-and-stop path; the test never calls `child.stop()`.
+        let (wait, custody) =
+            wait_and_stop_plain_child(&mut run, &spec, &mut child, &[], None).expect("wait/stop");
+        trigger.join().expect("trigger thread");
+
+        assert!(matches!(wait, HostChildWait::Shutdown), "{wait:?}");
+        assert_eq!(
+            stop_reason(&run, None, &spec).as_deref(),
+            Some("its output log failed")
+        );
+        assert!(custody.group_closed, "group must be closed: {custody:?}");
+        assert!(
+            custody.capture_truncated,
+            "capture must be marked truncated: {custody:?}"
+        );
+        assert!(
+            !matches!(
+                effigy_kernel::ident::process_identity(pid),
+                effigy_kernel::observe::Observed::Verified(found, _) if found == child.identity().identity
+            ),
+            "child process {pid} must not remain running after output log failure"
+        );
+        assert!(output.finish().is_err(), "failed output must report error");
+
+        run.finish(WorkloadOutcome::Failed { code: 1 })
+            .expect("finish run");
+        run.settle(&cleanup_budget(), &mut adapter)
+            .expect("settle run");
     }
 }

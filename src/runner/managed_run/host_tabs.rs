@@ -29,18 +29,16 @@ use super::output::{pane_color, Cursor, Output, READ_MAX};
 const LISTENER_POLL: Duration = Duration::from_millis(250);
 /// The bytes an attach reads back from the end of a log it did not start.
 const ATTACH_TAIL: u64 = 8 * 1024;
-/// A writer mid-commit reports `WouldBlock`; a capture waits that out briefly.
-const CAPTURE_RETRY: Duration = Duration::from_millis(10);
-const CAPTURE_ATTEMPTS: u32 = 10;
 
-/// Where a host process's followed log starts reading (effigy#1405). The
-/// canonical log is append-only across runs, so a fresh bring-up must not
-/// start at byte zero, or every prior run's output replays into its tab.
+/// Where a host process's followed log starts reading (effigy#1405). A fresh
+/// bring-up captures any pre-run file identity and length so it does not replay
+/// a previous run before the new supervisor opens its fresh file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runner) enum HostStart {
-    /// A bring-up that starts this process reads from the log's committed end
-    /// as it stood before the run's supervisor started. `None` when no
-    /// canonical log existed yet: the run creates it, and it reads from zero.
+    /// A bring-up that starts this process reads from the log's end as it stood
+    /// before the run's supervisor started, then cuts over to byte zero when
+    /// the new supervisor replaces it with a fresh file. `None` when no
+    /// verified log existed yet.
     Fresh(Option<PlainLog>),
     /// An attach to a log this session did not start: its bounded recent
     /// tail, aligned to a line boundary.
@@ -55,19 +53,9 @@ impl Default for HostStart {
 }
 
 impl HostStart {
-    /// Captures the log's committed end. Callers take this before the run
-    /// starts, because the run's own output is what follows it.
+    /// Captures the log's identity and length before the run starts.
     fn capture(path: &Path) -> Self {
-        for _ in 0..CAPTURE_ATTEMPTS {
-            match MergedLog::identity(path) {
-                Ok(log) => return Self::Fresh(Some(log)),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(CAPTURE_RETRY)
-                }
-                Err(_) => break,
-            }
-        }
-        Self::Fresh(None)
+        Self::Fresh(MergedLog::identity(path).ok())
     }
 }
 
