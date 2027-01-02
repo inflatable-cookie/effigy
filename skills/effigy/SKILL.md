@@ -8,8 +8,6 @@ description: >
   release/CI footguns. Use when the user mentions effigy, effigy.toml, needs
   to set up a project with Effigy, or needs tests, dev, QA, repo navigation,
   deployment, or validation in an Effigy-adopting repo.
-metadata:
-  internal: true
 ---
 
 # Effigy Skill

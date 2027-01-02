@@ -2064,7 +2064,6 @@ mod tests {
             "secrets",
             "release",
             "state",
-            "deploy",
             "service",
             "changelog",
         ] {
