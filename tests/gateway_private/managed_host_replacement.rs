@@ -805,9 +805,11 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
         "failed startup dropped the observed refusal status: {delayed_state}"
     );
     assert!(
-        delayed_state["diagnostic"].as_str().is_some_and(|diagnostic| {
-            diagnostic.contains("status_mismatch") && diagnostic.contains(&never_ready_bind)
-        }),
+        delayed_state["diagnostic"]
+            .as_str()
+            .is_some_and(|diagnostic| {
+                diagnostic.contains("status_mismatch") && diagnostic.contains(&never_ready_bind)
+            }),
         "failed startup dropped its refusal diagnostic or reserved port: {delayed_state}"
     );
     assert!(
@@ -816,8 +818,7 @@ fn managed_host_startup_failure_proof(proof: ManagedHostStartupFailureProof<'_>)
             && delayed_state["process"]["identity"]["pid"].is_null(),
         "a terminal failure retains no endpoint, route or child claim: {delayed_state}"
     );
-    let delayed_down =
-        run_container_cli(primary_checkout, container_cleanup, &["down", "--json"]);
+    let delayed_down = run_container_cli(primary_checkout, container_cleanup, &["down", "--json"]);
     assert_success(delayed_down);
     let after_down = read_json_file(&delayed_state_path);
     assert_eq!(after_down["status"], "failed", "{after_down}");
@@ -1097,9 +1098,8 @@ fn managed_host_listener_leader_exit_restarts_by_policy() {
             )),
         "the republished route must reach the restarted listener: {response}"
     );
-    let replaced_log =
-        fs::read_to_string(state_path("replaced").with_file_name("replaced.log"))
-            .unwrap_or_default();
+    let replaced_log = fs::read_to_string(state_path("replaced").with_file_name("replaced.log"))
+        .unwrap_or_default();
     assert!(
         !replaced_log.contains("is not a valid run request"),
         "a supervisor store failure never reads as an invalid request: {replaced_log}"
