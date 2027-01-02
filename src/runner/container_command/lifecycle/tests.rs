@@ -1135,6 +1135,50 @@ fn running_primary_does_not_hide_missing_or_stopped_siblings() {
     );
 }
 
+/// A fake `docker` (running `docker_script`) and a fake `colima` on `PATH`,
+/// a private `HOME` and lease home, and the Docker backend, all under
+/// `parent`. `extra` adds variables beside the shared ones.
+///
+/// `command_exists("colima")` also probes well-known install directories, so
+/// the fake `colima` shadows the host CLI with one that reports no profiles
+/// instead of listing the developer's real VMs.
+fn fake_runtime_env(
+    parent: &Path,
+    docker_script: &str,
+    extra: &[(&str, Option<String>)],
+) -> crate::contract_test_support::EnvGuard {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = parent.join("bin");
+    fs::create_dir_all(&bin).expect("mkdir bin");
+    for (name, script) in [("docker", docker_script), ("colima", "#!/bin/sh\nexit 0\n")] {
+        let path = bin.join(name);
+        fs::write(&path, script).unwrap_or_else(|error| panic!("write fake {name}: {error}"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|error| panic!("chmod fake {name}: {error}"));
+    }
+    let lease_home = parent.join("lease-home");
+    fs::create_dir_all(&lease_home).expect("mkdir lease home");
+    let home = parent.join("home");
+    fs::create_dir_all(&home).expect("mkdir fake home");
+    let mut vars = vec![
+        ("PATH", Some(bin.display().to_string())),
+        ("HOME", Some(home.display().to_string())),
+        ("DOCKER_HOST", Some("tcp://127.0.0.1:1".to_owned())),
+        ("EFFIGY_COMPOSE_BACKEND", Some("docker".to_owned())),
+        (
+            "EFFIGY_TEST_HOST_CONTAINER_LEASE_HOME",
+            Some(lease_home.display().to_string()),
+        ),
+        (
+            "EFFIGY_TEST_DOCKER_LOG",
+            Some(parent.join("docker.log").display().to_string()),
+        ),
+    ];
+    vars.extend(extra.iter().cloned());
+    crate::contract_test_support::EnvGuard::set_many(&vars)
+}
+
 /// A repo whose only running environment is a Compose stack that a fake
 /// `docker` reports as up, so a real `container down` path (discovery,
 /// runtime check, compose down) runs without touching a live runtime.
@@ -1148,8 +1192,6 @@ struct FakeDownFixture {
 
 impl FakeDownFixture {
     fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().expect("temporary fixture root");
         let parent = temp.path().to_path_buf();
         let repo_root = parent.join("repo");
@@ -1169,50 +1211,14 @@ impl FakeDownFixture {
         )
         .expect("fixture service");
 
-        let bin = parent.join("bin");
-        fs::create_dir_all(&bin).expect("mkdir bin");
-        let docker = bin.join("docker");
-        fs::write(
-                &docker,
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$EFFIGY_TEST_DOCKER_LOG\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--format\" ]; then\n    printf 'web-app\\tUp 1 minute\\t\\t%s\\t%s\\tapp\\tFalse\\n' \"$EFFIGY_TEST_PROJECT\" \"$EFFIGY_TEST_WORKDIR\"\n    exit 0\n  fi\ndone\nexit 0\n",
-            )
-            .expect("write fake docker");
-        let mut perms = fs::metadata(&docker)
-            .expect("stat fake docker")
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&docker, perms).expect("chmod fake docker");
-        // `command_exists("colima")` also probes well-known install
-        // directories, so shadow the host CLI with a fake that reports no
-        // profiles instead of listing the developer's real VMs.
-        let colima = bin.join("colima");
-        fs::write(&colima, "#!/bin/sh\nexit 0\n").expect("write fake colima");
-        let mut perms = fs::metadata(&colima)
-            .expect("stat fake colima")
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&colima, perms).expect("chmod fake colima");
-
-        let lease_home = parent.join("lease-home");
-        fs::create_dir_all(&lease_home).expect("mkdir lease home");
-        let home = parent.join("home");
-        fs::create_dir_all(&home).expect("mkdir fake home");
-        let env = crate::contract_test_support::EnvGuard::set_many(&[
-            ("PATH", Some(bin.display().to_string())),
-            ("HOME", Some(home.display().to_string())),
-            ("DOCKER_HOST", Some("tcp://127.0.0.1:1".to_owned())),
-            ("EFFIGY_COMPOSE_BACKEND", Some("docker".to_owned())),
-            (
-                "EFFIGY_TEST_HOST_CONTAINER_LEASE_HOME",
-                Some(lease_home.display().to_string()),
-            ),
-            (
-                "EFFIGY_TEST_DOCKER_LOG",
-                Some(parent.join("docker.log").display().to_string()),
-            ),
-            ("EFFIGY_TEST_PROJECT", Some(project.clone())),
-            ("EFFIGY_TEST_WORKDIR", Some(repo_root.display().to_string())),
-        ]);
+        let env = fake_runtime_env(
+            &parent,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$EFFIGY_TEST_DOCKER_LOG\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--format\" ]; then\n    printf 'web-app\\tUp 1 minute\\t\\t%s\\t%s\\tapp\\tFalse\\n' \"$EFFIGY_TEST_PROJECT\" \"$EFFIGY_TEST_WORKDIR\"\n    exit 0\n  fi\ndone\nexit 0\n",
+            &[
+                ("EFFIGY_TEST_PROJECT", Some(project.clone())),
+                ("EFFIGY_TEST_WORKDIR", Some(repo_root.display().to_string())),
+            ],
+        );
         FakeDownFixture {
             _temp: temp,
             repo_root,
@@ -1612,8 +1618,6 @@ impl UnpreparedDownFixture {
     /// A generated (catalog) environment: loaded without Prepare, its
     /// published port is still unassigned.
     fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().expect("temporary fixture root");
         let parent = temp.path().to_path_buf();
         let repo_root = parent.join("repo");
@@ -1627,48 +1631,11 @@ impl UnpreparedDownFixture {
             )
             .expect("write manifest");
 
-        let bin = parent.join("bin");
-        fs::create_dir_all(&bin).expect("mkdir bin");
-        let docker = bin.join("docker");
-        fs::write(
-            &docker,
+        let env = fake_runtime_env(
+            &parent,
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$EFFIGY_TEST_DOCKER_LOG\"\nexit 0\n",
-        )
-        .expect("write fake docker");
-        let mut perms = fs::metadata(&docker)
-            .expect("stat fake docker")
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&docker, perms).expect("chmod fake docker");
-        // `command_exists("colima")` also probes well-known install
-        // directories, so shadow the host CLI with a fake that reports no
-        // profiles.
-        let colima = bin.join("colima");
-        fs::write(&colima, "#!/bin/sh\nexit 0\n").expect("write fake colima");
-        let mut perms = fs::metadata(&colima)
-            .expect("stat fake colima")
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&colima, perms).expect("chmod fake colima");
-
-        let home = parent.join("home");
-        fs::create_dir_all(&home).expect("mkdir fake home");
-        let lease_home = parent.join("lease-home");
-        fs::create_dir_all(&lease_home).expect("mkdir lease home");
-        let env = crate::contract_test_support::EnvGuard::set_many(&[
-            ("PATH", Some(bin.display().to_string())),
-            ("HOME", Some(home.display().to_string())),
-            ("DOCKER_HOST", Some("tcp://127.0.0.1:1".to_owned())),
-            ("EFFIGY_COMPOSE_BACKEND", Some("docker".to_owned())),
-            (
-                "EFFIGY_TEST_HOST_CONTAINER_LEASE_HOME",
-                Some(lease_home.display().to_string()),
-            ),
-            (
-                "EFFIGY_TEST_DOCKER_LOG",
-                Some(parent.join("docker.log").display().to_string()),
-            ),
-        ]);
+            &[],
+        );
         Self {
             _temp: temp,
             repo_root,
@@ -1815,8 +1782,6 @@ struct UpBindingFixture {
 
 impl UpBindingFixture {
     fn new() -> Self {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().expect("temporary fixture root");
         let parent = temp.path().to_path_buf();
         let repo_root = parent.join("repo");
@@ -1843,12 +1808,9 @@ catalog = "dev-app"
         )
         .expect("fixture service");
 
-        let bin = parent.join("bin");
-        fs::create_dir_all(&bin).expect("mkdir bin");
-        let docker = bin.join("docker");
-        fs::write(
-                &docker,
-                r#"#!/bin/sh
+        let env = fake_runtime_env(
+            &parent,
+            r#"#!/bin/sh
 printf '%s\n' "$*" >> "$EFFIGY_TEST_DOCKER_LOG"
 for arg in "$@"; do
   if [ "$arg" = "--format" ]; then
@@ -1868,40 +1830,16 @@ case "$1" in
 esac
 exit 0
 "#,
-            )
-            .expect("write fake docker");
-        let mut perms = fs::metadata(&docker)
-            .expect("stat fake docker")
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&docker, perms).expect("chmod fake docker");
-        let colima = bin.join("colima");
-        fs::write(&colima, "#!/bin/sh\nexit 0\n").expect("write fake colima");
-        let mut perms = fs::metadata(&colima)
-            .expect("stat fake colima")
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&colima, perms).expect("chmod fake colima");
-
-        let home = parent.join("home");
-        fs::create_dir_all(&home).expect("mkdir fake home");
-        let env = crate::contract_test_support::EnvGuard::set_many(&[
-            ("PATH", Some(bin.display().to_string())),
-            ("HOME", Some(home.display().to_string())),
-            ("DOCKER_HOST", Some("tcp://127.0.0.1:1".to_owned())),
-            ("EFFIGY_COMPOSE_BACKEND", Some("docker".to_owned())),
-            (
-                "EFFIGY_TEST_DOCKER_LOG",
-                Some(parent.join("docker.log").display().to_string()),
-            ),
-            ("EFFIGY_TEST_ID", Some(BINDING_ID.to_owned())),
-            (
-                "EFFIGY_TEST_CONTAINER",
-                Some("up-binding-fixture-app-1".to_owned()),
-            ),
-            ("EFFIGY_TEST_PROJECT", Some("up-binding-fixture".to_owned())),
-            ("EFFIGY_TEST_WORKDIR", Some(repo_root.display().to_string())),
-        ]);
+            &[
+                ("EFFIGY_TEST_ID", Some(BINDING_ID.to_owned())),
+                (
+                    "EFFIGY_TEST_CONTAINER",
+                    Some("up-binding-fixture-app-1".to_owned()),
+                ),
+                ("EFFIGY_TEST_PROJECT", Some("up-binding-fixture".to_owned())),
+                ("EFFIGY_TEST_WORKDIR", Some(repo_root.display().to_string())),
+            ],
+        );
         UpBindingFixture {
             _temp: temp,
             repo_root,
