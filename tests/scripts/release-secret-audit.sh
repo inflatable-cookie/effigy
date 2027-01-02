@@ -17,6 +17,7 @@ fail() {
 # Credential-shaped values are assembled at run time, so the repository never
 # tracks a literal that its own scanner would flag.
 secret_value=$(printf 'AKIA%s' 'IOSFODNN7FIXTURE')
+changed_value=${secret_value%?}X
 
 git_fx() {
   git -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false "$@"
@@ -69,7 +70,7 @@ expect_contains() {
 # Redaction: the matched value must appear nowhere the scanner writes.
 expect_redacted() {
   local name=$1 cache=$2
-  if grep -RFq -- "$secret_value" "$tmp_root/$name.out" "$tmp_root/$name.err" "$cache" 2>/dev/null; then
+  if grep -RFq -e "$secret_value" -e "$changed_value" "$tmp_root/$name.out" "$tmp_root/$name.err" "$cache" 2>/dev/null; then
     fail "$name leaked the matched value into output or cache"
   fi
 }
@@ -166,7 +167,7 @@ expect_status history 1
 if grep -Fq $'finding\ttracked' "$tmp_root/history.out"; then
   fail "history fixture must be clean at HEAD"
 fi
-grep -Eq $'^finding\thistory\taws-access-key\t[0-9a-f]{40}\tconfig/app.env$' "$tmp_root/history.out" ||
+grep -Eq $'^finding\thistory\taws-access-key\t[0-9a-f]{40}\tconfig/app.env\t[0-9]+\t[0-9a-f]{64}$' "$tmp_root/history.out" ||
   fail "history finding must name the rule, commit and path"
 expect_redacted history "$history_cache"
 
@@ -218,7 +219,7 @@ run_scan "$tmp_root/shallow" shallow --base v0.1.0 --base-sha "$base_sha" --budg
 expect_status shallow 2
 expect_contains "$tmp_root/shallow.err" 'checkout is shallow'
 
-# The fixture exemption binds the whole blob and path, including history sides.
+# The fixture exemption binds each exact line, path and rule, including history sides.
 # Copy the scanner so this test changes only its own disposable allowlist.
 scanner_dir="$tmp_root/scanner"
 mkdir -p "$scanner_dir"
@@ -231,12 +232,8 @@ git_fx -C "$fixture" tag v0.1.0
 fixture_base=$(git_fx -C "$fixture" rev-parse HEAD)
 write_file "$fixture/tests/known.env" "AWS_ACCESS_KEY_ID=$secret_value"
 commit_all "$fixture" 'add fixture'
-if command -v sha256sum >/dev/null 2>&1; then
-  fixture_hash=$(sha256sum "$fixture/tests/known.env" | cut -d ' ' -f 1)
-else
-  fixture_hash=$(shasum -a 256 "$fixture/tests/known.env" | cut -d ' ' -f 1)
-fi
-printf '%s\t%s\n' "$fixture_hash" 'tests/known.env' > "$scanner_dir/secret-audit-allowlist.tsv"
+fixture_hash=$(printf '%s' "AWS_ACCESS_KEY_ID=$secret_value" | perl -MDigest::SHA=sha256_hex -0777 -ne 'print sha256_hex($_)')
+printf '%s\t%s\t%s\t%s\n' 'tests/known.env' 'aws-access-key' "$fixture_hash" 'synthetic fixture' > "$scanner_dir/secret-audit-allowlist.tsv"
 fixture_cache="$tmp_root/fixture-cache"
 run_scan "$fixture" fixture-exempt --base v0.1.0 --base-sha "$fixture_base" --budget 60 --cache-dir "$fixture_cache"
 expect_status fixture-exempt 0
@@ -245,7 +242,17 @@ printf '# revision\n' >> "$scanner_dir/secret-audit-allowlist.tsv"
 run_scan "$fixture" fixture-revision --base v0.1.0 --base-sha "$fixture_base" --budget 60 --cache-dir "$fixture_cache"
 expect_status fixture-revision 0
 [ "$(cache_count "$fixture_cache")" = 2 ] || fail 'allowlist change must invalidate the cache'
-write_file "$fixture/tests/known.env" "AWS_ACCESS_KEY_ID=$secret_value changed"
+printf '%s\n' 'unrelated edit' >> "$fixture/tests/known.env"
+commit_all "$fixture" 'unrelated edit'
+run_scan "$fixture" fixture-unrelated --base v0.1.0 --base-sha "$fixture_base" --budget 60 --cache-dir "$fixture_cache"
+expect_status fixture-unrelated 0
+expect_redacted fixture-unrelated "$fixture_cache"
+printf '%s\n' "AWS_ACCESS_KEY_ID=${secret_value}X" >> "$fixture/tests/known.env"
+commit_all "$fixture" 'second credential'
+run_scan "$fixture" fixture-second --base v0.1.0 --base-sha "$fixture_base" --budget 60 --cache-dir "$fixture_cache"
+expect_status fixture-second 1
+expect_redacted fixture-second "$fixture_cache"
+write_file "$fixture/tests/known.env" "AWS_ACCESS_KEY_ID=$changed_value"
 commit_all "$fixture" 'change fixture'
 run_scan "$fixture" fixture-changed --base v0.1.0 --base-sha "$fixture_base" --budget 60 --cache-dir "$fixture_cache"
 expect_status fixture-changed 1
