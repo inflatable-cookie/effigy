@@ -277,36 +277,58 @@ kind = "tag"
 /// through `effigy-kernel`'s `tests/fixture_binary.rs`, so it is either beside
 /// the Cargo profile directory or, when Oxide uplifts final binaries to the
 /// workspace (Oxide #106), in `target/<profile>/`.
-fn custody_fixture() -> effigy_kernel::supervise::Executable {
-    let executable = std::env::current_exe().expect("test executable");
-    let candidates = std::env::var_os("EFFIGY_KERNEL_CUSTODY_FIXTURE")
-        .map(PathBuf::from)
-        .into_iter()
-        .chain(custody_fixture_candidates(
-            &executable,
-            std::env::var_os("CARGO_TARGET_DIR")
+fn custody_fixture_path() -> &'static Path {
+    static FIXTURE_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    FIXTURE_PATH
+        .get_or_init(|| {
+            let executable = std::env::current_exe().expect("test executable");
+            let candidates = std::env::var_os("EFFIGY_KERNEL_CUSTODY_FIXTURE")
                 .map(PathBuf::from)
                 .into_iter()
-                .chain([Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")]),
-            effigy_core::effigy_invocation::CARGO_PROFILE,
-        ))
-        .collect::<Vec<_>>();
-    for candidate in &candidates {
-        if candidate.is_file() {
-            return effigy_kernel::supervise::Executable::capture(candidate)
-                .unwrap_or_else(|error| panic!("capture `{}`: {error}", candidate.display()));
-        }
-    }
-    panic!(
-        "`kernel-custody-fixture` is missing, and the release Run re-execs it for process \
-         custody. `effigy test` prepares it; `effigy test:release:runtime-storage` builds it \
-         and names it. Looked for: {}",
-        candidates
-            .iter()
-            .map(|candidate| candidate.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
+                .chain(custody_fixture_candidates(
+                    &executable,
+                    std::env::var_os("CARGO_TARGET_DIR")
+                        .map(PathBuf::from)
+                        .into_iter()
+                        .chain([Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target")]),
+                    effigy_core::effigy_invocation::CARGO_PROFILE,
+                ))
+                .collect::<Vec<_>>();
+            candidates
+                .iter()
+                .find(|candidate| candidate.is_file())
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "`kernel-custody-fixture` is missing, and the release Run re-execs it for process \
+                         custody. `effigy test` prepares it; `effigy test:release:runtime-storage` builds it \
+                         and names it. Looked for: {}",
+                        candidates
+                            .iter()
+                            .map(|candidate| candidate.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    )
+                })
+        })
+        .as_path()
+}
+
+fn custody_fixture() -> effigy_kernel::supervise::Executable {
+    let candidate = custody_fixture_path();
+    effigy_kernel::supervise::Executable::capture(candidate)
+        .unwrap_or_else(|error| panic!("capture `{}`: {error}", candidate.display()))
+}
+
+/// Isolate Cargo for a release test after caching `kernel-custody-fixture`,
+/// which Oxide locates via `CARGO_TARGET_DIR`.
+fn isolate_cargo_env(cargo_home_root: &Path) -> effigy_test_support::env::ScopedEnv {
+    let _ = custody_fixture_path();
+    effigy_test_support::env::ScopedEnv::set_optional(
+        &effigy_test_support::cargo::isolated_env_entries(
+            &effigy_test_support::cargo::fixture_cargo_home(cargo_home_root),
+        ),
+    )
 }
 
 fn custody_fixture_candidates(
@@ -1289,11 +1311,7 @@ fn a_failed_prepare_commit_rolls_the_tree_back() {
 fn a_failed_prepare_lockfile_sync_after_fragment_fold_restores_tree_and_index() {
     let fixture = fixture("rollback-lockfile-sync");
     let _cargo_home_dir = tempfile::tempdir().expect("cargo home dir");
-    let _cargo_env = effigy_test_support::env::ScopedEnv::set_optional(
-        &effigy_test_support::cargo::isolated_env_entries(
-            &effigy_test_support::cargo::fixture_cargo_home(_cargo_home_dir.path()),
-        ),
-    );
+    let _cargo_env = isolate_cargo_env(_cargo_home_dir.path());
     let package_json_before = "{\n  \"name\": \"fixture-app\",\n  \"version\": \"0.3.1\"\n}\n";
     let package_lock_before = "{\n  \"name\": \"fixture-app\",\n  \"version\": \"0.3.1\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {\n      \"name\": \"fixture-app\",\n      \"version\": \"0.3.1\"\n    }\n  }\n}\n";
     let engine_toml_before =
@@ -1393,11 +1411,7 @@ kind = "tag"
 fn a_failed_prepare_commit_after_git_add_clears_staged_index_and_new_gitkeep() {
     let fixture = fixture("rollback-real-git-add");
     let _cargo_home_dir = tempfile::tempdir().expect("cargo home dir");
-    let _cargo_env = effigy_test_support::env::ScopedEnv::set_optional(
-        &effigy_test_support::cargo::isolated_env_entries(
-            &effigy_test_support::cargo::fixture_cargo_home(_cargo_home_dir.path()),
-        ),
-    );
+    let _cargo_env = isolate_cargo_env(_cargo_home_dir.path());
     let package_json_before = "{\n  \"name\": \"fixture-app\",\n  \"version\": \"0.3.1\"\n}\n";
     let package_lock_before = "{\n  \"name\": \"fixture-app\",\n  \"version\": \"0.3.1\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {\n      \"name\": \"fixture-app\",\n      \"version\": \"0.3.1\"\n    }\n  }\n}\n";
     let engine_toml_before =
@@ -1516,11 +1530,7 @@ kind = "tag"
 fn nested_cargo_and_package_lock_committed_run_aborts_cleanly_after_certify_failure() {
     let fixture = fixture("nested-abort-after-certify");
     let _cargo_home_dir = tempfile::tempdir().expect("cargo home dir");
-    let _cargo_env = effigy_test_support::env::ScopedEnv::set_optional(
-        &effigy_test_support::cargo::isolated_env_entries(
-            &effigy_test_support::cargo::fixture_cargo_home(_cargo_home_dir.path()),
-        ),
-    );
+    let _cargo_env = isolate_cargo_env(_cargo_home_dir.path());
     write(
         &fixture.root,
         "package.json",
@@ -2078,11 +2088,7 @@ fn prepare_rollback_and_discard_staged_report_uncleaned_prepared_residuals() {
     // instead of claiming the working tree returned to its pre-prepare state.
     let prepare_fixture = fixture("prepare-residual");
     let _cargo_home_dir = tempfile::tempdir().expect("cargo home dir");
-    let _cargo_env = effigy_test_support::env::ScopedEnv::set_optional(
-        &effigy_test_support::cargo::isolated_env_entries(
-            &effigy_test_support::cargo::fixture_cargo_home(_cargo_home_dir.path()),
-        ),
-    );
+    let _cargo_env = isolate_cargo_env(_cargo_home_dir.path());
     write(&prepare_fixture.root, "src/lib.rs", "pub fn fixture() {}\n");
     write(
         &prepare_fixture.root,
@@ -2377,11 +2383,7 @@ fn a_consumer_shorthand_table_prepares_unchanged() {
     for consumer in ["longhorn", "poodle", "underlay"] {
         let fixture = fixture(&format!("consumer-{consumer}"));
         let _cargo_home_dir = tempfile::tempdir().expect("cargo home dir");
-        let _cargo_env = effigy_test_support::env::ScopedEnv::set_optional(
-            &effigy_test_support::cargo::isolated_env_entries(
-                &effigy_test_support::cargo::fixture_cargo_home(_cargo_home_dir.path()),
-            ),
-        );
+        let _cargo_env = isolate_cargo_env(_cargo_home_dir.path());
         copy_tree(&fixtures.join(consumer), &fixture.root);
         // The consumer fixtures trim their workspaces to what resolution
         // reads. A prepare syncs the lockfile, so give the copied workspace the
