@@ -1,0 +1,1 @@
+Release secret-audit fixture approvals now bind each matching line to its path and rule, so unrelated file edits preserve approvals while new or changed credential-shaped lines remain findings. Reports include line numbers and hashes without exposing matched values.
