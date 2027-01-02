@@ -3,7 +3,7 @@ use std::path::Path;
 use barge_gateway::setup::{ElevatedStep, Resolver, ResolverPlan, MANAGED};
 use barge_gateway::{Client, Config, Owner, Route};
 use effigy_test_support::Fixture;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::runner::gateway_client::desired::{upsert_desired_routes, DesiredRoute};
 use crate::runner::gateway_client::paths::{host_config, private_paths, HostOptions};
@@ -60,6 +60,7 @@ fn up_starts_and_reconciles_a_private_gateway() {
     let running = status_json(root.path());
     assert_eq!(running["identity"], "effigy");
     assert_eq!(running["running"], true);
+    assert_eq!(running["legacy_gateway_detected"], false);
     assert_eq!(running["routes"][0]["domain"], "api.test");
     assert_eq!(running["route_count"], 1);
     assert_eq!(running["desired_route_count"], 1);
@@ -96,6 +97,7 @@ fn up_starts_and_reconciles_a_private_gateway() {
     let stopped = status_json(root.path());
     assert_eq!(stopped["schema"], "effigy.gateway.status.v1");
     assert_eq!(stopped["running"], false);
+    assert_eq!(stopped["legacy_gateway_detected"], false);
     assert_eq!(stopped["private"], true);
     assert_eq!(stopped["identity"], Value::Null);
     assert_eq!(stopped["pid"], Value::Null);
@@ -302,6 +304,32 @@ fn restart_reconciles_into_barge_if_it_wins_after_effigy_stops() {
 
 fn status_json(root: &Path) -> Value {
     serde_json::from_str(&run(root, GatewaySubcommand::Status, true).unwrap()).unwrap()
+}
+
+#[test]
+fn setup_suffixes_reuses_receipt_and_normalizes_requested_suffixes() {
+    use crate::runner::gateway_client::paths::EffigySetup;
+
+    let current = EffigySetup {
+        pending: false,
+        suffixes: vec!["dev.example.org".to_owned(), "test".to_owned()],
+        #[cfg(target_os = "macos")]
+        broker_digest: "fixture".to_owned(),
+        ca_root: None,
+        ca_external: false,
+    };
+    assert_eq!(
+        setup::setup_suffixes(Some(&current), &[]).unwrap(),
+        current.suffixes
+    );
+    assert_eq!(
+        setup::setup_suffixes(Some(&current), &["other.example".to_owned()]).unwrap(),
+        ["other.example", "test"]
+    );
+    assert_eq!(
+        setup::setup_suffixes(None, &["dev.example.org".to_owned()]).unwrap(),
+        ["dev.example.org", "test"]
+    );
 }
 
 #[test]
@@ -617,7 +645,6 @@ fn start_detached_fails_fast_when_macos_bind_broker_is_missing() {
         paths: private_paths(root.path()),
         home: root.path().to_owned(),
         private_root: None,
-        legacy_paths: None,
     };
     let missing_broker = root.path().join("missing-bind-broker.sock");
 
@@ -664,62 +691,6 @@ fn start_detached_fails_fast_when_macos_bind_broker_is_missing() {
     assert!(report.registered.is_empty());
 }
 
-#[test]
-fn legacy_gateway_commands_offer_migration_without_spawning() {
-    let root = gateway_state("gc");
-    let home = root.path().to_owned();
-    let state = home.join(".effigy/gateway");
-    std::fs::create_dir_all(&state).unwrap();
-    let uid = nix::unistd::Uid::effective().as_raw();
-    std::fs::write(
-        state.join("setup.json"),
-        json!({"version": 1, "uid": uid, "suffixes": ["dev.cumberland.co.uk"]}).to_string(),
-    )
-    .unwrap();
-    let location = GatewayLocation {
-        paths: private_paths(&home),
-        legacy_paths: Some(legacy::LegacyPaths::new(
-            &home,
-            &home,
-            &home,
-            Resolver::Macos,
-        )),
-        home,
-        private_root: None,
-    };
-    let error = start_detached_with(
-        &location,
-        false,
-        || panic!("legacy observation must precede host preflight"),
-        || panic!("a legacy setup must not spawn a Barge host"),
-    )
-    .unwrap_err();
-    assert_eq!(error.reason(), legacy::MIGRATION_HINT);
-
-    let runtime = runtime().unwrap();
-    runtime.block_on(async {
-        let json: Value = serde_json::from_str(&status(&location, true).await.unwrap()).unwrap();
-        assert_eq!(json["legacy_gateway_detected"], true);
-        assert_eq!(json["running"], false);
-        assert!(status(&location, false)
-            .await
-            .unwrap()
-            .starts_with(legacy::MIGRATION_HINT));
-        assert_eq!(
-            down(&location, false).await.unwrap(),
-            legacy::MIGRATION_HINT
-        );
-        let stopped: Value = serde_json::from_str(&down(&location, true).await.unwrap()).unwrap();
-        assert_eq!(stopped["running"], false);
-        assert_eq!(stopped["legacy_gateway_detected"], true);
-        assert_eq!(stopped["migration_hint"], legacy::MIGRATION_HINT);
-    });
-
-    let private_location = GatewayLocation::resolve(Some(&private_args(root.path()))).unwrap();
-    let private_status = runtime.block_on(status(&private_location, false)).unwrap();
-    assert!(private_status.starts_with("Gateway is stopped"));
-}
-
 /// One run of the setup-offer seam with stubbed prompt, setup and start.
 struct OfferRun {
     events: Vec<String>,
@@ -746,7 +717,6 @@ fn offer_run(
         paths: private_paths(&home),
         home,
         private_root: None,
-        legacy_paths: None,
     };
     let result = gateway_up_with_setup_offer(
         needs_setup,
@@ -808,27 +778,6 @@ fn missing_gateway_interactive_yes_runs_setup_then_starts() {
 }
 
 #[test]
-fn legacy_gateway_interactive_yes_runs_setup_then_starts() {
-    let run = offer_run(
-        Some(SetupNeeded::Legacy),
-        true,
-        false,
-        "yes\n",
-        vec![Ok(())],
-    );
-    run.result.unwrap();
-    assert_eq!(run.events, ["prompt", "setup", "start"]);
-    assert!(
-        run.prompted.contains("legacy Effigy gateway")
-            && run
-                .prompted
-                .contains("Run `effigy gateway setup` now (requires sudo)? [Y/n]: "),
-        "{}",
-        run.prompted
-    );
-}
-
-#[test]
 fn interactive_decline_skips_setup_and_names_the_command() {
     let run = offer_run(Some(SetupNeeded::Missing), true, false, "n\n", vec![Ok(())]);
     let error = run.result.unwrap_err();
@@ -862,13 +811,6 @@ fn non_interactive_or_json_never_prompts_or_runs_setup() {
             "{text}"
         );
     }
-    // The legacy refusal names the in-place migration instead.
-    let run = offer_run(Some(SetupNeeded::Legacy), false, false, "y\n", vec![Ok(())]);
-    let text = run.result.unwrap_err().to_string();
-    assert!(
-        text.contains("migrate it in place") && text.contains("`effigy gateway setup`"),
-        "{text}"
-    );
 }
 
 #[test]
@@ -920,14 +862,13 @@ fn json_output_alone_refuses_the_setup_prompt_on_a_terminal() {
 }
 
 #[test]
-fn classify_gateway_start_error_reads_broker_and_legacy_failures() {
+fn classify_gateway_start_error_reads_broker_failure() {
     let root = gateway_state("gc-classify");
     let home = root.path().to_owned();
     let mut location = GatewayLocation {
         paths: private_paths(&home),
         home,
         private_root: None,
-        legacy_paths: None,
     };
     let broker = RunnerError::task_invocation(
         "the macOS gateway bind broker is not installed (/run missing)",
@@ -936,18 +877,12 @@ fn classify_gateway_start_error_reads_broker_and_legacy_failures() {
         classify_gateway_start_error(&location, &broker),
         Some(SetupNeeded::Missing)
     );
-    let legacy_error = RunnerError::task_invocation(legacy::MIGRATION_HINT);
-    assert_eq!(
-        classify_gateway_start_error(&location, &legacy_error),
-        Some(SetupNeeded::Legacy)
-    );
     let unrelated = RunnerError::task_invocation("some unrelated start failure");
     assert_eq!(classify_gateway_start_error(&location, &unrelated), None);
 
     // A private root never classifies into a host-state setup offer.
     location.private_root = Some(location.paths.state.clone());
     assert_eq!(classify_gateway_start_error(&location, &broker), None);
-    assert_eq!(classify_gateway_start_error(&location, &legacy_error), None);
 }
 
 #[test]
@@ -985,7 +920,6 @@ fn setup_needed_classifies_receipts_and_never_private_roots() {
         paths: private_paths(&home),
         home: home.clone(),
         private_root: None,
-        legacy_paths: None,
     };
     let state = location.paths.state.clone();
     std::fs::create_dir_all(&state).unwrap();

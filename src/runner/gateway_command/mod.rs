@@ -24,7 +24,6 @@ use super::render::json_text;
 
 mod daemon;
 mod elevation;
-pub(super) mod legacy;
 mod setup;
 #[cfg(test)]
 mod tests;
@@ -39,7 +38,6 @@ struct GatewayLocation {
     paths: Paths,
     home: PathBuf,
     private_root: Option<PathBuf>,
-    legacy_paths: Option<legacy::LegacyPaths>,
 }
 
 impl GatewayLocation {
@@ -65,14 +63,10 @@ impl GatewayLocation {
         let home = active_home(private_root.as_deref())?;
         #[cfg(test)]
         let private_root = private_root.or_else(|| Some(paths.state.clone()));
-        let legacy_paths = private_root
-            .is_none()
-            .then(|| legacy::LegacyPaths::production(&home));
         Ok(Self {
             paths,
             home,
             private_root,
-            legacy_paths,
         })
     }
 
@@ -83,12 +77,6 @@ impl GatewayLocation {
     fn private_ca_file(&self) -> Option<PathBuf> {
         let path = self.private_root.as_ref()?.join("ca/rootCA.pem");
         path.is_file().then_some(path)
-    }
-
-    fn observe_legacy(&self) -> Option<legacy::LegacyObservation> {
-        let paths = self.legacy_paths.as_ref()?;
-        let observation = legacy::observe_legacy(paths, nix::unistd::Uid::effective().as_raw());
-        observation.is_present().then_some(observation)
     }
 }
 
@@ -150,12 +138,10 @@ pub(in crate::runner) fn gateway_up_for_managed_task() -> Result<(), RunnerError
 }
 
 /// Why the machine gateway cannot simply be started for a managed task: it
-/// was never set up, or a legacy Effigy gateway installation still occupies
-/// the machine and must be migrated in place first.
+/// was never set up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetupNeeded {
     Missing,
-    Legacy,
 }
 
 impl SetupNeeded {
@@ -163,10 +149,6 @@ impl SetupNeeded {
         match self {
             Self::Missing => {
                 "The machine gateway is not set up yet, so container startup cannot continue."
-            }
-            Self::Legacy => {
-                "A legacy Effigy gateway installation is still in place and must be migrated \
-                 in place before container startup can continue."
             }
         }
     }
@@ -176,24 +158,18 @@ impl SetupNeeded {
             Self::Missing => {
                 "the machine gateway is not set up\n\n  Next: Run `effigy gateway setup`, then retry this command"
             }
-            Self::Legacy => {
-                "a legacy Effigy gateway installation is still in place\n\n  Next: Run `effigy gateway setup` to migrate it in place, then retry this command"
-            }
         };
         RunnerError::task_invocation(remedy)
     }
 }
 
-/// Whether the machine gateway still needs `effigy gateway setup` (or its
-/// in-place legacy migration) before a managed task may start it. A private
-/// gateway root never needs host setup, and a complete Effigy setup receipt
-/// or a Barge installation receipt both count as set up.
+/// Whether the machine gateway still needs `effigy gateway setup` before a
+/// managed task may start it. A private gateway root never needs host setup,
+/// and a complete Effigy setup receipt or a Barge installation receipt both
+/// count as set up.
 fn setup_needed(location: &GatewayLocation) -> Option<SetupNeeded> {
     if location.is_private() {
         return None;
-    }
-    if location.observe_legacy().is_some() {
-        return Some(SetupNeeded::Legacy);
     }
     match read_effigy_setup(&location.paths.state) {
         Ok(Some(setup)) if !setup.pending => return None,
@@ -213,9 +189,9 @@ fn setup_needed(location: &GatewayLocation) -> Option<SetupNeeded> {
     Some(SetupNeeded::Missing)
 }
 
-/// A start failure that names a missing bind broker or a legacy gateway is
-/// the same setup offer, for a machine whose setup state changed (or was
-/// incomplete) after the pre-check above.
+/// A start failure that names a missing bind broker is the same setup offer,
+/// for a machine whose setup state changed (or was incomplete) after the
+/// pre-check above.
 fn classify_gateway_start_error(
     location: &GatewayLocation,
     error: &RunnerError,
@@ -223,13 +199,7 @@ fn classify_gateway_start_error(
     if location.is_private() {
         return None;
     }
-    if location.observe_legacy().is_some() {
-        return Some(SetupNeeded::Legacy);
-    }
     let text = error.to_string();
-    if text.contains(legacy::MIGRATION_HINT) {
-        return Some(SetupNeeded::Legacy);
-    }
     if text.contains("the macOS gateway bind broker is not installed") {
         return Some(SetupNeeded::Missing);
     }
@@ -274,9 +244,9 @@ fn gateway_setup_prompt_allowed(
 }
 
 /// Start the gateway for a managed task, offering `effigy gateway setup`
-/// first when the machine gateway is missing or legacy. The prompt, setup
-/// and start steps are injected so tests never invoke sudo or mutate host
-/// gateway state.
+/// first when the machine gateway is missing. The prompt, setup and start
+/// steps are injected so tests never invoke sudo or mutate host gateway
+/// state.
 fn gateway_up_with_setup_offer(
     needs_setup: Option<SetupNeeded>,
     interactive: bool,
@@ -408,12 +378,6 @@ fn start_detached_with(
     let mut child = None;
     let result = runtime()?.block_on(async {
         let start = ensure_connected_and_reconcile(&location.paths, &location.home, || {
-            if location.observe_legacy().is_some() {
-                return Err(GatewayClientError::new(
-                    "launch the Effigy gateway host",
-                    legacy::MIGRATION_HINT,
-                ));
-            }
             preflight_spawn()?;
             child = Some(spawn()?);
             Ok(())
@@ -478,28 +442,6 @@ async fn restart(
 
 async fn down(location: &GatewayLocation, output_json: bool) -> Result<String, GatewayClientError> {
     let stopped = stop_effigy_host(&location.paths).await?;
-    if stopped.is_none() {
-        if let Some(observation) = location.observe_legacy() {
-            if observation.daemon.is_some() {
-                return Err(GatewayClientError::new(
-                    "stop the machine gateway",
-                    legacy::MIGRATION_HINT,
-                ));
-            }
-            return Ok(if output_json {
-                json_text(&LegacyDownPayload {
-                    schema: GATEWAY_COMMAND_SCHEMA,
-                    command: "down",
-                    running: false,
-                    pid: None,
-                    legacy_gateway_detected: true,
-                    migration_hint: legacy::MIGRATION_HINT,
-                })
-            } else {
-                legacy::MIGRATION_HINT.to_owned()
-            });
-        }
-    }
     Ok(render_down(stopped, output_json))
 }
 
@@ -661,16 +603,6 @@ fn stop_settled(probe: ControlProbe, pid: u32, identity: &str, process_running: 
 /// Every `effigy gateway` command result names this schema. These payloads
 /// carry no `schema_version`.
 const GATEWAY_COMMAND_SCHEMA: &str = "effigy.gateway.command.v1";
-
-#[derive(Serialize)]
-struct LegacyDownPayload {
-    schema: &'static str,
-    command: &'static str,
-    running: bool,
-    pid: Option<u32>,
-    legacy_gateway_detected: bool,
-    migration_hint: &'static str,
-}
 
 #[derive(Serialize)]
 struct DownPayload {
@@ -851,7 +783,6 @@ async fn status(
     output_json: bool,
 ) -> Result<String, GatewayClientError> {
     let client = connect_optional(&location.paths).await?;
-    let legacy_gateway_detected = client.is_none() && location.observe_legacy().is_some();
     let desired = load_desired_routes(&location.home)?;
     let (host, routes) = match client {
         Some(mut client) => {
@@ -890,7 +821,7 @@ async fn status(
         return Ok(json_text(&StatusPayload {
             schema: "effigy.gateway.status.v1",
             running: host.is_some(),
-            legacy_gateway_detected,
+            legacy_gateway_detected: false,
             identity: host.as_ref().map(|host| host.identity.as_str()),
             pid: host.as_ref().map(|host| host.pid),
             dns_addr: host.as_ref().map(|host| host.endpoints.dns),
@@ -906,7 +837,6 @@ async fn status(
     }
     let mut output = match host {
         Some(host) => render_host(&host),
-        None if legacy_gateway_detected => legacy::MIGRATION_HINT.to_owned(),
         None => "Gateway is stopped".to_owned(),
     };
     let _ = write!(

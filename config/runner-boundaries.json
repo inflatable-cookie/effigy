@@ -143,7 +143,6 @@
       "execute",
       "fs_relay",
       "gateway_client",
-      "gateway_command",
       "scratch",
       "task_engine",
       "workspace_command"

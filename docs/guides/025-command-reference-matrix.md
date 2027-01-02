@@ -441,9 +441,8 @@ Use the deeper guides for full surface detail. The main sharp edges here are:
   on `gateway status` exit 0; `identity=permission-denied` or `identity=unknown`
   stays unknown and the command stays non-zero. `headless.satisfied` in that
   refusal reports only the observation precondition, not readiness. Resolving a
-  denied identity still needs the bounded read-only check from an
-  interactive admin-capable terminal, or `gateway setup` to migrate a legacy
-  root-owned gateway
+  denied identity still needs the bounded read-only check from an interactive
+  admin-capable terminal
 - routes with `tls = true` redirect plain HTTP to HTTPS once the gateway TLS
   listener is available
 - `workspace` and interactive `container shell` do not support `--json`; finite
