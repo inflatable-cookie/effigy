@@ -1140,3 +1140,6 @@ mod task_visibility_tests {
         assert!(parse_command(["tasks", "--all", "status", "build"].map(str::to_owned)).is_err());
     }
 }
+
+#[cfg(test)]
+mod parser_tables;
