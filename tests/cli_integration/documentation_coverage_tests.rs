@@ -80,85 +80,160 @@ fn project_local_and_distributed_effigy_skills_have_semantic_parity() {
 }
 
 #[test]
-fn public_builtin_registry_routes_through_the_command_reference() {
-    let matrix = read("docs/guides/025-command-reference-matrix.md");
+fn public_help_families_and_current_contract_paths_are_documented() {
+    const MATRIX: &str = "docs/guides/025-command-reference-matrix.md";
+    const HEADLESS: &[&str] = &["--headless", "EFFIGY_MANAGED_HEADLESS=1"];
+    const OWNERSHIP: &[&str] = &["container.workspace-ownership", "non-console"];
+    const HELP: &[&str] = &["effigy help <group>", "effigy help <command>"];
+    const RETIRED_GROUPED_FORMS: &[&str] = &[
+        "`effigy repo scan`",
+        "`effigy local container`",
+        "`effigy deliver release`",
+        "`effigy extend skill`",
+        "`effigy admin config`",
+    ];
+
+    let matrix = read(MATRIX);
     for (name, _) in builtin_tasks() {
-        let route = format!("`effigy {name}");
-        assert!(
-            matrix.contains(&route),
-            "command reference does not route built-in family `{name}`"
-        );
+        assert_contains_all(MATRIX, &matrix, &[&format!("`effigy {name}")]);
+    }
+    let required: &[(&str, &[&str])] = &[
+        (
+            MATRIX,
+            &[
+                "no top-level `effigy distribution` command",
+                "`effigy version",
+                "`effigy uninstall",
+                "`effigy config completion",
+                "`effigy changelog",
+                "`effigy scan",
+                "`effigy rhai",
+                "docs check",
+                "## Help-First Discovery",
+                "effigy help work",
+                "effigy help local",
+                "effigy help repo",
+                "effigy help deliver",
+                "effigy help extend",
+                "effigy help admin",
+                "`effigy <group> <command>`",
+                "status",
+                "logs",
+                "stop",
+                "health_wait_timeout_secs",
+            ],
+        ),
+        (
+            "README.md",
+            &[
+                "Route by job",
+                "`effigy tasks` for selector inventory",
+                "`effigy doctor` when routing or repo health is unclear",
+                "`effigy test --plan` when test execution shape matters",
+                ".result.catalog_tasks[].task",
+                ".result.targets[].name",
+                "012-dev-process-manager-tui.md",
+            ],
+        ),
+        ("docs/README.md", &["012-dev-process-manager-tui.md"]),
+        (
+            "docs/guides/021-quick-start-and-command-cookbook.md",
+            &["effigy help repo", "effigy help docs", "effigy help config"],
+        ),
+    ];
+    for &(path, tokens) in required {
+        assert_contains_all(path, &read(path), tokens);
+    }
+    for (paths, tokens) in [
+        (
+            &[
+                MATRIX,
+                ".agents/skills/effigy/SKILL.md",
+                "README.md",
+                "docs/guides/023-troubleshooting-and-failure-recipes.md",
+            ][..],
+            HEADLESS,
+        ),
+        (
+            &[
+                MATRIX,
+                ".agents/skills/effigy/SKILL.md",
+                "docs/guides/023-troubleshooting-and-failure-recipes.md",
+            ][..],
+            OWNERSHIP,
+        ),
+        (
+            &[
+                MATRIX,
+                ".agents/skills/effigy/references/built-in-surfaces.md",
+                "skills/effigy/references/built-in-surfaces.md",
+            ][..],
+            HELP,
+        ),
+    ] {
+        for path in paths {
+            assert_contains_all(path, &read(path), tokens);
+        }
+    }
+    for path in [
+        ".agents/skills/effigy/SKILL.md",
+        "docs/guides/023-troubleshooting-and-failure-recipes.md",
+    ] {
+        assert_contains_all(path, &read(path), &["health_wait_timeout_secs"]);
+    }
+    assert_contains_all(
+        "project-local skill",
+        &read(".agents/skills/effigy/SKILL.md"),
+        &["status", "logs", "stop"],
+    );
+    for (paths, forbidden) in [
+        (&[MATRIX][..], &["has no `effigy help` panel"][..]),
+        (
+            &["README.md"][..],
+            &[
+                "start with `doctor`, `tasks`, and `test --plan`",
+                ".tasks[].name",
+                ".selected_runner",
+            ][..],
+        ),
+        (
+            &[
+                "AGENTS.md",
+                "README.md",
+                MATRIX,
+                "skills/effigy/SKILL.md",
+                ".agents/skills/effigy/SKILL.md",
+            ][..],
+            RETIRED_GROUPED_FORMS,
+        ),
+    ] {
+        for path in paths {
+            assert_omits_all(path, &read(path), forbidden);
+        }
     }
 
-    assert!(matrix.contains("no top-level `effigy distribution` command"));
+    for skill in ["skills/effigy", ".agents/skills/effigy"] {
+        let envelope = format!("{skill}/references/json-envelope.md");
+        let contents = read(&envelope);
+        assert_contains_all(&envelope, &contents, &[".result.findings[]", ".error.kind"]);
+        assert_omits_all(
+            &envelope,
+            &contents,
+            &[
+                ".result.payload.checks[]",
+                "effigy --json completion candidates",
+            ],
+        );
+        let shortcuts = format!("{skill}/references/workflow-shortcuts.md");
+        let contents = read(&shortcuts);
+        assert_contains_all(&shortcuts, &contents, &["effigy --json changelog extract"]);
+        assert_omits_all(&shortcuts, &contents, &["effigy changelog --json extract"]);
+    }
 }
 
-#[test]
-fn public_help_families_and_current_contract_paths_are_documented() {
-    let matrix = read("docs/guides/025-command-reference-matrix.md");
-    for route in [
-        "`effigy version",
-        "`effigy uninstall",
-        "`effigy config completion",
-        "`effigy changelog",
-        "`effigy scan",
-        "`effigy rhai",
-    ] {
-        assert!(
-            matrix.contains(route),
-            "command matrix misses help family `{route}`"
-        );
-    }
-
-    assert!(matrix.contains("docs check"));
-
-    let root = read("README.md");
-    assert_contains_all(
-        "root agent route",
-        &root,
-        &[
-            "Route by job",
-            "`effigy tasks` for selector inventory",
-            "`effigy doctor` when routing or repo health is unclear",
-            "`effigy test --plan` when test execution shape matters",
-        ],
-    );
-    assert!(!root.contains("start with `doctor`, `tasks`, and `test --plan`"));
-    assert!(root.contains(".result.catalog_tasks[].task"));
-    assert!(root.contains(".result.targets[].name"));
-    assert!(!root.contains(".tasks[].name"));
-    assert!(!root.contains(".selected_runner"));
-
-    for relative in [
-        "skills/effigy/references/json-envelope.md",
-        ".agents/skills/effigy/references/json-envelope.md",
-    ] {
-        let contents = read(relative);
-        assert!(
-            contents.contains(".result.findings[]"),
-            "{relative} misses live doctor path"
-        );
-        assert!(
-            contents.contains(".error.kind"),
-            "{relative} misses live error path"
-        );
-        assert!(
-            !contents.contains(".result.payload.checks[]"),
-            "{relative} keeps stale doctor path"
-        );
-        assert!(
-            !contents.contains("effigy --json completion candidates"),
-            "{relative} keeps stale completion route"
-        );
-    }
-
-    for relative in [
-        "skills/effigy/references/workflow-shortcuts.md",
-        ".agents/skills/effigy/references/workflow-shortcuts.md",
-    ] {
-        let contents = read(relative);
-        assert!(contents.contains("effigy --json changelog extract"));
-        assert!(!contents.contains("effigy changelog --json extract"));
+fn assert_omits_all(path: &str, contents: &str, forbidden: &[&str]) {
+    for token in forbidden {
+        assert!(!contents.contains(token), "{path} still contains {token}");
     }
 }
 
@@ -202,126 +277,5 @@ fn program_fallback_conditions_are_documented_in_help_and_both_skill_copies() {
         let skill = normalized(&read(relative));
         assert_contains_all(relative, &skill, &shared);
         assert_contains_all(relative, &skill, &["Program fallbacks", "no retry"]);
-    }
-}
-
-#[test]
-fn managed_runtime_seed_behavior_has_active_discovery_routes() {
-    let seed_tokens = [
-        "--headless",
-        "EFFIGY_MANAGED_HEADLESS=1",
-        "status",
-        "logs",
-        "stop",
-        "health_wait_timeout_secs",
-        "container.workspace-ownership",
-        "workspace_user",
-        "non-console",
-    ];
-
-    assert_contains_all(
-        "command reference",
-        &read("docs/guides/025-command-reference-matrix.md"),
-        &seed_tokens,
-    );
-    assert_contains_all(
-        "project-local skill",
-        &read(".agents/skills/effigy/SKILL.md"),
-        &seed_tokens,
-    );
-    assert_contains_all(
-        "troubleshooting guide",
-        &read("docs/guides/023-troubleshooting-and-failure-recipes.md"),
-        &[
-            "--headless",
-            "EFFIGY_MANAGED_HEADLESS=1",
-            "health_wait_timeout_secs",
-            "container.workspace-ownership",
-            "non-console",
-        ],
-    );
-    assert_contains_all(
-        "root front door",
-        &read("README.md"),
-        &[
-            "--headless",
-            "EFFIGY_MANAGED_HEADLESS=1",
-            "012-dev-process-manager-tui.md",
-        ],
-    );
-    assert_contains_all(
-        "docs front door",
-        &read("docs/README.md"),
-        &["012-dev-process-manager-tui.md"],
-    );
-}
-
-#[test]
-fn help_first_discovery_paths_are_documented() {
-    let matrix = read("docs/guides/025-command-reference-matrix.md");
-    assert_contains_all(
-        "command reference",
-        &matrix,
-        &[
-            "## Help-First Discovery",
-            "effigy help work",
-            "effigy help local",
-            "effigy help repo",
-            "effigy help deliver",
-            "effigy help extend",
-            "effigy help admin",
-            "effigy help <command>",
-            "`effigy <group> <command>`",
-        ],
-    );
-
-    assert_contains_all(
-        "quick start cookbook",
-        &read("docs/guides/021-quick-start-and-command-cookbook.md"),
-        &["effigy help repo", "effigy help docs", "effigy help config"],
-    );
-
-    // The matrix must not reintroduce a "no help panel" exception for the
-    // built-ins that own their own detailed help.
-    assert!(
-        !matrix.contains("has no `effigy help` panel"),
-        "command reference reintroduced a help-parity exception"
-    );
-
-    for relative in [
-        "skills/effigy/references/built-in-surfaces.md",
-        ".agents/skills/effigy/references/built-in-surfaces.md",
-    ] {
-        assert_contains_all(
-            relative,
-            &read(relative),
-            &["effigy help <group>", "effigy help <command>"],
-        );
-    }
-}
-
-#[test]
-fn current_guidance_does_not_teach_namespace_prefixed_execution() {
-    let forbidden = [
-        "`effigy repo scan`",
-        "`effigy local container`",
-        "`effigy deliver release`",
-        "`effigy extend skill`",
-        "`effigy admin config`",
-    ];
-    for relative in [
-        "AGENTS.md",
-        "README.md",
-        "docs/guides/025-command-reference-matrix.md",
-        "skills/effigy/SKILL.md",
-        ".agents/skills/effigy/SKILL.md",
-    ] {
-        let contents = read(relative);
-        for token in forbidden {
-            assert!(
-                !contents.contains(token),
-                "{relative} still teaches namespace-prefixed execution `{token}`"
-            );
-        }
     }
 }

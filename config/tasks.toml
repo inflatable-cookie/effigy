@@ -629,7 +629,7 @@
 ] }
 # Caller-family half of the matrix, also usable after capture checks settle.
 "test:audit:assurance-boundary:compatibility" = { durable = true, visibility = "internal", group = "Maintenance", run = [
-  { id = "help-and-version-remaining-cases", run = "sh scripts/oxide-selector.sh nextest run -p effigy --test cli_output_tests --filter-expr 'test(help_and_flags_tests::) & !test(cli_help_parity_is_stable_across_owned_checkout_identity_changes) & !test(cli_version_json_uses_one_identity_snapshot_during_checkout_change)' --no-capture --max-fail 1:immediate --retries 0 --no-tests fail", timeout_ms = 120000 },
+  { id = "help-and-version-remaining-cases", run = "sh scripts/oxide-selector.sh nextest run -p effigy --test cli_output_tests --filter-expr 'test(help_and_flags_tests::) & !test(cli_help_parity_is_stable_across_owned_checkout_identity_changes)' --no-capture --max-fail 1:immediate --retries 0 --no-tests fail", timeout_ms = 120000 },
   { id = "metadata-and-process-caller-tests", run = "sh scripts/oxide-selector.sh nextest run -p effigy-core -p effigy-process -p effigy --lib --filterset 'package(effigy-core) | package(effigy-process) | test(cli::output::) | test(cli::version_dispatch::) | test(capture_deadline_tests::)' --no-capture --max-fail 1:immediate --retries 0 --no-tests fail", timeout_ms = 600000 },
 ] }
 "check:audit:assurance-membership" = { visibility = "internal", group = "Maintenance", run = [

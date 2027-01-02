@@ -44,122 +44,75 @@ fn stdout_of(output: Output) -> String {
 }
 
 #[test]
-fn cli_tasks_text_lists_the_description_under_its_task() {
-    let root = write_description_workspace("task-description-text");
-    let stdout = stdout_of(run_effigy(&root, &["tasks"]));
+fn cli_tasks_show_descriptions_in_text_and_json() {
+    let root = write_description_workspace("task-description");
+    let text = stdout_of(run_effigy(&root, &["tasks"]));
+    let lines = [
+        "- demo:hello : effigy.toml",
+        "      printf 'ran:%s' {args}",
+        &format!("      {DESCRIPTION}"),
+        "- plain : effigy.toml",
+    ];
+    let offsets = lines.map(|line| {
+        text.find(line)
+            .unwrap_or_else(|| panic!("missing {line}: {text}"))
+    });
+    assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
 
-    let row = "- demo:hello : effigy.toml";
-    let signature = "      printf 'ran:%s' {args}";
-    let description = format!("      {DESCRIPTION}");
-    let row_at = stdout.find(row).expect("task row");
-    let signature_at = stdout.find(signature).expect("run signature");
-    let description_at = stdout.find(&description).expect("description line");
-    assert!(row_at < signature_at, "got: {stdout}");
-    assert!(
-        signature_at < description_at,
-        "the description follows the run preview: {stdout}"
-    );
-    assert!(
-        description_at < stdout.find("- plain : effigy.toml").expect("next task"),
-        "the description stays inside its own entry: {stdout}"
-    );
-}
-
-#[test]
-fn cli_tasks_json_carries_description_and_nulls_it_when_undeclared() {
-    let root = write_description_workspace("task-description-json");
-    let stdout = stdout_of(run_effigy(&root, &["--json", "tasks"]));
-    let parsed: Value = serde_json::from_str(&stdout).expect("json output");
+    let json = stdout_of(run_effigy(&root, &["--json", "tasks"]));
+    let parsed: Value = serde_json::from_str(&json).expect("json output");
     assert_eq!(parsed["result"]["schema"], "effigy.tasks.v1");
-
     let rows = parsed["result"]["catalog_tasks"]
         .as_array()
         .expect("catalog rows");
-    let described = rows
-        .iter()
-        .find(|row| row["task"] == "demo:hello")
-        .expect("demo row");
-    assert_eq!(described["description"], DESCRIPTION);
-    assert_eq!(described["group"], "Demos");
-
-    let plain = rows
-        .iter()
-        .find(|row| row["task"] == "plain")
-        .expect("plain row");
-    assert!(
-        plain
-            .as_object()
-            .expect("row object")
-            .contains_key("description"),
-        "every row carries the field: {plain}"
-    );
-    assert!(plain["description"].is_null());
+    let declared = rows.iter().find(|row| row["task"] == "demo:hello").unwrap();
+    assert_eq!(declared["description"], DESCRIPTION);
+    assert_eq!(declared["group"], "Demos");
+    let plain = rows.iter().find(|row| row["task"] == "plain").unwrap();
+    assert_eq!(plain.get("description"), Some(&Value::Null), "{plain}");
 }
 
-/// `effigy <task> --help` prints the declaration — described and undeclared
-/// shapes — and never executes the task. The folded
-/// `cli_task_help_omits_the_description_line_when_undeclared` entry carried
-/// the second invocation's omission claim (effigy#602 mc3 showed that claim
-/// has no other detector).
 #[test]
 fn cli_task_help_prints_the_declaration_without_running_the_task() {
     let root = write_description_workspace("task-description-help");
-    let stdout = stdout_of(run_effigy(&root, &["demo:hello", "--help"]));
+    let description = format!("Description: {DESCRIPTION}");
+    for (task, marker, described) in [
+        ("demo:hello", "ran-marker.txt", true),
+        ("plain", "plain-marker.txt", false),
+    ] {
+        let text = stdout_of(run_effigy(&root, &[task, "--help"]));
+        assert!(text.contains(&format!("Task: {task}")), "{text}");
+        if described {
+            for expected in [
+                "Group: Demos",
+                &description,
+                "Run: printf 'ran:%s' {args}; touch ran-marker.txt",
+                "Manifest: ",
+            ] {
+                assert!(text.contains(expected), "{text}");
+            }
+        } else {
+            assert!(!text.contains("Description:"), "{text}");
+        }
+        assert!(!root.join(marker).exists(), "{task} must not run");
+    }
 
-    assert!(stdout.contains("Task: demo:hello"), "got: {stdout}");
-    assert!(stdout.contains("Group: Demos"), "got: {stdout}");
-    assert!(
-        stdout.contains(&format!("Description: {DESCRIPTION}")),
-        "got: {stdout}"
-    );
-    assert!(
-        stdout.contains("Run: printf 'ran:%s' {args}; touch ran-marker.txt"),
-        "got: {stdout}"
-    );
-    assert!(stdout.contains("Manifest: "), "got: {stdout}");
-    assert!(
-        !root.join("ran-marker.txt").exists(),
-        "task help must not execute the task"
-    );
-
-    let plain_stdout = stdout_of(run_effigy(&root, &["plain", "--help"]));
-    assert!(plain_stdout.contains("Task: plain"), "got: {plain_stdout}");
-    assert!(
-        !plain_stdout.contains("Description:"),
-        "an undeclared description must omit the line: {plain_stdout}"
-    );
-    assert!(
-        !root.join("plain-marker.txt").exists(),
-        "task help must not execute the task"
-    );
-}
-
-#[test]
-fn cli_task_help_json_uses_the_builtin_help_payload() {
-    let root = write_description_workspace("task-description-help-json");
-    let stdout = stdout_of(run_effigy(&root, &["--json", "demo:hello", "--help"]));
-    let parsed: Value = serde_json::from_str(&stdout).expect("json output");
-
+    let json = stdout_of(run_effigy(&root, &["--json", "demo:hello", "--help"]));
+    let parsed: Value = serde_json::from_str(&json).expect("json output");
     assert_eq!(parsed["schema"], "effigy.command.v1");
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["result"]["schema"], "effigy.help.v1");
     assert_eq!(parsed["result"]["schema_version"], 1);
     assert_eq!(parsed["result"]["topic"], "demo:hello");
-    let text = parsed["result"]["text"].as_str().expect("help text");
-    assert!(text.contains(&format!("Description: {DESCRIPTION}")));
+    assert!(
+        parsed["result"]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&description),
+        "{parsed}"
+    );
     assert!(
         !root.join("ran-marker.txt").exists(),
-        "task help must not execute the task"
+        "JSON help must not run the task"
     );
 }
-
-// `cli_task_help_omits_the_description_line_when_undeclared` folded into
-// `cli_task_help_prints_the_declaration_without_running_the_task` with
-// effigy#602: same fixture builder, same help route, its omission and
-// no-execution assertions live in the folded test's second invocation.
-// `cli_task_arguments_after_double_dash_still_reach_the_task` was removed with
-// effigy#556: its single claim (post-`--` args reach the task) is carried by
-// `wave4_papercuts_tests::cli_task_args_after_delimiter_are_forwarded_instead_of_dropped`
-// (forwarding plus delimiter suppression) and
-// `wave1_papercuts_tests::cli_task_passthrough_after_delimiter_does_not_switch_repo`
-// (flag-like args stay with the task and never switch the repo).
