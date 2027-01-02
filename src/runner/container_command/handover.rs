@@ -36,7 +36,6 @@ use super::gateway_registration::{
 };
 use crate::runner::environment;
 use crate::runner::error::RunnerError;
-use effigy_containers::environment::Operation;
 
 const ENVIRONMENT_INSPECTION_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -392,11 +391,13 @@ pub(super) fn stop_peer_data_services(
         .map_err(RunnerError::from)?;
         // The narrow stop is still the peer's transition: it refuses while
         // any run holds the peer (R4).
-        environment::stop_peer(
+        environment::stop(
             repo_root,
             policy,
-            &handover.environment,
-            &handover.project_name,
+            environment::Stop::Peer {
+                name: &handover.environment,
+                project: &handover.project_name,
+            },
             |_| {
                 effigy_runtime::signals::run_compose_plan_capture(&stop_plan)
                     .map(|_| ())
@@ -497,7 +498,7 @@ where
             false,
             false,
             deregister_gateway_routes,
-            environment::down_hook(Operation::Handover, None),
+            environment::shutdown_hook(environment::Stop::Handover, false),
         )
         .map(|_| ())
     };

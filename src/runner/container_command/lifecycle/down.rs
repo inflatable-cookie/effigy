@@ -10,7 +10,6 @@ use crate::runner::container_command::support::{
 };
 use crate::runner::container_command::{closeout, deregister_runtime_gateway_routes, RunnerError};
 use crate::runner::environment;
-use effigy_containers::environment::Operation;
 use effigy_containers::exec::shutdown_container_with_options;
 use effigy_containers::{
     load_container_policy, named_volume_belongs_to, retire_report, EffectiveContainerPolicy,
@@ -235,7 +234,7 @@ pub(in crate::runner) fn run_container_down_command(
             no_vm_cache_drop,
             output_json,
             deregister_runtime_gateway_routes,
-            environment::down_hook(Operation::Down, None),
+            environment::shutdown_hook(environment::Stop::DOWN, output_json),
         )
         .map_err(Into::into);
     }
@@ -255,7 +254,12 @@ pub(in crate::runner) fn run_container_down_command(
                 no_vm_cache_drop,
                 output_json,
                 deregister_runtime_gateway_routes,
-                environment::down_hook_with_fence(Operation::Down, None, expect_lease, output_json),
+                environment::shutdown_hook(
+                    environment::Stop::Down {
+                        expected_lease: expect_lease.as_ref(),
+                    },
+                    output_json,
+                ),
             )?;
             Ok(annotate_host_process_status(
                 &cwd,
@@ -274,7 +278,7 @@ pub(super) fn lifecycle_cleanup_failed_container_up(
     policy: &EffectiveContainerPolicy,
     no_vm_cache_drop: bool,
 ) -> Result<(), RunnerError> {
-    environment::stop(repo_root, policy, Operation::Down, |_| {
+    environment::stop(repo_root, policy, environment::Stop::DOWN, |_| {
         environment::stop_container_integrations(repo_root, policy);
         closeout::cleanup_failed_container_up(
             repo_root,
@@ -286,6 +290,8 @@ pub(super) fn lifecycle_cleanup_failed_container_up(
             |policy| deregister_gateway_routes_for_container(policy).map(|_| ()),
         )
     })
+    .map_err(RunnerError::from)
+    .and_then(environment::require_lease_return)
 }
 
 /// `container down`: one stop transition. It refuses while any run other
@@ -304,7 +310,12 @@ pub(super) fn run_container_down_adapter(
         no_vm_cache_drop,
         output_json,
         deregister_runtime_gateway_routes,
-        environment::down_hook_with_fence(Operation::Down, None, expect_lease, output_json),
+        environment::shutdown_hook(
+            environment::Stop::Down {
+                expected_lease: expect_lease.as_ref(),
+            },
+            output_json,
+        ),
     )
     .map_err(RunnerError::from)?;
     Ok(annotate_host_process_status(
@@ -332,7 +343,7 @@ pub(in crate::runner) fn release_managed_environment(
         no_vm_cache_drop,
         output_json,
         deregister_runtime_gateway_routes,
-        environment::down_hook(Operation::Down, Some(run)),
+        environment::shutdown_hook(environment::Stop::Settling(run), output_json),
     )
     .map_err(RunnerError::from)
 }
