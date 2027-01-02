@@ -604,23 +604,6 @@ fn store_path_safety_symlink_non_regular_and_oversize() {
 }
 
 #[test]
-fn store_corrupt_derived_cache_reads_as_a_miss() {
-    let home = home();
-    let dir = user_dir(home.path());
-    let observe = observe();
-    std::fs::write(dir.path().join("cache"), [0xff, 0xfe]).unwrap();
-    assert!(read_cache::<Text>(&observe, &dir, &FileName::new("cache").unwrap()).is_none());
-    std::fs::write(dir.path().join("big"), vec![b'a'; 100]).unwrap();
-    assert!(read_cache::<Text>(&observe, &dir, &FileName::new("big").unwrap()).is_none());
-    assert!(read_cache::<Text>(&observe, &dir, &FileName::new("none").unwrap()).is_none());
-    std::fs::write(dir.path().join("good"), b"hit").unwrap();
-    assert_eq!(
-        read_cache::<Text>(&observe, &dir, &FileName::new("good").unwrap()).map(|t| t.0),
-        Some("hit".into())
-    );
-}
-
-#[test]
 fn store_pointer_commit_selects_one_complete_generation() {
     let home = home();
     let cx = effects(EffectClass::Mutate);
@@ -672,48 +655,6 @@ fn store_pointer_commit_selects_one_complete_generation() {
         read_generation(&observe(), &dir, &pointer, 1024),
         Observed::Unknown(UnknownReason::Inconsistent(_))
     ));
-}
-
-#[test]
-fn store_setup_owner_transfer_refuses_symlinks_links_and_guest_authority() {
-    let home = home();
-    let cx = effects(EffectClass::Mutate);
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let dir = DirFd::open_setup(&cx, home.path(), uid).unwrap();
-    std::fs::write(home.path().join("registry"), b"preserved bytes").unwrap();
-    dir.adopt_setup_entry(&cx, &FileName::new("registry").unwrap(), false, 64)
-        .unwrap();
-    assert_eq!(
-        std::fs::read(home.path().join("registry")).unwrap(),
-        b"preserved bytes"
-    );
-    std::os::unix::fs::symlink(home.path().join("registry"), home.path().join("link")).unwrap();
-    assert!(dir
-        .adopt_setup_entry(&cx, &FileName::new("link").unwrap(), false, 64)
-        .is_err());
-    std::fs::hard_link(home.path().join("registry"), home.path().join("hard")).unwrap();
-    assert!(dir
-        .adopt_setup_entry(&cx, &FileName::new("hard").unwrap(), false, 64)
-        .is_err());
-    std::fs::create_dir(home.path().join("child")).unwrap();
-    std::os::unix::fs::symlink(home.path().join("child"), home.path().join("linked-child"))
-        .unwrap();
-    assert!(dir
-        .setup_child(&FileName::new("linked-child").unwrap())
-        .is_err());
-    let guest = OperationContext::new(
-        Deadline::At(std::time::Instant::now() + Duration::from_secs(1)),
-        CancelToken::default(),
-        cx.operation().limits().clone(),
-        EffectClass::Mutate,
-        Placement::Guest,
-    )
-    .effects()
-    .unwrap();
-    assert!(dir
-        .adopt_setup_entry(&guest, &FileName::new("registry").unwrap(), false, 64)
-        .is_err());
 }
 
 // --- Concurrent runs and a busy store (§5.5, §5.6, §7.4) ---
@@ -1887,7 +1828,7 @@ fn store_checked_output_and_cache_retirement_refuse_aliases_before_effects() {
         Err(StoreError::Refused(_))
     ));
     assert!(matches!(
-        remove_record(&cx, &wrong, &dir, &name),
+        remove_record_as(&cx, &wrong, &dir, &name, CreateMode::Exact(0o600)),
         Err(StoreError::Refused(_))
     ));
     assert!(!dir.path().join(name.as_str()).exists());
@@ -1898,14 +1839,14 @@ fn store_checked_output_and_cache_retirement_refuse_aliases_before_effects() {
     assert_eq!(file.metadata().unwrap().len(), 0);
     assert_eq!(mode(&dir.path().join(name.as_str())), 0o600);
     drop(file);
-    remove_record(&cx, &guard, &dir, &name).unwrap();
-    remove_record(&cx, &guard, &dir, &name).unwrap();
+    remove_record_as(&cx, &guard, &dir, &name, CreateMode::Exact(0o600)).unwrap();
+    remove_record_as(&cx, &guard, &dir, &name, CreateMode::Exact(0o600)).unwrap();
     let victim = home.path().join("victim");
     std::fs::write(&victim, b"must survive").unwrap();
     let alias = dir.path().join(name.as_str());
     std::os::unix::fs::symlink(&victim, &alias).unwrap();
     assert!(open_output(&cx, &guard, &dir, &name).is_err());
-    assert!(remove_record(&cx, &guard, &dir, &name).is_err());
+    assert!(remove_record_as(&cx, &guard, &dir, &name, CreateMode::Exact(0o600)).is_err());
     assert_eq!(std::fs::read(&victim).unwrap(), b"must survive");
     std::fs::remove_file(&alias).unwrap();
     std::fs::hard_link(&victim, &alias).unwrap();

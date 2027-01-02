@@ -56,16 +56,6 @@ pub const WAL_LIMIT_BYTES: u64 = 16 << 20;
 /// (effigy#977): a quarter of [`WAL_LIMIT_BYTES`]. An attempt is not a reset; it
 /// completes only when no reader pins an older snapshot.
 pub const WAL_AUTOCHECKPOINT_PAGES: u32 = (WAL_LIMIT_BYTES / PAGE_SIZE / 4) as u32;
-/// One page of SQLite's wal-index, which is what a `kernel.db-shm` file holds
-/// (`WALINDEX_PGSZ` in `wal.c`; the build asserts it at 32768 bytes, so the
-/// shared-memory file grows in blocks of this size).
-pub const WAL_INDEX_PAGE_BYTES: u64 = 32768;
-/// Frames the first wal-index page indexes: `HASHTABLE_NPAGE` minus the words
-/// the [`WAL_INDEX_PAGE_BYTES`] header occupies (`HASHTABLE_NPAGE_ONE`, and
-/// `WALINDEX_HDR_SIZE` is 136 at `wal.c`'s own assertion).
-pub const WAL_INDEX_FIRST_PAGE_FRAMES: u64 = 4096 - (136 / 4);
-/// Frames each later wal-index page indexes (`HASHTABLE_NPAGE`).
-pub const WAL_INDEX_PAGE_FRAMES: u64 = 4096;
 /// Wait one store close allows for its own truncating checkpoint. A log a
 /// concurrent reader still needs is left at its bounded size rather than stall
 /// the run that is closing (§5.5).
@@ -879,9 +869,7 @@ impl Store {
         if tables == 0 {
             // Incremental auto-vacuum must be chosen before the first table.
             // A fresh store gets the additive tables and indexes too: the
-            // constants describe one complete schema, and the very first write
-            // may already be a newer primitive (a workspace activation
-            // reservation, for instance).
+            // constants describe one complete schema.
             self.conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL")?;
             return self.transaction_within(cx, wait, |txn| {
                 txn.conn.execute_batch(SCHEMA_V1)?;
@@ -933,24 +921,6 @@ impl Store {
                 txn.conn.execute_batch(
                     "ALTER TABLE foreground_terminals DROP COLUMN workload_groups",
                 )?;
-            }
-            if !has_activation_session_owner(txn.conn)? {
-                txn.conn.execute_batch("ALTER TABLE workspace_activation_reservations ADD COLUMN session_owner TEXT;
-                    UPDATE workspace_activation_reservations SET session_owner=(SELECT owner FROM runs WHERE run_id=session_run)
-                    WHERE session_run IS NOT NULL")?;
-            }
-            if !has_activation_inputs(txn.conn)? {
-                txn.conn.execute_batch(
-                    "ALTER TABLE workspace_activation_reservations ADD COLUMN inputs TEXT",
-                )?;
-            }
-            if !has_session_owner(txn.conn)? {
-                txn.conn.execute_batch(
-                    "ALTER TABLE workspace_admissions ADD COLUMN session_owner TEXT",
-                )?;
-            }
-            if !has_admission_resolution(txn.conn)? {
-                txn.conn.execute_batch("ALTER TABLE workspace_admissions ADD COLUMN resolution_digest BLOB")?;
             }
             for (name, sql) in ADDITIVE_INDEXES {
                 if !has_index(txn.conn, name)? {
@@ -1157,15 +1127,6 @@ impl Txn<'_> {
         )?;
         Ok(())
     }
-    /// Called after a Mutate observed `Verified` absence of the checkout's
-    /// path and token (§7.4). Returns false when no row exists.
-    pub fn checkout_tombstone(&mut self, checkout: &CheckoutId) -> Result<bool, StoreError> {
-        Ok(self.conn.execute(
-            "UPDATE checkouts SET state='tombstoned', tombstoned_at=coalesce(tombstoned_at, ?2) \
-             WHERE token=?1",
-            params![token(checkout), self.now],
-        )? == 1)
-    }
     pub(crate) fn conn(&self) -> &Connection {
         self.conn
     }
@@ -1294,28 +1255,6 @@ impl StoreReader {
         match result {
             Ok(rows) => Observed::Verified(rows, evidence("kernel object references")),
             Err(error) => Observed::Unknown(read_unknown(&error.into())),
-        }
-    }
-    /// The latest operation for one canonical owner. A missing row is not
-    /// proof of process absence; callers also observe its gate and custody.
-    pub fn latest_run(&self, owner: &ResourceId) -> Observed<(RunId, Generation)> {
-        let row: Observed<(String, i64)> = self.row(
-            "runs",
-            "SELECT run_id,generation FROM runs WHERE owner=?1 ORDER BY generation DESC LIMIT 1",
-            [owner.name().to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        );
-        match row {
-            Observed::Verified((id, generation), evidence) => match id.parse() {
-                Ok(id) if generation > 0 => {
-                    Observed::Verified((id, Generation::new(generation as u64)), evidence)
-                }
-                _ => Observed::Unknown(UnknownReason::StoreUnreadable(
-                    "invalid run identity".into(),
-                )),
-            },
-            Observed::Absent(proof) => Observed::Absent(proof),
-            Observed::Unknown(reason) => Observed::Unknown(reason),
         }
     }
     pub fn run_phase(&self, run: &RunId) -> Observed<RunPhaseFact> {
@@ -1513,18 +1452,6 @@ fn schema_gaps(conn: &Connection) -> Result<Vec<String>, StoreError> {
     }
     if has_terminal_workload_groups(conn)? {
         gaps.push("the retired `foreground_terminals.workload_groups` column".to_owned());
-    }
-    if !has_activation_session_owner(conn)? {
-        gaps.push("`workspace_activation_reservations.session_owner`".to_owned());
-    }
-    if !has_activation_inputs(conn)? {
-        gaps.push("`workspace_activation_reservations.inputs`".to_owned());
-    }
-    if !has_session_owner(conn)? {
-        gaps.push("`workspace_admissions.session_owner`".to_owned());
-    }
-    if !has_admission_resolution(conn)? {
-        gaps.push("`workspace_admissions.resolution_digest`".to_owned());
     }
     Ok(gaps)
 }
@@ -1764,15 +1691,6 @@ fn read_unknown(error: &StoreError) -> UnknownReason {
         other => UnknownReason::StoreUnreadable(other.to_string()),
     }
 }
-fn has_session_owner(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspace_admissions') WHERE name='session_owner')",
-        [], |r| r.get(0),
-    )
-}
-fn has_admission_resolution(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspace_admissions') WHERE name='resolution_digest')", [], |r| r.get(0))
-}
 fn has_backend(conn: &Connection) -> rusqlite::Result<bool> {
     has_column(conn, "backend")
 }
@@ -1783,21 +1701,7 @@ fn has_column(conn: &Connection, column: &str) -> rusqlite::Result<bool> {
         |r| r.get(0),
     )
 }
-fn has_activation_session_owner(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspace_activation_reservations') WHERE name='session_owner')",
-        [], |row| row.get(0))
-}
-/// The frozen publish inputs an activation decision recorded, added like every
-/// other schema-1 change: an old reader selects explicit columns and simply
-/// does not see it.
-fn has_activation_inputs(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspace_activation_reservations') WHERE name='inputs')",
-        [],
-        |row| row.get(0),
-    )
-}
-pub(crate) fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
         [name],
@@ -1864,10 +1768,9 @@ fn resource_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceRecord> {
 /// tables it knows, so a new table is invisible to it and needs no version
 /// bump. A new table is still created here, in the same bounded transaction
 /// that adds the additive indexes.
-const ADDITIVE_TABLES: [(&str, &str); 9] = [
-    (
-        "foreground_terminals",
-        "CREATE TABLE IF NOT EXISTS foreground_terminals (
+const ADDITIVE_TABLES: [(&str, &str); 1] = [(
+    "foreground_terminals",
+    "CREATE TABLE IF NOT EXISTS foreground_terminals (
   run_id TEXT PRIMARY KEY,
   checkout TEXT NOT NULL,
   boot TEXT NOT NULL,
@@ -1880,129 +1783,12 @@ const ADDITIVE_TABLES: [(&str, &str); 9] = [
 ) STRICT;
 CREATE INDEX IF NOT EXISTS foreground_terminals_closed
   ON foreground_terminals(closed_at)",
-    ),
-    // Retired channel: one keyed workspace request per session generation, holding
-    // the canonical digest, the one run it reserved and that run's recorded
-    // outcome. It has no foreign key on purpose: a pruned run must not take
-    // the recorded answer with it, because replaying the key must never admit
-    // a second run.
-    (
-        "workspace_admissions",
-        "CREATE TABLE IF NOT EXISTS workspace_admissions (
-  session_id TEXT NOT NULL,
-  session_generation INTEGER NOT NULL,
-  session_owner TEXT,
-  request_id TEXT NOT NULL,
-  digest BLOB NOT NULL,
-  resolution_digest BLOB,
-  run_id TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('reserved','admitted','closed')),
-  outcome TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (session_id, session_generation, request_id)
-) STRICT;
-CREATE UNIQUE INDEX IF NOT EXISTS workspace_admissions_run_identity
-  ON workspace_admissions(run_id)",
-    ),
-    // A client's lifetime on a run, separate from environment resource holds
-    // (`attachments`) and from remote workload custody. Rows end with the run.
-    (
-        "run_attachments",
-        "CREATE TABLE IF NOT EXISTS run_attachments (
-  attachment_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  session_generation INTEGER NOT NULL,
-  lifetime TEXT NOT NULL CHECK (lifetime IN ('owner','secondary')),
-  state TEXT NOT NULL CHECK (state IN ('attached','released')),
-  release TEXT CHECK (release IN ('eof','detach')),
-  created_at INTEGER NOT NULL,
-  released_at INTEGER
-) STRICT;
-CREATE INDEX IF NOT EXISTS run_attachments_run
-  ON run_attachments(run_id, state)",
-    ),
-    // Retired workspace tables remain in the schema for existing stores.
-    (
-        "workspace_sessions",
-        "CREATE TABLE IF NOT EXISTS workspace_sessions (
-  environment TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL,
-  session_generation INTEGER NOT NULL,
-  environment_generation INTEGER NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
-) STRICT;",
-    ),
-    (
-        "workspace_activation_reservations",
-        "CREATE TABLE IF NOT EXISTS workspace_activation_reservations (
-  environment TEXT NOT NULL,
-  environment_generation INTEGER NOT NULL,
-  reservation_id TEXT NOT NULL UNIQUE,
-  state TEXT NOT NULL,
-  environment_run TEXT,
-  session_owner TEXT,
-  session_run TEXT,
-  session_generation INTEGER,
-  inputs TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (environment, environment_generation)
-) STRICT;
-CREATE INDEX IF NOT EXISTS workspace_activation_reservations_session
-  ON workspace_activation_reservations(session_run)",
-    ),
-    (
-        "workspace_activation_attempts",
-        "CREATE TABLE IF NOT EXISTS workspace_activation_attempts (
-  reservation_id TEXT PRIMARY KEY,
-  attempt_id TEXT NOT NULL
-) STRICT;",
-    ),
-    (
-        "workspace_session_runs",
-        "CREATE TABLE IF NOT EXISTS workspace_session_runs (
-  run_id TEXT PRIMARY KEY,
-  owner TEXT NOT NULL,
-  generation INTEGER NOT NULL,
-  reservation_id TEXT,
-  base_generation INTEGER NOT NULL,
-  gate_key TEXT
-) STRICT;
-CREATE INDEX IF NOT EXISTS workspace_session_runs_owner ON workspace_session_runs(owner)",
-    ),
-    (
-        "workspace_session_custody",
-        "CREATE TABLE IF NOT EXISTS workspace_session_custody (
-  run_id TEXT PRIMARY KEY,
-  supervisor TEXT NOT NULL,
-  created_at INTEGER NOT NULL
-) STRICT;",
-    ),
-    (
-        "workspace_selection_obligations",
-        "CREATE TABLE IF NOT EXISTS workspace_selection_obligations (
-  environment TEXT NOT NULL,
-  environment_generation INTEGER NOT NULL,
-  reservation_id TEXT NOT NULL,
-  run_id TEXT NOT NULL,
-  session_run TEXT NOT NULL,
-  state TEXT NOT NULL,
-  receipt TEXT NOT NULL,
-  reason TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (environment, environment_generation)
-) STRICT;",
-    ),
-];
+)];
 
 /// Indexes §7.4 retention needs, as additive schema-1 changes. Retention's
 /// candidates and deletes are index-driven, so a sweep costs the same on a
 /// small store and a hundred-thousand-run store.
-const ADDITIVE_INDEXES: [(&str, &str); 11] = [
+const ADDITIVE_INDEXES: [(&str, &str); 10] = [
     (
         "runs_settled",
         "CREATE INDEX IF NOT EXISTS runs_settled ON runs(created_at)",
@@ -2030,17 +1816,6 @@ const ADDITIVE_INDEXES: [(&str, &str); 11] = [
     (
         "attachments_run",
         "CREATE INDEX IF NOT EXISTS attachments_run ON attachments(run_id)",
-    ),
-    // Retired channel: one run identity belongs to at most one keyed request, so a
-    // run can never be attributed to another session's key. The admission
-    // transaction refuses a collision by name; this index holds the same line
-    // for any writer that reaches the table another way. The earlier draft
-    // carried a non-unique index under the old name.
-    (
-        "workspace_admissions_run_identity",
-        "DROP INDEX IF EXISTS workspace_admissions_run; \
-         CREATE UNIQUE INDEX IF NOT EXISTS workspace_admissions_run_identity \
-         ON workspace_admissions(run_id)",
     ),
     (
         "object_refs_resource",
@@ -2184,31 +1959,6 @@ CREATE TABLE foreground_terminals (
   closed_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX foreground_terminals_closed ON foreground_terminals(closed_at);
-CREATE TABLE workspace_admissions (
-  session_id TEXT NOT NULL,
-  session_generation INTEGER NOT NULL,
-  session_owner TEXT,
-  request_id TEXT NOT NULL,
-  digest BLOB NOT NULL,
-  resolution_digest BLOB,
-  run_id TEXT NOT NULL,
-  state TEXT NOT NULL CHECK (state IN ('reserved','admitted','closed')),
-  outcome TEXT,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY (session_id, session_generation, request_id)
-) STRICT;
-CREATE TABLE run_attachments (
-  attachment_id TEXT PRIMARY KEY,
-  run_id TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  session_generation INTEGER NOT NULL,
-  lifetime TEXT NOT NULL CHECK (lifetime IN ('owner','secondary')),
-  state TEXT NOT NULL CHECK (state IN ('attached','released')),
-  release TEXT CHECK (release IN ('eof','detach')),
-  created_at INTEGER NOT NULL,
-  released_at INTEGER
-) STRICT;
 CREATE TABLE logs (
   run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
   stream TEXT NOT NULL,
@@ -2224,8 +1974,6 @@ CREATE INDEX claims_run ON claims(run_id);
 CREATE INDEX runs_parent ON runs(parent_run);
 CREATE INDEX requests_run ON requests(run_id);
 CREATE INDEX attachments_run ON attachments(run_id);
-CREATE UNIQUE INDEX workspace_admissions_run_identity ON workspace_admissions(run_id);
-CREATE INDEX run_attachments_run ON run_attachments(run_id, state);
 CREATE INDEX object_refs_resource ON object_refs(resource);
 CREATE INDEX checkouts_live_seen ON checkouts(state, last_seen);
 CREATE INDEX checkouts_tombstoned ON checkouts(state, unreferenced_since);

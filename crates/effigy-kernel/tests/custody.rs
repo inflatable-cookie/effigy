@@ -2142,8 +2142,14 @@ fn foreground_custody_keeps_one_terminal_row_without_durable_history() {
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     for _ in 0..2 {
         let mut run = foreground_begin(&cx, &root);
-        let mut child =
-            Custody::spawn_foreground(&mut run, spec(home.path(), "printf hello"), &cx).unwrap();
+        let mut child = Custody::spawn_foreground_with_handoff(
+            &mut run,
+            spec(home.path(), "printf hello"),
+            &cx,
+            true,
+            None,
+        )
+        .unwrap();
         let exit = child.wait(cx.operation()).verified().copied().unwrap();
         assert_eq!(exit.code, 0);
         child.complete_foreground(&mut run, exit).unwrap();
@@ -2212,8 +2218,14 @@ fn foreground_begins_beside_a_journal_written_throughout() {
     let started = Instant::now();
     let mut run = foreground_begin(&cx, &root);
     let read = started.elapsed();
-    let mut child =
-        Custody::spawn_foreground(&mut run, spec(home.path(), "printf hello"), &cx).unwrap();
+    let mut child = Custody::spawn_foreground_with_handoff(
+        &mut run,
+        spec(home.path(), "printf hello"),
+        &cx,
+        true,
+        None,
+    )
+    .unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
     assert_eq!(exit.code, 0);
     child.complete_foreground(&mut run, exit).unwrap();
@@ -2241,8 +2253,14 @@ fn foreground_warns_and_runs_with_a_damaged_journal() {
     let journal = root.path().join(effigy_kernel::store::DB_NAME);
     std::fs::write(&journal, b"not a store").unwrap();
     let mut run = foreground_begin(&cx, &root);
-    let mut child =
-        Custody::spawn_foreground(&mut run, spec(home.path(), "printf hello"), &cx).unwrap();
+    let mut child = Custody::spawn_foreground_with_handoff(
+        &mut run,
+        spec(home.path(), "printf hello"),
+        &cx,
+        true,
+        None,
+    )
+    .unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
     assert_eq!(exit.code, 0);
     child.complete_foreground(&mut run, exit).unwrap();
@@ -2261,10 +2279,12 @@ fn foreground_leader_exit_keeps_descendant_custody_and_cleans_on_drop() {
     let cx = context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     let mut run = foreground_begin(&cx, &root);
-    let mut child = Custody::spawn_foreground(
+    let mut child = Custody::spawn_foreground_with_handoff(
         &mut run,
         spec(home.path(), "/bin/sleep 30 >/dev/null 2>&1 & exit 0"),
         &cx,
+        true,
+        None,
     )
     .unwrap();
     let receipt = child.identity();
@@ -2297,8 +2317,14 @@ fn foreground_guard_death_refuses_new_go_but_owner_closes_existing_custody() {
     let cx = context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     let mut run = foreground_begin(&cx, &root);
-    let child =
-        Custody::spawn_foreground(&mut run, spec(home.path(), "exec /bin/sleep 30"), &cx).unwrap();
+    let child = Custody::spawn_foreground_with_handoff(
+        &mut run,
+        spec(home.path(), "exec /bin/sleep 30"),
+        &cx,
+        true,
+        None,
+    )
+    .unwrap();
     let guard = run.guard_identity().unwrap().clone();
     // SAFETY: this is the exact guard started and retained by this fixture's
     // run. The owner has not reaped it, so its PID cannot have been reused.
@@ -2313,10 +2339,12 @@ fn foreground_guard_death_refuses_new_go_but_owner_closes_existing_custody() {
             )
         )
     });
-    assert!(Custody::spawn_foreground(
+    assert!(Custody::spawn_foreground_with_handoff(
         &mut run,
         spec(home.path(), "printf forbidden > forbidden"),
-        &cx
+        &cx,
+        true,
+        None
     )
     .is_err());
     assert!(!home.path().join("forbidden").exists());
@@ -3015,8 +3043,14 @@ fn foreground_parent_requires_positive_child_completion() {
         let mut child = foreground_child(&mut parent, &cx, &root);
         assert!(parent.finish(WorkloadOutcome::Succeeded).is_err());
         if complete {
-            let mut process =
-                Custody::spawn_foreground(&mut child, spec(home.path(), "exit 0"), &cx).unwrap();
+            let mut process = Custody::spawn_foreground_with_handoff(
+                &mut child,
+                spec(home.path(), "exit 0"),
+                &cx,
+                true,
+                None,
+            )
+            .unwrap();
             let exit = *process.wait(cx.operation()).verified().unwrap();
             process.complete_foreground(&mut child, exit).unwrap();
             child.finish(WorkloadOutcome::Succeeded).unwrap();
@@ -3042,9 +3076,14 @@ fn foreground_auxiliary_custody_is_not_a_completion_obligation() {
     let cx = context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
     let mut run = foreground_begin(&cx, &root);
-    let process =
-        Custody::spawn_auxiliary_foreground(&mut run, spec(home.path(), "exec /bin/sleep 30"), &cx)
-            .unwrap();
+    let process = Custody::spawn_foreground_with_handoff(
+        &mut run,
+        spec(home.path(), "exec /bin/sleep 30"),
+        &cx,
+        false,
+        None,
+    )
+    .unwrap();
     let identity = process.identity().identity.clone();
     run.finish(WorkloadOutcome::Succeeded).unwrap();
     let outcome = run
@@ -3078,7 +3117,8 @@ fn a_foreground_child_receives_no_parent_capability_and_opens_its_own_journal() 
     let mut spec = spec(home.path(), "unused");
     spec.argv = vec![fixture().into_os_string(), "capability-free".into()];
     spec.argv.push(journal_home.clone().into_os_string());
-    let mut child = Custody::spawn_foreground(&mut run, spec, &cx).unwrap();
+    let mut child =
+        Custody::spawn_foreground_with_handoff(&mut run, spec, &cx, true, None).unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
     assert_eq!(exit.code, 0, "the child ran as an ordinary invocation");
     child.complete_foreground(&mut run, exit).unwrap();
@@ -3109,8 +3149,14 @@ fn foreground_retained_git_pointer_refuses_new_workload_go() {
     // A Git pointer rewritten under a live run is ordinary: nothing retained is
     // compared, so the run continues and spawns (F15).
     std::fs::write(home.path().join(".git"), "gitdir: git-two\n").unwrap();
-    let mut child =
-        Custody::spawn_foreground(&mut run, spec(home.path(), "printf went"), &cx).unwrap();
+    let mut child = Custody::spawn_foreground_with_handoff(
+        &mut run,
+        spec(home.path(), "printf went"),
+        &cx,
+        true,
+        None,
+    )
+    .unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
     assert_eq!(exit.code, 0);
     child.complete_foreground(&mut run, exit).unwrap();
@@ -3139,8 +3185,14 @@ fn a_foreground_task_runs_in_a_linked_worktree_with_a_group_writable_git_file() 
     let root = StateRoot::foreground_effects(&cx, &location)
         .expect("a worktree's `.git` pointer is user data, not operator state");
     let mut run = foreground_begin(&cx, &root);
-    let mut child =
-        Custody::spawn_foreground(&mut run, spec(&checkout, "printf linked"), &cx).unwrap();
+    let mut child = Custody::spawn_foreground_with_handoff(
+        &mut run,
+        spec(&checkout, "printf linked"),
+        &cx,
+        true,
+        None,
+    )
+    .unwrap();
     let exit = child.wait(cx.operation()).verified().copied().unwrap();
     assert_eq!(exit.code, 0);
     child.complete_foreground(&mut run, exit).unwrap();

@@ -11,7 +11,7 @@
     "crates/effigy-kernel/src/custody/platform.rs": 2,
     "crates/effigy-kernel/src/fault.rs": 2,
     "crates/effigy-kernel/src/fault_tests.rs": 5,
-    "crates/effigy-kernel/src/fs.rs": 4,
+    "crates/effigy-kernel/src/fs.rs": 3,
     "crates/effigy-kernel/src/gate/checkout_fence.rs": 1,
     "crates/effigy-kernel/src/id.rs": 2,
     "crates/effigy-kernel/src/probe.rs": 1,

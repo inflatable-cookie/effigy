@@ -511,25 +511,6 @@ impl Digest {
     pub fn hex(&self) -> String {
         hex(&self.0)
     }
-    /// Accept only the exact lowercase 64-hex form `hex` emits. Any other
-    /// spelling is refused rather than normalized, so one digest has one name.
-    pub fn parse_hex(text: &str) -> Option<Self> {
-        let text = text.strip_prefix("sha256:").unwrap_or(text);
-        if text.len() != 64 {
-            return None;
-        }
-        let mut bytes = [0u8; 32];
-        let (pairs, _) = text.as_bytes().as_chunks::<2>();
-        for (index, pair) in pairs.iter().enumerate() {
-            let digit = |byte: u8| match byte {
-                b'0'..=b'9' => Some(byte - b'0'),
-                b'a'..=b'f' => Some(byte - b'a' + 10),
-                _ => None,
-            };
-            bytes[index] = (digit(pair[0])? << 4) | digit(pair[1])?;
-        }
-        Some(Self(bytes))
-    }
 }
 impl fmt::Display for Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

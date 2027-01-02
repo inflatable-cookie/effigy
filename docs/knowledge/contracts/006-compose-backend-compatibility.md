@@ -313,8 +313,8 @@ Effigy ownership:
   retained kernel Run; if it cannot be admitted, refuse before spawn. The
   production launchers that carry values are the task apply and `container up`
   (attached and detached); a launch whose custody cannot be enabled refuses
-  with that root cause named. Resident Env custody and production Discard
-  remain refused until separately qualified.
+  with that root cause named. Resident Env custody remains refused until
+  separately qualified.
 - a Compose launch refusal is one long line whose end names the cause, so the
   one human-output bound keeps both ends of a line rather than its head only
   (effigy#1003)
@@ -370,7 +370,7 @@ Effigy ownership:
   retry that exact phase. The phase is not durable: there is no durable attempt
   or group binding, no production helper handoff, and no caller-drop Unknown
   lifecycle under a Run.
-  Discard stays refused. These belong to the retained-lifecycle follow-up, #534,
+  These belong to the retained-lifecycle follow-up, #534,
   which depends on #532 and #533
 - a value both readers can take literally stays unquoted, and anything
   else is double quoted with `\`, `"`, newlines and `$` escaped so Compose

@@ -246,7 +246,7 @@ pub fn open_output(
 
 /// Remove an owner-checked regular record without following a symlink.
 /// Cache retirement must supply the same store gate used by publication.
-/// [`remove_record`] with the trust the record's creation mode allows. A record
+/// The record's creation mode decides the trust it needs. A record
 /// made under `CreateMode::Umask` is removed when it is ours, whatever write bits
 /// an earlier umask gave it, so a legacy record can always be cleared.
 pub fn remove_record_as(
@@ -266,32 +266,6 @@ pub fn remove_record_as(
         if stat.st_nlink != 1 {
             return Err(StoreError::Untrusted {
                 path,
-                reason: "hard-linked cache record".into(),
-            });
-        }
-        dir.remove(name, false)?;
-        dir.sync()?;
-    }
-    Ok(())
-}
-
-pub fn remove_record(
-    cx: &EffectContext,
-    guard: &GateGuard,
-    dir: &DirFd,
-    name: &FileName,
-) -> Result<(), StoreError> {
-    record_effect(cx, guard)?;
-    if let Some(stat) = dir.entry(name)? {
-        fs::check(
-            &stat,
-            Trust::Operator,
-            fs::Kind::File,
-            &dir.path().join(name.as_str()),
-        )?;
-        if stat.st_nlink != 1 {
-            return Err(StoreError::Untrusted {
-                path: dir.path().join(name.as_str()),
                 reason: "hard-linked cache record".into(),
             });
         }
@@ -328,13 +302,6 @@ pub fn read_record<T: Record>(cx: &ObserveContext, dir: &DirFd, name: &FileName)
         },
         Observed::Absent(proof) => Observed::Absent(proof),
         Observed::Unknown(reason) => Observed::Unknown(reason),
-    }
-}
-/// A derived cache read: anything but `Verified` is a miss (I-S7).
-pub fn read_cache<T: Record>(cx: &ObserveContext, dir: &DirFd, name: &FileName) -> Option<T> {
-    match read_record(cx, dir, name) {
-        Observed::Verified(value, _) => Some(value),
-        _ => None,
     }
 }
 fn read_bytes(cx: &ObserveContext, dir: &DirFd, name: &FileName, max: u64) -> Observed<Vec<u8>> {

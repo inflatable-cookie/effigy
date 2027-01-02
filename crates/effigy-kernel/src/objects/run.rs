@@ -4,7 +4,6 @@ use crate::ctx::Capability;
 use crate::fs::FileName;
 use crate::objects::{self, Closure, Objects};
 use crate::root::Family;
-use rusqlite::OptionalExtension;
 
 /// Bound for one engine record: a small policy document, never a payload.
 const ENGINE_RECORD_MAX: usize = 16 << 10;
@@ -118,42 +117,6 @@ impl Objects {
             crate::fault_point!(ObjectRefAfter)?;
             crate::fault_point!(ObjectPublishAfter)?;
             Ok(closure.digest().to_owned())
-        })();
-        if result.is_err() {
-            run.poisoned = true;
-        }
-        result
-    }
-    /// Promote exactly the desired digest the backend applied. The owner gate
-    /// and generation fence serialize promotions; an outdated digest refuses.
-    pub fn promote(run: &mut Run<'_>, expected: &str) -> Result<(), RunError> {
-        run.can_effect()?;
-        if run.root.is_machine() {
-            return Err(RunError::refused(
-                "immutable objects belong in a checkout journal",
-            ));
-        }
-        if run.cx.operation().class() != crate::ctx::EffectClass::Mutate {
-            return Err(RunError::refused("object promotion needs Mutate"));
-        }
-        objects::validate_digest(expected)?;
-        let _guard = objects::lock(&run.cx, run.root)?;
-        let result = (|| {
-            crate::fault_point!(ObjectRefBefore)?;
-            run.store.transaction(&run.cx, |txn| {
-                journal::check_fence(txn.conn(), &run.owner)?;
-                let resource = run.owner.resource.name().to_string();
-                let desired: Option<String> = txn.conn().query_row("SELECT digest FROM object_refs WHERE resource=?1 AND role='desired'", [&resource], |r| r.get(0)).optional()?;
-                if desired.as_deref() != Some(expected) { return Err(RunError::broken("desired object changed before promotion")); }
-                let seq = sequence(txn, &resource)?;
-                txn.conn().execute("INSERT INTO object_refs(digest,resource,role,seq) SELECT digest,resource,'superseded',?2 FROM object_refs WHERE resource=?1 AND role='last_applied' AND digest<>?3 ON CONFLICT(digest,resource,role) DO UPDATE SET seq=excluded.seq", params![resource, seq, expected])?;
-                txn.conn().execute("DELETE FROM object_refs WHERE resource=?1 AND (role='last_applied' OR (role='superseded' AND digest=?2))", params![resource, expected])?;
-                txn.conn().execute("INSERT INTO object_refs(digest,resource,role,seq) VALUES (?1,?2,'last_applied',?3)", params![expected, resource, seq])?;
-                txn.conn().execute("UPDATE resources SET last_applied=?2,updated_at=?3 WHERE name=?1", params![resource, expected, txn.now()])?;
-                Ok::<_, RunError>(())
-            })?;
-            crate::fault_point!(ObjectRefAfter)?;
-            Ok(())
         })();
         if result.is_err() {
             run.poisoned = true;

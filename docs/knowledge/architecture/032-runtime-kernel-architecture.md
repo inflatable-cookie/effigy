@@ -82,7 +82,7 @@ managed run with an environment
 client: resolve → spawn supervisor → render events and logs
 supervisor: Run::begin → socket intent → bind → receipt → "admitted" → setup
   → attach(env, Borrow or Exclusive): Gate(Env), one transaction
-  → wait_all(ExecReady, …) → workloads (local and remote custody) → Active
+  → readiness → workloads (local and remote custody) → Active
 client EOF without detach → stop request
 supervisor: Stopping → settle: remote workloads, local workloads, attachment → Closed
 

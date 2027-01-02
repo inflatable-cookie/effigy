@@ -201,7 +201,8 @@ fn main() {
                 run = child_run;
             }
         }
-        let mut child = Custody::spawn_foreground(&mut run, spec(home), &cx).unwrap();
+        let mut child =
+            Custody::spawn_foreground_with_handoff(&mut run, spec(home), &cx, true, None).unwrap();
         std::fs::write(
             home.join("foreground.pending"),
             serde_json::to_vec(&serde_json::json!({

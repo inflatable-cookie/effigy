@@ -1016,7 +1016,7 @@ fn store_retention_caps_logs_oldest_settled_first() {
 }
 
 #[test]
-fn store_retention_keeps_referenced_objects_and_three_superseded() {
+fn store_retention_keeps_every_referenced_object_and_legacy_roles() {
     let home = home();
     let cx = mutate();
     let root = root(home.path());
@@ -1026,12 +1026,20 @@ fn store_retention_keeps_referenced_objects_and_three_superseded() {
         Objects,
     };
     let objects = home.path().join(".effigy/state/objects");
-    for seq in 1..=6u8 {
-        let value = closure(&format!("old{seq}"));
+    // References an older Effigy wrote: nothing writes these roles now, and
+    // the objects they name stay until their resource is reset.
+    for (seq, role) in [(1u8, "superseded"), (2, "last_applied")] {
+        let value = closure(role);
         with_run(home.path(), "dev", seq, |run| {
             Objects::publish_desired(run, &value).unwrap();
-            Objects::promote(run, value.digest()).unwrap();
         });
+        store
+            .conn()
+            .execute(
+                "UPDATE object_refs SET role=?1 WHERE digest=?2",
+                params![role, value.digest()],
+            )
+            .unwrap();
     }
     with_run(home.path(), "dev", 7, |run| {
         Objects::publish_desired(run, &closure("desired")).unwrap();
@@ -1041,11 +1049,9 @@ fn store_retention_keeps_referenced_objects_and_three_superseded() {
     });
     with_run(home.path(), "orphan", 9, |run| Objects::reset(run).unwrap());
     let report = retain(&cx, &root, &mut store, budget(100)).unwrap();
-    assert_eq!(report.objects, 3);
-    for gone in ["old1", "old2", "orphan"] {
-        assert!(!objects.join(closure(gone).digest()).exists(), "{gone}");
-    }
-    for kept in ["desired", "old3", "old4", "old5", "old6"] {
+    assert_eq!(report.objects, 1);
+    assert!(!objects.join(closure("orphan").digest()).exists());
+    for kept in ["desired", "last_applied", "superseded"] {
         assert!(
             objects
                 .join(closure(kept).digest())
@@ -1130,7 +1136,11 @@ fn store_retention_removes_tombstones_and_gate_scopes_after_thirty_days() {
     drop(Gate::acquire(&cx, &root, std::slice::from_ref(&env), Wait::FailFast).unwrap());
     insert_run(&store, "unsettled", &env, "stopping", None, 0);
     store
-        .txn(&cx, |txn| txn.checkout_tombstone(&checkout()).map(|_| ()))
+        .conn()
+        .execute(
+            "UPDATE checkouts SET state='tombstoned', tombstoned_at=?1",
+            [crate::store::wall_ms()],
+        )
         .unwrap();
     let scope = home
         .path()

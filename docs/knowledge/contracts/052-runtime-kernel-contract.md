@@ -56,8 +56,8 @@ native process custody belong to the checkout; the vault uses a machine gate
 without opening a runtime database. §7.5 owns the exact machine write budget.
 
 Status: implemented in `crates/effigy-kernel/` are the foundation types (identity
-encoding v1, operation contexts and class capabilities, observation and Probe,
-outcomes, platform facts), `Gate` (§5.4), the store, records and
+encoding v1, operation contexts and class capabilities, observation, outcomes,
+platform facts), `Gate` (§5.4), the store, records and
 `atomic_replace` (§5.5), the state root, path families and retention (§7), the
 immutable object closures (§7.1–§7.4), the run journal and settle (§5.6),
 attachments and claims (§5.9), local custody, signal routing, detached
@@ -114,7 +114,7 @@ such a seam (§13).
 - process custody: `OwnedProcess`, `SignalRouter`, remote custody, the
   per-run supervisor and sentinel;
 - bounds: `OperationContext` (deadline, cancellation, limits);
-- truth: `Observed<T>`, `Probe`, `EffectClass`, `Outcome`.
+- truth: `Observed<T>`, `ObserveContext`, `EffectClass`, `Outcome`.
 
 Engines on the kernel, each the single authority for its resources:
 
@@ -669,7 +669,7 @@ pub struct Limits {
 #### Proof
 
 - Grep gate: no kernel wait without a context argument.
-- Stuck `starting`, hung HTTP peer, hung git and hung inventory fixtures each
+- Stuck `starting`, hung git and hung inventory fixtures each
   end within deadline plus cleanup budget.
 - A cancelled parent still completes cleanup. A second signal escalates it.
 
@@ -694,7 +694,7 @@ impl Kernel {
 | Read store, probe gates | no | yes | yes | yes | yes |
 | Acquire gates | no | no | derived stores | source stores | all |
 | Write store or files | no | no | derived caches | sources, user files | all |
-| Observation I/O: local TCP connect, HTTP `GET` or `HEAD`, Unix control sockets, DNS to the gateway | no | yes, guarded (§5.11) | yes | yes | yes |
+| Observation I/O: Unix control sockets | no | yes, guarded (§5.11) | yes | yes | yes |
 | Network for source acquisition | no | no | no | yes | no |
 | Network for declared adapter effects | no | no | no | no | yes |
 | Spawn processes | no | guarded probes only (§5.11) | indexers, under a run | fetch, clone, install, under a run | all, under a run |
@@ -729,8 +729,8 @@ and only through `ObserveContext::probe_process` and `ObserveContext::connect`
   root and checkout. It succeeds, and a filesystem snapshot diff is empty.
 - Compile-fail tests: an Observe context cannot reach `Store::txn`,
   `Gate::acquire` or `Custody::spawn`.
-- A guarded subprocess probe and an HTTP probe run against a
-  permission-denied state root and checkout with an empty diff (§5.11).
+- A guarded subprocess probe runs against a permission-denied state root and
+  checkout with an empty diff (§5.11).
 
 ### 5.4 `Gate`
 
@@ -866,7 +866,7 @@ pub fn read_record<T: Record>(cx: &ObserveContext, dir: &DirFd, name: &FileName)
 
 Regular backend output and interpolation-cache retirement use the same record
 boundary: `open_output(cx, guard, dir, name)` checks an operator-owned private,
-single-link regular file before truncating it, and `remove_record` verifies a
+single-link regular file before truncating it, and `remove_record_as` verifies a
 regular entry before unlinking it. Both require host effects and a store gate;
 the caller retains the gate until child output descriptors close. Replacement
 of a retained output tail or interpolation set uses `atomic_replace`. These
@@ -1586,8 +1586,8 @@ normalization path would recreate the split. A consumer that needs both
 streams reads the merged capture, never a concatenation of the projections,
 and a consumer that wants a bounded tail takes the merged tail.
 
-Host producers use `Custody::spawn_logged_auxiliary` with captured pipes and
-one `CanonicalOutput` shared across child generations and supervisor messages. The
+Host producers use `Custody::spawn_logged_auxiliary_with_handoff` with captured
+pipes and one `CanonicalOutput` shared across child generations and supervisor messages. The
 existing custody sanitizer records style data and feeds the existing two-pass
 redactor in merged observed arrival order. Child EOF resets terminal framing;
 only supervisor completion finishes the shared redactor. CR is removed from
@@ -2361,17 +2361,6 @@ pub enum UnknownReason {
     StoreUnreadable(String),
 }
 
-pub trait Probe {
-    fn observe(&self, cx: &ObserveContext) -> Observed<Readiness>;
-}
-
-pub enum Readiness {
-    Created, ExecReady, TcpOpen, SocketOwned { pid: u32 },
-    HttpReady { status: u16 }, LogMatched, Healthy, EndpointApplied { revision: u64 },
-}
-
-pub fn wait_all(probes: &[&dyn Probe], cx: &ObserveContext) -> Vec<Observed<Readiness>>;
-
 impl ObserveContext {
     pub fn probe_process(&self, cmd: ProbeCommand) -> Observed<ProbeOutput>;  // guarded
     pub fn connect(&self, target: ObservationTarget) -> Observed<ProbeIo>;    // non-mutating
@@ -2383,10 +2372,7 @@ pub struct ProbeCommand {
 }
 
 pub enum ObservationTarget {
-    Tcp(SocketAddr),
-    Http { url: Url, method: HttpReadMethod, expect: StatusSet },   // GET or HEAD, no body
-    UnixSocket(PathBuf),                                            // e.g. a control socket
-    Dns { name: String, server: SocketAddr },
+    UnixSocketAt { directory: DirFd, name: FileName },    // below a verified directory
 }
 ```
 
@@ -2396,7 +2382,7 @@ all produce an `ObserveContext`; Observe commands get nothing else.
 | Capability | Allowed | Not allowed |
 | --- | --- | --- |
 | Processes | `probe_process`: an adapter-declared, non-mutating command, under a probe guard | `Custody::spawn`, a `Run`, a journal entry, a terminal |
-| Network | `connect`: local TCP connect, HTTP `GET` or `HEAD` without a body, Unix control sockets, DNS to the gateway; targets come from the resolved invocation, the store or endpoint claims; bounded response and per-attempt deadline | source acquisition (fetch, clone, pull), any other method, any target not derived from Effigy state |
+| Network | `connect`: a Unix control socket named below a verified directory, bounded by the caller's deadline | source acquisition (fetch, clone, pull), any other transport, any target not derived from Effigy state |
 | Files and state | read-only opens; gate probes | any write, gate acquisition, store transaction |
 
 Probe custody. The observer is the probe's parent and primary owner. One
@@ -2469,10 +2455,6 @@ of every other class use the same two calls for their probes.
   cannot record it. If both owners die, nothing signals the probe. Probe
   commands are declared by adapters as non-mutating and verified by the
   read-only fixture.
-- I-O3: `wait_all` is one waiter with one deadline over an ordered list.
-  Dependencies are typed facts, never sleeps.
-- I-O4: HTTP probes declare expected statuses (default 200–299), with a
-  per-attempt connect and total timeout.
 - I-O5: ready means every required predicate holds for the exact generation.
   A completed command exit is not readiness.
 
@@ -2494,10 +2476,9 @@ of every other class use the same two calls for their probes.
 
 - `Unknown` injected into every observation (§12.1): nothing is killed,
   downed, reclaimed, displaced, reused or restarted.
-- An HTTP 401, 404 or 500 is not ready by default.
 - On a permission-denied state root and checkout, a
-  `git --no-optional-locks status` probe and an HTTP `GET` probe both
-  complete with an empty filesystem diff.
+  `git --no-optional-locks status` probe completes with an empty filesystem
+  diff.
 - On macOS and on Linux, each with a probe that hangs and one that forks a
   descendant which outlives its leader:
   - guard SIGKILLed: the observer stops the probe and the descendant at the
@@ -2812,7 +2793,7 @@ nor holder records are added to the machine database.
 | 1 | Checkout runtime store | `<checkout>/.effigy/state/kernel.db`; durable state only |
 | 2 | Gates | owning checkout's `state/gates/`; truly shared resources alone in machine `state/gates/`; never unlink a held scope |
 | 3 | Control sockets | checkout `state/sock/`; removed at durable close; gateway socket remains in `~/.effigy/gateway/` |
-| 4 | Immutable objects | checkout `state/objects/`; referenced closures plus 3 superseded per environment |
+| 4 | Immutable objects | checkout `state/objects/`; referenced closures only |
 | 5 | Staging | checkout `state/staging/`; a run's tree is removed only by its owning durable settle |
 | 6 | Run logs | checkout `state/runs/`; 1 MiB segments, newest 4 per stream; 2 GiB per checkout, oldest settled first |
 | 7 | Leaf certificates | `~/.effigy/gateway/certs/`; gateway `atomic_replace`, reissued on expiry or CA change |
@@ -3336,8 +3317,8 @@ v0.15 imports nothing (effigy#307, effigy#373).
   with an environment attachment; environment up, down and handover on the
   strict fake backend, with a concurrent attach; a `Closed` predecessor
   with residue followed by `begin`; owner loss followed by recovery stop over
-  a reused or foreign process group; Observe with guarded subprocess and HTTP
-  probes; endpoint reserve and commit; vault write; legacy import.
+  a reused or foreign process group; Observe with guarded subprocess and
+  control-socket probes; endpoint reserve and commit; vault write; legacy import.
 
 | Oracle | Must hold after recovery |
 | --- | --- |
@@ -3454,9 +3435,9 @@ to the rule and primitive that makes it structurally impossible.
 | #194 (PR #319) | volume and project names changed with the Rust toolchain | K1, I-ID5 | encoding v1 | identity is fixed canonical bytes, never `std::hash` |
 | #195 (PR #321) | a partial peer stop left an incoherent environment | K3, K4, R4 | handover as a `Run`; permit | every step is journalled; a failure resumes through settle |
 | #196 (PR #322) | peer resolution rewrote the admitted payload | R2, K3 | `EffectClass`; immutable objects | resolution is Observe; published renders are never rewritten |
-| #197 (PR #323) | 1 Hz probes tore renders; reuse on unknown identity | R2, R3, I-O2 | `Probe`; `atomic_replace`; `Observed` | probes cannot write; `Unknown` cannot authorize reuse |
+| #197 (PR #323) | 1 Hz probes tore renders; reuse on unknown identity | R2, R3, I-O2 | `probe_process`; `atomic_replace`; `Observed` | probes cannot write; `Unknown` cannot authorize reuse |
 | #198 (PR #324) | handover did not know a headless owner existed | K3, K5, I-A1, I-A2 | `Run::begin`; attachments serialized with permits on `Gate(Env)` | the owner and attachment rows exist from `Admitted`; handover reads holders, not directories; no attachment can appear between permit and mutation |
-| #199 (PR #325) | in-container readiness; `starting` bypassed its deadline | K8, I-O3 | `Probe`; `OperationContext` | every wait takes a deadline; readiness is a typed in-process predicate |
+| #199 (PR #325) | in-container readiness; `starting` bypassed its deadline | K8 | `OperationContext` | every wait takes a deadline |
 | #200 (PR #326) | settle wait too short; remote groups survived | K6, R5, I-RC3, I-P4 | remote custody; journal settle | remote closure is observed per session, signalled only with registration or nonce evidence; settled is a journal fact, not a budget |
 | #201 (PR #327) | a failed child left a partial stack | K4, K3 | one settle on every exit path | startup failure enters `Stopping` and settles; no success-only cleanup |
 | #202 (PR #328) | session record absent; mass exit 137 from an explicit `container stack down` under a live run | K3, R4, R3, K5, I-A1 | `Admitted` first; `TransitionPermit` serialized with attach on `Gate(Env)`; `Observed` | the record exists before any effect; no permit exists while a holder is live, unknown or still holding residue, and none can be outflanked by a late attach |

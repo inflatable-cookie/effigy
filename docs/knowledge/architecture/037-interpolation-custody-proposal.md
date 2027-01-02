@@ -1,7 +1,8 @@
 # Proposed interpolation custody and recovery design
 
 This describes the guarded retained path and its recovery limits for independent
-security review. It grants no authority to enable production Discard. It extends the current
+security review. The kernel has no Discard mode: the unused one was removed in
+effigy#1470. This design extends the current
 no-clobber removal in [contract 006](../contracts/006-compose-backend-compatibility.md)
 and must fit the kernel's custody and recovery rules in
 [contract 052](../contracts/052-runtime-kernel-contract.md). The qualified
@@ -102,7 +103,7 @@ it: `container up` and the task environment apply borrow the Env Run that holds
 `exec::retained`, which enables the Run's helper-backed custody on first use and
 classifies the delivered values as secrets. Direct-child routes still refuse
 secret-bearing VM Compose, because they cannot prove group closure. This API
-does not enable the qualified workspace apply or production Discard.
+does not enable the qualified workspace apply.
 
 The process core holds the prepared file before the handoff. The Run journal
 first records a distinct pending file obligation, so a failed file binding
@@ -216,5 +217,4 @@ must cover before and after rename, stat, unlink and restore, lost responses,
 occupied destinations, competing cooperative writers, owner crash and sweep,
 and exact baseline/no foreign deletion. Tests must cover both original and
 quarantine phases, durable write and sync failures, stale/reused identities,
-and missing or conflicting journal evidence. Native actions need their own GO;
-production Discard remains refused until its final dependent task.
+and missing or conflicting journal evidence. Native actions need their own GO.

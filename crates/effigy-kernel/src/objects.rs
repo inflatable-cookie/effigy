@@ -84,13 +84,11 @@ impl Closure {
 #[derive(Debug, Clone, Copy)]
 pub enum Role {
     Desired,
-    LastApplied,
 }
 impl Role {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Desired => "desired",
-            Self::LastApplied => "last_applied",
         }
     }
 }
