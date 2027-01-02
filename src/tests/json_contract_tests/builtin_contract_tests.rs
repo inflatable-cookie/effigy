@@ -144,124 +144,14 @@ run = "printf docs"
 
 #[test]
 fn builtin_init_json_contract_has_versioned_shape() {
-    let parsed = run_invocation_json(temp_workspace("init-json-contract"), "init", &["--json"]);
-    assert_schema_v1(&parsed, "effigy.init.v1");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["mode"], "apply");
-    assert_eq!(parsed["status"], "applied");
-    assert_eq!(parsed["changed"], true);
-    assert_eq!(parsed["needs_changes"], false);
-    let checks = parsed["checks"]
-        .as_array()
-        .expect("checks array is required in effigy.init.v1 payloads");
-    let effigy = checks
-        .iter()
-        .find(|f| f["id"] == "manifest.effigy_toml")
-        .expect("effigy.toml entry");
-    assert!(effigy["path"]
-        .as_str()
-        .is_some_and(|path| path.ends_with("effigy.toml")));
-    assert_eq!(effigy["status"], "created");
-
-    let readme = checks
-        .iter()
-        .find(|f| f["id"] == "readme.project_intro")
-        .expect("README.md entry");
-    assert!(readme["path"]
-        .as_str()
-        .is_some_and(|path| path.ends_with("README.md")));
-    assert_eq!(readme["status"], "created");
-}
-
-#[test]
-fn builtin_init_json_marks_readme_skipped_when_readme_already_exists() {
-    let root = temp_workspace("init-json-readme-skip");
-    fs::write(root.join("README.md"), "# mine\n").expect("readme");
-
+    let root = temp_workspace("init-json-contract");
     let parsed = run_invocation_json(root, "init", &["--json"]);
     assert_schema_v1(&parsed, "effigy.init.v1");
     assert_eq!(parsed["ok"], true);
-    let checks = parsed["checks"]
-        .as_array()
-        .expect("checks array is required in effigy.init.v1 payloads");
-    let readme = checks
-        .iter()
-        .find(|f| f["id"] == "readme.project_intro")
-        .expect("README.md entry");
-    assert_eq!(readme["status"], "present");
-    assert_eq!(readme["action"], "preserve_existing");
-    let effigy = checks
-        .iter()
-        .find(|f| f["id"] == "manifest.effigy_toml")
-        .expect("effigy.toml entry");
-    assert_eq!(effigy["status"], "created");
-}
-
-#[test]
-fn builtin_init_agent_json_contract_has_versioned_shape() {
-    let parsed = run_invocation_json(
-        temp_workspace("init-agent-json-contract"),
-        "init",
-        &["--check", "--json"],
-    );
-    assert_schema_v1(&parsed, "effigy.init.v1");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["mode"], "check");
-    assert_eq!(parsed["status"], "needs_changes");
-    assert_eq!(parsed["changed"], false);
-    assert_eq!(parsed["needs_changes"], true);
-    let checks = parsed["checks"]
-        .as_array()
-        .expect("checks array is required in effigy.init.v1 payloads");
-    assert!(checks
-        .iter()
-        .any(|check| check["id"] == "agents_md.effigy_contract"));
-    assert!(checks
-        .iter()
-        .any(|check| check["id"] == "skill.codex_project"));
-}
-
-#[test]
-fn builtin_init_checklist_json_contract_has_versioned_shape() {
-    let root = temp_workspace("init-checklist-json-contract");
-    fs::write(
-        root.join("package.json"),
-        "{ \"scripts\": { \"build\": \"vite build\" } }\n",
-    )
-    .expect("write package");
-
-    let parsed = run_invocation_json(root, "init", &["--checklist", "--json"]);
-    assert_schema_v1(&parsed, "effigy.init.checklist.v1");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["mode"], "checklist");
-    assert!(parsed["jobs"].is_array());
-    assert!(!parsed["jobs"]
-        .as_array()
-        .expect("jobs array")
-        .iter()
-        .any(|job| job["id"] == "task_migration.package_json"));
-}
-
-#[test]
-fn builtin_init_actions_json_contract_has_versioned_shape() {
-    let parsed = run_invocation_json(
-        temp_workspace("init-actions-json-contract"),
-        "init",
-        &[
-            "--apply-actions",
-            "manifest.effigy_toml,secrets_surface.inspect",
-            "--json",
-        ],
-    );
-    assert_schema_v1(&parsed, "effigy.init.actions.v1");
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["mode"], "apply_actions");
-    assert!(parsed["outcomes"].is_array());
-    assert!(parsed["outcomes"]
-        .as_array()
-        .expect("outcomes array")
-        .iter()
-        .any(|outcome| outcome["id"] == "manifest.effigy_toml" && outcome["status"] == "applied"));
+    assert_eq!(parsed["written"], true);
+    assert_eq!(parsed["dry_run"], false);
+    assert_eq!(parsed["files"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["files"][0]["target"], "effigy.toml");
 }
 
 #[test]

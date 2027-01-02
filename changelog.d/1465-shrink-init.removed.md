@@ -1,0 +1,1 @@
+Removed the `effigy init` wizard, setup actions, named starters, managed files, and project skill copying. Init now creates only a starter `effigy.toml` and points to the Effigy skill; existing managed `AGENTS.md` blocks remain but are no longer refreshed.

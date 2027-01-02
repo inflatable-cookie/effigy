@@ -992,7 +992,6 @@ dependencies = [
 name = "effigy-builtin"
 version = "0.21.0"
 dependencies = [
- "effigy-catalog",
  "effigy-cli",
  "effigy-core",
  "effigy-env",

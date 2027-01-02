@@ -198,9 +198,6 @@ Operator workflow and recovery: [`077-local-dependency-linking.md`](077-local-de
 - `effigy.test.plan.v1`
 - `effigy.test.results.v1`
 - `effigy.init.v1`
-- `effigy.init.list.v1`
-- `effigy.init.checklist.v1`
-- `effigy.init.actions.v1`
 - `effigy.lock-wait.v2` (lock-conflict `error.details`)
 - `effigy.completion.v2`
 - `effigy.completion.candidates.v1`

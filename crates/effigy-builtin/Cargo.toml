@@ -7,7 +7,6 @@ publish = false
 description = "Built-in command layer for Effigy (registry, dispatch, ports, all built-in arms)"
 
 [dependencies]
-effigy-catalog = { path = "../effigy-catalog" }
 effigy-cli = { path = "../effigy-cli" }
 effigy-core = { path = "../effigy-core" }
 effigy-kernel = { path = "../effigy-kernel" }

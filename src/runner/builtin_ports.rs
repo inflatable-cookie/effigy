@@ -14,14 +14,12 @@ use effigy_builtin::{
     BuiltinContainerSuiteTarget, BuiltinError, BuiltinLockGuards, BuiltinRuntimePorts,
     BuiltinTestChildEvidence, LockScope as BuiltinLockScope,
 };
-use effigy_cli::{Command, DoctorArgs, TaskInvocation, TasksArgs};
-use effigy_execution::ExecutionSurface;
+use effigy_cli::{DoctorArgs, TasksArgs};
 use effigy_manifest::LoadedCatalog;
 
 use crate::runner::command_context;
 use crate::runner::doctor_ports::RunnerDoctorPorts;
 use crate::runner::error::RunnerError;
-use crate::runner::execute::api;
 use crate::runner::task_engine::TaskRun;
 use crate::runner::tasks_command;
 
@@ -345,15 +343,6 @@ impl BuiltinRuntimePorts for RunnerBuiltinPorts<'_> {
         command_context::current_working_dir().map_err(runner_to_builtin)
     }
 
-    fn run_manifest_task_with_cwd(
-        &self,
-        task: &TaskInvocation,
-        cwd: PathBuf,
-    ) -> Result<String, BuiltinError> {
-        api::run_manifest_task_with_surface(task, cwd, ExecutionSurface::DirectCli)
-            .map_err(runner_to_builtin)
-    }
-
     fn run_doctor(&self, args: DoctorArgs) -> Result<String, BuiltinError> {
         let ports = RunnerDoctorPorts::new();
         effigy_doctor::run_doctor(args, &ports)
@@ -385,10 +374,6 @@ impl BuiltinRuntimePorts for RunnerBuiltinPorts<'_> {
     ) -> Result<String, BuiltinError> {
         crate::runner::exec_command::render_container_suite_command(target, suite_command)
             .map_err(runner_to_builtin)
-    }
-
-    fn run_command(&self, command: Command) -> Result<String, BuiltinError> {
-        crate::runner::run_command(command).map_err(runner_to_builtin)
     }
 
     fn deferred_builtins_from_catalogs(

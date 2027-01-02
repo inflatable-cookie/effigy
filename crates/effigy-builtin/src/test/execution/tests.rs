@@ -8,7 +8,7 @@ use crate::{
     BuiltinContainerSuiteTarget, BuiltinLockGuards, BuiltinRuntimePorts, HostSuiteCustody,
     LockScope,
 };
-use effigy_cli::{Command, DoctorArgs, TaskInvocation, TasksArgs};
+use effigy_cli::{DoctorArgs, TasksArgs};
 use effigy_core::shell::shell_quote;
 use effigy_manifest::{LoadedCatalog, ManifestCargoEnvMatchMode, ManifestTestSuiteTeardownPolicy};
 use std::collections::{BTreeMap, BTreeSet};
@@ -65,23 +65,11 @@ impl BuiltinRuntimePorts for ScratchPorts {
         std::env::current_dir().map_err(|error| BuiltinError::task_invocation(error.to_string()))
     }
 
-    fn run_manifest_task_with_cwd(
-        &self,
-        _task: &TaskInvocation,
-        _cwd: PathBuf,
-    ) -> Result<String, BuiltinError> {
-        unreachable!("the execution proof runs suites directly")
-    }
-
     fn run_doctor(&self, _args: DoctorArgs) -> Result<String, BuiltinError> {
         unreachable!("the execution proof runs suites directly")
     }
 
     fn run_tasks(&self, _args: TasksArgs) -> Result<String, BuiltinError> {
-        unreachable!("the execution proof runs suites directly")
-    }
-
-    fn run_command(&self, _command: Command) -> Result<String, BuiltinError> {
         unreachable!("the execution proof runs suites directly")
     }
 
@@ -572,23 +560,11 @@ fn nested_host_suite_routes_through_placement_and_refuses_only_on_remote_selecti
                 .map_err(|error| BuiltinError::task_invocation(error.to_string()))
         }
 
-        fn run_manifest_task_with_cwd(
-            &self,
-            _task: &TaskInvocation,
-            _cwd: PathBuf,
-        ) -> Result<String, BuiltinError> {
-            unreachable!()
-        }
-
         fn run_doctor(&self, _args: DoctorArgs) -> Result<String, BuiltinError> {
             unreachable!()
         }
 
         fn run_tasks(&self, _args: TasksArgs) -> Result<String, BuiltinError> {
-            unreachable!()
-        }
-
-        fn run_command(&self, _command: Command) -> Result<String, BuiltinError> {
             unreachable!()
         }
 

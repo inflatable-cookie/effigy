@@ -19,7 +19,6 @@ pub mod error;
 pub mod fragment;
 pub mod requirements;
 pub mod schema;
-pub mod starter;
 pub mod template;
 pub mod volumes;
 
@@ -34,5 +33,4 @@ pub use requirements::{
     SUPPORTED_FRAGMENT_SCHEMA,
 };
 pub use schema::{ParamSchema, ParamType, ServiceSchema};
-pub use starter::{Starter, StarterError, StarterFile, StarterInfo, StarterResolver};
 pub use template::TemplateRenderer;
