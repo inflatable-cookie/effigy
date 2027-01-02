@@ -195,7 +195,7 @@ Useful flags:
 - `--json` returns machine-readable payloads for non-interactive paths
 - `down --project <PROJECT> --profile <PROFILE> [--volumes]` tears one project's stack down on one Colima profile from any directory, with no checkout or `effigy.toml`. It removes the project's Effigy-labelled containers and its Compose networks, then (with `--volumes`) its volumes, including persistent ones. It reads only the named profile: a stopped or unreachable profile is an error, never started, and other projects' resources are untouched. Routes of a removed checkout are withdrawn once no container on the profile still belongs to it
 - `hosts` prints the effective HTTP and TCP host map for this checkout
-- `retire --yes` removes every container, volume (including rendered compact `efv-` caches and container anonymous volumes) and network the backend labels for this checkout; `--keep-data` keeps named and anonymous volumes and lists them, `--worktree` safely retires only a runtime-scoped worktree or marked ephemeral clone (with additive JSON `outcome`: `retired`, `nothing_to_retire`, `not_applicable`, or `incomplete`), and `--dead` retires stacks whose checkout path is gone
+- `retire --yes` removes every container, volume (including rendered compact `efv-` caches and container anonymous volumes) and network the backend labels for this checkout, except volumes another environment borrows through `data_from`; `--keep-data` keeps named and anonymous volumes and lists them, `--worktree` safely retires only a runtime-scoped worktree or marked ephemeral clone, borrowed volumes included (with additive JSON `outcome`: `retired`, `nothing_to_retire`, `not_applicable`, or `incomplete`), and `--dead` retires stacks whose checkout path is gone. Every form lists each volume labelled for the checkout that it leaves in place under `kept`, with the reason
 
 A stack from an older inline workspace can be removed with
 `effigy container down --project <PROJECT> --profile <PROFILE>` or
@@ -730,10 +730,18 @@ cycles, driver mismatches,
 different catalogs.
 
 The owner's data is protected: borrowed volumes are declared `external` in
-the generated Compose, so `reset`, `reset --wipe-data`, `retire`,
-`retire --dead` on the borrowing environment never deletes
-or claim them. `reset --wipe-data` on the owner still removes them. An
-environment without `data_from` keeps its own fresh volumes.
+the generated Compose, so `reset` and `reset --wipe-data` on the borrowing
+environment never delete them. `reset --wipe-data` on the owner still removes
+them. An environment without `data_from` keeps its own fresh volumes.
+
+Retirement acts on the whole checkout, not on one environment:
+
+- `retire` and `retire --scope <token>` keep borrowed volumes and list each one
+  in `kept`. In a primary checkout they can be the project's main database.
+- `retire --worktree` removes them along with the rest of the worktree, when
+  another environment in that worktree owns them.
+- `retire --dead` removes them with the rest of a deleted worktree's stacks.
+- `--keep-data` keeps them in every form.
 
 ### Optional extra workspace mounts
 
@@ -875,8 +883,11 @@ volumes, compact caches, eligible anonymous container volumes, isolated
 routes and ports, by the backend's own
 `com.docker.compose.project` plus `com.effigy.checkout` and
 `com.effigy.scope` labels. Shared services, host-shared volumes, external
-volumes, borrowed volumes, shared-identity routes and every volume
-retained by `--keep-data` stay.
+volumes, volumes of a project shared with another checkout, shared-identity
+routes and every volume retained by `--keep-data` stay. Volumes borrowed
+through `data_from` stay with plain `retire` and `--scope`, and go with
+`--worktree` and `--dead`. Any volume labelled for the checkout that stays is
+listed in `kept` with its reason.
 Nothing is recorded beside those labels: there is no
 `.effigy/state/runtime-scopes/` journal, no checkout generation and no custody
 fence, so deleting a checkout deletes nothing else and a re-cloned checkout at

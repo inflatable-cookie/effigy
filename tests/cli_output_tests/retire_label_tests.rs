@@ -1297,6 +1297,174 @@ fn retire_worktree_retires_marked_ephemeral_clone_and_leaves_primary() {
     );
 }
 
+const DATA_FROM_MANIFEST: &str = r#"
+[containers]
+default = "stack"
+
+[containers.stack]
+project_name = "demo-stack"
+primary_service = "db"
+
+[containers.stack.services.db]
+catalog = "postgres"
+
+[containers.stack.services.s3]
+catalog = "silo"
+
+[containers.hybrid]
+project_name = "demo-hybrid"
+primary_service = "db"
+data_from = "stack"
+
+[containers.hybrid.services.db]
+catalog = "postgres"
+
+[containers.hybrid.services.s3]
+catalog = "silo"
+
+[containers.hybrid.services.own]
+catalog = "postgres"
+"#;
+
+/// Seed every volume the `stack` owner and its `hybrid` borrower render for
+/// `checkout`, labelled as `up` labels them. Returns the owner's volumes (all
+/// borrowed by `hybrid`) and the borrower's own.
+fn seed_data_from_volumes(
+    fixture: &Fixture,
+    checkout: &Path,
+    scope: &str,
+) -> (Vec<String>, Vec<String>) {
+    fs::write(checkout.join("effigy.toml"), DATA_FROM_MANIFEST).expect("manifest");
+    let label = checkout.canonicalize().expect("canonical checkout");
+    effigy_containers::with_test_effigy_home(&fixture.home.join(".effigy"), || {
+        let seed = |environment: &str| {
+            let policy = effigy_containers::load_container_policy(checkout, Some(environment))
+                .expect("container policy");
+            let mut names = effigy_containers::exec::rendered_volume_ownership(&policy)
+                .expect("rendered volume ownership")
+                .owned
+                .into_iter()
+                .collect::<Vec<_>>();
+            names.sort();
+            for name in &names {
+                append(
+                    &fixture.state.join("volumes"),
+                    &format!(
+                        "{name}|{}|{}||{scope}|true",
+                        policy.project_name,
+                        label.display()
+                    ),
+                );
+            }
+            names
+        };
+        let owner = seed("stack");
+        let borrower = seed("hybrid");
+        assert!(
+            owner.len() >= 2 && !borrower.is_empty(),
+            "{owner:?} {borrower:?}"
+        );
+        (owner, borrower)
+    })
+}
+
+fn volume_names(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .state_lines("volumes")
+        .iter()
+        .map(|line| line.split('|').next().unwrap_or_default().to_owned())
+        .collect()
+}
+
+fn kept_reason<'a>(body: &'a Value, name: &str) -> &'a str {
+    body["kept"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["name"] == name)
+        .and_then(|row| row["reason"].as_str())
+        .unwrap_or_else(|| panic!("{name} is not in `kept`: {body}"))
+}
+
+#[test]
+fn retire_worktree_removes_owner_volumes_another_environment_borrows() {
+    let fixture = Fixture::new("effigy-retire-worktree-data-from-");
+    let token = "a".repeat(32);
+    let wt = setup_linked_worktree(fixture.root(), "wt-data-from", Some(&token));
+    let (owner, borrower) = seed_data_from_volumes(&fixture, &wt, &token);
+
+    // `--keep-data` keeps and lists every one of them.
+    let output = fixture.run_in(
+        &wt,
+        &["container", "retire", "--worktree", "--keep-data", "--yes"],
+    );
+    let (ok, body) = report(&output);
+    assert!(ok, "{body}");
+    for name in owner.iter().chain(&borrower) {
+        assert!(kept_reason(&body, name).contains("--keep-data"), "{body}");
+    }
+    assert_eq!(volume_names(&fixture).len(), owner.len() + borrower.len());
+
+    let output = fixture.run_in(&wt, &["container", "retire", "--worktree", "--yes"]);
+    let (ok, body) = report(&output);
+    assert!(ok, "{body}");
+    assert_eq!(body["outcome"], "retired", "{body}");
+    assert!(volume_names(&fixture).is_empty(), "{body}");
+    let removed = names(&body["removed"]);
+    for name in owner.iter().chain(&borrower) {
+        assert!(removed.contains(name), "{name}: {body}");
+    }
+    assert!(names(&body["kept"]).is_empty(), "{body}");
+}
+
+#[test]
+fn plain_retire_in_a_primary_checkout_keeps_and_lists_borrowed_volumes() {
+    let fixture = Fixture::new("effigy-retire-primary-data-from-");
+    let (owner, borrower) = seed_data_from_volumes(&fixture, fixture.root(), "");
+
+    let (ok, body) = fixture.retire(&["container", "retire", "--yes"]);
+    assert!(ok, "{body}");
+    assert_eq!(names(&body["removed"]), borrower, "{body}");
+    assert_eq!(volume_names(&fixture), owner, "{body}");
+    for name in &owner {
+        assert!(kept_reason(&body, name).contains("data_from"), "{body}");
+    }
+
+    // With only borrowed volumes left there is nothing to do, and the result
+    // still names them.
+    let (ok, body) = fixture.retire(&["container", "retire", "--yes"]);
+    assert!(ok, "{body}");
+    assert_eq!(names(&body["kept"]), owner, "{body}");
+    assert_eq!(volume_names(&fixture), owner, "{body}");
+}
+
+#[test]
+fn scoped_retire_keeps_and_lists_borrowed_and_other_scope_volumes() {
+    let fixture = Fixture::new("effigy-retire-scope-data-from-");
+    let token = "a".repeat(32);
+    let wt = setup_linked_worktree(fixture.root(), "wt-scope-data-from", Some(&token));
+    let (owner, borrower) = seed_data_from_volumes(&fixture, &wt, &token);
+
+    // A token nothing carries removes nothing and names what it skipped.
+    let other = "b".repeat(32);
+    let output = fixture.run_in(&wt, &["container", "retire", "--scope", &other, "--yes"]);
+    let (ok, body) = report(&output);
+    assert!(ok, "{body}");
+    assert!(names(&body["removed"]).is_empty(), "{body}");
+    for name in &borrower {
+        assert!(kept_reason(&body, name).contains("--scope"), "{body}");
+    }
+
+    let output = fixture.run_in(&wt, &["container", "retire", "--scope", &token, "--yes"]);
+    let (ok, body) = report(&output);
+    assert!(ok, "{body}");
+    assert_eq!(names(&body["removed"]), borrower, "{body}");
+    assert_eq!(volume_names(&fixture), owner, "{body}");
+    for name in &owner {
+        assert!(kept_reason(&body, name).contains("data_from"), "{body}");
+    }
+}
+
 #[test]
 fn in_checkout_retire_removes_manifest_rendered_compact_cache_and_keeps_unproduced_compact_volume()
 {
