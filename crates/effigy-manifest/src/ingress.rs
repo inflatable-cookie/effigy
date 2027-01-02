@@ -7,13 +7,10 @@ use std::path::{Path, PathBuf};
 
 use toml::Value;
 
-use crate::retired_config::RetiredConfigDeclaration;
-
 #[derive(Debug, Clone)]
 pub(crate) struct ManifestInput {
     pub value: Value,
     pub source_map: BTreeMap<String, PathBuf>,
-    pub retired_config: RetiredConfigDeclaration,
     pub extend_paths: Vec<String>,
 }
 
@@ -24,7 +21,6 @@ impl ManifestInput {
             record_value_sources("", &value, source, &mut source_map);
         }
         Self {
-            retired_config: RetiredConfigDeclaration::default(),
             value,
             source_map,
             extend_paths: Vec::new(),

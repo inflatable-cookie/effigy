@@ -1,7 +1,7 @@
 //! An explicit `--json` is the machine contract, wherever the invocation runs.
 //!
 //! `EFFIGY_INTERNAL_SUPPRESS_HEADER` marks a nested Effigy invocation so the
-//! parent's header and retired-config notice are not repeated. It hides that
+//! parent's header and manifest warnings are not repeated. It hides that
 //! human furniture and nothing else: a caller that asked for JSON still gets
 //! one `effigy.command.v1` document, including a workload that inherited the
 //! marker from a host-process supervisor (effigy#330).

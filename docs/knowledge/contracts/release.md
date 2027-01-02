@@ -39,7 +39,7 @@ repository, gates in `certify`, one `tag` target and no artifacts. A project
 grows identities, artifacts or targets only when it needs them.
 
 `[distribution]` retired with the distribution surface (Q-009). A manifest that
-still declares it loads and is ignored with one deprecation notice per manifest.
+still declares it is refused, and the error says to delete it.
 
 ## Release tasks
 

@@ -17,10 +17,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde_json::{json, Map, Value};
 
 use crate::manifest_section::ManifestSectionConfig;
-use crate::retired_sections::{
-    RETIRED_CATALOG_KEY, RETIRED_DOCS_POLICY_KEY, RETIRED_SCAN_SECTIONS,
-};
-use crate::{TaskManifest, RETIRED_MANIFEST_TOP_LEVEL_KEYS};
+use crate::TaskManifest;
 
 mod artifacts;
 mod reference;
@@ -84,7 +81,6 @@ fn schema_of<Model: JsonSchema>() -> Value {
     let mut schema = generator.into_root_schema_for::<Model>().to_value();
 
     add_composition_section(&mut schema, section);
-    add_retired_keys(&mut schema);
     visit(&mut schema, &mut |object| {
         expand_aliases(object);
         drop_null(object);
@@ -103,45 +99,6 @@ fn add_composition_section(schema: &mut Value, mut section: Value) {
     section["description"] = json!("Composition: other files to include and version bounds.");
     if let Some(properties) = properties_mut(schema) {
         properties.insert("manifest".to_owned(), section);
-    }
-}
-
-/// Keys for features v0.15 removed that still load for one release.
-fn add_retired_keys(schema: &mut Value) {
-    let ignored = |description: &str| json!({ "deprecated": true, "description": description });
-    if let Some(properties) = properties_mut(schema) {
-        for key in RETIRED_MANIFEST_TOP_LEVEL_KEYS {
-            properties.insert(
-                (*key).to_owned(),
-                ignored("Removed in v0.15. Loads and is ignored."),
-            );
-        }
-    }
-    if let Some(properties) = schema
-        .pointer_mut("/$defs/ManifestCatalog/properties")
-        .and_then(Value::as_object_mut)
-    {
-        properties.insert(
-            RETIRED_CATALOG_KEY.to_owned(),
-            ignored("Removed in v0.15. Loads and is ignored."),
-        );
-    }
-    if let Some(properties) = schema
-        .pointer_mut("/$defs/ManifestDocsPolicyConfig/properties")
-        .and_then(Value::as_object_mut)
-    {
-        properties.insert(
-            RETIRED_DOCS_POLICY_KEY.to_owned(),
-            ignored("Removed in v0.16. Loads and is ignored."),
-        );
-    }
-    if let Some(properties) = schema
-        .pointer_mut("/$defs/ManifestScanConfig/properties")
-        .and_then(Value::as_object_mut)
-    {
-        for (key, statement) in RETIRED_SCAN_SECTIONS {
-            properties.insert((*key).to_owned(), ignored(statement));
-        }
     }
 }
 

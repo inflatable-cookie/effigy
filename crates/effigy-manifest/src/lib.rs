@@ -21,7 +21,6 @@ mod manifest_section;
 mod platform;
 mod qa_groups;
 mod retired_bootstrap;
-mod retired_config;
 mod retired_host_order;
 mod retired_keys;
 mod retired_notice;
@@ -92,7 +91,6 @@ pub use qa_groups::{
     ManifestQaMemberSurface, ManifestQaScopePolicy, ManifestQaSection, QaGroupDefinitionContext,
     QaScopeToken,
 };
-pub use retired_config::RetiredConfigDeclaration;
 pub use retired_notice::{
     set_delivery as set_retired_notice_delivery, take_pending as take_retired_notices,
     RetiredNoticeDelivery,
@@ -162,11 +160,6 @@ impl std::fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// Top-level tables retired in v0.15 that still load for one release. They are
-/// accepted document keys but not [`TaskManifest`] fields: the manifest drops
-/// them and names each in its one deprecation notice (effigy#274).
-pub const RETIRED_MANIFEST_TOP_LEVEL_KEYS: &[&str] = &["shell", "demos", "distribution"];
-
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct TaskManifest {
@@ -218,11 +211,6 @@ pub struct TaskManifest {
     /// What `effigy bootstrap` prepares and starts.
     #[serde(default)]
     pub bootstrap: Option<ManifestBootstrapConfig>,
-    /// What this manifest's retired v0.15 config read or ignored. It is never
-    /// part of the TOML shape: [`load_task_manifest_with_inspection`] emits its
-    /// notice once per run.
-    #[serde(skip)]
-    pub retired_config: RetiredConfigDeclaration,
     /// Fields ignored for forward compatibility during manifest loading.
     #[serde(skip)]
     pub unknown_task_fields: Vec<UnknownManifestField>,

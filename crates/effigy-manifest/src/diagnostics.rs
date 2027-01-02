@@ -140,13 +140,15 @@ qa = "cargo test"
         .is_empty());
     }
 
-    /// The retired one-release tables still load, so diagnosing must not flag
-    /// them; the manifest's own deprecation notice owns that statement.
+    /// A removed section is refused, so it is diagnosed with the loader's own
+    /// message.
     #[test]
-    fn retired_tables_are_not_diagnostics() {
+    fn a_removed_section_is_diagnosed_with_the_loader_message() {
+        let diagnostics = diagnose("[shell]\nrun = \"exec zsh -i\"\n");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert!(
-            diagnose("[shell]\nrun = \"exec zsh -i\"\n\n[scan.attention_markers]\nwarn = 1\n")
-                .is_empty()
+            diagnostics[0].1.contains("`[shell]` was removed"),
+            "{diagnostics:?}"
         );
     }
 

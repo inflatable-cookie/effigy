@@ -181,9 +181,9 @@ replacement above:
   `release:check-binary`, `release:verify:install`,
   `release:evidence:validate`, `release:evidence:closeout`), or
   `release receipt` for `evidence summary`
-- the `[distribution]` table: a manifest that still declares it loads and is
-  ignored with one deprecation notice, because the release platform owns
-  release settings now
+- the `[distribution]` table: a manifest that still declares it is refused, and
+  the error says to delete it, because the release platform owns release
+  settings now
 
 Related built-ins:
 

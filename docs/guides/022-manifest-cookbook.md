@@ -772,27 +772,24 @@ Behavior:
 
 ## Removed Sections
 
-A v0.14.1 project keeps loading after updating to v0.15 when the config it
-still carries only configured a feature v0.15 removed. Such a section is
-ignored, because ignoring it changes nothing else, and named in one
-deprecation notice per manifest. The notice prints to stderr once per checkout
-per manifest digest, `effigy doctor` names it on every run, and a `--json` run
-never puts it on stderr: it reports it in the envelope's `warnings`.
+A manifest that still carries a section for a feature v0.15 or v0.16 removed is
+refused when it loads, before any command runs. The error names the section
+and says to delete it; where the feature had a replacement, the error carries
+it. A section that comes from an include or a bundle is refused the same way.
+The refused sections are:
 
 - every removed scanner's `[scan.<name>]` table: `attention_markers`,
   `comment_ratio`, `generated_assets`, `generated_in_src`,
   `stale_suppressions`, and the graph-backed `boundary_violations`,
   `dead_code` and `validation_gaps`
 - `[catalog.graph]`
-- `[demos]`, whose notice carries the task conversion recipe
+- `[demos]`, whose error carries the task conversion recipe
+- `[distribution]`, replaced by `[release]` and repo tasks
 - `[shell]`
 
-The removed feature's own command still refuses with its replacement, and the
-notice repeats the migration so a run is never silently different. `[drafts]`
-and `draft` step references are the exception and stay manifest errors:
-ignoring them would silently drop task definitions. This compatibility path is
-removed after v0.15; see
-[guide 085](085-v0.15.0-consumer-migration.md).
+`[docs_policy.sources]` (removed in v0.16) still loads and is ignored, with a
+warning that says to delete the table. `[drafts]` and `draft` step references
+are refused, with the task namespace replacement. See [guide 085](085-v0.15.0-consumer-migration.md).
 
 ## Developer Session Patterns
 
@@ -800,8 +797,7 @@ removed after v0.15; see
 
 `[shell]` was removed in v0.15. Managed shell tabs always use
 `exec ${SHELL:-/bin/zsh} -i`; there is no manifest override. A manifest that
-still declares `[shell]` loads, and the table is ignored with the deprecation
-notice described in [Removed Sections](#removed-sections).
+still declares `[shell]` is refused; see [Removed Sections](#removed-sections).
 
 ### Task Cache (removed)
 
@@ -814,9 +810,8 @@ the table and let the tool's own cache (cargo, turbo, vite) decide.
 v0.15 keeps two scanners whose findings are worth acting on: `god-files` and
 `duplicate-blocks`. The other five (`attention-markers`, `generated-in-src`,
 `comment-ratio`, `generated-assets`, `stale-suppressions`) were removed by
-Q-009; their `[scan.*]` tables keep loading and are ignored with the replacement
-each one names in the deprecation notice (see
-[Removed Sections](#removed-sections) and `CHANGELOG.md`). Use
+Q-009; their `[scan.*]` tables are refused with the replacement each error
+names (see [Removed Sections](#removed-sections) and `CHANGELOG.md`). Use
 `rg -n 'TODO|FIXME' <path>` for marker searches.
 
 Both scanners skip generated, derived, vendored and agent-skill trees, and

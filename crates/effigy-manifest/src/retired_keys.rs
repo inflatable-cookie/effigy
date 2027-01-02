@@ -1,12 +1,8 @@
 //! Retired task-manifest keys.
 //!
-//! A v0.14.1 project keeps loading after an update (contract 052 §11):
-//! [`crate::retired_sections`] ignores sections that configured a feature
-//! v0.15 removed when ignoring them changes nothing else, and records one
-//! deprecation notice per manifest ([`crate::retired_config`]).
-//!
-//! Everything else that v0.15 accepted for one release is refused here with
-//! the replacement an operator can act on: retired `[bootstrap]` spellings
+//! Every retired manifest spelling is refused here with the replacement an
+//! operator can act on: the sections v0.15 and v0.16 removed
+//! ([`crate::retired_sections`]), retired `[bootstrap]` spellings
 //! ([`crate::retired_bootstrap`]), the `[manifest].include` flags, the public
 //! kebab-case aliases, `[drafts]`/`draft` step references (contract 043).
 //! Ignoring any of them would silently change what a manifest means.
@@ -27,15 +23,12 @@ impl<'de> Deserialize<'de> for TaskManifest {
 
 impl crate::ingress::ManifestInput {
     pub(crate) fn into_manifest(mut self) -> Result<TaskManifest, toml::de::Error> {
-        self.retired_config
-            .merge(crate::retired_sections::strip(&mut self.value));
         reject_retired_keys(&self.value).map_err(serde::de::Error::custom)?;
         crate::retired_host_order::reject(&self.value, &self.source_map)
             .map_err(serde::de::Error::custom)?;
         let unknown_fields = crate::unknown_fields::strip(&mut self.value);
         let mut manifest = TaskManifest::deserialize(self.value)?;
         manifest.unknown_task_fields = unknown_fields;
-        manifest.retired_config = self.retired_config;
         Ok(manifest)
     }
 }
@@ -50,6 +43,7 @@ fn reject_legacy_key(section: &str, legacy: &str, canonical: &str) -> Result<(),
 }
 
 fn reject_retired_keys(value: &Value) -> Result<(), String> {
+    crate::retired_sections::reject(value)?;
     crate::retired_bootstrap::reject(value)?;
     let Some(root) = value.as_table() else {
         return Ok(());
@@ -370,15 +364,6 @@ mod tests {
         assert!(error.contains("task ="), "{error}");
         assert!(error.contains("CHANGELOG.md"), "{error}");
         assert!(error.contains("Next:"), "{error}");
-    }
-
-    #[test]
-    fn a_manifest_with_ignored_sections_and_drafts_still_refuses_drafts() {
-        let error = toml::from_str::<TaskManifest>(
-            "[scan.attention_markers]\nwarn = 1\n\n[drafts.proof]\nrun = 'echo draft'",
-        )
-        .expect_err("drafts stay a manifest error");
-        assert!(error.to_string().contains("`[drafts]`"), "{error}");
     }
 
     #[test]

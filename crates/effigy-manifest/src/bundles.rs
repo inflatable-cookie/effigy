@@ -193,7 +193,6 @@ pub(crate) fn apply_bundle_defaults_for_version(
         &existing_bundle_values,
     )?;
     record_value_sources("", current, &source_path, &mut input.source_map);
-    input.retired_config.merge(defaults.retired_config);
     Ok(BundleDefaults {
         root: Some(resolved_source.local_path),
         name: Some(bundle_name),

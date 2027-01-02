@@ -87,13 +87,13 @@ pub fn run_cli(raw_args: Vec<String>) {
     if requested_root_json || global_json_mode {
         effigy_core::output_cap::set_footer_enabled(false);
     }
-    // `--json` never writes the retired-config notice to stderr; the envelope
-    // carries it. Set before any manifest load so parse-time routing cannot
+    // `--json` never writes a manifest warning to stderr; the envelope carries
+    // it. Set before any manifest load so parse-time routing cannot
     // print it early.
     effigy_manifest::set_retired_notice_delivery(if global_json_mode {
         effigy_manifest::RetiredNoticeDelivery::JsonEnvelope
     } else {
-        effigy_manifest::RetiredNoticeDelivery::OncePerCheckout
+        effigy_manifest::RetiredNoticeDelivery::Stderr
     });
     let output_mode = OutputMode::from_env();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -180,8 +180,8 @@ pub fn run_cli(raw_args: Vec<String>) {
         .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
     // An explicit JSON request is the machine contract: it always gets the
     // `effigy.command.v1` envelope. The nested-invocation marker a parent sets
-    // only hides the human furniture (the CLI header and the retired-config
-    // notice), so a nested `--json` child reports the same schema as any other
+    // only hides the human furniture (the CLI header and stderr manifest
+    // warnings), so a nested `--json` child reports the same schema as any other
     // caller, including a workload that inherited the marker from a host
     // process supervisor.
     let json_requested = command_requests_json(&cmd, global_json_mode);
@@ -194,12 +194,8 @@ pub fn run_cli(raw_args: Vec<String>) {
     let emit_json_envelope = json_requested;
     effigy_manifest::set_retired_notice_delivery(if emit_json_envelope {
         effigy_manifest::RetiredNoticeDelivery::JsonEnvelope
-    } else if matches!(cmd, Command::Doctor(_)) {
-        // A doctor report is where an operator looks for config drift, so it
-        // names retired config every time it runs.
-        effigy_manifest::RetiredNoticeDelivery::Always
     } else {
-        effigy_manifest::RetiredNoticeDelivery::OncePerCheckout
+        effigy_manifest::RetiredNoticeDelivery::Stderr
     });
     // One step sink for every plane: a terminal draws spinners on stderr,
     // `--json` and pipes stay silent unless the command asked for verbose

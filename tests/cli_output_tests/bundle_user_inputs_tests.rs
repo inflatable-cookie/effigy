@@ -205,8 +205,8 @@ fn config_inspect_leaves_bundle_inputs_null_without_a_bundle() {
     );
 }
 
-/// A nested Effigy invocation stays quiet on stderr, the same contract the
-/// retired-config notice keeps: its parent already spoke for the checkout.
+/// A nested Effigy invocation stays quiet on stderr, the same contract every
+/// manifest warning keeps: its parent already spoke for the checkout.
 #[test]
 fn a_nested_invocation_keeps_the_warning_off_stderr() {
     let fixture = Fixture::new("bundle-user-inputs-nested", "decodelabs");
