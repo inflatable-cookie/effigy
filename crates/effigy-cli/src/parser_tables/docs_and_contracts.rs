@@ -1,9 +1,10 @@
-use crate::tests::prelude::{
+use std::path::PathBuf;
+use crate::{
     parse_command, Command, ContractsArgs, ContractsSelectionPrintMode, ContractsSubcommand,
-    DocsArgs, DocsBlockRequirement, DocsSubcommand, PathBuf,
+    DocsArgs, DocsBlockRequirement, DocsSubcommand,
 };
-use effigy_cli::DocsCheckKind;
-use effigy_cli::{ChangelogArgs, ChangelogSubcommand};
+use crate::DocsCheckKind;
+use crate::{ChangelogArgs, ChangelogSubcommand};
 
 /// What varies across `docs check <kind>` rows; `expected_shape` fills the
 /// shared empty vocabulary so every row still asserts the full `DocsArgs`.

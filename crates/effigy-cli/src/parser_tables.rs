@@ -1,3 +1,4 @@
+mod docs_and_contracts;
 mod help_and_flag;
 mod catalog_and_container;
 mod json_mode;
