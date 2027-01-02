@@ -1,51 +1,28 @@
-//! Where one invocation delivers a manifest's retired v0.15 config notice.
+//! Where one invocation delivers a manifest warning, and how manifest warnings
+//! and errors are formatted.
 //!
-//! The notice is not printed once per run any more: a repository that still
-//! carries one retired section saw it on every command and every nested
-//! selector. Now [`emit`] remembers, per checkout, which manifest digest it
-//! already named (a small marker under `<checkout>/.effigy/`), and the
-//! invocation decides the channel:
-//!
-//! - an ordinary command prints it to stderr once per checkout per manifest
-//!   digest;
-//! - `effigy doctor` prints it every time it runs, because a doctor report is
-//!   where an operator looks for configuration drift;
-//! - a `--json` invocation never writes it to stderr and carries it in the
-//!   [`crate::retired_config`] notice list the command envelope reports as
-//!   `warnings`;
-//! - a nested Effigy invocation stays quiet, because its parent already said
-//!   it. Parents mark nested invocations by setting the same
-//!   `EFFIGY_INTERNAL_SUPPRESS_HEADER` marker they use to keep the CLI header
-//!   from repeating. The marker routes this notice and the header only: a
-//!   nested invocation that asked for `--json` still gets its
-//!   `effigy.command.v1` envelope (effigy#330).
-//!
-//! The notice content is unchanged; only its delivery is throttled and routed.
+//! [`warn`] prints a warning to stderr once per process, and always collects it
+//! for the JSON envelope. A `--json` invocation never writes it to stderr and
+//! carries it in the envelope's `warnings` ([`take_pending`]); a nested Effigy
+//! invocation stays quiet on stderr, because its parent already said it.
+//! Parents mark nested invocations by setting the same
+//! `EFFIGY_INTERNAL_SUPPRESS_HEADER` marker they use to keep the CLI header
+//! from repeating. The marker routes warnings and the header only: a nested
+//! invocation that asked for `--json` still gets its `effigy.command.v1`
+//! envelope (effigy#330).
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-
-use sha2::{Digest, Sha256};
-
-use crate::retired_config::RetiredConfigDeclaration;
 
 /// The marker a parent sets on a nested Effigy invocation.
 const NESTED_INVOCATION_ENV: &str = "EFFIGY_INTERNAL_SUPPRESS_HEADER";
 
-/// Checkout-local directory holding one marker per manifest digest already
-/// named. Contract 052's store does not own it yet; this file owns it until
-/// the store grows the notice record.
-const NOTICE_DIR: &str = ".effigy/retired-config-notice";
-
-/// Where this invocation delivers a retired-config notice.
+/// Where this invocation delivers a warning.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RetiredNoticeDelivery {
-    /// stderr, once per checkout per manifest digest.
+    /// stderr, once per process.
     #[default]
-    OncePerCheckout,
-    /// stderr on every run (`effigy doctor`).
-    Always,
+    Stderr,
     /// The JSON envelope's `warnings`; never stderr.
     JsonEnvelope,
 }
@@ -53,9 +30,9 @@ pub enum RetiredNoticeDelivery {
 #[derive(Debug, Default)]
 struct Ledger {
     delivery: RetiredNoticeDelivery,
-    /// Notices this process already printed or collected.
+    /// Warnings this process already printed or collected.
     seen: HashSet<String>,
-    /// Notices waiting for the JSON envelope.
+    /// Warnings waiting for the JSON envelope.
     pending: Vec<String>,
 }
 
@@ -134,7 +111,7 @@ fn format_report(
     report
 }
 
-/// Format one machine-local or retired-config warning for the notice ledger.
+/// Format one manifest warning for the notice ledger.
 pub(crate) fn format_warning(
     headline: &str,
     explanation: Option<&str>,
@@ -169,16 +146,15 @@ pub fn take_pending() -> Vec<String> {
 
 /// Deliver one configuration warning this invocation found.
 ///
-/// Unlike the retired-config notice, a warning is not recorded in the
-/// checkout marker: it is a fact about this process's own configuration, so it
+/// A warning is a fact about this process's own configuration, so it
 /// prints once per process to stderr in text mode and joins the JSON
 /// envelope's `warnings` in `--json` mode. Both channels dedupe exact repeats,
 /// so a manifest that composes more than once still says it once. The warning
 /// is always collected for the envelope as well as printed, because routing
 /// may load a manifest before the invocation has decided it is a JSON one.
 ///
-/// A nested invocation keeps the same contract as the retired-config notice:
-/// its parent already spoke for the checkout, so stderr stays quiet. The
+/// A nested invocation's parent already spoke for the checkout, so stderr
+/// stays quiet. The
 /// envelope still carries the warning when the child asked for `--json`.
 pub fn warn(message: impl Into<String>) {
     let message = message.into();
@@ -195,132 +171,14 @@ pub fn warn(message: impl Into<String>) {
     }
 }
 
-/// Deliver one manifest's notice on this invocation's channel.
-pub(crate) fn emit(manifest_path: &Path, declaration: &RetiredConfigDeclaration) {
-    let Some(notice) = declaration.notice(manifest_path) else {
-        return;
-    };
-    if is_nested_invocation() {
-        return;
-    }
-    let mut ledger = lock_ledger();
-    if ledger.seen.contains(&notice) {
-        return;
-    }
-    match ledger.delivery {
-        RetiredNoticeDelivery::JsonEnvelope => {
-            ledger.seen.insert(notice.clone());
-            ledger.pending.push(notice);
-        }
-        RetiredNoticeDelivery::OncePerCheckout => {
-            if notice_already_named(manifest_path, &notice) {
-                return;
-            }
-            record_notice(manifest_path, &notice);
-            ledger.seen.insert(notice.clone());
-            let _ = effigy_core::output_cap::write(
-                effigy_core::output_cap::Stream::Stderr,
-                format!("{notice}\n").as_bytes(),
-            );
-        }
-        RetiredNoticeDelivery::Always => {
-            ledger.seen.insert(notice.clone());
-            let _ = effigy_core::output_cap::write(
-                effigy_core::output_cap::Stream::Stderr,
-                format!("{notice}\n").as_bytes(),
-            );
-        }
-    }
-}
-
 fn is_nested_invocation() -> bool {
     std::env::var(NESTED_INVOCATION_ENV)
         .map(|value| matches!(value.trim(), "1" | "true" | "yes"))
         .unwrap_or(false)
 }
 
-/// One marker per (checkout, manifest digest), so an edited manifest is named
-/// again while an unchanged one stays quiet.
-fn notice_marker_path(manifest_path: &Path, notice: &str) -> PathBuf {
-    let digest = manifest_digest(manifest_path, notice);
-    checkout_root(manifest_path).join(NOTICE_DIR).join(digest)
-}
-
-fn manifest_digest(manifest_path: &Path, notice: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(manifest_path.to_string_lossy().as_bytes());
-    hasher.update([0]);
-    match std::fs::read(manifest_path) {
-        Ok(source) => hasher.update(source),
-        Err(_) => hasher.update(notice.as_bytes()),
-    }
-    hasher.update([0]);
-    hasher.update(notice.as_bytes());
-    let digest = hasher.finalize();
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    encoded
-}
-
-/// The checkout that owns this manifest: the nearest ancestor with a Git
-/// marker, else the directory the manifest lives in.
-fn checkout_root(manifest_path: &Path) -> PathBuf {
-    let mut current = manifest_path.parent();
-    while let Some(directory) = current {
-        if directory.join(".git").exists() {
-            return directory.to_path_buf();
-        }
-        current = directory.parent();
-    }
-    manifest_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn notice_already_named(manifest_path: &Path, notice: &str) -> bool {
-    notice_marker_path(manifest_path, notice).is_file()
-}
-
-/// Remember that this checkout has named the notice. A failure to write keeps
-/// the notice printing rather than losing it.
-fn record_notice(manifest_path: &Path, notice: &str) {
-    let marker = notice_marker_path(manifest_path, notice);
-    let Some(directory) = marker.parent() else {
-        return;
-    };
-    if let Err(error) = std::fs::create_dir_all(directory) {
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            return;
-        }
-    }
-    let _ = std::fs::write(&marker, notice);
-}
-
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use super::{checkout_root, manifest_digest};
-
-    #[test]
-    fn the_checkout_walk_stops_at_the_git_marker_or_the_manifest_directory() {
-        let root = tempfile::Builder::new()
-            .prefix("effigy-retired-notice-")
-            .tempdir()
-            .expect("owned fixture root");
-        let manifest = root.path().join("effigy.toml");
-        std::fs::write(&manifest, "[tasks]\nbuild = \"true\"\n").expect("manifest");
-        assert_eq!(checkout_root(&manifest), root.path());
-        std::fs::create_dir(root.path().join(".git")).expect("git marker");
-        let nested = root.path().join("apps/web");
-        std::fs::create_dir_all(&nested).expect("nested manifest directory");
-        assert_eq!(checkout_root(&nested.join("effigy.toml")), root.path());
-    }
-
     #[test]
     fn a_warning_names_the_headline_the_next_action_and_the_details() {
         let rendered = super::format_warning(
@@ -348,23 +206,6 @@ mod tests {
         assert_eq!(
             super::format_error_detail("headline", Some("why"), None, &[]),
             "headline\n\n  why"
-        );
-    }
-
-    #[test]
-    fn one_manifest_digest_covers_its_path_its_bytes_and_its_notice() {
-        let first = manifest_digest(Path::new("/repo/effigy.toml"), "notice one");
-        assert_eq!(
-            first,
-            manifest_digest(Path::new("/repo/effigy.toml"), "notice one")
-        );
-        assert_ne!(
-            first,
-            manifest_digest(Path::new("/repo/effigy.toml"), "notice two")
-        );
-        assert_ne!(
-            first,
-            manifest_digest(Path::new("/repo/other.toml"), "notice one")
         );
     }
 }

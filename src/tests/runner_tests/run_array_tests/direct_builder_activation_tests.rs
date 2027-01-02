@@ -1,7 +1,6 @@
 //! Private production-adapter proof for a no-port direct-Compose builder.
 //!
-//! The manifest declares a retired `compose_file` (migrated once to a project
-//! catalog fragment) with no published ports. A Rhai task
+//! The manifest declares catalog services with no published ports. A Rhai task
 //! runs `container::up` and then `container::shell`, so the real policy load,
 //! admission guard, detached preparation, owned-binding verification and exec
 //! all run. Only the Docker/Colima binaries are fake. The fake `up` applies the
@@ -186,12 +185,6 @@ fn run_direct_builder_activation(label: &str, mode: &str) -> BuilderOutcome {
     let temp = effigy_test_support::Fixture::workspace(&format!("effigy-builder-{label}-"))
         .expect("fresh private root");
     let root = fs::canonicalize(temp.path()).expect("canonical private root");
-    fs::create_dir_all(root.join("infra/release")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/release/docker-compose.yml"),
-        "services:\n  builder:\n    image: example\n    working_dir: /workspace\n",
-    )
-    .expect("write compose");
     fs::create_dir_all(root.join("scripts")).expect("mkdir script dir");
     let script = if mode == "literal" {
         r#"container::up("builder", true);
@@ -232,7 +225,6 @@ default = "builder"
 driver = "colima"
 startup = "detached"
 profile = "dev"
-compose_file = "infra/release/docker-compose.yml"
 project_name = "fixture-builder-dev"
 primary_service = "builder"
 
@@ -245,14 +237,6 @@ detach_timeout_secs = 1
 mounts = ["./:/workspace"]
 "#,
     );
-    if mode.starts_with("delayed_") {
-        let compose = root.join("infra/release/docker-compose.yml");
-        let mut content = fs::read_to_string(&compose).unwrap();
-        for sibling in ["dbgate", "mailpit", "silo"] {
-            content.push_str(&format!("  {sibling}:\n    image: example\n"));
-        }
-        fs::write(compose, content).unwrap();
-    }
     if mode == "generated" {
         let catalog = root.join("infra/dev/catalog/private-builder");
         fs::create_dir_all(&catalog).unwrap();
@@ -270,17 +254,29 @@ shell = "/bin/sh"
         fs::write(catalog.join("compose.fragment.yml"), "services:\n  {{ service_name }}:\n    image: fixture:private\n    working_dir: /workspace\n    volumes:\n      - {{ repo_root }}:/workspace\n").unwrap();
         let manifest = fs::read_to_string(root.join("effigy.toml"))
             .unwrap()
-            .replace("compose_file = \"infra/release/docker-compose.yml\"\n", "")
             .replace(
                 "primary_service = \"builder\"",
                 "primary_service = \"builder\"\nworking_dir = \"/workspace\"",
             );
         fs::write(root.join("effigy.toml"), format!("{manifest}\n[containers.builder.services.builder]\ncatalog = \"private-builder\"\n")).unwrap();
     } else {
-        // Every other scenario keeps the retired declaration and takes the
-        // migration's project catalog fragments instead, as a migrated
-        // consumer's checkout has them.
-        crate::runner::test_support::migrate_declared_compose_files(&root);
+        // Every other scenario declares its services as project catalog
+        // fragments, one per Compose service.
+        let mut services = vec![("builder", "image: example\nworking_dir: /workspace\n")];
+        if mode.starts_with("delayed_") {
+            services
+                .extend(["dbgate", "mailpit", "silo"].map(|sibling| (sibling, "image: example\n")));
+        }
+        let mut manifest = fs::read_to_string(root.join("effigy.toml")).unwrap();
+        for (service, body) in services {
+            let fragment = format!("builder-{service}");
+            effigy_test_support::catalog::write_catalog_service(&root, &fragment, body)
+                .expect("fixture service");
+            manifest.push_str(&format!(
+                "\n[containers.builder.services.{service}]\ncatalog = \"{fragment}\"\n"
+            ));
+        }
+        fs::write(root.join("effigy.toml"), manifest).unwrap();
     }
     let gateway_home = effigy_test_support::Fixture::short_home("builder-gw").unwrap();
     let _gateway = crate::runner::gateway_client::paths::set_test_gateway_home(gateway_home.path());
@@ -395,7 +391,7 @@ esac
     ]);
 
     let result = if mode == "expired_binding" {
-        let policy = crate::runner::test_support::load_fixture_policy(&root, Some("builder"))
+        let policy = effigy_containers::load_container_policy(&root, Some("builder"))
             .expect("private declared policy");
         crate::runner::container_runtime_prep::verify_service_binding(
             &root,
@@ -453,7 +449,7 @@ fn direct_builder_without_ports_activates_and_execs_with_current_checkout_labels
     outcome
         .result
         .expect("current direct builder must activate and exec without a published route");
-    // A translated `compose_file` carries ownership labels in its one
+    // A catalog-backed environment carries ownership labels in its one
     // generated document; no separate override exists.
     assert!(
         outcome

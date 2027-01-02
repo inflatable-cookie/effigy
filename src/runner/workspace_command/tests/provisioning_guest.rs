@@ -1740,13 +1740,14 @@ fn conflicting_workspace_bindings_refuse_policy_prepare_and_both_entry_adapters(
 fn a_declared_custom_workspace_without_identity_refuses_instead_of_becoming_hybrid() {
     let _env = EnvGuard::set_many(&[("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", None)]);
     let repo = fixture("missing-workspace-identity");
-    std::fs::write(
-        repo.join("compose.yml"),
-        "services:\n  app:\n    image: custom:fixture\n",
+    effigy_test_support::catalog::write_catalog_service(
+        &repo,
+        "web-app",
+        "image: custom:fixture\n",
     )
-    .unwrap();
-    std::fs::write(repo.join("effigy.toml"), "[containers]\ndefault = 'web'\n[containers.web]\ncompose_file = 'compose.yml'\nprimary_service = 'app'\nworking_dir = '/workspace'\n[systems]\ndefault = 'dev'\n[systems.dev]\ndefault_workspace = 'app'\n[systems.dev.workspaces.app]\ncontainer = 'web'\nworking_dir = '/workspace'\n").unwrap();
-    let mut policy = crate::runner::test_support::load_fixture_policy(&repo, Some("web")).unwrap();
+    .expect("fixture service");
+    std::fs::write(repo.join("effigy.toml"), "[containers]\ndefault = 'web'\n[containers.web]\nprimary_service = 'app'\nworking_dir = '/workspace'\n[containers.web.services.app]\ncatalog = 'web-app'\n[systems]\ndefault = 'dev'\n[systems.dev]\ndefault_workspace = 'app'\n[systems.dev.workspaces.app]\ncontainer = 'web'\nworking_dir = '/workspace'\n").unwrap();
+    let mut policy = effigy_containers::load_container_policy(&repo, Some("web")).unwrap();
     assert!(policy.workspace_user.is_none() && policy.workspace_home.is_none());
     let rendered = policy.read_compose(&policy.compose_files[0]).unwrap();
     assert!(
@@ -1851,14 +1852,14 @@ fn host_only_operator_workspace_skips_publication_and_entry_beside_a_guest_works
     let _env = EnvGuard::set_many(&[("EFFIGY_TEST_SKIP_WORKSPACE_EFFIGY_HANDOFF", None)]);
     let repo = fixture("host-only-workspace");
     host_only_workspace_manifest(&repo, "", "redis", HOST_ONLY_DEV);
-    let hybrid = crate::runner::test_support::load_fixture_policy(&repo, Some("hybrid")).unwrap();
+    let hybrid = effigy_containers::load_container_policy(&repo, Some("hybrid")).unwrap();
     assert_eq!(hybrid.data_from.as_deref(), Some("stack"));
     assert_eq!(operator_workspace_for_policy(&repo, &hybrid).unwrap(), None);
     assert!(publish_workspace_guest(&repo, &hybrid).unwrap().is_none());
     super::super::ensure_workspace_effigy_available_for_policy(&repo, &hybrid, None).unwrap();
     assert!(!repo.join(".effigy/state").exists());
 
-    let stack = crate::runner::test_support::load_fixture_policy(&repo, Some("stack")).unwrap();
+    let stack = effigy_containers::load_container_policy(&repo, Some("stack")).unwrap();
     let workspace = operator_workspace_for_policy(&repo, &stack)
         .unwrap()
         .unwrap();
@@ -1914,8 +1915,7 @@ run = "true"
         .to_owned(),
     ] {
         host_only_workspace_manifest(&repo, "", "redis", &tasks);
-        let policy =
-            crate::runner::test_support::load_fixture_policy(&repo, Some("hybrid")).unwrap();
+        let policy = effigy_containers::load_container_policy(&repo, Some("hybrid")).unwrap();
         let error = operator_workspace_for_policy(&repo, &policy)
             .unwrap_err()
             .to_string();
@@ -1939,8 +1939,7 @@ fn host_only_tasks_cannot_hide_malformed_operator_workspace_identity() {
         ("user = 'dev'", "node"),
     ] {
         host_only_workspace_manifest(&repo, identity, catalog, HOST_ONLY_DEV);
-        let policy =
-            crate::runner::test_support::load_fixture_policy(&repo, Some("hybrid")).unwrap();
+        let policy = effigy_containers::load_container_policy(&repo, Some("hybrid")).unwrap();
         let error = operator_workspace_for_policy(&repo, &policy)
             .unwrap_err()
             .to_string();
@@ -1952,7 +1951,7 @@ fn host_only_tasks_cannot_hide_malformed_operator_workspace_identity() {
     }
 
     host_only_workspace_manifest(&repo, "", "node", HOST_ONLY_DEV);
-    let policy = crate::runner::test_support::load_fixture_policy(&repo, Some("hybrid")).unwrap();
+    let policy = effigy_containers::load_container_policy(&repo, Some("hybrid")).unwrap();
     let workspace = operator_workspace_for_policy(&repo, &policy)
         .unwrap()
         .unwrap();
@@ -1983,7 +1982,7 @@ fn explicitly_selected_non_default_workspaces_prepare_and_verify_the_guest() {
         .unwrap()
         .expect("selected container");
         assert_eq!(selected, "other");
-        let mut policy = crate::runner::test_support::load_fixture_policy(&repo, Some(&selected))
+        let mut policy = effigy_containers::load_container_policy(&repo, Some(&selected))
             .expect("selected environment resolves its declared workspace policy");
         assert_eq!(policy.workspace_user.as_deref(), Some("selected"));
         assert_eq!(policy.workspace_home.as_deref(), Some("/home/selected"));

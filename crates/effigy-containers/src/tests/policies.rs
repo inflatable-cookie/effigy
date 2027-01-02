@@ -95,7 +95,7 @@ fn container_selection_cases() {
     type Row = (
         &'static str,
         &'static str,
-        &'static [(&'static str, &'static str)],
+        &'static [&'static str],
         Option<&'static str>,
         Selection,
         Option<Check>,
@@ -108,13 +108,12 @@ fn container_selection_cases() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
-            &[(
-                "infra/dev/docker-compose.yml",
-                "services:\n  app:\n    image: example\n",
-            )],
+            &["web-app"],
             None,
             Selection::Resolves("web"),
             Some(default_render),
@@ -132,14 +131,13 @@ default_workspace = "app"
 container = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
 working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
-            &[(
-                "infra/dev/docker-compose.yml",
-                "services:\n  app:\n    image: example\n",
-            )],
+            &["web-app"],
             None,
             Selection::Resolves("web"),
             None,
@@ -151,14 +149,18 @@ working_dir = "/workspace"
 default = "api"
 
 [containers.api]
-compose_file = "infra/dev/api-compose.yml"
 primary_service = "app"
 working_dir = "/workspace"
 
+[containers.api.services.app]
+catalog = "api-app"
+
 [containers.web]
-compose_file = "infra/dev/web-compose.yml"
 primary_service = "app"
 working_dir = "/workspace"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [systems]
 default = "dev"
@@ -169,16 +171,7 @@ default_workspace = "app"
 [systems.dev.workspaces.app]
 container = "web"
 "#,
-            &[
-                (
-                    "infra/dev/api-compose.yml",
-                    "services:\n  app:\n    image: example\n",
-                ),
-                (
-                    "infra/dev/web-compose.yml",
-                    "services:\n  app:\n    image: example\n",
-                ),
-            ],
+            &["api-app", "web-app"],
             None,
             Selection::Resolves("api"),
             None,
@@ -189,13 +182,12 @@ container = "web"
 [containers]
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
-            &[(
-                "infra/dev/docker-compose.yml",
-                "services:\n  app:\n    image: example\n",
-            )],
+            &["web-app"],
             Some("web"),
             Selection::Resolves("web"),
             None,
@@ -206,13 +198,12 @@ primary_service = "app"
 [containers]
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
-            &[(
-                "infra/dev/docker-compose.yml",
-                "services:\n  app:\n    image: example\n",
-            )],
+            &["web-app"],
             None,
             Selection::Refused("container name omitted but neither"),
             None,
@@ -229,21 +220,24 @@ primary_service = "app"
     for (name, manifest, files, requested, expected, check) in cases {
         let root = temp_repo("container-selection");
         fs::write(root.join("effigy.toml"), manifest).expect("write manifest");
-        for (path, body) in files {
-            let path = root.join(path);
-            fs::create_dir_all(path.parent().expect("compose parent")).expect("mkdir compose dir");
-            fs::write(path, body).expect("write compose");
+        for fragment in files {
+            effigy_test_support::catalog::write_catalog_service(
+                &root,
+                fragment,
+                "image: example\n",
+            )
+            .expect("fixture service");
         }
         match expected {
             Selection::Resolves(container) => {
-                let policy = crate::tests::fixture_policy(&root, requested).expect(name);
+                let policy = crate::load_container_policy(&root, requested).expect(name);
                 assert_eq!(policy.name, container, "{name}");
                 if let Some(check) = check {
                     check(&policy);
                 }
             }
             Selection::Refused(token) => {
-                let error = crate::tests::fixture_policy(&root, requested).expect_err(name);
+                let error = crate::load_container_policy(&root, requested).expect_err(name);
                 assert!(
                     matches!(error, ContainerPolicyError::TaskInvocation(_)),
                     "{name}: {error:?}"
@@ -267,12 +261,9 @@ fn colima_mount_budgets_refuse_over_budget_payloads() {
         let volumes = (0..72)
             .map(|index| {
                 format!(
-                    "      - workspace-volume-{index:02}:/workspace-root/acme/some/really/long/path/{index:02}/node_modules\n"
+                    "  - \"{{{{ project_name }}}}-workspace-volume-{index:02}:/workspace-root/acme/some/really/long/path/{index:02}/node_modules\"\n"
                 )
             })
-            .collect::<String>();
-        let declared = (0..72)
-            .map(|index| format!("  workspace-volume-{index:02}: {{}}\n"))
             .collect::<String>();
         fs::write(
             root.join("effigy.toml"),
@@ -281,21 +272,21 @@ fn colima_mount_budgets_refuse_over_budget_payloads() {
     default = "web"
 
     [containers.web]
-    compose_file = "infra/dev/docker-compose.yml"
     primary_service = "app"
+
+    [containers.web.services.app]
+    catalog = "web-app"
     "#,
         )
         .expect("write manifest");
-        fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-        fs::write(
-            root.join("infra/dev/docker-compose.yml"),
-            format!(
-                "services:\n  app:\n    image: alpine\n    volumes:\n{volumes}volumes:\n{declared}"
-            ),
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-app",
+            &format!("image: alpine\nvolumes:\n{volumes}"),
         )
-        .expect("compose");
+        .expect("fixture service");
 
-        let mut policy = crate::tests::fixture_policy(&root, None).expect("policy");
+        let mut policy = crate::load_container_policy(&root, None).expect("policy");
         let overlay = root.join("infra/dev/compose.overlay.yml");
         fs::write(
             &overlay,
@@ -412,26 +403,26 @@ fn colima_mount_budgets_refuse_over_budget_payloads() {
     default = "web"
 
     [containers.web]
-    compose_file = "infra/dev/docker-compose.yml"
     primary_service = "app"
+
+    [containers.web.services.app]
+    catalog = "web-app"
     "#,
         )
         .expect("write manifest");
-        fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-        fs::write(
-            root.join("infra/dev/docker-compose.yml"),
-            "services:\n  app:\n    image: example.invalid/synthetic\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-app",
+            "image: example.invalid/synthetic\n",
         )
-        .expect("write compose");
-        crate::tests::migrate_declared_compose_files(&root);
+        .expect("fixture service");
 
-        // The fixture migration wrote the project fragment, so a synthetic
-        // body is written where the render now reads it.
+        // Each synthetic body is written where the render reads the fragment.
         let fragment = root.join("infra/dev/catalog/web-app/compose.fragment.yml");
         let validate_colima = |content: &str| {
             fs::write(&fragment, content).expect("write compose");
             super::data_from::with_colima_nerdctl_preflight(|| {
-                let policy = crate::tests::fixture_prepared_policy(&root, None).expect("policy");
+                let policy = crate::prepare_container_policy(&root, None).expect("policy");
                 crate::validate_compose_backend_runtime(&root, &policy)
             })
         };
@@ -462,7 +453,7 @@ fn colima_mount_budgets_refuse_over_budget_payloads() {
         assert!(!error.to_string().contains("/run/effigy/secrets"));
 
         with_test_compose_backend(ComposeBackend::Docker, || {
-            let policy = crate::tests::fixture_prepared_policy(&root, None).expect("policy");
+            let policy = crate::prepare_container_policy(&root, None).expect("policy");
             crate::validate_compose_backend_runtime(&root, &policy)
                 .expect("Docker must not inherit Colima mount-budget refusals");
         });
@@ -474,15 +465,14 @@ fn colima_mount_budgets_refuse_over_budget_payloads() {
 /// `.effigy/runtime/compose` pair), replayed as an encoded fixture: nine binds
 /// plus twelve named volumes across 21 effective mounts.
 ///
-/// The generated input declares the bundle's long platform volume names. The
+/// The fragment declares the bundle's long platform volume names. The
 /// workspace overlay replaces every one of those targets with the compact
 /// `efv-<16 hex>` name, so only the overlay's names reach the label, and the
 /// two mask volumes are the exception Effigy deliberately leaves to Compose's
 /// `{project}_{key}` default. Volume labels are dropped from this fixture
-/// because Compose-level labels never reach `nerdctl/mounts`; the generated
-/// definitions are empty because that file is also read as a catalog
-/// fragment, and the platform-name aliases belong to the published overlay.
-fn acowtancy_generated_input(omit: &[&str]) -> String {
+/// because Compose-level labels never reach `nerdctl/mounts`; the platform-name
+/// aliases belong to the published overlay.
+fn acowtancy_service_body(omit: &[&str]) -> String {
     let mounts = [
         "acowtancy-dev-wt-8bc5e921cbe1-workspace-cargo-registry:/usr/local/cargo/registry".to_owned(),
         "acowtancy-dev-wt-8bc5e921cbe1-workspace-cargo-git:/usr/local/cargo/git".to_owned(),
@@ -497,27 +487,12 @@ fn acowtancy_generated_input(omit: &[&str]) -> String {
     ]
     .into_iter()
     .filter(|mount| !omit.contains(&mount_target(mount)))
-    .map(|mount| format!("      - {mount}"))
+    // A project volume is named under the environment's project name.
+    .map(|mount| format!("  - \"{{{{ project_name }}}}-{mount}\""))
     .collect::<Vec<_>>();
-    let definitions = [
-        "acowtancy-dev-wt-8bc5e921cbe1-workspace-cargo-registry:",
-        "acowtancy-dev-wt-8bc5e921cbe1-workspace-cargo-git:",
-        "acowtancy-dev-wt-8bc5e921cbe1-workspace-workspace-root-acowtancy-apps-farmyard-target:",
-        "acowtancy-dev-wt-8bc5e921cbe1-workspace-workspace-root-acowtancy-node-modules:",
-        "acowtancy-dev-wt-8bc5e921cbe1-workspace-workspace-root-acowtancy-packages-cattle-grid-node-modules:",
-        "acowtancy-dev-wt-8bc5e921cbe1-workspace-workspace-root-acowtancy-packages-froyo-node-modules:",
-        "acowtancy-dev-wt-8bc5e921cbe1-workspace-workspace-root-acowtancy-apps-cream-node-modules:",
-        "acowtancy-dev-wt-8bc5e921cbe1-workspace-workspace-root-acowtancy-apps-dairy-node-modules:",
-        "acowtancy-dev-wt-8bc5e921cbe1-workspace-workspace-root-acowtancy-apps-bovine-desktop-node-modules:",
-        "acowtancy-dev-wt-8bc5e921cbe1-workspace-workspace-root-acowtancy-platform-silo-target:",
-    ]
-    .into_iter()
-    .map(|name| format!("  {}: {{}}\n", name.trim_end_matches(':')))
-    .collect::<String>();
     format!(
-        "services:\n  workspace:\n    image: example.invalid/synthetic\n    volumes:\n{}\nvolumes:\n{}",
-        mounts.join("\n"),
-        definitions
+        "image: example.invalid/synthetic\nvolumes:\n{}\n",
+        mounts.join("\n")
     )
 }
 
@@ -594,22 +569,25 @@ fn acowtancy_mount_budget(checkout: &str, omit: &[&str]) -> Result<(), Container
 default = "stack"
 
 [containers.stack]
-compose_file = "infra/dev/stack.generated.compose.yml"
 primary_service = "workspace"
 project_name = "acowtancy-dev-wt-8bc5e921cbe1"
+
+[containers.stack.services.workspace]
+catalog = "stack-workspace"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/stack.generated.compose.yml"),
-        acowtancy_generated_input(omit),
+    effigy_test_support::catalog::write_catalog_service(
+        &root,
+        "stack-workspace",
+        &acowtancy_service_body(omit),
     )
-    .expect("write generated compose");
+    .expect("fixture service");
+    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
     let overlay = root.join("infra/dev/stack.workspace.compose.yml");
     fs::write(&overlay, acowtancy_workspace_overlay(checkout, omit)).expect("write overlay");
 
-    let mut policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let mut policy = crate::load_container_policy(&root, None).expect("policy");
     policy.compose_files.push(overlay);
     super::data_from::with_colima_nerdctl_preflight(|| {
         crate::validate_compose_backend_runtime(&root, &policy)
@@ -715,8 +693,10 @@ fn creation_policy_resolves_workspace_mounts_for_creation() {
     default = "web"
 
     [containers.web]
-    compose_file = "compose.yml"
     primary_service = "app"
+
+    [containers.web.services.app]
+    catalog = "web-app"
 
     [systems.dev]
     default_workspace = "app"
@@ -733,14 +713,15 @@ fn creation_policy_resolves_workspace_mounts_for_creation() {
             ),
         )
         .expect("write manifest");
-        fs::write(
-            root.join("compose.yml"),
-            "services:\n  app:\n    image: alpine:latest\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-app",
+            "image: alpine:latest\n",
         )
-        .expect("write compose");
+        .expect("fixture service");
 
         let initially_loaded =
-            crate::tests::fixture_policy(&root, Some("web")).expect("initial policy");
+            crate::load_container_policy(&root, Some("web")).expect("initial policy");
         let initial_compose = initially_loaded
             .read_compose(&initially_loaded.compose_files[0])
             .expect("initial workspace compose");
@@ -751,7 +732,7 @@ fn creation_policy_resolves_workspace_mounts_for_creation() {
         fs::create_dir(&absolute_source).expect("preparation creates absolute source");
 
         let (creation_policy, decisions) =
-            crate::tests::fixture_policy_for_creation(&root, Some("web")).expect("creation policy");
+            crate::load_container_policy_for_creation(&root, Some("web")).expect("creation policy");
         let created_compose = creation_policy
             .read_compose(&creation_policy.compose_files[0])
             .expect("creation workspace compose");
@@ -795,8 +776,10 @@ fn creation_policy_resolves_workspace_mounts_for_creation() {
     default = "web"
 
     [containers.web]
-    compose_file = "compose.yml"
     primary_service = "app"
+
+    [containers.web.services.app]
+    catalog = "web-app"
 
     [systems.dev]
     default_workspace = "app"
@@ -808,14 +791,15 @@ fn creation_policy_resolves_workspace_mounts_for_creation() {
     "#,
         )
         .expect("write manifest");
-        fs::write(
-            root.join("compose.yml"),
-            "services:\n  app:\n    image: alpine:latest\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-app",
+            "image: alpine:latest\n",
         )
-        .expect("write compose");
+        .expect("fixture service");
 
         let (policy, decisions) =
-            crate::tests::fixture_policy_for_creation(&root, Some("web")).expect("creation policy");
+            crate::load_container_policy_for_creation(&root, Some("web")).expect("creation policy");
         let compose = policy
             .read_compose(&policy.compose_files[0])
             .expect("read compose");
@@ -861,12 +845,12 @@ fn creation_policy_resolves_workspace_mounts_for_creation() {
             )
             .expect("write manifest");
 
-            let initial = crate::tests::fixture_policy(&root, Some("web")).expect("initial policy");
+            let initial = crate::load_container_policy(&root, Some("web")).expect("initial policy");
             assert_eq!(initial.compose_source, EffectiveComposeSource::Generated);
             fs::create_dir(root.join("late")).expect("preparation creates source");
 
             let (creation_policy, decisions) =
-                crate::tests::fixture_policy_for_creation(&root, Some("web"))
+                crate::load_container_policy_for_creation(&root, Some("web"))
                     .expect("creation policy");
             let compose = creation_policy
                 .read_compose(&creation_policy.compose_files[0])
@@ -928,9 +912,11 @@ alias = "{alias}"
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
 {project_name}
+
+[containers.web.services.app]
+catalog = "web-app"
 "#
         )
     }
@@ -988,8 +974,10 @@ base = {{ type = "path", dir = "{}" }}
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
                     bundle.display()
                 )
@@ -1007,12 +995,16 @@ alias = "workspace-app-reference"
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
 
+[containers.web.services.app]
+catalog = "web-app"
+
 [containers.worker]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "jobs"
+
+[containers.worker.services.jobs]
+catalog = "worker-jobs"
 "#
                 .to_owned()
             },
@@ -1025,25 +1017,27 @@ primary_service = "jobs"
     for (name, manifest, expects) in cases {
         let root = temp_repo("project-name");
         fs::write(root.join("effigy.toml"), manifest(&root)).expect("write manifest");
-        fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-        fs::write(
-            root.join("infra/dev/docker-compose.yml"),
-            "services:\n  app:\n    image: example\n",
-        )
-        .expect("compose");
+        for fragment in ["web-app", "worker-jobs"] {
+            effigy_test_support::catalog::write_catalog_service(
+                &root,
+                fragment,
+                "image: example\n",
+            )
+            .expect("fixture service");
+        }
 
         match expects {
             Expects::One(project_name) => {
                 let policy = {
                     let _lock = crate::test_env_lock();
-                    crate::tests::fixture_policy(&root, None).expect(name)
+                    crate::load_container_policy(&root, None).expect(name)
                 };
                 assert_eq!(policy.project_name, project_name, "{name}");
             }
             Expects::RepoName => {
                 let policy = {
                     let _lock = crate::test_env_lock();
-                    crate::tests::fixture_policy(&root, None).expect(name)
+                    crate::load_container_policy(&root, None).expect(name)
                 };
                 // A compose project name is the fixture's repo name, lowercased.
                 let expected = format!(
@@ -1056,7 +1050,7 @@ primary_service = "jobs"
                 assert_eq!(policy.project_name, expected, "{name}");
             }
             Expects::Two(web, worker) => {
-                let policies = crate::tests::fixture_all_policies(&root).expect(name);
+                let policies = crate::load_all_container_policies(&root).expect(name);
                 assert_eq!(policies.len(), 2, "{name}");
                 assert_eq!(policies[0].name, "web", "{name}");
                 assert_eq!(policies[0].project_name, web, "{name}");
@@ -1078,25 +1072,31 @@ primary_service = "jobs"
     default = "web"
 
     [containers.web]
-    compose_file = "infra/dev/docker-compose.yml"
     primary_service = "app"
     project_name = "workspace-app-reference-dev"
 
+    [containers.web.services.app]
+    catalog = "web-app"
+
     [containers.worker]
-    compose_file = "infra/dev/docker-compose.yml"
     primary_service = "jobs"
     project_name = "workspace-app-reference-dev"
+
+    [containers.worker.services.jobs]
+    catalog = "worker-jobs"
     "#,
         )
         .expect("write manifest");
-        fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-        fs::write(
-            root.join("infra/dev/docker-compose.yml"),
-            "services:\n  app:\n    image: example\n",
-        )
-        .expect("compose");
+        for fragment in ["web-app", "worker-jobs"] {
+            effigy_test_support::catalog::write_catalog_service(
+                &root,
+                fragment,
+                "image: example\n",
+            )
+            .expect("fixture service");
+        }
 
-        let error = crate::tests::fixture_policy(&root, None).expect_err("should fail");
+        let error = crate::load_container_policy(&root, None).expect_err("should fail");
         match error {
             ContainerPolicyError::TaskInvocation(message) => assert_eq!(
                 message,
@@ -1119,8 +1119,10 @@ fn creation_policy_skips_removed_optional_source_without_creating_it() {
 default = "web"
 
 [containers.web]
-compose_file = "compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [systems.dev]
 default_workspace = "app"
@@ -1132,17 +1134,14 @@ mounts = ["early:/workspace-root/early:ro"]
 "#,
     )
     .expect("write manifest");
-    fs::write(
-        root.join("compose.yml"),
-        "services:\n  app:\n    image: alpine:latest\n",
-    )
-    .expect("write compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: alpine:latest\n")
+        .expect("fixture service");
 
-    let _initial = crate::tests::fixture_policy(&root, Some("web")).expect("initial policy");
+    let _initial = crate::load_container_policy(&root, Some("web")).expect("initial policy");
     fs::remove_dir_all(&source).expect("preparation removes source");
 
     let (creation_policy, decisions) =
-        crate::tests::fixture_policy_for_creation(&root, Some("web")).expect("creation policy");
+        crate::load_container_policy_for_creation(&root, Some("web")).expect("creation policy");
     let created_compose = creation_policy
         .read_compose(&creation_policy.compose_files[0])
         .expect("creation workspace compose");
@@ -1181,19 +1180,17 @@ fn a_creation_policy_load_reports_each_preparation_stage_in_order() {
 default = "web"
 
 [containers.web]
-compose_file = "compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::write(
-        root.join("compose.yml"),
-        "services:\n  app:\n    image: alpine:latest\n",
-    )
-    .expect("write compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: alpine:latest\n")
+        .expect("fixture service");
 
     let mut stages = Vec::new();
-    crate::tests::migrate_declared_compose_files(&root);
     let (_policy, _decisions) =
         crate::load_container_policy_for_creation_observed(&root, Some("web"), &mut |stage| {
             stages.push(stage)
@@ -1231,8 +1228,10 @@ fn creation_policy_refuses_unreadable_optional_source_instead_of_skipping() {
 default = "web"
 
 [containers.web]
-compose_file = "compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [systems.dev]
 default_workspace = "app"
@@ -1244,13 +1243,10 @@ mounts = ["blocked/source:/workspace-root/blocked:ro"]
 "#,
     )
     .expect("write manifest");
-    fs::write(
-        root.join("compose.yml"),
-        "services:\n  app:\n    image: alpine:latest\n",
-    )
-    .expect("write compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: alpine:latest\n")
+        .expect("fixture service");
 
-    let error = crate::tests::fixture_policy_for_creation(&root, Some("web"))
+    let error = crate::load_container_policy_for_creation(&root, Some("web"))
         .expect_err("ENOTDIR is not evidence that the optional source is absent");
 
     assert!(error.to_string().contains("workspace extra mount source"));
@@ -1317,7 +1313,7 @@ mounts = [{ member = "underlay", target = "/workspace-root/underlay" }]
 
     let policy = {
         let _lock = crate::test_env_lock();
-        crate::tests::fixture_policy(&root, Some("stack")).expect("policy")
+        crate::load_container_policy(&root, Some("stack")).expect("policy")
     };
 
     let rewritten = policy
@@ -1337,7 +1333,7 @@ mounts = [{ member = "underlay", target = "/workspace-root/underlay" }]
 }
 
 #[test]
-fn translated_compose_ports_follow_catalog_port_policy() {
+fn fragment_ports_follow_catalog_port_policy() {
     let _lock = crate::test_env_lock();
     let root = temp_repo("direct-compose-inferred-ports");
     fs::write(
@@ -1347,33 +1343,32 @@ fn translated_compose_ports_follow_catalog_port_policy() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "workspace"
+
+[containers.web.services.workspace]
+catalog = "web-workspace"
+
+[containers.web.services.mailpit]
+catalog = "web-mailpit"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        r#"
-services:
-  workspace:
-    image: alpine
-    ports:
-      - "41001:41001"
-      - "127.0.0.1:41002:41002"
-  mailpit:
-    image: axllent/mailpit:latest
-    ports:
-      - target: 8025
-        published: 8025
-"#,
+    effigy_test_support::catalog::write_catalog_service(
+        &root,
+        "web-workspace",
+        "image: alpine\nports:\n  - \"41001:41001\"\n  - \"41002:41002\"\n",
     )
-    .expect("compose");
+    .expect("fixture service");
+    effigy_test_support::catalog::write_catalog_service(
+        &root,
+        "web-mailpit",
+        "image: axllent/mailpit:latest\nports:\n  - \"8025:8025\"\n",
+    )
+    .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
 
-    // Translated ports follow catalog port policy: every published container
+    // Fragment ports follow catalog port policy: every published container
     // port is kept, and Prepare assigns the host side.
     assert!(!policy.ports_declared_explicitly);
     let mut declared = policy.declared_ports.clone();
@@ -1409,25 +1404,23 @@ fn validate_container_policy_rejects_mounts_outside_repo() {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [containers.web.host]
 mounts = ["../outside:/workspace/outside"]
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
     // Host-mount resolution moved to intake (see `mount_spec`), so the
     // repo-escape check now fires at policy-load time, not at later
     // `validate_container_policy`.
-    let error = crate::tests::fixture_policy(&root, None).expect_err("should fail");
+    let error = crate::load_container_policy(&root, None).expect_err("should fail");
     assert!(error.to_string().contains("escapes the repo root"));
 }
 
@@ -1444,19 +1437,17 @@ fn validate_compose_backend_runtime_rejects_temp_root_repo_for_colima_nerdctl() 
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     let error = with_test_compose_backend(ComposeBackend::ColimaNerdctl, || {
         crate::validate_compose_backend_runtime(&root, &policy).expect_err("should fail")
     });
@@ -1479,18 +1470,20 @@ fn validate_compose_backend_runtime_refuses_unmodelled_mount_inputs_for_colima_o
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example.invalid/synthetic\n",
+    effigy_test_support::catalog::write_catalog_service(
+        &root,
+        "web-app",
+        "image: example.invalid/synthetic\n",
     )
-    .expect("compose");
-    let mut policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    .expect("fixture service");
+    let mut policy = crate::load_container_policy(&root, None).expect("policy");
     let overlay = root.join("infra/dev/compose.overlay.yml");
     policy.compose_files.push(overlay.clone());
 
@@ -1602,19 +1595,17 @@ default = "web"
 
 [containers.web]
 startup = "detached"
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 "#,
     )
     .expect("write manifest");
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+        .expect("fixture service");
 
-    let policy = crate::tests::fixture_policy(&root, None).expect("policy");
+    let policy = crate::load_container_policy(&root, None).expect("policy");
     assert_eq!(
         effective_attach_mode(&policy, false, false),
         EffectiveAttachMode::Detached
@@ -1846,7 +1837,7 @@ working_dir = "/var/www/html"
         ),
     )
     .expect("write manifest");
-    crate::tests::fixture_policy(&root, Some("web")).expect("rendered policy")
+    crate::load_container_policy(&root, Some("web")).expect("rendered policy")
 }
 
 #[test]

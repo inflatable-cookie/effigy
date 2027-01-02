@@ -5,7 +5,6 @@
     "effigy.command.v1": "payload-schemas/effigy.command.v1.json",
     "effigy.container.down.v1": "payload-schemas/effigy.container.down.v1.json",
     "effigy.container.hosts.v1": "payload-schemas/effigy.container.hosts.v1.json",
-    "effigy.container.migrate.v1": "payload-schemas/effigy.container.migrate.v1.json",
     "effigy.container.render.v1": "payload-schemas/effigy.container.render.v1.json",
     "effigy.container.status.v1": "payload-schemas/effigy.container.status.v1.json",
     "effigy.container.up.v1": "payload-schemas/effigy.container.up.v1.json",
@@ -216,13 +215,6 @@
       "status": "active",
       "isolated_home": true,
       "expect_failure": true
-    },
-    {
-      "schema": "effigy.container.migrate.v1",
-      "schema_version": 1,
-      "command": "effigy container migrate web --json --repo <fixture_container_migrate>",
-      "surface": "compose_file migration to project catalog fragments",
-      "status": "active"
     },
     {
       "schema": "effigy.release.plan.v1",

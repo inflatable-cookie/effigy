@@ -41,8 +41,7 @@ const CONTAINER: &str = "private-exit141-app-1";
 const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const WORKING_DIR: &str = "/workspace-root/app";
 
-const MANIFEST: &str = "[containers]\ndefault = \"web\"\n[containers.web]\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace-root/app\"\nproject_name = \"private-exit141\"\nprofile = \"private-exit141\"\n";
-const COMPOSE: &str = "services:\n  app:\n    image: fixture.invalid/app\n";
+const MANIFEST: &str = "[containers]\ndefault = \"web\"\n[containers.web]\nprimary_service = \"app\"\nworking_dir = \"/workspace-root/app\"\nproject_name = \"private-exit141\"\nprofile = \"private-exit141\"\n[containers.web.services.app]\ncatalog = \"web-app\"\n";
 
 /// The strict fake runtime. It models only the observations and effects these
 /// controls need, refuses everything else with exit 90, and records every
@@ -436,7 +435,12 @@ impl Fixture {
             write_script(&root.join("bin").join(name), &runtime);
         }
         fs::write(root.join("effigy.toml"), MANIFEST).expect("private manifest");
-        fs::write(root.join("compose.yml"), COMPOSE).expect("private compose declaration");
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-app",
+            "image: fixture.invalid/app\n",
+        )
+        .expect("fixture service");
         let fixture = Self {
             _dir: Some(dir),
             root,
@@ -822,7 +826,7 @@ fn inventory_and_ownership_child() {
     std::env::set_current_dir(&root).expect("private fixture cwd");
     let fixture = Fixture::attach(root.clone());
     let policy = crate::with_test_effigy_home(&root.join("home"), || {
-        crate::tests::fixture_policy(&root, None)
+        crate::load_container_policy(&root, None)
     })
     .expect("private container policy");
     crate::with_test_compose_backend(crate::compose::ComposeBackend::Docker, || {

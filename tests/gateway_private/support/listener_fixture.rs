@@ -326,7 +326,7 @@ pub(crate) fn write_listener_fixture_manifest(fixture: ListenerFixtureManifest<'
         readiness_delay_ms,
     );
     let manifest = format!(
-        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[[containers.web.host_processes]]\nname = \"consumer\"\nrun = {}\ndepends_on = [\"app\"]\nrestart = \"always\"\nrestart_delay_ms = 100\n\n[[containers.web.host_processes]]\nname = \"app\"\nrun = {}\nrestart = \"on-failure\"\nrestart_delay_ms = 100\n\n[containers.web.host_processes.env]\n{}\n[containers.web.host_processes.listener]\nbind = {}\n\n[containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = {}\n\n[containers.web.host_processes.listener.route]\ndomain = {}\ntls = true\n",
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {}\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n\n[[containers.web.host_processes]]\nname = \"consumer\"\nrun = {}\ndepends_on = [\"app\"]\nrestart = \"always\"\nrestart_delay_ms = 100\n\n[[containers.web.host_processes]]\nname = \"app\"\nrun = {}\nrestart = \"on-failure\"\nrestart_delay_ms = 100\n\n[containers.web.host_processes.env]\n{}\n[containers.web.host_processes.listener]\nbind = {}\n\n[containers.web.host_processes.listener.readiness]\npath = \"/health\"\nstatus = 200\ntimeout_secs = {}\n\n[containers.web.host_processes.listener.route]\ndomain = {}\ntls = true\n",
         toml_quote(profile),
         toml_quote(consumer_run),
         toml_quote(LISTENER_FIXTURE_RUN),
@@ -336,7 +336,8 @@ pub(crate) fn write_listener_fixture_manifest(fixture: ListenerFixtureManifest<'
         toml_quote(domain),
     );
     fs::write(checkout.join("effigy.toml"), manifest).expect("write managed listener config");
-    crate::compose_migration::migrate_declared(checkout);
+    effigy_test_support::catalog::write_catalog_service(checkout, "web-app", "image: fixture\n")
+        .expect("fixture service");
 }
 
 /// One managed listener in the leader-exit fixture: its declared restart
@@ -361,7 +362,7 @@ pub(crate) fn write_leader_exit_manifest(
     listeners: &[LeaderExitListener<'_>],
 ) {
     let mut manifest = format!(
-        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {}\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n",
+        "[containers]\ndefault = \"web\"\n\n[containers.web]\ndriver = \"colima\"\nprofile = {}\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n",
         toml_quote(profile)
     );
     for listener in listeners {
@@ -383,5 +384,6 @@ pub(crate) fn write_leader_exit_manifest(
         ));
     }
     fs::write(checkout.join("effigy.toml"), manifest).expect("write leader exit config");
-    crate::compose_migration::migrate_declared(checkout);
+    effigy_test_support::catalog::write_catalog_service(checkout, "web-app", "image: fixture\n")
+        .expect("fixture service");
 }

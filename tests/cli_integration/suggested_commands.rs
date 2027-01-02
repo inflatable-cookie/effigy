@@ -93,7 +93,11 @@ fn every_suggested_effigy_command_parses_under_this_grammar() {
         let text = std::fs::read_to_string(&file).expect("read source file");
         for (line, literal) in string_literals(&text) {
             for (start, span) in backtick_spans(&literal) {
-                if !is_effigy_form(&span) || is_refusal(&literal, start) || is_retired(&span) {
+                if !is_effigy_form(&span)
+                    || is_refusal(&literal, start)
+                    || is_retired(&span)
+                    || is_older_version_form(&literal, start)
+                {
                     continue;
                 }
                 let Some(normalised) = normalise(&span) else {
@@ -185,6 +189,41 @@ fn is_refusal(literal: &str, span_start: usize) -> bool {
     }
     let after = &literal[span_start..];
     REFUSAL_MARKERS.iter().any(|marker| after.contains(marker))
+}
+
+/// A suggestion that names an older Effigy version's own command, such as the
+/// `effigy container migrate` that only v0.21.0 still has. The message says
+/// which version runs it, so this checkout's grammar is not the one to parse it
+/// with. Only two spellings count: "the last version that can: `…`" right
+/// before the form, and "`…` with v0.x.y" right after it. Any other suggestion
+/// in the same literal is still parsed.
+fn is_older_version_form(literal: &str, span_start: usize) -> bool {
+    let before = literal[..span_start].trim_end_matches('`').trim_end();
+    if before.ends_with("the last version that can:") {
+        return true;
+    }
+    literal[span_start..]
+        .split_once('`')
+        .is_some_and(|(_, rest)| rest.trim_start().starts_with("with v0."))
+}
+
+#[test]
+fn a_form_is_older_version_only_when_the_message_names_the_version() {
+    for literal in [
+        "v0.21.0 is the last version that can: `effigy container migrate` there writes it.",
+        "Run `effigy container migrate web` with v0.21.0, or declare services.",
+    ] {
+        let start = literal.find("effigy").expect("form");
+        assert!(is_older_version_form(literal, start), "{literal}");
+    }
+    for literal in [
+        "Run `effigy container migrate web` to convert it.",
+        "Run `effigy doctor`; v0.21.0 is the last version that can convert it.",
+        "Use `effigy tasks` with the installed binary.",
+    ] {
+        let start = literal.find("effigy").expect("form");
+        assert!(!is_older_version_form(literal, start), "{literal}");
+    }
 }
 
 fn is_retired(span: &str) -> bool {

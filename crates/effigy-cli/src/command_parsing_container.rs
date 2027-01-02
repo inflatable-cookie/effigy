@@ -13,6 +13,8 @@ const FS_RELAY: &str = "__fs-relay";
 
 const CONTAINER_EJECT_RETIRED_ERROR: &str = "`effigy container eject` is retired in v0.15 with `compose_file`: generated Compose stays internal. Run `effigy container render <NAME>` to read the exact render, and customise a service with a project catalog fragment under `infra/dev/catalog/`";
 
+const CONTAINER_MIGRATE_REMOVED_ERROR: &str = "`effigy container migrate` was removed with `compose_file`: v0.21.0 is the last version that can convert a Compose file. Declare the services under `[containers.<NAME>.services]` with project catalog fragments under `infra/dev/catalog/`";
+
 const NAMED_CONTAINER_RETIRE_ERROR: &str = "`effigy container <NAME> retire` is unsupported; use `effigy container retire` for the checkout or `effigy container retire --scope <TOKEN>` for one recorded scope";
 
 pub(super) fn parse_container_command<I>(args: I) -> Result<Command, CliParseError>
@@ -50,9 +52,9 @@ where
         FS_RELAY => {
             parse_container_render(name, args, |name| ContainerSubcommand::FsRelay { name })
         }
-        "migrate" => {
-            parse_container_render(name, args, |name| ContainerSubcommand::Migrate { name })
-        }
+        "migrate" => Err(CliParseError::InvalidArguments(
+            CONTAINER_MIGRATE_REMOVED_ERROR.to_owned(),
+        )),
         "up" => parse_container_up(name, args),
         "down" => parse_container_down(name, args),
         "status" => parse_container_status(name, args),
@@ -432,7 +434,7 @@ where
     }))
 }
 
-/// `render` and `migrate` share one grammar: an optional name, `--repo`, `--json`.
+/// `render` and the internal `__fs-relay` share one grammar: an optional name, `--repo`, `--json`.
 fn parse_container_render<I>(
     mut name: Option<String>,
     args: I,

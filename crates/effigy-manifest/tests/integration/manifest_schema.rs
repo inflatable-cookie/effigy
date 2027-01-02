@@ -29,8 +29,6 @@ fn loader_result(document: &toml::Value) -> Result<TaskManifest, toml::de::Error
 
 /// Every shorthand, alias and hand-written deserializer in one document.
 const EVERY_SHAPE: &str = r#"
-shell = { run = "exec zsh" }
-
 [manifest]
 include = ["one.toml", { path = "two.toml" }]
 extend = ["three.toml"]
@@ -39,7 +37,6 @@ minimum_effigy_version = "0.15.0"
 [catalog]
 alias = "app"
 members = { web = "apps/web" }
-graph = { segmented = true }
 
 [catalog.sources.shared]
 type = "git"
@@ -98,9 +95,6 @@ format = "markdown"
 
 [scan.duplicate_blocks]
 warn = 10
-
-[scan.dead_code]
-warn = 1
 
 [env_schema]
 enabled = true
@@ -286,6 +280,12 @@ fn the_schema_refuses_what_the_loader_refuses() {
         "[package_manager]\ntypescript = \"pnpm\"",
         "[scan.god_files]\nthreshold = 500",
         "[scan.duplicate_blocks]\nthreshold = 20",
+        "shell = { run = \"exec zsh\" }",
+        "[demos.a]\nrun = \"true\"",
+        "[distribution.package]\nname = \"tool\"",
+        "[scan.dead_code]\nwarn = 1",
+        "[catalog.graph]\nsegmented = true",
+        "[containers.web]\ncompose_file = \"compose.yml\"",
         "[docs_policy.next-actions.a]\nindex = \"docs/README.md\"\nheading = \"Next\"\nallowlist_file = \"docs/allow.txt\"",
         "[docs_policy.next_actions.a]\nindex = \"docs/README.md\"\nheading = \"Next\"\nallowlist-file = \"docs/allow.txt\"",
         "[containers.web]\nunknown = 1",

@@ -133,10 +133,6 @@
           "description": "Catalog alias used as the selector prefix for this catalog.",
           "type": "string"
         },
-        "graph": {
-          "deprecated": true,
-          "description": "Removed in v0.15. Loads and is ignored."
-        },
         "members": {
           "additionalProperties": {
             "type": "string"
@@ -282,10 +278,6 @@
           "default": false,
           "description": "Own one Compose identity per checkout even when the checkout keeps\nprimary-checkout behaviour. The identity's suffix is derived from the\ncanonical checkout path, so two primary checkouts on one host never\nshare this environment's project while repeated commands in one\ncheckout reuse it. Runtime-scoped checkouts keep their generation\ntoken. Contradicts `share_runtime_identity`.",
           "type": "boolean"
-        },
-        "compose_file": {
-          "description": "Compose file for a direct Compose environment, relative to the repository root.",
-          "type": "string"
         },
         "data": {
           "$ref": "#/$defs/ManifestContainerDataConfig",
@@ -926,8 +918,9 @@
           "type": "object"
         },
         "sources": {
+          "default": false,
           "deprecated": true,
-          "description": "Removed in v0.16. Loads and is ignored."
+          "description": "Removed in v0.16: the cross-repository docs profile. Accepted only so\nan older manifest still loads; nothing reads it and validation names it\nonce so the owner can delete the table."
         }
       },
       "type": "object"
@@ -2136,45 +2129,13 @@
     "ManifestScanConfig": {
       "additionalProperties": false,
       "properties": {
-        "attention_markers": {
-          "deprecated": true,
-          "description": "`[scan.attention_markers]` is ignored; search markers with `rg -n 'TODO|FIXME' <path>` instead"
-        },
-        "boundary_violations": {
-          "deprecated": true,
-          "description": "`[scan.boundary_violations]` is ignored; the graph-backed boundary layers are gone and have no replacement"
-        },
-        "comment_ratio": {
-          "deprecated": true,
-          "description": "`[scan.comment_ratio]` is ignored; the scanner was removed and has no replacement"
-        },
-        "dead_code": {
-          "deprecated": true,
-          "description": "`[scan.dead_code]` is ignored; the graph-backed scanner is gone and has no replacement"
-        },
         "duplicate_blocks": {
           "$ref": "#/$defs/ManifestDuplicateBlocksConfig",
           "description": "Duplicate-block scanner thresholds use normalized code-only line spans."
         },
-        "generated_assets": {
-          "deprecated": true,
-          "description": "`[scan.generated_assets]` is ignored; keep bulky generated output out of versioned paths with `.gitignore`"
-        },
-        "generated_in_src": {
-          "deprecated": true,
-          "description": "`[scan.generated_in_src]` is ignored; keep generated output outside source trees"
-        },
         "god_files": {
           "$ref": "#/$defs/ManifestGodFilesConfig",
           "description": "Oversized code-file scanner thresholds use code-only lines."
-        },
-        "stale_suppressions": {
-          "deprecated": true,
-          "description": "`[scan.stale_suppressions]` is ignored; let each tool report its own unused suppressions"
-        },
-        "validation_gaps": {
-          "deprecated": true,
-          "description": "`[scan.validation_gaps]` is ignored; use `effigy test --plan` to choose tests for changed files"
         }
       },
       "type": "object"
@@ -2765,18 +2726,10 @@
       "$ref": "#/$defs/ManifestDefer",
       "description": "Where selectors this catalog does not define are sent."
     },
-    "demos": {
-      "deprecated": true,
-      "description": "Removed in v0.15. Loads and is ignored."
-    },
     "deploy": {
       "additionalProperties": true,
       "description": "Raw `[deploy...]` tables retained for compatibility; `[deploy.model]` is read only for dev route ownership.\n\nThe built-in `effigy deploy` commands were removed (Q-003), but existing\nmanifests and bundles still declare `[deploy.model]` and `[deploy.*]`\ntables. Only `[deploy.model]` is read at runtime, to resolve managed dev\nroute ownership.",
       "type": "object"
-    },
-    "distribution": {
-      "deprecated": true,
-      "description": "Removed in v0.15. Loads and is ignored."
     },
     "docs_policy": {
       "$ref": "#/$defs/ManifestDocsPolicyConfig",
@@ -2820,10 +2773,6 @@
     "secrets": {
       "$ref": "#/$defs/ManifestSecretsConfig",
       "description": "Declared secrets and the backend that holds them."
-    },
-    "shell": {
-      "deprecated": true,
-      "description": "Removed in v0.15. Loads and is ignored."
     },
     "sources": {
       "additionalProperties": {

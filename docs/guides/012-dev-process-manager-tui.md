@@ -256,8 +256,7 @@ Managed shell tabs always use:
 - `exec ${SHELL:-/bin/zsh} -i`
 
 `[shell]` was removed in v0.15: there is no manifest override. A manifest that
-still declares it loads, and the table is ignored with one deprecation notice
-per manifest.
+still declares it is refused, and the error says to delete the section.
 
 ## 5) Profile Example
 

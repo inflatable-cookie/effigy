@@ -350,12 +350,8 @@ fn run_manifest_task_run_array_rhai_steps_support_container_helpers() {
 }
 
 fn write_container_fixture(root: &std::path::Path) {
-    fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-    fs::write(
-        root.join("infra/dev/docker-compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("write compose");
+    effigy_test_support::catalog::write_catalog_service(root, "web-app", "image: example\n")
+        .expect("fixture service");
     fs::create_dir_all(root.join("scripts")).expect("mkdir script dir");
     fs::write(
         root.join("scripts/container-helpers.rhai"),
@@ -383,9 +379,11 @@ default = "web"
 driver = "colima"
 startup = "detached"
 profile = "dev"
-compose_file = "infra/dev/docker-compose.yml"
 project_name = "fixture-web-dev"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [containers.web.lifecycle]
 on_task_exit = "stop"
@@ -396,9 +394,6 @@ detach_timeout_secs = 1
 mounts = ["./:/workspace"]
 "#,
     );
-    // The manifest predates the `compose_file` retirement; migrate it once to
-    // the project catalog fragments a migrated consumer's checkout has.
-    crate::runner::test_support::migrate_declared_compose_files(root);
 }
 
 pub(super) fn install_fake_container_runtime(root: &std::path::Path) -> std::path::PathBuf {

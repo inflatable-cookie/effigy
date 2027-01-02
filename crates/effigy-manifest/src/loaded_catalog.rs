@@ -133,38 +133,7 @@ pub struct DeferredCommand {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-
-    #[test]
-    fn a_retired_catalog_graph_table_is_ignored_with_its_replacement() {
-        for fields in [
-            "",
-            "segmented = true",
-            "segmented = true\nindependent = true",
-            "independent = true",
-            "store = 'custom.db'",
-        ] {
-            let body = format!(
-                "[catalog]\nalias = 'bovine'\n[catalog.graph]\n{fields}\n\n[tasks.build]\nrun = 'true'\n"
-            );
-            let manifest = toml::from_str::<TaskManifest>(&body).expect("retired table loads");
-            assert_eq!(
-                manifest
-                    .catalog
-                    .as_ref()
-                    .and_then(|catalog| catalog.alias.clone()),
-                Some("bovine".to_owned())
-            );
-            let notice = manifest
-                .retired_config
-                .notice(&PathBuf::from("effigy.toml"))
-                .expect("one notice");
-            assert!(notice.contains("[catalog.graph]"), "{notice}");
-            assert!(notice.contains("no replacement"), "{notice}");
-        }
-    }
 
     /// Only "no catalog declares this task" is a fallback-eligible class; an
     /// unreadable graph and an ambiguous selection stay distinct so a caller

@@ -5,6 +5,7 @@ const CATALOG: &str = "`effigy catalog` was removed with ambient catalog discove
 const GRAPH: &str = "`effigy graph` was removed in v0.15 with no replacement: the code graph, its SQLite index and the graph-backed scanners are gone. Use `rg` to navigate code, `docs/README.md` for the documentation index, and `effigy test --plan` to choose tests. See the v0.15.0 Removed entry in CHANGELOG.md";
 const GATEWAY_REPAIR: &str = "`effigy gateway repair` is retired in v0.15: a dead owner's route and loopback address are reclaimed automatically, and a live owner refuses by name. Retry `effigy container up`; if another checkout still serves the domain, stop it there with `effigy container down`";
 const GATEWAY_HANDOFF: &str = "`effigy gateway setup-listener-handoff`, `listener-handoff-status` and `remove-listener-handoff` are retired in v0.15 (Q-009); there is no replacement: the gateway runs as your user, so use `effigy gateway up` and `effigy gateway status`. See CHANGELOG.md `[Unreleased]`";
+const CONTAINER_MIGRATE: &str = "`effigy container migrate` was removed with `compose_file`: v0.21.0 is the last version that can convert a Compose file. Declare the services under `[containers.<NAME>.services]` with project catalog fragments under `infra/dev/catalog/`";
 const DEPLOY: &str = "`effigy deploy` was removed: deployment belongs in each project's own scripts. Define a `[tasks.deploy]` task in `effigy.toml` to run `effigy deploy …` (see CHANGELOG.md)";
 
 #[test]
@@ -23,6 +24,9 @@ fn retired_spellings_refuse_with_exact_messages() {
             "container web eject",
             "`effigy container eject` is retired in v0.15 with `compose_file`: generated Compose stays internal. Run `effigy container render <NAME>` to read the exact render, and customise a service with a project catalog fragment under `infra/dev/catalog/`",
         ),
+        ("container migrate", CONTAINER_MIGRATE),
+        ("container migrate linux-release --json", CONTAINER_MIGRATE),
+        ("container linux-release migrate --json", CONTAINER_MIGRATE),
         (
             "system up",
             "`effigy system up` is retired in v0.15. Run `effigy container up` to start the environment. See CHANGELOG.md `[Unreleased]` > Removed for the v0.15 surface cut",

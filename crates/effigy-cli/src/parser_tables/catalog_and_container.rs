@@ -161,13 +161,6 @@ fn container_argv_parses() {
     use ContainerProfileSubcommand as Prof;
     use ContainerSubcommand as Sub;
 
-    let mig = c(
-        Sub::Migrate {
-            name: Some("linux-release".into()),
-        },
-        None,
-        true,
-    );
     let ren = c(
         Sub::Render {
             name: Some("web".into()),
@@ -192,8 +185,6 @@ fn container_argv_parses() {
 
     super::assert_cmd_rows(&[
         ("catalogue list", super::task("catalogue", &["list"])),
-        ("container migrate linux-release --json", mig.clone()),
-        ("container linux-release migrate --json", mig),
         ("container render web --json", ren.clone()),
         ("container web render --json", ren),
         ("uninstall", uninst(false, false, false)),

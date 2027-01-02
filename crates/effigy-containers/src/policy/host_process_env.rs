@@ -712,8 +712,10 @@ mod tests {
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [[containers.web.host_processes]]
 name = "api"
@@ -722,13 +724,9 @@ env = { DATABASE_URL = "postgres://app@127.0.0.1:${service.postgress.port}/app" 
 "#,
         )
         .expect("write manifest");
-        std::fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-        std::fs::write(
-            root.join("infra/dev/docker-compose.yml"),
-            "services:\n  app:\n    image: example\n",
-        )
-        .expect("compose");
-        let error = crate::tests::fixture_policy(&root, None).expect_err("the typo fails at load");
+        effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: example\n")
+            .expect("fixture service");
+        let error = crate::load_container_policy(&root, None).expect_err("the typo fails at load");
         assert_eq!(
             error.to_string(),
             "host process `api` env `DATABASE_URL` uses unknown reference `${service.postgress.port}`: valid references are `${service.<name>.host}` and `${service.<name>.port}` (services: app), `${route.<domain>.public_url}` (routes: none), `${host_process.<name>.public_url}` and `${host_process.<name>.internal_url}` (host processes: none), `${domains}`, `${apex}` and `${gateway.https_port}`"
@@ -758,8 +756,10 @@ env = { DATABASE_URL = "postgres://app@127.0.0.1:${service.postgress.port}/app" 
 default = "web"
 
 [containers.web]
-compose_file = "infra/dev/docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [containers.web.dns]
 base_domain = "acme.test"
@@ -784,13 +784,13 @@ tls = true
 "#,
         )
         .expect("write manifest");
-        std::fs::create_dir_all(root.join("infra/dev")).expect("mkdir compose dir");
-        std::fs::write(
-            root.join("infra/dev/docker-compose.yml"),
-            "services:\n  app:\n    image: example\n    ports:\n      - \"127.0.0.1:0:3000\"\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-app",
+            "image: example\nports:\n  - \"0:3000\"\n",
         )
-        .expect("compose");
-        let policy = crate::tests::fixture_policy(&root, None).expect("policy loads");
+        .expect("fixture service");
+        let policy = crate::load_container_policy(&root, None).expect("policy loads");
         let facts = HostProcessEnvFacts::for_policy(&policy).expect("facts");
         assert_eq!(facts.apex.as_deref(), Some("acme.test"));
         assert_eq!(facts.routes["api.acme.test"], "https://api.acme.test");

@@ -179,11 +179,8 @@ fn cli_selector_plan_does_not_run_deferral_fallback() {
 #[test]
 fn cli_selector_plan_describes_workspace_shell_task_without_run() {
     let root = temp_workspace("cli-plan-workspace-shell");
-    fs::write(
-        root.join("docker-compose.yml"),
-        "services:\n  app:\n    image: busybox\n",
-    )
-    .expect("write compose file");
+    effigy_test_support::catalog::write_catalog_service(&root, "web-app", "image: busybox\n")
+        .expect("fixture service");
     fs::write(
         root.join("effigy.toml"),
         r#"
@@ -191,8 +188,10 @@ fn cli_selector_plan_describes_workspace_shell_task_without_run() {
 default = "web"
 
 [containers.web]
-compose_file = "docker-compose.yml"
 primary_service = "app"
+
+[containers.web.services.app]
+catalog = "web-app"
 
 [systems]
 default = "dev"
@@ -209,7 +208,6 @@ workspace = "app"
 "#,
     )
     .expect("write manifest");
-    crate::compose_migration::migrate_declared(&root);
 
     let output = run_json_cli_command(&root, &["dev", "--plan"]);
     assert!(

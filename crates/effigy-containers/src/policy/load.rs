@@ -63,27 +63,7 @@ pub fn load_workspace_policy_for_inspection(
     requested_name: Option<&str>,
     workspace: Option<&ManifestWorkspaceConfig>,
 ) -> Result<EffectiveContainerPolicy, ContainerPolicyError> {
-    load_policy(
-        repo_root,
-        requested_name,
-        workspace,
-        false,
-        false,
-        false,
-        None,
-    )
-    .map(|(policy, _)| policy)
-}
-
-/// Resolve the pre-migration declaration of one environment whose
-/// `compose_file` `effigy container migrate` is about to rewrite. This is the
-/// only caller that reads the retired key: it renders exactly what the
-/// migration writes, so `migrate` can prove the render is unchanged.
-pub fn load_container_policy_for_migration(
-    repo_root: &Path,
-    requested_name: Option<&str>,
-) -> Result<EffectiveContainerPolicy, ContainerPolicyError> {
-    load_policy(repo_root, requested_name, None, false, true, true, None).map(|(policy, _)| policy)
+    load_policy(repo_root, requested_name, workspace, false, false, None).map(|(policy, _)| policy)
 }
 
 /// Resolve user-global library mounts for the manifest's declared bundle.
@@ -236,15 +216,7 @@ fn creation_policy(
     stage: &mut dyn FnMut(CreationPolicyStage),
     publish: impl FnOnce(&EffectiveContainerPolicy) -> Result<(), ContainerPolicyError>,
 ) -> Result<(EffectiveContainerPolicy, Vec<WorkspaceExtraMountDecision>), ContainerPolicyError> {
-    let (declared, _) = load_policy(
-        repo_root,
-        requested_name,
-        None,
-        false,
-        false,
-        true,
-        Some(stage),
-    )?;
+    let (declared, _) = load_policy(repo_root, requested_name, None, false, true, Some(stage))?;
     stage(CreationPolicyStage::RenderInputs);
     super::render::prepare_inputs(&declared)?;
     stage(CreationPolicyStage::ResolvedDeclaration);
@@ -276,7 +248,6 @@ fn load_container_policy_with_workspace_decisions(
         requested_name,
         workspace_override,
         record_optional_extra_mount_decisions,
-        false,
         true,
         None,
     )
@@ -287,7 +258,6 @@ fn load_policy(
     requested_name: Option<&str>,
     workspace_override: Option<&ManifestWorkspaceConfig>,
     record_optional_extra_mount_decisions: bool,
-    translate_retired_compose_file: bool,
     require_recorded_backend: bool,
     creation_stage: Option<&mut dyn FnMut(CreationPolicyStage)>,
 ) -> Result<(EffectiveContainerPolicy, Vec<WorkspaceExtraMountDecision>), ContainerPolicyError> {
@@ -345,7 +315,6 @@ fn load_policy(
         library_mounts: &library_mounts,
         forced_workspace_data_peer: None,
         record_optional_extra_mount_decisions,
-        translate_retired_compose_file,
         require_recorded_backend,
     })
 }
@@ -411,7 +380,6 @@ pub fn load_all_container_policies(
                 library_mounts: &library_mounts,
                 forced_workspace_data_peer: None,
                 record_optional_extra_mount_decisions: false,
-                translate_retired_compose_file: false,
                 require_recorded_backend: false,
             })
             .map(|(policy, _)| policy)
@@ -547,9 +515,6 @@ struct PolicyBuildContext<'a> {
     /// when resolving its owner's render without the borrower's selection.
     forced_workspace_data_peer: Option<&'a str>,
     record_optional_extra_mount_decisions: bool,
-    /// Only `effigy container migrate` renders the retired `compose_file`
-    /// declaration; every ordinary caller refuses it.
-    translate_retired_compose_file: bool,
     /// Fail the render finish when the recorded backend cannot be observed.
     /// Read-only inspection callers pass false: they report manifest-derived
     /// metadata (host maps, services, ports), and inside a workspace
@@ -577,16 +542,8 @@ fn build_effective_policy(
         library_mounts,
         forced_workspace_data_peer,
         record_optional_extra_mount_decisions,
-        translate_retired_compose_file,
         require_recorded_backend,
     } = context;
-    let translated = if translate_retired_compose_file {
-        super::compose_file::translate_for_render(repo_root, name, config)?
-    } else {
-        super::compose_file::refuse_unmigrated(repo_root, name, config)?;
-        None
-    };
-    let config = translated.as_ref().unwrap_or(config);
     // When a checkout declares container-targeted keys, every named
     // environment needs the runtime mount even without a [containers.*.secrets]
     // table. Resolve this before rendering so workspace isolation sees the same

@@ -2,47 +2,40 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 fn fixture() -> (effigy_test_support::Fixture, PathBuf, PathBuf) {
-    let (fixture, checkout, home) = fixture_before_migration();
-    // Fixtures predate the v0.16 `compose_file` retirement: migrate once here,
-    // so a test's own byte snapshot is stable across its policy loads.
-    crate::tests::migrate_declared_compose_files(&checkout);
+    fixture_with_services(&[("app", "image: example:one\n")])
+}
+
+/// The same fixture with the Compose services the test needs: both
+/// environments declare each one through its own project catalog fragment.
+fn fixture_with_services(
+    services: &[(&str, &str)],
+) -> (effigy_test_support::Fixture, PathBuf, PathBuf) {
+    let (fixture, checkout, home) = bare_fixture();
+    let mut manifest = String::from("[containers]\ndefault=\"one\"\n");
+    for container in ["one", "two"] {
+        manifest.push_str(&format!(
+            "[containers.{container}]\nprimary_service=\"app\"\n"
+        ));
+        for (service, body) in services {
+            let fragment = format!("{container}-{service}");
+            manifest.push_str(&format!(
+                "[containers.{container}.services.{service}]\ncatalog=\"{fragment}\"\n"
+            ));
+            effigy_test_support::catalog::write_catalog_service(&checkout, &fragment, body)
+                .expect("fixture service");
+        }
+    }
+    std::fs::write(checkout.join("effigy.toml"), manifest).unwrap();
     (fixture, checkout, home)
 }
 
-/// The same fixture with the Compose body the test needs, migrated after the
-/// body is written.
-fn fixture_with_compose(compose: &str) -> (effigy_test_support::Fixture, PathBuf, PathBuf) {
-    let (fixture, checkout, home) = fixture_before_migration();
-    std::fs::write(checkout.join("compose.yml"), compose).unwrap();
-    crate::tests::migrate_declared_compose_files(&checkout);
-    (fixture, checkout, home)
-}
-
-fn fixture_before_migration() -> (effigy_test_support::Fixture, PathBuf, PathBuf) {
+/// A checkout and home with no manifest: the test writes its own.
+fn bare_fixture() -> (effigy_test_support::Fixture, PathBuf, PathBuf) {
     let fixture = effigy_test_support::Fixture::new("effigy-render-").unwrap();
     let checkout = fixture.path().join("checkout");
     let home = fixture.path().join("home/.effigy");
     std::fs::create_dir_all(&checkout).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(
-        checkout.join("effigy.toml"),
-        r#"
-[containers]
-default="one"
-[containers.one]
-compose_file="compose.yml"
-primary_service="app"
-[containers.two]
-compose_file="compose.yml"
-primary_service="app"
-"#,
-    )
-    .unwrap();
-    std::fs::write(
-        checkout.join("compose.yml"),
-        "services:\n  app:\n    image: example:one\n",
-    )
-    .unwrap();
     (fixture, checkout, home)
 }
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -64,7 +57,7 @@ fn resolution_is_a_pure_complete_closure_and_prepare_seals_it() {
     let (fixture, checkout, home) = fixture();
     crate::with_test_effigy_home(&home, || {
         let before = snapshot(fixture.path());
-        let observed = crate::tests::fixture_policy(&checkout, None).unwrap();
+        let observed = crate::load_container_policy(&checkout, None).unwrap();
         assert!(!observed.compose_files[0].exists());
         let display = observed.compose_file_display();
         assert_eq!(
@@ -110,7 +103,7 @@ fn resolution_is_a_pure_complete_closure_and_prepare_seals_it() {
 fn exec_prepares_missing_or_changed_environment_render() {
     let (_fixture, checkout, home) = fixture();
     crate::with_test_effigy_home(&home, || {
-        let observed = crate::tests::fixture_policy(&checkout, Some("one")).unwrap();
+        let observed = crate::load_container_policy(&checkout, Some("one")).unwrap();
         assert!(!observed.compose_files[0].exists());
         let first = prepare_for_exec(&observed).unwrap();
         verify(&first).unwrap();
@@ -128,7 +121,7 @@ fn exec_prepares_missing_or_changed_environment_render() {
 fn prepare_for_exec_observed_reports_whether_render_was_reused() {
     let (_fixture, checkout, home) = fixture();
     crate::with_test_effigy_home(&home, || {
-        let observed = crate::tests::fixture_policy(&checkout, Some("one")).unwrap();
+        let observed = crate::load_container_policy(&checkout, Some("one")).unwrap();
         let (first, reused) = prepare_for_exec_observed(&observed).unwrap();
         assert!(
             !reused,
@@ -159,7 +152,7 @@ fn prepare_for_exec_observed_reports_whether_render_was_reused() {
 fn repeated_prepare_reuses_an_unchanged_object_generation() {
     let (_fixture, checkout, home) = fixture();
     crate::with_test_effigy_home(&home, || {
-        let first = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
+        let first = crate::prepare_container_policy(&checkout, Some("one")).unwrap();
         let digest = first.render.as_ref().unwrap().closure.digest().to_owned();
         let path = first.render.as_ref().unwrap().path.clone();
         // `container up` and `container down` both publish the selected
@@ -167,7 +160,7 @@ fn repeated_prepare_reuses_an_unchanged_object_generation() {
         // content-addressed generation instead of adding another directory
         // for the guest to cache (effigy#1429).
         for _ in 0..2 {
-            let next = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
+            let next = crate::prepare_container_policy(&checkout, Some("one")).unwrap();
             let render = next.render.as_ref().unwrap();
             assert_eq!(render.closure.digest(), digest);
             assert_eq!(render.path, path);
@@ -188,10 +181,10 @@ fn isolated_checkouts_publish_distinct_object_generations() {
     let (_first_fixture, first_checkout, first_home) = fixture();
     let (_second_fixture, second_checkout, second_home) = fixture();
     let first = crate::with_test_effigy_home(&first_home, || {
-        crate::tests::fixture_prepared_policy(&first_checkout, Some("one")).unwrap()
+        crate::prepare_container_policy(&first_checkout, Some("one")).unwrap()
     });
     let second = crate::with_test_effigy_home(&second_home, || {
-        crate::tests::fixture_prepared_policy(&second_checkout, Some("one")).unwrap()
+        crate::prepare_container_policy(&second_checkout, Some("one")).unwrap()
     });
     let first_render = first.render.as_ref().unwrap();
     let second_render = second.render.as_ref().unwrap();
@@ -214,10 +207,10 @@ fn a_render_generation_matches_across_state_home_paths() {
     let other_home = fixture.path().join("other-home/.effigy");
     std::fs::create_dir_all(&other_home).unwrap();
     let first = crate::with_test_effigy_home(&home, || {
-        crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap()
+        crate::prepare_container_policy(&checkout, Some("one")).unwrap()
     });
     let second = crate::with_test_effigy_home(&other_home, || {
-        crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap()
+        crate::prepare_container_policy(&checkout, Some("one")).unwrap()
     });
     let first_render = first.render.as_ref().unwrap();
     let second_render = second.render.as_ref().unwrap();
@@ -253,8 +246,8 @@ fn a_render_generation_matches_across_state_home_paths() {
 fn reset_preserves_sibling_environment_and_immutable_files() {
     let (_fixture, checkout, home) = fixture();
     crate::with_test_effigy_home(&home, || {
-        let one = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
-        let two = crate::tests::fixture_prepared_policy(&checkout, Some("two")).unwrap();
+        let one = crate::prepare_container_policy(&checkout, Some("one")).unwrap();
+        let two = crate::prepare_container_policy(&checkout, Some("two")).unwrap();
         let bytes = std::fs::read(&two.compose_files[0]).unwrap();
         reset(&one).unwrap();
         assert!(verify(&one).is_err());
@@ -270,7 +263,7 @@ fn reset_preserves_sibling_environment_and_immutable_files() {
 fn concurrent_engine_publication_preserves_admitted_readers() {
     let (_fixture, checkout, home) = fixture();
     crate::with_test_effigy_home(&home, || {
-        let policy = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
+        let policy = crate::prepare_container_policy(&checkout, Some("one")).unwrap();
         let expected = std::fs::read(&policy.compose_files[0]).unwrap();
         let writer_root = checkout.clone();
         let writer_home = home.clone();
@@ -280,20 +273,22 @@ fn concurrent_engine_publication_preserves_admitted_readers() {
             crate::with_test_effigy_home(&writer_home, || {
                 writer_barrier.wait();
                 for index in 0..12 {
-                    let value = format!("services:\n  app:\n    image: example:{index}\n");
+                    let value = format!(
+                        "services:\n  {{{{ service_name }}}}:\n    image: example:{index}\n"
+                    );
                     effigy_catalog::atomic_write::write_atomic(
-                        &writer_root.join("compose.yml"),
+                        &writer_root.join("infra/dev/catalog/one-app/compose.fragment.yml"),
                         value.as_bytes(),
                     )
                     .unwrap();
-                    crate::tests::fixture_prepared_policy(&writer_root, Some("one")).unwrap();
+                    crate::prepare_container_policy(&writer_root, Some("one")).unwrap();
                 }
             })
         });
         barrier.wait();
         for _ in 0..200 {
             assert_eq!(std::fs::read(&policy.compose_files[0]).unwrap(), expected);
-            let observed = crate::tests::fixture_policy(&checkout, Some("one")).unwrap();
+            let observed = crate::load_container_policy(&checkout, Some("one")).unwrap();
             assert!(observed
                 .read_compose(&observed.compose_files[0])
                 .unwrap()
@@ -307,12 +302,12 @@ fn concurrent_engine_publication_preserves_admitted_readers() {
 fn declaration_bytes_are_part_of_the_generation() {
     let (_fixture, checkout, home) = fixture();
     crate::with_test_effigy_home(&home, || {
-        let policy = crate::tests::fixture_policy(&checkout, Some("one")).unwrap();
+        let policy = crate::load_container_policy(&checkout, Some("one")).unwrap();
         let manifest = checkout.join("effigy.toml");
         let source =
             std::fs::read_to_string(&manifest).unwrap() + "\n# changed declaration input\n";
         std::fs::write(manifest, source).unwrap();
-        let next = crate::tests::fixture_policy(&checkout, Some("one")).unwrap();
+        let next = crate::load_container_policy(&checkout, Some("one")).unwrap();
         assert_ne!(
             policy.render.unwrap().closure.digest(),
             next.render.unwrap().closure.digest()
@@ -325,7 +320,7 @@ fn internal_path_consumers_resolve_generated_asset_mounts() {
     let (_fixture, checkout, home) = fixture();
     std::fs::write(checkout.join("effigy.toml"), "[containers]\ndefault='web'\n[containers.web]\nprimary_service='web'\n[containers.web.services.app]\ncatalog='php-fpm'\n[containers.web.services.web]\ncatalog='nginx'\nvariant='default'\n").unwrap();
     crate::with_test_effigy_home(&home, || {
-        let policy = crate::tests::fixture_policy(&checkout, None).unwrap();
+        let policy = crate::load_container_policy(&checkout, None).unwrap();
         let render = policy.render.as_ref().unwrap();
         assert!(
             render.closure.files().values().all(|bytes| {
@@ -409,13 +404,13 @@ fn prepare_establishes_owned_cache_paths_before_publication() {
     let home = alias.join("home/.effigy");
     std::fs::write(checkout.join("effigy.toml"), "[containers]\ndefault='web'\n[containers.web]\nprimary_service='app'\nworking_dir='/workspace'\n[containers.web.services.app]\ncatalog='php-fpm'\n[systems.dev]\ndefault_workspace='app'\n[systems.dev.workspaces.app]\ncontainer='web'\nmounts=[{shared_cache='composer-cache',target='/home/dev/.cache/composer'}]\n").unwrap();
     crate::with_test_effigy_home(&home, || {
-        crate::tests::fixture_policy(&checkout, None).unwrap();
+        crate::load_container_policy(&checkout, None).unwrap();
         assert!(!home.join("shared/composer-cache").exists());
-        let prepared = crate::tests::fixture_prepared_policy(&checkout, None).unwrap();
+        let prepared = crate::prepare_container_policy(&checkout, None).unwrap();
         assert!(home.join("shared/composer-cache").exists());
         crate::policy::mounts::prepare_container_mount_sources(&prepared).unwrap();
         crate::policy::render::verify(&prepared).unwrap();
-        let fresh = crate::tests::fixture_policy(&checkout, None).unwrap();
+        let fresh = crate::load_container_policy(&checkout, None).unwrap();
         assert_eq!(
             fresh.render.as_ref().unwrap().closure.digest(),
             prepared.render.as_ref().unwrap().closure.digest()
@@ -429,13 +424,24 @@ fn prepare_establishes_owned_cache_paths_before_publication() {
 /// the quoted shell form itself. Docker keeps the exec form it honours.
 #[test]
 fn a_nerdctl_render_quotes_exec_form_health_checks_and_docker_keeps_them() {
-    let (_fixture, checkout, home) = fixture_with_compose(
-        "services:\n  app:\n    image: example:one\n    healthcheck:\n      test: [\"CMD\", \"node\", \"-e\", \"process.exit(0)\"]\n  shell:\n    image: example:two\n    healthcheck:\n      test: [\"CMD-SHELL\", \"pg_isready -U postgres\"]\n  off:\n    image: example:three\n    healthcheck:\n      test: [\"NONE\"]\n",
-    );
+    let (_fixture, checkout, home) = fixture_with_services(&[
+        (
+            "app",
+            "image: example:one\nhealthcheck:\n  test: [\"CMD\", \"node\", \"-e\", \"process.exit(0)\"]\n",
+        ),
+        (
+            "shell",
+            "image: example:two\nhealthcheck:\n  test: [\"CMD-SHELL\", \"pg_isready -U postgres\"]\n",
+        ),
+        (
+            "off",
+            "image: example:three\nhealthcheck:\n  test: [\"NONE\"]\n",
+        ),
+    ]);
     crate::with_test_effigy_home(&home, || {
         let nerdctl = crate::compose::with_test_compose_backend(
             crate::compose::ComposeBackend::ColimaNerdctl,
-            || crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap(),
+            || crate::prepare_container_policy(&checkout, Some("one")).unwrap(),
         );
         let rendered = healthcheck_tests(&nerdctl.read_compose(&nerdctl.compose_files[0]).unwrap());
         assert_eq!(
@@ -456,7 +462,7 @@ fn a_nerdctl_render_quotes_exec_form_health_checks_and_docker_keeps_them() {
 
         let docker = crate::compose::with_test_compose_backend(
             crate::compose::ComposeBackend::Docker,
-            || crate::tests::fixture_policy(&checkout, Some("one")).unwrap(),
+            || crate::load_container_policy(&checkout, Some("one")).unwrap(),
         );
         let docker_rendered =
             healthcheck_tests(&docker.read_compose(&docker.compose_files[0]).unwrap());
@@ -473,7 +479,7 @@ fn a_nerdctl_render_quotes_exec_form_health_checks_and_docker_keeps_them() {
 /// zombies under mariadbd (effigy#1130). The health check itself stays exact.
 #[test]
 fn a_mariadb_render_runs_under_an_init_process_on_both_backends() {
-    let (_fixture, checkout, home) = fixture_before_migration();
+    let (_fixture, checkout, home) = bare_fixture();
     std::fs::write(
         checkout.join("effigy.toml"),
         "[containers]\ndefault = \"web\"\n\n[containers.web]\nprimary_service = \"db\"\n\n[containers.web.services.db]\ncatalog = \"mariadb\"\nversion = \"10.11\"\n",
@@ -485,7 +491,7 @@ fn a_mariadb_render_runs_under_an_init_process_on_both_backends() {
             crate::compose::ComposeBackend::Docker,
         ] {
             let policy = crate::compose::with_test_compose_backend(backend, || {
-                crate::tests::fixture_prepared_policy(&checkout, Some("web")).unwrap()
+                crate::prepare_container_policy(&checkout, Some("web")).unwrap()
             });
             let document: serde_yaml::Value =
                 serde_yaml::from_str(&policy.read_compose(&policy.compose_files[0]).unwrap())
@@ -514,11 +520,12 @@ fn a_mariadb_render_runs_under_an_init_process_on_both_backends() {
 /// and start (effigy#383); a policy the stack declares is what Compose reads.
 #[test]
 fn a_render_names_no_restart_policy_of_its_own() {
-    let (_fixture, checkout, home) = fixture_with_compose(
-        "services:\n  app:\n    image: example:one\n  db:\n    image: example:two\n    restart: \"no\"\n",
-    );
+    let (_fixture, checkout, home) = fixture_with_services(&[
+        ("app", "image: example:one\n"),
+        ("db", "image: example:two\nrestart: \"no\"\n"),
+    ]);
     crate::with_test_effigy_home(&home, || {
-        let policy = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
+        let policy = crate::prepare_container_policy(&checkout, Some("one")).unwrap();
         let merged = merged_compose(&policy);
         assert!(
             merged["services"]["app"].get("restart").is_none(),
@@ -577,7 +584,7 @@ fn merge(into: &mut serde_yaml::Value, from: serde_yaml::Value) {
 fn a_render_resolves_every_relative_input_path_against_the_checkout() {
     // A project catalog fragment, the shape the migration writes: the Compose
     // input a render reads is a fragment under the project catalog.
-    let (fixture, checkout, home) = fixture_before_migration();
+    let (fixture, checkout, home) = bare_fixture();
     std::fs::create_dir_all(checkout.join("app")).unwrap();
     std::fs::write(checkout.join("app/Dockerfile"), "FROM scratch\n").unwrap();
     std::fs::write(checkout.join("app.env"), "A=1\n").unwrap();
@@ -640,7 +647,7 @@ configs:
     )
     .unwrap();
     crate::with_test_effigy_home(&home, || {
-        let policy = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
+        let policy = crate::prepare_container_policy(&checkout, Some("one")).unwrap();
         let document: serde_yaml::Value =
             serde_yaml::from_str(&policy.read_compose(&policy.compose_files[0]).unwrap()).unwrap();
         let service = &document["services"]["app"];
@@ -729,16 +736,6 @@ fn mapping_and_sequence_additional_contexts_resolve_against_the_checkout() {
     std::fs::write(checkout.join("app/Dockerfile"), "FROM scratch\n").unwrap();
     let frontend = checkout.join(".effigy/runtime/frontend");
     std::fs::create_dir_all(&frontend).unwrap();
-    std::fs::write(
-        checkout.join("compose.yml"),
-        r#"services:
-  app:
-    build:
-      context: .
-      dockerfile: Dockerfile
-"#,
-    )
-    .unwrap();
     std::fs::create_dir_all(checkout.join(".effigy/runtime/compose")).unwrap();
     std::fs::write(
         checkout.join(".effigy/runtime/compose/compose.override.yml"),
@@ -760,7 +757,7 @@ fn mapping_and_sequence_additional_contexts_resolve_against_the_checkout() {
     )
     .unwrap();
     crate::with_test_effigy_home(&home, || {
-        let policy = crate::tests::fixture_prepared_policy(&checkout, Some("one")).unwrap();
+        let policy = crate::prepare_container_policy(&checkout, Some("one")).unwrap();
         let override_document: serde_yaml::Value =
             serde_yaml::from_str(&policy.read_compose(&policy.compose_files[1]).unwrap()).unwrap();
         let expected = frontend.canonicalize().unwrap();
@@ -854,7 +851,7 @@ catalog = "workspace-rust-bun"
     )
     .unwrap();
     crate::with_test_effigy_home(&home, || {
-        let policy = crate::tests::fixture_policy(&checkout, None).unwrap();
+        let policy = crate::load_container_policy(&checkout, None).unwrap();
         let render = policy.render.as_ref().unwrap();
         let rendered: serde_yaml::Value =
             serde_yaml::from_str(&policy.read_compose(&policy.compose_files[0]).unwrap()).unwrap();
@@ -946,7 +943,7 @@ fn a_catalog_dockerfile_keeps_every_dollar_through_compose_interpolation() {
     )
     .unwrap();
     crate::with_test_effigy_home(&home, || {
-        let policy = crate::tests::fixture_policy(&checkout, None).unwrap();
+        let policy = crate::load_container_policy(&checkout, None).unwrap();
         let rendered: serde_yaml::Value =
             serde_yaml::from_str(&policy.read_compose(&policy.compose_files[0]).unwrap()).unwrap();
         let inline = rendered["services"]["app"]["build"]["dockerfile_inline"]
@@ -976,10 +973,10 @@ fn frozen_backend_keeps_the_recorded_context_when_the_current_context_changes() 
     let _context = effigy_test_support::env::ScopedEnv::set("DOCKER_CONTEXT", "remote-A");
     crate::with_test_effigy_home(&home, || {
         crate::compose::with_test_compose_backend(crate::compose::ComposeBackend::Docker, || {
-            crate::tests::fixture_prepared_policy(&checkout, None).unwrap();
+            crate::prepare_container_policy(&checkout, None).unwrap();
         });
         std::env::set_var("DOCKER_CONTEXT", "default");
-        let policy = crate::tests::fixture_policy(&checkout, None).unwrap();
+        let policy = crate::load_container_policy(&checkout, None).unwrap();
         let bytes = &policy.render.as_ref().unwrap().closure.files()["inputs/environment.json"];
         let metadata: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(metadata["backend_context"], "remote-A");
@@ -1192,7 +1189,7 @@ shared = true
         )
         .expect("write manifest");
 
-        let policy = crate::tests::fixture_policy(&checkout, None).expect("shared policy");
+        let policy = crate::load_container_policy(&checkout, None).expect("shared policy");
         let renders = &policy.render.as_ref().expect("rendered").shared;
         assert_eq!(renders.len(), 4, "one render per shared service");
 

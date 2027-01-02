@@ -357,52 +357,26 @@ that create spec; catalog members remain required. Policy, status, and doctor
 loads do not emit runtime skip diagnostics. They may render a snapshot, but
 that snapshot is not evidence about a later creation.
 
-### Retired `compose_file`
+### Removed `compose_file`
 
-Direct `compose_file` ownership is retired (Q-004). v0.15 read a `compose_file`
-environment as project-layer catalog fragments for one release; v0.16 refuses
-it. Ordinary policy resolution returns the actionable error that names
-`effigy container migrate <name>`, and nothing else in the runtime reads the
-Compose file. `effigy container migrate` is the only caller that renders the
-retired declaration: it renders the old form through the translated fragments,
-so its before/after comparison is a comparison of real renders.
+Direct `compose_file` ownership is removed (Q-004). v0.15 read a `compose_file`
+environment as project-layer catalog fragments for one release, v0.16 refused
+it in policy resolution with a migration command, and v0.22 removed the
+translator and `effigy container migrate`. A manifest that sets
+`[containers.<name>].compose_file` is refused when it loads, before any
+command runs, any file is written or the container engine is contacted. The
+error names the key and says v0.21.0 is the last version that can convert it:
+run `effigy container migrate <name>` there, or declare the services under
+`[containers.<name>.services]` with project catalog fragments. Nothing in the
+runtime reads a repo-owned Compose file. `effigy container migrate` is a
+retired command spelling: it refuses with the same version note and writes
+nothing. `effigy.container.migrate.v1` no longer exists.
 
-The migration rewrites Compose-relative paths against the template's
-`{{ repo_root }}` (build contexts, bind sources, `env_file`), names each
-project volume `{{ project_name }}-<volume>` once for every service that mounts
-it, and keeps published container ports. As in any catalog fragment, Prepare
-assigns the host side unless `[host].ports` fixes it, and the publish address
-applies; a gateway route keeps naming the container port. A declared
-`[host].ports` mapping no service publishes is published by the primary
-service. Generated Compose attaches `[host].mounts` to services that
-bind the repo root, or to the primary service when none does, so the binds
-direct mode only described now exist. Everything else a fragment cannot express
-refuses with the offending key: top-level `networks`, `configs`, `secrets`,
-`include`, `name` and extension fields; volume options; service `extends`,
-`networks`, `network_mode`, `configs`, `secrets`, `volumes_from`,
-`build.additional_contexts`; long-syntax named volumes; non-TCP or
-non-loopback port bindings; Compose `$` interpolation; template syntax; YAML
-merge keys. A fragment directory already on disk must hold exactly the
-migration's bytes, or the migration render refuses.
-
-Translated services carry generated-Compose identity: every service has the
-`com.effigy.checkout` label (and `com.effigy.scope` with a runtime token), and
-project volumes carry Effigy's volume labels. The first `up` after upgrade
-therefore recreates a direct service, and the old `<project>_<volume>` volumes
-are left in place and never adopted. Data, cache and reset commands now apply
-to these environments.
-
-`effigy container migrate [<name>]` is a Mutate command. It writes each fragment
-(`service.toml`, `compose.fragment.yml`) and replaces `compose_file` in the one
-checkout manifest file that declares it, preserving comments and unrelated
-keys, then re-resolves and compares the render. A changed render restores the
-manifest and removes the fragments it wrote. A foreign fragment directory
-refuses before anything is written; a matching one is reused, so an interrupted
-migration completes on retry. A key declared in a bundle refuses. JSON uses
-`effigy.container.migrate.v1` with `environment`, `compose_file`, `manifest`,
-`fragments` (`name`, `service`, `path`, `written`) and `render_unchanged`.
-`effigy container eject` is retired with it: generated Compose stays internal
-and `effigy container render` shows it.
+Translated services had generated-Compose identity, and a migrated environment
+keeps it: every service has the `com.effigy.checkout` label (and
+`com.effigy.scope` with a runtime token), and project volumes carry Effigy's
+volume labels. `effigy container eject` stays retired: generated Compose stays
+internal and `effigy container render` shows it.
 
 Each shared service a bring-up ensures is its own wait: entering the next
 service replaces the awaited subject and drops the previous service's event, so
@@ -1201,8 +1175,8 @@ protects all candidates on its endpoint. A non-forced runtime removal still
 decides whether a volume acquired after the recheck can be removed.
 
 The focused `test:containers:generations:cli` proof snapshots bytes and filesystem
-metadata around status, hosts, scope, plan, render and logs for a migrated `compose_file`
-and pinned bundles. The operator-only `test:containers:generations:consumers`
+metadata around status, hosts, scope, plan, render and logs for a catalog-service
+environment and pinned bundles. The operator-only `test:containers:generations:consumers`
 selector requires Python with PyYAML and the cbs/Acowtancy checkouts. It archives
 the pre-cutover main renderer into a private temporary fixture, copies the
 consumers' evaluated inputs, bundle bytes and host configuration, imports those
@@ -1625,8 +1599,8 @@ identity labels.
 
 The manifest layer validates every reference at load: the target must exist and
 not be the environment itself, chains and cycles are refused, both environments
-must use the same driver, and neither side may declare the retired
-`compose_file` or `share_runtime_identity`. A service name declared in both
+must use the same driver, and neither side may declare
+`share_runtime_identity`. A service name declared in both
 environments with different catalogs is refused rather than silently split.
 
 Borrowed volumes are declared `external: true` in the borrowing environment's

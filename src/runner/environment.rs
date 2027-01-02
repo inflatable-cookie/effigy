@@ -1394,14 +1394,15 @@ mod tests {
             .expect("write checkout scope marker");
             fs::write(
                 repo_root.join("effigy.toml"),
-                "[containers]\ndefault = \"web\"\n\n[containers.web]\ncompose_file = \"docker-compose.yml\"\nproject_name = \"effigy-environment-fixture\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n",
+                "[containers]\ndefault = \"web\"\n\n[containers.web]\nproject_name = \"effigy-environment-fixture\"\nprimary_service = \"app\"\nworking_dir = \"/workspace\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n",
             )
             .expect("write manifest");
-            fs::write(
-                repo_root.join("docker-compose.yml"),
-                "services:\n  app:\n    image: example.invalid/fixture\n",
+            effigy_test_support::catalog::write_catalog_service(
+                &repo_root,
+                "web-app",
+                "image: example.invalid/fixture\n",
             )
-            .expect("write compose file");
+            .expect("fixture service");
             let bin = fixture.path().join("bin");
             fs::create_dir_all(&bin).expect("mkdir bin");
             // Shadow both runtimes: `command_exists("colima")` probes the
@@ -1445,7 +1446,7 @@ mod tests {
         }
 
         fn policy(&self) -> EffectiveContainerPolicy {
-            crate::runner::test_support::load_fixture_policy(&self.repo_root, None)
+            effigy_containers::load_container_policy(&self.repo_root, None)
                 .expect("fixture container policy")
         }
     }

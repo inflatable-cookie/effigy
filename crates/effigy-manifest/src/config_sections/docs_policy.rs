@@ -18,6 +18,12 @@ pub struct ManifestDocsPolicyConfig {
     #[serde(default, deserialize_with = "retired_table_present")]
     #[schemars(with = "serde_json::Value", extend("deprecated" = true))]
     pub graph: bool,
+    /// Removed in v0.16: the cross-repository docs profile. Accepted only so
+    /// an older manifest still loads; nothing reads it and validation names it
+    /// once so the owner can delete the table.
+    #[serde(default, deserialize_with = "retired_table_present")]
+    #[schemars(with = "serde_json::Value", extend("deprecated" = true))]
+    pub sources: bool,
 }
 
 impl ManifestDocsPolicyConfig {
@@ -25,6 +31,12 @@ impl ManifestDocsPolicyConfig {
         if self.graph {
             crate::retired_notice::warn(format!(
                 "{}: `[docs_policy.graph]` was retired in v0.16 and no command reads it; delete the table. See CHANGELOG.md `[Unreleased]`",
+                manifest_path.display()
+            ));
+        }
+        if self.sources {
+            crate::retired_notice::warn(format!(
+                "{}: `[docs_policy.sources]` was removed in v0.16 and nothing reads it; delete the table. See CHANGELOG.md `[Unreleased]`",
                 manifest_path.display()
             ));
         }
@@ -106,6 +118,35 @@ default-currentness = "current"
         assert!(
             notices[0].contains("[docs_policy.graph]") && notices[0].contains("delete the table"),
             "the notice names the table and the action: {}",
+            notices[0]
+        );
+    }
+
+    #[test]
+    fn a_retired_sources_table_loads_and_names_itself_once() {
+        let manifest: crate::TaskManifest =
+            toml::from_str("[docs_policy.sources]\nshare = true\nfront_doors = [\"README.md\"]\n")
+                .expect("an older manifest with the v0.16 sources table still loads");
+        let docs_policy = manifest.docs_policy.expect("docs policy");
+        assert!(docs_policy.sources);
+        let path = Path::new("/fixtures/retired-sources-once/effigy.toml");
+        docs_policy
+            .validate(path)
+            .expect("a warning, never a failure");
+        docs_policy
+            .validate(path)
+            .expect("validating twice is fine");
+
+        let notices: Vec<String> = crate::retired_notice::take_pending()
+            .into_iter()
+            .filter(|notice| notice.contains("retired-sources-once"))
+            .collect();
+        assert_eq!(notices.len(), 1, "one notice per process: {notices:?}");
+        assert!(
+            notices[0].contains("[docs_policy.sources]")
+                && notices[0].contains("v0.16")
+                && notices[0].contains("delete the table"),
+            "{}",
             notices[0]
         );
     }

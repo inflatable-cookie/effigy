@@ -12,9 +12,6 @@ use super::{
 use crate::config_sections::*;
 use crate::manifest_section::{ManifestIncludeDirective, ManifestSectionConfig};
 use crate::qa_groups::{ManifestQaCoverageGapTable, ManifestQaMemberTable};
-use crate::retired_sections::{
-    RETIRED_CATALOG_KEY, RETIRED_DOCS_POLICY_KEY, RETIRED_SCAN_SECTIONS,
-};
 use crate::test_config::{ManifestTestRunnerOverrideTable, ManifestTestSuiteTable};
 use crate::*;
 
@@ -304,21 +301,8 @@ fn closed_tables_accept_exactly_the_keys_the_parser_accepts() {
             keys(&["identity", "unlock", "external"]),
         ),
     ]);
-    // Removed before parsing, or owned by composition, so serde never lists them.
-    let mut root_extras = keys(crate::RETIRED_MANIFEST_TOP_LEVEL_KEYS);
-    root_extras.insert("manifest".to_owned());
-    let added = BTreeMap::from([
-        ("<root>", root_extras),
-        ("ManifestCatalog", keys(&[RETIRED_CATALOG_KEY])),
-        ("ManifestDocsPolicyConfig", keys(&[RETIRED_DOCS_POLICY_KEY])),
-        (
-            "ManifestScanConfig",
-            RETIRED_SCAN_SECTIONS
-                .iter()
-                .map(|(key, _)| (*key).to_owned())
-                .collect(),
-        ),
-    ]);
+    // Owned by composition, so serde never lists it.
+    let added = BTreeMap::from([("<root>", keys(&["manifest"]))]);
 
     let schema = project_manifest_schema();
     assert!(

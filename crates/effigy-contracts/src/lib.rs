@@ -1119,24 +1119,6 @@ fn expand_contract_fixture_tokens(
     }
     if args
         .iter()
-        .any(|arg| arg.contains("<fixture_container_migrate>"))
-    {
-        let fixture = create_contract_fixture_files(
-            fixtures,
-            &[
-                ("effigy.toml", "[containers]\ndefault='web'\n[containers.web]\ncompose_file='compose.yml'\nprimary_service='app'\n"),
-                ("compose.yml", "services:\n  app:\n    image: example\n"),
-            ],
-        )
-        .map_err(|error| error.to_string())?;
-        replace_contract_token(
-            &mut args,
-            "<fixture_container_migrate>",
-            &fixture.to_string_lossy(),
-        );
-    }
-    if args
-        .iter()
         .any(|arg| arg.contains("<fixture_task_success>"))
     {
         let fixture =
@@ -1178,7 +1160,6 @@ fn refuse_unknown_contract_fixture_placeholders(args: &[String]) -> Result<(), S
         "<fixture_container_status>",
         "<fixture_container_status_stopped>",
         "<fixture_container_status_unavailable>",
-        "<fixture_container_migrate>",
         "<fixture_task_success>",
         "<fixture_task_failure>",
     ];

@@ -21,7 +21,6 @@ mod manifest_section;
 mod platform;
 mod qa_groups;
 mod retired_bootstrap;
-mod retired_config;
 mod retired_host_order;
 mod retired_keys;
 mod retired_notice;
@@ -92,7 +91,6 @@ pub use qa_groups::{
     ManifestQaMemberSurface, ManifestQaScopePolicy, ManifestQaSection, QaGroupDefinitionContext,
     QaScopeToken,
 };
-pub use retired_config::RetiredConfigDeclaration;
 pub use retired_notice::{
     set_delivery as set_retired_notice_delivery, take_pending as take_retired_notices,
     RetiredNoticeDelivery,
@@ -162,11 +160,6 @@ impl std::fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// Top-level tables retired in v0.15 that still load for one release. They are
-/// accepted document keys but not [`TaskManifest`] fields: the manifest drops
-/// them and names each in its one deprecation notice (effigy#274).
-pub const RETIRED_MANIFEST_TOP_LEVEL_KEYS: &[&str] = &["shell", "demos", "distribution"];
-
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct TaskManifest {
@@ -218,11 +211,6 @@ pub struct TaskManifest {
     /// What `effigy bootstrap` prepares and starts.
     #[serde(default)]
     pub bootstrap: Option<ManifestBootstrapConfig>,
-    /// What this manifest's retired v0.15 config read or ignored. It is never
-    /// part of the TOML shape: [`load_task_manifest_with_inspection`] emits its
-    /// notice once per run.
-    #[serde(skip)]
-    pub retired_config: RetiredConfigDeclaration,
     /// Fields ignored for forward compatibility during manifest loading.
     #[serde(skip)]
     pub unknown_task_fields: Vec<UnknownManifestField>,
@@ -505,11 +493,6 @@ fn validate_container_data_from(
                 "[containers.{name}].data_from must name another container environment; found an empty value"
             )));
         }
-        if config.compose_file.is_some() {
-            return Err(compose_error(format!(
-                "[containers.{name}].data_from = \"{target}\" requires catalog-driven `[containers.{name}.services]`; direct `compose_file` ownership declares volumes Effigy cannot resolve"
-            )));
-        }
         if config.share_runtime_identity {
             return Err(compose_error(format!(
                 "[containers.{name}].data_from = \"{target}\" cannot combine with `share_runtime_identity = true`; a borrowing environment keeps its own Compose project identity"
@@ -531,11 +514,6 @@ fn validate_container_data_from(
                 "[containers.{name}].data_from = \"{target}\" names an unknown container environment (available: {available})"
             )));
         };
-        if owner.compose_file.is_some() {
-            return Err(compose_error(format!(
-                "[containers.{name}].data_from = \"{target}\" cannot borrow from a direct `compose_file` environment; the owner must declare `[containers.{target}.services]`"
-            )));
-        }
         if let Some(next) = owner
             .data_from
             .as_deref()
@@ -1504,26 +1482,6 @@ catalog = "postgres"
             error.contains("must name another container environment"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn data_from_with_direct_compose_file_is_rejected() {
-        let manifest = valid_pair().replace(
-            "[containers.hybrid]\nprimary_service = \"app\"",
-            "[containers.hybrid]\nprimary_service = \"app\"\ncompose_file = \"docker-compose.yml\"",
-        );
-        let error = err(&parse(&manifest));
-        assert!(error.contains("requires catalog-driven"), "{error}");
-    }
-
-    #[test]
-    fn data_from_owner_with_direct_compose_file_is_rejected() {
-        let manifest = valid_pair().replace(
-            "[containers.dev]\nprimary_service = \"app\"",
-            "[containers.dev]\nprimary_service = \"app\"\ncompose_file = \"docker-compose.yml\"",
-        );
-        let error = err(&parse(&manifest));
-        assert!(error.contains("cannot borrow from a direct"), "{error}");
     }
 
     #[test]

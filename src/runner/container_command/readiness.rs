@@ -1423,14 +1423,15 @@ mod tests {
         let root = fixture.path().canonicalize().unwrap();
         std::fs::write(
             root.join("effigy.toml"),
-            "[containers]\ndefault = \"web\"\n\n[containers.web]\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\n",
+            "[containers]\ndefault = \"web\"\n\n[containers.web]\nprimary_service = \"app\"\n\n[containers.web.services.app]\ncatalog = \"web-app\"\n",
         )
         .expect("write manifest");
-        std::fs::write(
-            root.join("compose.yml"),
-            "services:\n  app:\n    image: alpine:latest\n",
+        effigy_test_support::catalog::write_catalog_service(
+            &root,
+            "web-app",
+            "image: alpine:latest\n",
         )
-        .expect("write compose");
+        .expect("fixture service");
         let bin = root.join("bin");
         std::fs::create_dir(&bin).expect("mkdir bin");
         let log = root.join("calls");
@@ -1457,7 +1458,7 @@ mod tests {
             ("EFFIGY_COMPOSE_BACKEND", Some("docker".into())),
         ]);
         let (policy, _decisions) =
-            crate::runner::test_support::load_fixture_policy_for_creation(&root, Some("web"))
+            effigy_containers::load_container_policy_for_creation(&root, Some("web"))
                 .expect("creation policy");
         (fixture, policy, env)
     }

@@ -1,12 +1,8 @@
 //! Retired task-manifest keys.
 //!
-//! A v0.14.1 project keeps loading after an update (contract 052 §11):
-//! [`crate::retired_sections`] ignores sections that configured a feature
-//! v0.15 removed when ignoring them changes nothing else, and records one
-//! deprecation notice per manifest ([`crate::retired_config`]).
-//!
-//! Everything else that v0.15 accepted for one release is refused here with
-//! the replacement an operator can act on: retired `[bootstrap]` spellings
+//! Every retired manifest spelling is refused here with the replacement an
+//! operator can act on: the sections v0.15 and v0.16 removed
+//! ([`crate::retired_sections`]), retired `[bootstrap]` spellings
 //! ([`crate::retired_bootstrap`]), the `[manifest].include` flags, the public
 //! kebab-case aliases, `[drafts]`/`draft` step references (contract 043).
 //! Ignoring any of them would silently change what a manifest means.
@@ -27,15 +23,12 @@ impl<'de> Deserialize<'de> for TaskManifest {
 
 impl crate::ingress::ManifestInput {
     pub(crate) fn into_manifest(mut self) -> Result<TaskManifest, toml::de::Error> {
-        self.retired_config
-            .merge(crate::retired_sections::strip(&mut self.value));
         reject_retired_keys(&self.value).map_err(serde::de::Error::custom)?;
         crate::retired_host_order::reject(&self.value, &self.source_map)
             .map_err(serde::de::Error::custom)?;
         let unknown_fields = crate::unknown_fields::strip(&mut self.value);
         let mut manifest = TaskManifest::deserialize(self.value)?;
         manifest.unknown_task_fields = unknown_fields;
-        manifest.retired_config = self.retired_config;
         Ok(manifest)
     }
 }
@@ -50,12 +43,25 @@ fn reject_legacy_key(section: &str, legacy: &str, canonical: &str) -> Result<(),
 }
 
 fn reject_retired_keys(value: &Value) -> Result<(), String> {
+    crate::retired_sections::reject(value)?;
     crate::retired_bootstrap::reject(value)?;
     let Some(root) = value.as_table() else {
         return Ok(());
     };
     if let Some(containers) = root.get("containers").and_then(Value::as_table) {
         for (name, container) in containers {
+            if container.get("compose_file").is_some() {
+                return Err(crate::retired_notice::format_error_detail(
+                    &format!("`[containers.{name}].compose_file` is no longer supported"),
+                    Some(
+                        "Effigy no longer converts a Compose file into catalog services. v0.21.0 is the last version that can: `effigy container migrate` there writes the project catalog fragments and replaces the key.",
+                    ),
+                    Some(&format!(
+                        "Run `effigy container migrate {name}` with v0.21.0, or declare the services under `[containers.{name}.services]` with project catalog fragments."
+                    )),
+                    &[],
+                ));
+            }
             if container.get("workspace_source").is_some() {
                 return Err(format!(
                     "`[containers.{name}].workspace_source` was removed. Delete `workspace_source`. Effigy always uses the checkout."
@@ -253,6 +259,24 @@ mod tests {
     use crate::TaskManifest;
 
     #[test]
+    fn compose_file_is_refused_with_the_last_version_that_converts_it() {
+        for manifest in [
+            "[containers.web]\ncompose_file = \"compose.yml\"\nprimary_service = \"app\"\n",
+            "[containers]\nweb = { compose_file = \"compose.yml\" }\n",
+        ] {
+            let error = toml::from_str::<TaskManifest>(manifest)
+                .expect_err("retired compose_file")
+                .to_string();
+            assert!(
+                error.contains("`[containers.web].compose_file` is no longer supported"),
+                "{manifest}: {error}"
+            );
+            assert!(error.contains("v0.21.0 is the last version"), "{error}");
+            assert!(error.contains("effigy container migrate web"), "{error}");
+        }
+    }
+
+    #[test]
     fn drafts_table_is_refused_with_the_task_namespace_replacement() {
         let error = toml::from_str::<TaskManifest>(
             "[tasks]\nproof = 'echo proof'\n[drafts.proof]\nrun = 'echo draft'",
@@ -305,6 +329,27 @@ mod tests {
         }
     }
 
+    /// Without these checks the unknown-field pass drops the key with a
+    /// warning and the task runs differently.
+    #[test]
+    fn removed_task_sequencing_keys_are_refused() {
+        for (key, value) in [
+            ("depends_on", "['setup']"),
+            ("retry", "2"),
+            ("retry_delay_ms", "500"),
+            ("fail_fast", "false"),
+        ] {
+            let manifest = format!("[tasks.build]\nrun = 'echo build'\n{key} = {value}\n");
+            let error = toml::from_str::<TaskManifest>(&manifest)
+                .expect_err("removed task key")
+                .to_string();
+            assert!(
+                error.contains(&format!("`tasks.build.{key}` was removed in v0.15")),
+                "{key}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn draft_step_reference_is_refused_with_the_task_key() {
         let error = toml::from_str::<TaskManifest>(
@@ -319,15 +364,6 @@ mod tests {
         assert!(error.contains("task ="), "{error}");
         assert!(error.contains("CHANGELOG.md"), "{error}");
         assert!(error.contains("Next:"), "{error}");
-    }
-
-    #[test]
-    fn a_manifest_with_ignored_sections_and_drafts_still_refuses_drafts() {
-        let error = toml::from_str::<TaskManifest>(
-            "[scan.attention_markers]\nwarn = 1\n\n[drafts.proof]\nrun = 'echo draft'",
-        )
-        .expect_err("drafts stay a manifest error");
-        assert!(error.to_string().contains("`[drafts]`"), "{error}");
     }
 
     #[test]
