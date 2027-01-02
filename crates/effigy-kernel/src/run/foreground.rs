@@ -163,7 +163,6 @@ impl ForegroundRun {
                     resource: inv.spec().owner.clone(),
                     generation: Generation::new(0),
                 },
-                purpose: crate::supervise::memory::MemoryPurpose::Foreground,
                 deadline_nanos: effigy_core::run_deadline::current()
                     .map(|deadline| deadline.ceiling_nanos()),
             },

@@ -2,12 +2,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::super::super::container_command::is_primary_service_running;
-use super::super::super::exec_command::{
-    run_routed_task_remote, RoutedTaskExecRequest, RoutedTaskExecSurface,
-};
-use super::super::binding::{
-    resolve_execution_binding_resolution, ContainerExecutionBinding, ExecutionBindingResolution,
-};
+use super::super::super::exec_command::{run_routed_task_remote, RoutedTaskExecRequest};
+use super::super::binding::{resolve_execution_binding_resolution, ContainerExecutionBinding};
 use super::super::context::ExecutionTaskContext;
 use super::super::host_alias::{secret_env_slice, HostAliasResolver};
 use super::super::planning::ExecutionPreflight;
@@ -17,9 +13,6 @@ use super::super::routing::{
 };
 use super::super::runtime_inputs::{effective_task_binding_inputs, execution_scope_root};
 use super::{super::process_run, command};
-use crate::runner::container_runtime_prep::{
-    activate_container_runtime_for_task, build_runtime_activation_plan, ActivationRequest,
-};
 use crate::runner::environment::emit_held_notice;
 use crate::runner::error::RunnerError;
 use crate::runner::execute::nested;
@@ -27,9 +20,7 @@ use crate::runner::execute::workspace_seeded::{
     inside_container_handoff, run_workspace_seeded_task_session,
 };
 use crate::runner::manifest::config_sections::ManifestEnvSchemaConfig;
-use crate::runner::runtime_session_context::{
-    current_runtime_session_context, LeaseRefreshPolicy, RuntimeSessionContext,
-};
+use crate::runner::runtime_session_context::current_runtime_session_context;
 use crate::runner::task_engine::{
     resolve_lock_wait_ms_or, RunExec, RunKey, TaskRun, TaskRunRequest, TaskTarget,
 };
@@ -44,7 +35,6 @@ use effigy_env::secret::SecretString;
 use effigy_execution::ExecutionOutputMode;
 use effigy_kernel::outcome::WorkloadOutcome;
 use effigy_manifest::{ManifestManagedRun, ManifestTaskRunIn, TaskSelection};
-use effigy_runtime_plan::{RuntimeActivationPlan, RuntimeActivationRoute};
 
 pub(in crate::runner) fn run_standard_task(
     preflight: &ExecutionPreflight,
@@ -357,19 +347,6 @@ fn run_standard_task_inner(
         "standard task execution",
     )?;
     let container_binding = binding_resolution.binding();
-    if let ContainerExecutionBinding::Inline { .. } = container_binding {
-        let output = run_inline_workspace_standard_task(
-            preflight,
-            selection,
-            context,
-            secret_ref,
-            &binding_resolution,
-            run,
-            workload,
-        )?;
-        return Ok(output);
-    }
-
     if matches!(
         container_binding,
         ContainerExecutionBinding::Container { .. }
@@ -454,10 +431,8 @@ fn run_standard_task_inner(
         };
         let exit = run_routed_task_remote(
             &request,
-            RoutedTaskExecSurface::Named {
-                container_name: container,
-                policy: activated_policy,
-            },
+            container,
+            activated_policy,
             run,
             preflight.output_json,
         )?;
@@ -570,48 +545,6 @@ fn should_stay_in_workspace_shell_in(
     )
 }
 
-fn run_inline_workspace_standard_task(
-    preflight: &ExecutionPreflight,
-    selection: &TaskSelection<'_>,
-    context: &ExecutionTaskContext<'_>,
-    secret_ref: Option<&[(&str, &SecretString)]>,
-    binding_resolution: &ExecutionBindingResolution,
-    run: &mut TaskRun,
-    workload: &mut Option<WorkloadOutcome>,
-) -> Result<String, RunnerError> {
-    let repo_root = &selection.catalog.catalog_root;
-    let policy = binding_resolution
-        .effective_policy(repo_root)?
-        .ok_or_else(|| RunnerError::task_invocation("missing inline workspace container policy"))?;
-    let working_dir = binding_resolution
-        .exec_working_dir(repo_root)?
-        .ok_or_else(|| RunnerError::task_invocation("missing inline workspace exec working dir"))?;
-    let activation = activate_inline_workspace_container_runtime(repo_root, &policy)?;
-    let policy = activation.policy;
-    let task_env = context.raw_env();
-    let request = RoutedTaskExecRequest {
-        repo_root,
-        invocation_cwd: &preflight.invocation_cwd,
-        selector: &preflight.selector,
-        task_args: &preflight.runtime_args_exec.passthrough,
-        service: policy.primary_service.as_str(),
-        command: context.command(),
-        task_env: Some(&task_env),
-        secret_env: secret_ref,
-    };
-    let exit = run_routed_task_remote(
-        &request,
-        RoutedTaskExecSurface::ResolvedPolicy {
-            policy: &policy,
-            working_dir: &working_dir,
-        },
-        run,
-        preflight.output_json,
-    );
-    let _ = effigy_containers::exec::shutdown_container(repo_root, &policy);
-    finish_remote(preflight, context, secret_ref, exit?, workload)
-}
-
 /// The route's result from a remote workload's exit: JSON renders the
 /// captured streams, text has already relayed them.
 fn finish_remote(
@@ -659,76 +592,6 @@ fn finish_remote(
         return Ok(context.render_resolution_trace());
     }
     Ok(String::new())
-}
-
-fn standard_runtime_activation_plan(
-    repo_root: &Path,
-    policy_name: &str,
-    container_name: Option<String>,
-    session_context: RuntimeSessionContext,
-) -> RuntimeActivationPlan {
-    build_runtime_activation_plan(
-        repo_root,
-        policy_name,
-        container_name.as_deref(),
-        Some(repo_root.to_path_buf()),
-        RuntimeActivationRoute::Task,
-        session_context,
-    )
-}
-
-fn activate_inline_workspace_container_runtime(
-    repo_root: &Path,
-    policy: &effigy_containers::EffectiveContainerPolicy,
-) -> Result<crate::runner::container_runtime_prep::ContainerTaskActivation, RunnerError> {
-    activate_inline_workspace_container_runtime_with(
-        repo_root,
-        policy,
-        |repo_root, policy, request, _plan| {
-            activate_container_runtime_for_task(repo_root, policy, request)
-        },
-    )
-}
-
-fn activate_inline_workspace_container_runtime_with(
-    repo_root: &Path,
-    policy: &effigy_containers::EffectiveContainerPolicy,
-    activate: impl FnOnce(
-        &Path,
-        &effigy_containers::EffectiveContainerPolicy,
-        ActivationRequest<'_>,
-        &RuntimeActivationPlan,
-    ) -> Result<
-        crate::runner::container_runtime_prep::ContainerTaskActivation,
-        RunnerError,
-    >,
-) -> Result<crate::runner::container_runtime_prep::ContainerTaskActivation, RunnerError> {
-    let session_context = RuntimeSessionContext {
-        lease_refresh_policy: LeaseRefreshPolicy::SkipRefresh,
-        ..current_runtime_session_context()
-    };
-    let plan = standard_runtime_activation_plan(
-        repo_root,
-        policy.name.as_str(),
-        Some(policy.name.clone()),
-        session_context,
-    );
-    activate(
-        repo_root,
-        policy,
-        ActivationRequest {
-            container_name: plan.request.container_name.as_deref(),
-            repo_override: plan.request.repo_override.clone(),
-            route: plan.route,
-            session_context,
-            reconcile_shared_services:
-                crate::runner::container_runtime_prep::reconcile_shared_services_for(
-                    policy,
-                    session_context,
-                ),
-        },
-        &plan,
-    )
 }
 
 pub(in crate::runner) fn resolve_env_schema_if_present(
@@ -804,10 +667,7 @@ pub(in crate::runner) fn run_sequence_container_command(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        activate_inline_workspace_container_runtime_with, should_stay_in_workspace_shell_in,
-        ContainerExecutionBinding,
-    };
+    use super::{should_stay_in_workspace_shell_in, ContainerExecutionBinding};
     use crate::runner::container_runtime_prep::activate_routed_container_runtime_with;
     use crate::runner::container_runtime_prep::ContainerTaskActivation;
     use crate::runner::runtime_session_context::LeaseRefreshPolicy;
@@ -888,8 +748,6 @@ mod tests {
                     ports_declared_explicitly: false,
                     declared_mounts: vec![],
                     declared_media_mounts: vec![],
-                    workspace_source: effigy_containers::artifact_source::WorkspaceSource::Checkout,
-                    pull_production_hook: None,
                     health_check: None,
                     health_timeout_secs: 60,
                     secret_runtime_dir: None,
@@ -936,91 +794,5 @@ mod tests {
             ))
         );
         assert!(activation.started_held);
-    }
-
-    #[test]
-    fn inline_workspace_activation_keeps_the_stack_it_starts() {
-        let repo_root = Path::new("/tmp/demo-repo");
-        let policy = EffectiveContainerPolicy {
-            render: None,
-            repo_root: std::path::PathBuf::from("/tmp"),
-            name: "dev__app".to_owned(),
-            driver: effigy_manifest::ManifestContainerDriver::Colima,
-            startup: effigy_manifest::ManifestContainerStartup::Detached,
-            profile: "effigy".to_owned(),
-            compose_source: EffectiveComposeSource::Direct,
-            compose_files: vec![PathBuf::from("/tmp/docker-compose.yml")],
-            managed_volumes: vec![],
-            borrowed_volumes: Vec::new(),
-            data_peers: Vec::new(),
-            data_from: None,
-            shared_services: vec![],
-            project_name: "demo-web".to_owned(),
-            primary_service: "app".to_owned(),
-            dns_domain: None,
-            dns_base_domain: None,
-            runtime_host_key: None,
-            dns_tls: false,
-            dns_port: None,
-            dns_routes: vec![],
-            service_aliases: vec![],
-            declared_ports: vec![],
-            ports_declared_explicitly: false,
-            declared_mounts: vec![],
-            declared_media_mounts: vec![],
-            workspace_source: effigy_containers::artifact_source::WorkspaceSource::Checkout,
-            pull_production_hook: None,
-            health_check: None,
-            health_timeout_secs: 60,
-            secret_runtime_dir: None,
-            source_secret_runtime_for_deferrals: false,
-            workspace_user: None,
-            workspace_home: None,
-            on_task_exit: effigy_manifest::ManifestContainerOnTaskExit::Stop,
-            shutdown: effigy_manifest::ManifestContainerShutdownMode::Graceful,
-            detach_timeout_secs: 10,
-            host_processes: Vec::new(),
-            fs_events: Default::default(),
-        };
-        let mut activation_call = None;
-
-        let activation = activate_inline_workspace_container_runtime_with(
-            repo_root,
-            &policy,
-            |repo_root, policy, request, plan| {
-                activation_call = Some((
-                    repo_root.to_path_buf(),
-                    policy.name.clone(),
-                    request.container_name.map(str::to_owned),
-                    request.repo_override,
-                    request.session_context.lease_refresh_policy,
-                    plan.request.container_name.clone(),
-                    plan.request.repo_override.clone(),
-                    plan.lease.policy,
-                ));
-                Ok(ContainerTaskActivation {
-                    policy: policy.clone(),
-                    system_was_running: false,
-                    started_held: false,
-                    hold: None,
-                })
-            },
-        )
-        .expect("activate inline workspace runtime");
-
-        assert_eq!(
-            activation_call,
-            Some((
-                repo_root.to_path_buf(),
-                "dev__app".to_owned(),
-                Some("dev__app".to_owned()),
-                Some(repo_root.to_path_buf()),
-                LeaseRefreshPolicy::SkipRefresh,
-                Some("dev__app".to_owned()),
-                Some(repo_root.to_path_buf()),
-                RuntimeLeasePolicy::Skip,
-            ))
-        );
-        assert!(!activation.started_held);
     }
 }

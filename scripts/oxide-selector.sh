@@ -38,6 +38,25 @@ case $tool in
 esac
 [ "${GITHUB_ACTIONS:-}" = "true" ] && tool=cargo
 
+# nextest pages `list` and `show-config` output through `less` on a terminal,
+# and an agent's terminal then waits for a key press (effigy#1506). Turn the
+# pager off for those two. It changes nothing when stdout is not a terminal;
+# every other nextest command is passed through unchanged.
+if [ "${1:-}" = nextest ]; then
+  case ${2:-} in
+    list | show-config)
+      pager_off=1
+      for arg in "$@"; do
+        [ "$arg" = --no-pager ] && pager_off=
+      done
+      if [ -n "$pager_off" ]; then
+        shift
+        set -- nextest --no-pager "$@"
+      fi
+      ;;
+  esac
+fi
+
 # A test selector is owned by one suite sweep: every descendant carries the
 # suite identifier, and any process that outlives the runner fails the selector.
 # The Cargo command is the tool `exec` runs, because a test build's profile

@@ -83,12 +83,6 @@ pub(super) fn shutdown_timeout_for_policy_with_grace(
 }
 
 fn compose_down_timeout_recovery(policy: &EffectiveContainerPolicy) -> String {
-    if policy.is_inline_workspace() {
-        return format!(
-            "some containers for inline workspace `{}` (compose project `{}`) may still finish stopping in the background; verify remaining containers for project `{}` before retrying",
-            policy.name, policy.project_name, policy.project_name
-        );
-    }
     let trimmed = policy.name.trim();
     let retry_command = if trimmed.is_empty() {
         "effigy container down".to_owned()

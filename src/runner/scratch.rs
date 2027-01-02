@@ -742,27 +742,30 @@ pub(in crate::runner) fn conclude(handle: &Handle, succeeded: bool) -> Option<St
         return match remove(&scratch.dir) {
             Ok(()) => None,
             Err(unremoved) => {
-                // A tree it cannot clear is reported once and dated, so the
-                // sweep retires it after the retention window.
-                keep(&scratch.dir, &scratch.run);
+                // A succeeded run's tree that could not be cleared is already
+                // finished; mark it concluded-not-kept so the next sweep
+                // retires it immediately even while this process carries on.
+                mark_concluded(&scratch.dir, &scratch.run, false);
                 Some(unremoved.describe())
             }
         };
     }
-    keep(&scratch.dir, &scratch.run);
+    mark_concluded(&scratch.dir, &scratch.run, true);
     Some(format!(
         "scratch kept at `{}` for 24 hours",
         scratch.dir.display()
     ))
 }
 
-/// Records the run's conclusion in the marker, so the sweep dates retention
-/// from the run's end rather than its start.
-fn keep(dir: &Path, run: &str) {
+/// Records the run's conclusion in the marker: `keep = true` dates a failure's
+/// 24-hour retention from the run's end; `keep = false` marks an already
+/// finished tree whose removal failed so the next sweep retires it immediately
+/// even while this process carries on.
+fn mark_concluded(dir: &Path, run: &str, keep: bool) {
     let Some(mut marker) = read_marker(dir).filter(|marker| marker.run == run) else {
         return;
     };
-    marker.keep = Some(true);
+    marker.keep = Some(keep);
     marker.concluded_ms = Some(now_ms());
     // A marker that cannot be written leaves the directory retained: the sweep
     // removes only what it can read.
@@ -845,6 +848,10 @@ impl Unremoved {
 /// marked, so the next sweep retires it instead of leaving an unmarked
 /// directory behind forever (papercut aa4471e9).
 fn remove(dir: &Path) -> Result<(), Unremoved> {
+    remove_with(dir, |_| {})
+}
+
+fn remove_with(dir: &Path, mut before_rmdir: impl FnMut(usize)) -> Result<(), Unremoved> {
     let metadata = match std::fs::symlink_metadata(dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(Unremoved::new(dir, format!("it is unreadable: {error}"))),
@@ -863,10 +870,13 @@ fn remove(dir: &Path) -> Result<(), Unremoved> {
     clear(dir, true)?;
     let marker = read_marker(dir);
     remove_entry(&dir.join(MARKER))?;
-    if let Err(unremoved) = remove_directory(dir) {
-        // The tree stays Effigy's: its marker comes back so a later sweep can
-        // retire it (nothing else in it was written).
-        if let Some(marker) = marker {
+    if let Err(unremoved) = remove_directory_with(dir, &mut before_rmdir) {
+        // The tree stays Effigy's: its marker comes back marked not-kept so
+        // the next sweep retires it even while this process carries on
+        // (nothing else in it was written).
+        if let Some(mut marker) = marker {
+            marker.keep = Some(false);
+            marker.concluded_ms.get_or_insert_with(now_ms);
             let _ = write_marker(dir, &marker);
         }
         return Err(unremoved);
@@ -920,7 +930,15 @@ const FINDER_RETRIES: usize = 3;
 /// A tree that still cannot be emptied keeps its marker, so it stays Effigy's
 /// to retire rather than leaking unmarked.
 fn remove_directory(dir: &Path) -> Result<(), Unremoved> {
-    for _ in 0..=FINDER_RETRIES {
+    remove_directory_with(dir, &mut |_| {})
+}
+
+fn remove_directory_with(
+    dir: &Path,
+    before_rmdir: &mut impl FnMut(usize),
+) -> Result<(), Unremoved> {
+    for attempt in 0..=FINDER_RETRIES {
+        before_rmdir(attempt);
         match std::fs::remove_dir(dir) {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1189,8 +1207,12 @@ fn expired(
 ) -> bool {
     let age = |since: i64| now_ms.saturating_sub(since) as u128;
     if let Some(concluded) = marker.concluded_ms {
-        // A concluded run has left the directory on purpose; retention is dated
-        // from its end.
+        // A concluded run that declined retention (a succeeded run whose
+        // removal failed) is retired by the next sweep even while its process
+        // carries on; a kept failure stays for the retention window.
+        if marker.keep == Some(false) {
+            return true;
+        }
         return age(concluded) >= RETENTION.as_millis();
     }
     if report.probes >= SWEEP_PROBE_MAX
@@ -1588,36 +1610,36 @@ mod tests {
     #[test]
     fn finder_metadata_that_arrives_during_removal_does_not_leak_the_tree() {
         let root = tempfile::tempdir().expect("root");
-        let id = run_id(27);
-        let dir = hold(root.path(), &id);
-        let nested = dir.join("tmp/nested");
+        // Case 1: Finder drops metadata once while Effigy removes the tree.
+        // The bounded retry deletes it and removes the directory cleanly.
+        let transient_id = run_id(27);
+        let transient = hold(root.path(), &transient_id);
+        let nested = transient.join("tmp/nested");
         std::fs::create_dir_all(&nested).expect("nested");
-        // Finder drops its metadatum into the tree while Effigy removes it.
-        for path in [dir.join(".DS_Store"), nested.join("._payload")] {
+        for path in [transient.join(".DS_Store"), nested.join("._payload")] {
             std::fs::write(&path, b"finder").expect("finder metadata");
         }
-        let writer = {
-            let dir = dir.clone();
-            std::thread::spawn(move || {
-                for _ in 0..400 {
-                    let _ = std::fs::write(dir.join(".DS_Store"), b"finder");
-                    if !dir.exists() {
-                        break;
-                    }
-                }
-            })
-        };
-        let outcome = remove(&dir);
-        let _ = writer.join();
-        // Either the removal won, or the tree stays marked and a later sweep
-        // retires it: neither leaks an unmarked directory (F1).
-        if outcome.is_err() {
-            assert!(
-                read_marker(&dir).is_some(),
-                "a tree left behind stays marked"
-            );
-            assert_eq!(sweep_at(root.path(), now_ms(), Duration::MAX).removed, 1);
-        }
+        remove_with(&transient, |attempt| {
+            if attempt == 0 {
+                std::fs::write(transient.join(".DS_Store"), b"finder").expect("finder metadata");
+            }
+        })
+        .expect("a single Finder drop is cleared on retry");
+        assert!(!transient.exists(), "transient Finder metadata was cleared");
+
+        // Case 2: Finder keeps dropping metadata past the retry bound so the
+        // first removal fails. The marker stays in place and the next sweep
+        // retires the tree even while this process carries on.
+        let persistent_id = run_id(36);
+        let dir = hold(root.path(), &persistent_id);
+        let outcome = remove_with(&dir, |_| {
+            std::fs::write(dir.join(".DS_Store"), b"finder").expect("finder metadata");
+        });
+        assert!(outcome.is_err(), "persistent Finder metadata stops removal");
+        let restored = read_marker(&dir).expect("a tree left behind stays marked");
+        assert_eq!(restored.keep, Some(false));
+        assert!(restored.concluded_ms.is_some());
+        assert_eq!(sweep_at(root.path(), now_ms(), Duration::MAX).removed, 1);
         assert!(!dir.exists(), "the tree is gone, not leaked unmarked");
     }
 

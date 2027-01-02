@@ -1389,140 +1389,6 @@ services:
 }
 
 #[test]
-fn load_inline_workspace_container_policy_writes_compose_and_derives_exec_dir() {
-    let _lock = crate::test_env_lock();
-    let root = temp_repo("inline-workspace-policy");
-    fs::create_dir(root.join(".git")).expect("git dir");
-    let inline = ManifestInlineWorkspaceContainerConfig {
-        image: Some("node:22".to_owned()),
-        mount: Some("./:/workspace".to_owned()),
-        extra: Default::default(),
-    };
-
-    let policy =
-        load_inline_workspace_container_policy(&root, "dev__app", &inline, None).expect("policy");
-    assert!(!root.join(".gitignore").exists());
-    assert!(
-        !root.join(".git/info/exclude").exists(),
-        "resolution must not edit Git exclusions"
-    );
-    let working_dir =
-        resolve_inline_workspace_exec_working_dir(&root, "dev__app", &inline, None).expect("cwd");
-
-    assert_eq!(policy.name, "dev__app");
-    assert_eq!(policy.primary_service, "workspace");
-    assert_eq!(policy.compose_source, EffectiveComposeSource::Direct);
-    assert_eq!(working_dir, PathBuf::from("/workspace"));
-    assert!(
-        !policy.compose_files[0].exists(),
-        "inline resolution must not publish files"
-    );
-    let compose = policy
-        .read_compose(&policy.compose_files[0])
-        .expect("read compose");
-    assert!(compose.contains("image: node:22"), "compose: {compose}");
-    assert!(
-        compose.contains("working_dir: /workspace"),
-        "compose: {compose}"
-    );
-    assert!(
-        compose.contains(&root.canonicalize().unwrap().display().to_string()),
-        "compose should use absolute host path: {compose}"
-    );
-    let dns_override = policy
-        .read_compose(&policy.compose_files[1])
-        .expect("read dns override");
-    assert!(
-        dns_override.contains("workspace:\n    dns:"),
-        "dns override should target workspace service: {dns_override}"
-    );
-}
-
-fn inline_workspace_mount(
-    root: &std::path::Path,
-    mount: &str,
-) -> Result<String, ContainerPolicyError> {
-    let inline = ManifestInlineWorkspaceContainerConfig {
-        image: Some("node:22".to_owned()),
-        mount: Some(mount.to_owned()),
-        extra: Default::default(),
-    };
-    let policy = load_inline_workspace_container_policy(root, "dev__app", &inline, None)?;
-    policy.read_compose(&policy.compose_files[0])
-}
-
-#[test]
-fn inline_workspace_mount_refuses_a_source_above_the_repo_root() {
-    let _lock = crate::test_env_lock();
-    let root = temp_repo("inline-workspace-mount-escape");
-    fs::create_dir(root.join(".git")).expect("git dir");
-    fs::create_dir_all(root.join("storage")).expect("storage dir");
-
-    // Neither path exists: the escape has to be judged before anything is
-    // created, or Compose would bind a directory outside the checkout.
-    let error = inline_workspace_mount(&root, "../escape:/workspace")
-        .expect_err("a parent escape refuses even when it does not exist");
-    assert!(
-        error.to_string().contains("resolves outside the repo root"),
-        "the refusal names the boundary: {error}"
-    );
-    assert!(
-        !root.join("../escape").exists(),
-        "a refused source is never created"
-    );
-
-    // A `..` inside the checkout is ordinary path arithmetic.
-    let inside = inline_workspace_mount(&root, "./storage/../storage/data:/workspace")
-        .expect("an inside source resolves");
-    assert!(
-        inside.contains(
-            &root
-                .canonicalize()
-                .expect("canonical root")
-                .join("storage/data")
-                .display()
-                .to_string()
-        ),
-        "the mount names the resolved host path: {inside}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn inline_workspace_mount_refuses_a_source_that_links_outside_the_repo_root() {
-    let _lock = crate::test_env_lock();
-    let root = temp_repo("inline-workspace-mount-link");
-    let outside = temp_repo("inline-workspace-mount-link-outside");
-    fs::create_dir(root.join(".git")).expect("git dir");
-    fs::create_dir_all(outside.join("data")).expect("outside data dir");
-    std::os::unix::fs::symlink(&outside, root.join("linked")).expect("symlink outside");
-
-    // The declared string is inside the checkout; the resolved path is not.
-    for mount in ["linked:/workspace", "linked/data:/workspace"] {
-        let error = inline_workspace_mount(&root, mount)
-            .expect_err("a source that resolves outside the checkout refuses");
-        assert!(
-            error.to_string().contains("resolves outside the repo root"),
-            "the refusal names the boundary for {mount}: {error}"
-        );
-    }
-}
-
-#[test]
-fn inline_workspace_mount_refuses_an_absolute_source() {
-    let _lock = crate::test_env_lock();
-    let root = temp_repo("inline-workspace-mount-absolute");
-    fs::create_dir(root.join(".git")).expect("git dir");
-
-    let error = inline_workspace_mount(&root, "/etc:/workspace")
-        .expect_err("an absolute source is not a path inside the checkout");
-    assert!(
-        error.to_string().contains("resolves outside the repo root"),
-        "the refusal names the boundary: {error}"
-    );
-}
-
-#[test]
 fn validate_container_policy_rejects_mounts_outside_repo() {
     let parent = effigy_test_support::Fixture::process_lifetime(&format!(
         "effigy-mount-validation-{}",
@@ -1600,65 +1466,6 @@ primary_service = "app"
         .to_string()
         .contains("under a temp directory that Colima may not share"));
     assert!(error.to_string().contains("/Users/..."));
-}
-
-#[test]
-fn validate_compose_backend_runtime_checks_staged_source_instead_of_temp_checkout() {
-    let _lock = crate::test_env_lock();
-    let root = temp_repo("staged-colima-path-preflight");
-    let temporary = root.join("temporary");
-    let source = temporary.join("source");
-    // Only model paths under this existing, non-temporary mount. The preflight
-    // does not publish files there; all fixture writes stay under `root`.
-    // A sibling of `source` would still be under /tmp on hosted runners.
-    let shared = std::env::current_dir()
-        .expect("current directory")
-        .canonicalize()
-        .expect("existing shared mount");
-    let colima = root.join("colima");
-    fs::create_dir_all(&source).expect("source");
-    fs::create_dir_all(colima.join("private")).expect("profile");
-    let _env = effigy_test_support::env::ScopedEnv::set_many(&[
-        ("TMPDIR", temporary.as_os_str().to_owned()),
-        ("COLIMA_HOME", colima.as_os_str().to_owned()),
-    ]);
-    fs::write(source.join("effigy.toml"),
-        "[containers.web]\ncompose_file = 'compose.yml'\nprimary_service = 'app'\nprofile = 'private'\n")
-        .expect("manifest");
-    fs::write(
-        source.join("compose.yml"),
-        "services:\n  app:\n    image: example\n",
-    )
-    .expect("compose");
-    fs::write(
-        colima.join("private/colima.yaml"),
-        format!(
-            "mounts:\n- location: {}\n  writable: true\n",
-            shared.display()
-        ),
-    )
-    .expect("profile mounts");
-    let mut policy = crate::tests::fixture_policy(&source, Some("web")).expect("policy");
-    // Rebase only the in-memory snapshot's logical address. Validation still
-    // reads the real rendered bytes, without publishing into the modeled mount.
-    let render = policy.render.as_mut().expect("Compose snapshot");
-    let original = render.path.clone();
-    render.path = shared;
-    policy.compose_files = policy
-        .compose_files
-        .iter()
-        .map(|path| {
-            render
-                .path
-                .join(path.strip_prefix(&original).expect("snapshot input"))
-        })
-        .collect();
-    policy.workspace_source = crate::artifact_source::WorkspaceSource::Staged;
-    with_test_compose_backend(ComposeBackend::ColimaNerdctl, || {
-        crate::validate_compose_backend_runtime(&source, &policy).expect("reachable staged source");
-        policy.workspace_source = crate::artifact_source::WorkspaceSource::Checkout;
-        assert!(crate::validate_compose_backend_runtime(&source, &policy).is_err());
-    });
 }
 
 #[test]
@@ -1819,124 +1626,26 @@ primary_service = "app"
 }
 
 #[test]
-fn inspection_policy_loads_skip_missing_staged_colima_mount_while_render_loads_refuse() {
-    let _lock = crate::test_env_lock();
-    let root = temp_repo("inspection-staged-mount");
-    let colima = root.join("colima");
-    fs::create_dir_all(colima.join("effigy-release")).expect("profile dir");
-    fs::write(
-        colima.join("effigy-release/colima.yaml"),
-        format!(
-            "mounts:\n  - location: {}\n    writable: true\n",
-            root.join("missing-release-source").display()
-        ),
-    )
-    .expect("colima config");
-    let _env = effigy_test_support::env::ScopedEnv::set_many(&[(
-        "COLIMA_HOME",
-        colima.as_os_str().to_owned(),
-    )]);
-
-    fs::create_dir_all(root.join("infra/dev/catalog/builder")).expect("catalog dir");
-    fs::write(
-        root.join("infra/dev/catalog/builder/service.toml"),
-        "[service]\nname = \"builder\"\n",
-    )
-    .expect("service.toml");
-    fs::write(
-        root.join("infra/dev/catalog/builder/compose.fragment.yml"),
-        "services:\n  '{{ service_name }}':\n    image: example.invalid/builder\n    volumes:\n      - '{{ repo_root }}:/workspace:ro'\n",
-    )
-    .expect("compose fragment");
-    fs::write(
-        root.join("effigy.toml"),
-        r#"
-[containers]
-default = "web"
-
-[containers.web]
-project_name = "app-dev"
-primary_service = "postgres"
-
-[containers.web.services.postgres]
-catalog = "postgres"
-
-[containers."linux-release"]
-driver = "colima"
-profile = "effigy-release"
-workspace_source = "staged"
-project_name = "effigy-artifact-builder-v1"
-primary_service = "builder"
-
-[containers."linux-release".services.builder]
-catalog = "builder"
-"#,
-    )
-    .expect("manifest");
-
-    let policies = crate::load_all_container_policies(&root).expect("all policies for inspection");
-    assert_eq!(policies.len(), 2);
-    let release = policies
-        .iter()
-        .find(|policy| policy.name == "linux-release")
-        .expect("linux-release policy");
-    assert_eq!(
-        release.workspace_source,
-        crate::artifact_source::WorkspaceSource::Staged
-    );
-
-    let inspected = crate::load_container_policy_for_inspection(&root, Some("linux-release"))
-        .expect("single inspection policy");
-    assert_eq!(
-        inspected.workspace_source,
-        crate::artifact_source::WorkspaceSource::Staged
-    );
-
-    for render_error in [
-        crate::load_container_policy(&root, Some("linux-release")).unwrap_err(),
-        crate::prepare_container_policy(&root, Some("linux-release")).unwrap_err(),
-        crate::load_container_policy_for_creation(&root, Some("linux-release")).unwrap_err(),
-    ] {
+fn removed_workspace_source_refuses_before_preparing_the_checkout() {
+    let fixture = effigy_test_support::Fixture::new("removed-workspace-source-").unwrap();
+    let root = fixture.path();
+    for source in ["'staged'", "'checkout'", "true"] {
+        fs::write(
+            root.join("effigy.toml"),
+            format!("[containers.web]\nworkspace_source = {source}\n"),
+        )
+        .unwrap();
+        let error = crate::load_container_policy_for_creation(root, Some("web"))
+            .unwrap_err()
+            .to_string();
         assert!(
-            render_error
-                .to_string()
-                .contains("shares no writable host mount"),
-            "render/prepare path must still enforce writable Colima mount: {render_error}"
+            error.contains("Delete `workspace_source`. Effigy always uses the checkout."),
+            "{error}"
         );
+        assert!(!root.join(".effigy").exists());
     }
-
-    fs::write(
-        root.join("effigy.toml"),
-        r#"
-[containers."linux-release"]
-driver = "colima"
-profile = "effigy-release"
-workspace_source = "bogus"
-project_name = "effigy-artifact-builder-v1"
-primary_service = "builder"
-
-[containers."linux-release".services.builder]
-catalog = "builder"
-"#,
-    )
-    .expect("invalid workspace_source manifest");
-    assert!(
-        crate::load_all_container_policies(&root).is_err(),
-        "inspection path must still reject invalid workspace_source values"
-    );
-    assert!(
-        crate::load_container_policy_for_inspection(&root, Some("linux-release")).is_err(),
-        "single inspection path must still reject invalid workspace_source values"
-    );
 }
 
-/// Read-only inspection must not require the host state root: inside a
-/// workspace container `.effigy/state` is root-masked by design (contract
-/// 052 §7.1), and `container hosts` runs there as the non-root workspace
-/// user. The recorded-backend read at render finish used to refuse the
-/// whole inspection load with `PermissionDenied`; inspection now degrades
-/// to the declared backend selection, while the full (render) load keeps
-/// the fail-closed refusal.
 #[test]
 fn inspection_policy_loads_when_checkout_state_is_unreadable() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

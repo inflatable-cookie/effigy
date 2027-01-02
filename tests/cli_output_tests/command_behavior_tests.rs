@@ -2057,50 +2057,6 @@ catalog = "mariadb"
     .expect("write generated media manifest");
 }
 
-fn write_generated_container_pull_production_fixture(root: &std::path::Path) {
-    fs::create_dir_all(root.join("app")).expect("mkdir app dir");
-    fs::create_dir_all(root.join("scripts")).expect("mkdir scripts dir");
-    fs::write(
-        root.join("scripts/pull-production.sh"),
-        r#"#!/bin/sh
-set -eu
-printf "%s" "$EFFIGY_CONTAINER_NAME" > "$PWD/pull-production.txt"
-"#,
-    )
-    .expect("write pull script");
-    let mut perms = fs::metadata(root.join("scripts/pull-production.sh"))
-        .expect("stat pull script")
-        .permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(root.join("scripts/pull-production.sh"), perms).expect("chmod pull script");
-    fs::write(
-        root.join("effigy.toml"),
-        r#"
-[containers]
-default = "web"
-
-[containers.web]
-driver = "colima"
-startup = "attached"
-profile = "dev"
-project_name = "fixture-web-dev"
-primary_service = "app"
-
-[containers.web.data]
-pull_production = "scripts/pull-production.sh"
-
-[containers.web.services.app]
-catalog = "php-fpm"
-version = "8.3"
-
-[containers.web.services.web]
-catalog = "nginx"
-variant = "default"
-"#,
-    )
-    .expect("write generated pull-production manifest");
-}
-
 fn write_generated_container_data_seed_fixture(root: &std::path::Path) {
     fs::create_dir_all(root.join("app")).expect("mkdir app dir");
     fs::create_dir_all(root.join(".effigy/local")).expect("mkdir local effigy dir");
@@ -2829,24 +2785,72 @@ fn cli_container_data_import_json_reports_transfer_contract() {
 }
 
 #[test]
-fn cli_container_data_pull_production_json_reports_hook_contract() {
-    let mut fake = FakeContainers::new("effigy-158-private-", Backend::DetectedColima);
-    write_generated_container_pull_production_fixture(&fake.root);
-    let home = effigy_test_support::short_tempdir("pull-prod-home-").expect("private home");
-    fake.home = home.path().to_path_buf();
-    let pull = fake.result(&["container", "data", "pull-production", "--yes", "--json"]);
-    assert_eq!(pull["schema"], "effigy.container.data-pull-production.v1");
-    assert_eq!(pull["hook"], "scripts/pull-production.sh");
-    assert_eq!(pull["container"], "web");
-    assert_eq!(
-        fs::read_to_string(fake.root.join("pull-production.txt")).expect("read marker"),
-        "web"
-    );
-    let colima_invocations = fake.calls();
+fn cli_container_data_pull_production_refuses_command_and_setting_before_runtime_access() {
+    let fake = FakeContainers::new("retired-data-pull-", Backend::DetectedColima);
+    fs::write(
+        fake.root.join("effigy.toml"),
+        "[containers.web]\nprimary_service = 'web'\n[containers.web.data]\npull_production = 'pull.sh'\n",
+    )
+    .unwrap();
+
+    for (args, retired) in [
+        (
+            &["container", "data", "pull-production", "--yes"][..],
+            "data pull-production",
+        ),
+        (
+            &["container", "web", "data", "pull-production", "--yes"][..],
+            "data pull-production",
+        ),
+        (&["container", "web", "data", "list"][..], "pull_production"),
+    ] {
+        let output = fake
+            .command(args)
+            .arg("--json")
+            .output_owned()
+            .expect("run effigy");
+        assert!(!output.status.success());
+        let rendered = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            rendered.contains(retired) && rendered.contains("Use an ordinary task"),
+            "{rendered}"
+        );
+    }
+    assert!(fake.calls().is_empty(), "runtime was called");
+}
+
+#[test]
+fn cli_container_data_pull_production_refuses_rhai_operation_before_runtime_access() {
+    let fake = FakeContainers::new("retired-rhai-data-pull-", Backend::DetectedColima);
+    fs::write(
+        fake.root.join("effigy.toml"),
+        "[tasks.pull]\nrun_in = 'host'\nrun = [{ rhai = 'pull.rhai' }]\n",
+    )
+    .unwrap();
+    fs::write(
+        fake.root.join("pull.rhai"),
+        r#"container::data("pull_production", "web");"#,
+    )
+    .unwrap();
+
+    let output = fake
+        .effigy()
+        .current_dir(&fake.root)
+        .arg("pull")
+        .output_owned()
+        .expect("run Rhai task");
+    assert!(!output.status.success());
+    let rendered = String::from_utf8_lossy(&output.stderr);
     assert!(
-        colima_invocations.contains(" up --detach") || colima_invocations.contains(" up -d"),
-        "got: {colima_invocations}"
+        rendered.contains("container::data(\"pull_production\", ...)")
+            && rendered.contains("Use an ordinary task"),
+        "{output:?}"
     );
+    assert!(fake.calls().is_empty(), "runtime was called");
 }
 
 #[test]

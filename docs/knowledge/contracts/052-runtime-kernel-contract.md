@@ -66,9 +66,9 @@ in-band registration wrapper and backend conformance runner, the Observe
 capabilities and probe guard (§5.11), and the fault driver with oracles O1–O14
 and the supervisor matrix (§12.1–§12.3). `qa:kernel-ratchet` enforces
 `config/kernel-ratchet.json`. Every helper frame names the handshake protocol
-version it speaks, 6 since effigy#992: the guard's start frame carries the
-owner's absolute deadline and bounds its closure wait by it, and an older helper
-refuses the mismatched frame by name and exits before running anything.
+version it speaks, 8 since effigy#1475: a run's sentinel inherits its gates and
+acknowledges each process receipt. A helper that speaks another version refuses
+the frame by name and exits before running anything.
 Outstanding: engine-specific fault scenarios (their engine lanes own them),
 fault points inside helper processes (architecture 032 records the limit), and
 real-engine remote qualification. The task engine (effigy#217), bundle-source
@@ -256,8 +256,8 @@ authority; a pipe cannot be shut down to forge EOF while another guard still
 holds a pin. Unknown closure keeps the ancestor gated until every pin closes;
 the only other end to that wait is a verified owner loss (below). The guard
 checks descriptor type and access before adopting it, and group anchors receive
-no pin. A durable run with no memory guard keeps its checkout custody backup in
-the same way.
+no pin. A durable run has no memory guard: its sentinel keeps the gates, and the
+pin of an environment owner or attached run, in the same way (§5.8).
 
 A guard also observes the owner it recorded, by boot and start identity rather
 than by PID (effigy#986). That owner is verifiably gone when no process holds
@@ -466,7 +466,7 @@ names the rule or invariant it relies on.
 | K11 | **Output independence.** Output format never changes execution. One output owner per invocation. | `--json` selecting a different executor, scheduler, timeout or cleanup. |
 | K12 | **Secrets stay out of argv and global env.** Secrets reach a child only through its spawn spec's environment or a 0600 file or descriptor. Secret-bearing output is reduced to well-formed text whose only control is `LF` (plus the `CR` of a line ending) and then redacted, in merged arrival order, before every sink; the canonical captured tail is that same merged result, and a stream log or queue is redacted as its own byte stream. A redaction replacement is a byte readers keep and no secret contains, so no reader can join across it. | Secret bytes in `ps`-visible argv; `set_var` of secrets or run tokens; unredacted TUI transcripts; a secret split by a CSI or OSC sequence; a secret split by a C1 control or an invalid byte a renderer drops; a secret split by a lone carriage return or a TAB, which a display moves the next bytes with; a redaction replacement a reader drops (a NUL or other control); a stream sink assembled by filtering the merged result without redacting that projection; terminal-byte normalization after redaction. |
 | K13 | **Safe files.** Every kernel open is descriptor-relative, no-follow, owner- and mode-checked and size-bounded. Mutation on a network filesystem is refused. | Following a symlink in the state root; reading an unbounded or non-regular file; flock on NFS or SMB. |
-| K14 | **Acquisition order.** Multi-gate acquisition follows canonical order. No store transaction or allocator/resource gate other than an owner gate is held across a subprocess, prompt or network call. Native custody leases (§7.1) protect cleanup lifetime and never serialize allocation. | A global allocator lock held during `colima list`; an admin prompt under `routes.lock`. |
+| K14 | **Acquisition order.** Multi-gate acquisition follows canonical order. No store transaction or allocator/resource gate other than an owner gate is held across a subprocess, prompt or network call. A gate copy a helper inherits (§5.8) protects cleanup and never acquires anything. | A global allocator lock held during `colima list`; an admin prompt under `routes.lock`. |
 | K15 | **Bounded retention.** Retention never removes an unsettled run, a referenced object or a live claim. Garbage collection never runs in Static or Observe. | Unbounded history; deleting evidence a settle still needs. |
 
 ## 5. Primitives
@@ -1395,7 +1395,7 @@ leader was reparented and its number is no longer pinned.
 
 | Observation | Signal authority |
 | --- | --- |
-| Recorded anchor has its start and boot identity, custody nonce and recorded group membership | Its continuous presence pins the original group. Signal workload members individually after fresh identity and membership checks; Linux uses per-process pidfds, macOS has the documented check/signal window. Exclude the anchor from workload closure and stop it last. |
+| Recorded anchor has its start and boot identity, custody nonce and recorded group membership | Its continuous presence pins the original group. Signal workload members individually after fresh identity and membership checks; Linux uses per-process pidfds, macOS has the documented check/signal window. Signal them leader first, then oldest first: a parent always precedes its children, so a stopped script never runs its next command because the child it waited on died first. Exclude the anchor from workload closure and stop it last. |
 | Recorded anchor missing, killed, replaced or unreadable; workload members remain | `Unknown`; no anchor-derived signal, never a numeric group signal. An empty group still proves closure. |
 | No anchor in the receipt; leader alive with the recorded start and boot identity | signal the group, and only with that live identity (`pid` and start) verified immediately before the signal: leader authority, not anchor authority. On Linux 6.9 or later, where the runtime probe confirms support (the `EINVAL` capability probe), open a pidfd, check identity, then call `pidfd_send_signal` with `PIDFD_SIGNAL_PROCESS_GROUP`, which targets the original group's kernel identity, not its number. Elsewhere (older Linux, macOS): a numeric group signal follows the identity check, with the window below. When neither the anchor nor the leader can be verified, no group signal is sent. |
 | Leader gone or identity differs, and `kill(-pgid, 0)` returns `ESRCH` | none needed: `Absent` |
@@ -1919,10 +1919,19 @@ after `Admitted` whenever a run's custody is non-empty, in either placement.
 
 | Event | Sentinel action |
 | --- | --- |
-| Owner commits `Closed`, closes the pipe | EOF; reads `Closed`; exits |
-| Owner dies | EOF; `Gate::acquire(owner, Until(30 s))`; if acquired and the run is not closed: settle, release, exit; if `Busy`, exit (the holder settles) |
-| Sentinel dies first | The owner is unaffected. On later owner death the next gate holder settles. Status names the gap. |
+| Starts | Inherits copies of the run's gates, opens the checkout and its journal, then acknowledges. The owner spawns nothing before that. |
+| Owner records a process | Checks the live process and its anchor, keeps the receipt and acknowledges its request number. Only then does the spawn barrier open. |
+| Owner commits `Closed`, sends `Close`, closes the pipe | EOF; exits once every pin closes |
+| Owner dies | EOF; settles through the journal under the gates it already holds. If the journal cannot be written, it stops every process from its held receipts. Then it releases the gates and exits. |
+| Checkout deleted, then the owner dies | The same: open descriptors and held receipts need no path. |
+| Group closure unproved without a journal, or a pin still open after 2 s | Parks with the gates held, as a foreground guard does (`effigy run release`). A group whose number another process now leads is proved empty and is never signalled. |
+| Sentinel dies first | Running work is unaffected and the owner still settles, but no new process starts. On later owner death the next gate holder settles. Status names the gap. |
 | Owner stopped (SIGSTOP) | No EOF; nothing happens; the gate stays held. |
+
+One sentinel is the only helper a durable run starts (effigy#1475). Before the
+barrier opens, a dead owner's child exits without running; afterwards both owner
+and sentinel hold the receipt. A machine run's home is not deleted under it, so
+its sentinel still takes the owner gate and reopens the machine journal at EOF.
 
 #### Invariants
 
@@ -2688,7 +2697,8 @@ Deleting a checkout deletes its journal, logs, objects and local locks. It is
 not a stop or successful settle. Supported `container retire` first settles
 runs, withdraws routes/releases claims and verifies closure under scope locks;
 only then can an operator remove the directory. Effigy does not prevent an
-external `rm -rf`. Living custodians retain open gate/root descriptors and
+external `rm -rf`, and no lock claims to: the run's sentinel cleans up from what
+it already holds (§5.8). Living custodians retain open gate/root descriptors and
 refuse new effects if the retained checkout, state directory or Git locator is
 replaced under them; they finish cleanup from their verified receipts where
 possible. Restoring a copied `.effigy/state` into a recreated directory opens

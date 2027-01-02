@@ -7,8 +7,7 @@ use effigy_containers::{
 use effigy_exec::{CwdMapper, ExecAlias, ExecAliasTable};
 use effigy_manifest::{
     resolve_task_execution_binding_from_parts, ManifestContainerConfig,
-    ManifestContainerServiceConfig, ManifestTask, ResolvedTaskExecutionBinding,
-    ResolvedWorkspaceContainer, TASK_MANIFEST_FILE,
+    ManifestContainerServiceConfig, ManifestTask, ResolvedTaskExecutionBinding, TASK_MANIFEST_FILE,
 };
 use minijinja::{Environment, Value};
 
@@ -195,10 +194,7 @@ fn resolve_default_exec_container_name(
         return Err(RunnerError::ContainerSurfaceDefaultTargetMissing);
     };
     match binding.container {
-        Some(ResolvedWorkspaceContainer::Named(name)) => Ok(name),
-        Some(ResolvedWorkspaceContainer::Inline(_)) => Err(RunnerError::task_invocation(
-            "`effigy exec` does not support inline workspace containers yet",
-        )),
+        Some(name) => Ok(name),
         None => Err(RunnerError::ContainerSurfaceDefaultTargetMissing),
     }
 }

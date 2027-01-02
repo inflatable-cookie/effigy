@@ -6,7 +6,7 @@ use effigy_bootstrap::BootstrapError;
 use effigy_manifest::TaskManifest;
 
 use crate::runner::container_command::{
-    gateway_registration::declared_route_claims, profile_inventory::list_volumes,
+    gateway_registration::declared_routes, profile_inventory::list_volumes,
 };
 use crate::runner::gateway_client::{desired::load_desired_routes, paths::active_home};
 
@@ -248,9 +248,9 @@ pub(super) fn collisions(
                     "cannot inspect container `{name}`: {error}"
                 ))
             })?;
-        let domains = declared_route_claims(&policy)
+        let domains = declared_routes(&policy)
             .into_iter()
-            .filter(|claim| claim.shared_project.is_none())
+            .filter(|claim| claim.shared_project().is_none())
             .map(|claim| claim.domain)
             .collect::<Vec<_>>();
         let declared_volumes = policy

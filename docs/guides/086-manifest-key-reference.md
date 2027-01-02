@@ -442,7 +442,7 @@ One named container environment.
 | `aliases` | table of (string or table ([ContainerExecAliasTableConfig](#containerexecaliastableconfig))) | Named exec aliases for this container environment. |
 | `checkout_scoped_identity` | boolean | Own one Compose identity per checkout even when the checkout keeps primary-checkout behaviour. The identity's suffix is derived from the canonical checkout path, so two primary checkouts on one host never share this environment's project while repeated commands in one checkout reuse it. Runtime-scoped checkouts keep their generation token. Contradicts `share_runtime_identity`. Default `false`. |
 | `compose_file` | string | Compose file for a direct Compose environment, relative to the repository root. |
-| `data` | table ([ContainerDataConfig](#containerdataconfig)) | Data service media and production pull configuration. |
+| `data` | table ([ContainerDataConfig](#containerdataconfig)) | Data service media configuration. |
 | `data_from` | string | Borrow this environment's service data volumes from another environment: services present in both environments with the same catalog entry mount the target environment's named volumes, so the two environments see one database per checkout. Validated at manifest load; see `TaskManifest::validate`. |
 | `dns` | table ([ContainerDnsConfig](#containerdnsconfig)) | DNS routes published for this environment. |
 | `driver` | `"colima"` | Container runtime driver; Colima is the supported driver. |
@@ -458,7 +458,6 @@ One named container environment.
 | `share_runtime_identity` | boolean | Deliberately reuse one Compose identity across linked worktrees. Default `false`. |
 | `startup` | `"attached"` or `"detached"` | Start the container attached in the foreground or detached in the background. |
 | `working_dir` | string | Working directory inside the workspace container. |
-| `workspace_source` | string | Where this environment's `/workspace` source comes from. `checkout`, the default, binds this checkout's own host path. `staged` binds the checkout's staged source closure under the runtime profile's writable host mount whenever that profile does not share the checkout's path, so a builder the VM could not reach never compiles an empty directory. |
 
 ## DataTargetConfig
 
@@ -643,7 +642,7 @@ One named system and its workspaces.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `container` | string or table ([InlineWorkspaceContainerConfig](#inlineworkspacecontainerconfig)) | Default container environment or inline container definition for this system. |
+| `container` | string | Default container environment name. |
 | `default_workspace` | string | Default workspace name under this system. |
 | `home` | string | Optional container home directory override. |
 | `isolation` | list of table ([IsolationAdoption](#isolationadoption)) | Isolated workspace adoption declarations. |
@@ -722,7 +721,6 @@ At `containers.<name>.data`.
 | Key | Value | Notes |
 | --- | --- | --- |
 | `media` | list of string | Data media kinds this environment can seed or dump. |
-| `pull_production` | string | Production source used to pull data into this environment. |
 
 ## ContainerDnsConfig
 
@@ -847,16 +845,6 @@ At `secrets.vault.generate`.
 | `run_in` | `"host"` or `"container"` or `"either"` | Optional task execution routing: host, container, or either (default). |
 | `task` | string | Task selector the inline task invokes. |
 
-## InlineWorkspaceContainerConfig
-
-At `systems.<name>.container`, `systems.<name>.workspaces.<name>.container`.
-
-| Key | Value | Notes |
-| --- | --- | --- |
-| `image` | string | Container image used by an inline workspace container. |
-| `mount` | string | Workspace bind mount in `source:target[:options]` form; required unless the workspace sets `working_dir`. |
-| `<name>` | any value | Further keys are passed through. |
-
 ## IsolationAdoption
 
 At `systems.<name>.isolation[]`.
@@ -885,7 +873,7 @@ At `systems.<name>.workspaces.<name>`.
 
 | Key | Value | Notes |
 | --- | --- | --- |
-| `container` | string or table ([InlineWorkspaceContainerConfig](#inlineworkspacecontainerconfig)) | Container environment name or inline container definition for this workspace. |
+| `container` | string | Container environment name for this workspace. |
 | `home` | string | Optional container home directory override. |
 | `mounts` | list of (string or table ([SystemMountTable](#systemmounttable))) | Additional mounts for this workspace. |
 | `user` | string | Optional container user override. |

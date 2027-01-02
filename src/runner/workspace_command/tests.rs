@@ -132,29 +132,26 @@ primary_service = "workspace"
 
 #[test]
 fn resolve_public_workspace_container_rejects_inline_workspace_binding() {
-    let root_dir = temp_repo(
-        r#"
-[catalog]
-alias = "probe"
-
+    for section in ["systems.dev", "systems.dev.workspaces.app"] {
+        let root_dir = temp_repo(&format!(
+            r#"
 [systems]
 default = "dev"
 
-[systems.dev]
-default_workspace = "app"
-
-[systems.dev.workspaces.app]
-container = { image = "node:22", mount = "./:/workspace" }
+[{section}]
+container = {{ image = "node:22", mount = "./:/workspace" }}
 "#,
-    );
+        ));
 
-    let error = resolve_public_workspace_container(root_dir.path(), None, None, "workspace")
-        .expect_err("inline workspace container should be rejected");
+        let error = resolve_public_workspace_container(root_dir.path(), None, None, "workspace")
+            .expect_err("inline workspace container should be rejected");
 
-    assert_eq!(
-        error.to_string(),
-        "`effigy workspace` does not support inline workspace containers yet"
-    );
+        assert!(
+            error.to_string().contains("Define a named container"),
+            "{section}: {error}"
+        );
+        assert!(!root_dir.path().join(".effigy").exists());
+    }
 }
 
 use std::path::Path;

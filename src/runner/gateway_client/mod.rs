@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) use barge_gateway::RouteEntry;
 use barge_gateway::{elect, Client, Config, Election, Owner, Paths, Route, Status};
+use effigy_runtime::write::GatewayLiveWithdrawalStatus;
 
 use self::desired::{
     checkout_is_gone, dead_claim, edit_desired_routes, lookup_route, withdraw_desired_routes,
@@ -660,16 +661,9 @@ pub(crate) fn withdraw_routes_sync(
     project: &str,
     matches: impl Fn(&DesiredRoute) -> bool,
 ) -> Result<Vec<DesiredRoute>, GatewayClientError> {
-    withdraw_routes_sync_retaining(paths, home, project, matches, |_| None)
-}
-
-/// Live gateway daemon withdrawal status for a checkout's route teardown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LiveWithdrawalStatus {
-    Withdrawn,
-    NonePresent,
-    DaemonUnreachable,
-    OwnerConflict,
+    let outcome =
+        withdraw_routes_verified_sync_retaining(paths, home, project, &[], matches, |_| None)?;
+    Ok(outcome.removed_desired)
 }
 
 /// Verified outcome of withdrawing desired and live gateway routes.
@@ -677,23 +671,9 @@ pub(crate) enum LiveWithdrawalStatus {
 pub(crate) struct RouteWithdrawalOutcome {
     pub(crate) removed_desired: Vec<DesiredRoute>,
     pub(crate) withdrawn_live: Vec<String>,
-    pub(crate) live_status: LiveWithdrawalStatus,
+    pub(crate) live_status: GatewayLiveWithdrawalStatus,
     pub(crate) conflicts: Vec<String>,
     pub(crate) daemon_error: Option<String>,
-}
-
-/// Relinquish ownership under the withdrawal gate. Updating a route's
-/// membership alone leaves its live endpoint in place.
-pub(crate) fn withdraw_routes_sync_retaining(
-    paths: &Paths,
-    home: &Path,
-    project: &str,
-    matches: impl Fn(&DesiredRoute) -> bool,
-    retain: impl Fn(&DesiredRoute) -> Option<DesiredRoute>,
-) -> Result<Vec<DesiredRoute>, GatewayClientError> {
-    let outcome =
-        withdraw_routes_verified_sync_retaining(paths, home, project, &[], matches, retain)?;
-    Ok(outcome.removed_desired)
 }
 
 /// Relinquish ownership under the withdrawal gate and verify live daemon route
@@ -750,7 +730,7 @@ pub(crate) fn withdraw_routes_verified_sync_retaining(
             return Ok(RouteWithdrawalOutcome {
                 removed_desired: removed,
                 withdrawn_live: Vec::new(),
-                live_status: LiveWithdrawalStatus::NonePresent,
+                live_status: GatewayLiveWithdrawalStatus::NonePresent,
                 conflicts: Vec::new(),
                 daemon_error: None,
             });
@@ -795,11 +775,11 @@ pub(crate) fn withdraw_routes_verified_sync_retaining(
                 }
 
                 let live_status = if !conflicts.is_empty() {
-                    LiveWithdrawalStatus::OwnerConflict
+                    GatewayLiveWithdrawalStatus::OwnerConflict
                 } else if !withdrawn_live.is_empty() {
-                    LiveWithdrawalStatus::Withdrawn
+                    GatewayLiveWithdrawalStatus::Withdrawn
                 } else {
-                    LiveWithdrawalStatus::NonePresent
+                    GatewayLiveWithdrawalStatus::NonePresent
                 };
 
                 RouteWithdrawalOutcome {
@@ -822,7 +802,7 @@ pub(crate) fn withdraw_routes_verified_sync_retaining(
                 RouteWithdrawalOutcome {
                     removed_desired: removed,
                     withdrawn_live: Vec::new(),
-                    live_status: LiveWithdrawalStatus::DaemonUnreachable,
+                    live_status: GatewayLiveWithdrawalStatus::DaemonUnreachable,
                     conflicts: Vec::new(),
                     daemon_error,
                 }

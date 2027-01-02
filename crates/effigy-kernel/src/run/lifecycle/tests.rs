@@ -195,9 +195,7 @@ fn layered_helper_gone(identity: &ProcessIdentity) -> bool {
 }
 
 fn layered_helper_identities(log: &str) -> Result<Vec<ProcessIdentity>, serde_json::Error> {
-    log.lines()
-        .map(|line| serde_json::from_str(line.strip_prefix("backup ").unwrap_or(line)))
-        .collect()
+    log.lines().map(serde_json::from_str).collect()
 }
 
 #[test]
@@ -371,11 +369,11 @@ fn layered_fixture_records_injected_wait_and_kill_unknowns() {
 }
 
 #[test]
-fn checkout_backup_retains_the_exact_environment_gate_description() {
+fn sentinel_retains_the_exact_environment_gate_description() {
     let home = effigy_test_support::short_tempdir("eg-").unwrap();
     let cx = super::super::tests::context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
-    let owner = ResourceId::environment(layered_checkout(), "backup-gate").unwrap();
+    let owner = ResourceId::environment(layered_checkout(), "sentinel-gate").unwrap();
     let mut fake = super::super::tests::Fake::new(home.path());
     let mut run = Run::begin(
         &cx,
@@ -392,36 +390,30 @@ fn checkout_backup_retains_the_exact_environment_gate_description() {
         placement: crate::supervise::Placement::Detached,
     })
     .unwrap();
-    let backup = run.checkout_backup_identity().expect("qualified backup");
-    let sentinel = run.sentinel.as_ref().unwrap().identity.clone();
-    // Close only the caller's gate descriptions. The helper must already own
+    // Close only the caller's gate descriptions. The sentinel must already own
     // duplicates of these very descriptions, not a newly opened gate inode.
     let empty = Gate::acquire(&cx, &root, &[], Wait::FailFast).unwrap();
-    let original = std::mem::replace(&mut run.guard, empty);
-    drop(original);
+    drop(std::mem::replace(&mut run.guard, empty));
     let held = Gate::probe(&cx.operation().observe().unwrap(), &root, &owner);
-    // Reacquire the caller's guard only after closing the backup normally;
+    // Reacquire the caller's guard only after closing the sentinel normally;
     // record the observation before teardown so a failing control leaks nothing.
-    run.close_checkout_custody_recoverable(&super::super::tests::cleanup(&cx))
-        .unwrap();
+    let mut sentinel = run.sentinel.take().expect("registered sentinel");
+    sentinel.close(&super::super::tests::cleanup(&cx)).unwrap();
     run.guard = Gate::acquire(&cx, &root, &[owner], Wait::FailFast).unwrap();
     let result = run.settle_recoverable(&super::super::tests::cleanup(&cx), &mut fake);
     assert!(result.is_ok(), "fixture settlement: {result:?}");
-    reap_test_child(&backup);
-    reap_test_child(&sentinel);
-    drop(home);
     assert!(
         matches!(held, Observed::Verified(crate::gate::GateState::Held(_), _)),
-        "the acknowledged backup must retain the environment gate: {held:?}"
+        "the acknowledged sentinel must retain the environment gate: {held:?}"
     );
 }
 
 #[test]
-fn register_refuses_a_backup_that_has_exited_and_sends_no_frame() {
+fn register_refuses_a_sentinel_that_has_exited_and_still_settles() {
     let home = effigy_test_support::short_tempdir("ld-").unwrap();
     let cx = super::super::tests::context();
     let root = StateRoot::effects(&cx, home.path()).unwrap();
-    let owner = ResourceId::environment(layered_checkout(), "dead-backup").unwrap();
+    let owner = ResourceId::environment(layered_checkout(), "dead-sentinel").unwrap();
     let mut fake = super::super::tests::Fake::new(home.path());
     let mut run = Run::begin(
         &cx,
@@ -432,14 +424,13 @@ fn register_refuses_a_backup_that_has_exited_and_sends_no_frame() {
         &mut fake,
     )
     .unwrap();
-    let plan = LifecyclePlan {
+    run.enable_custody(&LifecyclePlan {
         executable: crate::supervise::Executable::capture(&crate::fixture::custody_fixture())
             .unwrap(),
         placement: crate::supervise::Placement::Detached,
-    };
-    run.enable_custody(&plan).unwrap();
-    let backup = run.checkout_backup_identity().expect("qualified backup");
-    let sentinel = run.sentinel.as_ref().map(|lease| lease.identity.clone());
+    })
+    .unwrap();
+    let sentinel = run.sentinel.as_ref().unwrap().identity.clone();
     let ticket = run
         .intend_process(EffectSpec {
             target: run.fence().clone(),
@@ -449,57 +440,49 @@ fn register_refuses_a_backup_that_has_exited_and_sends_no_frame() {
             required: true,
         })
         .unwrap();
-    // Stop the one recorded backup child, then prove the owner refuses to send
-    // its receipt to that incarnation instead of writing into a closed pipe.
-    // SAFETY: the exact unreaped backup child this run started.
-    assert_eq!(unsafe { libc::kill(backup.pid as i32, libc::SIGKILL) }, 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while matches!(
-        crate::ident::process_state(backup.pid),
-        Observed::Verified(
-            crate::ident::ProcessState::Active | crate::ident::ProcessState::Stopped,
-            _
-        )
-    ) {
-        assert!(Instant::now() < deadline, "the backup must exit");
-        std::thread::sleep(Duration::from_millis(5));
+    // SAFETY: the exact unreaped sentinel child this run started.
+    assert_eq!(unsafe { libc::kill(sentinel.pid as i32, libc::SIGKILL) }, 0);
+    wait_until_reapable(&sentinel);
+    for _ in 0..2 {
+        let error = run
+            .register_receipt(&ticket)
+            .expect_err("an exited sentinel must receive no frame");
+        assert!(
+            error.to_string().contains("exited before workload go"),
+            "the refusal names the dead sentinel: {error}"
+        );
     }
-    let error = run
-        .acknowledge_checkout_process(&ticket)
-        .expect_err("an exited backup must receive no frame");
-    let detail = error.to_string();
+    let settled = run.settle_recoverable(&super::super::tests::cleanup(&cx), &mut fake);
     assert!(
-        detail.contains("exited before workload go") || detail.contains("identity unavailable"),
-        "the refusal names the retained backup: {detail}"
+        settled.is_ok(),
+        "a dead sentinel must not stop its live owner from settling: {settled:?}"
     );
-    // The checkout fence itself is unchanged and still verifies; what this
-    // change adds is that no receipt frame can reach that dead incarnation.
-    assert!(run.verify_custody().is_ok());
-    let retry = run
-        .acknowledge_checkout_process(&ticket)
-        .expect_err("the same dead backup is refused again");
-    assert!(
-        retry.to_string().contains("exited before workload go")
-            || retry.to_string().contains("identity unavailable"),
-        "a retry never falls through to a pipe write: {retry}"
-    );
-    // Fixture teardown only: the exact backup died and the sentinel's owner
-    // pipe closes when the run is dropped, so both are reaped by recorded pid.
-    let cleanup = run.settle_recoverable(&super::super::tests::cleanup(&cx), &mut fake);
-    match cleanup {
-        Ok(_) => panic!("a backup that exited without settling is an unresolved cleanup"),
-        Err((error, owner)) => {
-            assert!(
-                error.to_string().contains("backup")
-                    || error.to_string().contains("foreground guard"),
-                "the unresolved cleanup names the retained backup: {error}"
-            );
-            drop(owner);
+}
+
+/// Wait until this child's exit can be collected, and leave it for its owner to
+/// collect. A process table can show a killed child gone before that.
+fn wait_until_reapable(identity: &ProcessIdentity) {
+    loop {
+        // SAFETY: zeroed storage is valid for siginfo_t, and WNOWAIT only
+        // observes this exact unreaped child of the test.
+        let result = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                identity.pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return;
         }
-    }
-    reap_test_child(&backup);
-    if let Some(sentinel) = sentinel {
-        reap_test_child(&sentinel);
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted,
+            "waiting for the killed sentinel: {error}"
+        );
     }
 }
 
@@ -601,7 +584,8 @@ fn cancelled_registration_keeps_the_exact_sentinel_for_cleanup() {
         placement: crate::supervise::Placement::Detached,
     };
     let lease =
-        crate::supervise::spawn_sentinel(&run, &root, &plan, &super::super::tests::next()).unwrap();
+        crate::supervise::spawn_sentinel(&mut run, &root, &plan, &super::super::tests::next())
+            .unwrap();
     let identity = lease.identity.clone();
     cx.operation()
         .cancel_token()
@@ -642,7 +626,8 @@ fn failed_registration_and_close_keep_the_exact_sentinel_lease() {
         placement: crate::supervise::Placement::Detached,
     };
     let lease =
-        crate::supervise::spawn_sentinel(&run, &root, &plan, &super::super::tests::next()).unwrap();
+        crate::supervise::spawn_sentinel(&mut run, &root, &plan, &super::super::tests::next())
+            .unwrap();
     let identity = lease.identity.clone();
     let before_count = Arc::new(AtomicUsize::new(0));
     let close_count = Arc::new(AtomicUsize::new(0));
@@ -686,185 +671,6 @@ fn failed_registration_and_close_keep_the_exact_sentinel_lease() {
         cleanup.is_ok(),
         "fixture cleanup must settle the exact owner"
     );
-}
-
-fn check_backup_start_fault(point: crate::fault::Point) {
-    let home = effigy_test_support::short_tempdir("lb-").unwrap();
-    let cx = super::super::tests::context();
-    let root = StateRoot::effects(&cx, home.path()).unwrap();
-    let checkout = crate::id::CheckoutId::new(crate::id::CheckoutKind::EphemeralClone, [7; 16]);
-    let owner = ResourceId::environment(checkout, "workspace-backup-proof").unwrap();
-    let mut fake = super::super::tests::Fake::new(home.path());
-    let mut run = Run::begin(
-        &cx,
-        &root,
-        &super::super::tests::inv(owner.clone()),
-        super::super::tests::opts(1),
-        &super::super::tests::cleanup(&cx),
-        &mut fake,
-    )
-    .unwrap();
-    let plan = LifecyclePlan {
-        executable: crate::supervise::Executable::capture(&crate::fixture::custody_fixture())
-            .unwrap(),
-        placement: crate::supervise::Placement::Detached,
-    };
-    let starts = Arc::new(AtomicUsize::new(0));
-    let observed_starts = Arc::clone(&starts);
-    crate::fault::hook(Some(Box::new(move |observed| {
-        if observed == crate::fault::Point::WorkspaceBackupAfterSpawn {
-            observed_starts.fetch_add(1, Ordering::SeqCst);
-        }
-    })));
-    crate::fault::arm_point(point, crate::fault::Fault::Enospc);
-    let enabled = run.enable_custody(&plan);
-    let fired = crate::fault::fired();
-    crate::fault::arm(None);
-    let sentinel = run.sentinel.as_ref().map(|lease| lease.identity.clone());
-    let partial = run.has_partial_checkout_backup();
-    let backup_identity = run.partial_checkout_backup_identity();
-    let effect_refused = run.can_effect().is_err();
-    let custody_refusal = run.verify_custody().err().map(|error| error.to_string());
-    let retry = run.enable_custody(&plan);
-    let same_sentinel = run.sentinel.as_ref().map(|lease| lease.identity.clone());
-    let same_backup = run.partial_checkout_backup_identity();
-    let process_effects = run
-        .effects()
-        .unwrap()
-        .iter()
-        .filter(|effect| effect.spec.kind == crate::custody::KIND)
-        .count();
-    let gate = Gate::probe(&cx.operation().observe().unwrap(), &root, &owner);
-    let start_count = starts.load(Ordering::SeqCst);
-    crate::fault::hook(None);
-    let cleanup = run.settle_recoverable(&super::super::tests::cleanup(&cx), &mut fake);
-    let gate_after = Gate::probe(&cx.operation().observe().unwrap(), &root, &owner);
-    assert!(enabled.is_err());
-    assert!(fired, "the backup startup fault must fire: {point:?}");
-    assert!(sentinel.is_some());
-    assert!(partial, "the exact partial backup must remain reachable");
-    assert!(
-        backup_identity.is_some(),
-        "the partial helper identity must be recorded"
-    );
-    assert!(effect_refused, "partial startup must not allow effects");
-    assert!(
-        custody_refusal
-            .as_deref()
-            .is_some_and(|error| error.contains("checkout backup startup remains unsettled")),
-        "partial backup must independently refuse custody verification: {custody_refusal:?}"
-    );
-    assert!(
-        retry.is_err(),
-        "partial startup must not launch a second helper"
-    );
-    assert_eq!(same_sentinel, sentinel);
-    assert_eq!(same_backup, backup_identity);
-    assert_eq!(start_count, 1, "retry must not cross the backup spawn hook");
-    assert_eq!(process_effects, 0, "no process effect is journalled");
-    assert!(matches!(
-        gate,
-        Observed::Verified(crate::gate::GateState::Held(_), _)
-    ));
-    if let Err((error, owner)) = cleanup {
-        drop(owner);
-        panic!("backup startup fault at {point:?} must settle cleanly: {error}");
-    }
-    assert!(
-        matches!(
-            gate_after,
-            Observed::Verified(crate::gate::GateState::Free, _)
-        ),
-        "settled backup startup fault at {point:?} must release gate: {gate_after:?}"
-    );
-    if let Some(backup) = backup_identity.as_ref() {
-        assert!(
-            layered_helper_gone(backup),
-            "partial backup helper must exit on close at {point:?}"
-        );
-    }
-}
-
-#[test]
-fn backup_start_fault_retains_partial_owner_with_same_sentinel() {
-    for point in [
-        crate::fault::Point::WorkspaceBackupAfterSpawn,
-        crate::fault::Point::WorkspaceBackupAfterConfig,
-        crate::fault::Point::WorkspaceBackupAfterAck,
-    ] {
-        check_backup_start_fault(point);
-    }
-}
-
-#[test]
-fn killed_partial_backup_cleanup_preserves_underlying_close_error() {
-    let home = effigy_test_support::short_tempdir("lk-").unwrap();
-    let cx = super::super::tests::context();
-    let root = StateRoot::effects(&cx, home.path()).unwrap();
-    let checkout = crate::id::CheckoutId::new(crate::id::CheckoutKind::EphemeralClone, [7; 16]);
-    let owner = ResourceId::environment(checkout, "workspace-backup-killed").unwrap();
-    let mut fake = super::super::tests::Fake::new(home.path());
-    let mut run = Run::begin(
-        &cx,
-        &root,
-        &super::super::tests::inv(owner),
-        super::super::tests::opts(1),
-        &super::super::tests::cleanup(&cx),
-        &mut fake,
-    )
-    .unwrap();
-    let plan = LifecyclePlan {
-        executable: crate::supervise::Executable::capture(&crate::fixture::custody_fixture())
-            .unwrap(),
-        placement: crate::supervise::Placement::Detached,
-    };
-    crate::fault::arm_point(
-        crate::fault::Point::WorkspaceBackupAfterSpawn,
-        crate::fault::Fault::Enospc,
-    );
-    let enabled = run.enable_custody(&plan);
-    crate::fault::arm(None);
-    assert!(enabled.is_err());
-    let sentinel = run.sentinel.as_ref().map(|lease| lease.identity.clone());
-    let backup_identity = run
-        .partial_checkout_backup_identity()
-        .expect("partial backup identity must be recorded");
-    // SAFETY: exact unreaped backup helper spawned by this test.
-    assert_eq!(
-        unsafe { libc::kill(backup_identity.pid as i32, libc::SIGKILL) },
-        0
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !layered_helper_gone(&backup_identity) {
-        assert!(Instant::now() < deadline, "killed partial backup must exit");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let cleanup = run.settle_recoverable(&super::super::tests::cleanup(&cx), &mut fake);
-    let (error, owner) = cleanup.expect_err("killed partial backup must fail cleanup");
-    let detail = error.to_string();
-    assert!(
-        detail.contains("checkout backup cleanup remains unsettled:")
-            && detail.contains("Effigy is broken: foreground guard left residue"),
-        "partial cleanup must preserve the underlying close error: {detail}"
-    );
-    assert!(
-        owner.has_partial_checkout_backup(),
-        "unknown cleanup must retain the same partial backup"
-    );
-    assert_eq!(
-        owner.partial_checkout_backup_identity(),
-        Some(backup_identity.clone())
-    );
-    assert_eq!(
-        owner.sentinel.as_ref().map(|lease| lease.identity.clone()),
-        sentinel,
-        "unknown cleanup must retain the same sentinel lease"
-    );
-    drop(owner);
-    reap_test_child(&backup_identity);
-    if let Some(sentinel) = sentinel {
-        reap_test_child(&sentinel);
-    }
 }
 
 #[test]

@@ -70,20 +70,18 @@ pub use config_sections::{
     ManifestContainerServiceConfig, ManifestContainerShutdownMode, ManifestContainerStartup,
     ManifestContainersConfig, ManifestContractsConfig, ManifestDataConfig,
     ManifestDataTargetConfig, ManifestDocsPolicyConfig, ManifestEnvSchemaConfig,
-    ManifestInlineWorkspaceContainerConfig, ManifestIsolationAdoption, ManifestIsolationConfig,
-    ManifestJsPackageManager, ManifestPackageManagerConfig, ManifestPinnedSourceConfig,
-    ManifestReleaseConfig, ManifestScanConfig, ManifestSecretKeyConfig, ManifestSecretTarget,
-    ManifestSecretsBackend, ManifestSecretsConfig, ManifestSecretsExternalConfig,
-    ManifestSecretsVaultConfig, ManifestSourceUpdate, ManifestSystemConfig, ManifestSystemMount,
-    ManifestSystemMountSpec, ManifestSystemMountTable, ManifestSystemsConfig,
-    ManifestTaskDefaultsConfig, ManifestWorkspaceConfig, ManifestWorkspaceContainerRef,
-    DEFAULT_CONTAINER_SECRET_RUNTIME_DIR,
+    ManifestIsolationAdoption, ManifestIsolationConfig, ManifestJsPackageManager,
+    ManifestPackageManagerConfig, ManifestPinnedSourceConfig, ManifestReleaseConfig,
+    ManifestScanConfig, ManifestSecretKeyConfig, ManifestSecretTarget, ManifestSecretsBackend,
+    ManifestSecretsConfig, ManifestSecretsExternalConfig, ManifestSecretsVaultConfig,
+    ManifestSourceUpdate, ManifestSystemConfig, ManifestSystemMount, ManifestSystemMountSpec,
+    ManifestSystemMountTable, ManifestSystemsConfig, ManifestTaskDefaultsConfig,
+    ManifestWorkspaceConfig, DEFAULT_CONTAINER_SECRET_RUNTIME_DIR,
 };
 pub use execution_binding::{
     resolve_task_execution_binding, resolve_task_execution_binding_from_parts,
     resolve_task_execution_binding_from_systems, ExecutionBindingResolveError,
-    ResolvedInlineWorkspaceContainer, ResolvedTaskExecutionBinding, ResolvedWorkspaceBinding,
-    ResolvedWorkspaceContainer,
+    ResolvedTaskExecutionBinding, ResolvedWorkspaceBinding,
 };
 pub use loaded_catalog::{
     DeferredCommand, LoadedCatalog, TaskResolveError, TaskResolverFn, TaskSelection,
@@ -407,16 +405,6 @@ impl TaskManifest {
                             "[containers.{container_name}].checkout_scoped_identity cannot combine with `share_runtime_identity = true`; one environment cannot both isolate its Compose identity per checkout and share one identity across checkouts"
                         ),
                     });
-                }
-                if let Some(source) = container.workspace_source.as_deref() {
-                    if !matches!(source.trim(), "checkout" | "staged") {
-                        return Err(ManifestError::Compose {
-                            path: manifest_path.to_path_buf(),
-                            detail: format!(
-                                "[containers.{container_name}].workspace_source must be `checkout` or `staged`; got `{source}`"
-                            ),
-                        });
-                    }
                 }
                 if let Some(dir) = container
                     .secrets

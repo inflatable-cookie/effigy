@@ -59,14 +59,6 @@ pub(crate) fn resolve_project_name(
     Ok(sanitize_project_name_component(&project_name))
 }
 
-pub(crate) fn scope_project_name(
-    repo_root: &Path,
-    project_name: String,
-    share_runtime_identity: bool,
-) -> Result<String, ContainerPolicyError> {
-    scope_project_name_with(repo_root, project_name, share_runtime_identity, false)
-}
-
 /// The Compose project identity for one environment.
 ///
 /// A runtime-scoped checkout (linked worktree or marked ephemeral clone) keeps

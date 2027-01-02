@@ -1,16 +1,12 @@
 use crate::runner::error::RunnerError;
-use effigy_containers::{
-    load_container_policy_with_workspace, load_inline_workspace_container_policy,
-    resolve_inline_workspace_exec_working_dir, EffectiveContainerPolicy,
-};
+use effigy_containers::{load_container_policy_with_workspace, EffectiveContainerPolicy};
 
 /// The one execution-binding vocabulary. The runner names the shared enum
 /// rather than decoding a second one beside it (effigy#971).
 pub(in crate::runner) use effigy_execution::ExecutionBindingKind;
 use effigy_manifest::{
-    resolve_task_execution_binding_from_parts, ManifestContainersConfig,
-    ManifestInlineWorkspaceContainerConfig, ManifestSystemsConfig, ManifestTask,
-    ManifestWorkspaceConfig, ResolvedTaskExecutionBinding, ResolvedWorkspaceContainer,
+    resolve_task_execution_binding_from_parts, ManifestContainersConfig, ManifestSystemsConfig,
+    ManifestTask, ManifestWorkspaceConfig, ResolvedTaskExecutionBinding,
 };
 use std::path::{Path, PathBuf};
 
@@ -22,25 +18,20 @@ pub(in crate::runner) enum ContainerExecutionBinding {
         name: Option<String>,
         workspace: Option<ManifestWorkspaceConfig>,
     },
-    Inline {
-        synthetic_name: String,
-        container: ManifestInlineWorkspaceContainerConfig,
-        workdir: Option<String>,
-    },
 }
 
 impl ContainerExecutionBinding {
     pub(in crate::runner) fn container_name(&self) -> Option<&str> {
         match self {
             Self::Container { name, .. } => name.as_deref(),
-            Self::Inline { .. } | Self::None | Self::Host => None,
+            Self::None | Self::Host => None,
         }
     }
 
     pub(in crate::runner) fn requested_container_name(&self) -> Option<Option<&str>> {
         match self {
             Self::Container { name, .. } => Some(name.as_deref()),
-            Self::Inline { .. } | Self::None | Self::Host => None,
+            Self::None | Self::Host => None,
         }
     }
 
@@ -54,18 +45,6 @@ impl ContainerExecutionBinding {
                     .map(Some)
                     .map_err(|error| RunnerError::task_invocation(error.to_string()))
             }
-            Self::Inline {
-                synthetic_name,
-                container,
-                workdir,
-            } => load_inline_workspace_container_policy(
-                repo_root,
-                synthetic_name,
-                container,
-                workdir.as_deref(),
-            )
-            .map(Some)
-            .map_err(|error| RunnerError::task_invocation(error.to_string())),
             Self::None | Self::Host => Ok(None),
         }
     }
@@ -80,18 +59,6 @@ impl ContainerExecutionBinding {
                     .map(Some)
                     .map_err(|error| RunnerError::task_invocation(error.to_string()))
             }
-            Self::Inline {
-                synthetic_name,
-                container,
-                workdir,
-            } => resolve_inline_workspace_exec_working_dir(
-                repo_root,
-                synthetic_name,
-                container,
-                workdir.as_deref(),
-            )
-            .map(Some)
-            .map_err(|error| RunnerError::task_invocation(error.to_string())),
             Self::None | Self::Host => Ok(None),
         }
     }
@@ -113,10 +80,6 @@ impl ExecutionBindingResolution {
         self.kind
     }
 
-    pub(in crate::runner) fn is_inline_container(&self) -> bool {
-        self.kind == ExecutionBindingKind::InlineContainer
-    }
-
     pub(in crate::runner) fn requested_container_name(&self) -> Option<&str> {
         self.requested_container_name.as_deref()
     }
@@ -134,35 +97,6 @@ impl ExecutionBindingResolution {
     ) -> Result<Option<PathBuf>, RunnerError> {
         self.binding.exec_working_dir(repo_root)
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::runner) enum InlineWorkspaceCapabilitySurface<'a> {
-    StandardTaskRouting { task_name: &'a str },
-    ManagedAttachedSession { task_name: &'a str },
-    PublicWorkspaceCommand { surface: &'a str },
-}
-
-pub(in crate::runner) fn ensure_inline_workspace_supported(
-    binding: &ContainerExecutionBinding,
-    surface: InlineWorkspaceCapabilitySurface<'_>,
-) -> Result<(), RunnerError> {
-    if !matches!(binding, ContainerExecutionBinding::Inline { .. }) {
-        return Ok(());
-    }
-
-    let message = match surface {
-        InlineWorkspaceCapabilitySurface::StandardTaskRouting { task_name } => format!(
-            "task `{task_name}` uses an inline workspace container, but standard task routing does not support inline workspace containers yet"
-        ),
-        InlineWorkspaceCapabilitySurface::ManagedAttachedSession { task_name } => format!(
-            "task `{task_name}` uses an inline workspace container, but non-managed attached container sessions do not support inline workspace containers yet"
-        ),
-        InlineWorkspaceCapabilitySurface::PublicWorkspaceCommand { surface } => {
-            format!("`effigy {surface}` does not support inline workspace containers yet")
-        }
-    };
-    Err(RunnerError::task_invocation(message))
 }
 
 pub(in crate::runner) fn resolve_container_execution_binding(
@@ -184,21 +118,10 @@ pub(in crate::runner) fn resolve_container_execution_binding(
     {
         Some(ResolvedTaskExecutionBinding::Workspace(binding)) => {
             match binding.container {
-                Some(ResolvedWorkspaceContainer::Named(name)) => Ok(
+                Some(name) => Ok(
                     ContainerExecutionBinding::Container {
                         name: Some(name),
                         workspace: Some(binding.workspace_config),
-                    },
-                ),
-                Some(ResolvedWorkspaceContainer::Inline(inline)) => Ok(
-                    ContainerExecutionBinding::Inline {
-                        synthetic_name: inline.synthetic_name,
-                        container: ManifestInlineWorkspaceContainerConfig {
-                            image: inline.image,
-                            mount: inline.mount,
-                            extra: Default::default(),
-                        },
-                        workdir: binding.working_dir,
                     },
                 ),
                 None => Err(RunnerError::task_invocation(format!(
@@ -232,7 +155,6 @@ pub(in crate::runner) fn resolve_execution_binding_resolution(
         ContainerExecutionBinding::None => ExecutionBindingKind::None,
         ContainerExecutionBinding::Host => ExecutionBindingKind::Host,
         ContainerExecutionBinding::Container { .. } => ExecutionBindingKind::NamedContainer,
-        ContainerExecutionBinding::Inline { .. } => ExecutionBindingKind::InlineContainer,
     };
     let requested_container_name = binding
         .requested_container_name()
@@ -243,120 +165,4 @@ pub(in crate::runner) fn resolve_execution_binding_resolution(
         kind,
         requested_container_name,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        ensure_inline_workspace_supported, resolve_execution_binding_resolution,
-        ContainerExecutionBinding, ExecutionBindingKind, InlineWorkspaceCapabilitySurface,
-    };
-    use effigy_manifest::{ManifestInlineWorkspaceContainerConfig, ManifestTask};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn temp_repo(manifest: &str) -> std::path::PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "effigy-binding-tests-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos(),
-            COUNTER.fetch_add(1, Ordering::Relaxed),
-        ));
-        std::fs::create_dir_all(root.join("infra/dev")).expect("mkdir repo");
-        std::fs::write(root.join("effigy.toml"), manifest).expect("write manifest");
-        std::fs::write(root.join("infra/dev/docker-compose.yml"), "services: {}\n")
-            .expect("write compose");
-        root
-    }
-
-    fn inline_binding() -> ContainerExecutionBinding {
-        ContainerExecutionBinding::Inline {
-            synthetic_name: "dev__app".to_owned(),
-            container: ManifestInlineWorkspaceContainerConfig {
-                image: Some("node:22".to_owned()),
-                mount: Some("./:/workspace".to_owned()),
-                extra: Default::default(),
-            },
-            workdir: Some("/workspace".to_owned()),
-        }
-    }
-
-    #[test]
-    fn inline_capability_refusals_are_specific_to_each_surface() {
-        let cases = [
-            (
-                InlineWorkspaceCapabilitySurface::StandardTaskRouting { task_name: "build" },
-                "task `build` uses an inline workspace container, but standard task routing does not support inline workspace containers yet",
-            ),
-            (
-                InlineWorkspaceCapabilitySurface::ManagedAttachedSession { task_name: "dev" },
-                "task `dev` uses an inline workspace container, but non-managed attached container sessions do not support inline workspace containers yet",
-            ),
-            (
-                InlineWorkspaceCapabilitySurface::PublicWorkspaceCommand { surface: "workspace" },
-                "`effigy workspace` does not support inline workspace containers yet",
-            ),
-        ];
-
-        for (surface, expected) in cases {
-            let error = ensure_inline_workspace_supported(&inline_binding(), surface)
-                .expect_err("inline binding should be rejected");
-            assert_eq!(error.to_string(), expected, "surface: {surface:?}");
-        }
-    }
-
-    #[test]
-    fn execution_binding_resolution_materializes_inline_policy_and_workdir() {
-        let root = temp_repo(
-            r#"
-[systems]
-default = "dev"
-
-[systems.dev]
-default_workspace = "app"
-
-[systems.dev.workspaces.app]
-container = { image = "node:22", mount = "./:/workspace" }
-"#,
-        );
-        let task = ManifestTask {
-            workspace: Some("app".to_owned()),
-            ..Default::default()
-        };
-        let manifest =
-            effigy_manifest::load_task_manifest(&root.join("effigy.toml")).expect("manifest");
-
-        let resolution = resolve_execution_binding_resolution(
-            None,
-            manifest.systems.as_ref(),
-            None,
-            "build",
-            &task,
-            "binding test",
-        )
-        .expect("resolve binding");
-
-        assert_eq!(resolution.kind(), ExecutionBindingKind::InlineContainer);
-        assert!(resolution.is_inline_container());
-        assert!(resolution.requested_container_name().is_none());
-        assert_eq!(
-            resolution
-                .effective_policy(&root)
-                .expect("policy lookup")
-                .expect("resolved policy")
-                .name,
-            "dev__app"
-        );
-        assert_eq!(
-            resolution
-                .exec_working_dir(&root)
-                .expect("working dir lookup")
-                .expect("resolved working dir")
-                .to_string_lossy(),
-            "/workspace"
-        );
-    }
 }

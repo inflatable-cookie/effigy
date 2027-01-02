@@ -633,9 +633,6 @@ pub enum ContainerDataSubcommand {
         path: PathBuf,
         yes: bool,
     },
-    PullProduction {
-        yes: bool,
-    },
     Seed {
         db_seeds: Vec<BootstrapDbSeedInput>,
         no_prompt: bool,

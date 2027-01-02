@@ -3,6 +3,7 @@
 use super::super as host;
 use super::*;
 use effigy_env::secret::SecretString;
+use effigy_kernel::gate::Wait;
 
 fn report_listener_completion(name: &str, phase: &str, elapsed: Duration, log: &Path) {
     if !effigy_ui::steps::in_managed_pane() {
@@ -40,6 +41,7 @@ pub(in crate::runner) fn start_host_processes_for_container(
         repo_root,
         &policy.name,
         crate::runner::environment::requested_holder(),
+        Wait::FailFast,
         |publisher| start_host_processes_in_activation(repo_root, policy, &[], &publisher),
     )
 }
@@ -107,6 +109,10 @@ pub(in crate::runner) fn restart_host_processes_for_container(
     } else {
         Vec::new()
     };
+    // A child may already be running while `up` still owns the host
+    // activation. Wait for that owner before replacing anything, without
+    // taking the environment gate while the earlier activation settles.
+    let activation_deadline = Instant::now() + effigy_containers::environment::GATE_WAIT;
     let HostProcessStart {
         started,
         listeners,
@@ -115,6 +121,7 @@ pub(in crate::runner) fn restart_host_processes_for_container(
         repo_root,
         &policy.name,
         crate::runner::environment::requested_holder(),
+        Wait::Until(activation_deadline),
         |publisher| {
             start_host_processes_inner(
                 repo_root,
@@ -460,6 +467,7 @@ pub(in crate::runner::host_process) fn start_host_processes_owning(
         repo_root,
         &policy.name,
         crate::runner::environment::requested_holder(),
+        Wait::FailFast,
         |publisher| {
             start_host_processes_inner(
                 repo_root,

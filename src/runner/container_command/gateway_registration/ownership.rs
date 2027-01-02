@@ -5,7 +5,7 @@ use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
 
-use super::{declared_route_claims, RegisteredGatewayRoute};
+use super::{declared_routes, RegisteredGatewayRoute};
 use crate::runner::gateway_client::{
     desired::{addresses_in_use, checkout_addresses, lookup_route, unused_address, DesiredRoute},
     normalized_name, GatewayClientError, RouteChanges,
@@ -92,9 +92,14 @@ pub(super) fn plan(
     );
     assign_alias_addresses(table, checkout, &replaced, routes)?;
 
-    let shared_projects: BTreeMap<_, _> = declared_route_claims(policy)
+    let shared_projects: BTreeMap<_, _> = declared_routes(policy)
         .into_iter()
-        .filter_map(|claim| Some((normalized_name(&claim.domain), claim.shared_project?)))
+        .filter_map(|claim| {
+            Some((
+                normalized_name(&claim.domain),
+                claim.shared_project()?.to_owned(),
+            ))
+        })
         .collect();
     for route in routes {
         let name = normalized_name(&route.domain);

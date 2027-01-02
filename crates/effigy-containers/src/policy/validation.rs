@@ -112,14 +112,10 @@ fn validate_compose_backend_host_paths(
     {
         return Ok(());
     }
-    // A declared, resolved stage replaces the checkout bind. Judge that actual
-    // host source, while still checking every Compose input and mount budget.
-    let staged_source = crate::artifact_source::policy_stage(policy)?.map(|plan| plan.source);
-    let host_source = staged_source.as_deref().unwrap_or(repo_root);
     // The named escape covers the temp-root guess only; the profile's own
     // mounts are still read, because they are the exact evidence.
     if std::env::var_os("EFFIGY_TEST_SKIP_COLIMA_TEMP_ROOT_CHECK").is_none()
-        && (is_colima_temp_root_path(host_source)
+        && (is_colima_temp_root_path(repo_root)
             || policy
                 .compose_files
                 .iter()
@@ -143,7 +139,7 @@ fn validate_compose_backend_host_paths(
         .as_ref()
         .map(|_| crate::runtime_secret_stage_dir(repo_root, &policy.name))
         .transpose()?;
-    for path in std::iter::once(host_source)
+    for path in std::iter::once(repo_root)
         .chain(policy.compose_files.iter().map(std::path::PathBuf::as_path))
         .chain(secret_stage.as_deref())
     {

@@ -49,7 +49,7 @@ Local container bring-ups can use the adjacent local-dev vault key without a
 prompt, including `container up` and tasks that start the container. CI and
 isolated external task sources do not use that key.
 
-Generated stacks and inline workspaces mount staged secret files read-only at `/run/effigy/secrets`
+Generated stacks mount staged secret files read-only at `/run/effigy/secrets`
 before the primary service starts. They survive container restarts and teardown
 removes them. See the [secrets guide](075-secrets-and-vault-guide.md) for
 configuration and refresh behavior.
@@ -76,8 +76,7 @@ Use `effigy <catalog>/<task> --plan` to inspect the selected runtime and rendere
 command. Catalog and `cwd` metadata still describe host selection. Arbitrary
 literal host paths and arguments are preserved, so a hard-coded host path is
 not automatically portable. Mapping a command does not prove that its service
-mounted the workspace. Mixed container sequences keep their existing handoff
-behavior; this does not add inline standard-task support or Linux admission.
+mounted the workspace. Mixed container sequences use the existing handoff.
 
 ## Host prerequisites (macOS)
 
@@ -169,7 +168,6 @@ effigy container <NAME> shell
 effigy container <NAME> data list
 effigy container <NAME> data export <VOLUME> <PATH>
 effigy container <NAME> data import <VOLUME> <PATH>
-effigy container <NAME> data pull-production
 effigy container <NAME> reset --keep-data [--no-vm-cache-drop]
 effigy container migrate <NAME>
 effigy container hosts
@@ -196,9 +194,14 @@ Useful flags:
 - `--wipe-data` deletes persistent named volumes during `reset`
 - `--keep-data` remains accepted as a compatibility alias for reset's default
 - `--json` returns machine-readable payloads for non-interactive paths
-- `down --project <PROJECT> --profile <PROFILE> [--volumes]` tears one project's stack down on one Colima profile from any directory, with no checkout or `effigy.toml`. It removes the project's Effigy-labelled containers and its Compose networks, then (with `--volumes`) its volumes, including persistent ones. It reads only the named profile: a stopped or unreachable profile is an error, never started, and unlabelled or other projects' resources are never touched. Routes of a removed checkout are withdrawn once no container on the profile still belongs to it
+- `down --project <PROJECT> --profile <PROFILE> [--volumes]` tears one project's stack down on one Colima profile from any directory, with no checkout or `effigy.toml`. It removes the project's Effigy-labelled containers and its Compose networks, then (with `--volumes`) its volumes, including persistent ones. It reads only the named profile: a stopped or unreachable profile is an error, never started, and other projects' resources are untouched. Routes of a removed checkout are withdrawn once no container on the profile still belongs to it
 - `hosts` prints the effective HTTP and TCP host map for this checkout
 - `retire --yes` removes every container, volume (including rendered compact `efv-` caches and container anonymous volumes) and network the backend labels for this checkout; `--keep-data` keeps named and anonymous volumes and lists them, `--worktree` safely retires only a runtime-scoped worktree or marked ephemeral clone (with additive JSON `outcome`: `retired`, `nothing_to_retire`, `not_applicable`, or `incomplete`), and `--dead` retires stacks whose checkout path is gone
+
+A stack from an older inline workspace can be removed with
+`effigy container down --project <PROJECT> --profile <PROFILE>` or
+`effigy container retire --keep-data`. Effigy checks the stack's Compose
+labels against its saved render. Keep that render until teardown finishes.
 
 ## QA Recipe
 
@@ -837,22 +840,13 @@ builds never share a builder with another checkout's source. A runtime-scoped
 checkout keeps its generation token instead, and the flag cannot be combined
 with `share_runtime_identity = true`.
 
-Containers that declare `workspace_source = "staged"` bind a staged source
-closure under the Colima profile's own writable mount instead of a host path the
-VM would silently replace with an empty directory. Inside a shared mount the
-checkout's own path stays bound and nothing is staged. Build contexts that name
-the checkout also use that staged tree, so the guest can read the Dockerfile;
-relative Dockerfile names and unrelated build fields stay unchanged. For local
-development installs, Linux guest binaries are built ahead of time by
+Colima must be able to reach the checkout path and the Compose inputs. For
+local development installs, Linux guest binaries are built ahead of time by
 `effigy install:local` (or `EFFIGY_INSTALL_LINUX_TARGETS=<triple> effigy
 install:local:linux`) and co-located beside the host binary at
 `<host_binary.parent()>/guest/<triple>/effigy` (or overridden via
 `EFFIGY_WORKSPACE_GUEST_BINARY=<path>`), so container boot performs only a
-read-only lookup. Runtime
-path checks run after Compose staging and judge the effective source and
-Compose inputs, rather than rejecting a temporary checkout whose staged paths
-are reachable. The profile configuration is only read: no mount, profile
-setting or VM is added or changed. Profile reads and managed writes use
+read-only lookup. Profile reads and managed writes use
 `COLIMA_HOME` when set, matching Colima itself; otherwise they use
 `HOME/.colima`.
 
@@ -1516,8 +1510,7 @@ retained).
   volumes are removed.
 - **Coming back.** If the same checkout returns before a sweep, it gets a new
   lease ID without a teardown. The next `up` or task apply then recreates its
-  containers (the label changed) and keeps the volumes. Inline workspace
-  containers are never leased.
+  containers when the label changes and keeps the volumes.
 - **Release builder.** The builder stays between builds with its hold released,
   so another checkout's build can reclaim the slot. The next build then
   recreates the builder.
@@ -1721,7 +1714,6 @@ Generated-compose environments support:
 - `data list`
 - `data export`
 - `data import`
-- `data pull-production`
 - `data dump`
 - `data seed`
 - data-safe `reset`
@@ -1730,11 +1722,13 @@ Generated-compose environments support:
 These stay on the generated-compose path so Effigy can keep the runtime data
 behavior predictable.
 
-`data import`, `data pull-production`, and `reset --wipe-data` are guarded
+`data import` and `reset --wipe-data` are guarded
 because they can overwrite or delete local generated-compose data. In a real
 interactive terminal, Effigy asks for confirmation and defaults to no. In
 non-interactive or JSON mode it does not prompt; automation must pass `--yes`
 when the data change is intentional.
+
+Production data workflows can use ordinary tasks in `[tasks]`.
 
 ### Data Dump and Push
 

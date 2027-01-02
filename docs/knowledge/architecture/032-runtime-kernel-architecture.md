@@ -58,6 +58,9 @@ features.
 - The only resident process is the user gateway. Supervisors and sentinels
   live for one run and its settle; a probe guard for its observer's open
   probes.
+- A durable run has one guard, its sentinel. It holds the run's gates, journal
+  connection and process receipts, so it can clean up after the checkout is
+  deleted (contract 052 §5.8).
 - Every per-run process re-execs the binary identified at startup.
 - Foreground runs use memory records and checkout lock files. Only retained
   runs open a checkout journal. The machine store holds the shared facts listed
@@ -75,7 +78,8 @@ features.
 one-shot task
 resolve (Observe) → Run::begin: gate, settle or retry every unresolved predecessor
 (refuse on residue unless acknowledged), Admitted
-→ sentinel → intend(process) → fork, barrier, record, go → wait, bounded capture
+→ sentinel (inherits gates, opens journal) → intend(process) → fork, barrier, record,
+sentinel acknowledges receipt, go → wait, bounded capture
 → Stopping → settle (verify group closure) → Closed → release gate → Outcome
 
 managed run with an environment

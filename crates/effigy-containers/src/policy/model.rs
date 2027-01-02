@@ -57,9 +57,6 @@ pub struct EffectiveContainerPolicy {
     pub ports_declared_explicitly: bool,
     pub declared_mounts: Vec<String>,
     pub declared_media_mounts: Vec<String>,
-    /// Where this environment's `/workspace` source comes from (effigy#715).
-    pub workspace_source: crate::artifact_source::WorkspaceSource,
-    pub pull_production_hook: Option<String>,
     pub health_check: Option<String>,
     pub health_timeout_secs: u64,
     pub secret_runtime_dir: Option<String>,
@@ -76,14 +73,6 @@ pub struct EffectiveContainerPolicy {
 }
 
 impl EffectiveContainerPolicy {
-    /// Whether this policy was synthesized for an inline workspace container
-    /// rather than loaded from a `[containers.<name>]` declaration.
-    pub fn is_inline_workspace(&self) -> bool {
-        self.render
-            .as_ref()
-            .is_some_and(|render| matches!(render.request, super::render::Request::Inline { .. }))
-    }
-
     /// Whether `name` is a named volume this render mounts from the host
     /// machine. Such a volume is shared by every checkout that mounts it, so
     /// checkout-scoped ownership never verifies, adopts or removes it.
@@ -407,8 +396,6 @@ pub(crate) fn test_policy(repo_root: &std::path::Path) -> EffectiveContainerPoli
         ports_declared_explicitly: false,
         declared_mounts: vec![],
         declared_media_mounts: vec![],
-        workspace_source: crate::artifact_source::WorkspaceSource::Checkout,
-        pull_production_hook: None,
         health_check: None,
         health_timeout_secs: 60,
         secret_runtime_dir: None,

@@ -464,10 +464,15 @@ fn a_helper_protocol_mismatch_reaches_the_parent_stderr_tail() {
         home: world.home(),
         machine: false,
         machine_gates: None,
-        owner: owner("protocol"),
+        fence: Fence {
+            resource: owner("protocol"),
+            generation: crate::id::Generation::new(1),
+        },
         run: RunId::new(1, [1; 10]).unwrap(),
         next: vec![b"recover".to_vec()],
         executable: executable.clone(),
+        owner_pid: std::process::id(),
+        custody: None,
     };
     let log = helper_log(&root).unwrap();
     let mut child = helper(&executable, SENTINEL)
@@ -863,7 +868,6 @@ fn a_stale_memory_acknowledgement_never_answers_a_later_frame() {
         },
         watch: 3,
         home: fixture(),
-        foreground: true,
         deadline_nanos: None,
     };
     let frame = |sequence| Effect {
@@ -879,12 +883,12 @@ fn a_stale_memory_acknowledgement_never_answers_a_later_frame() {
         receipt: None,
         reason: None,
     };
-    let stale = validate_register(&frame(2), 1, 1, 1, &config)
+    let stale = validate_register(&frame(2), 1, 1, 1, &config.fence, config.run)
         .expect_err("a repeated request number must be refused");
     assert!(stale.to_string().contains("did not advance"), "{stale}");
     // The advancing request passes the binding and reaches receipt proof, which
     // this deliberate empty receipt does not satisfy: a different refusal.
-    let fresh = validate_register(&frame(2), 2, 1, 1, &config)
+    let fresh = validate_register(&frame(2), 2, 1, 1, &config.fence, config.run)
         .expect_err("a receiptless frame is still refused");
     assert!(!fresh.to_string().contains("did not advance"), "{fresh}");
     // A foreign target and a replayed sequence are refused before any request
@@ -895,8 +899,72 @@ fn a_stale_memory_acknowledgement_never_answers_a_later_frame() {
         "other",
     )
     .expect("other owner");
-    assert!(validate_register(&foreign, 1, 0, 1, &config).is_err());
-    assert!(validate_register(&frame(1), 1, 0, 1, &config).is_err());
+    assert!(validate_register(&foreign, 1, 0, 1, &config.fence, config.run).is_err());
+    assert!(validate_register(&frame(1), 1, 0, 1, &config.fence, config.run).is_err());
+}
+
+/// A sentinel refuses a receipt it cannot prove and a frame it cannot read, but
+/// keeps what it already acknowledged until its owner's pipe closes.
+#[test]
+fn a_sentinel_refuses_bad_frames_and_keeps_held_receipts_until_eof() {
+    let run = RunId::new(1, [8; 10]).unwrap();
+    let fence = Fence {
+        resource: owner("receipts"),
+        generation: crate::id::Generation::new(1),
+    };
+    let receipt = |sequence| Effect {
+        sequence,
+        spec: crate::run::EffectSpec {
+            target: fence.clone(),
+            kind: crate::custody::KIND.into(),
+            payload: serde_json::Value::Null,
+            settlement: crate::run::Settlement::Release(serde_json::Value::Null),
+            required: true,
+        },
+        state: crate::run::EffectState::Applied,
+        receipt: None,
+        reason: None,
+    };
+    let register = |sequence| {
+        frame::encode(&memory::Message::Register {
+            effect: Box::new(receipt(sequence)),
+            request: 1,
+        })
+        .unwrap()
+    };
+    let close = frame::encode(&memory::Message::Close { request: 2 }).unwrap();
+    let forged = register(2);
+    let truncated = forged[..forged.len() - 1].to_vec();
+    let oversized = (frame::MAX_BODY as u32 + 1).to_be_bytes().to_vec();
+    for (name, input, closed) in [
+        ("unproved receipt", forged.clone(), false),
+        ("replayed sequence", register(1), false),
+        (
+            "refusal, then close",
+            [forged, close.clone()].concat(),
+            true,
+        ),
+        ("truncated frame", truncated, false),
+        (
+            "nothing is read after a broken frame",
+            [oversized, close].concat(),
+            false,
+        ),
+    ] {
+        let mut held = vec![receipt(1)];
+        let mut answers = Vec::new();
+        let said_close =
+            hold_receipts(&mut input.as_slice(), &mut answers, &fence, run, &mut held).unwrap();
+        assert_eq!(said_close, closed, "{name}");
+        assert_eq!(answers, memory::REFUSED_REQUEST.to_be_bytes(), "{name}");
+        assert_eq!(
+            held.iter()
+                .map(|effect| effect.sequence)
+                .collect::<Vec<_>>(),
+            [1],
+            "{name}"
+        );
+    }
 }
 
 /// A memory-backup frame from a binary that speaks another protocol refuses

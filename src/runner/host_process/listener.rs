@@ -269,9 +269,7 @@ pub(super) fn supervise_managed_host_listener<'a>(
 
     let ready = {
         let mut stop = |run: &effigy_kernel::run::Run<'_>| stop_reason(run, watch, spec);
-        wait_for_ready_listener(
-            run, address, listener, &log_path, &mut stop, &mut child, &mut state,
-        )
+        wait_for_ready_listener(run, address, listener, &mut stop, &mut child, &mut state)
     };
     if let Err(error) = ready {
         let stopped = match &error {
@@ -279,18 +277,38 @@ pub(super) fn supervise_managed_host_listener<'a>(
             _ => None,
         };
         let observed_status = error.observed_status();
+        // Stop and drain the child's stdout/stderr pipes to EOF before reading
+        // `listener_output_tail`, so output written right before or during a
+        // refusing readiness probe is saved before the failure is formatted.
         *last = Some(stop_generation(run, spec, &mut child, true));
-        let line = format!("[effigy host-process] listener failed: {error}");
+        let rendered = match error {
+            ListenerStartupFailure::Stopped(reason) => {
+                format!("managed listener startup was stopped before readiness: {reason}")
+            }
+            ListenerStartupFailure::Failed(error) => error.to_string(),
+            ListenerStartupFailure::StatusMismatch { status } => {
+                listener_status_refusal(address, listener, status, &log_path).to_string()
+            }
+            ListenerStartupFailure::TimedOut { timeout, last } => {
+                listener_readiness_timeout(address, listener, timeout, last, &log_path).to_string()
+            }
+        };
+        let line = format!(
+            "[effigy host-process] listener failed: {}",
+            rendered
+                .trim_end_matches('\n')
+                .replace('\n', "\n[effigy host-process] ")
+        );
         if let Some(reason) = stopped {
             append_log_line(spec.output.as_ref(), &line);
             write_terminal_listener_state(run, spec, supervisor_pid, Some(&reason))?;
             return Ok(GenerationEnd::Stopped);
         }
-        state.diagnostic = Some(error.to_string());
+        state.diagnostic = Some(rendered.clone());
         state.observed_status = observed_status;
         // The supervisor writes the failed record and logs this line, or
         // counts it when it repeats.
-        return Ok(GenerationEnd::failed(1, error.to_string(), line, state));
+        return Ok(GenerationEnd::failed(1, rendered, line, state));
     }
 
     // A dependency may have been replaced while this generation was becoming
@@ -416,26 +434,24 @@ pub(super) fn supervise_managed_host_listener<'a>(
     withdraw_managed_listener_route(spec, listener, &owner)?;
     state.route_owner = None;
     state.write(run, HostLifecycleStatus::Unavailable)?;
-    *last = Some(stop_generation(run, spec, &mut child, stopping));
+    let custody = last.insert(stop_generation(run, spec, &mut child, stopping));
     if stopping {
         write_terminal_listener_state(run, spec, supervisor_pid, stop_cause.as_deref())?;
         return Ok(GenerationEnd::Stopped);
     }
 
-    // The leader has been reaped by custody. Observation excludes it and any
-    // zombie outright, so only another live process keeps this generation
-    // unavailable.
-    let remaining_group_members = effigy_process::surviving_group_member_ids(pid).map_err(
-        |error| {
-            RunnerError::task_invocation(format!(
-                "managed child group is uncertain after its leader exited; retaining the unavailable generation: {error}"
-            ))
-        },
-    )?;
-    if !remaining_group_members.is_empty() {
-        return Err(RunnerError::task_invocation(format!(
-            "managed child leader exited while process group {pid} still has surviving members {remaining_group_members:?}; route withdrawn and generation retained"
-        )));
+    // Custody proves closure before relinquishing the leader's identity. A
+    // fresh scan by numeric group ID after reap can fail or see a reused ID.
+    if !custody.group_closed || !custody.residue.is_empty() {
+        let detail = format!(
+            "managed listener group {pid} did not settle; retaining the unavailable generation: {}",
+            custody.residue.join("; ")
+        );
+        append_log_line(
+            spec.output.as_ref(),
+            &format!("[effigy host-process] {detail}"),
+        );
+        return Err(RunnerError::task_invocation(detail));
     }
     // A generation that may be replaced leaves `unavailable`; the supervisor
     // writes the terminal `stopped` record only when the policy ends here.
@@ -487,7 +503,6 @@ fn wait_for_ready_listener(
     run: &mut effigy_kernel::run::Run<'_>,
     address: SocketAddr,
     config: &EffectiveManagedHostListener,
-    log_path: &Path,
     stop: &mut dyn FnMut(&effigy_kernel::run::Run<'_>) -> Option<String>,
     child: &mut effigy_kernel::custody::OwnedProcess,
     state: &mut HostGeneration<'_>,
@@ -539,7 +554,6 @@ fn wait_for_ready_listener(
         // response stays in the budgeted wait.
         if probe.outcome == HttpReadinessOutcome::StatusMismatch {
             return Err(ListenerStartupFailure::StatusMismatch {
-                error: listener_status_refusal(address, config, probe.status, log_path),
                 status: probe.status,
             });
         }
@@ -555,14 +569,10 @@ fn wait_for_ready_listener(
             );
         }
         if answered_at.is_some_and(|opened| now.duration_since(opened) >= timeout) {
-            return Err(listener_readiness_timeout(
-                address,
-                config,
+            return Err(ListenerStartupFailure::TimedOut {
                 timeout,
-                probe.outcome,
-                log_path,
-            )
-            .into());
+                last: probe.outcome,
+            });
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -660,8 +670,8 @@ impl ListenerLiveness {
     }
 }
 
-/// Keeps a diagnostic observation at the point it is seen, then passes the
-/// original verification error through unchanged.
+/// Keeps a diagnostic observation at the point it is seen so the supervisor
+/// can stop and drain the child's output before formatting the final refusal.
 enum ListenerStartupFailure {
     /// The stop request or routed signal that ended the wait, in one line.
     Stopped(String),
@@ -669,8 +679,13 @@ enum ListenerStartupFailure {
     /// The listener answered the readiness request with a definite, different
     /// status. That observation, not the budget, ends the wait.
     StatusMismatch {
-        error: RunnerError,
         status: Option<u16>,
+    },
+    /// The listener accepted a connection but did not answer the declared
+    /// status within its readiness timeout.
+    TimedOut {
+        timeout: Duration,
+        last: HttpReadinessOutcome,
     },
 }
 
@@ -684,20 +699,8 @@ impl ListenerStartupFailure {
     /// The HTTP status this failure observed, when it observed one.
     pub(super) fn observed_status(&self) -> Option<u16> {
         match self {
-            Self::StatusMismatch { status, .. } => *status,
-            Self::Stopped(_) | Self::Failed(_) => None,
-        }
-    }
-}
-
-impl std::fmt::Display for ListenerStartupFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Stopped(reason) => write!(
-                formatter,
-                "managed listener startup was stopped before readiness: {reason}"
-            ),
-            Self::Failed(error) | Self::StatusMismatch { error, .. } => error.fmt(formatter),
+            Self::StatusMismatch { status } => *status,
+            Self::Stopped(_) | Self::Failed(_) | Self::TimedOut { .. } => None,
         }
     }
 }

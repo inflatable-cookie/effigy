@@ -289,7 +289,7 @@
         },
         "data": {
           "$ref": "#/$defs/ManifestContainerDataConfig",
-          "description": "Data service media and production pull configuration."
+          "description": "Data service media configuration."
         },
         "data_from": {
           "description": "Borrow this environment's service data volumes from another\nenvironment: services present in both environments with the same\ncatalog entry mount the target environment's named volumes, so the\ntwo environments see one database per checkout. Validated at manifest\nload; see `TaskManifest::validate`.",
@@ -357,10 +357,6 @@
         "working_dir": {
           "description": "Working directory inside the workspace container.",
           "type": "string"
-        },
-        "workspace_source": {
-          "description": "Where this environment's `/workspace` source comes from. `checkout`, the\ndefault, binds this checkout's own host path. `staged` binds the\ncheckout's staged source closure under the runtime profile's writable\nhost mount whenever that profile does not share the checkout's path, so\na builder the VM could not reach never compiles an empty directory.",
-          "type": "string"
         }
       },
       "type": "object"
@@ -375,10 +371,6 @@
             "type": "string"
           },
           "type": "array"
-        },
-        "pull_production": {
-          "description": "Production source used to pull data into this environment.",
-          "type": "string"
         }
       },
       "type": "object"
@@ -1259,20 +1251,6 @@
         "visibility": {
           "$ref": "#/$defs/ManifestTaskVisibility",
           "description": "Discovery only: public tasks appear in human inventory and completion; internal tasks still run by name."
-        }
-      },
-      "type": "object"
-    },
-    "ManifestInlineWorkspaceContainerConfig": {
-      "additionalProperties": true,
-      "properties": {
-        "image": {
-          "description": "Container image used by an inline workspace container.",
-          "type": "string"
-        },
-        "mount": {
-          "description": "Workspace bind mount in `source:target[:options]` form; required unless the workspace sets `working_dir`.",
-          "type": "string"
         }
       },
       "type": "object"
@@ -2311,8 +2289,8 @@
       "description": "One named system and its workspaces.",
       "properties": {
         "container": {
-          "$ref": "#/$defs/ManifestWorkspaceContainerRef",
-          "description": "Default container environment or inline container definition for this system."
+          "description": "Default container environment name.",
+          "type": "string"
         },
         "default_workspace": {
           "description": "Default workspace name under this system.",
@@ -2729,8 +2707,8 @@
       "additionalProperties": false,
       "properties": {
         "container": {
-          "$ref": "#/$defs/ManifestWorkspaceContainerRef",
-          "description": "Container environment name or inline container definition for this workspace."
+          "description": "Container environment name for this workspace.",
+          "type": "string"
         },
         "home": {
           "description": "Optional container home directory override.",
@@ -2753,16 +2731,6 @@
         }
       },
       "type": "object"
-    },
-    "ManifestWorkspaceContainerRef": {
-      "anyOf": [
-        {
-          "type": "string"
-        },
-        {
-          "$ref": "#/$defs/ManifestInlineWorkspaceContainerConfig"
-        }
-      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

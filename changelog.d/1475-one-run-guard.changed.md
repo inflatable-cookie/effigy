@@ -1,0 +1,1 @@
+Each saved run now starts one guard process instead of two. The guard keeps the run's process details and open files from the start, so if you delete a checkout and its Effigy process is then killed, everything that run started is still stopped.

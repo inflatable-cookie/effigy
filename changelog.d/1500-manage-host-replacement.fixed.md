@@ -1,0 +1,1 @@
+A named host-process restart now waits for an in-progress host activation to settle before replacing the process. Managed listeners can also replace settled generations when a separate process-table listing is unavailable, using the kernel custody report to prove that the old process group closed.

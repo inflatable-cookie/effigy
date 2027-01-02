@@ -32,6 +32,7 @@ mod managed_color;
 mod managed_listener_readiness;
 mod managed_run;
 mod managed_secrets;
+#[cfg(test)]
 mod managed_shell;
 mod managed_wait;
 mod manifest;

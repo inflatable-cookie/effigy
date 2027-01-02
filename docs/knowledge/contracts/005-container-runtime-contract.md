@@ -34,10 +34,9 @@ surfaces.
 Colima profile metadata and managed configuration use the explicit
 `COLIMA_HOME` namespace, falling back to `HOME/.colima` only when it is unset
 or empty. A profile name never selects configuration from another home.
-For a declared, resolved staged workspace, the source bind and checkout build
-context use the owned staged tree. Builder runtime preflight checks the staged
-Compose inputs before any runtime effect; the original temporary checkout path
-is not treated as a guest bind. Mount-size and ownership checks still apply.
+
+Workspace binds and checkout build contexts use the checkout path. Colima
+preflight verifies that the runtime can reach the checkout and Compose inputs.
 
 Detached workspace supervisors bind explicit host routing in their post-preparation
 declaration: Colima home/cache, Docker config, temporary paths and the supported
@@ -45,8 +44,7 @@ artifact-source choice. These values cross the cleared kernel environment; no
 arbitrary environment key or credential does. Paths must be absolute without
 parent traversal. A changed routing declaration refuses before publication.
 
-Before Compose applies on any bring-up path (including `container data
-pull-production`), volume-ownership admission pre-creates each absent
+Before Compose applies on any bring-up path, volume-ownership admission pre-creates each absent
 checkout-owned named volume under its gate with both Effigy's ownership labels
 (`com.effigy.managed`, `com.effigy.project`, `com.effigy.service`,
 `com.effigy.volume-name` set to the actual runtime name, `com.effigy.persist`,
@@ -151,7 +149,7 @@ the measured reserve does not establish a universal bound. The guard does not
 consolidate mounts, relax workspace isolation or make a consumer whose declared
 mounts exceed the budget runnable. Real Colima and consumer qualification
 remain required. The preflight is apply-time admission: surfaces that may cause
-Compose to create or replace containers (activation and `up`, pull-production,
+Compose to create or replace containers (activation and `up`,
 workspace artifact builds, runtime activation prep and workspace sessions) run
 it before the apply; read-only surfaces (`container status`, `container logs`,
 data list, cache list, cache prune, data export and import) and attach-only
@@ -190,8 +188,8 @@ An invocation already running inside a container handoff uses its locally
 resolved catalog path. Legacy handoffs retain their selector and original env
 metadata for that inner resolution. Mixed container sequences retain their
 existing handoff route; host-owned aggregate task references resolve each
-standard leaf independently. This change does not enable inline standard
-routing, alter managed command mapping or interpret builtin `exec` raw argv as
+standard leaf independently. Managed command mapping is unchanged. Builtin
+`exec` treats its raw arguments literally, including
 manifest placeholders. It transfers no host credentials into a container
 and establishes no real Linux or remote cancellation proof.
 
@@ -508,8 +506,7 @@ a workspace container holds no host gate, and host actions run in the host CLI
 (contract 052 §8).
 
 A bring-up under live holders keeps the running generation and applies a
-changed render once they end. Lifecycle EXIT traps, including inline-workspace
-traps, only write lifecycle state. Runner finish owns exactly one down per
+changed render once they end. Lifecycle EXIT traps only write lifecycle state. Runner finish owns exactly one down per
 managed stop; parent death gives an orphaned lifecycle shell no teardown
 authority over a successor.
 
@@ -810,6 +807,13 @@ listener can start before another listener's readiness succeeds or fails.
 A withheld dependent's previous generation is settled under the dependency
 rules above.
 
+A named `container restart` resolves required secrets before waiting for a
+host activation in the same checkout and environment to settle. It uses the
+same wait limit as the environment gate and acquires that gate only for
+the subsequent stop and spawn. Listener supervision uses the custody stop
+report to verify the outgoing child's group closed before starting its next
+generation.
+
 The child receives `EFFIGY_MANAGED_HOST_LISTENER_BIND`, `HOST` and `PORT`, and
 the process's own `EFFIGY_HOST_PROCESS_PUBLIC_URL` and
 `EFFIGY_HOST_PROCESS_INTERNAL_URL`. `HOST`/`PORT` are the listener's own address:
@@ -930,7 +934,7 @@ After manifest resolution, host policy rendering builds one in-memory kernel
 `objects::Closure` containing
 Original and effective declarations, Compose inputs, generated Dockerfiles/configs,
 shared-service Compose, workspace
-and DNS rewrites, and inline workspaces. It writes no files, Git exclusions,
+and DNS rewrites. It writes no files, Git exclusions,
 scope tokens, ports or loopback addresses. The render's digest determines its
 prospective `~/.effigy/state/objects/<digest>` path. An unprepared scoped checkout
 uses an explicit `-wt-unprepared` or `-ec-unprepared` project suffix and never
@@ -1040,6 +1044,11 @@ shared-service startup, supplies its immutable generation root to the child.
 Reset then drops only the selected environment's object references through kernel
 `Objects::reset`; physical reclamation is kernel retention's responsibility.
 Sibling environment references survive.
+
+Explicit project teardown and checkout retirement can remove a legacy inline
+workspace stack when its Compose labels match the saved render's input path,
+project and checkout. That evidence identifies the stack and its network.
+Named volumes still require their own ownership evidence.
 
 After a Colima stack teardown, Effigy asks the guest to sync and drop its
 caches unless the caller passes `--no-vm-cache-drop` to `effigy container down`
@@ -2970,8 +2979,7 @@ target, local or remote, the standard local builder path remains in use.
 **Label.** The ID is recorded in
 `.effigy/runtime/barge-lease/<profile>.<project>`, and every render of that
 environment adds `barge.lease=<id>` to each generated service. Only generated
-stacks are leased. Shared backing services and inline workspace containers are
-not.
+stacks are leased. Shared backing services run without a lease.
 
 **Hold.** Attached sessions, task-started stacks and builds hold the lease in
 their process. A managed run holds it until it settles; the idle reaper takes

@@ -106,14 +106,21 @@ fn teardown_project_resources(
 
     let mut checkouts = BTreeSet::new();
     let mut selected = Vec::new();
+    let mut legacy_inline = false;
     for row in list_containers(&cwd, profile)? {
         let belongs = row.project.as_deref() == Some(project)
             || row.effigy_project.as_deref() == Some(project);
-        if !belongs || !row.carries_effigy_ownership() {
+        if !belongs {
             continue;
         }
         if let Some(path) = row.owner_path() {
             checkouts.insert(path);
+        } else if !row.carries_effigy_ownership() {
+            let Some(path) = row.retired_inline_checkout() else {
+                continue;
+            };
+            legacy_inline = true;
+            checkouts.insert(path.display().to_string());
         }
         selected.push(row.resource(ResourceKind::Container, profile));
     }
@@ -132,7 +139,7 @@ fn teardown_project_resources(
             }
             let owned = row.owner_path().is_some()
                 || row.managed
-                || named_volume_belongs_to(&row.name, project);
+                || (!legacy_inline && named_volume_belongs_to(&row.name, project));
             if owned {
                 selected.push(row.resource(profile));
             }
@@ -162,6 +169,10 @@ fn teardown_project_resources(
         for checkout in &checkouts {
             let still_in_use = remaining.iter().any(|row| {
                 row.owner_path()
+                    .or_else(|| {
+                        row.retired_inline_checkout()
+                            .map(|path| path.display().to_string())
+                    })
                     .is_some_and(|path| same_path(&path, checkout))
             });
             if !still_in_use {

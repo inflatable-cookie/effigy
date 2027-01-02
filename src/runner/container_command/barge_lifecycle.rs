@@ -486,8 +486,7 @@ fn label_renders(policy: &EffectiveContainerPolicy, id: Option<&str>) -> Result<
 /// while the profile is full. `None` when the stack is not lease-managed.
 ///
 /// Only a generated stack is leased: its render carries the `barge.lease`
-/// label a sweep finds it by. An inline workspace stack has neither the label
-/// nor a teardown that returns a lease.
+/// label a sweep finds it by.
 pub(in crate::runner) fn reserve(
     policy: &EffectiveContainerPolicy,
     intent: LeaseIntent,

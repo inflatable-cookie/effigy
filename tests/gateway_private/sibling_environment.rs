@@ -49,7 +49,18 @@ routes = [{{ domain = "ui.{name}.test", target_host = "{}", tls = true }}]
             upstream.address,
         ));
     }
-    manifest.push_str(&listener_manifest(&checkout, "listener", false));
+    // Keep the two listeners on distinct ports outside the client ephemeral
+    // range, and hold each reservation until its activation can take over.
+    let listener_seed = format!("sibling:listener:{}", checkout.display());
+    let _occupied = fixture_listener_socket(&listener_seed);
+    let listener = fixture_listener_socket(&listener_seed);
+    let broken = fixture_listener_socket(&format!("sibling:broken:{}", checkout.display()));
+    manifest.push_str(&listener_manifest(
+        &checkout,
+        "listener",
+        listener.local_addr().expect("listener reservation"),
+        false,
+    ));
     fs::write(checkout.join("effigy.toml"), &manifest).expect("write sibling manifest");
     git(&checkout, &["init", "--initial-branch=main"]);
     git(&checkout, &["add", "effigy.toml"]);
@@ -175,6 +186,7 @@ routes = [{{ domain = "ui.{name}.test", target_host = "{}", tls = true }}]
                 .all(|entry| entry.route.name != "listener.hybrid.test"));
         }
     };
+    drop(listener);
     for (first, second) in [(names[0], names[1]), (names[1], names[0])] {
         up(first);
         let first_alias = format!("postgres.{first}.test");
@@ -230,8 +242,14 @@ routes = [{{ domain = "ui.{name}.test", target_host = "{}", tls = true }}]
     // In attached mode a readiness refusal cleans up the attempted
     // environment, including the other listener that became ready.
     up("test-db");
-    manifest.push_str(&listener_manifest(&checkout, "broken", true));
+    manifest.push_str(&listener_manifest(
+        &checkout,
+        "broken",
+        broken.local_addr().expect("broken listener reservation"),
+        true,
+    ));
     fs::write(checkout.join("effigy.toml"), &manifest).expect("add a failing hybrid listener");
+    drop(broken);
     let failed = container("hybrid", &["up", "--attach"]);
     let failure = format!(
         "{}{}",
@@ -265,7 +283,7 @@ routes = [{{ domain = "ui.{name}.test", target_host = "{}", tls = true }}]
     assert!(fs::read(&effects.log).unwrap_or_default().is_empty());
 }
 
-fn listener_manifest(checkout: &Path, name: &str, fails: bool) -> String {
+fn listener_manifest(checkout: &Path, name: &str, bind: SocketAddr, fails: bool) -> String {
     let readiness_override = if fails {
         "FIXTURE_NEVER_READY = \"1\"
 "
@@ -288,7 +306,7 @@ FIXTURE_PAUSED_FILE = {}
 FIXTURE_CONTINUE_FILE = {}
 FIXTURE_READINESS_REFUSED_FILE = {}
 [containers.hybrid.host_processes.listener]
-bind = "127.0.0.1:0"
+bind = "{bind}"
 [containers.hybrid.host_processes.listener.readiness]
 path = "/health"
 status = 200

@@ -236,7 +236,7 @@ fn run_deferred_request_with_binding(
     if local_working_dir.is_none()
         && matches!(
             binding_resolution.binding(),
-            ContainerExecutionBinding::Container { .. } | ContainerExecutionBinding::Inline { .. }
+            ContainerExecutionBinding::Container { .. }
         )
     {
         // Only a container route prepares sources. Re-resolve its binding
@@ -271,7 +271,7 @@ fn run_deferred_request_with_binding(
                 manifest_path.display()
             )))
         }
-        ContainerExecutionBinding::Container { .. } | ContainerExecutionBinding::Inline { .. } => {
+        ContainerExecutionBinding::Container { .. } => {
             if let Some(local_working_dir) = local_working_dir {
                 let command =
                     build_deferred_command(task, runtime_args, deferral, &local_working_dir)?;

@@ -32,7 +32,7 @@ use effigy_containers::{
 };
 
 use super::gateway_registration::{
-    declared_route_claims, managed_listener_owner_environment, preflight_route_claims,
+    declared_routes, managed_listener_owner_environment, preflight_route_claims,
 };
 use crate::runner::environment;
 use crate::runner::error::RunnerError;
@@ -243,8 +243,8 @@ fn colliding_domains(
     policy: &EffectiveContainerPolicy,
     peer_policy: &EffectiveContainerPolicy,
 ) -> Vec<String> {
-    let own = declared_route_claims(policy);
-    let peer = declared_route_claims(peer_policy);
+    let own = declared_routes(policy);
+    let peer = declared_routes(peer_policy);
     let mut domains = Vec::new();
     for claim in &peer {
         // Two environments backed by the same shared-service project never
@@ -252,7 +252,7 @@ fn colliding_domains(
         let mirrored = own.iter().any(|own_claim| {
             own_claim.domain == claim.domain
                 && !matches!(
-                    (own_claim.shared_project.as_deref(), claim.shared_project.as_deref()),
+                    (own_claim.shared_project(), claim.shared_project()),
                     (Some(own_project), Some(claim_project)) if own_project == claim_project
                 )
         });
@@ -298,7 +298,7 @@ impl SameCheckoutRoutes {
     /// Whether any of the environment's claimed domains is held by a live
     /// managed listener owned by that same environment.
     fn holds_live_listener(&self, policy: &EffectiveContainerPolicy) -> Result<bool, RunnerError> {
-        for claim in declared_route_claims(policy) {
+        for claim in declared_routes(policy) {
             let Some(route) = lookup_route(&self.table, &claim.domain) else {
                 continue;
             };
@@ -1143,8 +1143,6 @@ esac
             ports_declared_explicitly: false,
             declared_mounts: vec![],
             declared_media_mounts: vec![],
-            workspace_source: effigy_containers::artifact_source::WorkspaceSource::Checkout,
-            pull_production_hook: None,
             health_check: None,
             health_timeout_secs: 60,
             secret_runtime_dir: None,

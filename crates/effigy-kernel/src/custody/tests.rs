@@ -1950,46 +1950,58 @@ fn idle_anchor_retires_itself_once_its_group_closes_within_a_bounded_deadline() 
     }
 }
 
-/// Member signalling walks `live_pids` in order, so the leader must come
-/// first: Darwin inventories newest members first, and terming a waited-on
-/// child before its shell leader lets the leader run its next command before
-/// its own TERM lands (effigy#1426).
+/// Member signalling walks `live_pids` in order, so every shell must come before
+/// the child it waits on: terming the child first lets the shell run its next
+/// command before its own TERM lands. That holds for the group leader
+/// (effigy#1426) and for a shell nested below it (effigy#1505).
 #[test]
-fn live_pids_lists_the_group_leader_first() {
+fn live_pids_lists_every_parent_before_its_children() {
     let home = home();
     let cx = cx();
     let spec = ProcessSpec {
-        argv: vec!["/bin/sh".into(), "-c".into(), "/bin/sleep 40 & wait".into()],
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "/bin/sh -c 'echo $$ > nested.pid; /bin/sleep 40; :' & wait".into(),
+        ],
         cwd: home.path().into(),
         env: BTreeMap::new(),
         grace: Duration::from_millis(10),
         lifetime: Lifetime::Finite(Duration::from_secs(60)),
         terminal: Terminal::None,
-        label: "leader first proof".into(),
+        label: "parents first proof".into(),
     };
     let image = crate::supervise::anchor::Image::prepare(&executable()).unwrap();
     let mut child =
-        spawn::Blocked::fork(&spec, "leader-first", cx.operation(), &image, None, None).unwrap();
+        spawn::Blocked::fork(&spec, "parents-first", cx.operation(), &image, None, None).unwrap();
     let leader = fixture_identity(child.pid);
     let anchor = fixture_identity(child.anchor.unwrap());
     let mut fixture = AnchorFixture(vec![leader.clone(), anchor.clone()]);
     child.go().unwrap();
     child.executed(cx.operation()).unwrap();
-    let members = || platform::live_pids(child.pid).unwrap_or_default();
-    wait(|| {
-        members()
-            .iter()
-            .any(|pid| *pid != leader.pid && *pid != anchor.pid)
-    });
-    for pid in members() {
-        if pid != leader.pid && pid != anchor.pid {
-            fixture.0.push(fixture_identity(pid));
-        }
+    // The nested shell publishes its pid and then only waits on its sleep, so
+    // two members besides the leader and anchor are the whole settled workload.
+    let workload = || -> Vec<u32> {
+        platform::live_pids(child.pid)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|pid| *pid != anchor.pid)
+            .collect()
+    };
+    wait(|| workload().len() == 3);
+    let order = workload();
+    for pid in order.iter().filter(|pid| **pid != leader.pid) {
+        fixture.0.push(fixture_identity(*pid));
     }
+    let nested: u32 = std::fs::read_to_string(home.path().join("nested.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     assert_eq!(
-        members().first(),
-        Some(&leader.pid),
-        "the group leader is signalled before any descendant"
+        order[..2],
+        [leader.pid, nested],
+        "each shell is signalled before the child it waits on: {order:?}"
     );
 }
 

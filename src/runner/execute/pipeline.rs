@@ -8,10 +8,7 @@ pub(super) mod standard;
 use effigy_cli::TaskInvocation;
 use effigy_manifest::{ManifestManagedRun, ManifestManagedRunStep, ManifestTaskRunIn};
 
-use super::binding::{
-    ensure_inline_workspace_supported, resolve_execution_binding_resolution, ExecutionBindingKind,
-    InlineWorkspaceCapabilitySurface,
-};
+use super::binding::{resolve_execution_binding_resolution, ExecutionBindingKind};
 use super::json_payload::{PlannedExecution, PlannedRuntimeTarget};
 use super::planning::ExecutionPreflight;
 use super::render::render_task_plan;
@@ -146,12 +143,6 @@ fn plan_runtime_target(
         selection.task,
         "selector plan",
     )?;
-    ensure_inline_workspace_supported(
-        binding.binding(),
-        InlineWorkspaceCapabilitySurface::StandardTaskRouting {
-            task_name: &preflight.selector.task_name,
-        },
-    )?;
     match binding.kind() {
         ExecutionBindingKind::None
             if selection.task.effective_run_in(inputs.default_run_in)
@@ -165,7 +156,6 @@ fn plan_runtime_target(
         ExecutionBindingKind::None | ExecutionBindingKind::Host => {
             Ok(Some(PlannedRuntimeTarget::Host))
         }
-        ExecutionBindingKind::InlineContainer => Ok(Some(PlannedRuntimeTarget::InlineContainer)),
         ExecutionBindingKind::NamedContainer => {
             let (container, service) = planned_container_target(
                 inputs.containers.as_ref(),

@@ -24,10 +24,7 @@ pub use runtime_secrets::{
 pub mod session;
 mod workspace;
 
-pub use artifact_source::{
-    ensure_owned_stage_directory, policy_stage, resolve_stage, stage_compose_render, StageBinding,
-    StageManifest, StagePlan, StageState, StagedFile, WorkspaceSource, STAGED_SOURCE_CAP_BYTES,
-};
+pub use artifact_source::STAGED_SOURCE_CAP_BYTES;
 pub use effigy_core::host_alias::HostAlias;
 pub use manager::*;
 pub use ops::ContainerCapturedExecOperation;
@@ -46,9 +43,6 @@ pub use policy::hosts::{
     uses_shared_runtime_identity, EffectiveHostMap, EffectiveHostRoute, HostRouteKind,
     HostScopeKind, InferredBaseDomain,
 };
-pub use policy::inline_workspace::{
-    load_inline_workspace_container_policy, resolve_inline_workspace_exec_working_dir,
-};
 pub use policy::load::{
     declares_container_registry, effective_attach_mode, load_all_container_policies,
     load_container_exec_target, load_container_exec_working_dir, load_container_policy,
@@ -66,15 +60,15 @@ pub use policy::model::{
 };
 pub use report::{
     annotate_workspace_extra_mount_decisions, cache_list_global_report, cache_list_report,
-    cache_prune_report, data_list_report, data_pull_production_report, data_transfer_report,
-    down_noop_report, down_report, hosts_report, logs_report, reset_report, retire_report,
-    stats_global_report, status_global_report, status_report, up_detached_report,
-    volume_list_report, volume_prune_report, workspace_extra_mount_decision_lines,
-    worktree_retire_report, ContainerCacheGlobalEntry, ContainerCachePruneEntry,
-    ContainerCacheVolumeEntry, ContainerCommandReport, ContainerDataHookResult,
-    ContainerDataTransferAction, ContainerDataVolumeEntry, ContainerServiceHealth,
-    ContainerStatsAllEntry, ContainerStatsService, ContainerStatusAllEntry, ContainerStatusService,
-    ContainerVolumeGlobalEntry, ContainerVolumePruneEntry, VolumeDiscoveryFailure,
+    cache_prune_report, data_list_report, data_transfer_report, down_noop_report, down_report,
+    hosts_report, logs_report, reset_report, retire_report, stats_global_report,
+    status_global_report, status_report, up_detached_report, volume_list_report,
+    volume_prune_report, workspace_extra_mount_decision_lines, worktree_retire_report,
+    ContainerCacheGlobalEntry, ContainerCachePruneEntry, ContainerCacheVolumeEntry,
+    ContainerCommandReport, ContainerDataTransferAction, ContainerDataVolumeEntry,
+    ContainerServiceHealth, ContainerStatsAllEntry, ContainerStatsService, ContainerStatusAllEntry,
+    ContainerStatusService, ContainerVolumeGlobalEntry, ContainerVolumePruneEntry,
+    VolumeDiscoveryFailure,
 };
 pub use workspace::{compact_named_volume_name, resolve_operator_workspace_for_container};
 /// The Effigy state home for this process: `~/.effigy`, or the private

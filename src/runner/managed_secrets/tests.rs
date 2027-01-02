@@ -118,166 +118,137 @@ fn assert_argv_clean(root: &Path) {
 fn managed_delivery_fake_runtime_matrix_keeps_host_guest_and_wrapper_argv_clean() {
     let _guard = crate::contract_test_support::lock_test();
     for colima in [false, true] {
-        for compose in [false, true] {
-            for occupied in [false, true] {
-                let fixture =
-                    effigy_test_support::Fixture::workspace("managed-delivery-matrix-").unwrap();
-                let root = fixture.path().canonicalize().unwrap();
-                let bin = root.join("bin");
-                fs::create_dir(&bin).unwrap();
-                for name in ["colima", "nerdctl", "sudo", "docker"] {
-                    executable(&bin.join(name), RUNTIME);
-                }
-                let mut owner = run(&root, false);
-                let (overrides, mut env) = environment();
-                let pending =
-                    prepare_in(&mut owner, &overrides, &mut env, occupied, Some(&root)).unwrap();
-                if let Some(file) = &pending {
-                    assert_eq!(
-                        fs::metadata(file).unwrap().permissions().mode() & 0o777,
-                        0o600
-                    );
-                    assert_eq!(
-                        fs::metadata(file.parent().unwrap())
-                            .unwrap()
-                            .permissions()
-                            .mode()
-                            & 0o777,
-                        0o700
-                    );
-                }
-                let program = bin.join(if colima { "colima" } else { "docker" });
-                let mut args: Vec<OsString> = if colima {
-                    vec![
-                        "nerdctl".into(),
-                        "--profile".into(),
-                        "fixture".into(),
-                        "--".into(),
-                    ]
-                } else {
-                    vec![]
-                };
-                if compose {
-                    args.extend(["compose", "-p", "fixture"].map(OsString::from));
-                }
-                args.extend(
-                    ["exec", "-e", "DATABASE_URL", "fixture", "/bin/sh", "-c"].map(OsString::from),
-                );
-                let command = if occupied {
-                    "IFS= read -r input; printf '%s' \"$input\" > input; printf '%s' \"$DATABASE_URL\" > received; printf '%s' \"$DATABASE_URL\"; /bin/ps -ww -o args= -p $$ > child-argv"
-                } else {
-                    "printf '%s' \"$DATABASE_URL\" > received; printf '%s' \"$DATABASE_URL\"; /bin/ps -ww -o args= -p $$ > child-argv"
-                };
-                args.push(command.into());
-                let _env = crate::contract_test_support::EnvGuard::set_many(&[
-                    ("PATH", Some(format!("{}:/usr/bin:/bin", bin.display()))),
-                    (
-                        "EFFIGY_COMPOSE_BACKEND",
-                        Some(if colima { "colima" } else { "docker" }.into()),
-                    ),
-                ]);
-                let wrapper = if compose {
-                    let mut policy = crate::runner::test_support::effective_container_policy(
-                        "fixture",
-                        "fixture",
-                        "fixture",
-                        root.join("compose.yaml"),
-                    );
-                    policy.repo_root = root.clone();
-                    crate::runner::managed_shell::render_inline_managed_exec_command(
-                        crate::runner::managed_shell::InlineManagedExecRequest {
-                            repo_root: &root,
-                            policy: &policy,
-                            process_cwd: &root,
-                            container_repo_root: None,
-                            setup_command: None,
-                            command,
-                            exec_group: None,
-                            env_names: &["DATABASE_URL".into()],
-                            color_env: &[],
-                        },
-                    )
-                } else {
-                    relay(program.as_os_str(), &args, &["DATABASE_URL".into()])
-                };
-                assert!(!wrapper.contains(SECRET));
-                assert!(!wrapper.contains(&root.join(ROOT).display().to_string()));
-                // Spawn the actual relay under the same kernel custody as a
-                // managed workload, including its secret preflight/redaction.
-                env.insert(
-                    "PROOF_ROOT".into(),
-                    EnvValue::Plain(root.as_os_str().to_owned()),
-                );
-                env.insert(
-                    "PATH".into(),
-                    EnvValue::Plain(format!("{}:/usr/bin:/bin", bin.display()).into()),
-                );
-                let spec = ProcessSpec {
-                    argv: vec![
-                        "/bin/sh".into(),
-                        "-c".into(),
-                        format!("set -xv; {wrapper}").into(),
-                    ],
-                    cwd: root.clone(),
-                    env,
-                    grace: Duration::from_secs(1),
-                    lifetime: Lifetime::Finite(Duration::from_secs(20)),
-                    terminal: if occupied {
-                        Terminal::Pty
-                    } else {
-                        Terminal::None
-                    },
-                    label: "delivery".into(),
-                };
-                let mut child = owner.spawn(spec, false).unwrap();
-                if occupied {
-                    child.write_input(b"terminal input\n").unwrap();
-                }
-                let deadline = Instant::now() + Duration::from_secs(20);
-                let exit = loop {
-                    if let Observed::Verified(exit, _) = child.poll() {
-                        break exit;
-                    }
-                    assert!(Instant::now() < deadline, "relay did not exit");
-                    std::thread::sleep(Duration::from_millis(20));
-                };
-                let tail = String::from_utf8_lossy(&child.tail()).into_owned();
-                assert_eq!(exit.code, 0, "{tail}");
-                owner.complete(&child, exit).unwrap();
-                assert!(!tail.contains(SECRET));
-                assert!(
-                    tail.contains("[REDACTED]"),
-                    "guest output must use custody redaction: {tail}"
-                );
-                assert!(!tail.contains("export DATABASE_URL="));
-                assert_eq!(fs::read_to_string(root.join("received")).unwrap(), SECRET);
-                assert!(!fs::read_to_string(root.join("child-argv"))
-                    .unwrap()
-                    .contains(SECRET));
-                if occupied {
-                    assert_eq!(
-                        fs::read_to_string(root.join("input")).unwrap(),
-                        "terminal input"
-                    );
-                }
-                assert!(pending.as_ref().is_none_or(|file| !file.exists()));
-                assert_argv_clean(&root);
-                let warnings = owner.close(WorkloadOutcome::Succeeded);
-                assert!(warnings.is_empty(), "{warnings:?}");
-                let status =
-                    crate::runner::task_engine::root_task_status_for_tests(&root, "delivery");
+        for occupied in [false, true] {
+            let fixture =
+                effigy_test_support::Fixture::workspace("managed-delivery-matrix-").unwrap();
+            let root = fixture.path().canonicalize().unwrap();
+            let bin = root.join("bin");
+            fs::create_dir(&bin).unwrap();
+            for name in ["colima", "nerdctl", "sudo", "docker"] {
+                executable(&bin.join(name), RUNTIME);
+            }
+            let mut owner = run(&root, false);
+            let (overrides, mut env) = environment();
+            let pending =
+                prepare_in(&mut owner, &overrides, &mut env, occupied, Some(&root)).unwrap();
+            if let Some(file) = &pending {
                 assert_eq!(
-                    status.history.len(),
-                    1,
-                    "the JSON proof must inspect this run"
+                    fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                    0o600
                 );
-                let json = serde_json::to_string(&status).unwrap();
-                assert!(!json.contains(SECRET));
-                assert!(!json.contains(&root.join(ROOT).display().to_string()));
-                assert!(!json.contains("export DATABASE_URL="));
-                if root.join(ROOT).exists() {
-                    assert_eq!(fs::read_dir(root.join(ROOT)).unwrap().count(), 0);
+                assert_eq!(
+                    fs::metadata(file.parent().unwrap())
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+            }
+            let program = bin.join(if colima { "colima" } else { "docker" });
+            let mut args: Vec<OsString> = if colima {
+                vec![
+                    "nerdctl".into(),
+                    "--profile".into(),
+                    "fixture".into(),
+                    "--".into(),
+                ]
+            } else {
+                vec![]
+            };
+            args.extend(
+                ["exec", "-e", "DATABASE_URL", "fixture", "/bin/sh", "-c"].map(OsString::from),
+            );
+            let command = if occupied {
+                "IFS= read -r input; printf '%s' \"$input\" > input; printf '%s' \"$DATABASE_URL\" > received; printf '%s' \"$DATABASE_URL\"; /bin/ps -ww -o args= -p $$ > child-argv"
+            } else {
+                "printf '%s' \"$DATABASE_URL\" > received; printf '%s' \"$DATABASE_URL\"; /bin/ps -ww -o args= -p $$ > child-argv"
+            };
+            args.push(command.into());
+            let _env = crate::contract_test_support::EnvGuard::set_many(&[
+                ("PATH", Some(format!("{}:/usr/bin:/bin", bin.display()))),
+                (
+                    "EFFIGY_COMPOSE_BACKEND",
+                    Some(if colima { "colima" } else { "docker" }.into()),
+                ),
+            ]);
+            let wrapper = relay(program.as_os_str(), &args, &["DATABASE_URL".into()]);
+            assert!(!wrapper.contains(SECRET));
+            assert!(!wrapper.contains(&root.join(ROOT).display().to_string()));
+            // Spawn the actual relay under the same kernel custody as a
+            // managed workload, including its secret preflight/redaction.
+            env.insert(
+                "PROOF_ROOT".into(),
+                EnvValue::Plain(root.as_os_str().to_owned()),
+            );
+            env.insert(
+                "PATH".into(),
+                EnvValue::Plain(format!("{}:/usr/bin:/bin", bin.display()).into()),
+            );
+            let spec = ProcessSpec {
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("set -xv; {wrapper}").into(),
+                ],
+                cwd: root.clone(),
+                env,
+                grace: Duration::from_secs(1),
+                lifetime: Lifetime::Finite(Duration::from_secs(20)),
+                terminal: if occupied {
+                    Terminal::Pty
+                } else {
+                    Terminal::None
+                },
+                label: "delivery".into(),
+            };
+            let mut child = owner.spawn(spec, false).unwrap();
+            if occupied {
+                child.write_input(b"terminal input\n").unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let exit = loop {
+                if let Observed::Verified(exit, _) = child.poll() {
+                    break exit;
                 }
+                assert!(Instant::now() < deadline, "relay did not exit");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let tail = String::from_utf8_lossy(&child.tail()).into_owned();
+            assert_eq!(exit.code, 0, "{tail}");
+            owner.complete(&child, exit).unwrap();
+            assert!(!tail.contains(SECRET));
+            assert!(
+                tail.contains("[REDACTED]"),
+                "guest output must use custody redaction: {tail}"
+            );
+            assert!(!tail.contains("export DATABASE_URL="));
+            assert_eq!(fs::read_to_string(root.join("received")).unwrap(), SECRET);
+            assert!(!fs::read_to_string(root.join("child-argv"))
+                .unwrap()
+                .contains(SECRET));
+            if occupied {
+                assert_eq!(
+                    fs::read_to_string(root.join("input")).unwrap(),
+                    "terminal input"
+                );
+            }
+            assert!(pending.as_ref().is_none_or(|file| !file.exists()));
+            assert_argv_clean(&root);
+            let warnings = owner.close(WorkloadOutcome::Succeeded);
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let status = crate::runner::task_engine::root_task_status_for_tests(&root, "delivery");
+            assert_eq!(
+                status.history.len(),
+                1,
+                "the JSON proof must inspect this run"
+            );
+            let json = serde_json::to_string(&status).unwrap();
+            assert!(!json.contains(SECRET));
+            assert!(!json.contains(&root.join(ROOT).display().to_string()));
+            assert!(!json.contains("export DATABASE_URL="));
+            if root.join(ROOT).exists() {
+                assert_eq!(fs::read_dir(root.join(ROOT)).unwrap().count(), 0);
             }
         }
     }

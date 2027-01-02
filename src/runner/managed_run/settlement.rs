@@ -31,7 +31,7 @@ pub(in crate::runner) const GATEWAY: &str = "managed:gateway";
 pub(in crate::runner) enum Binding {
     /// A named `[containers.<name>]` environment, by its selector.
     Named { selector: Option<String> },
-    /// A task's inline workspace container, re-resolved from the task.
+    /// An inline workspace recorded by an older Effigy.
     Inline { task: String },
 }
 
@@ -158,9 +158,9 @@ fn release_environment(env: &EnvironmentEffect) -> Result<(), UnknownReason> {
                 "the environment effect names no holding run",
             )),
         },
-        Binding::Inline { task } => {
-            crate::runner::execute::release_inline_managed_environment(&env.repo, task)
-        }
+        Binding::Inline { task } => Err(crate::runner::error::RunnerError::task_invocation(
+            retired_binding(task),
+        )),
     };
     outcome.map(|_| ()).map_err(|error| {
         UnknownReason::Inconsistent(format!(
@@ -229,20 +229,17 @@ pub(in crate::runner) fn policy(
     repo: &Path,
     binding: &Binding,
 ) -> Result<effigy_containers::EffectiveContainerPolicy, String> {
-    let policy = match binding {
+    match binding {
         Binding::Named { selector } => {
             effigy_containers::load_container_policy(repo, selector.as_deref())
-                .map(Some)
-                .map_err(|error| error.to_string())
+                .map_err(|error| format!("the run's environment does not resolve: {error}"))
         }
-        Binding::Inline { task } => crate::runner::execute::inline_managed_policy(repo, task)
-            .map_err(|error| error.to_string()),
-    };
-    match policy {
-        Ok(Some(policy)) => Ok(policy),
-        Ok(None) => Err("the run's environment no longer resolves".to_owned()),
-        Err(error) => Err(format!("the run's environment does not resolve: {error}")),
+        Binding::Inline { task } => Err(retired_binding(task)),
     }
+}
+
+fn retired_binding(task: &str) -> String {
+    format!("Task `{task}` used a removed inline workspace. Use `effigy container down --project <PROJECT> --profile <PROFILE>` to stop its stack.")
 }
 
 /// The remote group a marker names, only when it carries this effect's
@@ -452,9 +449,7 @@ mod tests {
                                     )
                                     .map_err(|error| error.to_string())
                                 }
-                                Binding::Inline { task } => {
-                                    policy(repo, &Binding::Inline { task: task.clone() })
-                                }
+                                Binding::Inline { task } => Err(retired_binding(task)),
                             },
                             |_repo, _policy, pgid, _budget| {
                                 self.end_attempts += 1;

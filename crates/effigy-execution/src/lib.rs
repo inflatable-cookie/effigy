@@ -428,7 +428,6 @@ pub enum ExecutionBindingKind {
     None,
     Host,
     NamedContainer,
-    InlineContainer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
