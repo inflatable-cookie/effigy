@@ -10,8 +10,6 @@ mod gateway_option_tests;
 mod qa_group_option_tests;
 #[path = "lib_tests_parse_tests/refusal_command_tests.rs"]
 mod refusal_command_tests;
-#[path = "lib_tests_parse_tests/release_option_tests.rs"]
-mod release_option_tests;
 #[path = "lib_tests_parse_tests/secrets_option_tests.rs"]
 mod secrets_option_tests;
 #[path = "lib_tests_parse_tests/selector_restoration_tests.rs"]

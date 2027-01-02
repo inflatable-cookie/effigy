@@ -146,6 +146,14 @@ fn retired_spellings_refuse_with_actionable_messages() {
             &["contracts", "validate-selection", "--artifact", "tmp/selected.json"],
             &["validate-selection", "check-json --validate-selection", "--artifact", "CHANGELOG.md"],
         ),
+        // release retired subcommands
+        (&["release", "validate"], &["retired in v0.15", "release:metadata"]),
+        (&["release", "preflight"], &["retired in v0.15", "effigy release:preflight", "`pre-gates` stage"]),
+        (&["release", "proof"], &["retired in v0.15", "release:proof"]),
+        (&["release", "check-binary"], &["retired in v0.15", "release:check-binary"]),
+        (&["release", "verify-install"], &["retired in v0.15", "release:verify:install"]),
+        (&["release", "evidence"], &["retired in v0.15", "release receipt"]),
+        (&["release", "simulate"], &["retired", "effigy release --plan"]),
     ];
     super::assert_err_contains(cases);
 }
