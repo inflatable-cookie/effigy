@@ -643,6 +643,11 @@ mod tests {
             ));
         }
 
+        // `Child::wait` closes the child's stdin first, and the owner blocks on
+        // that pipe. Hold it until the owner is reaped: EOF can otherwise wake
+        // the owner before its SIGKILL lands, and it then drops its run and
+        // tells the sentinel to close, which records nothing.
+        let owner_stdin = owner_child.0.stdin.take();
         owner_child
             .0
             .kill()
@@ -653,6 +658,7 @@ mod tests {
             Some(libc::SIGKILL),
             "the owner dies before sending TerminalRecordCommitted"
         );
+        drop(owner_stdin);
 
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {

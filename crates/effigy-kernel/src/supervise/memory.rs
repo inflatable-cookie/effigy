@@ -1395,6 +1395,12 @@ mod tests {
             .unwrap();
         let mut guard = MemoryGuard::testing(child, test_context(), Duration::from_secs(1));
         guard.child.wait().expect("wait for the failed guard");
+        // macOS can keep a reaped process's descriptors open for a moment, so
+        // the exited guard's own pipe may still accept a write. Use a pipe
+        // whose read end this test closed itself.
+        let (reader, writer) = io::pipe().expect("closed guard pipe");
+        drop(reader);
+        guard.input = Some(ChildStdin::from(OwnedFd::from(writer)));
         let context = test_context();
         let write_result = {
             let input = guard.input.as_mut().expect("piped guard stdin");

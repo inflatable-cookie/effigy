@@ -349,11 +349,14 @@ Fix:
 
 ### Symptom: `<task>` is already running
 
-A task's lock is its run's gate, held exactly while that run's Effigy process
-lives. The error names the holder: pid on this host, run id, age, whether it is
+A task's lock is its run's gate, held while that run's Effigy process lives.
+The error names the holder: pid on this host, run id, age, whether it is
 attached to a terminal, and `stopped` for a SIGSTOPped holder. Nothing
-reclaims or unlocks a live gate, and a crashed or killed holder has already
-released it.
+reclaims or unlocks a live gate.
+
+If the holder crashed or was killed, its guard process keeps the lock until it
+has stopped everything the run started. The error then says the run's owner is
+gone. Wait for it with `--lock-wait-ms`, or run the task again in a moment.
 
 Diagnosis, by the holder's run id (a managed profile or a catalog-scoped
 selector has no `tasks status` row of its own, so the run is the reliable

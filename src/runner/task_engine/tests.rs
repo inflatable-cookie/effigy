@@ -651,8 +651,8 @@ fn a_run_that_died_keeps_its_scratch_until_the_sweep_removes_it() {
         );
         // What a killed owner leaves: an open run and no scratch decision.
         run.abandon_for_tests();
-        // The successor settles the predecessor through the same adapter
-        // the sentinel uses, and still keeps its directory.
+        // The sentinel has settled the predecessor and released its gate. That
+        // settlement, and the successor's admission, both keep its directory.
         let successor = TaskRun::begin(TaskRunRequest {
             target: &target,
             lock_wait_ms: 0,

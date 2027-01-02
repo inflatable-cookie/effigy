@@ -1924,7 +1924,7 @@ after `Admitted` whenever a run's custody is non-empty, in either placement.
 | Starts | Inherits copies of the run's gates, opens the checkout and its journal, then acknowledges. The owner spawns nothing before that. |
 | Owner records a process | Checks the live process and its anchor, keeps the receipt and acknowledges its request number. Only then does the spawn barrier open. |
 | Owner commits `Closed`, sends `Close`, closes the pipe | EOF; exits once every pin closes |
-| Owner dies | EOF; settles through the journal under the gates it already holds. If the journal cannot be written, it stops every process from its held receipts. Then it releases the gates and exits. |
+| Owner dies | EOF; settles through the journal under the gates it already holds. If the journal cannot be written, it stops every process from its held receipts. Then it releases the gates and exits. Until then a new run is refused, and the refusal says the owner is gone, not that the task is running (effigy#1528). |
 | Checkout deleted, then the owner dies | The same: open descriptors and held receipts need no path. |
 | Group closure unproved without a journal, or a pin still open after 2 s | Parks with the gates held, as a foreground guard does (`effigy run stop`, or `--abandon-pipe-holders` if an escaped process still holds the watch pipe). A group whose number another process now leads is proved empty and is never signalled. |
 | Sentinel dies first | Running work is unaffected and the owner still settles, but no new process starts. On later owner death the next gate holder settles. Status names the gap. |
