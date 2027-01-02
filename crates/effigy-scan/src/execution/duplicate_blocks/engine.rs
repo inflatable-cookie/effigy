@@ -22,13 +22,6 @@ pub(crate) fn candidate_block_count(files: &[DuplicateBlockFile], seed_lines: us
 pub(crate) fn detect_duplicate_blocks(
     files: &[DuplicateBlockFile],
     options: &DuplicateBlockScanOptions,
-) -> Result<Vec<DuplicateBlockFinding>, ScanError> {
-    detect_duplicate_blocks_bounded(files, options, None)
-}
-
-pub(crate) fn detect_duplicate_blocks_bounded(
-    files: &[DuplicateBlockFile],
-    options: &DuplicateBlockScanOptions,
     deadline: Option<Instant>,
 ) -> Result<Vec<DuplicateBlockFinding>, ScanError> {
     let seed_lines = options.thresholds.warn;

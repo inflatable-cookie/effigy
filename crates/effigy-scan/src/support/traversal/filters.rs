@@ -37,30 +37,6 @@ pub fn should_skip_path(
     !is_probable_code_file(rel)
 }
 
-/// Path filter for the shared doctor inventory walk. It keeps every file except
-/// Effigy's own internal state so each enabled scanner applies its own filter.
-pub fn should_skip_inventory_path(
-    _rel: &Path,
-    rel_str: &str,
-    include: Option<&GlobSet>,
-    exclude: Option<&GlobSet>,
-) -> bool {
-    if exclude.is_some_and(|set| set.is_match(rel_str)) {
-        return true;
-    }
-    // Same validated-text rule as `should_skip_path`: match on `rel_str`.
-    if rel_str
-        .split('/')
-        .any(|component| component == ".git" || component == ".effigy")
-    {
-        return true;
-    }
-    if let Some(set) = include {
-        return !set.is_match(rel_str);
-    }
-    false
-}
-
 fn is_probable_code_file(path: &Path) -> bool {
     // Non-UTF-8 walk paths never reach here: the walk rejects them as typed
     // `ScanError::NonUtf8Path`. An absent extension is simply not a

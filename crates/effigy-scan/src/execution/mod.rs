@@ -11,5 +11,5 @@ pub use doctor_inventory::{
 pub use duplicate_blocks::run_duplicate_block_scan_workspace;
 pub use file_scans::run_god_file_scan_workspace;
 pub use workspace::{
-    analyze_text_scan_files, run_workspace_scan, ScanWorkspaceCounts, WorkspaceScan,
+    analyze_text_scan_files, run_workspace_scan, ScanLimits, ScanWorkspaceCounts, WorkspaceScan,
 };

@@ -111,19 +111,23 @@ partial-report behavior. A deep run keeps no persistent scan state.
    the phase, preserves completed evidence, and gives a useful retry action.
 5. A timed-out health task has its owned process tree terminated and reaped.
    No health side effect may continue after doctor exits.
-6. Deep mode starts the `health` task beside the shared inventory walk, under
-   the same deadline. If the walk runs out of budget, a health task that
+6. Deep mode starts the `health` task beside the content scans, under the
+   same deadline. If a scan runs out of budget, a health task that
    completed keeps its findings and reports `complete`; one the deadline cut
-   off reports `budget-exhausted`. A health task that never started, or a walk
+   off reports `budget-exhausted`. A health task that never started, or a scan
    that fails for a reason other than the budget, leaves the state as the
    checks above describe. Neither task outlasts the shared deadline.
 
 ## Inventory contract
 
-1. Deep mode performs at most one physical content walk per selected scope.
-2. Enabled content scanners consume one shared ordered observation stream.
-3. The shared inventory reproduces the same findings and ordering as the
-   standalone scan commands.
+1. Deep mode runs each enabled content scanner through the same code as its
+   standalone scan command, so it performs one content walk per enabled scanner
+   per selected scope: one with the default configuration, where only
+   `god-files` is enabled.
+2. Doctor adds only its deadline, the pruned child scopes, a non-UTF-8 file
+   read as empty text instead of refused, and one gitignore posture for the
+   enabled scanners (honoured only when every enabled scanner honours it).
+3. The findings and their ordering are the standalone scan commands'.
 4. Deep mode keeps no persistent scan cache. It writes no per-file facts under
    the workspace, runs no Git identity subprocess, and re-reads the selected
    scope's files on every run.
@@ -163,9 +167,8 @@ ignores them and does not delete them, so an operator may remove one by hand.
 
 - A synthetic large repository proves default doctor performs no content walk
   and never invokes a health sentinel within the 10-second default budget.
-- An instrumented deep run proves exactly one walk per selected scope while
-  all enabled scanners retain standalone-equivalent findings, and proves the
-  run creates no scan state under the workspace.
+- A deep run proves all enabled scanners retain standalone-equivalent
+  findings, and proves the run creates no scan state under the workspace.
 - One selected catalog does not touch sibling files or health; explicit
   all-catalog fan-out visits each declared scope once.
 - Deadline expiry during inventory and health produces partial evidence,

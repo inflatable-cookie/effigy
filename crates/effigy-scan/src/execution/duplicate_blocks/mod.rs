@@ -10,15 +10,13 @@ use super::super::support::{
     trim_snippet, NormalizedCodeLine,
 };
 use super::{
-    analyze_text_scan_files, run_workspace_scan, ScanError, ScanWorkspaceCounts, WorkspaceScan,
+    analyze_text_scan_files, run_workspace_scan, ScanError, ScanLimits, ScanWorkspaceCounts,
+    WorkspaceScan,
 };
 
 pub(super) mod engine;
 
-pub(super) use engine::{
-    candidate_block_count, detect_duplicate_blocks, detect_duplicate_blocks_bounded,
-    DuplicateBlockFile,
-};
+pub(super) use engine::{candidate_block_count, detect_duplicate_blocks, DuplicateBlockFile};
 
 pub fn run_duplicate_block_scan_workspace(
     target_root: &Path,
@@ -31,7 +29,9 @@ pub fn run_duplicate_block_scan_workspace(
             scan_roots,
             stats: ScanWorkspaceCounts::default(),
         },
-        |root, skipped_roots| run_duplicate_block_scan_single(root, skipped_roots, options),
+        |root, skipped_roots| {
+            run_duplicate_block_scan_single(root, skipped_roots, options, ScanLimits::default())
+        },
         |counts, result| {
             counts.scanned_files += result.scanned_files;
             counts.secondary += result.candidate_blocks;
@@ -59,10 +59,11 @@ enum DuplicateProbe {
     Measured(Option<DuplicateBlockFile>),
 }
 
-fn run_duplicate_block_scan_single(
+pub(crate) fn run_duplicate_block_scan_single(
     root: &Path,
     skipped_roots: &[PathBuf],
     options: &DuplicateBlockScanOptions,
+    limits: ScanLimits,
 ) -> Result<DuplicateBlockScanResult, ScanError> {
     options.validate()?;
     let mut scanned_files = 0usize;
@@ -75,6 +76,7 @@ fn run_duplicate_block_scan_single(
         &options.include,
         &options.exclude,
         should_skip_path,
+        limits,
         |rel, rel_str, contents| {
             if is_generated_artifact(rel, &contents) {
                 return Ok(DuplicateProbe::Generated);
@@ -96,7 +98,7 @@ fn run_duplicate_block_scan_single(
     )?;
 
     let candidate_blocks = candidate_block_count(&file_blocks, options.thresholds.warn);
-    let mut findings = detect_duplicate_blocks(&file_blocks, options)?;
+    let mut findings = detect_duplicate_blocks(&file_blocks, options, limits.deadline)?;
     sort_duplicate_block_findings(&mut findings);
 
     Ok(DuplicateBlockScanResult {

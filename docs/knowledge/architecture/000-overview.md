@@ -46,7 +46,7 @@ Use these docs intentionally:
   keeps public/internal discovery metadata on one task namespace and runtime
 - [029-bounded-doctor.md](029-bounded-doctor.md)
   separates fast structural diagnosis from explicit catalog-scoped deep work
-  with one shared inventory, exact incremental cache facts, and deadlines
+  with the standalone scan code, deadlines, and no persistent scan state
 - [030-docs-check-source-traversal.md](030-docs-check-source-traversal.md)
   keeps recursive docs checks on owned Markdown and skips generated `target/`
   and `node_modules/` trees at traversal entry

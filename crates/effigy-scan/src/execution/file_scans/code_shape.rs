@@ -8,7 +8,8 @@ use super::super::super::support::{
     should_skip_path,
 };
 use super::super::{
-    analyze_text_scan_files, run_workspace_scan, ScanError, ScanWorkspaceCounts, WorkspaceScan,
+    analyze_text_scan_files, run_workspace_scan, ScanError, ScanLimits, ScanWorkspaceCounts,
+    WorkspaceScan,
 };
 
 pub fn run_god_file_scan_workspace(
@@ -22,7 +23,9 @@ pub fn run_god_file_scan_workspace(
             scan_roots,
             stats: ScanWorkspaceCounts::default(),
         },
-        |root, skipped_roots| run_god_file_scan_single(root, skipped_roots, options),
+        |root, skipped_roots| {
+            run_god_file_scan_single(root, skipped_roots, options, ScanLimits::default())
+        },
         |counts, result| {
             counts.scanned_files += result.scanned_files;
             counts.secondary += result.skipped_generated;
@@ -49,10 +52,11 @@ enum GodFileProbe {
     Measured(Option<GodFileFinding>),
 }
 
-fn run_god_file_scan_single(
+pub(crate) fn run_god_file_scan_single(
     root: &Path,
     skipped_roots: &[PathBuf],
     options: &GodFileScanOptions,
+    limits: ScanLimits,
 ) -> Result<GodFileScanResult, ScanError> {
     options.validate()?;
     let mut findings = Vec::<GodFileFinding>::new();
@@ -65,6 +69,7 @@ fn run_god_file_scan_single(
         &options.include,
         &options.exclude,
         should_skip_path,
+        limits,
         |rel, rel_str, contents| {
             if is_generated_artifact(rel, &contents) {
                 return Ok(GodFileProbe::Generated);

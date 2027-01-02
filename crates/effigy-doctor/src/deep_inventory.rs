@@ -143,7 +143,6 @@ pub(super) fn finish_deep_inventory(
             return;
         }
     };
-    debug_assert_eq!(result.physical_walks, 1, "deep inventory must use one walk");
     apply_results(result, state);
     finish_scan_steps(
         progress,
