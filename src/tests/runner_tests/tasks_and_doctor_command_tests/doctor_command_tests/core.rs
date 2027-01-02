@@ -125,6 +125,8 @@ fn run_deep_doctor_reports_missing_child_bootstrap_and_skips_health() {
     let root = temp_workspace("doctor-child-bootstrap");
     let member = root.join("member");
     fs::create_dir_all(&member).expect("mkdir member");
+    // The member is its own repository inside an installed parent checkout.
+    fs::create_dir_all(member.join(".git")).expect("nested repository boundary");
     let marker = root.join("member-health-ran");
     fs::write(
         member.join("effigy.toml"),
@@ -139,8 +141,8 @@ fn run_deep_doctor_reports_missing_child_bootstrap_and_skips_health() {
         r#"{"dependencies":{"left-pad":"1.3.0"}}"#,
     )
     .expect("write member package.json");
-    fs::write(member.join("bun.lock"), "").expect("write member lock");
-    // The parent workspace provides the same package.
+    // The parent workspace provides the same package, but is above the member's
+    // repository root and must not satisfy it.
     fs::create_dir_all(root.join("node_modules")).expect("parent install");
     write_manifest(
         &root.join("effigy.toml"),
@@ -181,7 +183,7 @@ fn run_deep_doctor_reports_missing_child_bootstrap_and_skips_health() {
 }
 
 #[test]
-fn run_deep_doctor_runs_health_for_declared_workspace_member() {
+fn run_deep_doctor_runs_health_for_workspace_member_sharing_parent_install() {
     let root = temp_workspace("doctor-declared-workspace-member");
     let member = root.join("member");
     fs::create_dir_all(&member).expect("mkdir member");
@@ -199,14 +201,13 @@ fn run_deep_doctor_runs_health_for_declared_workspace_member() {
         r#"{"dependencies":{"left-pad":"1.3.0"}}"#,
     )
     .expect("write member package.json");
-    // The parent declares the member and owns the lock and install, so the
-    // child legitimately shares it.
+    // The parent install is inside the member's repository boundary, so the
+    // child shares it.
     fs::write(
         root.join("package.json"),
         r#"{"private":true,"workspaces":["member"]}"#,
     )
     .expect("write parent package.json");
-    fs::write(root.join("bun.lock"), "").expect("write parent lock");
     fs::create_dir_all(root.join("node_modules")).expect("shared install");
     fs::create_dir_all(root.join("node_modules").join("left-pad")).expect("shared dependency");
     fs::write(
@@ -229,7 +230,7 @@ fn run_deep_doctor_runs_health_for_declared_workspace_member() {
         Err(crate::runner::error::RunnerError::DoctorNonZero { rendered, .. }) => rendered,
         Err(other) => panic!("unexpected deep doctor error: {other}"),
     };
-    assert!(marker.exists(), "declared member health must run");
+    assert!(marker.exists(), "member health must run");
     assert_output_excludes_all(&out, &["health.task.bootstrap"]);
 }
 

@@ -780,53 +780,22 @@ Fix:
 ### Symptom: `doctor --deep` reports `health.task.bootstrap` and skips health
 
 Diagnosis:
-- the selected scope declares `[package_manager].js`, its `package.json`
-  declares dependencies, and it has no complete local `node_modules` (a
-  `node_modules` symlinked into an ancestor checkout, or to a file, does not
-  count, and neither does an empty or partial install that omits a declared
-  dependency). A complete child-local `node_modules` directory satisfies the
-  precondition even without a child lock. The finding names the missing
-  declared dependencies in its evidence,
-- the scope has its own git boundary (or no lock at all) and its own install
-  root is missing, so running health would let Bun or Node resolve packages
-  from an ancestor checkout and report a misleading task failure.
-
-Each declared package must have readable `package.json` metadata with a
-nonempty name, and its resolved directory and metadata must stay inside the
-install boundary. An empty package directory or a package symlink into a
-standalone child's parent does not count. Exports-only and type-only packages
-need no `index.js`. Local manager store links and verified workspace store
-links remain valid, including isolated member layouts.
+- the selected scope declares a non-`direct` `[package_manager].js`, its
+  `package.json` has non-empty `dependencies`, `devDependencies`, or
+  `peerDependencies`, and no `node_modules` directory exists in the scope or
+  any parent folder up to the root of the same git repository (the nearest
+  ancestor `.git` entry). A `node_modules` that is a file, or a link to a
+  missing target, does not count. A linked worktree or nested repository has
+  its own root, so an install above that root is never accepted,
+- because the guard only checks for a `node_modules` directory, partial or
+  mismatched installs, lockfile differences and isolated workspace layouts
+  proceed to the health task and show the package manager's own error instead
+  of this finding.
 
 Fix:
 - prepare the named checkout with the repo's own dependency task (the one
-  `[bootstrap].setup` selects, normally a frozen Bun install for a committed
-  `bun.lock`). When the scope has no valid local install and no lock at all —
-  `missing-local-lock`, typically a standalone child repository — create the
-  lock with the repo's lock-refresh task for Bun (pnpm and npm installs create
-  their own lock), then rerun `effigy doctor --deep`,
-- when the scope intentionally shares an ancestor locked workspace, declare it
-  as a member in the manager-authoritative source: that ancestor's
-  `package.json` `workspaces` patterns for Bun/npm, or its
-  `pnpm-workspace.yaml` `packages` list for pnpm. The sources are not unioned,
-  so a pnpm exclusion still applies; a scope with its own git boundary cannot
-  be satisfied by an ancestor install, and an ancestor lock without matching
-  workspace membership (or one that only matches a nested path below a
-  declared package) is reported as a foreign installation and does not
-  satisfy the scope,
-- membership alone is not enough when the manager's effective layout keeps
-  dependencies member-local:
-  - Bun uses the hoisted linker unless `bunfig.toml` `[install] linker =
-    "isolated"` or a `configVersion = 1` workspace lockfile selects isolated
-    installs; under hoisting, a member with `installConfig.hoistingLimits =
-    "workspaces"` in its own `package.json`, or one named in the root
-    `workspaces.selfContained` list, needs its own `node_modules`.
-  - pnpm's default isolated layout needs the member's own `node_modules`
-    unless `.npmrc` sets `node-linker=hoisted`.
-  - npm hoists by default; `.npmrc` `install-strategy = nested | shallow |
-    linked` needs the member's own `node_modules`.
-
-  Run the member's own dependency task so the member install is created.
+  `[bootstrap].setup` selects) or `effigy bootstrap --path <route>`, then
+  rerun `effigy doctor --deep`.
 
 ## Expected Outcome
 
