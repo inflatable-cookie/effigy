@@ -86,10 +86,6 @@ pub struct FileMutationPlan {
     pub path: PathBuf,
     pub kind: &'static str,
     pub summary: String,
-    pub before_preview: String,
-    pub after_preview: String,
-    pub detail_lines: Vec<String>,
-    pub diff_preview: Vec<String>,
     pub apply: FileMutationApply,
 }
 

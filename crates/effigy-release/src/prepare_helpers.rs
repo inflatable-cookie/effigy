@@ -6,10 +6,9 @@ use effigy_changelog::{self as changelog, BumpKind, CategoryKind};
 use serde::Deserialize;
 
 use super::{
-    build_diff_preview, build_version_mutation_detail_lines, read_current_version,
-    render_updated_version_contents, render_version_preview_line, FileMutationApply,
-    FileMutationPlan, GateResult, ReleaseError, ResolvedSyncFile, ResolvedVersionSource,
-    SyncFileKind, VersionFileKind,
+    read_current_version, render_updated_version_contents, FileMutationApply, FileMutationPlan,
+    GateResult, ReleaseError, ResolvedSyncFile, ResolvedVersionSource, SyncFileKind,
+    VersionFileKind,
 };
 
 #[derive(Debug, Deserialize)]
@@ -140,71 +139,18 @@ pub(crate) fn build_sync_mutations(
     root: &Path,
     sync_files: &[ResolvedSyncFile],
     selected_version: &semver::Version,
-    cargo_version_paths: &[PathBuf],
 ) -> Result<Vec<FileMutationPlan>, ReleaseError> {
     let mut mutations = Vec::new();
     for sync in sync_files {
         let mutation = match sync.kind {
             SyncFileKind::CargoLock => {
                 let lockfile = normalize_repo_relative_path(root, &sync.path);
-                let workspace_label = sync
-                    .path
-                    .parent()
-                    .map(|directory| normalize_repo_relative_path(root, directory))
-                    .filter(|label| !label.is_empty())
-                    .unwrap_or_else(|| ".".to_owned());
-                let is_own_workspace = sync.path.parent().is_some_and(|lockfile_dir| {
-                    same_directory(lockfile_dir, root)
-                        || cargo_version_paths
-                            .iter()
-                            .any(|cargo_path| path_starts_with_dir(cargo_path, lockfile_dir))
-                });
-                let detail_lines = if is_own_workspace {
-                    vec![
-                        format!("sync workspace: {workspace_label}"),
-                        "sync command: cargo update --workspace --quiet".to_owned(),
-                        "third-party dependencies are not re-resolved; only workspace member \
-                         versions move"
-                            .to_owned(),
-                        "refuses to apply unless Cargo metadata identifies each changed package \
-                         as a workspace member recorded at that member's own package version"
-                            .to_owned(),
-                    ]
-                } else {
-                    vec![
-                        format!("sync workspace: {workspace_label}"),
-                        "sync command: cargo update --quiet -p <release package>, once per \
-                         release package this lockfile records"
-                            .to_owned(),
-                        "third-party dependencies are not re-resolved; only release package \
-                         versions move"
-                            .to_owned(),
-                        "refuses to apply unless Cargo metadata roots a workspace at the \
-                         lockfile's own directory and every recorded release package lands at its \
-                         own package version"
-                            .to_owned(),
-                    ]
-                };
                 Some(FileMutationPlan {
                     path: sync.path.clone(),
                     kind: "sync-file",
                     summary: format!(
                         "sync {lockfile} to version {selected_version} in its own Cargo workspace"
                     ),
-                    before_preview: if sync.path.exists() {
-                        format!(
-                            "{lockfile} exists and the release package versions it records will be \
-                             refreshed"
-                        )
-                    } else {
-                        format!("{lockfile} is missing and will be created")
-                    },
-                    after_preview: format!(
-                        "{lockfile} release package versions refreshed after selecting \
-                         {selected_version}"
-                    ),
-                    detail_lines,
-                    diff_preview: Vec::new(),
                     apply: FileMutationApply::SyncCargoLock {
                         workspace_version: selected_version.to_string(),
                     },
@@ -230,23 +176,6 @@ pub(crate) fn build_sync_mutations(
                     summary: format!(
                         "sync package.json version from {current_version} to {selected_version}"
                     ),
-                    before_preview: render_version_preview_line(
-                        &source,
-                        &before,
-                        &current_version.to_string(),
-                    ),
-                    after_preview: render_version_preview_line(
-                        &source,
-                        &after,
-                        &selected_version.to_string(),
-                    ),
-                    detail_lines: build_version_mutation_detail_lines(
-                        &source,
-                        selected_version,
-                        &before,
-                        &after,
-                    ),
-                    diff_preview: build_diff_preview(&before, &after),
                     apply: FileMutationApply::Write {
                         after_contents: after,
                     },
@@ -258,14 +187,6 @@ pub(crate) fn build_sync_mutations(
                     selected_version,
                 )?;
                 let relative = normalize_repo_relative_path(root, &sync.path);
-                let mut detail_lines = vec![
-                    "format: package-lock.json".to_owned(),
-                    "field path: version".to_owned(),
-                ];
-                if info.has_root_package_version {
-                    detail_lines.push("field path: packages[\"\"] .version".to_owned());
-                }
-                detail_lines.push(format!("selected version: {selected_version}"));
                 (info.raw != after).then(|| FileMutationPlan {
                     path: sync.path.clone(),
                     kind: "sync-version-file",
@@ -273,10 +194,6 @@ pub(crate) fn build_sync_mutations(
                         "sync {relative} version from {} to {selected_version}",
                         info.current_version
                     ),
-                    before_preview: format!("\"version\": \"{}\"", info.current_version),
-                    after_preview: format!("\"version\": \"{selected_version}\""),
-                    detail_lines,
-                    diff_preview: build_diff_preview(&info.raw, &after),
                     apply: FileMutationApply::Write {
                         after_contents: after,
                     },
@@ -559,17 +476,6 @@ fn sync_cargo_lock(
         )));
     }
     Ok(())
-}
-
-/// Whether `path` sits inside `directory`, resolving symlinks where both exist.
-fn path_starts_with_dir(path: &Path, directory: &Path) -> bool {
-    match (
-        std::fs::canonicalize(path),
-        std::fs::canonicalize(directory),
-    ) {
-        (Ok(path), Ok(directory)) => path.starts_with(directory),
-        _ => path.starts_with(directory),
-    }
 }
 
 /// Whether two paths name the same directory, resolving symlinks where both

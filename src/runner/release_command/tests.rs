@@ -1,5 +1,5 @@
 use effigy_release::{
-    build_diff_preview, detect_pyproject_version_path, json_value_at_path, plan_release_pipeline,
+    detect_pyproject_version_path, json_value_at_path, plan_release_pipeline,
     render_prepared_changelog_contents, render_updated_version_contents,
     replace_json_string_at_path_preserving_layout, suggested_bump, toml_value_at_path, BumpKind,
     GateStage, IdentityKind, ResolvedVersionSource, TargetKind, VersionFileKind,
@@ -169,28 +169,6 @@ fn suggested_bump_respects_pre_1_0_breaking_policy() {
     assert_eq!(
         suggested_bump(&changelog, &semver::Version::new(0, 2, 4), false),
         BumpKind::Major
-    );
-}
-
-#[test]
-fn build_diff_preview_limits_to_concise_changed_lines() {
-    let before = "alpha\nbeta\ncharlie\ndelta\necho\nfoxtrot\ngolf\n";
-    let after =
-        "alpha\nbeta changed\ncharlie\ndelta changed\necho\nfoxtrot changed\ngolf changed\n";
-
-    let preview = build_diff_preview(before, after);
-
-    assert_eq!(
-        preview,
-        vec![
-            "- beta".to_owned(),
-            "+ beta changed".to_owned(),
-            "- delta".to_owned(),
-            "+ delta changed".to_owned(),
-            "- foxtrot".to_owned(),
-            "+ foxtrot changed".to_owned(),
-            "... 1 more changed line(s)".to_owned(),
-        ]
     );
 }
 
