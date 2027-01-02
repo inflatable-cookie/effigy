@@ -353,6 +353,10 @@ struct ColimaTeardownEnv {
 
 impl ColimaTeardownEnv {
     fn install() -> Self {
+        Self::install_with_drop_behavior("")
+    }
+
+    fn install_with_drop_behavior(drop_behavior: &str) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().join("repo");
         fs::create_dir_all(&root).expect("mkdir repo");
@@ -365,8 +369,9 @@ impl ColimaTeardownEnv {
         fs::create_dir_all(home.join(".colima")).expect("mkdir colima home");
         let calls = temp.path().join("colima-calls.log");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
-            calls.display()
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in\n  *drop_caches*)\n{}\n    ;;\nesac\nexit 0\n",
+            calls.display(),
+            drop_behavior,
         );
         let bin_dir = temp.path().join("bin");
         fs::create_dir_all(&bin_dir).expect("mkdir bin");
@@ -516,6 +521,52 @@ fn virtiofs_release_after_teardown_runs_the_guest_cache_drop_once() {
         ColimaTeardownEnv::release_invocations(&calls).len(),
         1,
         "one release must run one guest cache drop: {calls:?}"
+    );
+}
+
+#[test]
+fn virtiofs_release_ignores_failed_cache_drop_and_keeps_teardown_succeeding() {
+    let env = ColimaTeardownEnv::install_with_drop_behavior(
+        "    echo 'drop_caches failed' >&2\n    exit 1",
+    );
+    let policy = env.policy();
+
+    super::super::implementation::shutdown_container(&env.root, &policy)
+        .expect("failed cache drop must not fail teardown");
+
+    let calls = env.colima_calls();
+    assert!(
+        calls.iter().any(|call| call.contains("down")),
+        "the teardown must reach `compose down` through fake colima: {calls:?}"
+    );
+    assert_eq!(
+        ColimaTeardownEnv::release_invocations(&calls).len(),
+        1,
+        "failed cache drop must still run once: {calls:?}"
+    );
+}
+
+#[test]
+fn virtiofs_release_bounds_slow_cache_drop_by_deadline() {
+    let env = ColimaTeardownEnv::install_with_drop_behavior("    exec sleep 10");
+    let policy = env.policy();
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_millis(300);
+
+    super::super::colima_runtime::release_colima_virtiofs_references_after_teardown_with_deadline(
+        &env.root, &policy, deadline,
+    );
+
+    let elapsed = started.elapsed();
+    let calls = env.colima_calls();
+    assert_eq!(
+        ColimaTeardownEnv::release_invocations(&calls).len(),
+        1,
+        "slow cache drop must still be attempted once: {calls:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "cache drop exceeded its 300ms deadline significantly (elapsed {elapsed:?})"
     );
 }
 
